@@ -2257,9 +2257,15 @@ function isJsAnchoredFiniteAllowlistRegexBody(src: string): boolean {
 }
 
 /**
- * Returns 1-indexed lines whose sinks are covered by a reject-guard:
- * `if (!/^allowlist$/.test(var)) { … return|throw; … }` then uses `var`
- * (or one-hop assignment from it) below. Mirrors `jsSsrfHostGuardedLines`.
+ * Returns 1-indexed lines whose sinks are covered by a reject-guard that
+ * returns or throws, then uses `var` (or a one-hop assignment from it) below.
+ * Mirrors `jsSsrfHostGuardedLines`. Recognised guard shapes:
+ * - `if (!/^allowlist$/.test(var)) { … return|throw; … }`
+ * - `if (!["a", "b"].includes(var)) { … return|throw; … }` — a literal
+ *   string-array allowlist (exact membership).
+ * - `const p = z.string().regex(/^allowlist$/).safeParse(var);` followed by
+ *   `if (!p.success) { … return|throw; … }`; `p.data` then carries the
+ *   guarded value.
  */
 function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
   const covered = new Set<number>();
@@ -2269,15 +2275,55 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
   const terminatorRe = /\b(throw|return)\b/;
   const assignRe = /^\s*(?:const|let|var\s+)?\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*(.*)$/;
 
+  // `if (!["a", "b"].includes(var))` — literal string elements only.
+  const rejectArrayIncludes =
+    /\bif\s*\(\s*!\s*\[\s*(?:"[^"\\]*"|'[^'\\]*')(?:\s*,\s*(?:"[^"\\]*"|'[^'\\]*'))*\s*(?:,\s*)?\]\s*\.\s*includes\s*\(\s*(?:String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*\)\s*\)/;
+  // `const p = z.string().regex(/^…$/).safeParse(var)` — the zod chain may
+  // only add length / trim refinements around the anchored regex.
+  const zodRefine = String.raw`(?:\s*\.\s*(?:min|max|length|trim|nonempty)\s*\([^()]*\))*`;
+  const zodRegexSafeParse = new RegExp(
+    String.raw`^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\s*\.\s*)*z\s*\.\s*string\s*\(\s*\)` +
+      zodRefine +
+      String.raw`\s*\.\s*regex\s*\(\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\)` +
+      zodRefine +
+      String.raw`\s*\.\s*safeParse\s*\(\s*(?:String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*\)\s*(?:;\s*)?$`,
+  );
+
   for (let i = 0; i < lines.length; i++) {
-    const rm = rejectRegexTest.exec(lines[i] ?? '');
-    if (!rm || !isJsAnchoredFiniteAllowlistRegexBody(rm[1] ?? '')) continue;
-    const guardedVar = rm[2];
+    const line = lines[i] ?? '';
+    let guardedVar: string | undefined;
+    let guardLine = i;
+    const extraGuarded: string[] = [];
+    const rm = rejectRegexTest.exec(line);
+    if (rm && isJsAnchoredFiniteAllowlistRegexBody(rm[1] ?? '')) {
+      guardedVar = rm[2];
+    } else {
+      const am = rejectArrayIncludes.exec(line);
+      if (am) {
+        guardedVar = am[1];
+      } else {
+        const zm = zodRegexSafeParse.exec(line);
+        if (!zm || !isJsAnchoredFiniteAllowlistRegexBody(zm[2] ?? '')) continue;
+        const parsed = zm[1]!;
+        // The reject check on `parsed.success` must follow within a few lines.
+        const successCheck = new RegExp(
+          String.raw`\bif\s*\(\s*!\s*${escapeReSf(parsed)}\s*\.\s*success\s*\)`,
+        );
+        let found = -1;
+        for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+          if (successCheck.test(lines[j] ?? '')) { found = j; break; }
+        }
+        if (found < 0) continue;
+        guardedVar = zm[3];
+        guardLine = found;
+        extraGuarded.push(parsed);
+      }
+    }
     if (!guardedVar) continue;
 
-    let hasTerminator = terminatorRe.test(lines[i] ?? '');
+    let hasTerminator = terminatorRe.test(lines[guardLine] ?? '');
     if (!hasTerminator) {
-      for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
+      for (let j = guardLine + 1; j < Math.min(lines.length, guardLine + 6); j++) {
         const ln = lines[j] ?? '';
         if (terminatorRe.test(ln)) { hasTerminator = true; break; }
         // Closing brace of the guard `if` — not `});` inside the block body.
@@ -2286,16 +2332,16 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
     }
     if (!hasTerminator) continue;
 
-    const guarded = new Set<string>([guardedVar]);
+    const guarded = new Set<string>([guardedVar, ...extraGuarded]);
     const mentionsGuarded = (text: string): boolean => {
       for (const name of guarded) if (new RegExp(`\\b${name}\\b`).test(text)) return true;
       return false;
     };
-    for (let p = 0; p <= i; p++) {
+    for (let p = 0; p <= guardLine; p++) {
       const pre = assignRe.exec(lines[p] ?? '');
       if (pre && mentionsGuarded(pre[2]!)) guarded.add(pre[1]!);
     }
-    for (let l = i + 1; l < lines.length; l++) {
+    for (let l = guardLine + 1; l < lines.length; l++) {
       const lineText = lines[l] ?? '';
       const assign = assignRe.exec(lineText);
       if (assign) {
