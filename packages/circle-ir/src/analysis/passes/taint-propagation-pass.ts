@@ -2583,6 +2583,20 @@ function detectParameterSinkFlows(
   const flows: CircleIR['taint']['flows'] = [];
 
   const paramSourcesByMethod = new Map<string, Map<string, CircleIR['taint']['sources'][0]>>();
+  // Python: methods of two classes often share a name (`get`, `post`), and the
+  // map above keeps the last one's parameters. Keyed here by the method's
+  // own range instead, so a sink is matched to its enclosing method's
+  // parameters.
+  const pyMethods = language === 'python' ? types.flatMap(t => t.methods) : [];
+  const methodAt = (line: number, name: string): MethodInfo | undefined => {
+    let best: MethodInfo | undefined;
+    for (const m of pyMethods) {
+      if (m.name !== name || line < m.start_line || line > m.end_line) continue;
+      if (!best || m.end_line - m.start_line < best.end_line - best.start_line) best = m;
+    }
+    return best;
+  };
+  const pyParamSources = new Map<MethodInfo, Map<string, CircleIR['taint']['sources'][0]>>();
   for (const source of sources) {
     if (source.type === 'interprocedural_param') {
       const match = source.location.match(/(\S+)\s+(\S+)\s+in\s+(\S+)/);
@@ -2592,11 +2606,28 @@ function detectParameterSinkFlows(
         let methodParams = paramSourcesByMethod.get(methodName);
         if (!methodParams) { methodParams = new Map(); paramSourcesByMethod.set(methodName, methodParams); }
         methodParams.set(paramName, source);
+        const own = methodAt(source.line, methodName);
+        if (own) {
+          let ownParams = pyParamSources.get(own);
+          if (!ownParams) { ownParams = new Map(); pyParamSources.set(own, ownParams); }
+          ownParams.set(paramName, source);
+        }
       }
     }
   }
 
   if (paramSourcesByMethod.size === 0) return flows;
+
+  // A Python framework source that names the same parameter (FastAPI,
+  // webargs, flask-apispec) is the real request input: cite it.
+  const webParamSources = new Map<string, CircleIR['taint']['sources'][0]>();
+  if (language === 'python') {
+    for (const source of sources) {
+      if (isPythonWebParamSource(source) && source.in_method) {
+        webParamSources.set(`${source.in_method}:${source.variable}`, source);
+      }
+    }
+  }
 
   const callsByLine = new Map<number, typeof calls>();
   for (const call of calls) {
@@ -2612,7 +2643,8 @@ function detectParameterSinkFlows(
     for (const call of callsAtSink) {
       const methodName = call.in_method;
       if (!methodName) continue;
-      const methodParamSources = paramSourcesByMethod.get(methodName);
+      const enclosing = language === 'python' ? methodAt(sink.line, methodName) : undefined;
+      const methodParamSources = enclosing ? pyParamSources.get(enclosing) : paramSourcesByMethod.get(methodName);
       if (!methodParamSources) continue;
 
       for (const arg of call.arguments) {
@@ -2626,7 +2658,7 @@ function detectParameterSinkFlows(
             ? compoundArgParamNames(arg.expression, methodParamSources.keys())
             : []);
         for (const varName of varNames) {
-          const paramSource = methodParamSources.get(varName);
+          const paramSource = webParamSources.get(`${methodName}:${varName}`) ?? methodParamSources.get(varName);
           if (paramSource) {
             if (
               language === 'csharp' &&
@@ -2678,8 +2710,6 @@ function detectParameterSinkFlows(
     }
   }
 
-  // types parameter is accepted for API compatibility; not used in current implementation
-  void types;
   return flows;
 }
 
@@ -3735,6 +3765,8 @@ function detectExpressionScanFlows(
 
   const goFnRanges = methodRanges(['go']);
   const goFnStart = (line: number): number => enclosingStart(goFnRanges, line);
+  const pyFnRanges = methodRanges(['python']);
+  const pyFnStart = (line: number): number => enclosingStart(pyFnRanges, line);
 
   // cognium-dev#530 — the same gate for C#, used by the builder seeding below.
   // Available only since #539 made C# method ranges actually populate; before
@@ -3775,6 +3807,8 @@ function detectExpressionScanFlows(
   const sourcesWithVar = sources.filter((s): s is typeof s & { variable: string } =>
     typeof s.variable === 'string' && s.variable.length > 0
   );
+  // The real sources, before the Python alias expansion below adds to the list.
+  const realSourcesWithVar = sourcesWithVar.slice();
 
   // Per-alias sanitizer coverage (cognium-dev #65 pt2).
   //
@@ -3955,36 +3989,46 @@ function detectExpressionScanFlows(
     }
   }
 
-  // Python handler parameters (FastAPI / webargs, `python-web-params.ts`):
-  // the file-wide map above starts from request reads only, so an alias of a
-  // parameter (`cmd = "ping " + host`, `name = body.name`) is derived here,
-  // from the handler's own body with its request-bound parameters as seeds.
-  // Each alias keeps its parameter's `in_method`, so it reaches sinks in that
-  // handler only.
+  // Python, per function: the file-wide map above is keyed by name, so when
+  // two handlers reuse a local (`data = request.get_json()` in each) an alias
+  // in one is anchored to the other's source. Aliases are derived again here
+  // from each function's own body, seeded with the sources inside it — its
+  // request-bound parameters (FastAPI / webargs / flask-apispec,
+  // `python-web-params.ts`) and its assignment sources. Each alias is tagged
+  // with its function, so it reaches sinks in that function only.
   if (language === 'python' && typeof code === 'string' && types) {
-    const paramSources = sourcesWithVar.filter(s => isPythonWebParamSource(s));
-    if (paramSources.length > 0) {
+    const seedSources = realSourcesWithVar.filter(s => s.type !== 'interprocedural_param');
+    if (seedSources.length > 0) {
       const codeLines = code.split('\n');
       const have = new Set(sourcesWithVar.map(s => `${s.in_method ?? ''}:${s.variable}`));
       const byMethod = new Map<MethodInfo, Array<typeof sourcesWithVar[0]>>();
-      for (const s of paramSources) {
-        const m = types.flatMap(t => t.methods).find(mm =>
-          mm.name === s.in_method && mm.start_line <= s.line && s.line <= mm.end_line);
+      const allMethods = types.flatMap(t => t.methods);
+      for (const s of seedSources) {
+        let m: MethodInfo | undefined;
+        for (const mm of allMethods) {
+          if (s.line < mm.start_line || s.line > mm.end_line) continue;
+          if (s.in_method && mm.name !== s.in_method) continue;
+          if (!m || mm.end_line - mm.start_line < m.end_line - m.start_line) m = mm;
+        }
         if (!m) continue;
         byMethod.set(m, [...(byMethod.get(m) ?? []), s]);
       }
       for (const [m, seeds] of byMethod) {
-        // Blank lines before the handler keep line numbers file-relative.
-        const body = '\n'.repeat(m.start_line - 1) + codeLines.slice(m.start_line - 1, m.end_line).join('\n');
+        // The function's own lines; derivation lines are shifted back to
+        // file-relative numbers.
+        const offset = m.start_line - 1;
+        const body = codeLines.slice(offset, m.end_line).join('\n');
         const seedMap = new Map(seeds.map(s => [s.variable, s.line] as const));
         const seedByVar = new Map(seeds.map(s => [s.variable, s] as const));
-        const local = buildPythonTaintedVars(body, seedMap);
+        const local = new Map<string, number>();
+        const shifted = new Map([...seedMap].map(([v, line]) => [v, line - offset] as const));
+        for (const [v, line] of buildPythonTaintedVars(body, shifted)) local.set(v, line + offset);
         for (const [varName, originLine] of local) {
           if (seedMap.has(varName)) continue;
           const key = `${m.name}:${varName}`;
           if (have.has(key)) continue;
           const anchor = resolvePythonDerivedAnchor(varName, local, seedByVar, codeLines, new Set()) ?? seeds[0];
-          sourcesWithVar.push({ ...anchor, variable: varName });
+          sourcesWithVar.push({ ...anchor, variable: varName, in_method: m.name });
           have.add(key);
           // Sanitizer on the alias's own assignment (`cmd = "ping " + shlex.quote(host)`),
           // as for the file-wide aliases above (#65 pt2), scoped to this handler.
@@ -4886,6 +4930,15 @@ function detectExpressionScanFlows(
             if (srcFn !== -1 && sinkFn !== -1 && srcFn !== sinkFn) continue;
           }
 
+          // Python, the same: two functions' locals of one name are different
+          // variables. A module-level source and a `self.` / `cls.` attribute
+          // still reach every function by name.
+          if (pyFnRanges.length > 0 && !/^(?:self|cls)\./.test(source.variable)) {
+            const srcFn = pyFnStart(source.line);
+            const sinkFn = pyFnStart(sink.line);
+            if (srcFn !== -1 && sinkFn !== -1 && srcFn !== sinkFn) continue;
+          }
+
           // cognium-dev#1223 — cross-function name collision on request proxies:
           // `req.query` must not match a local `query` in another handler.
           if (
@@ -5198,6 +5251,16 @@ function detectExpressionScanFlows(
         source.location.includes(`${sink.method}(`)
       ) {
         continue;
+      }
+      // Python: the source call is chained on the sink call's own result
+      // (`db.session.execute(query).fetchall()` read as a database result).
+      // The sink runs first, so that result never reaches its arguments.
+      if (language === 'python' && sink.method) {
+        const sourceExpr = (source.location ?? '').replace(/ in [^ ]+$/, '');
+        const sm = sink.method.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?:^|[.\\s])${sm}\\s*\\(.*\\)\\s*\\.\\s*[\\p{L}_][\\p{L}\\p{N}_]*\\s*\\(\\s*\\)$`, 'u').test(sourceExpr)) {
+          continue;
+        }
       }
       // cognium-dev #914 — OWASP `Runtime.exec(args, env, new File(System.getProperty(...)))`:
       // the working-directory argument is not shell command input; inline colocation
