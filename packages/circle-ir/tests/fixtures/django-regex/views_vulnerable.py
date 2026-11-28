@@ -5,10 +5,11 @@ import re
 
 from django.db.models import Q
 from django.http import JsonResponse
+from django.views import View
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from .models import Article
-
-LOOKUPS = {'has': 'icontains', 'is': 'exact', 'like': 'regex'}
 
 
 def by_title(request):
@@ -30,25 +31,31 @@ def lookup(request):
     return JsonResponse({'n': rows.count()})
 
 
-def tabled(request):
-    op = LOOKUPS.get(request.GET.get('op', 'is'), 'exact')
+def bound_dict(request):
+    op = request.GET.get('op', 'exact')
     value = request.POST['value']  # SOURCE
     conditions = {f'title__{op}': value}
     rows = Article.objects.filter(**conditions)  # FLAG
     return JsonResponse({'n': rows.count()})
 
 
-def parsed(request):
-    field, op, value = parse_filter(request.GET.get('f', ''))  # SOURCE
-    rows = Article.objects.filter(Q(**{f'{field}__{op}': value}))  # FLAG
-    return JsonResponse({'n': rows.count()})
+class SearchView(View):
+    def get(self, request):
+        pattern = self.request.GET.get('q', '')  # SOURCE
+        rows = Article.objects.filter(Q(title__iregex=pattern))  # FLAG
+        return JsonResponse({'n': rows.count()})
+
+
+class SearchAPI(APIView):
+    def post(self, request):
+        rows = Article.objects.filter(body__regex=request.data['pattern'])  # FLAG SOURCE
+        return Response({'n': rows.count()})
+
+    def get(self, request):
+        pattern = request.query_params.get('q', '')  # SOURCE
+        return Response({'n': Article.objects.exclude(title__regex=pattern).count()})  # FLAG
 
 
 def compiled(request):
     rx = re.compile(request.GET['p'])  # FLAG SOURCE
     return JsonResponse({'ok': bool(rx.search('some text'))})
-
-
-def parse_filter(text):
-    field, token, value = text.split(' ', 2)
-    return field, LOOKUPS[token], value
