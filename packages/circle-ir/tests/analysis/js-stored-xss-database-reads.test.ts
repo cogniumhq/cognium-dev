@@ -2,12 +2,16 @@
  * JS/TS stored XSS: a row read back from a database (sqlite3, better-sqlite3,
  * pg, mysql2, knex) interpolated into an HTML response is CWE-79, with the
  * read as the source and a lower confidence than request input. Only an HTML
- * response counts: markup in the string, or an HTML content type.
+ * response counts: markup in the string, an HTML content type, or Express
+ * `res.send(string)` with no other content type. Taint is followed per field:
+ * a count, a condition, a number, a date or a numeric id carries no text.
  *
  * SAST regression fixtures — the handlers are deliberately vulnerable.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze, analyzeProject } from '../../src/analyzer.js';
+import { parse } from '../../src/core/parser.js';
+import { findJsDatabaseReadSources, gateJsStoredContentFlows, jsStoredContentIndex } from '../../src/analysis/js-stored-content.js';
 
 const lang = (p: string) => (p.endsWith('.ts') ? 'typescript' : 'javascript') as 'typescript' | 'javascript';
 
@@ -216,10 +220,159 @@ statementRouter.get('/statement', async (req, res) => {
   });
 
   describe('negatives', () => {
-    it('a JSON response, or text sent without markup or an HTML type', async () => {
+    it('a JSON response: res.json, or res.send of a row, rows or an object', async () => {
       expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  res.json(rows);"))).toEqual([]);
-      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.send(row.title);"))).toEqual([]);
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.send(row);"))).toEqual([]);
+      expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  res.send(rows.map(r => r.title));"))).toEqual([]);
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.send({ title: row.title });"))).toEqual([]);
     });
+
+    it('a string sent with a non-HTML content type', async () => {
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.type('text/plain');\n  res.send(row.title);"))).toEqual([]);
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.set('Content-Type', 'text/plain; charset=utf-8');\n  res.send('<p>' + row.title + '</p>');"))).toEqual([]);
+    });
+
+    it('a count, a condition, a date or a number made of the row', async () => {
+      expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  res.send(`<p>${rows.length} posts</p>`);"))).toEqual([]);
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.send(row ? '<p>found</p>' : '<p>missing</p>');"))).toEqual([]);
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  if (!row) return res.status(404).send('<p>missing</p>');\n  res.send('<p>ok</p>');"))).toEqual([]);
+      expect(await xss(sqlite("  const row = await db.get('SELECT created_at FROM posts WHERE id = 1');\n  res.send(`<time>${new Date(row.created_at).toISOString()}</time>`);"))).toEqual([]);
+      expect(await xss(sqlite("  const row = await db.get('SELECT views FROM posts WHERE id = 1');\n  res.send(`<p>${row.views.toFixed(0)} views, ${row.views * 2} half-views</p>`);"))).toEqual([]);
+      expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  res.send(`<p>${rows.filter(r => r.title).length} titled</p>`);"))).toEqual([]);
+    });
+
+    it('a numeric id column the schema declares, or a computed number in the SELECT list', async () => {
+      const schema = "  await db.exec('CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, author_id INTEGER, title TEXT)');\n";
+      expect(await xss(sqlite(schema + "  const rows = await db.all('SELECT id, author_id FROM posts');\n  res.send(rows.map(r => `<a href=\"/posts/${r.id}?by=${r.author_id}\">post</a>`).join(''));"))).toEqual([]);
+      expect(await xss(sqlite(schema + "  const { id } = await db.get('SELECT * FROM posts WHERE id = 1');\n  res.send(`<a href=\"/posts/${id}\">post</a>`);"))).toEqual([]);
+      expect(await xss(sqlite("  const row = await db.get('SELECT title, LENGTH(title) AS n FROM posts WHERE id = 1');\n  res.send(`<p>${row.n} characters</p>`);"))).toEqual([]);
+    });
+  });
+
+  describe('per field', () => {
+    it('Express res.send of a string is HTML by default', async () => {
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.send(row.title);"))).toEqual(['6->7']);
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.status(200).send(String(row.title));"))).toEqual(['6->7']);
+    });
+
+    it('a text field next to clean ones is reported', async () => {
+      expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  res.send(`<h1>${rows.length} posts</h1>` + rows.map(r => `<li>${r.title}</li>`).join(''));"))).toEqual(['6->7']);
+      expect(await xss(sqlite("  const row = await db.get('SELECT title FROM posts WHERE id = 1');\n  res.send(row ? `<p>${row.title}</p>` : '<p>missing</p>');"))).toEqual(['6->7']);
+      const schema = "  await db.exec('CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, title TEXT)');\n";
+      expect(await xss(sqlite(schema + "  const rows = await db.all('SELECT id, title FROM posts');\n  res.send(rows.map(r => `<a href=\"/posts/${r.id}\">${r.title}</a>`).join(''));"))).toEqual(['7->8']);
+      // No schema in view: an id column may hold text.
+      expect(await xss(sqlite("  const rows = await db.all('SELECT id FROM posts');\n  res.send(rows.map(r => `<a href=\"/posts/${r.id}\">post</a>`).join(''));"))).toEqual(['6->7']);
+      // A text column of a table the schema declares.
+      expect(await xss(sqlite(schema + "  const { title } = await db.get('SELECT * FROM posts WHERE id = 1');\n  res.send(`<h1>${title}</h1>`);"))).toEqual(['7->8']);
+    });
+
+    it('through a reduce: the accumulator holds what the callback returns', async () => {
+      expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  const html = rows.reduce((acc, r) => acc + `<li>${r.title}</li>`, '');\n  res.send(html);"))).toEqual(['6->8']);
+      expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  const n = rows.reduce((acc, r) => acc + r.title.length, 0);\n  res.send(`<p>${n} characters</p>`);"))).toEqual([]);
+    });
+
+    it('drizzle table columns give the numeric ids', async () => {
+      const code = `import express from 'express';
+import Database from 'better-sqlite3';
+import { sqliteTable, integer, text } from 'drizzle-orm/sqlite-core';
+export const posts = sqliteTable('posts', { id: integer('id').primaryKey(), authorId: integer('author_id'), title: text('title') });
+const db = new Database('app.db');
+const app = express();
+app.get('/p', (req, res) => {
+  const rows = db.prepare('SELECT id, author_id FROM posts').all();
+  res.send(rows.map(r => \`<a href="/u/\${r.author_id}/p/\${r.id}">post</a>\`).join(''));
+});
+`;
+      expect(await xss(code, 'src/a.ts')).toEqual([]);
+      expect(await xss(code.replace('SELECT id, author_id', 'SELECT id, author_id, title').replace('>post<', '>${r.title}<'), 'src/a.ts')).toEqual(['8->9']);
+    });
+
+    it('a Fastify reply.send of a string is plain text', async () => {
+      const code = `import Fastify from 'fastify';
+import Database from 'better-sqlite3';
+const db = new Database('app.db');
+const app = Fastify();
+app.get('/p', async (request, reply) => {
+  const row = db.prepare('SELECT title FROM posts WHERE id = 1').get();
+  return reply.send(row.title);
+});
+`;
+      expect(await xss(code, 'src/a.ts')).toEqual([]);
+    });
+  });
+
+  describe('bindings from the syntax tree', () => {
+    it('an object literal before the read, in code without semicolons', async () => {
+      const code = `const express = require('express')
+const sqlite3 = require('sqlite3')
+const db = new sqlite3.Database('app.db')
+const app = express()
+app.get('/posts', async (req, res) => {
+  const opts = {
+    heading: 'Posts'
+  }
+  const rows = await db.all('SELECT title FROM posts')
+  res.send('<ul>' + rows.map(r => \`<li>\${r.title}</li>\`).join('') + '</ul>')
+})
+`;
+      expect(await xss(code)).toEqual(['9->10']);
+      const flow = (await flowsOf(code)).find(f => f.sink_type === 'xss')!;
+      expect(flow.source_type).toBe('db_input');
+    });
+
+    it('a JSX <select> is not SQL text', async () => {
+      const code = `import express from 'express';
+const app = express();
+export function Picker() {
+  return <select name="kind"><option>a</option></select>;
+}
+app.get('/p', (req, res) => {
+  const row = cache.get('k');
+  res.send(\`<p>\${row.title}</p>\`);
+});
+`;
+      const ir = await analyze(code, 'src/a.tsx', 'typescript');
+      expect(ir.taint.sources.filter(s => s.type === 'db_input')).toEqual([]);
+    });
+
+    it('the database-read rules on a 5,000-line file stay within a bound', async () => {
+      // 760 handlers, each a read, an object literal, a JSX-like `<select>` string and a response.
+      const handler = (i: number): string => `app.get('/p${i}', async (req, res) => {
+  const opts${i} = { heading: 'Posts ${i}', limit: ${i} };
+  const rows = await db.all('SELECT title FROM posts WHERE id > ${i}');
+  const select = '<select>' + rows.length + '</select>';
+  const html = rows.map(r => \`<li>\${r.title}</li>\`).join('');
+  res.send('<ul>' + html + select + '</ul>');
+});`;
+      const blocks: string[] = [];
+      for (let i = 0; i < 760; i++) blocks.push(handler(i));
+      const code = "const express = require('express');\nconst sqlite3 = require('sqlite3');\nconst db = new sqlite3.Database('app.db');\nconst app = express();\n" + blocks.join('\n') + '\n';
+      expect(code.split('\n').length).toBeGreaterThan(5000);
+      const tree = await parse(code, 'javascript');
+      try {
+        const t0 = Date.now();
+        const index = jsStoredContentIndex(tree.rootNode, code);
+        const sources = findJsDatabaseReadSources(index, 'javascript', []);
+        // One flow from each read to the response three lines below it.
+        const sinks = sources.map(s => ({ type: 'xss' as const, cwe: 'CWE-79', line: s.line + 3, location: 'res.send()', method: 'send', confidence: 1 }));
+        const taint = {
+          sources,
+          sinks,
+          flows: sources.map(s => ({
+            source_line: s.line, sink_line: s.line + 3, source_type: 'db_input' as const, sink_type: 'xss' as const,
+            path: [{ variable: 'rows', line: s.line, type: 'source' as const }, { variable: 'html', line: s.line + 3, type: 'sink' as const }],
+            confidence: 0.9, sanitized: false,
+          })),
+        };
+        gateJsStoredContentFlows(taint, [], code, index);
+        const ms = Date.now() - t0;
+        expect(sources.length).toBe(760);
+        expect(taint.flows.length).toBe(760);
+        expect(ms).toBeLessThan(5_000);
+      } finally {
+        tree.delete();
+      }
+    }, 60_000);
 
     it('the field escaped with escape-html, he or lodash', async () => {
       const ts = (imp: string, call: string): string => `import express from 'express';

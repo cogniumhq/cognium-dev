@@ -118,10 +118,12 @@ import { gateJsxUrlAttributeFlows } from './analysis/jsx-url-attribute-gate.js';
 import { findJsResponseDataFlows } from './analysis/js-response-data-flows.js';
 import { findFlaskAuthzFlows } from './analysis/python-flask-authz.js';
 import {
-  dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
+  dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsOrmEvidence, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
+  type JsOrmEvidence,
 } from './analysis/js-mass-assignment.js';
-import { gateJsStoredContentFlows, gateJsStoredContentPaths, jsParameterisedReadDefIds } from './analysis/js-stored-content.js';
-import { findJsUntypedQueryFlows } from './analysis/js-untyped-query.js';
+import { gateJsStoredContentFlows, gateJsStoredContentPaths, jsParameterisedReadDefIds, jsStoredContentIndex } from './analysis/js-stored-content.js';
+import { addUntypedQueryFlows, findJsUntypedQueryFlows } from './analysis/js-untyped-query.js';
+import { projectExpressHandlers } from './analysis/js-express-handlers.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
 // Pass classes
@@ -520,6 +522,17 @@ export interface AnalyzerOptions {
    * code decides.
    */
   javaOpensResponseStream?: boolean;
+
+  /**
+   * JS/TS: what each project module defines as an ORM model, a TypeORM
+   * repository or a TypeORM data source (`jsOrmEvidence(files)`). The
+   * mass-assignment rule reads it to decide what a name imported from
+   * another project module is (`User` from `./user`, a `userRepository`).
+   * `analyzeProject` sets it from its files when the caller leaves it unset;
+   * a caller that passes `analyzeFile` sets it itself. Omitted: an imported
+   * name is a model only when its module path names models (`./models`).
+   */
+  jsOrmEvidence?: JsOrmEvidence;
 
   /**
    * Enable the Tier 1/2/3 entry-point classifier gate that suppresses
@@ -1284,6 +1297,9 @@ async function analyzeFile(
   checkDeadline('extractRuntimeRegistrations');
 
   // Build CodeGraph once — shared across all passes.
+  // JS/TS: the syntax-tree facts the database-read and remote-response rules share.
+  const storedContent = language === 'javascript' || language === 'typescript' ? jsStoredContentIndex(tree.rootNode, code) : undefined;
+
   // Taint is empty at construction time; sources/sinks/sanitizers are populated by passes.
   const tGraph = phaseStart();
   const graph = new CodeGraph({
@@ -1296,7 +1312,7 @@ async function analyzeFile(
     ...boundedMakeDefIds(dfg.defs, code, language),
     ...constTableLookupDefIds(dfg.defs, code, language),
     ...honoEnvDefIds(dfg.defs, dfg.uses, code, language),
-    ...jsParameterisedReadDefIds(dfg.defs, code, language),
+    ...jsParameterisedReadDefIds(dfg.defs, storedContent, language),
   ]);
   phaseEnd('buildCodeGraph', tGraph);
   checkDeadline('buildCodeGraph');
@@ -1312,7 +1328,7 @@ async function analyzeFile(
   // Core taint analysis passes (always enabled)
   pipeline.add(new TaintMatcherPass());
   pipeline.add(new ConstantPropagationPass(tree));
-  pipeline.add(new LanguageSourcesPass());
+  pipeline.add(new LanguageSourcesPass(storedContent));
   // cognium-dev #138: tags sources with constant/spi/demoPath booleans;
   // consumed by findings.ts:sourceSemanticsAllowed (via
   // TaintPropagationPass) and by scan-secrets-pass demo-path downgrade.
@@ -1571,16 +1587,11 @@ async function analyzeFile(
   // A database read is followed into an HTML response only (stored XSS), a
   // remote API response into SQL, command, path and HTML sinks; both at a
   // lower confidence than request input.
-  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code);
+  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code, storedContent);
 
   // Express query values used as strings without a type check (CWE-1287).
   if (language === 'javascript' || language === 'typescript') {
-    const untyped = findJsUntypedQueryFlows(code, language);
-    for (const s of untyped.sources) {
-      if (!taint.sources.some(x => x.line === s.line && x.type === s.type && x.variable === s.variable)) taint.sources.push(s);
-    }
-    taint.sinks.push(...untyped.sinks);
-    if (untyped.flows.length > 0) taint.flows = [...(taint.flows ?? []), ...untyped.flows];
+    addUntypedQueryFlows(taint, findJsUntypedQueryFlows(code, language, { includeSpeculative: options.includeSpeculative === true }));
   }
 
   // Flask: a record loaded by a path id and deleted or changed with no
@@ -1599,7 +1610,7 @@ async function analyzeFile(
   // `db.update(t).set(obj)`) is mass assignment; explicit fields are not.
   if (language === 'javascript' || language === 'typescript') {
     if (taint.flows) taint.flows = dropFieldPickedMassAssignmentFlows(taint.flows, calls);
-    const mass = findJsMassAssignment(tree.rootNode, code);
+    const mass = findJsMassAssignment(tree.rootNode, code, options.jsOrmEvidence ? { file: filePath, evidence: options.jsOrmEvidence } : undefined);
     for (const sink of mass.sinks) {
       if (!taint.sinks.some(s => s.line === sink.line && s.type === sink.type)) taint.sinks.push(sink);
     }
@@ -2292,10 +2303,12 @@ export async function analyzeProject(
   // A servlet can wrap the response in a `PrintStream` and pass it to a helper
   // in another file, so whether a Java print to a `PrintStream` is xss is
   // decided for the whole project, not per file (sink filter Stage 15e).
-  const fileOptions: AnalyzerOptions =
-    options.javaOpensResponseStream === undefined && javaProjectOpensResponseStream(files)
-      ? { ...options, javaOpensResponseStream: true }
-      : options;
+  const fileOptions: AnalyzerOptions = {
+    ...options,
+    ...(options.javaOpensResponseStream === undefined && javaProjectOpensResponseStream(files) ? { javaOpensResponseStream: true } : {}),
+    // JS/TS: what each project module defines as an ORM model, repository or data source.
+    ...(options.jsOrmEvidence === undefined ? { jsOrmEvidence: jsOrmEvidence(files) } : {}),
+  };
   for (const { code, filePath, language } of files) {
     if (maxProjectFiles > 0 && fileAnalyses.length >= maxProjectFiles) {
       projectSizeBudgetExceeded = true;
@@ -2364,6 +2377,18 @@ export async function analyzeProject(
   //     default export from source text, so it gets the lines first.
   projectGraph.resolver.setSourceLines(sourceLinesByFile);
   dropEscapesToProjectCallees(fileAnalyses, projectGraph);
+
+  // 1.55 — JS/TS: an Express handler another project file registers
+  //     (`router.get('/u', users.list)`) is checked for untyped query values.
+  for (const [file, names] of projectExpressHandlers(fileAnalyses, sourceLinesByFile)) {
+    const fa = fileAnalyses.find(f => f.file === file);
+    const lines = sourceLinesByFile.get(file);
+    if (!fa || !lines) continue;
+    addUntypedQueryFlows(fa.analysis.taint, findJsUntypedQueryFlows(lines.join('\n'), fa.analysis.meta.language, {
+      includeSpeculative: options.includeSpeculative === true,
+      registeredHandlers: names,
+    }));
+  }
 
   // 1.6 — Python: a Django regex lookup whose lookup name or pattern comes
   //     from a helper another project module defines (`parse_filter`), read

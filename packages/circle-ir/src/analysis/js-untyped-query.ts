@@ -1,27 +1,39 @@
 /**
  * Express query values used as strings without a type check (CWE-1287).
  *
- * Express parses the query string with `qs`: `?x[]=a&x[]=b` gives `req.query.x`
- * an array and `?x[k]=v` an object. A string check then answers for the wrong
- * shape: `['../etc/passwd'].includes('..')` is false, so an array slips past a
+ * Express 4 parses the query string with `qs` by default (the "extended"
+ * parser): `?x[]=a&x[]=b` gives `req.query.x` an array and `?x[k]=v` an
+ * object. Express 5's default "simple" parser (`node:querystring`) does not
+ * build objects from `?x[k]=v`, but a repeated key (`?x=a&x=b`) still gives
+ * an array. A string check then answers for the wrong shape:
+ * `['../etc/passwd'].includes('..')` is false, so an array slips past a
  * substring deny-list, and a TypeScript `as string` cast checks nothing at
- * runtime. Two shapes are reported, each as a low-severity flow from the
- * `req.query` read:
+ * runtime. Each shape below is a low-severity flow from the `req.query` read.
  *
- *   1. `const f = req.query.filter as string` (or `<string>req.query.filter`,
- *      or the cast inline in a call), then the value is passed to a call or
- *      has a method called on it. The flow ends at that use.
- *   2. The value is passed to a same-file helper that applies string checks
- *      to its parameter (`.includes`, `.indexOf`, `.startsWith`, `.endsWith`,
- *      `.match`, a regex `.test`), in an `if` / ternary condition, and is used
- *      afterwards: `if (!isSafe(name)) return …; send(name)`. The flow ends at
- *      the helper call.
+ * Only Express handlers are considered: a function registered on an Express
+ * application or router (`app.get(path, fn)`, `router.post(path, fn)`,
+ * `router.route(path).get(fn)`, `app.use(fn)`; see `js-express-handlers.ts`),
+ * inline or by name, in this file or, through `analyzeProject`, from another
+ * file (`router.get('/u', users.list)`). Its first parameter is the request.
+ *
+ *   1. Opt-in (`includeSpeculative`): `const f = req.query.filter as string`
+ *      (or `<string>req.query.filter`, or the cast inline in a call), then the
+ *      value is passed to a call or has a method called on it. The flow ends
+ *      at that use. With the option, a function whose first parameter is typed
+ *      as the `Request` of an `express` import also counts as a handler.
+ *   2. On by default: the value is passed to a same-file helper that applies
+ *      string checks to its parameter (`.includes`, `.indexOf`, `.startsWith`,
+ *      `.endsWith`, `.match`, a regex `.test`), in an `if` / ternary condition,
+ *      and is used afterwards: `if (!isSafe(name)) return …; send(name)`. The
+ *      flow ends at the helper's check.
  *
  * Not reported: a `typeof x === 'string'` or `Array.isArray(x)` check of the
  * value (or of the `req.query` field) in the function, a `String(…)`
- * conversion, a schema parse (zod / joi / yup) whose result is used instead,
- * and `req.params` (always a string). Only a function whose first parameter
- * is named `req` / `request` and that has a second parameter is considered.
+ * conversion, a schema parse (zod / joi / yup: `.parse(x)`, `.safeParse(x)`,
+ * `.validate(x)`) of the value or a parse whose result is used instead,
+ * `req.params` (always a string), and, for shape 1, a value only logged
+ * (`console.*`, or a `log` / `info` / `warn` / `error` / `debug` / `trace`
+ * method).
  *
  * Lines are matched in a compacted form (`compact`): runs of whitespace are
  * one space, and none is left next to punctuation, so the patterns need no
@@ -30,10 +42,20 @@
 
 import type { TaintFlowInfo, TaintSink, TaintSource } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
-import { functionBodies, lineStarts, openParen, trailingIdentifier, withoutReturnType } from './js-source-text.js';
+import { functionBodies, lineStarts, openParen, trailingIdentifier, withoutReturnType, type FunctionBody } from './js-source-text.js';
+import { expressRegistrations, importsExpress } from './js-express-handlers.js';
 
 export const UNTYPED_QUERY_SINK = 'improper_type_validation' as const;
 const CONFIDENCE = 0.6;
+/** Shape 1 (a cast to string) is speculative: reported only with `includeSpeculative`. */
+const CAST_CONFIDENCE = 0.4;
+
+export interface UntypedQueryOptions {
+  /** Report shape 1 (a cast to string) too (`AnalyzerOptions.includeSpeculative`). */
+  includeSpeculative?: boolean;
+  /** Names of this file's functions and methods another project file registers as Express handlers. */
+  registeredHandlers?: ReadonlySet<string>;
+}
 
 const IDENT = String.raw`[A-Za-z_$][\w$]*`;
 /** `<req>.query.x`, `<req>.query?.x`, `<req>.query['x']` in compacted text, for the request parameter `req`. */
@@ -53,6 +75,42 @@ interface Hit {
   sinkLine: number;
   variable: string;
   what: string;
+  /** Shape 1 (a cast to string): opt-in, at a lower confidence. */
+  cast?: boolean;
+}
+
+/** Schema-parse calls that check a value's type (zod `parse` / `safeParse` / `parseAsync`, joi / yup `validate`). */
+const SCHEMA_PARSE = String.raw`\.(?:parse|safeParse|parseAsync|safeParseAsync|validate|validateSync|validateAsync|assert)\(`;
+
+/** A schema parse of `name` in compacted `body` (`z.string().parse(q)`, `schema.validate(q)`). */
+function schemaParsed(body: string, name: string): boolean {
+  return new RegExp(String.raw`${SCHEMA_PARSE}${esc(name)}(?: as string)?[,)]`).test(body);
+}
+
+/** The cast at `at` in compacted `line` is an argument of a schema parse (`z.string().parse(req.query.q as string)`). */
+function schemaParsedAt(line: string, at: number): boolean {
+  return new RegExp(`${SCHEMA_PARSE}$`).test(line.slice(0, at + 1));
+}
+
+/**
+ * `text` with logging calls blanked: `console.<m>(…)` and `<x>.log|info|warn|error|debug|trace(…)`,
+ * the method names the console and the common logging libraries share.
+ * Logging a value is not a use of it as a string.
+ */
+function withoutLogCalls(text: string): string {
+  let out = text;
+  const re = /(?<![\w$.])(?:console\.[A-Za-z]+|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:log|info|warn|error|debug|trace))\(/g;
+  for (const m of [...text.matchAll(re)].reverse()) {
+    const open = m.index! + m[0].length - 1;
+    let depth = 0;
+    let end = -1;
+    for (let i = open; i < out.length; i++) {
+      if (out[i] === '(') depth++;
+      else if (out[i] === ')' && --depth === 0) { end = i; break; }
+    }
+    if (end > open) out = out.slice(0, m.index!) + ' '.repeat(end + 1 - m.index!) + out.slice(end + 1);
+  }
+  return out;
 }
 
 function esc(name: string): string {
@@ -129,6 +187,49 @@ function functionName(head: string): string | undefined {
 }
 
 /**
+ * The name a function body can be registered by: a declaration or a bound
+ * expression (see `functionName`), a method (`async list(req, res) {`), a
+ * class property (`list: RequestHandler = async (req, res) =>`), an object
+ * key (`list: (req, res) =>`) or an exports member (`exports.list = …`).
+ */
+function handlerName(head: string): string | undefined {
+  let h = head.trimEnd();
+  const arrow = h.endsWith('=>');
+  if (arrow) h = h.slice(0, -2).trimEnd();
+  h = withoutReturnType(h);
+  if (h.endsWith(')')) {
+    const k = openParen(h);
+    if (k < 0) return undefined;
+    h = h.slice(0, k).trimEnd();
+  } else if (arrow) {
+    const p = trailingIdentifier(h);
+    if (!p) return undefined;
+    h = h.slice(0, -p.length).trimEnd();
+  } else {
+    return undefined;
+  }
+  if (h.endsWith('>')) {
+    const lt = h.lastIndexOf('<');
+    if (lt >= 0) h = h.slice(0, lt).trimEnd();
+  }
+  if (h.endsWith('*')) h = h.slice(0, -1).trimEnd();
+  for (const kw of ['async', 'function', 'async']) {
+    if (trailingIdentifier(h) === kw) h = h.slice(0, -kw.length).trimEnd();
+  }
+  const last = trailingIdentifier(h);
+  if (last) {
+    // `function list(`, or a method `list(` after `async` / a modifier / a member end.
+    const before = h.slice(0, -last.length).trimEnd();
+    if (!/[=:.]$/.test(before)) return last;
+  }
+  const c = compact(h);
+  // `list: RequestHandler =`, `list =`, `exports.list =`, `'list':`.
+  const typed = /([A-Za-z_$][\w$]*)\??:[^=:(){};,]*=$/.exec(c) ?? /([A-Za-z_$][\w$]*)=$/.exec(c) ?? /['"]?([A-Za-z_$][\w$]*)['"]?:$/.exec(c);
+  const name = typed?.[1];
+  return name && name !== 'exports' && name !== 'default' ? name : undefined;
+}
+
+/**
  * Same-file helpers whose body applies a string check to a parameter:
  * name → parameter position → the line of that check.
  */
@@ -184,16 +285,17 @@ function uncast(arg: string): string {
 /**
  * The first line in `from..end` where `name` is passed to a call or has a
  * method called on it (lines compacted). A conversion (`String(name)`,
- * `parseInt(name)`) counts only when `conversionsCount` is set.
+ * `parseInt(name)`) counts only when `conversionsCount` is set; a logging
+ * call does not count when `skipLogs` is set.
  */
-function usedLater(lines: readonly string[], from: number, end: number, name: string, conversionsCount = false): number | undefined {
+function usedLater(lines: readonly string[], from: number, end: number, name: string, conversionsCount = false, skipLogs = false): number | undefined {
   const n = esc(name);
   // An argument, a method receiver, or a value in an object literal passed to a call (`find({ filter: f })`).
   const asArg = new RegExp(String.raw`[(,](?:\.\.\.)?${n}(?:[,)]|\?\?|\|\|| as )|(?<![\w$.])${n}(?:\?\.|\.)${IDENT}\(|\(\{[^{}]*[{,:]${n}[,}]`);
   // Passing it to a conversion makes a string or a number of it: not a use as a string.
   const conversion = new RegExp(String.raw`(?<![\w$.])(?:String|Number|Boolean|parseInt|parseFloat|encodeURIComponent)\(${n}(?: as string)?[,)]`, 'g');
   for (let l = from; l <= end; l++) {
-    const raw = lines[l - 1] ?? '';
+    const raw = skipLogs ? withoutLogCalls(lines[l - 1] ?? '') : lines[l - 1] ?? '';
     const t = conversionsCount ? raw : raw.replace(conversion, m => ' '.repeat(m.length));
     if (asArg.test(t)) return l;
   }
@@ -240,6 +342,7 @@ function isTernary(text: string): boolean {
 export function findJsUntypedQueryFlows(
   code: string,
   language: string,
+  options: UntypedQueryOptions = {},
 ): { sources: TaintSource[]; sinks: TaintSink[]; flows: TaintFlowInfo[] } {
   const empty = { sources: [], sinks: [], flows: [] };
   if (language !== 'javascript' && language !== 'typescript') return empty;
@@ -248,25 +351,44 @@ export function findJsUntypedQueryFlows(
   const starts = lineStarts(code);
   const lines = code.split('\n');
   const compacted = lines.map(compact);
-  const helpers = stringCheckHelpers(code, masked, starts);
   const bodies = functionBodies(masked, starts);
-  /** The request parameter of a handler: its first parameter, when it has a second one or is typed `Request…`. */
-  const requestParam = (params: string): string | undefined => {
-    const list = splitParams(params);
-    const first = paramName(list[0] ?? '');
-    if (!new RegExp(`^${IDENT}$`).test(first)) return undefined;
-    return list.length >= 2 || /:\s*(?:\w+\.)?Request\b/.test(list[0] ?? '') ? first : undefined;
+  const speculative = options.includeSpeculative === true;
+
+  // Express handlers: inline in a registration, or registered by name here or from another file.
+  const regs = expressRegistrations(code, masked);
+  const inlineHandlers = new Set<number>();
+  for (const [s, e] of regs.inline) {
+    const first = bodies.filter(b => b.open >= s && b.open < e).sort((a, b) => a.open - b.open)[0];
+    if (first) inlineHandlers.add(first.open);
+  }
+  const named = new Set([...regs.refs.map(r => r.slice(r.lastIndexOf('.') + 1)), ...(options.registeredHandlers ?? [])]);
+  const typedExpressRequest = speculative && importsExpress(code);
+  const handlerKind = (fn: FunctionBody): 'registered' | 'typed' | undefined => {
+    if (inlineHandlers.has(fn.open)) return 'registered';
+    const name = named.size > 0 ? handlerName(masked.slice(Math.max(0, fn.open - 400), fn.open)) : undefined;
+    if (name && named.has(name)) return 'registered';
+    // Opt-in: a first parameter typed as the Express `Request` (`req: Request`, `req: express.Request<…>`).
+    if (typedExpressRequest && /:\s*(?:express\s*\.\s*)?Request\b/.test(splitParams(fn.params)[0] ?? '')) return 'typed';
+    return undefined;
+  };
+  /** The request parameter of an Express handler: its first parameter. */
+  const requestParam = (fn: FunctionBody): string | undefined => {
+    if (!handlerKind(fn)) return undefined;
+    const first = paramName(splitParams(fn.params)[0] ?? '');
+    return new RegExp(`^${IDENT}$`).test(first) ? first : undefined;
   };
   const hits: Hit[] = [];
+  let helpers: Map<string, Map<number, number>> | undefined;
 
   for (const fn of bodies) {
-    const req = requestParam(fn.params);
+    const req = requestParam(fn);
     if (!req) continue;
     const body = compacted.slice(fn.startLine - 1, fn.endLine).join('\n');
     if (!body.includes(`${req}.query`)) continue;
+    const registered = handlerKind(fn) === 'registered';
     const QUERY_READ = queryRead(req);
     // A nested function with its own request parameter is checked on its own.
-    const inner = bodies.filter(b => b.open > fn.open && b.endLine <= fn.endLine && requestParam(b.params) !== undefined);
+    const inner = bodies.filter(b => b.open > fn.open && b.endLine <= fn.endLine && requestParam(b) !== undefined);
     const own = (line: number): boolean => !inner.some(b => line >= b.startLine && line <= b.endLine);
     const checkedField = (field: string): boolean => typeChecked(body, `${req}.query.${field}`);
 
@@ -277,27 +399,31 @@ export function findJsUntypedQueryFlows(
       for (const b of queryBindings(compacted[l - 1] ?? '', req)) bound.set(b.name, { field: b.field, line: l, cast: b.cast });
     }
 
-    // Shape 1: a cast to string, then used.
-    for (const [name, b] of bound) {
-      if (!b.cast || typeChecked(body, name) || checkedField(b.field)) continue;
-      const use = usedLater(compacted, b.line + 1, fn.endLine, name);
-      if (use === undefined || !own(use)) continue;
-      hits.push({ sourceLine: b.line, sinkLine: use, variable: name, what: `${req}.query.${b.field} cast to string` });
-    }
-    // Shape 1, inline: `f(req.query.x as string)`.
-    const inlineCast = new RegExp(String.raw`[(,]\(?(?:${QUERY_READ})\)? as string\b`);
-    for (let l = fn.startLine; l <= fn.endLine; l++) {
-      if (!own(l)) continue;
-      const t = compacted[l - 1] ?? '';
-      const m = inlineCast.exec(t);
-      if (!m) continue;
-      const field = (m[1] ?? m[2])!;
-      if (queryBindings(t, req).length > 0 || checkedField(field)) continue;
-      hits.push({ sourceLine: l, sinkLine: l, variable: field, what: `${req}.query.${field} cast to string` });
+    // Shape 1 (opt-in): a cast to string, then used.
+    if (speculative) {
+      for (const [name, b] of bound) {
+        if (!b.cast || typeChecked(body, name) || checkedField(b.field) || schemaParsed(body, name)) continue;
+        const use = usedLater(compacted, b.line + 1, fn.endLine, name, false, true);
+        if (use === undefined || !own(use)) continue;
+        hits.push({ sourceLine: b.line, sinkLine: use, variable: name, what: `${req}.query.${b.field} cast to string`, cast: true });
+      }
+      // Shape 1, inline: `f(req.query.x as string)`.
+      const inlineCast = new RegExp(String.raw`[(,]\(?(?:${QUERY_READ})\)? as string\b`);
+      for (let l = fn.startLine; l <= fn.endLine; l++) {
+        if (!own(l)) continue;
+        const t = withoutLogCalls(compacted[l - 1] ?? '');
+        const m = inlineCast.exec(t);
+        if (!m) continue;
+        const field = (m[1] ?? m[2])!;
+        if (queryBindings(t, req).length > 0 || checkedField(field) || schemaParsedAt(t, m.index)) continue;
+        hits.push({ sourceLine: l, sinkLine: l, variable: field, what: `${req}.query.${field} cast to string`, cast: true });
+      }
     }
 
     // Shape 2: a string-check helper decides whether the value is used. The
-    // flow ends at the helper's string check.
+    // flow ends at the helper's string check. Registered handlers only.
+    if (!registered) continue;
+    helpers ??= stringCheckHelpers(code, masked, starts);
     if (helpers.size === 0) continue;
     const callRe = new RegExp(String.raw`(?<![\w$.])(${[...helpers.keys()].map(esc).join('|')})\(`, 'g');
     for (let l = fn.startLine; l <= fn.endLine; l++) {
@@ -349,12 +475,13 @@ export function findJsUntypedQueryFlows(
     const key = `${h.sourceLine}:${h.sinkLine}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const confidence = h.cast ? CAST_CONFIDENCE : CONFIDENCE;
     sources.push({
       type: 'http_param',
       location: h.what,
       severity: 'low',
       line: h.sourceLine,
-      confidence: CONFIDENCE,
+      confidence,
       variable: h.variable,
     });
     if (!sinks.some(s => s.line === h.sinkLine)) {
@@ -363,7 +490,7 @@ export function findJsUntypedQueryFlows(
         cwe: 'CWE-1287',
         line: h.sinkLine,
         location: `${h.what}; an array or object query value is not a string`,
-        confidence: CONFIDENCE,
+        confidence,
       });
     }
     flows.push({
@@ -375,9 +502,28 @@ export function findJsUntypedQueryFlows(
         { variable: h.variable, line: h.sourceLine, type: 'source' },
         { variable: h.variable, line: h.sinkLine, type: 'sink' },
       ],
-      confidence: CONFIDENCE,
+      confidence,
       sanitized: false,
     });
   }
   return { sources, sinks, flows };
+}
+
+/** Add CWE-1287 results to a file's taint, skipping flows (by source and sink line) it already has. */
+export function addUntypedQueryFlows(
+  taint: { sources: TaintSource[]; sinks: TaintSink[]; flows?: TaintFlowInfo[] },
+  found: { sources: TaintSource[]; sinks: TaintSink[]; flows: TaintFlowInfo[] },
+): void {
+  const have = new Set((taint.flows ?? []).filter(f => f.sink_type === UNTYPED_QUERY_SINK).map(f => `${f.source_line}:${f.sink_line}`));
+  const flows = found.flows.filter(f => !have.has(`${f.source_line}:${f.sink_line}`));
+  if (flows.length === 0) return;
+  const lines = new Set(flows.flatMap(f => [f.source_line, f.sink_line]));
+  for (const s of found.sources) {
+    if (!lines.has(s.line)) continue;
+    if (!taint.sources.some(x => x.line === s.line && x.type === s.type && x.variable === s.variable)) taint.sources.push(s);
+  }
+  for (const s of found.sinks) {
+    if (lines.has(s.line) && !taint.sinks.some(x => x.line === s.line && x.type === s.type)) taint.sinks.push(s);
+  }
+  taint.flows = [...(taint.flows ?? []), ...flows];
 }

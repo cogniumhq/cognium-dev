@@ -35,7 +35,9 @@ import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
-import { findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource } from '../js-stored-content.js';
+import {
+  findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
+} from '../js-stored-content.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
@@ -255,6 +257,9 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
   readonly name = 'language-sources';
   readonly category = 'security' as const;
 
+  /** `jsStoredContent`: the file's syntax-tree index for the JS/TS database-read and remote-response sources. */
+  constructor(private readonly jsStoredContent?: JsStoredContentIndex) {}
+
   run(ctx: PassContext): LanguageSourcesResult {
     const { graph, code, language } = ctx;
     const { types } = graph.ir;
@@ -293,7 +298,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     additionalSources.push(...findJavaHeapFieldDerivedSources(code, language));
 
     // -- JavaScript/TypeScript: assignment sources and DOM XSS sinks ---------
-    additionalSources.push(...findJavaScriptAssignmentSources(code, language, types));
+    additionalSources.push(...findJavaScriptAssignmentSources(code, language, types, this.jsStoredContent));
 
     // -- C#: explicit ASP.NET request sources --------------------------------
     additionalSources.push(...findCSharpRequestSources(code, language));
@@ -2825,7 +2830,12 @@ function destructuredRequestPatterns(sourceCode: string): Array<{ pattern: RegEx
   return out;
 }
 
-function findJavaScriptAssignmentSources(sourceCode: string, language: string, types: readonly TypeInfo[] = []): TaintSource[] {
+function findJavaScriptAssignmentSources(
+  sourceCode: string,
+  language: string,
+  types: readonly TypeInfo[] = [],
+  storedContent?: JsStoredContentIndex,
+): TaintSource[] {
   if (!['javascript', 'typescript'].includes(language)) return [];
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
@@ -2922,8 +2932,8 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string, t
   if (language === 'javascript' || language === 'typescript') {
     sources.push(...findGraphqlResolverArgSources(sourceCode));
     sources.push(...findH3EventHandlerSources(sourceCode, language));
-    sources.push(...findJsDatabaseReadSources(sourceCode, language, types));
-    sources.push(...findJsRemoteResponseSources(sourceCode, language, types));
+    sources.push(...findJsDatabaseReadSources(storedContent, language, types));
+    sources.push(...findJsRemoteResponseSources(storedContent, language, types));
   }
 
   return sources;

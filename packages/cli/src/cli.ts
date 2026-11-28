@@ -19,6 +19,7 @@ import {
   type AnalyzerOptions as CircleAnalyzerOptions,
   type CircleIR,
   javaProjectOpensResponseStream,
+  jsOrmEvidence,
   TOOL_ARGUMENTS_TAG,
   parseNpmDependencies, parseNpmLockDependencies,
   parsePnpmLockDependencies, parseYarnLockDependencies, pnpmLockImporters,
@@ -1121,6 +1122,8 @@ async function scanProject(
     // another file. `analyzeProject` decides this for its own per-file loop;
     // the worker pool below analyses each file without it, so pass it here.
     ...(javaProjectOpensResponseStream(filesWithCode) ? { javaOpensResponseStream: true } : {}),
+    // The same for what a JS/TS module defines as an ORM model or repository.
+    jsOrmEvidence: jsOrmEvidence(filesWithCode),
   };
   // #1324: with more than one thread, the per-file phase runs on a worker pool.
   // At one thread this is the in-process loop, unchanged.
