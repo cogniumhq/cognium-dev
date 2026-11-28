@@ -147,6 +147,8 @@ export class FrontendTracer {
   /** Names of functions that return a response, whose callers were looked for. */
   readonly wanted = new Set<string>();
   private readonly fileSet: ReadonlySet<string>;
+  /** `touched` of the call being traced. */
+  private touching: Map<string, Set<number>> | null = null;
 
   constructor(units: ScriptUnit[], projectFiles: ReadonlySet<string>) {
     this.fileSet = projectFiles;
@@ -353,6 +355,7 @@ export class FrontendTracer {
     const seen = new Set<string>();
     const touched = new Map<string, Set<number>>();
     this.touched.set(call, touched);
+    this.touching = touched;
     this.sinkLines.set(call, new Map());
     const start: Label = { level: call.level, path: [], events: [], steps: [] };
     work.push({ node: call.node, unit: call.unit, label: start, stack: [] });
@@ -378,6 +381,14 @@ export class FrontendTracer {
     work.push({ node, unit, label, stack });
   }
 
+  /** Note that the response is bound at `n` (a parameter or variable declaring it). */
+  private touch(unit: ScriptUnit, n: SyntaxNode): void {
+    if (!this.touching) return;
+    let lines = this.touching.get(unit.file);
+    if (!lines) { lines = new Set(); this.touching.set(unit.file, lines); }
+    lines.add(lineOf(n, unit.lineOffset));
+  }
+
   private step(call: ClientCall, w: Work, work: Work[]): void {
     const { node, unit, label, stack } = w;
     const parent = node.parent;
@@ -399,8 +410,8 @@ export class FrontendTracer {
           if (prop === 'data' || prop === 'body') next(parent, { ...label, level: 'body', path: [] });
           return;
         }
-        if (prop === 'length') return;
-        next(parent, { ...label, path: [...label.path, prop] });
+        // A length carries no markup; it is followed only so the sink it reaches is decided.
+        next(parent, { ...label, path: [...label.path, prop === 'length' ? '#length' : prop] });
         return;
       }
       case 'subscript_expression': {
@@ -549,6 +560,8 @@ export class FrontendTracer {
     const fn = callNode.childForFieldName('function') ?? callNode.childForFieldName('constructor');
     if (!fn) return;
     const text = fn.text.replace(/\s+/g, '');
+    // The JS grammar reads `await (x).json()` as a call of a function named `await`.
+    if (fn.type === 'identifier' && text === 'await') { this.push(work, callNode, unit, label, stack); return; }
     const prop = fn.type === 'member_expression' ? fn.childForFieldName('property')?.text ?? '' : '';
     if (prop === 'insertAdjacentHTML' && idx === 1) { this.sink(call, unit, callNode, label, 'insertAdjacentHTML'); return; }
     if (/^document\.write(?:ln)?$/.test(text)) { this.sink(call, unit, callNode, label, 'document.write'); return; }
@@ -562,7 +575,11 @@ export class FrontendTracer {
       if (!known.full) this.push(work, callNode, unit, { ...label, events: [...label.events, { kind: 'escape', esc: known }] }, stack);
       return;
     }
-    if (/^(?:Number|parseInt|parseFloat|Boolean|Math\.\w+|isNaN|JSON\.stringify)$/.test(text)) return;
+    if (/^(?:Number|parseInt|parseFloat|Boolean|Math\.\w+|isNaN)$/.test(text)) {
+      this.push(work, callNode, unit, { ...label, path: [...label.path, '#number'] }, stack);
+      return;
+    }
+    if (text === 'JSON.stringify') return;
     if (/^(?:String|firstValueFrom|lastValueFrom|Object\.values|Array\.from|Promise\.resolve|structuredClone)$/.test(text)) {
       this.push(work, callNode, unit, label, stack);
       return;
@@ -744,6 +761,7 @@ export class FrontendTracer {
     except?: SyntaxNode,
   ): void {
     const name = ident.text;
+    this.touch(unit, ident);
     for (const n of nodesWithin(scope, () => false)) {
       if (n.id === ident.id || n.id === except?.id) continue;
       if (n.type !== 'identifier' && n.type !== 'shorthand_property_identifier') continue;

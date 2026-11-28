@@ -66,6 +66,10 @@ describe('HTML contexts', () => {
     const dom = escapeFromBody('esc', 'const d = document.createElement("div"); d.textContent = s; return d.innerHTML;');
     expect([...(dom?.chars ?? [])].sort()).toEqual(['&', '<', '>']);
     expect(escapeFromBody('format', 'return s.trim();')).toBeUndefined();
+    // Only a call that replaces every occurrence covers a character.
+    expect(escapeFromBody('once', "return s.replace(/[<>]/, '');")).toBeUndefined();
+    expect(escapeFromBody('first', "return s.replace('<', '&lt;');")).toBeUndefined();
+    expect([...(escapeFromBody('all', "return s.replaceAll('<', '&lt;').replaceAll('>', '&gt;');")?.chars ?? [])].sort()).toEqual(['<', '>']);
   });
 
   it('an escape counts only in the contexts it covers', () => {
@@ -87,6 +91,15 @@ describe('HTML contexts', () => {
     expect(safeIn(contextAfter('<script>let x = "'), full)).toBe(false);
     expect(safeIn({ kind: 'text' }, undefined)).toBe(false);
     expect(safeIn(contextAfter('<a href="'), knownEscape('DOMPurify.sanitize'))).toBe(true);
+  });
+
+  it('a project helper meets the per-file bar: < and > in content, all of < > " \' in an attribute', () => {
+    const ltOnly = escapeFromBody('lt', ".replace(/&/g,'&amp;').replace(/</g,'&lt;')")!;
+    const noApos = escapeFromBody('dq', ".replace(/[&<>\"]/g, x)")!;
+    expect(safeIn({ kind: 'text' }, ltOnly)).toBe(false);
+    expect(safeIn(contextAfter('<img alt="'), noApos)).toBe(false);
+    // A library call is judged by what it is, not held to that bar.
+    expect(safeIn(contextAfter('<img alt="'), knownEscape('encodeURIComponent'))).toBe(true);
   });
 
   it('pins a scheme only with a leading path, query, fragment or web scheme', () => {

@@ -10,7 +10,7 @@
 
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
-import { jsCallInHtmlAttribute, jsHelperHtmlEscape } from '../../src/analysis/js-html-escape-helper.js';
+import { jsCallInHtmlAttribute, jsHelperCleansHtmlAt, jsHelperHtmlEscape } from '../../src/analysis/js-html-escape-helper.js';
 
 type Flow = { source_line: number; sink_line: number; sink_type: string };
 const xssSinks = (r: { taint: { flows?: Flow[] } }): number[] =>
@@ -45,6 +45,21 @@ describe('jsHelperHtmlEscape', () => {
     expect(jsCallInHtmlAttribute('res.write("<p>" + ')).toBe(false);
     expect(jsCallInHtmlAttribute('el.innerHTML = ')).toBe(false);
     expect(jsCallInHtmlAttribute('if (a < b) el.innerHTML = ')).toBe(false);
+  });
+
+  it('holds where it is written to the same bar as the route analysis', () => {
+    expect(jsHelperCleansHtmlAt('attribute', 'el.innerHTML = `<img alt="${')).toBe(true);
+    expect(jsHelperCleansHtmlAt('content', 'el.innerHTML = `<p>${')).toBe(true);
+    expect(jsHelperCleansHtmlAt('content', 'el.innerHTML = `<img alt="${')).toBe(false);
+    // No HTML escape stops a `javascript:` URL, unless a fixed path comes first.
+    expect(jsHelperCleansHtmlAt('attribute', 'el.innerHTML = `<a href="${')).toBe(false);
+    expect(jsHelperCleansHtmlAt('attribute', 'el.innerHTML = `<a href="/people/${')).toBe(true);
+    // An event handler, an unquoted value (a space ends it) and script content.
+    expect(jsHelperCleansHtmlAt('attribute', `el.innerHTML = '<button onclick="go(\'' + `)).toBe(false);
+    expect(jsHelperCleansHtmlAt('attribute', 'el.innerHTML = `<img alt=${')).toBe(false);
+    expect(jsHelperCleansHtmlAt('content', 'el.innerHTML = `<script>var n = "${')).toBe(false);
+    expect(jsHelperCleansHtmlAt('unknown', 'el.innerHTML = `<a href="${')).toBe(true);
+    expect(jsHelperCleansHtmlAt('none', 'el.innerHTML = `<p>${')).toBe(false);
   });
 });
 
@@ -101,6 +116,19 @@ describe('custom sanitiser in an HTML attribute', () => {
       '}',
     ].join('\n');
     expect(xssSinks(await analyze(code, 'safe-avatar.jsx', 'javascript'))).toEqual([]);
+  });
+
+  it('an attribute escape does not clean a link URL unless a fixed path comes first', async () => {
+    const code = [
+      "function escapeAttr(s) { return s.replace(/[&<>\"']/g, (c) => '&#' + c.charCodeAt(0) + ';'); }",
+      'export function Link() {',
+      "  const to = new URLSearchParams(window.location.search).get('to');",
+      "  const el = document.getElementById('link');",
+      '  el.innerHTML = `<a href="${escapeAttr(to)}">go</a>`;',
+      '  el.innerHTML = `<a href="/people/${escapeAttr(to)}">go</a>`;',
+      '}',
+    ].join('\n');
+    expect(xssSinks(await analyze(code, 'link.js', 'javascript'))).toEqual([5]);
   });
 });
 

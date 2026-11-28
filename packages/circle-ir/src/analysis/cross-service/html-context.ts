@@ -23,6 +23,12 @@ export interface Escape {
   urlSafe: boolean;
   /** A sanitiser that removes markup outright (DOMPurify): safe in any HTML context. */
   full?: boolean;
+  /**
+   * Written in the project and judged from its body. Such a helper must cover
+   * `<` and `>` in element content and all of `< > " '` in an attribute value,
+   * the same bar the per-file rule sets (js-html-escape-helper.ts).
+   */
+  project?: boolean;
   name: string;
 }
 
@@ -150,9 +156,10 @@ export function safeIn(ctx: HtmlContext, esc: Escape | undefined, backendPrefix?
   if (!esc) return false;
   switch (ctx.kind) {
     case 'text':
-      return esc.chars.has('<');
+      return esc.chars.has('<') && (!esc.project || esc.chars.has('>'));
     case 'attr': {
       if (ctx.name.startsWith('on') || ctx.name === 'style' || ctx.name === 'srcdoc') return false;
+      if (esc.project && !['<', '>', '"', "'"].every(c => esc.chars.has(c))) return false;
       if (ctx.quote === '"' && !esc.chars.has('"')) return false;
       if (ctx.quote === "'" && !esc.chars.has("'")) return false;
       if (ctx.quote === '' && !(esc.chars.has(' ') && esc.chars.has('>'))) return false;
@@ -201,30 +208,32 @@ export function knownEscape(callee: string): Escape | undefined {
  */
 export function escapeFromBody(name: string, body: string): Escape | undefined {
   const chars = new Set<string>();
-  // `.replace(/&/g, ...)`, `.replace(/[&<>"']/g, ...)`, `.replaceAll('<', ...)`
-  const callRe = /\.replace(?:All)?\(\s*(\/(?:\\.|[^/\\\n])+\/[a-z]*|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")/g;
+  // `.replace(/&/g, ...)`, `.replace(/[&<>"']/g, ...)`, `.replaceAll('<', ...)`. A call
+  // covers a character only when it replaces every occurrence: a regex with the
+  // `g` flag, or `replaceAll` with that one character.
+  const callRe = /\.replace(All)?\(\s*(\/(?:\\.|[^/\\\n])+\/[a-z]*|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")/g;
   for (const m of body.matchAll(callRe)) {
-    const pat = m[1];
+    const pat = m[2];
     if (pat.startsWith('/')) {
-      const src = pat.slice(1, pat.lastIndexOf('/'));
-      for (const ch of regexChars(src)) chars.add(ch);
+      const end = pat.lastIndexOf('/');
+      if (!pat.slice(end + 1).includes('g') && m[1] !== 'All') continue;
+      for (const ch of regexChars(pat.slice(1, end))) chars.add(ch);
     } else {
       const lit = pat.slice(1, -1).replace(/\\(.)/g, '$1');
-      if (lit.length === 1) chars.add(lit);
+      if (lit.length === 1 && m[1] === 'All') chars.add(lit);
     }
   }
-  // `{ '&': '&amp;', '<': '&lt;' }`
-  for (const m of body.matchAll(/['"]([&<>"'`=\/])['"]\s*:\s*['"]&/g)) chars.add(m[1]);
   // Escaping through the DOM: `div.textContent = s; return div.innerHTML`.
   if (/\.(?:textContent|innerText)\s*=/.test(body) && /\.innerHTML\b/.test(body)) {
     chars.add('&'); chars.add('<'); chars.add('>');
   }
   if (/\bencodeURIComponent\s*\(/.test(body)) {
+    // A helper that hands the value to `encodeURIComponent` is that library call.
     for (const c of ['<', '>', '"', '&', ' ', ':', '/']) chars.add(c);
     return { chars, urlSafe: true, name };
   }
   if (chars.size === 0) return undefined;
-  return { chars, urlSafe: chars.has(':'), name };
+  return { chars, urlSafe: chars.has(':'), name, project: true };
 }
 
 /** The HTML-relevant characters a regex source (`[&<>"']`, `&`, `\x3c`) matches. */

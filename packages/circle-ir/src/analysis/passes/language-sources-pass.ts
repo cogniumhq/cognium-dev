@@ -32,7 +32,7 @@ import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js
 import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
-import { jsCallInHtmlAttribute, jsHelperHtmlEscape, type JsHtmlEscape } from '../js-html-escape-helper.js';
+import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource } from '../js-stored-content.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
@@ -8228,8 +8228,7 @@ function findJsWrapperFunctionSanitizers(code: string): TaintSanitizer[] {
       const call = callRe.exec(lines[i]);
       if (!call) continue;
       const escape = escapes.get(name);
-      const cleansHtml = escape === undefined || escape === 'unknown' || escape === 'attribute' ||
-        (escape === 'content' && !jsCallInHtmlAttribute(lines[i].slice(0, call.index)));
+      const cleansHtml = escape === undefined || jsHelperCleansHtmlAt(escape, lines[i].slice(0, call.index));
       const sanitizes = cleansHtml ? [...kinds] : [...kinds].filter(k => k !== 'xss');
       if (sanitizes.length === 0 || (sanitizes.length === 1 && sanitizes[0] === 'external_taint_escape' && !kinds.has('log_injection'))) continue;
       sanitizers.push({

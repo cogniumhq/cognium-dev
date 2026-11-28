@@ -71,9 +71,13 @@ describe('cross-service taint on two-sided fixtures', () => {
       'src/main/java/com/example/gallery/ItemController.java:37 -> src/main/resources/static/index.html:41',
     ]);
     // titles (text context, escaped), owner (set to a constant), image URL (fixed
-    // "/uploads/" prefix, quotes escaped), the constant /info route and the
-    // unrouted /api/banner stay clean.
-    expect(xssFlowLines('spring-static', p, 'src/main/resources/static/index.html')).toEqual([37, 41]);
+    // "/uploads/" prefix, quotes escaped) and the constant /info route are
+    // decided clean by their route. /api/banner (line 53) is a path no backend
+    // route serves: data from an unknown remote stays untrusted, so the per-file
+    // response-data flow there is kept.
+    expect(xssFlowLines('spring-static', p, 'src/main/resources/static/index.html')).toEqual([37, 41, 53]);
+    const page = p.files.find(f => f.file.endsWith('static/index.html'));
+    expect(page?.analysis.taint.flows?.find(f => f.sink_line === 53)?.source_type).toBe('http_response');
     const path = p.taint_paths.find(t => t.sink.line === 37 && t.tags?.includes('cross-service'));
     expect(path?.hops.map(h => `${rel('spring-static', h.file).split('/').pop()}:${h.line}`)).toEqual(expect.arrayContaining([
       'ItemController.java:36', 'ItemController.java:41', 'ItemController.java:45', 'index.html:34', 'index.html:37',
@@ -118,12 +122,17 @@ describe('cross-service taint on two-sided fixtures', () => {
   it('Express router mounted under /api → fetch', async () => {
     const p = await scan('express-fetch');
     expect(paths('express-fetch', p)).toEqual(['server/routes/greet.js:6 -> public/app.js:7']);
-    expect(xssFlowLines('express-fetch', p, 'public/app.js')).toEqual([7]);
+    // `data.length` (8) and the constant /version route (15) are decided clean by
+    // their route. /api/news (21) is served by no backend route, so the per-file
+    // response-data flow there is kept: data from an unknown remote is untrusted.
+    expect(xssFlowLines('express-fetch', p, 'public/app.js')).toEqual([7, 21]);
   });
 
   it('Flask → fetch', async () => {
     const p = await scan('flask-fetch');
     expect(paths('flask-fetch', p)).toEqual(['app.py:8 -> static/profile.js:4']);
+    // The constant `name` field (5) and the constant /api/health route (11) are
+    // decided clean by their route; the per-file response-data flows there go.
     expect(xssFlowLines('flask-fetch', p, 'static/profile.js')).toEqual([4]);
   });
 

@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer } from '../../../src/analyzer.js';
-import { crossService, lines, runProject } from './helpers.js';
+import { crossService, lines, runProject, xssLines } from './helpers.js';
 
 const server = lines(
   "const express = require('express');",
@@ -67,6 +67,17 @@ describe('following the response', () => {
     })).toEqual(['web/User.jsx:6']);
   });
 
+  it('through `await (await fetch(u)).json()`, which the grammar reads as a call of `await`', async () => {
+    expect(await sinks({
+      'web/w.js': lines(
+        'async function w() {',
+        "  const u = await (await fetch('/api/user')).json();",
+        "  document.getElementById('b').innerHTML = u.bio;",
+        '}',
+      ),
+    })).toEqual(['web/w.js:3']);
+  });
+
   it('into insertAdjacentHTML and document.write', async () => {
     expect(await sinks({
       'web/a.js': lines(
@@ -83,7 +94,7 @@ describe('following the response', () => {
 
 describe('what stays clean', () => {
   it('a route that returns only constants, a path no route has, a field the handler sets itself', async () => {
-    expect(await sinks({
+    const files = {
       'web/b.js': lines(
         'async function b() {',
         "  const s = await (await fetch('/api/static')).json();",
@@ -94,7 +105,13 @@ describe('what stays clean', () => {
         "  document.getElementById('i').innerHTML = `<b>${u.id}</b>`;",
         '}',
       ),
-    })).toEqual([]);
+    };
+    expect(await sinks(files)).toEqual([]);
+    // The constant route (3) and the handler's own field (7) are decided clean by
+    // their route. `/api/missing` (5) is a path no backend route serves: data from
+    // an unknown remote stays untrusted, so the per-file response-data flow is kept.
+    const p = await runProject({ 'server/app.js': server, ...files });
+    expect(xssLines(p, 'web/b.js')).toEqual([5]);
   });
 
   it('text sinks, sanitisers, and a sink fed by a constant', async () => {

@@ -327,6 +327,8 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
 
 function hitOrigin(hit: SinkHit, response: TV | null): Origin | undefined {
   if (!response) return undefined;
+  // A length or a number read off the body (`data.length`, `Number(d.n)`) carries no markup.
+  if (hit.path.some(p => p.startsWith('#'))) return undefined;
   if (hit.path[0] === '*') return firstOrigin(response);
   return lookup(response, hit.path);
 }
@@ -395,7 +397,8 @@ function frontendPath(hit: SinkHit, route: BackendRoute, origin: Origin, why: st
   };
 }
 
-const RESPONSE_SOURCE_TYPES = new Set(['http_body', 'network_input']);
+// `http_response`: response data the front-end rule (js-response-data-flows.ts) follows.
+const RESPONSE_SOURCE_TYPES = new Set(['http_body', 'network_input', 'http_response']);
 
 /**
  * Drop the per-file flows (and same-file paths) a matched route decides: their

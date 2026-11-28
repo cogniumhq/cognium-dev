@@ -20,7 +20,15 @@
  * Only helpers made of such calls are judged. A helper that delegates to a
  * library (`DOMPurify.sanitize`, `escapeHtml`, `he.encode`, …) or does
  * anything else is `unknown`, and the caller keeps its existing behaviour.
+ *
+ * Some places no HTML escape makes safe (`jsHelperCleansHtmlAt`): a URL
+ * attribute, where a `javascript:` URL needs no markup, unless the value
+ * starts with a fixed path; an event-handler or `style` attribute; an
+ * unquoted value, which a space ends; `<script>` / `<style>` content. The
+ * project-level route analysis applies the same bar (cross-service/html-context.ts).
  */
+
+import { contextAfter, pinsScheme, URL_ATTRS } from './cross-service/html-context.js';
 
 /** What a same-file helper escapes. */
 export type JsHtmlEscape = 'attribute' | 'content' | 'none' | 'unknown';
@@ -94,6 +102,23 @@ export function jsHelperHtmlEscape(code: string, name: string): JsHtmlEscape {
   if (['<', '>', '"', "'"].every((c) => covered.has(c))) return 'attribute';
   if (covered.has('<') && covered.has('>')) return 'content';
   return 'none';
+}
+
+/**
+ * Whether a call to a same-file helper judged `escape` cleans XSS where its
+ * result is written, given the text before the call on its line.
+ */
+export function jsHelperCleansHtmlAt(escape: JsHtmlEscape, textBefore: string): boolean {
+  if (escape === 'unknown') return true;
+  if (escape === 'none') return false;
+  const ctx = contextAfter(textBefore);
+  if (jsCallInHtmlAttribute(textBefore) || ctx.kind === 'attr') {
+    if (escape !== 'attribute' || ctx.kind !== 'attr' || ctx.quote === '') return false;
+    if (ctx.name.startsWith('on') || ctx.name === 'style' || ctx.name === 'srcdoc') return false;
+    // `href="/items/${esc(x)}"`: the fixed path keeps the value from naming a scheme.
+    return !URL_ATTRS.has(ctx.name) || pinsScheme(ctx.valuePrefix);
+  }
+  return ctx.kind !== 'raw' && ctx.kind !== 'comment' && ctx.kind !== 'tag';
 }
 
 /**
