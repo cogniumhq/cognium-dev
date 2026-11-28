@@ -10,7 +10,7 @@
  *
  *   - its source line carries browser or URL input (the query string, hash or
  *     path, the referrer, route parameters, a `postMessage` payload, DOM input
- *     or browser storage), and
+ *     or browser storage) or HTTP response data, and
  *   - the enclosing function does not check the URL: no call named like a URL
  *     check (`isSafeUrl(u)`, `sanitizeUrl(u)`, `validateUrl(u)`), no
  *     `.protocol` test, no `^https?:` pattern and no `startsWith('http…')`.
@@ -34,6 +34,8 @@ const BROWSER_OR_URL_SOURCES: ReadonlySet<SourceType> = new Set<SourceType>([
   'dom_input',
   'storage_input',
   'user_input',
+  // Data the app's own API returns (`res.data.link`): stored by other users.
+  'http_response',
 ]);
 
 /** A URL check in the function that renders the attribute. */

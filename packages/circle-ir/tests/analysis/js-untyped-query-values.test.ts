@@ -42,17 +42,17 @@ describe('Express query values used as strings without a type check', () => {
 });`))).toEqual(['9->9']);
   });
 
-  it('a value a string-check helper decides on', async () => {
+  it('a value a string-check helper decides on: the flow ends at the helper\'s check', async () => {
     expect(await untyped(app(`app.get('/file', (req: Request, res: Response) => {
   const { name } = req.query;
   if (!isSafe(name)) return res.status(400).send('bad');
   res.sendFile(path.join(__dirname, 'files', String(name)));
-});`))).toEqual(['9->10']);
+});`))).toEqual(['9->6']);
     expect(await untyped(app(`app.get('/file', (req: Request, res: Response) => {
   const name = req.query.name;
   if (!isSafe(name as string)) return res.status(400).send('bad');
   res.send(search(name as string));
-});`))).toEqual(['9->10']);
+});`))).toEqual(['9->6']);
     // A regex test and a startsWith in the helper, in a JavaScript file.
     expect(await untyped(`const express = require('express');
 const app = express();
@@ -63,7 +63,51 @@ app.get('/go', (req, res) => {
   if (allowed(req.query.page)) res.render(req.query.page);
   else res.status(404).end();
 });
-`, 'src/app.js')).toEqual(['7->7']);
+`, 'src/app.js')).toEqual(['7->4']);
+  });
+
+  it('class-property handlers with an underscore request parameter, and a helper below the class', async () => {
+    const code = `import { Request, Response, RequestHandler } from 'express';
+import { userService } from '../services/userService';
+
+interface QueryShape {
+  name?: string;
+}
+
+export class UserController {
+  public getUsers: RequestHandler = async (_req: Request, res: Response) => {
+    const filterQuery: string = _req.query.filter as string || '';
+    const result = await userService.findAll({ filter: filterQuery });
+    res.json(result);
+  };
+
+  public greet = async (_req: Request<{}, {}, {}, QueryShape>, res: Response) => {
+    const name = _req.query.name || "World";
+    if (!isSafe(name)) {
+      return res.status(400).send('bad name');
+    }
+    res.json({ message: \`Hello \${name}\` });
+  };
+}
+
+const blocked = ['<', '>', '..'];
+
+function isSafe(name: string): boolean {
+  return !blocked.some((b) => name.includes(b));
+}
+`;
+    expect(await untyped(code, 'src/controllers/UserController.ts')).toEqual(['10->11', '16->27']);
+  });
+
+  it('any name for the request parameter', async () => {
+    expect(await untyped(app(`app.get('/search', async (r: Request, res: Response) => {
+  const q = r.query.q as string;
+  res.json(search(q.trim()));
+});`))).toEqual(['9->10']);
+    expect(await untyped(app(`app.get('/file', (request, response) => {
+  if (!isSafe(request.query.name)) return response.status(400).end();
+  response.send(search(request.query.name));
+});`))).toEqual(['9->6']);
   });
 
   describe('negatives', () => {
@@ -98,6 +142,19 @@ app.get('/file', (req, res) => {
   res.send(q.name);
 });
 `)).toEqual([]);
+    });
+
+    it('route parameters and a typeof check under another parameter name', async () => {
+      expect(await untyped(app(`app.get('/file/:name', (_req: Request, res: Response) => {
+  const name = _req.params.name as string;
+  if (!isSafe(name)) return res.status(400).send('bad');
+  res.send(search(name));
+});`))).toEqual([]);
+      expect(await untyped(app(`app.get('/search', (_req: Request, res: Response) => {
+  const f = _req.query.filter as string;
+  if (typeof _req.query.filter !== 'string') return res.status(400).end();
+  res.json(search(f));
+});`))).toEqual([]);
     });
 
     it('route parameters, a cast that is never used, a helper without string checks', async () => {

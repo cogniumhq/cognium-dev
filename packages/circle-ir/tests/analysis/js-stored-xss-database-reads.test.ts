@@ -98,6 +98,49 @@ app.get('/b', async (req, res) => {
       .toEqual(['src/routes.js:6->src/views.js:2:xss']);
   });
 
+  it('a db() accessor imported from a module, on a Router instance after an auth check', async () => {
+    const lib = `import sqlite3 from 'sqlite3';
+import { open, Database } from 'sqlite';
+let handle: Database | undefined;
+export async function initDb(file: string): Promise<void> {
+  handle = await open({ filename: file, driver: sqlite3.Database });
+}
+export function db(): Database {
+  if (!handle) throw new Error('database not opened');
+  return handle;
+}
+`;
+    const route = `import express from 'express';
+import { db } from '../lib/db.js';
+
+export const profileRouter = express.Router();
+
+profileRouter.get('/profile', async (req, res) => {
+  if (!res.locals.user) return res.status(401).send('Unauthorized');
+  const userId = res.locals.user.id;
+  const row = await db().get('SELECT * FROM users WHERE id = ?', userId);
+  const html = \`
+    <section class="profile">
+      <h2>Hello \${row.full_name}</h2>
+      <p>\${row.address}</p>
+    </section>\`;
+  res.status(200).send(html);
+});
+
+profileRouter.get('/orders', async (req, res) => {
+  const rows = await db().all('SELECT item FROM orders WHERE user_id = ?', res.locals.user.id);
+  res.send('<ul>' + rows.map((r: { item: string }) => \`<li>\${r.item}</li>\`).join('') + '</ul>');
+});
+`;
+    const r = await analyzeProject([
+      { filePath: 'src/lib/db.ts', language: 'typescript', code: lib },
+      { filePath: 'src/routes/profile.ts', language: 'typescript', code: route },
+    ]);
+    const flows = r.files.find(f => f.file === 'src/routes/profile.ts')!.analysis.taint.flows
+      .filter(f => f.sink_type === 'xss').map(f => `${f.source_line}->${f.sink_line}:${f.source_type}`).sort();
+    expect(flows).toEqual(['19->20:db_input', '9->15:db_input']);
+  });
+
   describe('negatives', () => {
     it('a JSON response, or text sent without markup or an HTML type', async () => {
       expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  res.json(rows);"))).toEqual([]);

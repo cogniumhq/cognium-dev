@@ -32,6 +32,7 @@ import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js
 import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
+import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource } from '../js-stored-content.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
@@ -76,6 +77,8 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\blocation\.search\b/, type: 'http_param' as const },
   { pattern: /\blocation\.hash\b/, type: 'http_param' as const },
   { pattern: /\blocation\.href\b/, type: 'http_path' as const },
+  // `location.toString()` returns the same string as `location.href`.
+  { pattern: /\blocation\s*\.\s*toString\s*\(\s*\)/, type: 'http_path' as const },
   { pattern: /\bdocument\.getElementById\b/, type: 'dom_input' as const },
   { pattern: /\bdocument\.querySelector\b/, type: 'dom_input' as const },
   // Remaining DOM element-accessor siblings — a `.value` read off any of these
@@ -8208,18 +8211,31 @@ function findJsWrapperFunctionSanitizers(code: string): TaintSanitizer[] {
   }
   if (wrappers.size === 0) return sanitizers;
 
+  // A `<` in the replace pattern is not enough: the helper must escape the
+  // characters that matter where its result is written (`<` and `>` in element
+  // content, also `"` and `'` in an attribute value).
+  const escapes = new Map<string, JsHtmlEscape>();
+  for (const [name, kinds] of wrappers) {
+    if (kinds.has('xss')) escapes.set(name, jsHelperHtmlEscape(code, name));
+  }
+
   for (let i = 0; i < lines.length; i++) {
     for (const [name, kinds] of wrappers) {
       // Skip the declaration line itself.
       const declSelf = new RegExp(`\\b(?:function|const|let|var)\\s+${name}\\b`);
       if (declSelf.test(lines[i])) continue;
       const callRe = new RegExp(`\\b${name}\\s*\\(`);
-      if (!callRe.test(lines[i])) continue;
+      const call = callRe.exec(lines[i]);
+      if (!call) continue;
+      const escape = escapes.get(name);
+      const cleansHtml = escape === undefined || jsHelperCleansHtmlAt(escape, lines[i].slice(0, call.index));
+      const sanitizes = cleansHtml ? [...kinds] : [...kinds].filter(k => k !== 'xss');
+      if (sanitizes.length === 0 || (sanitizes.length === 1 && sanitizes[0] === 'external_taint_escape' && !kinds.has('log_injection'))) continue;
       sanitizers.push({
         type: 'js_wrapper_function',
         method: name,
         line: i + 1,
-        sanitizes: [...kinds],
+        sanitizes,
       });
     }
   }

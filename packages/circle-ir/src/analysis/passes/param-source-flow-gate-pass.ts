@@ -46,6 +46,7 @@ import type { InterproceduralPassResult } from './interprocedural-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import type { MethodInfo, TaintFlowInfo, TaintSource } from '../../types/index.js';
 import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-params.js';
+import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
 
 export interface ParamSourceFlowGateResult {
   /** True when the gate ran (flag unset, language in scope). */
@@ -411,11 +412,25 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
     const methods = ctx.graph.ir.types.flatMap(t => t.methods);
     const lines = ctx.code.split('\n');
     const handlerCache = new Map<MethodInfo, boolean>();
+    // Python class-based views (`MethodView`, flask-restful `Resource`, …):
+    // the HTTP-verb methods are handlers and their parameters after `self`
+    // are URL values.
+    let pyViews: ReturnType<typeof pythonClassViewTypes> | undefined;
     const isHandler = (m: MethodInfo): boolean => {
       let v = handlerCache.get(m);
-      if (v === undefined) { v = isFrameworkHandler(m, ctx.language, lines); handlerCache.set(m, v); }
+      if (v === undefined) {
+        v = isFrameworkHandler(m, ctx.language, lines);
+        if (!v && ctx.language === 'python') {
+          pyViews ??= pythonClassViewTypes(ctx.graph.ir.types, ctx.code);
+          v = isPythonClassViewMethod(m, pyViews);
+        }
+        handlerCache.set(m, v);
+      }
       return v;
     };
+    // The view object itself is not request input.
+    const fromSelf = (f: TaintFlowInfo): boolean =>
+      ctx.language === 'python' && /^(?:self|cls)$/.test(f.path[0]?.variable ?? '');
 
     // Lines that also carry a non-parameter source. Flows are deduplicated on
     // (source_line, sink_line, sink_type), so when a real source shares the
@@ -502,7 +517,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
           keep = head !== undefined && bound.has(head);
         } else {
           keep = m !== undefined && (
-          isHandler(m) ||
+          (isHandler(m) && !fromSelf(f)) ||
           fedByRealSource(f, m) ||
           isReactHtmlComponent(m, f, lines) ||
           (ctx.language === 'python' && isPythonYamlLoadParamDeser(f, lines)) ||

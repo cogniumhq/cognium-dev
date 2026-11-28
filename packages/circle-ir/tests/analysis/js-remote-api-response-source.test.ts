@@ -59,10 +59,53 @@ describe('JS/TS remote API response text as a source', () => {
       .toEqual(['src/notes.ts:10->src/store.ts:4']);
   });
 
+  it('into SQL run through a db() accessor imported from a module, on a Router instance', async () => {
+    const notes = `import express from 'express';
+import { ChatClient } from '@acme/chat-sdk';
+import { db } from '../lib/db.js';
+
+const apiKey = process.env.CHAT_KEY;
+const client = new ChatClient({ apiKey });
+
+export const notesRouter = express.Router();
+
+notesRouter.post('/summary', async (req, res) => {
+  const userId = res.locals.user.id;
+  const ts = Date.now();
+  const response = await client.chat.completions.create({
+    model: 'm',
+    messages: [{ role: 'user', content: 'Summarise my week' }],
+  });
+  const text = response.choices[0].message.content;
+  const sql = 'INSERT INTO log (user_id, ts, body) VALUES ("' + userId + '", "' + ts + '", "' + text + '")';
+  await db().exec(sql);
+  res.json({ ok: true });
+});
+`;
+    const r = await analyzeProject([
+      { filePath: 'src/routes/notes.ts', language: 'typescript', code: notes },
+      { filePath: 'src/lib/db.ts', language: 'typescript', code: "import { Database } from 'sqlite';\nlet handle: Database;\nexport function db(): Database {\n  return handle;\n}\n" },
+    ]);
+    const flows = r.files.find(f => f.file === 'src/routes/notes.ts')!.analysis.taint.flows
+      .map(f => `${f.sink_type}:${f.source_line}->${f.sink_line}`);
+    expect(flows).toEqual(['sql_injection:17->19']);
+  });
+
+  it('db().run / db().all / getDb().exec with a built string are SQL sinks', async () => {
+    for (const call of ["db().run(sql)", "db().all(sql)", "getDb().exec(sql)"]) {
+      expect(await flows(route(`  const text = r.choices[0].message.content;\n  const sql = "DELETE FROM notes WHERE body = '" + text + "'";\n  await ${call};`, "import { db, getDb } from './db';\n")))
+        .toEqual(['sql_injection:10->12']);
+    }
+  });
+
   describe('negatives', () => {
     it('the text bound as a query parameter', async () => {
       expect(await flows(route("  const text = r.choices[0].message.content;\n  db.prepare('INSERT INTO notes (body) VALUES (?)').run(text);"))).toEqual([]);
       expect(await flows(route("  const text = r.choices[0].message.content;\n  db.run('INSERT INTO notes (body) VALUES (?)', text);"))).toEqual([]);
+    });
+
+    it('the text bound as a parameter through a db() accessor', async () => {
+      expect(await flows(route("  const text = r.choices[0].message.content;\n  await db().run('INSERT INTO notes (body) VALUES (?)', text);", "import { db } from './db';\n"))).toEqual([]);
     });
 
     it('other sinks (log, redirect) and a JSON response', async () => {

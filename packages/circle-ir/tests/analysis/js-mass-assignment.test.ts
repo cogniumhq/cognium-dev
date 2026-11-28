@@ -1,0 +1,182 @@
+/**
+ * Mass assignment (CWE-915) through an ORM write in JS/TS.
+ *
+ * The whole request body (or a local bound to it whole) given to an ORM write
+ * is reported from the body read to the write. Explicit fields, `pick`, and a
+ * parse result are not. Through a service in another file, the cross-file
+ * path is kept only when the caller hands the write's parameter the whole body.
+ */
+
+import { describe, it, expect, beforeAll } from 'vitest';
+import { initAnalyzer, analyze, analyzeProject } from '../../src/analyzer.js';
+
+type Flow = { source_line: number; sink_line: number; sink_type: string; source_file?: string };
+const mass = (r: { taint: { flows?: Flow[] } }): Array<[number, number]> =>
+  (r.taint.flows ?? []).filter((f) => f.sink_type === 'mass_assignment')
+    .map((f): [number, number] => [f.source_line, f.sink_line]).sort((a, b) => a[1] - b[1]);
+
+describe('JS/TS mass assignment', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  it('drizzle, Sequelize, TypeORM, Mongoose and Prisma writes of the whole body', async () => {
+    const code = [
+      "import express from 'express';",                                              // 1
+      "import { eq } from 'drizzle-orm';",                                            // 2
+      "import { db } from './db';",                                                   // 3
+      "import { usersTable } from './schema';",                                       // 4
+      "import { User, Post } from './models';",                                       // 5
+      "import { prisma } from './prisma';",                                           // 6
+      'const router = express.Router();',                                             // 7
+      "router.put('/users/:id', async (req, res) => {",                               // 8
+      '  const obj = req.body;',                                                      // 9
+      '  await db.update(usersTable).set(obj).where(eq(usersTable.id, Number(req.params.id)));', // 10
+      '});',                                                                          // 11
+      "router.post('/users', async (req, res) => {",                                  // 12
+      '  res.json(await User.create(req.body));',                                     // 13
+      '});',                                                                          // 14
+      "router.patch('/users/:id', async (req, res) => {",                             // 15
+      '  await User.update(req.body, { where: { id: req.params.id } });',             // 16
+      '});',                                                                          // 17
+      "router.post('/posts', async (req, res) => {",                                  // 18
+      '  const post = new Post(req.body);',                                           // 19
+      '  await post.save();',                                                         // 20
+      '});',                                                                          // 21
+      "router.put('/posts/:id', async (req, res) => {",                               // 22
+      '  await Post.findByIdAndUpdate(req.params.id, { $set: req.body });',           // 23
+      '});',                                                                          // 24
+      "router.put('/me', async (req, res) => {",                                      // 25
+      '  const { id, ...rest } = req.body;',                                          // 26
+      '  await prisma.user.update({ where: { id }, data: rest });',                   // 27
+      '});',                                                                          // 28
+      "router.put('/u/:id', async (req, res) => {",                                   // 29
+      '  const user = await User.findByPk(req.params.id);',                           // 30
+      '  await user.update(req.body);',                                               // 31
+      '});',                                                                          // 32
+      "router.post('/orders', async (req, res) => {",                                 // 33
+      '  await this.orderRepository.save(req.body);',                                 // 34
+      '});',                                                                          // 35
+    ].join('\n');
+    const r = await analyze(code, 'routes.ts', 'typescript');
+    expect(mass(r)).toEqual([[9, 10], [13, 13], [16, 16], [19, 19], [23, 23], [26, 27], [31, 31], [34, 34]]);
+    expect(r.taint.sinks.filter((s) => s.type === 'mass_assignment').map((s) => s.cwe)).toContain('CWE-915');
+  });
+
+  it('a zod safeParse that only checks the body does not guard saving the body', async () => {
+    const code = [
+      "import { z } from 'zod';",
+      "import { db } from './db';",
+      "import { usersTable } from './schema';",
+      'const UserSchema = z.object({ name: z.string() });',
+      "app.put('/users/:id', async (req, res) => {",
+      '  const user: User = req.body;',
+      '  const result = UserSchema.safeParse(user);',
+      '  if (!result.success) return res.status(400).end();',
+      '  await db.update(usersTable).set(user);',
+      '});',
+    ].join('\n');
+    expect(mass(await analyze(code, 'check.ts', 'typescript'))).toEqual([[6, 9]]);
+  });
+
+  it('Object.assign of the body is kept; Object.assign of explicit fields is not', async () => {
+    const code = [
+      "const { User } = require('./models');",
+      "app.put('/users/:id', async (req, res) => {",
+      '  const user = await User.findByPk(req.params.id);',
+      '  Object.assign(user, req.body);',
+      '  await user.save();',
+      '});',
+      "app.put('/u2/:id', async (req, res) => {",
+      '  const user = await User.findByPk(req.params.id);',
+      '  const body = req.body;',
+      '  Object.assign(user, { name: body.name });',
+      '  await user.save();',
+      '});',
+    ].join('\n');
+    expect(mass(await analyze(code, 'assign.js', 'javascript'))).toEqual([[4, 4]]);
+  });
+
+  it('no flow: explicit fields, pick, a parse result, a changed local, a non-model class', async () => {
+    const code = [
+      "import pick from 'lodash/pick';",
+      "import { z } from 'zod';",
+      "import { db } from './db';",
+      "import { usersTable } from './schema';",
+      "import { User } from './models';",
+      "import { Mailer } from './mail';",
+      'const Strict = z.object({ name: z.string() }).strict();',
+      "app.put('/a/:id', async (req, res) => {",
+      '  const body = req.body;',
+      '  await db.update(usersTable).set({ name: body.name, email: body.email });',
+      '});',
+      "app.post('/b', async (req, res) => {",
+      "  await User.create(pick(req.body, ['name', 'email']));",
+      '});',
+      "app.patch('/c/:id', async (req, res) => {",
+      '  const parsed = Strict.parse(req.body);',
+      '  await User.update(parsed, { where: { id: req.params.id } });',
+      '});',
+      "app.put('/d/:id', async (req, res) => {",
+      '  const data = req.body;',
+      '  delete data.role;',
+      '  await User.update(data, { where: { id: req.params.id } });',
+      '});',
+      "app.post('/e', async (req, res) => {",
+      '  const settings = new Map();',
+      '  settings.set(req.body);',
+      '  await Mailer.create(req.body);',
+      '  const hash = crypto.createHash("sha256").update(req.body);',
+      '});',
+    ].join('\n');
+    expect(mass(await analyze(code, 'safe.ts', 'typescript'))).toEqual([]);
+  });
+
+  it('through a service in another file: whole body kept, explicit fields and parse results dropped', async () => {
+    const routes = [
+      "import { Router } from 'express';",                                   // 1
+      "import { z } from 'zod';",                                            // 2
+      "import { userService } from '../services/userService';",              // 3
+      "import type { User } from '../db/schema';",                           // 4
+      'const router = Router();',                                            // 5
+      'const UserSchema = z.object({ name: z.string() });',                  // 6
+      "router.put('/users/:id', async (req, res) => {",                      // 7
+      '  const user: User = req.body;',                                      // 8
+      '  const check = UserSchema.safeParse(user);',                         // 9
+      '  if (!check.success) return res.status(400).end();',                 // 10
+      '  await userService.saveUser(Number(req.params.id), user);',          // 11
+      '});',                                                                 // 12
+      "router.patch('/users/:id/name', async (req, res) => {",               // 13
+      '  const body = req.body;',                                            // 14
+      '  await userService.saveUser(Number(req.params.id), { name: body.name });', // 15
+      '});',                                                                 // 16
+      "router.post('/users/:id/profile', async (req, res) => {",             // 17
+      '  const parsed = UserSchema.strict().parse(req.body);',               // 18
+      '  await userService.saveUser(Number(req.params.id), parsed);',        // 19
+      '});',                                                                 // 20
+      'export default router;',                                              // 21
+    ].join('\n');
+    const service = [
+      "import { eq } from 'drizzle-orm';",
+      "import { db } from '../db';",
+      "import { usersTable, User } from '../db/schema';",
+      'export class UserService {',
+      '  async saveUser(id: number, user: Partial<User>) {',
+      '    await db.update(usersTable).set(user).where(eq(usersTable.id, id));',
+      '  }',
+      '}',
+      'export const userService = new UserService();',
+    ].join('\n');
+    const res = await analyzeProject([
+      { code: routes, filePath: '/app/src/routes/users.ts', language: 'typescript' },
+      { code: service, filePath: '/app/src/services/userService.ts', language: 'typescript' },
+    ]);
+    const paths = res.taint_paths.filter((p) => p.sink.type === 'mass_assignment');
+    expect(paths.map((p) => [p.source.file, p.source.line, p.sink.file, p.sink.line])).toEqual([
+      ['/app/src/routes/users.ts', 8, '/app/src/services/userService.ts', 6],
+    ]);
+    const svc = res.files.find((f) => f.file.endsWith('userService.ts'))!;
+    expect((svc.analysis.taint.flows ?? []).filter((f) => f.sink_type === 'mass_assignment')
+      .map((f) => [f.source_file, f.source_line, f.sink_line])).toEqual([['/app/src/routes/users.ts', 8, 6]]);
+  });
+});

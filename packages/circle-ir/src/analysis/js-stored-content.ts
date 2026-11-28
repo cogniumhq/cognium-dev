@@ -173,38 +173,88 @@ function callbackParams(text: string): string | undefined {
  * Returns a short description of the read, or undefined.
  */
 function databaseRead(code: string, masked: string, at: number, knexBound: boolean): string | undefined {
-  const head = new RegExp(String.raw`^\s*(?:await\s+)?(${IDENT}(?:\s*\.\s*${IDENT})*)\s*\(`).exec(masked.slice(at));
-  if (!head) return undefined;
-  const chain = head[1]!.replace(/\s+/g, '');
-  const open = at + head[0].length - 1;
-  const close = closing(masked, open);
-  if (close < 0) return undefined;
-  const method = chain.slice(chain.lastIndexOf('.') + 1);
-  const args = callArgs(code, masked, open, close);
-  const after = masked.slice(close + 1);
-
-  // `db.prepare('SELECT …').get(…)`
-  if (method === 'prepare' && chain.includes('.')) {
-    const next = new RegExp(String.raw`^\s*\.\s*(${IDENT})\s*\(`).exec(after);
-    const sql = sqlTextOf(args[0] ?? '', code, at);
-    if (next && STATEMENT_READ_METHODS.has(next[1]!) && sql !== undefined && isSelectText(sql) && !isAggregateOnly(sql)) {
-      return `${chain}(…).${next[1]}(…)`;
+  const segs = readChain(masked, at);
+  if (segs.length === 0) return undefined;
+  const text = (upTo: number): string => segs.slice(0, upTo + 1).map(x => x.name + (x.open >= 0 ? '(…)' : '')).join('.');
+  const selects = (s: ChainSegment): boolean => {
+    const sql = sqlTextOf(callArgs(code, masked, s.open, s.close)[0] ?? '', code, at);
+    return sql !== undefined && isSelectText(sql) && !isAggregateOnly(sql);
+  };
+  // A method of a receiver (`db.get(…)`, `db().all(…)`, `this.pool.query(…)`).
+  for (let k = 1; k < segs.length; k++) {
+    const seg = segs[k]!;
+    if (seg.open < 0) continue;
+    // `db.prepare('SELECT …').get(…)`
+    if (seg.name === 'prepare') {
+      const next = segs[k + 1];
+      return next && next.open >= 0 && STATEMENT_READ_METHODS.has(next.name) && selects(seg) ? text(k + 1) : undefined;
     }
-    return undefined;
-  }
-  // `db.get('SELECT …', …)`, `pool.query('SELECT …')`, `conn.execute(sql)`.
-  if (chain.includes('.') && SQL_READ_METHODS.has(method)) {
-    const sql = sqlTextOf(args[0] ?? '', code, at);
-    if (sql !== undefined && isSelectText(sql) && !isAggregateOnly(sql)) return `${chain}(…)`;
+    // `db.get('SELECT …', …)`, `pool.query('SELECT …')`, `conn.execute(sql)`.
+    // (`first()` without SQL text is a knex chain, decided below.)
+    if (SQL_READ_METHODS.has(seg.name) && selects(seg)) return text(k);
   }
   // knex: `knex('t').where(…).first()` / `db('t').select('name')`.
-  if (knexBound && !chain.includes('.') && /^\s*['"`][\w.]+['"`]\s*$/.test(args[0] ?? '')) {
-    const rest = /^(?:\s*\.\s*[A-Za-z_$][\w$]*\s*\([^;]*?\))+/.exec(after)?.[0] ?? '';
-    if (/\.\s*(?:first|select|where|pluck)\s*\(/.test(rest) && !/\.\s*(?:insert|update|del|delete|count|sum|avg|increment|decrement)\s*\(/.test(rest)) {
-      return `${chain}(…)${/\.\s*first\s*\(/.test(rest) ? '.first()' : ''}`;
+  const head = segs[0]!;
+  if (knexBound && head.open >= 0 && /^\s*['"`][\w.]+['"`]\s*$/.test(callArgs(code, masked, head.open, head.close)[0] ?? '')) {
+    const calls = segs.slice(1).filter(x => x.open >= 0).map(x => x.name);
+    if (calls.some(n => KNEX_READS.has(n)) && !calls.some(n => KNEX_WRITES.has(n))) {
+      return `${head.name}(…)${calls.includes('first') ? '.first()' : ''}`;
     }
   }
   return undefined;
+}
+
+const KNEX_READS = new Set(['first', 'select', 'where', 'pluck']);
+const KNEX_WRITES = new Set(['insert', 'update', 'del', 'delete', 'count', 'sum', 'avg', 'increment', 'decrement']);
+
+/** One link of a member / call chain; `open` / `close` are the call's parentheses, -1 when not called. */
+interface ChainSegment {
+  name: string;
+  open: number;
+  close: number;
+}
+
+/**
+ * The member / call chain starting at `at` in literal-masked text, after an
+ * optional `await`: `await db().prepare(sql).get(id)` → `db()`, `prepare(…)`,
+ * `get(…)`.
+ */
+function readChain(masked: string, at: number): ChainSegment[] {
+  let i = at;
+  const skipSpace = (): void => { while (i < masked.length && /\s/.test(masked[i]!)) i++; };
+  const ident = (): string | undefined => {
+    const from = i;
+    while (i < masked.length && /[\w$]/.test(masked[i]!)) i++;
+    const id = masked.slice(from, i);
+    return id !== '' && !/^\d/.test(id) ? id : undefined;
+  };
+  skipSpace();
+  if (masked.startsWith('await', i) && /\s/.test(masked[i + 5] ?? '')) { i += 5; skipSpace(); }
+  const segs: ChainSegment[] = [];
+  const first = ident();
+  if (!first) return segs;
+  segs.push({ name: first, open: -1, close: -1 });
+  for (;;) {
+    const save = i;
+    skipSpace();
+    const last = segs[segs.length - 1]!;
+    if (masked[i] === '(' && last.open < 0) {
+      const end = closing(masked, i);
+      if (end < 0) { i = save; break; }
+      last.open = i;
+      last.close = end;
+      i = end + 1;
+      continue;
+    }
+    if (masked[i] === '?' && masked[i + 1] === '.') i += 2;
+    else if (masked[i] === '.') i += 1;
+    else { i = save; break; }
+    skipSpace();
+    const id = ident();
+    if (!id) { i = save; break; }
+    segs.push({ name: id, open: -1, close: -1 });
+  }
+  return segs;
 }
 
 /** Does the file import knex (ES or CommonJS)? Its default binding builds queries. */
@@ -235,12 +285,9 @@ export function findJsDatabaseReadSources(code: string, language: string, types:
     for (const name of boundNames(target)) found.push({ name, line, detail: read });
   }
 
-  // sqlite3 / mysql callbacks: `db.get('SELECT …', [id], (err, row) => …)`.
-  const cbRe = new RegExp(String.raw`(?<![\w$])(${IDENT}(?:\s*\.\s*${IDENT})+)\s*\(`, 'g');
-  for (const m of masked.matchAll(cbRe)) {
-    const chain = m[1]!.replace(/\s+/g, '');
-    const method = chain.slice(chain.lastIndexOf('.') + 1);
-    if (!SQL_READ_METHODS.has(method)) continue;
+  // sqlite3 / mysql callbacks: `db.get('SELECT …', [id], (err, row) => …)`, also on `db().get(…)`.
+  for (const m of masked.matchAll(/\.\s*(get|all|each|query|execute)\s*\(/g)) {
+    const method = m[1]!;
     const open = m.index! + m[0].length - 1;
     const close = closing(masked, open);
     if (close < 0) continue;
@@ -254,7 +301,7 @@ export function findJsDatabaseReadSources(code: string, language: string, types:
     const second = (cut >= 0 ? rawSecond!.slice(0, cut) : rawSecond)?.trim();
     if (!second || !new RegExp(`^${IDENT}$`).test(second)) continue;
     const lastAt = code.lastIndexOf(last, close);
-    found.push({ name: second, line: lineOf(starts, lastAt >= 0 ? lastAt : m.index!), detail: `${chain}(…) callback` });
+    found.push({ name: second, line: lineOf(starts, lastAt >= 0 ? lastAt : m.index!), detail: `${method}(…) callback` });
   }
 
   return toSources(found, types, 'db_input', LOCATION_DB);

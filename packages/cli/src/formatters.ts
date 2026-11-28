@@ -365,6 +365,7 @@ export const SINK_SEVERITY: Record<SinkType, string> = {
   format_string: 'high',
   crlf: 'medium',
   mass_assignment: 'high',
+  idor: 'medium',
   prompt_injection: 'high',
   insecure_storage: 'medium',
   prototype_pollution: 'high',
@@ -400,6 +401,7 @@ export const SINK_CWE: Record<SinkType, string> = {
   format_string: 'CWE-134',
   crlf: 'CWE-113',
   mass_assignment: 'CWE-915',
+  idor: 'CWE-639',
   prompt_injection: 'CWE-1427',
   insecure_storage: 'CWE-922',
   prototype_pollution: 'CWE-1321',
@@ -485,6 +487,10 @@ const VULNERABILITY_HELP: Record<string, { description: string; fix: string }> =
   trust_boundary: {
     description: 'Data crosses trust boundary without validation',
     fix: 'Validate and sanitize data when crossing trust boundaries'
+  },
+  idor: {
+    description: 'A record named by a URL parameter is deleted or changed without checking that the user may act on it',
+    fix: 'Scope the query to the current user or compare the record owner and return 403; or require a role or permission for the route'
   },
   cache_poisoning: {
     description: 'Untrusted data is stored in a shared in-memory cache keyed by attacker-influenced input',
