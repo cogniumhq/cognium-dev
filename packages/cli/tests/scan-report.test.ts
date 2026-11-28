@@ -211,3 +211,43 @@ describe('a request value used as the source of a Go template', () => {
     expect(vulns.map((v: { type: string; cwe: string; line: number }) => [v.type, v.cwe, v.line])).toEqual([['template_injection', 'CWE-1336', 10]]);
   }, 30_000);
 });
+
+// ─── Pass findings that follow the value themselves ─────────────────────────
+
+describe('a pass finding with its own trace (prototype pollution from the query string)', () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = project('proto-lazy-trace', {
+      'prefs.js': [
+        'export function loadFlags() {',
+        '  const q = new URLSearchParams(window.location.search);',
+        "  const group = q.get('group') || 'main';",
+        '  const flags = { main: {}, side: {} };',
+        '  const slot = flags[group] || (flags[group] = {});',
+        "  slot.enabled = q.get('val') || '';",
+        '  return flags;',
+        '}',
+        '',
+      ].join('\n'),
+    });
+  });
+
+  test('JSON: the finding carries its source and steps', async () => {
+    const { stdout } = await run(dir, 'scan', '.', '-f', 'json', '-q', '--category', 'security');
+    const doc = JSON.parse(stdout);
+    const [v] = doc.results[0].vulnerabilities.filter((x: { type: string }) => x.type === 'prototype-pollution');
+    expect(v.line).toBe(6);
+    expect(v.source.file.endsWith('prefs.js')).toBe(true);
+    expect(v.source.line).toBe(2);
+    expect(v.steps.map((s: { line: number }) => s.line)).toEqual([3, 5]);
+    expect(typeof v.steps[0].note).toBe('string');
+  }, 30_000);
+
+  test('SARIF: valid, and the code flow runs source → steps → finding', async () => {
+    const { stdout } = await run(dir, 'scan', '.', '-f', 'sarif', '-q', '--category', 'security');
+    const doc = JSON.parse(stdout);
+    expect(schemaErrors(doc)).toEqual([]);
+    const result = doc.runs[0].results.find((r: { ruleId: string }) => r.ruleId === 'prototype-pollution');
+    expect(steps(result)).toEqual(['prefs.js:2', 'prefs.js:3', 'prefs.js:5', 'prefs.js:6']);
+  }, 30_000);
+});

@@ -51,11 +51,11 @@ export function inline() {
   settings[q.get('s')][q.get('k')] = 1; // FLAG
 }
 
-// Recursive merge called with browser input.
+// Recursive merge called with browser input: the call is the finding.
 function merge(target, source) {
   for (const key in source) {
     if (typeof source[key] === 'object' && source[key] !== null) {
-      if (!target[key]) target[key] = {}; // FLAG
+      if (!target[key]) target[key] = {};
       merge(target[key], source[key]);
     } else {
       target[key] = source[key];
@@ -64,7 +64,7 @@ function merge(target, source) {
   return target;
 }
 const defaults = { theme: { color: 'blue' } };
-merge(defaults, JSON.parse(new URLSearchParams(location.search).get('opts')));
+merge(defaults, JSON.parse(new URLSearchParams(location.search).get('opts'))); // FLAG
 
 // Top-level module code.
 const top = new URLSearchParams(location.search);

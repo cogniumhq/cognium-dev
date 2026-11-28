@@ -66,7 +66,7 @@ describe('prototype-pollution: browser input', () => {
     expect(h).toMatchObject({ line: 3, shape: 'browser-keys', target: 'store', key: 'a, b' });
   });
 
-  it('a recursive merge says where it is handed browser input', () => {
+  it('a recursive merge handed browser input is reported at the call', () => {
     const code = [
       'function deepMerge(dst, src) {',
       '  for (const [k, v] of Object.entries(src)) {',
@@ -79,7 +79,9 @@ describe('prototype-pollution: browser input', () => {
       '}',
     ].join('\n');
     const [h] = detectPrototypePollution(code);
-    expect(h).toMatchObject({ line: 3, shape: 'recursive-merge', inputLine: 8 });
+    // The call is the finding; the write that recurses is a step.
+    expect(h).toMatchObject({ line: 8, shape: 'recursive-merge', inputLine: 8, writeLine: 3, input: 'browser', sourceLine: 7 });
+    expect(h.steps).toEqual([{ line: 3, note: expect.stringContaining('`deepMerge` writes each key') }]);
   });
 
   it('a recursive merge with no untrusted caller stays medium', async () => {
