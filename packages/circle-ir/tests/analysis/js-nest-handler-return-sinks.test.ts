@@ -122,7 +122,7 @@ describe('NestJS handler return values', () => {
   }
 
   @Get('num')
-  b(@Query('n') n: number) {
+  b(@Query('n', ParseIntPipe) n: number) {
     return \`<i>\${n}</i>\`;
   }
 
@@ -155,6 +155,62 @@ describe('NestJS handler return values', () => {
     return execSync('ls ' + dir).toString();
   }
 `, 'xss')).toEqual([]);
+    });
+
+    it('NEGATIVE: Nest conversion pipes on a parameter (bare, constructed, with other arguments)', async () => {
+      expect(await flowsOf(`  @Get(':id')
+  a(@Param('id', ParseIntPipe) id: number) {
+    return \`<i>\${id}</i>\`;
+  }
+
+  @Get('u/:id')
+  b(@Param('id', new ParseUUIDPipe({ version: '4' })) id: string) {
+    return \`<i>\${id}</i>\`;
+  }
+
+  @Get('f')
+  c(@Query('on', ParseBoolPipe) on: boolean, @Query('x', new ParseFloatPipe()) x: number) {
+    return \`<i>\${on}\${x}</i>\`;
+  }
+`, 'xss')).toEqual([]);
+    });
+
+    it('a parameter declared number without a pipe is the request string (no transform)', async () => {
+      expect(await flowsOf(`  @Get('num')
+  b(@Query('n') n: number) {
+    return \`<i>\${n}</i>\`;
+  }
+`, 'xss')).toEqual([[7, 8]]);
+    });
+
+    it('NEGATIVE: a number parameter under a transforming ValidationPipe on the handler', async () => {
+      expect(await flowsOf(`  @Get('num')
+  @UsePipes(new ValidationPipe({ transform: true }))
+  b(@Query('n') n: number) {
+    return \`<i>\${n}</i>\`;
+  }
+`, 'xss')).toEqual([]);
+    });
+
+    it('NEGATIVE: a method after a one-line route method written without a semicolon is not a route', async () => {
+      expect(await flowsOf(`  @Get('ping')
+  ping() { return 'pong' }
+
+  wrap(@Query('q') q: string) {
+    return \`<b>\${q}</b>\`
+  }
+`, 'xss')).toEqual([]);
+      // The decorator of the route still counts, also when its arguments wrap.
+      expect(await flowsOf(`  @Get('ping')
+  ping() { return 'pong' }
+
+  @Get(
+    'b',
+  )
+  b(@Query('q') q: string) {
+    return \`<b>\${q}</b>\`
+  }
+`, 'xss')).toEqual([[12, 13]]);
     });
 
     it('NEGATIVE: a method without an HTTP decorator, and a class without @Controller', async () => {
