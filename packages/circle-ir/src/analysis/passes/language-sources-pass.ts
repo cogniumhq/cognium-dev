@@ -32,6 +32,8 @@ import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js
 import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
+import { findH3EventHandlerSources } from '../js-h3-sources.js';
+import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 
 // ---------------------------------------------------------------------------
@@ -93,6 +95,14 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\bdocument\.URL\b/, type: 'http_path' as const },
   { pattern: /\bdocument\.documentURI\b/, type: 'http_path' as const },
   { pattern: /\blocation\.pathname\b/, type: 'http_path' as const },
+  // Vue Router: the current route's query string and path parameters, read as
+  // `this.$route.query` / `$route.params` (Options API and templates) or
+  // `useRoute().query` (Composition API; a `route = useRoute()` binding is a
+  // source through `useRoute` itself).
+  { pattern: /\$route\s*\.\s*(?:query|hash|fullPath)\b/, type: 'http_param' as const },
+  { pattern: /\$route\s*\.\s*params\b/, type: 'http_path' as const },
+  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*(?:query|hash|fullPath)\b/, type: 'http_param' as const },
+  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*params\b/, type: 'http_path' as const },
   // DOM propagation globals - deprecated/obscure but still exploitable as taint conduits.
   // Writing attacker-controlled data here and reading it back preserves taint (DOMPropagation pattern).
   { pattern: /\bwindow\.status\b/, type: 'dom_input' as const },
@@ -134,6 +144,10 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\broute\.snapshot\.queryParams\b/, type: 'http_param' as const },
   { pattern: /\broute\.paramMap\b/, type: 'http_path' as const },
   { pattern: /\broute\.queryParamMap\b/, type: 'http_param' as const },
+  // Angular snapshot maps: `route.snapshot.queryParamMap.get('q')`,
+  // `route.snapshot.paramMap.get('id')`, `route.snapshot.fragment`.
+  { pattern: /\broute\.snapshot\.(?:queryParamMap|fragment)\b/, type: 'http_param' as const },
+  { pattern: /\broute\.snapshot\.paramMap\b/, type: 'http_path' as const },
 ];
 
 const PYTHON_TAINTED_PATTERNS = [
@@ -370,6 +384,27 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     }
 
     const jsTaintedVars = buildJavaScriptTaintedVars(code, language);
+
+    // -- JS/TS: a NestJS controller handler's returned string is the response
+    // body (text/html); a `@Redirect()` handler's returned `url` is followed.
+    // TaintPropagationPass links each synthesised sink to its source. The
+    // carriers join the forward-taint map so the XSS line filter keeps them.
+    if (language === 'javascript' || language === 'typescript') {
+      const tm = ctx.getResult<TaintMatcherResult>('taint-matcher');
+      for (const r of findJsNestReturnSinks(code, language, types, [...tm.sources, ...additionalSources])) {
+        additionalSinks.push({
+          type: r.type,
+          cwe: r.type === 'xss' ? 'CWE-79' : 'CWE-601',
+          line: r.sinkLine,
+          location: r.type === 'xss'
+            ? `NestJS handler returns a string with request input at line ${r.sinkLine}`
+            : `NestJS @Redirect handler returns a url with request input at line ${r.sinkLine}`,
+          confidence: 0.9,
+        });
+        for (const c of r.carriers) if (!jsTaintedVars.has(c)) jsTaintedVars.set(c, r.sourceLine);
+      }
+    }
+
     const jsSubscribeInterproceduralVars = javascriptSubscribeInterproceduralTaintVars(
       code,
       language,
@@ -2845,6 +2880,7 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string): 
   sources.push(...findExpressDestructuredRequestSources(sourceCode));
   if (language === 'javascript' || language === 'typescript') {
     sources.push(...findGraphqlResolverArgSources(sourceCode));
+    sources.push(...findH3EventHandlerSources(sourceCode, language));
   }
 
   return sources;
