@@ -1,7 +1,7 @@
 {
   "name": "cognium-dev",
   "version": "4.24.0",
-  "description": "Static Application Security Testing CLI for detecting security vulnerabilities via taint tracking",
+  "description": "The open-source checking engine behind Cognium Autonomous Loop: deterministic static analysis (SAST) with taint tracking, quality passes and SARIF 2.1.0 output",
   "bin": {
     "cognium-dev": "dist/cli.js"
   },
@@ -30,7 +30,9 @@
     "devops",
     "devsecops",
     "cwe",
-    "owasp"
+    "owasp",
+    "cognium",
+    "sarif"
   ],
   "author": {
     "name": "Cognium Labs",

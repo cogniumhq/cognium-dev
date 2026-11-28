@@ -1,16 +1,25 @@
 # cognium-dev
 
-**Static Application Security Testing (SAST) platform for detecting security vulnerabilities through taint analysis.**
+**The open-source checking engine behind [Cognium Autonomous Loop](https://cognium.net).**
+
+Deterministic static analysis (SAST) with taint analysis, quality passes and metrics, and SARIF 2.1.0 output, for 8 languages. It runs on your machine, with no network access and no account.
 
 [![npm version](https://img.shields.io/npm/v/cognium-dev.svg)](https://www.npmjs.com/package/cognium-dev)
 [![npm version](https://img.shields.io/npm/v/circle-ir.svg)](https://www.npmjs.com/package/circle-ir)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+```bash
+npm install -g cognium-dev
+cognium-dev scan ./src
+```
+
+Cognium Autonomous Loop is in early access: [join the waitlist at cognium.net](https://cognium.net/#waitlist). The open-source checking engine runs today.
+
 ---
 
 ## Overview
 
-cognium-dev is a high-performance SAST tool that detects security vulnerabilities across 7 programming languages using deterministic taint analysis. It provides:
+cognium-dev checks source code in 8 languages (Java, JavaScript/TypeScript, Python, Go, Rust, Bash, HTML, and C# in preview) with deterministic taint analysis. It provides:
 
 - **Security passes** — SQL injection, XSS, command injection, path traversal, SSRF, and more
 - **Quality passes** — Null dereference, resource leaks, dead code, N+1 queries
@@ -19,9 +28,16 @@ cognium-dev is a high-performance SAST tool that detects security vulnerabilitie
 
 Full inventory of passes and metrics: [`packages/circle-ir/docs/PASSES.md`](./packages/circle-ir/docs/PASSES.md).
 
+### Limits
+
+- It is static analysis. It reads source code and does not run it, so it cannot see runtime configuration, deployed infrastructure, or flaws in business logic and authorization that leave no source-to-sink path.
+- It does not look up your dependencies against vulnerability databases.
+- C#/.NET is in preview. Vue single-file components are read through the HTML and JavaScript/TypeScript pipelines.
+- Known issues and accepted limitations: [`docs/KNOWN_ISSUES.md`](./docs/KNOWN_ISSUES.md).
+
 ### Benchmark Results
 
-cognium-dev **4.12.0**:
+These are **product-mode** results: the published CLI, run on the whole benchmark the way a user runs it, with nothing given to the engine in advance. cognium-dev **4.12.0**:
 
 | Benchmark | Language | TPR | FPR |
 |-----------|----------|-----|-----|
@@ -31,6 +47,10 @@ cognium-dev **4.12.0**:
 | CWE-Bench-Java: 120 real CVEs, finding inside the fix method | Java | **32.5%** (39/120) | n/a |
 
 Measured with the published CLI (`cognium-dev scan <dir> --format json --category security -l java`). Each rule and the command to reproduce it are in [`bench/README.md`](./bench/README.md#sast-accuracy-benchsast). Juliet runs with the `require-entry-path` gate disabled, because the suite reaches `bad()` only through reflection; `bench/README.md` explains why.
+
+[cogniumhq/sast-benchmarks](https://github.com/cogniumhq/sast-benchmarks) scores the **default configuration** (all categories) of later versions, so its figures differ: for example OWASP BenchmarkJava on 4.17.0 is 92.7% TPR, 19.7% FPR. Each figure there names its engine version, configuration and run.
+
+**Not the same as the figure on cognium.net.** cognium.net shows 107 of 120 on CWE-Bench-Java. That is **research mode**: the run is given the fixed file and the weakness class for each CVE, so it measures locating a known weakness, not finding one. It is not what this CLI does, and it is not comparable with the 39 of 120 above. How each mode works: [cognium.net/how-it-works](https://cognium.net/how-it-works/).
 
 Not yet re-measured on 4.12.0:
 
@@ -127,7 +147,7 @@ their own repository, [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cogni
 | Package | Description | Distribution |
 |---------|-------------|--------------|
 | [`@cognium/mcp-server`](https://github.com/cogniumhq/cognium-mcp/tree/main/packages/mcp-server) | MCP server (Cursor, Claude Desktop, Claude Code) | [![npm](https://img.shields.io/npm/v/@cognium/mcp-server.svg)](https://www.npmjs.com/package/@cognium/mcp-server) |
-| [Cursor / Claude plugin](https://github.com/cogniumhq/cognium-mcp/tree/main/plugins/cognium-dev) | Cognium SAST plugin (skills, rules, commands, agent + MCP) | Cursor and Claude Code marketplaces, from that repository |
+| [Cursor / Claude plugin](https://github.com/cogniumhq/cognium-mcp/tree/main/plugins/cognium-dev) | cognium-dev plugin (skills, rules, commands, agent + MCP) | Cursor and Claude Code marketplaces, from that repository |
 
 ---
 
@@ -228,7 +248,7 @@ console.log(project.taint_paths);
 - [CLI Documentation](./packages/cli/README.md)
 - [Library Documentation](./packages/circle-ir/README.md)
 - [MCP server](https://github.com/cogniumhq/cognium-mcp/tree/main/packages/mcp-server) (in cogniumhq/cognium-mcp)
-- [Cognium SAST plugin](https://github.com/cogniumhq/cognium-mcp/tree/main/plugins/cognium-dev) (in cogniumhq/cognium-mcp)
+- [cognium-dev plugin](https://github.com/cogniumhq/cognium-mcp/tree/main/plugins/cognium-dev) (in cogniumhq/cognium-mcp)
 - [Analysis Passes](./packages/circle-ir/docs/PASSES.md)
 - [Circle-IR Specification](./packages/circle-ir/docs/SPEC.md)
 - [Architecture](./packages/circle-ir/docs/ARCHITECTURE.md)
@@ -255,4 +275,4 @@ npm run typecheck
 
 ## License
 
-MIT © [Cognium Labs](https://cognium.dev)
+MIT © [Cognium Labs](https://cognium.net) · Humans decide. Cognium Autonomous Loop modernizes.
