@@ -176,7 +176,7 @@ export interface JsStoredContentIndex {
   readonly root: SyntaxNode;
   readonly code: string;
   readonly lines: readonly string[];
-  /** Declarators, assignments and `for … of` loops, in source order. */
+  /** Declarators, assignments and `for … of` statements, in source order. */
   readonly bindings: readonly SyntaxNode[];
   readonly calls: readonly SyntaxNode[];
   readonly members: readonly SyntaxNode[];
@@ -735,7 +735,7 @@ const CLEAN_OPERATORS = new Set(['==', '===', '!=', '!==', '<', '>', '<=', '>=',
  */
 /** The binding sites of one function and the identifiers each reads (built once per function). */
 interface ScopeSites {
-  /** Declarators, assignments, `for … of` loops, and calls that hand elements to a callback (`rows.map(r => …)`). */
+  /** Declarators, assignments, `for … of` statements, and calls that hand elements to a callback (`rows.map(r => …)`). */
   all: SyntaxNode[];
   /** Identifier → indexes into `all` of the sites whose value (or receiver) reads it. */
   reads: Map<string, number[]>;
