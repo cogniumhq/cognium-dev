@@ -289,6 +289,15 @@ export const RULE_DEFINITIONS: Record<SinkType, RuleInfo> = {
     severityLevel: 'high',
     cwe: 'CWE-915',
   },
+  idor: {
+    name: 'Insecure Direct Object Reference',
+    shortDescription: 'A record named by a URL parameter is changed without an ownership check',
+    fullDescription: 'A route takes a record id from its path, loads the record by that id alone and deletes or changes it, and nothing in the route checks that the signed-in user owns the record or may act on it: no owner comparison, no role or permission decorator, no 403 path. Any authenticated user can delete or edit another user\'s record by changing the id in the URL (CWE-639).',
+    remediation: 'Scope the query to the user (`Note.query.filter_by(id=id, owner=current_user).first_or_404()`), or compare the owner and return 403 (`if note.owner_id != current_user.id: abort(403)`), or protect the route with a role or permission check.',
+    cvssScore: '6.5',
+    severityLevel: 'medium',
+    cwe: 'CWE-639',
+  },
   mybatis_mapper_call: {
     name: 'MyBatis Mapper Method Call',
     shortDescription: 'Tainted argument passed to a MyBatis mapper interface method',

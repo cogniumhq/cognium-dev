@@ -408,6 +408,7 @@ export const SINK_TYPES = [
   "format_string",
   "crlf",
   "mass_assignment",
+  "idor",
   "mybatis_mapper_call",
   "weak_random",
   "weak_hash",
