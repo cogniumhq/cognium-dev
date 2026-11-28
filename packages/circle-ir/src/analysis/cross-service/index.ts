@@ -379,7 +379,8 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
         for (const f of input.files) {
           if (!isScript(f.language) || loaded.has(f.filePath)) continue;
           const names = new Set<string>();
-          for (const m of f.code.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)) names.add(m[1]);
+          // From the start of a name only, so a long name is not scanned again from each of its letters.
+          for (const m of f.code.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g)) names.add(m[1]);
           for (const n of names) {
             const list = callers.get(n);
             if (list) list.push(f.filePath); else callers.set(n, [f.filePath]);
