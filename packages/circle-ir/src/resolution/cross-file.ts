@@ -14,6 +14,7 @@ import type {
   DFGDef,
   DFGUse,
   TypeInfo,
+  SinkType,
 } from '../types/index.js';
 import { SymbolTable, type ExportedSymbol } from './symbol-table.js';
 import { TypeHierarchyResolver } from './type-hierarchy.js';
@@ -44,6 +45,13 @@ export interface ResolvedCall {
    * through an import of a project module or of a function it defines.
    */
   moduleExport?: true;
+  /**
+   * JS/TS: the receiver holds an instance of a project class, created with
+   * `new X(…)` in the caller's file or exported as one by an imported module
+   * (`export default new X()`, `module.exports = new X()`), and the target is
+   * that class's method.
+   */
+  constructed?: true;
 }
 
 /**
@@ -742,6 +750,7 @@ export class CrossFileResolver {
     }
     this.sourceLines = lines;
     this.jsDefaultExportNames.clear();
+    this.jsNewBindings.clear();
     for (const [path, ir] of this.fileIRs) {
       this.analyzeJavaStaticFieldPairs(ir, path);
     }
@@ -752,6 +761,7 @@ export class CrossFileResolver {
     this.pythonFilesByModuleName = undefined;
     this.pythonSinkReach.clear();
     this.injectedReceivers.delete(filePath);
+    this.jsNewBindings.delete(filePath);
     this.fileIRs.set(filePath, ir);
     this.symbolTable.addFromIR(ir, filePath);
     this.typeHierarchy.addFromIR(ir, filePath);
@@ -781,6 +791,14 @@ export class CrossFileResolver {
     const lang = this.fileIRs.get(fromFile)?.meta.language;
     if (lang === 'javascript' || lang === 'typescript') {
       resolved = this.resolveJsImportedCall(call, fromFile);
+      // A receiver holding an instance of a known class is that class's
+      // method; a class outside the project (or one without the method) is
+      // not a project method that merely shares the name.
+      if (!resolved) {
+        const constructed = this.resolveJsConstructedReceiver(call, fromFile);
+        if (constructed === null) return undefined;
+        resolved = constructed;
+      }
     } else if (lang === 'python') {
       resolved = this.resolvePythonImportedCall(call, fromFile);
     }
@@ -1088,6 +1106,230 @@ export class CrossFileResolver {
       const next = this.resolvePythonModuleFile(file, imp.from_package);
       if (!next || next === file) continue;
       const found = this.findPythonFunction(next, imp.is_wildcard ? name : imp.imported_name, depth + 1, visited);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  /**
+   * JS/TS: resolve `svc.method(…)` when `svc` holds an instance of a class:
+   *   - `const svc = new Svc(…)` at module level, or earlier in the function
+   *     the call is in;
+   *   - an import of a relative module that exports an instance
+   *     (`import svc from './svc'` with `export default new Svc()`,
+   *     `const svc = require('./svc')` with `module.exports = new Svc()`,
+   *     `import { svc } from './svc'` with `export const svc = new Svc()`).
+   * `Svc` is a class the file declares, or one it imports from a relative
+   * module (default, named or namespace import, CommonJS require, through
+   * re-exports). The target is the method on that class or its nearest
+   * project superclass.
+   *
+   * Returns undefined when the receiver is not such a binding, or the class
+   * cannot be decided; null when the class is known not to be a project
+   * class holding the method (an imported library class, a built-in such as
+   * `Map`, a project class without that method).
+   */
+  private resolveJsConstructedReceiver(call: CallInfo, fromFile: string): ResolvedCall | null | undefined {
+    const receiver = call.receiver;
+    if (!receiver || !/^[A-Za-z_$][\w$]*$/.test(receiver)) return undefined;
+    const ir = this.fileIRs.get(fromFile);
+    if (!ir) return undefined;
+    let ctor: { name: string; file: string; ir: CircleIR } | undefined;
+    const local = this.jsConstructedBinding(fromFile, ir, receiver, call.location.line);
+    if (local) {
+      ctor = { name: local, file: fromFile, ir };
+    } else {
+      const imp = (ir.imports ?? []).find(i =>
+        !i.is_type_only && !!i.from_package && i.from_package.startsWith('.')
+        && (i.alias ?? i.imported_name) === receiver);
+      if (!imp?.from_package) return undefined;
+      const targetFile = this.resolveJsModuleFile(fromFile, imp.from_package);
+      const targetIR = targetFile ? this.fileIRs.get(targetFile) : undefined;
+      if (!targetFile || !targetIR) return undefined;
+      const exported = imp.is_wildcard || imp.imported_name === 'default' ? 'default' : imp.imported_name;
+      const name = this.jsExportedInstanceClass(targetFile, exported);
+      if (!name) return undefined;
+      ctor = { name, file: targetFile, ir: targetIR };
+    }
+    const type = this.resolveJsClass(ctor.name, ctor.file, ctor.ir, 0, new Set());
+    if (!type) return type;
+    const owner = this.typeDeclaringMethod(type, call.method_name, 0);
+    if (!owner) return null;
+    return {
+      call,
+      sourceFile: fromFile,
+      targetFile: owner.file,
+      targetMethod: `${owner.fqn}.${call.method_name}`,
+      targetClass: owner.fqn,
+      resolution: 'exact',
+      constructed: true,
+    };
+  }
+
+  /** `const NAME = new X(…)` (optionally `await`ed, type-annotated) → X, per line. */
+  private static readonly JS_NEW_BINDING =
+    /(?<![\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*new\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*(?:<[^>()]*>\s*)?\(/g;
+
+  /** Per file: binding name → the `new X(…)` declarations of it (line, X). */
+  private jsNewBindings: Map<string, Map<string, Array<{ line: number; className: string }>>> = new Map();
+
+  private jsNewBindingsOf(file: string): Map<string, Array<{ line: number; className: string }>> {
+    const cached = this.jsNewBindings.get(file);
+    if (cached) return cached;
+    const out = new Map<string, Array<{ line: number; className: string }>>();
+    const lines = this.sourceLines?.get(file) ?? [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i] ?? '';
+      if (!line.includes('new')) continue;
+      for (const m of line.matchAll(CrossFileResolver.JS_NEW_BINDING)) {
+        const list = out.get(m[1]!) ?? [];
+        list.push({ line: i + 1, className: m[2]! });
+        out.set(m[1]!, list);
+      }
+    }
+    this.jsNewBindings.set(file, out);
+    return out;
+  }
+
+  /**
+   * The class `receiver` was created from at `line`: its `new X(…)`
+   * declaration in the innermost function around the call (the last one before
+   * the call), else its only module-level declaration.
+   */
+  private jsConstructedBinding(file: string, ir: CircleIR, receiver: string, line: number): string | undefined {
+    const decls = this.jsNewBindingsOf(file).get(receiver);
+    if (!decls || decls.length === 0) return undefined;
+    const methods = ir.types.flatMap(t => t.methods);
+    const inside = (l: number, m: MethodInfo): boolean => l >= m.start_line && l <= m.end_line;
+    let owner: MethodInfo | undefined;
+    for (const m of methods) {
+      if (inside(line, m) && (!owner || m.end_line - m.start_line < owner.end_line - owner.start_line)) owner = m;
+    }
+    if (owner) {
+      const own = decls.filter(d => d.line <= line && inside(d.line, owner!));
+      if (own.length > 0) return own[own.length - 1]!.className;
+    }
+    const moduleLevel = decls.filter(d => !methods.some(m => inside(d.line, m)));
+    return moduleLevel.length === 1 ? moduleLevel[0]!.className : undefined;
+  }
+
+  /**
+   * The class of the instance a JS/TS module exports as `symbol`
+   * (`default` for `export default new X()` / `module.exports = new X()`;
+   * a name for `export const svc = new X()` / `exports.svc = new X()`).
+   */
+  private jsExportedInstanceClass(file: string, symbol: string): string | undefined {
+    const lines = this.sourceLines?.get(file);
+    if (!lines) return undefined;
+    const NEW = String.raw`(?:await\s+)?new\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*(?:<[^>()]*>\s*)?\(`;
+    const res = symbol === 'default'
+      ? [new RegExp(String.raw`^(?:export\s+default|module\.exports\s*=)\s*${NEW}`)]
+      : [new RegExp(String.raw`^export\s+(?:const|let|var)\s+${symbol}\s*(?::[^=]+)?=\s*${NEW}`),
+         new RegExp(String.raw`^(?:module\.)?exports\.${symbol}\s*=\s*${NEW}`)];
+    for (const raw of lines) {
+      const text = raw.trim();
+      for (const re of res) {
+        const m = re.exec(text);
+        if (m) return m[1];
+      }
+    }
+    // `const svc = new X(); export default svc;` / `module.exports = svc;`
+    const bare = symbol === 'default'
+      ? lines.map(l => /^(?:export\s+default|module\.exports\s*=)\s*([A-Za-z_$][\w$]*)\s*;?$/.exec(l.trim())?.[1]).find(Boolean)
+      : undefined;
+    if (bare) {
+      const ir = this.fileIRs.get(file);
+      const decls = this.jsNewBindingsOf(file).get(bare) ?? [];
+      const methods = ir?.types.flatMap(t => t.methods) ?? [];
+      const top = decls.filter(d => !methods.some(m => d.line >= m.start_line && d.line <= m.end_line));
+      if (top.length === 1) return top[0]!.className;
+    }
+    return undefined;
+  }
+
+  /**
+   * The project class `name` denotes in `file`: one the file declares, or one
+   * it imports from a relative module (following re-exports up to three
+   * hops). `ns.X` names `X` in the module bound to `ns`. null for a name
+   * bound to a package import, or a name neither declared nor imported that
+   * no project class has (a built-in such as `Map` or `URL`); undefined when
+   * it cannot be decided.
+   */
+  private resolveJsClass(
+    name: string,
+    file: string,
+    ir: CircleIR,
+    depth: number,
+    visited: Set<string>,
+  ): ProjectType | null | undefined {
+    const key = `${file}#${name}`;
+    if (visited.has(key) || depth > 3) return undefined;
+    visited.add(key);
+    const index = this.projectTypes();
+    const dot = name.indexOf('.');
+    const head = dot < 0 ? name : name.slice(0, dot);
+    const member = dot < 0 ? undefined : name.slice(dot + 1);
+    if (member === undefined) {
+      const own = (index.byName.get(name) ?? []).filter(t => t.file === file && t.type.kind === 'class');
+      if (own.length === 1) return own[0];
+      if (own.length > 1) return undefined;
+    }
+    const imp = (ir.imports ?? []).find(i => !i.is_type_only && (i.alias ?? i.imported_name) === head);
+    if (!imp) {
+      if (member !== undefined) return undefined;
+      const anywhere = index.byName.get(name) ?? [];
+      return anywhere.length === 0 ? null : undefined;
+    }
+    const spec = imp.from_package ?? '';
+    if (!spec.startsWith('.')) return null;
+    const target = this.resolveJsModuleFile(file, spec);
+    const targetIR = target ? this.fileIRs.get(target) : undefined;
+    if (!target || !targetIR) return undefined;
+    const wholeModule = imp.is_wildcard || imp.imported_name === 'default';
+    let exported: string;
+    if (member !== undefined) {
+      if (!wholeModule) return undefined;
+      exported = member;
+    } else {
+      exported = wholeModule ? 'default' : imp.imported_name;
+    }
+    return this.findJsExportedClass(target, targetIR, exported, depth, visited);
+  }
+
+  /** The class `file` exports as `symbol` (`default` for its default export). */
+  private findJsExportedClass(
+    file: string,
+    ir: CircleIR,
+    symbol: string,
+    depth: number,
+    visited: Set<string>,
+  ): ProjectType | null | undefined {
+    const index = this.projectTypes();
+    let name: string | undefined = symbol;
+    if (symbol === 'default') {
+      const lines = this.sourceLines?.get(file) ?? [];
+      name = undefined;
+      for (const raw of lines) {
+        const t = raw.trim();
+        const m = /^(?:export\s+default\s+(?:abstract\s+)?class\s+|module\.exports\s*=\s*class\s+)([A-Za-z_$][\w$]*)/.exec(t)
+          ?? /^(?:export\s+default|module\.exports\s*=)\s*([A-Za-z_$][\w$]*)\s*;?$/.exec(t)
+          ?? /^export\s*\{[^}]*?\b([A-Za-z_$][\w$]*)\s+as\s+default\b[^}]*\}/.exec(t);
+        if (m) { name = m[1]; break; }
+      }
+      if (!name) return undefined;
+    }
+    const own = (index.byName.get(name) ?? []).filter(t => t.file === file && t.type.kind === 'class');
+    if (own.length === 1) return own[0];
+    if (own.length > 1) return undefined;
+    // Imported into the module and re-exported under that name, or `export * from`.
+    const viaImport = this.resolveJsClass(name, file, ir, depth + 1, visited);
+    if (viaImport) return viaImport;
+    for (const imp of ir.imports ?? []) {
+      if (!imp.is_wildcard || imp.alias !== null || !imp.from_package?.startsWith('.')) continue;
+      const next = this.resolveJsModuleFile(file, imp.from_package);
+      const nextIR = next ? this.fileIRs.get(next) : undefined;
+      if (!next || !nextIR || next === file) continue;
+      const found = this.findJsExportedClass(next, nextIR, symbol, depth + 1, visited);
       if (found) return found;
     }
     return undefined;
@@ -1968,7 +2210,8 @@ export class CrossFileResolver {
           // call's arguments must reference it — or a variable DFG-derived
           // from it (#146) — directly or by expression.
           if (reachable) {
-            carriedPositions = this.carriedArgPositions(ir, call, reachable);
+            carriedPositions = this.carriedArgPositions(ir, call, reachable)
+              ?? this.jsArgsHoldingSourceRead(ir, call, source);
             if (!carriedPositions) continue;
           }
 
@@ -1978,7 +2221,7 @@ export class CrossFileResolver {
           const startIR = this.fileIRs.get(resolved.targetFile);
           const startPositions = carriedPositions ?? call.arguments.map((_, i) => i);
           const terminals: Array<{ file: string; method: string; positions: number[] }> =
-            startIR?.meta.language === 'csharp' || resolved.injected
+            startIR?.meta.language === 'csharp' || resolved.injected || resolved.constructed
               ? this.forwarderChainTerminals(resolved.targetFile, resolved.targetMethod, startPositions, 0, new Set())
               : startIR?.meta.language === 'go'
                 ? this.goChainTerminals(resolved.targetFile, resolved.targetMethod, startPositions, 0, new Set())
@@ -2214,6 +2457,26 @@ export class CrossFileResolver {
   }
 
   /**
+   * JS/TS: the argument positions of `call` that hold the request read a
+   * variable-less source names (`svc.read(req.query.name)`, reported as
+   * `req.query.name in <method>`), on the source's own line. Such a source is
+   * otherwise bound to the line's assigned local (`const data = await
+   * svc.read(req.query.name)` → `data`), which the call's arguments do not
+   * mention. Undefined when no argument holds it.
+   */
+  private jsArgsHoldingSourceRead(ir: CircleIR, call: CallInfo, source: TaintSource): number[] | undefined {
+    if (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript') return undefined;
+    if (source.variable || call.location.line !== source.line) return undefined;
+    const suffix = ` in ${source.in_method || 'anonymous'}`;
+    if (!source.location.endsWith(suffix)) return undefined;
+    const read = source.location.slice(0, -suffix.length).trim();
+    if (!/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[[^\]]*\])+$/.test(read)) return undefined;
+    const re = new RegExp(`(?<![\\w$.])${escapeRegExp(read)}(?![\\w$])`);
+    const positions = call.arguments.flatMap((a, i) => re.test(a.expression ?? '') ? [i] : []);
+    return positions.length > 0 ? positions : undefined;
+  }
+
+  /**
    * JS/TS: does a value in one of the parameters at `positions` of `method` reach the
    * arguments of `sink`? Names derived from those parameters by def-use chains are matched
    * against the sink call's dangerous arguments (`argPositions`, else all). Conservative:
@@ -2233,7 +2496,7 @@ export class CrossFileResolver {
       .filter(c => c.method_name === sink.method
         && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
     if (calls.length === 0) return true;
-    const names = this.jsNamesFromParams(ir, method, params, file);
+    const names = this.jsNamesFromParams(ir, method, params, file, sink.type);
     const res = [...names].map(n => new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`));
     return calls.some(c => c.arguments
       .filter(a => !sink.argPositions || sink.argPositions.length === 0 || sink.argPositions.includes(a.position))
@@ -2251,6 +2514,7 @@ export class CrossFileResolver {
     method: { start_line: number; end_line: number },
     params: string[],
     file: string,
+    sinkType?: string,
   ): Set<string> {
     const names = new Set<string>(params);
     const seeds = ir.dfg.defs
@@ -2268,6 +2532,9 @@ export class CrossFileResolver {
         visited.add(ch.to_def);
         const d = defById.get(ch.to_def);
         if (!d || (lines && literalOnlyAssignment(lines[d.line - 1] ?? '', d.variable))) continue;
+        // `const p = join(dir, basename(name))`: a sanitizer for the sink's
+        // type holds every use of the carried names on that line.
+        if (sinkType && lines && sanitizedAssignment(ir, lines[d.line - 1] ?? '', d.line, d.variable, names, sinkType)) continue;
         if (d.variable) names.add(d.variable);
         frontier.push(ch.to_def);
       }
@@ -4053,6 +4320,47 @@ function isJdkClassReceiver(receiver: string, language: string | undefined): boo
 // A JS literal: quoted string, a template literal without `${…}`, number, boolean, null, undefined.
 const JS_LITERAL = '(?:\'(?:[^\'\\\\]|\\\\.)*\'|"(?:[^"\\\\]|\\\\.)*"|`[^`$\\\\]*`|-?\\d+(?:\\.\\d+)?|true|false|null|undefined)';
 const LITERAL_RHS = new RegExp(`^(?:${JS_LITERAL}|[^?;]+\\?\\s*${JS_LITERAL}\\s*:\\s*${JS_LITERAL})$`);
+
+/**
+ * JS/TS: on the line of `variable`'s assignment, does a sanitizer of
+ * `sinkType` recorded on that line (`path.basename(…)`) enclose every
+ * mention of the `carried` names in the right-hand side? Then the assigned
+ * value is the sanitizer's result, not the carried value.
+ */
+function sanitizedAssignment(
+  ir: CircleIR,
+  lineText: string,
+  line: number,
+  variable: string,
+  carried: ReadonlySet<string>,
+  sinkType: string,
+): boolean {
+  const sans = (ir.taint.sanitizers ?? []).filter(s => s.line === line && s.sanitizes.includes(sinkType as SinkType));
+  if (sans.length === 0) return false;
+  const eq = new RegExp(`(?<![\\w$.])${escapeRegExp(variable)}\\s*(?::[^=]+)?=(?![=>])`).exec(lineText);
+  if (!eq) return false;
+  let rhs = lineText.slice(eq.index + eq[0].length);
+  let masked = false;
+  for (const san of sans) {
+    const callee = san.method.replace(/\(\)$/, '');
+    if (!/^[A-Za-z_$][\w$.]*$/.test(callee)) continue;
+    const re = new RegExp(`(?<![\\w$.])${escapeRegExp(callee)}\\s*\\(`, 'g');
+    for (let m = re.exec(rhs); m; m = re.exec(rhs)) {
+      const open = m.index + m[0].length - 1;
+      let depth = 0;
+      let close = -1;
+      for (let i = open; i < rhs.length; i++) {
+        if (rhs[i] === '(') depth++;
+        else if (rhs[i] === ')' && --depth === 0) { close = i; break; }
+      }
+      if (close < 0) break;
+      rhs = rhs.slice(0, open + 1) + ' '.repeat(close - open - 1) + rhs.slice(close);
+      masked = true;
+    }
+  }
+  if (!masked) return false;
+  return ![...carried].some(n => new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`).test(rhs));
+}
 
 /**
  * True when the line assigns `variable` a literal-only value: a literal, or a

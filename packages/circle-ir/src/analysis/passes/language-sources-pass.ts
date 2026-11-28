@@ -2908,6 +2908,10 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string, t
   // payload for the 'message' / 'text' / 'binary' events. Scoped by
   // event-name allowlist to avoid firing on unrelated `.on('drain', cb)`
   // / `.on('close', cb)` etc. that carry non-user-input.
+  for (const s of findJsDestructuredDeclarationSources(sourceCode, patterns, types)) {
+    if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
+  }
+
   sources.push(...findJavaScriptCallbackParamSources(sourceCode));
   sources.push(...findJavaScriptSubscribeCallbackParamSources(sourceCode));
   sources.push(...findExpressDestructuredRequestSources(sourceCode));
@@ -2918,6 +2922,91 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string, t
     sources.push(...findJsRemoteResponseSources(sourceCode, language, types));
   }
 
+  return sources;
+}
+
+/**
+ * The object a destructuring declaration's right-hand side reads, without
+ * `await`, a TypeScript `as` cast, a `|| {}` / `?? {}` fallback and wrapping
+ * parentheses: `await (req.query as Q) ?? {}` → `req.query`.
+ */
+function destructuredObjectExpression(rhs: string): string {
+  let t = rhs.trim();
+  if (t.startsWith('await') && /\s/.test(t[5] ?? '')) t = t.slice(5).trim();
+  const fallback = Math.max(t.lastIndexOf('||'), t.lastIndexOf('??'));
+  if (fallback > 0 && t.slice(fallback + 2).replace(/\s/g, '') === '{}') t = t.slice(0, fallback).trim();
+  if (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim();
+  const cast = t.search(/\sas\s/);
+  if (cast > 0) t = t.slice(0, cast).trim();
+  return t;
+}
+
+/**
+ * A declaration that destructures a request input object:
+ *
+ *   const { dest } = req.query;
+ *   const { id, name: n = '' } = req.body;
+ *   let {
+ *     a,
+ *     b,
+ *   } = await req.params;
+ *
+ * Each name the object pattern binds (nested patterns, renames, defaults and
+ * a `...rest` included) holds a field of that input. The right-hand side must
+ * be the input object itself (`await`, parentheses, a TypeScript `as` cast or
+ * a `|| {}` / `?? {}` fallback around it are allowed), not a call that
+ * receives it. The source sits on the line of the bound name.
+ */
+function findJsDestructuredDeclarationSources(
+  sourceCode: string,
+  patterns: ReadonlyArray<{ pattern: RegExp; type: TaintSource['type'] }>,
+  types: readonly TypeInfo[],
+): TaintSource[] {
+  const sources: TaintSource[] = [];
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < sourceCode.length; i++) if (sourceCode[i] === '\n') lineStarts.push(i + 1);
+  const lineAt = (offset: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= offset) lo = mid; else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  for (const m of sourceCode.matchAll(/(?<![\w$.])(?:const|let|var)\s*\{/g)) {
+    const open = m.index! + m[0].length - 1;
+    const close = matchBrace(sourceCode, open);
+    if (close < 0) continue;
+    const eq = /^\s*(?::[^=;]*?)?=(?![>=])\s*/.exec(sourceCode.slice(close));
+    if (!eq) continue;
+    const rhs = (/^[^;\n]*/.exec(sourceCode.slice(close + eq[0].length))?.[0] ?? '').trim();
+    const object = destructuredObjectExpression(rhs);
+    if (!/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(object)) continue;
+    const hit = patterns.find(p => p.pattern.test(object));
+    if (!hit) continue;
+    for (const b of objectPatternBindings(sourceCode, open + 1, close - 1)) {
+      const line = lineAt(b.offset);
+      if (sources.some(s => s.line === line && s.variable === b.name)) continue;
+      // The innermost function around the declaration, so the name is matched
+      // only to sinks in that function.
+      let owner: { name: string; span: number } | undefined;
+      for (const t of types) for (const m of t.methods) {
+        if (m.start_line > line || m.end_line < line) continue;
+        const span = m.end_line - m.start_line;
+        if (!owner || span < owner.span) owner = { name: m.name, span };
+      }
+      sources.push({
+        type: hit.type,
+        location: `{ ${b.name} } = ${object}`,
+        severity: 'high',
+        line,
+        confidence: 1.0,
+        variable: b.name,
+        ...(owner ? { in_method: owner.name } : {}),
+      });
+    }
+  }
   return sources;
 }
 

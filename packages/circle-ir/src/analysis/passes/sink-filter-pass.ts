@@ -4240,6 +4240,22 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       });
     }
 
+    // Stage 15f4 — JS/TS: Express `res.sendFile(p, { root })` /
+    // `res.download(p, name, { root })` resolve `p` under `root` and refuse a
+    // path that climbs out of it with `..`, so the file read stays inside that
+    // directory. An options object literal with a `root` key, inline in the
+    // call, is the only shape credited.
+    if (['javascript', 'typescript'].includes(language)) {
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'path_traversal' || (sink.method !== 'sendFile' && sink.method !== 'download')) return true;
+        const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        if (!call) return true;
+        return !call.arguments.some(a => a.position > 0
+          && /^\{[\s\S]*(?:^|[{,\s])root\s*[:,}]/.test((a.expression ?? '').trim()));
+      });
+    }
+
     // Stage 15f2 — JS/TS: spawn / spawnSync / execFile / execFileSync with a
     // fixed program (`process.execPath` or a string literal that is not a
     // shell), no `shell: true`, and no node `-e`/`--eval`/`-p`: the arguments

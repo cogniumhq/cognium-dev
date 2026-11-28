@@ -1050,10 +1050,42 @@ function buildJSResolutionContext(tree: Tree, cache?: NodeCache): JSResolutionCo
         context.imports.set(name, destructMatch[2]);
       }
     }
+    const namespaceMatch = text.match(/import\s+\*\s+as\s+(\w+)\s+from\s+['"]([^'"]+)['"]/);
+    if (namespaceMatch && JS_FS_MODULES.has(namespaceMatch[2])) {
+      context.imports.set(namespaceMatch[1], namespaceMatch[2]);
+    }
+  }
+
+  // CommonJS bindings of the Node file-system module (`const fsp =
+  // require('fs/promises')`, `const { readFile } = require('node:fs/promises')`,
+  // `const fsp = require('fs').promises`), so their calls resolve like the
+  // ES imports above.
+  for (const decl of [...varDecls, ...lexDecls]) {
+    for (const declarator of findNodes(decl, 'variable_declarator')) {
+      const nameNode = declarator.childForFieldName('name');
+      const valueNode = declarator.childForFieldName('value');
+      if (!nameNode || !valueNode) continue;
+      const req = /^require\(\s*['"]([^'"]+)['"]\s*\)(\.promises)?$/.exec(getNodeText(valueNode).replace(/\s+/g, ''));
+      if (!req || !JS_FS_MODULES.has(req[1]!)) continue;
+      if (nameNode.type === 'identifier') {
+        context.imports.set(getNodeText(nameNode), req[1]!);
+      } else if (nameNode.type === 'object_pattern') {
+        for (const m of getNodeText(nameNode).slice(1, -1).split(',')) {
+          const local = m.split(':').pop()!.split('=')[0]!.trim();
+          if (/^[A-Za-z_$][\w$]*$/.test(local)) context.imports.set(local, req[1]!);
+        }
+      }
+    }
   }
 
   return context;
 }
+
+/**
+ * The Node file-system module specifiers. A call on (or imported from) any of
+ * them resolves to `fs.<method>`, the class the `fs` sink rows are keyed on.
+ */
+const JS_FS_MODULES = new Set(['fs', 'node:fs', 'fs/promises', 'node:fs/promises']);
 
 /**
  * Extract call information from a JS call_expression node.
@@ -1381,6 +1413,11 @@ function resolveJSCall(
       };
     }
 
+    // `import { readFile } from 'fs/promises'; readFile(p)`
+    if (JS_FS_MODULES.has(context.imports.get(methodName) ?? '')) {
+      return { resolved: true, resolution: { status: 'resolved', target: `fs.${methodName}` } };
+    }
+
     // Built-in globals
     const builtins = new Set(['eval', 'setTimeout', 'setInterval', 'fetch', 'require']);
     if (builtins.has(methodName)) {
@@ -1421,7 +1458,7 @@ function resolveJSCall(
       resolved: true,
       resolution: {
         status: 'resolved',
-        target: `${moduleName}.${methodName}`,
+        target: `${JS_FS_MODULES.has(moduleName) ? 'fs' : moduleName}.${methodName}`,
       },
     };
   }
