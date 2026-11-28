@@ -33,6 +33,7 @@ import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js'
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
+import { findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource } from '../js-stored-content.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
@@ -234,6 +235,12 @@ export interface LanguageSourcesResult {
    * for InterproceduralPass only — not the full jsTaintedVars map (#1381).
    */
   jsSubscribeInterproceduralVars: Set<string>;
+  /**
+   * JS/TS: names bound to a database read or a remote API response, and the
+   * locals derived from them (name → line). SinkFilterPass keeps an XSS sink
+   * whose line reads one; it does not join `jsTaintedVars`.
+   */
+  jsStoredContentVars?: Map<string, number>;
 }
 
 // ---------------------------------------------------------------------------
@@ -282,7 +289,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     additionalSources.push(...findJavaHeapFieldDerivedSources(code, language));
 
     // -- JavaScript/TypeScript: assignment sources and DOM XSS sinks ---------
-    additionalSources.push(...findJavaScriptAssignmentSources(code, language));
+    additionalSources.push(...findJavaScriptAssignmentSources(code, language, types));
 
     // -- C#: explicit ASP.NET request sources --------------------------------
     additionalSources.push(...findCSharpRequestSources(code, language));
@@ -400,6 +407,15 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     }
 
     const jsTaintedVars = buildJavaScriptTaintedVars(code, language);
+    const storedSeeds = new Map<string, number>();
+    for (const s of additionalSources) {
+      if (s.variable && (s.type === 'db_input' || s.type === 'network_input') && isJsStoredContentSource(s)) {
+        if (!storedSeeds.has(s.variable)) storedSeeds.set(s.variable, s.line);
+      }
+    }
+    const jsStoredContentVars = storedSeeds.size > 0
+      ? buildJavaScriptTaintedVars(code, language, storedSeeds)
+      : undefined;
 
     // -- JS/TS: a NestJS controller handler's returned string is the response
     // body (text/html); a `@Redirect()` handler's returned `url` is followed.
@@ -929,6 +945,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       pySanitizedVars,
       jsTaintedVars,
       jsSubscribeInterproceduralVars,
+      ...(jsStoredContentVars ? { jsStoredContentVars } : {}),
     };
   }
 }
@@ -2804,7 +2821,7 @@ function destructuredRequestPatterns(sourceCode: string): Array<{ pattern: RegEx
   return out;
 }
 
-function findJavaScriptAssignmentSources(sourceCode: string, language: string): TaintSource[] {
+function findJavaScriptAssignmentSources(sourceCode: string, language: string, types: readonly TypeInfo[] = []): TaintSource[] {
   if (!['javascript', 'typescript'].includes(language)) return [];
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
@@ -2897,6 +2914,8 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string): 
   if (language === 'javascript' || language === 'typescript') {
     sources.push(...findGraphqlResolverArgSources(sourceCode));
     sources.push(...findH3EventHandlerSources(sourceCode, language));
+    sources.push(...findJsDatabaseReadSources(sourceCode, language, types));
+    sources.push(...findJsRemoteResponseSources(sourceCode, language, types));
   }
 
   return sources;
@@ -4734,9 +4753,13 @@ function findJavaScriptDOMSinks(sourceCode: string, language: string): Array<{
   return sinks;
 }
 
-export function buildJavaScriptTaintedVars(sourceCode: string, language: string): Map<string, number> {
+export function buildJavaScriptTaintedVars(
+  sourceCode: string,
+  language: string,
+  seeds?: ReadonlyMap<string, number>,
+): Map<string, number> {
   if (!['javascript', 'typescript'].includes(language)) return new Map();
-  const tainted = new Map<string, number>();
+  const tainted = new Map<string, number>(seeds ?? []);
   const lines = sourceCode.split('\n');
   const lookupTables = constLookupTables(sourceCode, language);
 
