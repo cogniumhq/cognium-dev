@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<head>
+  <title th:text="${product.name}">Product</title>
+</head>
+<body>
+  <h1>[[${product.name}]]</h1>
+  <section>[(${product.description})]</section>
+  <div th:replace="~{fragments/card :: card(${product})}"></div>
+</body>
+</html>

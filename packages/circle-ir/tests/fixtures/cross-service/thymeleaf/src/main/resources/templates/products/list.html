@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<head>
+  <title>Products</title>
+</head>
+<body>
+  <div class="banner" th:utext="${announcement.body}">Announcement</div>
+  <table>
+    <tr th:each="product : ${products}">
+      <td th:text="${product.name}">Name</td>
+      <td th:utext="${product.description}">Description</td>
+      <td th:utext="${product.sku}">SKU</td>
+    </tr>
+  </table>
+  <div th:replace="~{fragments/footer :: footer}"></div>
+</body>
+</html>
