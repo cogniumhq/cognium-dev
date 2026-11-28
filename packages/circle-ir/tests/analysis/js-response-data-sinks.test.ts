@@ -178,6 +178,32 @@ describe('HTTP response data into HTML / URL sinks', () => {
     expect(xss(await analyze(code, 'SafeLinks.jsx', 'javascript'))).toEqual([]);
   });
 
+  it('a fixed leading scheme or path, joined with `+` or as template text, keeps out `javascript:`', async () => {
+    const code = [
+      "import { useEffect, useState } from 'react';",
+      "import axios from 'axios';",
+      'export function Contact({ url }) {',
+      '  const [user, setUser] = useState(null);',
+      '  useEffect(() => { axios.get(url).then((res) => setUser(res.data)); }, []);',
+      '  if (!user) return null;',
+      '  return (',
+      '    <div>',
+      "      <a href={'mailto:' + user.email}>mail</a>",
+      "      <a href={\"tel:\" + user.phone}>call</a>",
+      "      <a href={'https://example.com/u/' + user.id}>profile</a>",
+      "      <a href={('/u/' + user.id)}>local</a>",
+      '      <a href={`mailto:${user.email}`}>mail</a>',
+      "      <a href={'' + user.site}>site</a>",
+      "      <a href={'java' + user.rest}>other</a>",
+      '      <a href={`${user.scheme}:${user.rest}`}>built</a>',
+      '      <a href={user.site}>site</a>',
+      '    </div>',
+      '  );',
+      '}',
+    ].join('\n');
+    expect(xss(await analyze(code, 'Contact.jsx', 'javascript')).map(([, sink]) => sink)).toEqual([14, 15, 16, 17]);
+  });
+
   it('response data is not a source for other sinks', async () => {
     const code = [
       "import axios from 'axios';",

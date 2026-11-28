@@ -29,6 +29,15 @@
  * nothing after it), the first attempt succeeds and nothing backtracks.
  * `fullMatch` (Python's `re.fullmatch`) adds an implicit end anchor.
  *
+ * Character classes follow the dialect: in Python (a `str` pattern without
+ * `re.ASCII` / `(?a)`) `\w`, `\d`, `\s` and `\b` are Unicode classes, so
+ * `^(?:\w|[À-ÿ])+$` has two branches that read `é`; in JavaScript (and
+ * Python with `re.ASCII`) they are ASCII (`\s` is Unicode white space in
+ * JavaScript). The Unicode word and digit sets approximate Python's
+ * definitions (`str.isalnum()` or `_`; decimal digits) by blocks: exact for
+ * Latin-1, and leaving out the punctuation, symbol, emoji, private-use and
+ * white-space blocks.
+ *
  * Polynomial (`\d+\d+`) shapes are not reported. Backreferences, atomic
  * groups, possessive quantifiers, conditionals, JavaScript's `v` flag, and
  * sources that do not parse are skipped (no answer), and so are patterns
@@ -40,7 +49,8 @@
 /** A set of code points as sorted, non-overlapping inclusive ranges. */
 type CharSet = ReadonlyArray<readonly [number, number]>;
 
-type Assertion = 'start' | 'end' | 'word' | 'nonword' | 'look';
+/** `uword` / `unonword`: `\b` / `\B` over Python's Unicode word characters. */
+type Assertion = 'start' | 'end' | 'word' | 'nonword' | 'uword' | 'unonword' | 'look';
 
 export type RegexNode =
   | { kind: 'char'; set: CharSet }
@@ -54,7 +64,7 @@ export type RegexDialect = 'js' | 'python';
 export interface RegexOptions {
   /** Syntax to read: JavaScript (default) or Python `re`. */
   dialect?: RegexDialect;
-  /** Flag letters: `i`, `s`, `m`, `u`, `v` (JS) / `x` (Python verbose). */
+  /** Flag letters: `i`, `s`, `m`, `u`, `v` (JS) / `x` (Python verbose), `a` (Python `re.ASCII`). */
   flags?: string;
   /** The whole input must match (Python `re.fullmatch`). */
   fullMatch?: boolean;
@@ -126,6 +136,63 @@ const LINE_TERMINATORS: CharSet = normalise([[0x0a, 0x0a], [0x0d, 0x0d], [0x2028
 const ANY: CharSet = [[0, MAX_CODE_POINT]];
 const NOT_WORD = complement(WORD);
 
+function intersect(x: CharSet, y: CharSet): CharSet {
+  const out: Array<[number, number]> = [];
+  let i = 0;
+  let j = 0;
+  while (i < x.length && j < y.length) {
+    const lo = Math.max(x[i][0], y[j][0]);
+    const hi = Math.min(x[i][1], y[j][1]);
+    if (lo <= hi) out.push([lo, hi]);
+    if (x[i][1] < y[j][1]) i++;
+    else j++;
+  }
+  return out;
+}
+
+/** Python `\s` in a `str` pattern: `str.isspace()`. */
+const PY_SPACE: CharSet = normalise([
+  [0x09, 0x0d], [0x1c, 0x20], [0x85, 0x85], [0xa0, 0xa0], [0x1680, 0x1680], [0x2000, 0x200a],
+  [0x2028, 0x2029], [0x202f, 0x202f], [0x205f, 0x205f], [0x3000, 0x3000],
+]);
+/** Python `\s` with `re.ASCII`: `[ \t\n\r\f\v]`. */
+const PY_ASCII_SPACE: CharSet = normalise([[0x09, 0x0d], [0x20, 0x20]]);
+
+/** Python `\d` in a `str` pattern: decimal digits (category Nd), by script. */
+const PY_DIGIT: CharSet = normalise(([
+  0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50,
+  0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40,
+  0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066,
+  0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950,
+  0x11c50, 0x11d50, 0x11da0, 0x16a60, 0x16ac0, 0x16b50, 0x1e140, 0x1e2f0, 0x1e950, 0x1fbf0,
+] as number[]).map((start): [number, number] => [start, start + 9]).concat([[0x1d7ce, 0x1d7ff]]));
+
+/**
+ * Python `\w` in a `str` pattern: `str.isalnum()` or `_` (letters, digits,
+ * other numbers). Exact for Latin-1; above it, the letter and number blocks,
+ * without the punctuation, symbol, emoji, private-use and white-space ones.
+ */
+const PY_WORD: CharSet = intersect(normalise([
+  [0x30, 0x39], [0x41, 0x5a], [0x5f, 0x5f], [0x61, 0x7a],
+  [0xaa, 0xaa], [0xb2, 0xb3], [0xb5, 0xb5], [0xb9, 0xba], [0xbc, 0xbe], [0xc0, 0xd6], [0xd8, 0xf6], [0xf8, 0x2c1],
+  [0x2c6, 0x2d1], [0x2e0, 0x2e4], [0x2ec, 0x2ec], [0x2ee, 0x2ee],
+  [0x370, 0x374], [0x376, 0x377], [0x37a, 0x37d], [0x37f, 0x37f], [0x386, 0x386], [0x388, 0x481], [0x48a, 0x556],
+  [0x559, 0x559], [0x560, 0x588], [0x5d0, 0x5f2], [0x620, 0x64a], [0x660, 0x669], [0x66e, 0x6d3], [0x6d5, 0x6d5],
+  [0x6e5, 0x6e6], [0x6ee, 0x6fc], [0x6ff, 0x6ff], [0x710, 0x1aaf], [0x1b00, 0x1dbf], [0x1e00, 0x1fff],
+  [0x2070, 0x2071], [0x2074, 0x2079], [0x207f, 0x2089], [0x2090, 0x209c], [0x2102, 0x2102], [0x2107, 0x2107],
+  [0x210a, 0x2113], [0x2115, 0x2115], [0x2119, 0x211d], [0x2124, 0x2124], [0x2126, 0x2126], [0x2128, 0x2128],
+  [0x212a, 0x212d], [0x212f, 0x2139], [0x213c, 0x213f], [0x2145, 0x2149], [0x214e, 0x214e], [0x2150, 0x2189],
+  [0x2460, 0x249b], [0x24ea, 0x24ff], [0x2776, 0x2793], [0x2c00, 0x2dff], [0x2e2f, 0x2e2f],
+  [0x3005, 0x3007], [0x3021, 0x3029], [0x3031, 0x3035], [0x3038, 0x303c], [0x3041, 0x3096], [0x309d, 0x309f],
+  [0x30a1, 0x30fa], [0x30fc, 0x30ff], [0x3105, 0x318e], [0x3192, 0x3195], [0x31a0, 0x31bf], [0x31f0, 0x31ff],
+  [0x3220, 0x3229], [0x3248, 0x324f], [0x3251, 0x325f], [0x3280, 0x3289], [0x32b1, 0x32bf], [0x3400, 0x4dbf],
+  [0x4e00, 0xa48c], [0xa4d0, 0xa4fd], [0xa500, 0xa60c], [0xa610, 0xa62b], [0xa640, 0xa66e], [0xa67f, 0xa6ef],
+  [0xa717, 0xa71f], [0xa722, 0xa788], [0xa78b, 0xabff], [0xac00, 0xd7a3], [0xd7b0, 0xd7fb], [0xf900, 0xfdfb],
+  [0xfe70, 0xfefc], [0xff10, 0xff19], [0xff21, 0xff3a], [0xff41, 0xff5a], [0xff66, 0xffdc],
+  [0x10000, 0x1efff], [0x1f100, 0x1f10c], [0x1fbf0, 0x1fbf9], [0x20000, 0x323af],
+]), complement(PY_SPACE));
+const PY_NOT_WORD = complement(PY_WORD);
+
 /** Add the other ASCII case of every letter in the set. */
 function caseFold(set: CharSet): CharSet {
   const extra: Array<[number, number]> = [];
@@ -144,7 +211,7 @@ function caseFold(set: CharSet): CharSet {
 // Parser
 // ---------------------------------------------------------------------------
 
-interface Flags { i: boolean; s: boolean; m: boolean; x: boolean }
+interface Flags { i: boolean; s: boolean; m: boolean; x: boolean; a: boolean }
 
 function isDigit(ch: string | undefined): boolean {
   return ch !== undefined && ch >= '0' && ch <= '9';
@@ -169,7 +236,9 @@ export function parseRegexTree(source: string, options: RegexOptions = {}): Rege
   const dialect = options.dialect ?? 'js';
   const flagText = options.flags ?? '';
   if (dialect === 'js' && flagText.includes('v')) return null;
-  let flags: Flags = { i: flagText.includes('i'), s: flagText.includes('s'), m: flagText.includes('m'), x: flagText.includes('x') };
+  let flags: Flags = {
+    i: flagText.includes('i'), s: flagText.includes('s'), m: flagText.includes('m'), x: flagText.includes('x'), a: flagText.includes('a'),
+  };
   const python = dialect === 'python';
   const n = source.length;
   let i = 0;
@@ -202,13 +271,16 @@ export function parseRegexTree(source: string, options: RegexOptions = {}): Rege
     const c = source[i + 1];
     if (c === undefined) throw new Unsupported();
     i += 2;
+    // Python `str` patterns read `\d`, `\w`, `\s`, `\b` as Unicode classes unless `re.ASCII`.
+    const unicode = python && !flags.a;
+    const space = python ? (flags.a ? PY_ASCII_SPACE : PY_SPACE) : SPACE;
     switch (c) {
-      case 'd': return { set: DIGIT };
-      case 'D': return { set: complement(DIGIT) };
-      case 'w': return { set: WORD };
-      case 'W': return { set: NOT_WORD };
-      case 's': return { set: SPACE };
-      case 'S': return { set: complement(SPACE) };
+      case 'd': return { set: unicode ? PY_DIGIT : DIGIT };
+      case 'D': return { set: complement(unicode ? PY_DIGIT : DIGIT) };
+      case 'w': return { set: unicode ? PY_WORD : WORD };
+      case 'W': return { set: unicode ? PY_NOT_WORD : NOT_WORD };
+      case 's': return { set: space };
+      case 'S': return { set: complement(space) };
       case 'n': return { set: single(0x0a) };
       case 'r': return { set: single(0x0d) };
       case 't': return { set: single(0x09) };
@@ -217,10 +289,10 @@ export function parseRegexTree(source: string, options: RegexOptions = {}): Rege
       case 'a': if (python) return { set: single(0x07) }; break;
       case 'b':
         if (inClass) return { set: single(0x08) };
-        return { assert: 'word' };
+        return { assert: unicode ? 'uword' : 'word' };
       case 'B':
         if (inClass) throw new Unsupported();
-        return { assert: 'nonword' };
+        return { assert: unicode ? 'unonword' : 'nonword' };
       case 'A':
         if (python && !inClass) return { assert: 'start' };
         break;
@@ -402,6 +474,8 @@ export function parseRegexTree(source: string, options: RegexOptions = {}): Rege
       s: off.includes('s') ? false : on.includes('s') || base.s,
       m: off.includes('m') ? false : on.includes('m') || base.m,
       x: off.includes('x') ? false : on.includes('x') || base.x,
+      // `(?u)` asks for Unicode classes, `(?a)` for ASCII ones.
+      a: on.includes('u') ? false : on.includes('a') || base.a,
     });
     if (source[j] === ')' && python && !minus) {
       flags = apply(flags);
@@ -584,10 +658,11 @@ class Automaton {
 interface Edge { to: number; ways: number }
 
 /** Can `\b` / `\B` hold between a character of `before` and one of `after` (null: input edge)? */
-function boundaryPossible(what: 'word' | 'nonword', before: CharSet | null, after: CharSet | null): boolean {
-  const w = (s: CharSet | null): boolean => s === null || intersects(s, WORD);
-  const nw = (s: CharSet | null): boolean => s === null || intersects(s, NOT_WORD);
-  if (what === 'word') return (w(before) && nw(after)) || (nw(before) && w(after));
+function boundaryPossible(what: 'word' | 'nonword' | 'uword' | 'unonword', before: CharSet | null, after: CharSet | null): boolean {
+  const unicode = what === 'uword' || what === 'unonword';
+  const w = (s: CharSet | null): boolean => s === null || intersects(s, unicode ? PY_WORD : WORD);
+  const nw = (s: CharSet | null): boolean => s === null || intersects(s, unicode ? PY_NOT_WORD : NOT_WORD);
+  if (what === 'word' || what === 'uword') return (w(before) && nw(after)) || (nw(before) && w(after));
   return (w(before) && w(after)) || (nw(before) && nw(after));
 }
 
@@ -597,7 +672,9 @@ function assertionHolds(what: Assertion, before: CharSet | null, after: CharSet 
     case 'start': return atStart || (multiline && before !== null && intersects(before, LINE_TERMINATORS));
     case 'end': return after === null || (multiline && intersects(after, LINE_TERMINATORS));
     case 'word':
-    case 'nonword': return boundaryPossible(what, atStart ? null : before, after);
+    case 'nonword':
+    case 'uword':
+    case 'unonword': return boundaryPossible(what, atStart ? null : before, after);
   }
 }
 

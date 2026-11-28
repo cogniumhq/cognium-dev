@@ -114,7 +114,8 @@ import {
   vueTemplateText,
 } from './analysis/html/vue-template-xss-pass.js';
 import { mergeHtmlResults } from './analysis/html/html-merge.js';
-import { gateJsxUrlAttributeFlows } from './analysis/jsx-url-attribute-gate.js';
+import { gateJsxUrlAttributeFlows, reactBlocksJavascriptUrls } from './analysis/jsx-url-attribute-gate.js';
+import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { findJsResponseDataFlows } from './analysis/js-response-data-flows.js';
 import { findFlaskAuthzFlows } from './analysis/python-flask-authz.js';
 import {
@@ -1564,7 +1565,9 @@ async function analyzeFile(
       const added = response.filter(f => !have.has(`${f.source_line}|${f.sink_line}|${f.sink_type}`));
       if (added.length > 0) taint.flows = [...(taint.flows ?? []), ...added];
     }
-    gateJsxUrlAttributeFlows(taint, types, code);
+    gateJsxUrlAttributeFlows(taint, types, code, { calls, reactBlocksJavascriptUrls: reactBlocksJavascriptUrls(options.dependencyContext) });
+    // Vue Router `route.path` / `fullPath` reach HTML sinks only.
+    gateVueRoutePathFlows(taint, code);
   }
 
   // A database read is followed into an HTML response only (stored XSS), a

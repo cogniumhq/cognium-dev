@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'bun:test';
 import { formatResults, formatJSON, formatSARIF, applyTagSeverityDowngrade, flowVulnerability, ARGV_NO_SHELL_TAG, termSafe, type ScanResult, type CrossFileData } from '../src/formatters.js';
+import { REACT_BLOCKS_JAVASCRIPT_URL_NOTE, REACT_BLOCKS_JAVASCRIPT_URL_TAG } from 'circle-ir';
 import { version } from '../src/version.js';
 
 function makeResult(file: string, vulns: ScanResult['vulnerabilities'], error?: string): ScanResult {
@@ -338,6 +339,17 @@ describe('applyTagSeverityDowngrade', () => {
   test('untagged severity is unchanged', () => {
     expect(applyTagSeverityDowngrade('critical', undefined)).toBe('critical');
     expect(applyTagSeverityDowngrade('critical', ['other'])).toBe('critical');
+  });
+
+  test('a JSX href that React 19 guards is reported at low, with a note', () => {
+    expect(applyTagSeverityDowngrade('high', [REACT_BLOCKS_JAVASCRIPT_URL_TAG])).toBe('low');
+    const v = flowVulnerability(
+      { sink_type: 'xss', source_line: 2, sink_line: 3, tags: [REACT_BLOCKS_JAVASCRIPT_URL_TAG] }, 'Next.jsx',
+    );
+    expect(v.severity).toBe('low');
+    expect(v.message).toContain(REACT_BLOCKS_JAVASCRIPT_URL_NOTE);
+    expect(v.source).toEqual({ file: 'Next.jsx', line: 2 });
+    expect(flowVulnerability({ sink_type: 'xss', source_line: 2, sink_line: 3 }, 'Next.jsx').severity).toBe('high');
   });
 });
 
