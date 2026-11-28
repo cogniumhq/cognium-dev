@@ -654,6 +654,25 @@ export function findJsRemoteResponseSources(index: JsStoredContentIndex | undefi
   return toSources(remoteResponseReads(index), types, 'network_input', LOCATION_REMOTE);
 }
 
+/**
+ * For each line that reads a remote API response's text below the call that
+ * returned the response: that call's line, and the name the read binds
+ * ('' inline). A finding from the read names the call as its source and the
+ * read as a step.
+ */
+export function remoteResponseCallLines(index: JsStoredContentIndex): Map<number, { callLine: number; name: string }> {
+  const out = new Map<number, { callLine: number; name: string }>();
+  for (const r of remoteResponseReads(index)) {
+    if (r.callLine < r.line && !out.has(r.line)) out.set(r.line, { callLine: r.callLine, name: r.name });
+  }
+  return out;
+}
+
+/** The step a finding from a remote API response lists for the read of its text. */
+function responseReadNote(name: string): string {
+  return name ? `\`${name}\` holds the response text` : 'The response text is read';
+}
+
 /** Is `s` a database-read or remote-response source found here? */
 export function isJsStoredContentSource(s: TaintSource): boolean {
   return (s.type === 'db_input' && s.location.startsWith(`${LOCATION_DB}: `))
@@ -1152,12 +1171,15 @@ function scopeFinder(code: string): (line: number) => [number, number] | undefin
 /**
  * `analyzeProject`: the same rule for a cross-file path whose source is a
  * database read or a remote API response. An XSS sink in the other file
- * counts when that file's function around it builds an HTML response.
+ * counts when that file's function around it builds an HTML response. A
+ * path from a remote response's text starts at the call that returned the
+ * response, from `callLines` (by file, `remoteResponseCallLines`).
  */
 export function gateJsStoredContentPaths(
   paths: TaintPath[],
   files: ReadonlyArray<{ file: string; analysis: CircleIR }>,
   sourceLines: ReadonlyMap<string, string[]>,
+  callLines: ReadonlyMap<string, ReadonlyMap<number, { callLine: number; name: string }>> = new Map(),
 ): TaintPath[] {
   const irOf = new Map(files.map(f => [f.file, f.analysis]));
   const scopes = new Map<string, (line: number) => [number, number] | undefined>();
@@ -1178,19 +1200,49 @@ export function gateJsStoredContentPaths(
       if (!isHtmlResponse(sinkIR.taint.sinks, lines, sinkIR.types.flatMap(t => t.methods), scopeOf, p.sink.line, from)) return false;
     }
     p.confidence = Math.min(p.confidence, STORED_CONTENT_CONFIDENCE);
+    const calls = kind === 'remote' ? callLines.get(p.source.file) : undefined;
+    if (calls) anchorPathAtResponseCall(p, calls, sourceLines.get(p.source.file) ?? []);
     return true;
   });
 }
 
 /**
+ * A path from a remote API response's text starts at the call that returned
+ * the response; the read of its text becomes the hop after the source.
+ */
+function anchorPathAtResponseCall(
+  p: TaintPath,
+  calls: ReadonlyMap<number, { callLine: number; name: string }>,
+  lines: readonly string[],
+): void {
+  const read = p.source.line;
+  const call = calls.get(read);
+  if (!call) return;
+  const callCode = lines[call.callLine - 1] ?? '';
+  p.source = { ...p.source, line: call.callLine, code: callCode };
+  const first = p.hops[0];
+  if (first && first.file === p.source.file && first.line === read) {
+    const readHop = { ...first, variable: call.name, note: responseReadNote(call.name) };
+    p.hops[0] = { ...first, line: call.callLine, code: callCode, variable: '' };
+    // A read on the line of the next hop or of the sink is that hop.
+    const next = p.hops[1];
+    const atNext = next ? next.file === p.source.file && next.line === read : p.sink.file === p.source.file && p.sink.line === read;
+    if (!atNext) p.hops.splice(1, 0, readHop);
+  }
+}
+
+/**
  * Keep a flow from a database read or a remote API response only where the
  * module comment says, at the lower confidence. Other flows are untouched.
- * `index` (the file's `jsStoredContentIndex`) gives the per-field check.
+ * `index` (the file's `jsStoredContentIndex`) gives the per-field check. A
+ * kept flow from a remote API response's text names the call that returned
+ * the response as its source and the read of the text as a step (in `file`).
  */
 export function gateJsStoredContentFlows(
   taint: { sources: TaintSource[]; sinks: TaintSink[]; flows?: TaintFlowInfo[] },
   types: readonly TypeInfo[],
   code: string,
+  file = '',
   index?: JsStoredContentIndex,
 ): void {
   if (!taint.flows || taint.flows.length === 0) return;
@@ -1245,6 +1297,7 @@ export function gateJsStoredContentFlows(
     return held === undefined ? 'none' : held === 'record' ? 'record' : 'text';
   };
   const kept = new Set<string>();
+  const responseCalls = index && [...kindAt.values()].includes('remote') ? remoteResponseCallLines(index) : new Map<number, { callLine: number; name: string }>();
   taint.flows = taint.flows.filter(f => {
     const kind = kindAt.get(f.source_line);
     if (!kind) return true;
@@ -1261,7 +1314,9 @@ export function gateJsStoredContentFlows(
     }
     const what = written(f, kind);
     if (what === 'none') return false;
-    const key = `${f.source_line}:${f.sink_line}:${f.sink_type}`;
+    // Two reads of one response into one sink are one finding, from the call.
+    const call = kind === 'remote' ? responseCalls.get(f.source_line) : undefined;
+    const key = `${call?.callLine ?? f.source_line}:${f.sink_line}:${f.sink_type}`;
     if (kept.has(key)) return false;
     if (f.sink_type === 'xss') {
       const sink = taint.sinks.find(s => s.line === f.sink_line && s.type === 'xss');
@@ -1271,6 +1326,14 @@ export function gateJsStoredContentFlows(
     }
     kept.add(key);
     f.confidence = Math.min(f.confidence, STORED_CONTENT_CONFIDENCE);
+    if (call) {
+      const read = f.source_line;
+      f.source_line = call.callLine;
+      for (const step of f.path) if (step.line === read && step.type === 'source') step.line = call.callLine;
+      if (read !== f.sink_line) {
+        f.steps = [{ file, line: read, note: responseReadNote(call.name) }, ...(f.steps ?? []).filter(st => st.line !== read)];
+      }
+    }
     return true;
   });
 }

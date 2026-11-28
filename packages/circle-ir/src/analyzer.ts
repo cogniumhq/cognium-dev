@@ -92,6 +92,7 @@ import { coalesceNoteLevelFindings } from './analysis/note-coalescer.js';
 import { applyRequireEntryPath } from './analysis/require-entry-path.js';
 import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } from './analysis/constant-caller-gate.js';
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
+import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
 import { dropJsTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
@@ -121,7 +122,10 @@ import {
   dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsOrmEvidence, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
   type JsOrmEvidence,
 } from './analysis/js-mass-assignment.js';
-import { gateJsStoredContentFlows, gateJsStoredContentPaths, jsParameterisedReadDefIds, jsStoredContentIndex } from './analysis/js-stored-content.js';
+import {
+  gateJsStoredContentFlows, gateJsStoredContentPaths, isJsStoredContentSource, jsParameterisedReadDefIds, jsStoredContentIndex,
+  remoteResponseCallLines,
+} from './analysis/js-stored-content.js';
 import { addUntypedQueryFlows, findJsUntypedQueryFlows } from './analysis/js-untyped-query.js';
 import { projectExpressHandlers } from './analysis/js-express-handlers.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
@@ -1587,7 +1591,7 @@ async function analyzeFile(
   // A database read is followed into an HTML response only (stored XSS), a
   // remote API response into SQL, command, path and HTML sinks; both at a
   // lower confidence than request input.
-  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code, storedContent);
+  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code, filePath, storedContent);
 
   // Express query values used as strings without a type check (CWE-1287).
   if (language === 'javascript' || language === 'typescript') {
@@ -1645,6 +1649,10 @@ async function analyzeFile(
   // `String[]`, a commons-cli option, a Mojo `@Parameter`) is tagged and
   // reported at half its confidence.
   if (language === 'java') markToolArgumentFlows({ meta, types, calls, imports, taint });
+
+  // Python, JS/TS, Go: each flow lists the assignments that carry the value
+  // from its source to its sink (`TaintFlowInfo.steps`).
+  addFlowCarrierSteps({ meta, types, calls, dfg, taint }, code.split('\n'));
 
   const unresolved = detectUnresolved(calls, types, dfg);
   const enriched   = buildEnriched(types, calls, taint.sources, taint.sinks);
@@ -1777,6 +1785,33 @@ function unsupportedLanguageIR(code: string, filePath: string, language: Support
  * to the parameter the write persists. A caller passing `{ name: body.name }`,
  * a parse result or another request value is not reported.
  */
+/**
+ * For each JS/TS file whose analysis has a remote API response source: the
+ * line of the call that returned the response, by line of each read of its
+ * text (`remoteResponseCallLines`), read from a fresh parse of the file.
+ */
+async function jsRemoteResponseCallLines(
+  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
+  sourceLines: ReadonlyMap<string, string[]>,
+): Promise<Map<string, Map<number, { callLine: number; name: string }>>> {
+  const out = new Map<string, Map<number, { callLine: number; name: string }>>();
+  for (const { file, analysis } of fileAnalyses) {
+    const language = analysis.meta.language;
+    if (language !== 'javascript' && language !== 'typescript') continue;
+    if (!analysis.taint.sources.some(s => s.type === 'network_input' && isJsStoredContentSource(s))) continue;
+    const lines = sourceLines.get(file);
+    if (!lines) continue;
+    const code = lines.join('\n');
+    const tree = await parse(code, /\.[jt]sx$/i.test(file) ? 'tsx' : language);
+    try {
+      out.set(file, remoteResponseCallLines(jsStoredContentIndex(tree.rootNode, code)));
+    } finally {
+      disposeTree(tree);
+    }
+  }
+  return out;
+}
+
 async function keepWholeBodyMassAssignmentPaths(
   fileAnalyses: Array<{ file: string; analysis: CircleIR }>,
   paths: TaintPath[],
@@ -2427,7 +2462,9 @@ export async function analyzeProject(
   // 2.4 (#684) — per-file flows on sink files for cross-file paths (gate parity).
   // 2.3.6 — a database read or a remote API response reaches only the sinks
   //         it is followed into in one file (js-stored-content.ts).
-  crossFileResult.taintPaths = gateJsStoredContentPaths(crossFileResult.taintPaths, fileAnalyses, sourceLinesByFile);
+  crossFileResult.taintPaths = gateJsStoredContentPaths(
+    crossFileResult.taintPaths, fileAnalyses, sourceLinesByFile, await jsRemoteResponseCallLines(fileAnalyses, sourceLinesByFile),
+  );
 
   promoteCrossFilePathsToSinkFlows(fileAnalyses, crossFileResult.taintPaths);
   markCrossFileToolArgumentPaths(fileAnalyses, crossFileResult.taintPaths);

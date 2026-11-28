@@ -4,6 +4,7 @@
  * per-file vulnerability list that `cross_file_taint_paths` already carries.
  */
 import type { TaintFlowInfo, TaintFlowStep, TaintPath } from '../types/index.js';
+import { pathSteps } from './carrier-steps.js';
 
 type FileTaint = {
   file: string;
@@ -44,6 +45,7 @@ export function promoteCrossFilePathsToSinkFlows(
       type: i === 0 ? 'source' : i === tp.hops.length - 1 ? 'sink' : 'use',
     }));
 
+    const steps = pathSteps(tp);
     flows.push({
       source_line: tp.source.line,
       source_file: tp.source.file,
@@ -53,6 +55,7 @@ export function promoteCrossFilePathsToSinkFlows(
       path,
       confidence: tp.confidence,
       sanitized: false,
+      ...(steps.length > 0 ? { steps } : {}),
     });
     fa.analysis.taint.flows = flows;
   }
