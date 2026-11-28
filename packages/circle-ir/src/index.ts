@@ -147,6 +147,7 @@ export type {
   PassCategory,
   SarifLevel,
   SastFinding,
+  FindingStep,
   MetricCategory,
   MetricValue,
   FileMetrics,

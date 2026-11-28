@@ -7,6 +7,10 @@
  *   - fixed.ts       — the same handlers with linear regexes: zero
  *   - safe-shapes.ts — near misses (values not from the request, linear or
  *                      bounded patterns, nothing mandatory after the group): zero
+ *   - h3-vulnerable.ts / h3-safe.ts         — h3 handlers, `new RegExp('…')`,
+ *                      overlapping alternation; FLAG / SOURCE lines, and zero
+ *   - flask_vulnerable.py / flask_safe.py   — Python `re` and compiled
+ *                      patterns on Flask request input; FLAG / SOURCE lines, and zero
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
@@ -14,11 +18,14 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { analyze, initAnalyzer } from '../../../src/analyzer.js';
+import { hasExponentialBacktracking } from '../../../src/analysis/regex-backtracking.js';
 import {
   MAX_GROUP_DEPTH,
   MAX_SOURCE_LENGTH,
   isExponentialRegex,
   parseRegex,
+  pythonStringValue,
+  regExpConstructorLiteral,
   requestMemberBase,
   splitRegexLiteral,
   stripWrappers,
@@ -191,12 +198,120 @@ describe('redos-regex-literal: fixtures', () => {
   });
 
   it('other languages are not scanned', async () => {
-    const code = 'import re\ndef f(request):\n    return re.match(r"^(a+)+$", request.args["q"])\n';
-    expect(redos(await analyze(code, 'a.py', 'python'))).toEqual([]);
+    const code = 'package main\n\nimport "regexp"\n\nvar re = regexp.MustCompile(`^(a+)+$`)\n';
+    expect(redos(await analyze(code, 'a.go', 'go'))).toEqual([]);
   });
 
   it('can be disabled', async () => {
     const r = await analyze(fixture('vulnerable.ts'), 'vulnerable.ts', 'typescript', { disabledPasses: ['redos-regex-literal'] } as never);
     expect(redos(r)).toEqual([]);
+  });
+});
+
+const marked = (code: string, mark: string) => code.split('\n').flatMap((l, i) => (l.includes(mark) ? [i + 1] : []));
+
+describe('redos-regex-literal: overlapping alternation and other dialects', () => {
+  it.each([
+    '^(a|a)*$',
+    '^(\\d|\\d\\d)+$',
+    '(a|a)*b',
+    '^(\\w|\\d)+$',
+    '^(?:a|ab|b)*c$',
+    '^(x+x+)+y$',
+    '^(a*b*)*$',
+    '^(\\d{1,3}\\.?)+$',
+  ])('%s is exponential', (src) => {
+    expect(isExponentialRegex(src)).toBe(true);
+  });
+
+  it.each([
+    '^(a|b)*$',
+    '^\\d+\\d+$',
+    '^(\\d+,)*\\d+$',
+    '^(?:[a-z]+\\.)*[a-z]+$',
+    '^(\\d{1,3}\\.)+$',
+    '(a|a)*',
+    '^(a|a)*b?',
+  ])('%s is not reported', (src) => {
+    expect(isExponentialRegex(src)).toBe(false);
+  });
+
+  it('flags: case folding makes two branches overlap; dotAll and multiline are read', () => {
+    expect(isExponentialRegex('^(a|A)*!$')).toBe(false);
+    expect(isExponentialRegex('^(a|A)*!$', 'i')).toBe(true);
+    expect(isExponentialRegex('^(.|\\n)*x$')).toBe(false);
+    expect(isExponentialRegex('^(.|\\n)*x$', 's')).toBe(true);
+  });
+
+  it('Python syntax: named groups, inline flags, verbose mode, \\Z, fullmatch', () => {
+    const py = (src: string, opts: { flags?: string; fullMatch?: boolean } = {}) =>
+      hasExponentialBacktracking(src, { dialect: 'python', ...opts });
+    expect(py('^(?P<user>[a-z0-9._-]+)+@x\\.com\\Z')).toBe(true);
+    expect(py('(?i)^(a|A)*!')).toBe(true);
+    expect(py('(?x) ^ ( \\w+ \\s? )* $   # words')).toBe(true);
+    expect(py('(?#note)^(\\w+\\s?)*$')).toBe(true);
+    expect(py('(\\d|\\d\\d)+')).toBe(false);
+    expect(py('(\\d|\\d\\d)+', { fullMatch: true })).toBe(true);
+    expect(py('^(?P<a>x+)(?P=a)+$')).toBe(false); // backreference: skipped
+    expect(py('^(?>a+)+$')).toBe(false); // atomic group: skipped
+    expect(py('^(a++)+$')).toBe(false); // possessive: skipped
+  });
+
+  it('reads literal arguments of the RegExp constructor and Python strings', () => {
+    expect(regExpConstructorLiteral("new RegExp('^(a+)+$', 'i')")).toEqual({ source: '^(a+)+$', flags: 'i' });
+    expect(regExpConstructorLiteral('RegExp("\\\\d+")')).toEqual({ source: '\\d+', flags: '' });
+    expect(regExpConstructorLiteral('new RegExp(`^${p}$`)')).toBeNull();
+    expect(regExpConstructorLiteral('new RegExp(pattern)')).toBeNull();
+    expect(pythonStringValue("r'^(\\w+)+$'")).toBe('^(\\w+)+$');
+    expect(pythonStringValue("'\\\\d' r'+'")).toBe('\\d+');
+    expect(pythonStringValue("f'{x}+'")).toBeNull();
+  });
+});
+
+describe('redos-regex-literal: h3 handlers and Python views', () => {
+  beforeAll(async () => { await initAnalyzer(); });
+
+  it('h3-vulnerable.ts: one finding per FLAG line, each with its SOURCE line and the bindings between', async () => {
+    const code = fixture('h3-vulnerable.ts');
+    const found = redos(await analyze(code, 'h3-vulnerable.ts', 'typescript'));
+    expect(found.map(f => f.line)).toEqual(marked(code, '// FLAG'));
+    expect(found.map(f => f.source?.line)).toEqual(marked(code, 'SOURCE'));
+    const tidy = found[2];
+    expect(tidy.steps).toEqual([{ file: 'h3-vulnerable.ts', line: tidy.line - 1, note: '`name` holds the request value' }]);
+    expect(found.every(f => f.cwe === 'CWE-1333' && f.severity === 'medium')).toBe(true);
+  });
+
+  it('h3-safe.ts: no finding', async () => {
+    expect(redos(await analyze(fixture('h3-safe.ts'), 'h3-safe.ts', 'typescript'))).toEqual([]);
+  });
+
+  it('flask_vulnerable.py: one finding per FLAG line, each with its SOURCE line', async () => {
+    const code = fixture('flask_vulnerable.py');
+    const found = redos(await analyze(code, 'flask_vulnerable.py', 'python'));
+    expect(found.map(f => f.line).sort((a, b) => a - b)).toEqual(marked(code, '# FLAG'));
+    const bySink = new Map(found.map(f => [f.line, f.source?.line]));
+    const sources = marked(code, 'SOURCE');
+    expect(marked(code, '# FLAG').map(l => bySink.get(l))).toEqual(sources);
+    expect(found.find(f => f.line === sources[1] + 2)?.steps?.map(s => s.line)).toEqual([sources[1] + 1]);
+  });
+
+  it('flask_safe.py: no finding', async () => {
+    expect(redos(await analyze(fixture('flask_safe.py'), 'flask_safe.py', 'python'))).toEqual([]);
+  });
+
+  it('Express: `new RegExp` bound once, a request value through a local', async () => {
+    const code = [
+      "const app = require('express')();",
+      "const EMAIL = new RegExp('^([a-z0-9._-]+)+@example\\\\.com$');",
+      "app.get('/check', (req, res) => {",
+      '  const email = String(req.query.email);',
+      '  res.json({ ok: EMAIL.test(email) });',
+      '});',
+      "app.get('/safe', (req, res) => {",
+      "  res.json({ ok: /^[a-z0-9._-]+@example\\.com$/.test(String(req.query.email)) });",
+      '});',
+    ].join('\n');
+    const found = redos(await analyze(code, 'app.js', 'javascript'));
+    expect(found.map(f => [f.line, f.source?.line])).toEqual([[5, 4]]);
   });
 });
