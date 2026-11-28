@@ -420,6 +420,7 @@ export const SINK_TYPES = [
   "prototype_pollution",
   "regex_dos",
   "unsafe_memory",
+  "improper_type_validation",
   "external_taint_escape",
 ] as const;
 
