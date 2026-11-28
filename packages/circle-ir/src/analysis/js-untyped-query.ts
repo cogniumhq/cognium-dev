@@ -222,10 +222,21 @@ function handlerName(head: string): string | undefined {
     const before = h.slice(0, -last.length).trimEnd();
     if (!/[=:.]$/.test(before)) return last;
   }
-  const c = compact(h);
   // `list: RequestHandler =`, `list =`, `exports.list =`, `'list':`.
-  const typed = /([A-Za-z_$][\w$]*)\??:[^=:(){};,]*=$/.exec(c) ?? /([A-Za-z_$][\w$]*)=$/.exec(c) ?? /['"]?([A-Za-z_$][\w$]*)['"]?:$/.exec(c);
-  const name = typed?.[1];
+  let c = compact(h);
+  let name: string | undefined;
+  if (c.endsWith('=')) {
+    c = c.slice(0, -1);
+    // A type annotation: `list:RequestHandler`, `list?:Handler<Req>`.
+    const colon = c.lastIndexOf(':');
+    if (colon > 0 && /^[\w$.<>[\]|&, ]+$/.test(c.slice(colon + 1))) {
+      const before = c.slice(0, colon).replace(/\?$/, '');
+      if (trailingIdentifier(before)) c = before;
+    }
+    name = trailingIdentifier(c);
+  } else if (c.endsWith(':')) {
+    name = trailingIdentifier(c.slice(0, -1).replace(/['"]$/, ''));
+  }
   return name && name !== 'exports' && name !== 'default' ? name : undefined;
 }
 

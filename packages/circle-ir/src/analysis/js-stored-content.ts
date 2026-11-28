@@ -1025,9 +1025,16 @@ function numericColumns(index: JsStoredContentIndex, read: DbRead): Set<string> 
   items.push(list.slice(start));
   for (const raw of items) {
     const item = raw.trim().replace(/^distinct\s+/i, '');
-    const aliased = /^([\s\S]*?)\s+(?:as\s+)?[`"[]?([A-Za-z_][\w]*)[`"\]]?$/i.exec(item);
-    const expr = (aliased ? aliased[1]! : item).trim();
-    const name = (aliased ? aliased[2]! : expr.split('.').pop()!.replace(/[`"[\]]/g, '')).toLowerCase();
+    // `expr AS alias`, `expr alias`, or a bare column.
+    const words = item.split(/\s+/);
+    const last = (words[words.length - 1] ?? '').replace(/^[`"[]|[`"\]]$/g, '');
+    let expr = item;
+    let name = '';
+    if (words.length >= 2 && /^[A-Za-z_]\w*$/.test(last)) {
+      const head = words.slice(0, words[words.length - 2]!.toLowerCase() === 'as' ? -2 : -1).join(' ');
+      if ((head.match(/\(/g) ?? []).length === (head.match(/\)/g) ?? []).length) { expr = head; name = last.toLowerCase(); }
+    }
+    if (!name) name = expr.split('.').pop()!.replace(/[`"[\]]/g, '').toLowerCase();
     const computed = /^(?:count|sum|avg|total|length|char_length|octet_length|abs|round|floor|ceil|ceiling)\s*\(/i.test(expr)
       || /^cast\s*\([\s\S]*\bas\s+(?:int|integer|bigint|smallint|real|float|double|numeric|decimal)\b/i.test(expr)
       || /::\s*(?:int|integer|bigint|smallint|numeric|float|real)\b/i.test(expr)

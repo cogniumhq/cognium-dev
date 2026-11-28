@@ -32,7 +32,13 @@ export interface ExpressRegistrations {
 
 /** Does the file import or require `express` for a value (not `import type`)? */
 export function importsExpress(code: string): boolean {
-  return /(?:^|[\s;])import\s+(?!type\s)[^;'"]*?\bfrom\s*['"]express['"]|require\s*\(\s*['"]express['"]\s*\)/m.test(code);
+  if (/\brequire\s*\(\s*['"]express['"]\s*\)/.test(code)) return true;
+  for (const m of code.matchAll(/\bfrom\s*['"]express['"]/g)) {
+    // The statement the `from` ends: not an `import type { … }`.
+    const at = code.lastIndexOf('import', m.index);
+    if (at >= 0 && !/^import\s+type\s/.test(code.slice(at, at + 20))) return true;
+  }
+  return false;
 }
 
 /** Right-hand sides that build an Express application or router. */
@@ -44,10 +50,10 @@ const EXPRESS_FACTORY = /^(?:new\s+)?(?:express(?:\s*\.\s*Router)?|Router|requir
  */
 function bindings(code: string, masked: string): Map<string, boolean> {
   const out = new Map<string, boolean>();
-  const re = /(?<![\w$.])(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?|(this\s*\.\s*[A-Za-z_$][\w$]*))\s*=(?![=>])\s*/g;
+  const re = /(?<![\w$.])(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:[^=;\n]*[^=;\n\s])?|(this\s*\.\s*[A-Za-z_$][\w$]*))\s*=(?![=>])/g;
   for (const m of masked.matchAll(re)) {
     const name = (m[1] ?? m[2]!).replace(/\s+/g, '');
-    const rhs = code.slice(m.index! + m[0].length, m.index! + m[0].length + 80);
+    const rhs = code.slice(m.index! + m[0].length, m.index! + m[0].length + 80).trimStart();
     const express = EXPRESS_FACTORY.test(rhs);
     out.set(name, (out.get(name) ?? false) || express);
   }
@@ -187,6 +193,6 @@ export function projectExpressHandlers(
 /** The name of a module's default-exported function (`export default function list`, `export default list`, `module.exports = list`). */
 function defaultExportName(lines: readonly string[]): string | undefined {
   const code = lines.join('\n');
-  const m = /export\s+default\s+(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)|export\s+default\s+([A-Za-z_$][\w$]*)\s*;?\s*$|module\.exports\s*=\s*([A-Za-z_$][\w$]*)\s*;?\s*$/m.exec(code);
+  const m = /export\s+default\s+(?:async\s+)?function(?:\s*\*)?\s*([A-Za-z_$][\w$]*)|export\s+default\s+([A-Za-z_$][\w$]*)[ \t]*;?$|module\.exports\s*=\s*([A-Za-z_$][\w$]*)[ \t]*;?$/m.exec(code);
   return m ? (m[1] ?? m[2] ?? m[3]) : undefined;
 }

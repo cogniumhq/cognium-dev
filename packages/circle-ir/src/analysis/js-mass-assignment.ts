@@ -108,9 +108,11 @@ function bagRead(n: SyntaxNode | null): SyntaxNode | null {
   const e = unwrap(n);
   if (!e) return null;
   if (e.type === 'member_expression' && BAG.test(norm(e.text))) return e;
-  if (e.type === 'call_expression' && JSON_BODY.test(norm(e.text))) {
+  if (n && e.type === 'call_expression' && JSON_BODY.test(norm(e.text))) {
     // `await req.json()`, also inside parentheses (`{ ...(await req.json()) }`).
-    for (let p = e.parent; p && n && p.startIndex >= n.startIndex && p.endIndex <= n.endIndex; p = p.parent) {
+    const from = n.startIndex;
+    const to = n.endIndex;
+    for (let p = e.parent; p && p.startIndex >= from && p.endIndex <= to; p = p.parent) {
       if (p.type === 'await_expression') return e;
     }
   }
@@ -668,12 +670,22 @@ export interface JsOrmModuleFacts {
 /** `JsOrmModuleFacts` of the JS/TS files of a project, by file path (`AnalyzerOptions.jsOrmEvidence`). */
 export type JsOrmEvidence = Record<string, JsOrmModuleFacts>;
 
-const MODEL_BASE = String.raw`(?:[\w$]+\s*\.\s*)?(?:Model|BaseEntity)\b`;
+// The patterns below read compacted text (`compactCode`): one space between
+// words, none beside punctuation, so they need no optional whitespace.
+const MODEL_BASE = String.raw`(?:[\w$]+\.)?(?:Model|BaseEntity)\b`;
 /** `sequelize.define('Name', …)`, `mongoose.model('Name', schema)`, `model<T>('Name', schema)`: a model named by a string. */
-const MODEL_FACTORY = String.raw`(?:[\w$]+\s*\.\s*)?(?:define|model)\s*(?:<[^>()]*>)?\s*\(\s*['"\`]`;
+const MODEL_FACTORY = String.raw`(?:[\w$]+\.)?(?:define|model)(?:<[^>()]*>)?\(['"\x60]`;
 const REPOSITORY_METHOD = /^(?:getRepository|getMongoRepository|getTreeRepository|getCustomRepository|withRepository)$/;
-const REPOSITORY_CALL = String.raw`${REPOSITORY_METHOD.source.slice(1, -1)}\s*\(`;
-const DATA_SOURCE_NEW = String.raw`(?:await\s+)?(?:new\s+(?:[\w$]+\s*\.\s*)?DataSource\s*\(|createConnection\s*\()`;
+const REPOSITORY_CALL = String.raw`${REPOSITORY_METHOD.source.slice(1, -1)}\(`;
+const DATA_SOURCE_NEW = String.raw`(?:await )?(?:new (?:[\w$]+\.)?DataSource\(|createConnection\()`;
+/** A declaration's head: `const Name =`, `let Name: Type =` (compacted). */
+const DECLARED = String.raw`(?:const|let|var) ([A-Za-z_$][\w$]*)(?::[^=;]+)?=`;
+const DECORATORS = String.raw`(?:@[\w$.]+(?:\([^)]*\))? ?)*`;
+
+/** `text` with whitespace runs as one space and none beside punctuation (as `compact` in js-untyped-query). */
+function compactCode(text: string): string {
+  return text.replace(/\s+/g, ' ').replace(/ ?([.,;:()[\]{}=<>?!&|+*/%-]) ?/g, '$1');
+}
 
 /**
  * The ORM facts of one JS/TS file, read from its text with literals and
@@ -683,34 +695,35 @@ const DATA_SOURCE_NEW = String.raw`(?:await\s+)?(?:new\s+(?:[\w$]+\s*\.\s*)?Data
  * (Sequelize) or `model('Name', schema)` (Mongoose).
  */
 export function ormFacts(code: string): JsOrmModuleFacts {
-  const m = maskLiterals(code);
+  const m = compactCode(maskLiterals(code));
   const models = new Set<string>();
   const repositories = new Set<string>();
   const dataSources = new Set<string>();
   const others = new Set<string>();
-  for (const x of m.matchAll(new RegExp(String.raw`class\s+([A-Z][\w$]*)\s*(?:<[^>{]*>)?\s+extends\s+${MODEL_BASE}`, 'g'))) models.add(x[1]!);
-  for (const x of m.matchAll(/@Entity\s*\([^)]*\)\s*(?:@[\w$.]+\s*(?:\([^)]*\))?\s*)*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Z][\w$]*)/g)) models.add(x[1]!);
-  for (const x of m.matchAll(new RegExp(String.raw`(?:const|let|var)\s+([A-Z][\w$]*)\s*(?::[^=;]+)?=\s*${MODEL_FACTORY}`, 'g'))) models.add(x[1]!);
-  for (const x of m.matchAll(new RegExp(String.raw`(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*[^;\n]*?\.\s*${REPOSITORY_CALL}`, 'g'))) repositories.add(x[1]!);
-  for (const x of m.matchAll(new RegExp(String.raw`(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*${DATA_SOURCE_NEW}`, 'g'))) dataSources.add(x[1]!);
-  for (const x of m.matchAll(/class\s+([A-Z][\w$]*)\s*(?:<[^>{]*>)?\s*(?:implements\s+[^{]+)?\{|function\s*\*?\s*([A-Z][\w$]*)\s*\(|(?:const|let|var)\s+([A-Z][\w$]*)\s*(?::[^=;]+)?=\s*(?:\{|\[|new\s|function\b|class\b|async\b|\([^()]*\)\s*=>)/g)) {
+  for (const x of m.matchAll(new RegExp(String.raw`class ([A-Z][\w$]*)(?:<[^>{]*>)? ?extends ${MODEL_BASE}`, 'g'))) models.add(x[1]!);
+  for (const x of m.matchAll(new RegExp(String.raw`@Entity\([^)]*\)${DECORATORS}(?:export )?(?:default )?(?:abstract )?class ([A-Z][\w$]*)`, 'g'))) models.add(x[1]!);
+  for (const x of m.matchAll(new RegExp(`${DECLARED}${MODEL_FACTORY}`, 'g'))) if (/^[A-Z]/.test(x[1]!)) models.add(x[1]!);
+  for (const x of m.matchAll(new RegExp(String.raw`${DECLARED}[^;]*?\.${REPOSITORY_CALL}`, 'g'))) repositories.add(x[1]!);
+  for (const x of m.matchAll(new RegExp(`${DECLARED}${DATA_SOURCE_NEW}`, 'g'))) dataSources.add(x[1]!);
+  const other = new RegExp(String.raw`class ([A-Z][\w$]*)(?:<[^>{]*>)?(?: ?implements [^{]+)?\{|function[ *]([A-Z][\w$]*)\(|${DECLARED}(?:\{|\[|new |function\b|class\b|async\b|\([^()]*\)=>)`, 'g');
+  for (const x of m.matchAll(other)) {
     const name = (x[1] ?? x[2] ?? x[3])!;
-    if (!models.has(name)) others.add(name);
+    if (/^[A-Z]/.test(name) && !models.has(name)) others.add(name);
   }
   let defaultExport: JsOrmModuleFacts['defaultExport'];
-  const dflt = /(?:export\s+default|module\.exports\s*=)\s*([^;\n]*)/.exec(m)?.[1]?.trim() ?? '';
-  if (new RegExp(String.raw`^(?:class\s+[\w$]*\s*(?:<[^>{]*>)?\s*extends\s+${MODEL_BASE}|${MODEL_FACTORY})`).test(dflt)) defaultExport = 'model';
+  const dflt = /(?:export default|module\.exports=)([^;]*)/.exec(m)?.[1]?.trim() ?? '';
+  if (new RegExp(String.raw`^(?:class(?: [\w$]+)?(?:<[^>{]*>)? ?extends ${MODEL_BASE}|${MODEL_FACTORY})`).test(dflt)) defaultExport = 'model';
   else if (new RegExp(`^${DATA_SOURCE_NEW}`).test(dflt)) defaultExport = 'dataSource';
-  else if (new RegExp(String.raw`\.\s*${REPOSITORY_CALL}`).test(dflt)) defaultExport = 'repository';
+  else if (new RegExp(String.raw`\.${REPOSITORY_CALL}`).test(dflt)) defaultExport = 'repository';
   else {
-    const id = /^([A-Za-z_$][\w$]*)\s*$/.exec(dflt)?.[1];
+    const id = /^[A-Za-z_$][\w$]*$/.test(dflt) ? dflt : undefined;
     if (id && models.has(id)) defaultExport = 'model';
     else if (id && repositories.has(id)) defaultExport = 'repository';
     else if (id && dataSources.has(id)) defaultExport = 'dataSource';
   }
-  if (!defaultExport && /@Entity\s*\([^)]*\)\s*(?:@[\w$.]+\s*(?:\([^)]*\))?\s*)*export\s+default\s+class\b/.test(m)) defaultExport = 'model';
+  if (!defaultExport && new RegExp(String.raw`@Entity\([^)]*\)${DECORATORS}export default class\b`).test(m)) defaultExport = 'model';
   const imports = new Set<string>();
-  for (const x of code.matchAll(/(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*\(\s*)(['"])(\.{1,2}\/[^'"\n]*|\.{1,2})\1/g)) imports.add(x[2]!);
+  for (const x of code.matchAll(/\b(?:from|require\(|import\()[ \t]*(['"])(\.\.?(?:\/[^'"\n]*)?)\1/g)) imports.add(x[2]!);
   const out: JsOrmModuleFacts = {};
   if (models.size > 0) out.models = [...models];
   if (repositories.size > 0) out.repositories = [...repositories];
@@ -923,7 +936,7 @@ function repositoryIndex(root: SyntaxNode, bindings: readonly ImportBinding[], p
   };
   const isDataSourceValue = (n: SyntaxNode | null): boolean => {
     const v = unwrap(n);
-    return !!v && new RegExp(`^${DATA_SOURCE_NEW}`).test(n?.text.trim() ?? '') && (v.type === 'new_expression' || v.type === 'call_expression');
+    return !!v && (v.type === 'new_expression' || v.type === 'call_expression') && new RegExp(`^${DATA_SOURCE_NEW}`).test(compactCode(n?.text ?? '').trim());
   };
   const typeOf = (n: SyntaxNode): string => n.namedChildren.find((c) => c?.type === 'type_annotation')?.text ?? '';
   const stack: SyntaxNode[] = [root];
