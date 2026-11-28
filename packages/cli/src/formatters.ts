@@ -27,8 +27,10 @@ export interface Vulnerability {
   source?: { file: string; line: number };
   /**
    * Places between `source` and the finding's line that the value passes
-   * through, in order, for a finding whose pass follows the value itself
-   * (`SastFinding.steps`). SARIF `codeFlows` lists them between source and sink.
+   * through, in order: the assignments that carry a taint flow's value and the
+   * call that hands it to another file (`TaintFlowInfo.steps`), or what a pass
+   * that follows the value itself records (`SastFinding.steps`). SARIF
+   * `codeFlows` lists them between source and sink.
    */
   steps?: Array<{ file: string; line: number; note: string }>;
   /**
@@ -124,6 +126,7 @@ export function flowVulnerability(
     source_file?: string;
     sink_line: number;
     tags?: string[];
+    steps?: Array<{ file: string; line: number; note: string }>;
   },
   file: string,
 ): Vulnerability {
@@ -135,6 +138,9 @@ export function flowVulnerability(
     cwe: SINK_CWE[flow.sink_type],
     category: 'security',
     source: { file: flow.source_file ?? file, line: flow.source_line },
+    ...(flow.steps && flow.steps.length > 0
+      ? { steps: flow.steps.map(st => ({ file: st.file, line: st.line, note: st.note })) }
+      : {}),
     ...(flow.tags && flow.tags.length > 0 ? { tags: [...flow.tags] } : {}),
   };
 }
@@ -1148,7 +1154,7 @@ function generateSarifResults(results: ScanResult[], crossFileData?: CrossFileDa
       ],
       codeFlows: taintCodeFlows(
         { file: p.source.file, line: p.source.line, text: `Source: ${p.source.type}` },
-        (p.hops ?? []).map(h => ({ file: h.file, line: h.line, text: h.method ? `Step in ${h.method}` : 'Step' })),
+        (p.hops ?? []).map(h => ({ file: h.file, line: h.line, text: h.note ?? (h.method ? `Step in ${h.method}` : 'Step') })),
         { file: p.sink.file, line: p.sink.line, text: `Sink: ${p.sink.type}` },
       ),
       properties: {

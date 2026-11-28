@@ -92,6 +92,7 @@ import { coalesceNoteLevelFindings } from './analysis/note-coalescer.js';
 import { applyRequireEntryPath } from './analysis/require-entry-path.js';
 import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } from './analysis/constant-caller-gate.js';
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
+import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
 import { dropJsTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
@@ -1573,7 +1574,7 @@ async function analyzeFile(
   // A database read is followed into an HTML response only (stored XSS), a
   // remote API response into SQL, command, path and HTML sinks; both at a
   // lower confidence than request input.
-  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code);
+  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code, filePath);
 
   // Express query values used as strings without a type check (CWE-1287).
   if (language === 'javascript' || language === 'typescript') {
@@ -1636,6 +1637,10 @@ async function analyzeFile(
   // `String[]`, a commons-cli option, a Mojo `@Parameter`) is tagged and
   // reported at half its confidence.
   if (language === 'java') markToolArgumentFlows({ meta, types, calls, imports, taint });
+
+  // Python, JS/TS, Go: each flow lists the assignments that carry the value
+  // from its source to its sink (`TaintFlowInfo.steps`).
+  addFlowCarrierSteps({ meta, types, calls, dfg, taint }, code.split('\n'));
 
   const unresolved = detectUnresolved(calls, types, dfg);
   const enriched   = buildEnriched(types, calls, taint.sources, taint.sinks);
