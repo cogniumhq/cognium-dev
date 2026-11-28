@@ -27,9 +27,17 @@
  * `extends Model`, `@Entity`). Explicit fields (`{ name: body.name }`),
  * `pick(...)`, and any parse or validation result (`schema.parse(body)`) are
  * not the whole body and are not reported; a zod `safeParse` that only
- * checks the body before the body itself is saved does not change that. A
- * local the handler changes after binding it (`delete obj.role`,
- * `obj.role = 'user'`, reassignment) is not followed.
+ * checks the body before the body itself is saved does not change that.
+ *
+ * A local stays the body through other locals (`const record: Account = payload`)
+ * and object spreads (`{ ...payload, role: 'member' }`), and when the handler
+ * sets or overwrites a property on it (`payload.id = Number(req.params.id)`):
+ * the client's other fields are still there. It stops being the body when it
+ * is reassigned to another value (`payload = { name: payload.name }`,
+ * `payload = pick(…)`), or when `delete payload.role` removals take out every sensitive column (ids,
+ * ownership, roles and privilege flags, account state, secrets) of a model
+ * or table this file defines. When the columns are not known, removals do
+ * not end it.
  *
  * When the value is a parameter of the enclosing function
  * (`saveUser(user) { db.update(t).set(user) }`) the write is returned as a
@@ -120,6 +128,17 @@ interface Alias {
   scope: SyntaxNode;
   line: number;
   bag: SyntaxNode;
+  /** The locals the body passed through before this one (`payload` for `const record = payload`), oldest first. */
+  via: Array<{ name: string; line: number }>;
+}
+
+/** A binding of a local: a declarator or an assignment to the bare name. */
+interface Binding {
+  scope: SyntaxNode;
+  /** Offset from which the binding holds (the end of its statement's value). */
+  at: number;
+  /** Set when the value is still the whole request body. */
+  alias?: Alias;
 }
 
 export interface JsMassAssignment {
@@ -134,11 +153,27 @@ interface BodyIndex {
   assignments: SyntaxNode[];
   calls: SyntaxNode[];
   news: SyntaxNode[];
-  /** Locals of a function changed after they were bound (`delete x.role`, `x.role = …`, `x = …`). */
-  changed(name: string, scope: SyntaxNode): boolean;
-  /** The binding of `id` to the whole request body, when it is one and is not changed. */
-  aliasOf(id: SyntaxNode): Alias | undefined;
+  /**
+   * The binding of the whole request body that the local `id` reads, or
+   * undefined. Setting or overwriting a property (`payload.id = …`) keeps it
+   * the body: the client's other fields are still there. Reassigning the local
+   * to another value (`payload = { name: payload.name }`, `payload = pick(…)`)
+   * ends it. `delete payload.role` removals end it only when `sensitive` (the columns of
+   * the written model that a client must not set) is known and all of them
+   * are removed.
+   */
+  aliasOf(id: SyntaxNode, sensitive?: ReadonlySet<string>): Alias | undefined;
+  /**
+   * The parameter `id` names, when no binding in its function replaces it
+   * before `id` and its sensitive fields (see `aliasOf`) are not all removed.
+   */
+  wholeParameter(id: SyntaxNode, sensitive?: ReadonlySet<string>): boolean;
+  /** `aliasOf` for a written value: a body read, a local, or an object spreading one (`{ ...req.body, role: 'member' }`). */
+  valueAliasOf(value: SyntaxNode, sensitive?: ReadonlySet<string>): Alias | undefined;
 }
+
+/** A field a client must not set itself: identity, ownership, privilege, account state, secrets. */
+const SENSITIVE_FIELD = /^(?:_?id|uuid|(?:user|owner|author|creator|tenant|org|organization|account|team|company)_?id|owner|roles?|(?:is_?)?(?:admin|staff|superuser|moderator)|permissions?|privileges?|scopes?|(?:is_?)?(?:verified|approved|active|banned)|email_?verified|balance|credits?|plan|tier|password(?:_?hash)?|hash|salt|(?:api_?|access_?|refresh_?|reset_?)?(?:token|key|secret))$/i;
 
 /** The nodes of a file that bind, change and write the request body. */
 function indexBodies(root: SyntaxNode): BodyIndex {
@@ -161,45 +196,115 @@ function indexBodies(root: SyntaxNode): BodyIndex {
     }
   }
 
-  // Locals bound to the whole body.
-  const aliases = new Map<string, Alias[]>();
-  const addAlias = (name: string, a: Alias): void => {
-    const list = aliases.get(name) ?? [];
-    list.push(a);
-    aliases.set(name, list);
+  // Bindings of locals in source order: a later one reads the earlier ones
+  // (`const payload = req.body; const record = payload;`).
+  const bindings = new Map<string, Binding[]>();
+  const latest = (id: SyntaxNode): Binding | undefined => {
+    let best: Binding | undefined;
+    for (const b of bindings.get(id.text) ?? []) {
+      if (b.at <= id.startIndex && isAncestor(b.scope, id) && (!best || b.at > best.at)) best = b;
+    }
+    return best;
   };
-  for (const d of declarators) {
-    const bag = bagRead(d.childForFieldName('value'));
-    const name = d.childForFieldName('name');
-    const scope = enclosingFunction(d);
-    if (!bag || !name || !scope) continue;
-    if (name.type === 'identifier') addAlias(name.text, { scope, line: name.startPosition.row + 1, bag });
-    else if (name.type === 'object_pattern') {
-      // `const { id, ...rest } = req.body`: the rest is the body without `id`.
-      for (let i = 0; i < name.namedChildCount; i++) {
-        const p = name.namedChild(i);
-        const id = p?.type === 'rest_pattern' ? p.namedChild(0) : null;
-        if (id?.type === 'identifier') addAlias(id.text, { scope, line: id.startPosition.row + 1, bag });
+  /** The alias a value is, when it is the whole body: a body read, a local bound to it, or `{ ...body }`. */
+  const valueAlias = (value: SyntaxNode | null, scope: SyntaxNode, line: number): Alias | undefined => {
+    const fromNode = (n: SyntaxNode | null): Alias | undefined => {
+      const bag = bagRead(n);
+      if (bag) return { scope, line, bag, via: [] };
+      const v = unwrap(n);
+      const prev = v?.type === 'identifier' ? latest(v)?.alias : undefined;
+      return prev ? { scope, line, bag: prev.bag, via: [...prev.via, { name: v!.text, line: prev.line }] } : undefined;
+    };
+    const direct = fromNode(value);
+    if (direct) return direct;
+    const v = unwrap(value);
+    if (v?.type !== 'object') return undefined;
+    for (let i = 0; i < v.namedChildCount; i++) {
+      const el = v.namedChild(i);
+      const spread = el?.type === 'spread_element' ? fromNode(el.namedChild(0)) : undefined;
+      if (spread) return spread;
+    }
+    return undefined;
+  };
+  const ordered = [...declarators, ...assignments].sort((a, b) => a.startIndex - b.startIndex);
+  for (const n of ordered) {
+    const scope = enclosingFunction(n);
+    if (!scope) continue;
+    if (n.type === 'variable_declarator') {
+      const name = n.childForFieldName('name');
+      const value = n.childForFieldName('value');
+      if (!name) continue;
+      const line = name.startPosition.row + 1;
+      if (name.type === 'identifier') {
+        const alias = value ? valueAlias(value, scope, line) : undefined;
+        const list = bindings.get(name.text) ?? [];
+        list.push({ scope, at: n.endIndex, ...(alias ? { alias } : {}) });
+        bindings.set(name.text, list);
+      } else if (name.type === 'object_pattern') {
+        // `const { id, ...rest } = req.body`: the rest is the body without `id`.
+        const bag = bagRead(value);
+        for (let i = 0; i < name.namedChildCount; i++) {
+          const p = name.namedChild(i);
+          const id = p?.type === 'rest_pattern' ? p.namedChild(0) : null;
+          if (id?.type !== 'identifier') continue;
+          const list = bindings.get(id.text) ?? [];
+          list.push({ scope, at: n.endIndex, ...(bag ? { alias: { scope, line: id.startPosition.row + 1, bag, via: [] } } : {}) });
+          bindings.set(id.text, list);
+        }
       }
+    } else {
+      const left = n.childForFieldName('left');
+      if (left?.type !== 'identifier') continue;
+      const alias = valueAlias(n.childForFieldName('right'), scope, left.startPosition.row + 1);
+      const list = bindings.get(left.text) ?? [];
+      list.push({ scope, at: n.endIndex, ...(alias ? { alias } : {}) });
+      bindings.set(left.text, list);
     }
   }
-  for (const a of assignments) {
-    const left = a.childForFieldName('left');
-    const bag = bagRead(a.childForFieldName('right'));
-    const scope = enclosingFunction(a);
-    if (left?.type === 'identifier' && scope && bag) addAlias(left.text, { scope, line: left.startPosition.row + 1, bag });
-  }
-  const changed = (name: string, scope: SyntaxNode): boolean =>
-    assignments.some((a) => {
-      if (!isAncestor(scope, a)) return false;
-      const left = a.childForFieldName('left');
-      if (left?.type === 'identifier') return left.text === name && !bagRead(a.childForFieldName('right'));
-      return left?.type === 'member_expression' && unwrap(left.childForFieldName('object'))?.text === name;
-    }) ||
-    deletes.some((d) => isAncestor(scope, d) && /^delete\s+([A-Za-z_$][\w$]*)\s*[.[]/.exec(d.text)?.[1] === name);
-  const aliasOf = (id: SyntaxNode): Alias | undefined =>
-    (aliases.get(id.text) ?? []).find((a) => isAncestor(a.scope, id) && !changed(id.text, a.scope));
-  return { declarators, assignments, calls, news, changed, aliasOf };
+
+  /** Fields `delete x.f` / `delete x['f']` removes from one of `names` in `scope` between `from` and `to`. */
+  const deletedFields = (names: ReadonlySet<string>, scope: SyntaxNode, from: number, to: number): Set<string> => {
+    const out = new Set<string>();
+    for (const d of deletes) {
+      if (d.startIndex < from || d.startIndex >= to || !isAncestor(scope, d)) continue;
+      const m = /^delete\s+([A-Za-z_$][\w$]*)\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*(['"])([^'"]+)\3\s*\])/.exec(d.text);
+      if (m && names.has(m[1]!)) out.add(m[2] ?? m[4]!);
+    }
+    return out;
+  };
+  const allRemoved = (sensitive: ReadonlySet<string> | undefined, removed: ReadonlySet<string>): boolean =>
+    !!sensitive && removed.size > 0 && [...sensitive].every((f) => removed.has(f));
+
+  const aliasOf = (id: SyntaxNode, sensitive?: ReadonlySet<string>): Alias | undefined => {
+    const b = latest(id);
+    const a = b?.alias;
+    if (!a) return undefined;
+    const names = new Set([id.text, ...a.via.map((v) => v.name)]);
+    return allRemoved(sensitive, deletedFields(names, a.scope, a.bag.startIndex, id.startIndex)) ? undefined : a;
+  };
+  const wholeParameter = (id: SyntaxNode, sensitive?: ReadonlySet<string>): boolean => {
+    const fn = enclosingFunction(id);
+    if (!fn || !paramNames(fn).includes(id.text)) return false;
+    // A binding of the name inside the function replaced the parameter.
+    const b = latest(id);
+    if (b && isAncestor(fn, b.scope)) return false;
+    return !allRemoved(sensitive, deletedFields(new Set([id.text]), fn, fn.startIndex, id.startIndex));
+  };
+  const valueAliasOf = (value: SyntaxNode, sensitive?: ReadonlySet<string>): Alias | undefined => {
+    const v = unwrap(value);
+    if (!v) return undefined;
+    if (v.type === 'identifier') return aliasOf(v, sensitive);
+    return valueAlias(value, enclosingFunction(v) ?? root, v.startPosition.row + 1);
+  };
+  return { declarators, assignments, calls, news, aliasOf, wholeParameter, valueAliasOf };
+}
+
+/** The request body a call argument passes whole, and the locals it passed through. */
+export interface JsWholeBodyArgument {
+  /** The request-body read. */
+  bag: SyntaxNode;
+  /** The locals bound to it on the way to the argument, oldest first (`payload`, then `record`). */
+  steps: Array<{ name: string; line: number }>;
 }
 
 /**
@@ -207,7 +312,7 @@ function indexBodies(root: SyntaxNode): BodyIndex {
  * `line` passes whole (`saveUser(id, user)` after `const user = req.body`), or
  * null when that argument is not the whole body.
  */
-export function jsWholeBodyArgument(root: SyntaxNode, line: number, method: string, index: number): SyntaxNode | null {
+export function jsWholeBodyArgument(root: SyntaxNode, line: number, method: string, index: number): JsWholeBodyArgument | null {
   const idx = indexBodies(root);
   for (const call of idx.calls) {
     if (call.startPosition.row + 1 !== line) continue;
@@ -215,13 +320,11 @@ export function jsWholeBodyArgument(root: SyntaxNode, line: number, method: stri
     const name = f?.type === 'member_expression' ? f.childForFieldName('property')?.text : f?.text;
     if (name !== method) continue;
     const arg = call.childForFieldName('arguments')?.namedChild(index) ?? null;
-    const bag = bagRead(arg);
-    if (bag) return bag;
+    const alias = arg ? idx.valueAliasOf(arg) : undefined;
+    if (!alias) continue;
     const v = unwrap(arg);
-    if (v?.type === 'identifier') {
-      const alias = idx.aliasOf(v);
-      if (alias) return alias.bag;
-    }
+    const steps = [...alias.via, ...(v?.type === 'identifier' ? [{ name: v.text, line: alias.line }] : [])];
+    return { bag: alias.bag, steps };
   }
   return null;
 }
@@ -232,10 +335,17 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
   if (!/\.body\b|\.json\s*\(/.test(code) && !/\.(?:set|values|save|create|update|insert|upsert|merge)\s*\(/.test(code)) return out;
 
   const models = modelNames(root, code);
-  const { declarators, calls, news, changed, aliasOf } = indexBodies(root);
+  const { declarators, calls, news, valueAliasOf, wholeParameter } = indexBodies(root);
+  const columns = schemaColumns(root);
+  /** The columns of model or table `target` a client must not set, when the file defines it. */
+  const sensitiveOf = (target: string | undefined): ReadonlySet<string> | undefined => {
+    const cols = target ? columns.get(target) : undefined;
+    return cols ? new Set([...cols].filter((c) => SENSITIVE_FIELD.test(c))) : undefined;
+  };
 
-  /** A local the scope reads a model instance into (`await Model.findByPk(id)`). */
+  /** A local the scope reads a model instance into (`await Model.findByPk(id)`), with the model. */
   const loadedInstances = new Map<string, SyntaxNode[]>();
+  const loadedModel = new Map<string, string>();
   /** A local holding `new Model(…)`. */
   const constructed = new Map<string, SyntaxNode[]>();
   for (const d of declarators) {
@@ -249,6 +359,7 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
       const obj = f?.type === 'member_expression' ? unwrap(f.childForFieldName('object')) : null;
       if (MODEL_FETCH.test(prop) && obj && (models.has(obj.text) || isRepository(obj))) {
         loadedInstances.set(name.text, [...(loadedInstances.get(name.text) ?? []), scope]);
+        if (models.has(obj.text)) loadedModel.set(name.text, obj.text);
       }
     } else if (value.type === 'new_expression' && models.has(value.childForFieldName('constructor')?.text ?? '')) {
       constructed.set(name.text, [...(constructed.get(name.text) ?? []), scope]);
@@ -263,12 +374,13 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
   };
 
   const emitted = new Set<number>();
-  const report = (call: SyntaxNode, method: string, pos: number, value: SyntaxNode): void => {
+  /** `target` is the model or table written, when known (for `delete` removals, see `aliasOf`). */
+  const report = (call: SyntaxNode, method: string, pos: number, value: SyntaxNode, target?: string): void => {
     const line = call.startPosition.row + 1;
     const v = unwrap(value);
     if (!v || emitted.has(line)) return;
-    const bag = bagRead(value);
-    const alias = !bag && v.type === 'identifier' ? aliasOf(v) : undefined;
+    const sensitive = sensitiveOf(target);
+    const alias = valueAliasOf(value, sensitive);
     const sink: TaintSink = {
       type: 'mass_assignment',
       cwe: 'CWE-915',
@@ -278,11 +390,11 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
       method,
       argPositions: [pos],
     };
-    if (bag || alias) {
-      const src = bag ?? alias!.bag;
-      const srcLine = src.startPosition.row + 1;
-      const path: TaintFlowStep[] = [{ variable: src.text, line: srcLine, type: 'source' }];
-      if (alias) path.push({ variable: v.text, line: alias.line, type: 'assignment' });
+    if (alias) {
+      const srcLine = alias.bag.startPosition.row + 1;
+      const path: TaintFlowStep[] = [{ variable: alias.bag.text, line: srcLine, type: 'source' }];
+      for (const step of alias.via) path.push({ variable: step.name, line: step.line, type: 'assignment' });
+      if (v.type === 'identifier') path.push({ variable: v.text, line: alias.line, type: 'assignment' });
       path.push({ variable: v.text, line, type: 'sink' });
       emitted.add(line);
       out.sinks.push(sink);
@@ -299,7 +411,7 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
     }
     // A whole parameter: a sink for the callers the cross-file phase links.
     const fn = v.type === 'identifier' ? enclosingFunction(v) : null;
-    if (fn && functionName(fn) && paramNames(fn).includes(v.text) && !changed(v.text, fn)) {
+    if (fn && functionName(fn) && wholeParameter(v, sensitive)) {
       emitted.add(line);
       out.sinks.push(sink);
     }
@@ -328,12 +440,14 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
       ? obj.childForFieldName('function')!.childForFieldName('property')?.text : undefined;
 
     // drizzle
-    if (prop === 'set' && objCallProp === 'update' && arg(0)) { report(call, 'set', 0, arg(0)!); continue; }
-    if (prop === 'values' && objCallProp === 'insert' && arg(0)) { report(call, 'values', 0, arg(0)!); continue; }
+    // drizzle: the table is the argument of `update(t)` / `insert(t)`.
+    const table = objCallProp ? unwrap(obj.childForFieldName('arguments')?.namedChild(0))?.text : undefined;
+    if (prop === 'set' && objCallProp === 'update' && arg(0)) { report(call, 'set', 0, arg(0)!, table); continue; }
+    if (prop === 'values' && objCallProp === 'insert' && arg(0)) { report(call, 'values', 0, arg(0)!, table); continue; }
     // `new Model(v).save()`
     if (prop === 'save' && obj.type === 'new_expression' && models.has(obj.childForFieldName('constructor')?.text ?? '')) {
       const v = obj.childForFieldName('arguments')?.namedChild(0);
-      if (v) report(call, 'save', 0, v);
+      if (v) report(call, 'save', 0, v, obj.childForFieldName('constructor')?.text);
       continue;
     }
     // Prisma
@@ -346,16 +460,17 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
     }
     // Model statics
     if (obj.type === 'identifier' && models.has(obj.text)) {
-      if (MODEL_STATIC_ARG0.has(prop) && arg(0)) report(call, prop, 0, arg(0)!);
+      if (MODEL_STATIC_ARG0.has(prop) && arg(0)) report(call, prop, 0, arg(0)!, obj.text);
       if (MODEL_STATIC_ARG1.has(prop) && arg(1)) {
-        report(call, prop, 1, keyValue(arg(1), '$set') ?? arg(1)!);
+        report(call, prop, 1, keyValue(arg(1), '$set') ?? arg(1)!, obj.text);
       }
       continue;
     }
     // A loaded model instance.
     if (obj.type === 'identifier' && inScope(loadedInstances, obj)) {
-      if (prop === 'update' && arg(0)) report(call, prop, 0, arg(0)!);
-      else if ((prop === 'set' || prop === 'setAttributes') && arg(0) && savedLater(obj.text, call)) report(call, prop, 0, arg(0)!);
+      const model = loadedModel.get(obj.text);
+      if (prop === 'update' && arg(0)) report(call, prop, 0, arg(0)!, model);
+      else if ((prop === 'set' || prop === 'setAttributes') && arg(0) && savedLater(obj.text, call)) report(call, prop, 0, arg(0)!, model);
       continue;
     }
     // TypeORM repositories and entity managers.
@@ -377,9 +492,89 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
     const name = decl?.childForFieldName('name');
     const v = n.childForFieldName('arguments')?.namedChild(0);
     if (!models.has(ctor) || !v || name?.type !== 'identifier' || !inScope(constructed, name)) continue;
-    if (savedLater(name.text, n)) report(n, `new ${ctor}`, 0, v);
+    if (savedLater(name.text, n)) report(n, `new ${ctor}`, 0, v, ctor);
   }
 
+  return out;
+}
+
+/** The keys of an object literal (`{ id: …, role: …, name }`). */
+function objectKeys(o: SyntaxNode | null | undefined): string[] {
+  const lit = unwrap(o);
+  if (lit?.type !== 'object') return [];
+  const keys: string[] = [];
+  for (let i = 0; i < lit.namedChildCount; i++) {
+    const p = lit.namedChild(i);
+    if (p?.type === 'pair') {
+      const k = p.childForFieldName('key');
+      if (k) keys.push(k.text.replace(/^["'`]|["'`]$/g, ''));
+    } else if (p?.type === 'shorthand_property_identifier') keys.push(p.text);
+  }
+  return keys;
+}
+
+const DRIZZLE_TABLE = /^(?:pgTable|mysqlTable|sqliteTable|singlestoreTable)$/;
+
+/**
+ * The columns of the models and tables this file defines, by local name:
+ * drizzle `pgTable('users', { … })` (and the MySQL / SQLite forms),
+ * Sequelize `sequelize.define('Account', { … })` and `Account.init({ … })`,
+ * Mongoose `model('Account', new Schema({ … }))` or a schema local.
+ */
+function schemaColumns(root: SyntaxNode): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  const schemas = new Map<string, string[]>();
+  const add = (name: string, keys: string[]): void => {
+    if (keys.length === 0) return;
+    const set = out.get(name) ?? new Set<string>();
+    for (const k of keys) set.add(k);
+    out.set(name, set);
+  };
+  const stack: SyntaxNode[] = [root];
+  const decls: Array<{ name: string; value: SyntaxNode }> = [];
+  const inits: SyntaxNode[] = [];
+  while (stack.length > 0) {
+    const n = stack.pop()!;
+    if (n.type === 'variable_declarator') {
+      const name = n.childForFieldName('name');
+      const value = unwrap(n.childForFieldName('value'));
+      if (name?.type === 'identifier' && value) decls.push({ name: name.text, value });
+    } else if (n.type === 'call_expression' && /\.init$/.test(norm(n.childForFieldName('function')?.text ?? ''))) {
+      inits.push(n);
+    }
+    for (let i = n.namedChildCount - 1; i >= 0; i--) {
+      const c = n.namedChild(i);
+      if (c) stack.push(c);
+    }
+  }
+  const lastName = (f: SyntaxNode | null): string => {
+    const t = norm(f?.text ?? '');
+    return t.slice(t.lastIndexOf('.') + 1);
+  };
+  const schemaKeys = (n: SyntaxNode | null | undefined): string[] => {
+    const v = unwrap(n);
+    if (v?.type === 'new_expression' && lastName(v.childForFieldName('constructor')) === 'Schema') {
+      return objectKeys(v.childForFieldName('arguments')?.namedChild(0));
+    }
+    return v?.type === 'identifier' ? schemas.get(v.text) ?? [] : [];
+  };
+  for (const { name, value } of decls.sort((a, b) => a.value.startIndex - b.value.startIndex)) {
+    if (value.type === 'new_expression') {
+      const keys = schemaKeys(value);
+      if (keys.length > 0) schemas.set(name, keys);
+      continue;
+    }
+    if (value.type !== 'call_expression') continue;
+    const fn = lastName(value.childForFieldName('function'));
+    const args = value.childForFieldName('arguments');
+    if (DRIZZLE_TABLE.test(fn) || fn === 'define') add(name, objectKeys(args?.namedChild(1)));
+    else if (fn === 'model') add(name, schemaKeys(args?.namedChild(1)));
+  }
+  for (const call of inits) {
+    const f = call.childForFieldName('function');
+    const model = f?.type === 'member_expression' ? unwrap(f.childForFieldName('object')) : null;
+    if (model?.type === 'identifier') add(model.text, objectKeys(call.childForFieldName('arguments')?.namedChild(0)));
+  }
   return out;
 }
 

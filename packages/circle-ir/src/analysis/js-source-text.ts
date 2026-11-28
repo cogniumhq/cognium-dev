@@ -116,3 +116,52 @@ export function trailingIdentifier(text: string): string | undefined {
 export function functionSpans(masked: string, starts: readonly number[]): Array<[number, number]> {
   return functionBodies(masked, starts).map(b => [b.startLine, b.endLine]);
 }
+
+/**
+ * The expression text from column `col` of `lines[i]` when a template literal
+ * that opens there is still open at the end of that line:
+ *
+ *   const html = `
+ *     <p>${row.name}</p>`;
+ *
+ * gives the template through its closing backtick (and the rest of that line
+ * up to a `;`). Undefined when nothing stays open at the end of line `i`.
+ * `${…}` expressions, nested templates and quoted strings inside them are
+ * followed; at most 200 lines are read.
+ */
+export function jsTemplateContinuation(lines: readonly string[], i: number, col: number): string | undefined {
+  /** Open template bodies (`t`) and `${…}` expressions with their `{` depth (`c`). */
+  const stack: Array<{ kind: 't' } | { kind: 'c'; depth: number }> = [];
+  let out = '';
+  for (let k = i; k < Math.min(lines.length, i + 200); k++) {
+    const text = k === i ? (lines[k] ?? '').slice(col) : lines[k] ?? '';
+    let quote: string | null = null;
+    for (let p = 0; p < text.length; p++) {
+      const c = text[p]!;
+      const top = stack[stack.length - 1];
+      if (top?.kind === 't') {
+        if (c === '\\') p++;
+        else if (c === '`') stack.pop();
+        else if (c === '$' && text[p + 1] === '{') { stack.push({ kind: 'c', depth: 0 }); p++; }
+        continue;
+      }
+      if (quote) {
+        if (c === '\\') p++;
+        else if (c === quote) quote = null;
+        continue;
+      }
+      if (c === "'" || c === '"') { quote = c; continue; }
+      if (c === '`') { stack.push({ kind: 't' }); continue; }
+      if (top?.kind === 'c') {
+        if (c === '{') top.depth++;
+        else if (c === '}') { if (top.depth === 0) stack.pop(); else top.depth--; }
+        continue;
+      }
+      // Statement level: the expression ends at `;` or a line comment.
+      if (c === ';' || (c === '/' && text[p + 1] === '/')) return k === i ? undefined : out + text.slice(0, p);
+    }
+    if (stack.length === 0) return k === i ? undefined : out + text;
+    out += text + '\n';
+  }
+  return undefined;
+}
