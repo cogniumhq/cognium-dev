@@ -43,7 +43,9 @@
     "prepublishOnly": "npm run build:all && npm test",
     "prepack": "npm run build:all",
     "dogfood": "npx tsx scripts/dogfood.ts",
-    "config:drift": "npx tsx scripts/config-drift.ts"
+    "config:drift": "npx tsx scripts/config-drift.ts",
+    "passes:gen": "node scripts/gen-pass-registry.mjs",
+    "passes:check": "node scripts/gen-pass-registry.mjs --check"
   },
   "keywords": [
     "sast",

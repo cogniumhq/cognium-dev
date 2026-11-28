@@ -174,6 +174,9 @@ export type {
 // to a default branch. Locked by tests/public-entry-exports.test.ts.
 export { SOURCE_TYPES, SINK_TYPES } from './types/index.js';
 
+// Pass registry (docs/PASSES.md as code; one-CLI plan OD5)
+export { PASS_REGISTRY, shippedPasses, getPassInfo, type PassRegistryEntry } from './analysis/pass-registry.js';
+
 // Modelled-CWE export (#393) — which weakness classes the taint engine covers,
 // derived from the live sink registries.
 export {
