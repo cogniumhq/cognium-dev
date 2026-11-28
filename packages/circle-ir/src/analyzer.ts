@@ -1630,10 +1630,14 @@ async function analyzeFile(
   // them, and the flows into them, as `template_injection` (CWE-1336).
   reportTemplateInjection(taint);
 
-  // A Java path-traversal flow from the tool's own arguments (`main`'s
-  // `String[]`, a commons-cli option, a Mojo `@Parameter`) is tagged and
-  // reported at half its confidence.
+  // A path-traversal flow from the tool's own arguments (Java: `main`'s
+  // `String[]`, a commons-cli option, a Mojo `@Parameter`; JS/TS: the
+  // command line, `process.argv`) is tagged and reported at half its
+  // confidence.
   if (language === 'java') markToolArgumentFlows({ meta, types, calls, imports, taint });
+  if (language === 'javascript' || language === 'typescript') {
+    markToolArgumentFlows({ meta, types, calls, imports, taint, dfg }, code.split('\n'));
+  }
 
   // Python, JS/TS, Go: each flow lists the assignments that carry the value
   // from its source to its sink (`TaintFlowInfo.steps`).
@@ -2397,7 +2401,7 @@ export async function analyzeProject(
   crossFileResult.taintPaths = gateJsStoredContentPaths(crossFileResult.taintPaths, fileAnalyses, sourceLinesByFile);
 
   promoteCrossFilePathsToSinkFlows(fileAnalyses, crossFileResult.taintPaths);
-  markCrossFileToolArgumentPaths(fileAnalyses, crossFileResult.taintPaths);
+  markCrossFileToolArgumentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
 
   synthesizeCrossFileArgvWrapperFlows(
     fileAnalyses,
