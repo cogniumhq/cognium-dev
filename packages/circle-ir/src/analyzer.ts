@@ -54,7 +54,7 @@
  *  – FeatureEnvyPass      — fires on legitimate delegation patterns (see pass file)
  */
 
-import type { CircleIR, TypeInfo, AnalysisResponse, Vulnerability, Enriched, ProjectAnalysis, ProjectMeta, ProjectProfile, ProjectProfileSummary, ProjectShape, ProjectEnv, SastFinding, TaintFlowInfo, TaintSink, TaintSource } from './types/index.js';
+import type { CircleIR, TypeInfo, AnalysisResponse, Vulnerability, Enriched, ProjectAnalysis, ProjectMeta, ProjectProfile, ProjectProfileSummary, ProjectShape, ProjectEnv, SastFinding, TaintFlowInfo, TaintPath, TaintSink, TaintSource } from './types/index.js';
 import type { TaintConfig } from './types/config.js';
 import {
   initParser,
@@ -114,6 +114,10 @@ import {
 } from './analysis/html/vue-template-xss-pass.js';
 import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows } from './analysis/jsx-url-attribute-gate.js';
+import { findFlaskAuthzFlows } from './analysis/python-flask-authz.js';
+import {
+  dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
+} from './analysis/js-mass-assignment.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
 // Pass classes
@@ -1548,6 +1552,31 @@ async function analyzeFile(
   // browser and URL input only, and not where the URL is checked.
   if (language === 'javascript' || language === 'typescript') gateJsxUrlAttributeFlows(taint, types, code);
 
+  // Flask: a record loaded by a path id and deleted or changed with no
+  // ownership check (CWE-639); `form.populate_obj(record)` (CWE-915).
+  if (language === 'python') {
+    const authz = findFlaskAuthzFlows(tree.rootNode, code);
+    for (const sink of authz.sinks) {
+      if (!taint.sinks.some(s => s.line === sink.line && s.type === sink.type)) taint.sinks.push(sink);
+    }
+    const have = new Set((taint.flows ?? []).map(f => `${f.sink_line}|${f.sink_type}`));
+    const added = authz.flows.filter(f => !have.has(`${f.sink_line}|${f.sink_type}`));
+    if (added.length > 0) taint.flows = [...(taint.flows ?? []), ...added];
+  }
+
+  // The whole request body written by an ORM (`Model.create(req.body)`,
+  // `db.update(t).set(obj)`) is mass assignment; explicit fields are not.
+  if (language === 'javascript' || language === 'typescript') {
+    if (taint.flows) taint.flows = dropFieldPickedMassAssignmentFlows(taint.flows, calls);
+    const mass = findJsMassAssignment(tree.rootNode, code);
+    for (const sink of mass.sinks) {
+      if (!taint.sinks.some(s => s.line === sink.line && s.type === sink.type)) taint.sinks.push(sink);
+    }
+    const have = new Set((taint.flows ?? []).filter(f => f.sink_type === 'mass_assignment').map(f => f.sink_line));
+    const added = mass.flows.filter(f => !have.has(f.sink_line));
+    if (added.length > 0) taint.flows = [...(taint.flows ?? []), ...added];
+  }
+
   // 3.105.0 — propagate tags from `TaintSink.tags` onto every emitted
   // `TaintFlowInfo.tags` so downstream consumers (CLI, SARIF) can apply
   // policy-aware rendering. Matched by (sink_line, sink_type). Sinks
@@ -1698,6 +1727,59 @@ function unsupportedLanguageIR(code: string, filePath: string, language: Support
 
 // ---------------------------------------------------------------------------
 // HTML preprocessor
+/**
+ * Cross-file paths into a JS/TS write of a whole function parameter (see
+ * `findJsMassAssignment`) are mass assignment only when the caller passes the
+ * whole request body for that parameter: the path must start at a request
+ * body read, and the call must hand that body (or a local bound to it whole)
+ * to the parameter the write persists. A caller passing `{ name: body.name }`,
+ * a parse result or another request value is not reported.
+ */
+async function keepWholeBodyMassAssignmentPaths(
+  fileAnalyses: Array<{ file: string; analysis: CircleIR }>,
+  paths: TaintPath[],
+  sourceLines: Map<string, string[]>,
+): Promise<TaintPath[]> {
+  if (!paths.some(p => p.sink.type === 'mass_assignment')) return paths;
+  const byFile = new Map(fileAnalyses.map(f => [f.file, f.analysis]));
+  const trees = new Map<string, Awaited<ReturnType<typeof parse>> | null>();
+  const treeOf = async (file: string, language: string): Promise<Awaited<ReturnType<typeof parse>> | null> => {
+    if (trees.has(file)) return trees.get(file) ?? null;
+    const lines = sourceLines.get(file);
+    const grammar: SupportedLanguage = /\.[jt]sx$/i.test(file) ? 'tsx' : language === 'typescript' ? 'typescript' : 'javascript';
+    const tree = lines ? await parse(lines.join('\n'), grammar) : null;
+    trees.set(file, tree);
+    return tree;
+  };
+  try {
+    const kept: TaintPath[] = [];
+    for (const p of paths) {
+      if (p.sink.type !== 'mass_assignment') { kept.push(p); continue; }
+      const sinkIr = byFile.get(p.sink.file);
+      const sink = sinkIr?.taint.sinks.find(s =>
+        s.line === p.sink.line && s.type === 'mass_assignment' && s.location.startsWith(JS_MASS_ASSIGNMENT_SINK));
+      if (!sinkIr || !sink) { kept.push(p); continue; }
+      const callerIr = byFile.get(p.source.file);
+      const lang = callerIr?.meta.language;
+      if (p.source.type !== 'http_body' || !callerIr || (lang !== 'javascript' && lang !== 'typescript')) continue;
+      const method = sinkIr.types.flatMap(t => t.methods)
+        .filter(m => m.start_line <= sink.line && sink.line <= m.end_line)
+        .sort((a, b) => b.start_line - a.start_line)[0];
+      const param = sink.location.slice(sink.location.lastIndexOf(': ') + 2);
+      const index = method ? method.parameters.findIndex(x => x.name === param) : -1;
+      if (!method || index < 0) continue;
+      const callerHops = p.hops.filter(h => h.file === p.source.file);
+      const callLine = callerHops.length > 0 ? callerHops[callerHops.length - 1]!.line : p.source.line;
+      const tree = await treeOf(p.source.file, lang);
+      const bag = tree ? jsWholeBodyArgument(tree.rootNode, callLine, method.name, index) : null;
+      if (bag && bag.startPosition.row + 1 === p.source.line) kept.push(p);
+    }
+    return kept;
+  } finally {
+    for (const t of trees.values()) disposeTree(t);
+  }
+}
+
 // ---------------------------------------------------------------------------
 
 /**
@@ -2251,6 +2333,7 @@ export async function analyzeProject(
 
   // 2.3.5 (#1187) — JS/TS test-only sources must not taint production sinks.
   crossFileResult.taintPaths = dropJsTestToProductionTaintPaths(crossFileResult.taintPaths);
+  crossFileResult.taintPaths = await keepWholeBodyMassAssignmentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
 
   // 2.4 (#684) — per-file flows on sink files for cross-file paths (gate parity).
   promoteCrossFilePathsToSinkFlows(fileAnalyses, crossFileResult.taintPaths);
