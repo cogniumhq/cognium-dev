@@ -239,10 +239,12 @@ function pythonDefaultArmKeepsTaint(
     let h = idx - 1;
     while (h >= 0 && (skippable(lines[h]) || indentOf(lines[h]) >= bodyIndent)) h--;
     if (h < 0) return false;
-    const m = /^(?:if|elif)\s+(.+):$/.exec(stripPythonTrailingComment(lines[h]).trim());
-    if (!m) return false;
+    const headText = stripPythonTrailingComment(lines[h]).trim();
+    const kw = /^(?:if|elif)\s/.exec(headText);
+    if (!kw || !headText.endsWith(':')) return false;
     header = h;
-    cond = m[1];
+    cond = headText.slice(kw[0].length, -1).trim();
+    if (!cond) return false;
     armIndent = indentOf(lines[h]);
     ownEnd = h;
     for (let e = h + 1; e < lines.length; e++) {
@@ -293,12 +295,16 @@ function braceDefaultArmKeepsTaint(
 ): boolean {
   const block = enclosingBrace(lines, idx, 0);
   if (!block) return false;
-  const m = /^(?:\}\s*)?(?:else\s+)?if\s+(.+)$/.exec(block.header);
-  if (!m) return false;
+  // `if c`, `} else if c` — the arm's own condition.
+  let head = block.header.trim();
+  if (head.startsWith('}')) head = head.slice(1).trimStart();
+  if (/^else\s/.test(head)) head = head.slice(4).trimStart();
+  if (!/^if\s/.test(head)) return false;
+  const cond = head.slice(2).trim();
   const end = matchingClose(lines, block.line, block.col);
   if (!end) return false;
   if (srcLine - 1 >= block.headerLine || sinkLine - 1 <= end.line) return false;
-  if (!isDefaultValueTest(m[1], variable, 'go')) return false;
+  if (!isDefaultValueTest(cond, variable, 'go')) return false;
 
   // A final `else { … }` that also assigns a literal: both branches constant.
   const literalAssign = new RegExp(`^\\s*${variable}\\s*=\\s*${strLit}\\s*;?\\s*$`);
