@@ -18,6 +18,7 @@ import type {
 import { SymbolTable, type ExportedSymbol } from './symbol-table.js';
 import { TypeHierarchyResolver } from './type-hierarchy.js';
 import { constLookupTables, isConstTableLookup } from '../analysis/const-table-lookup.js';
+import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
 
 /**
  * Resolved call with target information
@@ -3246,11 +3247,60 @@ export class CrossFileResolver {
     taintDefIds: Set<number> | undefined,
   ): boolean {
     if (!taintDefIds || taintDefIds.size === 0) return false;
+    if (ir.meta.language === 'go') return this.goTaintClobbered(ir, callLine, varName, taintDefIds);
     const use = ir.dfg.uses.find(
       u => u.line === callLine && u.variable === varName && u.def_id !== null,
     );
     if (!use || use.def_id === null) return false;
     return !taintDefIds.has(use.def_id);
+  }
+
+  /**
+   * Go half of `taintClobbered`. The Go DFG joins the arms of an `if`, so a use
+   * can have several reaching defs. Clobbered when none of them carries the
+   * taint, or when one that does not was made in an `if` arm, as the literal
+   * fallback of an allowlist check is. The exception is a literal that only
+   * replaces a default value (`if v == "" { v = "/home" }`): the tainted value
+   * passes that `if` unchanged.
+   */
+  private goTaintClobbered(
+    ir: CircleIR,
+    callLine: number,
+    varName: string,
+    taintDefIds: Set<number>,
+  ): boolean {
+    const reaching = new Set<number>();
+    for (const u of ir.dfg.uses) {
+      if (u.line === callLine && u.variable === varName && u.def_id !== null) reaching.add(u.def_id);
+    }
+    if (reaching.size === 0) return false;
+    const taintedLines: number[] = [];
+    const clean: number[] = [];
+    const lineOf = new Map<number, number>();
+    for (const d of ir.dfg.defs) lineOf.set(d.id, d.line);
+    for (const id of reaching) {
+      if (taintDefIds.has(id)) taintedLines.push(lineOf.get(id) ?? 0);
+      else clean.push(id);
+    }
+    if (taintedLines.length === 0) return true;
+    if (clean.length === 0) return false;
+    const lines = this.linesOfIR(ir);
+    if (!lines) return true;
+    const from = Math.min(...taintedLines);
+    return clean.some(id => {
+      const line = lineOf.get(id);
+      return line === undefined || !defaultValueBranchKeepsTaint(lines, line - 1, varName, from, callLine, 'go');
+    });
+  }
+
+  /** Source lines of the file `ir` was built from, when known. */
+  private linesOfIR(ir: CircleIR): string[] | undefined {
+    const direct = this.sourceLines?.get(ir.meta.file);
+    if (direct) return direct;
+    for (const [file, other] of this.fileIRs) {
+      if (other === ir) return this.sourceLines?.get(file);
+    }
+    return undefined;
   }
 
   /**
