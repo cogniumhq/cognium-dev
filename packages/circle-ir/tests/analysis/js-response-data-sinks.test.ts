@@ -178,6 +178,36 @@ describe('HTTP response data into HTML / URL sinks', () => {
     expect(xss(await analyze(code, 'SafeLinks.jsx', 'javascript'))).toEqual([]);
   });
 
+  it('no flow: the response value checked before it is stored in state', async () => {
+    const code = [
+      "import { useEffect, useState } from 'react';",
+      "import axios from 'axios';",
+      'export function Stored({ url }) {',
+      "  const [site, setSite] = useState('#');",
+      '  useEffect(() => {',
+      '    axios.get(url).then((res) => {',
+      '      const s = res.data.site;',
+      '      if (/^https?:\\/\\//i.test(s)) setSite(s);',
+      '    });',
+      '  }, []);',
+      '  return <a href={site}>site</a>;',
+      '}',
+      'export function Unchecked({ url }) {',
+      "  const [site, setSite] = useState('#');",
+      "  const [home, setHome] = useState('#');",
+      '  useEffect(() => {',
+      '    axios.get(url).then((res) => {',
+      '      const h = res.data.home;',
+      '      if (/^https?:\\/\\//i.test(h)) setHome(h);',
+      '      setSite(res.data.site);',
+      '    });',
+      '  }, []);',
+      '  return <a href={site}>{home}</a>;',
+      '}',
+    ].join('\n');
+    expect(xss(await analyze(code, 'Stored.jsx', 'javascript')).map(([, sink]) => sink)).toEqual([23]);
+  });
+
   it('a fixed leading scheme or path, joined with `+` or as template text, keeps out `javascript:`', async () => {
     const code = [
       "import { useEffect, useState } from 'react';",

@@ -186,16 +186,16 @@ export function urlFlowFacts(
       const rhs = boundOn(lines[l - 1] ?? '', name);
       if (rhs === null) continue;
       slice.add(l);
-      if (l <= sourceLine) break;
-      // A `useState` pair: the value is what its setter is called with.
+      // A `useState` pair: the value is what its setter is called with, on any line.
       const setter = new RegExp(String.raw`\[\s*${escapeRe(name)}\s*,\s*([A-Za-z_$][\w$]*)\s*\]\s*=\s*(?:React\s*\.\s*)?useState\b`).exec(lines[l - 1] ?? '');
       if (setter) {
         for (let k = from; k <= to; k++) {
           const call = new RegExp(String.raw`(?<![\w$.])${escapeRe(setter[1])}\s*\((.*)$`).exec(lines[k - 1] ?? '');
           if (call) { slice.add(k); todo.push(...rootNames(call[1])); }
         }
+      } else if (l > sourceLine) {
+        todo.push(...rootNames(rhs));
       }
-      todo.push(...rootNames(rhs));
       break;
     }
   }
