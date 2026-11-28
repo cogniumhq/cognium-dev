@@ -20,7 +20,7 @@ import { SymbolTable, type ExportedSymbol } from './symbol-table.js';
 import { TypeHierarchyResolver } from './type-hierarchy.js';
 import { constLookupTables, isConstTableLookup } from '../analysis/const-table-lookup.js';
 import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
-import { pythonDerivedNames, pythonMentions, pythonSanitizerNamesFor } from '../analysis/python-derived-names.js';
+import { blankCalls, pythonDerivedNames, pythonMentions, pythonSanitizerNamesFor } from '../analysis/python-derived-names.js';
 
 /**
  * Resolved call with target information
