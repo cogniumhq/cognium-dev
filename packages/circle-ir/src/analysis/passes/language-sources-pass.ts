@@ -2907,6 +2907,22 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string, t
 }
 
 /**
+ * The object a destructuring declaration's right-hand side reads, without
+ * `await`, a TypeScript `as` cast, a `|| {}` / `?? {}` fallback and wrapping
+ * parentheses: `await (req.query as Q) ?? {}` → `req.query`.
+ */
+function destructuredObjectExpression(rhs: string): string {
+  let t = rhs.trim();
+  if (t.startsWith('await') && /\s/.test(t[5] ?? '')) t = t.slice(5).trim();
+  const fallback = Math.max(t.lastIndexOf('||'), t.lastIndexOf('??'));
+  if (fallback > 0 && t.slice(fallback + 2).replace(/\s/g, '') === '{}') t = t.slice(0, fallback).trim();
+  if (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim();
+  const cast = t.search(/\sas\s/);
+  if (cast > 0) t = t.slice(0, cast).trim();
+  return t;
+}
+
+/**
  * A declaration that destructures a request input object:
  *
  *   const { dest } = req.query;
@@ -2946,12 +2962,7 @@ function findJsDestructuredDeclarationSources(
     const eq = /^\s*(?::[^=;]*?)?=(?![>=])\s*/.exec(sourceCode.slice(close));
     if (!eq) continue;
     const rhs = (/^[^;\n]*/.exec(sourceCode.slice(close + eq[0].length))?.[0] ?? '').trim();
-    const object = rhs
-      .replace(/^await\s+/, '')
-      .replace(/\s+as\s+[\s\S]*$/, '')
-      .replace(/\s*(?:\|\||\?\?)\s*\{\s*\}\s*$/, '')
-      .replace(/^\(\s*([\s\S]*?)\s*\)$/, '$1')
-      .trim();
+    const object = destructuredObjectExpression(rhs);
     if (!/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(object)) continue;
     const hit = patterns.find(p => p.pattern.test(object));
     if (!hit) continue;
