@@ -136,7 +136,11 @@ function namesBoundOn(line: string): { names: string[]; rhs: string } | null {
   if (decl) return { names: [decl[1]], rhs: decl[2] };
   const pattern = /\b(?:const|let|var)\s*[{[]([^=]*)[}\]]\s*=(?![=>])(.*)$/.exec(line);
   if (pattern) {
-    const names = pattern[1].split(',').map((p) => (p.split(':').pop() ?? '').replace(/=.*$/, '').trim())
+    const names = pattern[1].split(',').map((p) => {
+      const local = p.split(':').pop() ?? '';
+      const eq = local.indexOf('=');
+      return (eq >= 0 ? local.slice(0, eq) : local).trim();
+    })
       .filter((p) => /^[A-Za-z_$][\w$]*$/.test(p));
     return { names, rhs: pattern[2] };
   }

@@ -54,7 +54,7 @@ function destructuredRouteFields(line: string): Array<{ field: RouteField; local
   if (!m) return [];
   const out: Array<{ field: RouteField; local: string }> = [];
   for (const part of m[1]!.split(',')) {
-    const bind = /^\s*([A-Za-z_$][\w$]*)\s*(?::\s*([A-Za-z_$][\w$]*))?\s*(?:=[^,]*)?$/.exec(part);
+    const bind = /^([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?(?:\s*=[^,]*)?$/.exec(part.trim());
     if (!bind || !Object.prototype.hasOwnProperty.call(FIELD_TYPE, bind[1]!)) continue;
     out.push({ field: bind[1] as RouteField, local: bind[2] ?? bind[1]! });
   }
