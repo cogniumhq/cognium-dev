@@ -66,7 +66,7 @@ describe('Flask IDOR', () => {
     expect(r.taint.sinks.filter((s) => s.type === 'idor').map((s) => s.cwe)).toEqual(['CWE-639', 'CWE-639', 'CWE-639', 'CWE-639']);
   });
 
-  it('no flow: owner check with abort(403), role / admin / custom *_required decorator, owner-scoped query, read only', async () => {
+  it('no flow: owner check with abort(403), role / admin / custom *_required / permission.require decorator, owner-scoped query, read only', async () => {
     const code = [
       ...HEAD,
       'from .auth import admin_required, roles_required, owner_required',
@@ -108,6 +108,12 @@ describe('Flask IDOR', () => {
       'def f(id):',
       '    note = Note.query.get_or_404(id)',
       '    return note.body',
+      "@bp.route('/h/<int:id>', methods=['POST'])",
+      '@admin_permission.require(http_exception=403)',
+      'def h(id):',
+      '    note = Note.query.get_or_404(id)',
+      '    db.session.delete(note)',
+      '    db.session.commit()',
       "@bp.route('/g/<int:id>', methods=['POST'])",
       '@login_required',
       'def g(id):',

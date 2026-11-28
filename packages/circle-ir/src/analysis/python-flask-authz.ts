@@ -136,7 +136,8 @@ export function findFlaskAuthzFlows(root: SyntaxNode, code: string): FlaskAuthz 
           continue;
         }
       }
-      if (!AUTHN_ONLY.test(last) && AUTHZ_DECORATOR.test(last)) authzDecorator = true;
+      // `@admin_permission.require(403)` names the permission on its receiver.
+      if (!AUTHN_ONLY.test(last) && AUTHZ_DECORATOR.test(decoratorName(d).text)) authzDecorator = true;
     }
     if (pathParams.size === 0) continue;
     const params = (fn.childForFieldName('parameters')?.namedChildren ?? [])
