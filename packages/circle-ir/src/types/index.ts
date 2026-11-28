@@ -325,6 +325,14 @@ export interface TaintFlowInfo {
   confidence: number;
   sanitized: boolean;
   /**
+   * The places between the source and the sink that the value passes
+   * through, in order: the assignments in the source's function that carry
+   * it, and for a cross-file path mirrored here the call that hands it to
+   * this file. A step on the source's or the sink's own line is not listed.
+   * Python, JavaScript / TypeScript and Go; optional and additive.
+   */
+  steps?: FindingStep[];
+  /**
    * Optional metadata tags carried from the originating `TaintSink` (added
    * in 3.105.0). Used by CLI/SARIF consumers for policy-aware presentation
    * (e.g. `'library-api-surface:caller-responsibility'` causes a severity
@@ -1082,7 +1090,10 @@ export interface TaintHop {
   method: string;
   line: number;
   code: string;
+  /** The names the hop binds, when it is an assignment that carries the value; else ''. */
   variable: string;
+  /** What happens at the hop, in a few words, when the hop says (`` `data` holds the tainted value ``). */
+  note?: string;
 }
 
 // =============================================================================
