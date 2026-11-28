@@ -2,7 +2,7 @@
  * Traces list the assignments that carry the value from the source to the
  * call that hands it on (cross-file paths) or to the sink (per-file flows):
  * `payload = request.get_json()` → `data = self.schema.load(payload)` →
- * `long_url = data.pop('long_url')` → `is_reachable(long_url)`. The source
+ * `target_url = data.pop('target_url')` → `probe_ok(target_url)`. The source
  * stays the request read; a binding that does not carry the value, or does not
  * reach the call, is not listed; a line is listed once; at most eight steps,
  * the ones nearest the call.
@@ -42,16 +42,16 @@ const VIEWS = [
   'from flask.views import MethodView',
   'from marshmallow import Schema, fields',
   '',
-  'from checks import is_reachable',
+  'from checks import probe_ok',
   '',
   '',
-  'class LinkSchema(Schema):',
-  '    long_url = fields.Str(required=True)',
+  'class TargetSchema(Schema):',
+  '    target_url = fields.Str(required=True)',
   '    title = fields.Str()',
   '',
   '',
-  'class LinkAPI(MethodView):',
-  '    schema = LinkSchema()',
+  'class TargetAPI(MethodView):',
+  '    schema = TargetSchema()',
   '',
   '    def post(self):',
   '        payload = request.get_json()',
@@ -61,8 +61,8 @@ const VIEWS = [
   '        tags = []',
   "        label = data.get('title', '')",
   '        count = len(tags)',
-  "        long_url = data.pop('long_url')",
-  '        if not is_reachable(long_url):',
+  "        target_url = data.pop('target_url')",
+  '        if not probe_ok(target_url):',
   '            return {"error": "unreachable"}, 400',
   '        return {"ok": True, "owner": owner, "label": label, "count": count}, 201',
 ];
@@ -70,7 +70,7 @@ const CHECKS = [
   'import requests',
   '',
   '',
-  'def is_reachable(url):',
+  'def probe_ok(url):',
   '    resp = requests.get(url, timeout=5)',
   '    return resp.status_code < 400',
 ];
@@ -79,24 +79,24 @@ describe('Python: cross-file paths list the caller-side assignments', () => {
   it('request read → schema load → pop → call → requests.get', async () => {
     const r = await analyzeProject([file('app/views.py', 'python', VIEWS), file('app/checks.py', 'python', CHECKS)]);
     const p = onePath(r, 'ssrf');
-    const [a, b, c, d] = ['request.get_json()', 'self.schema.load', "data.pop('long_url')", 'is_reachable(long_url)'].map(t => lineOf(VIEWS, t));
+    const [a, b, c, d] = ['request.get_json()', 'self.schema.load', "data.pop('target_url')", 'probe_ok(target_url)'].map(t => lineOf(VIEWS, t));
     expect(p.source).toMatchObject({ file: 'app/views.py', line: a });
     expect(p.hops.map(h => `${h.file}:${h.line}`)).toEqual([
       `app/views.py:${a}`, `app/views.py:${b}`, `app/views.py:${c}`, `app/views.py:${d}`, 'app/checks.py:5',
     ]);
     expect(p.hops[1]).toMatchObject({ variable: 'data', note: '`data` holds the tainted value', method: 'post' });
-    expect(p.hops[2]).toMatchObject({ variable: 'long_url', code: "        long_url = data.pop('long_url')" });
+    expect(p.hops[2]).toMatchObject({ variable: 'target_url', code: "        target_url = data.pop('target_url')" });
   });
 
   it('the finding on the sink file carries the same steps, ending with the call', async () => {
     const r = await analyzeProject([file('app/views.py', 'python', VIEWS), file('app/checks.py', 'python', CHECKS)]);
     const [f] = flowsOf(r, 'app/checks.py', 'ssrf');
-    const [a, b, c, d] = ['request.get_json()', 'self.schema.load', "data.pop('long_url')", 'is_reachable(long_url)'].map(t => lineOf(VIEWS, t));
+    const [a, b, c, d] = ['request.get_json()', 'self.schema.load', "data.pop('target_url')", 'probe_ok(target_url)'].map(t => lineOf(VIEWS, t));
     expect(f).toMatchObject({ source_file: 'app/views.py', source_line: a, sink_line: 5 });
     expect(f!.steps).toEqual([
       { file: 'app/views.py', line: b, note: '`data` holds the tainted value' },
-      { file: 'app/views.py', line: c, note: '`long_url` holds the tainted value' },
-      { file: 'app/views.py', line: d, note: 'Passed to `is_reachable`' },
+      { file: 'app/views.py', line: c, note: '`target_url` holds the tainted value' },
+      { file: 'app/views.py', line: d, note: 'Passed to `probe_ok`' },
     ]);
   });
 
@@ -169,18 +169,18 @@ describe('Python: cross-file paths list the caller-side assignments', () => {
     const views = [
       'from flask import request',
       'from flask.views import MethodView',
-      'from checks import is_reachable',
+      'from checks import probe_ok',
       '',
-      'class LinkAPI(MethodView):',
+      'class TargetAPI(MethodView):',
       '    def post(self):',
       '        v0 = request.get_json()',
       ...chain,
-      '        is_reachable(v12)',
+      '        probe_ok(v12)',
       '        return "", 204',
     ];
     const r = await analyzeProject([file('app/views.py', 'python', views), file('app/checks.py', 'python', CHECKS)]);
     const p = onePath(r, 'ssrf');
-    const call = lineOf(views, 'is_reachable(v12)');
+    const call = lineOf(views, 'probe_ok(v12)');
     expect(p.source.line).toBe(7);
     expect(p.hops.map(h => h.line)).toEqual([7, ...Array.from({ length: MAX_CARRIER_STEPS }, (_, i) => call - MAX_CARRIER_STEPS + i), call, 5]);
   });

@@ -2023,7 +2023,7 @@ export class CrossFileResolver {
           : undefined;
         // Python has no data-flow graph: follow the source variable through
         // the locals the enclosing function derives from it, by text
-        // (`data = schema.load(payload)`, `url = data.pop('long_url')`).
+        // (`data = schema.load(payload)`, `url = data.pop('target_url')`).
         // Sanitizers are judged per sink below.
         const pyLines = ir.meta.language === 'python' ? this.sourceLines?.get(filePath) : undefined;
         if (reachable && sourceVar && pyLines) {
@@ -2276,7 +2276,7 @@ export class CrossFileResolver {
    * or a local derived from it before the call, reach an argument of `call`
    * without passing through a sanitizer that covers `sinkType`?
    * `payload = request.get_json()`, `data = self.schema.load(payload)`,
-   * `url = data.pop('long_url')`, `check(url)`. Conservative: true when the
+   * `url = data.pop('target_url')`, `check(url)`. Conservative: true when the
    * source text is not available.
    */
   private pythonCallerCarries(

@@ -220,12 +220,12 @@ describe('formatJSON', () => {
       sink_type: 'ssrf', source_line: 16, source_file: 'views.py', sink_line: 5,
       steps: [
         { file: 'views.py', line: 17, note: '`data` holds the tainted value' },
-        { file: 'views.py', line: 21, note: 'Passed to `is_reachable`' },
+        { file: 'views.py', line: 21, note: 'Passed to `probe_ok`' },
       ],
     }, 'checks.py');
     expect(v.steps).toEqual([
       { file: 'views.py', line: 17, note: '`data` holds the tainted value' },
-      { file: 'views.py', line: 21, note: 'Passed to `is_reachable`' },
+      { file: 'views.py', line: 21, note: 'Passed to `probe_ok`' },
     ]);
     const parsed = JSON.parse(formatJSON([makeResult('checks.py', [v])]));
     expect(parsed.results[0].vulnerabilities[0].steps.map((s: { line: number }) => s.line)).toEqual([17, 21]);

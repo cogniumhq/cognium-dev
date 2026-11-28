@@ -2,20 +2,20 @@
  * The assignments that carry a tainted value from the line that reads it to
  * the call or sink that uses it, in one function:
  *
- *   17  payload = request.get_json()        ← source
- *   18  data = self.schema.load(payload)    ← carries it
- *   22  label = data.get('title', '')       (does not reach the call)
- *   24  long_url = data.pop('long_url')     ← carries it
- *   25  if not is_reachable(long_url):      ← the call
+ *   17  payload = request.get_json()           ← source
+ *   18  data = self.schema.load(payload)       ← carries it
+ *   22  label = data.get('title', '')          (does not reach the call)
+ *   24  target_url = data.pop('target_url')    ← carries it
+ *   25  if not probe_ok(target_url):           ← the call
  *
  * A finding's trace lists 18 and 24 between the source and the call, so a
- * reader sees where `long_url` came from. Only a binding on a chain from the
+ * reader sees where `target_url` came from. Only a binding on a chain from the
  * source to the call's arguments is listed: one whose right-hand side holds
  * the value, assigned to a name that a later step, or the call, reads.
  *
- * JavaScript / TypeScript, Go and the other languages with a data-flow graph
- * follow its def-use chains backwards from the call's arguments; Python, which
- * has none, follows the text-level derivation the cross-file resolver uses
+ * JavaScript / TypeScript and Go follow the def-use chains of the data-flow
+ * graph backwards from the call's arguments; Python, which has none, follows
+ * the text-level derivation the cross-file resolver uses
  * (`python-derived-names.ts`). Browser-safe, no dependencies.
  */
 

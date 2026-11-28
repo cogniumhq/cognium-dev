@@ -390,9 +390,9 @@ describe('taint traces as code flows', () => {
         hops: [
           { file: 'views.py', method: '', line: 16, code: '', variable: '' },
           { file: 'views.py', method: 'post', line: 17, code: '', variable: 'data', note: '`data` holds the tainted value' },
-          { file: 'views.py', method: 'post', line: 20, code: '', variable: 'long_url', note: '`long_url` holds the tainted value' },
+          { file: 'views.py', method: 'post', line: 20, code: '', variable: 'target_url', note: '`target_url` holds the tainted value' },
           { file: 'views.py', method: 'post', line: 21, code: '', variable: '' },
-          { file: 'checks.py', method: '<module>.is_reachable', line: 5, code: '', variable: '' },
+          { file: 'checks.py', method: '<module>.probe_ok', line: 5, code: '', variable: '' },
         ],
         sanitizers_in_path: [],
         path_exists: true,
@@ -405,7 +405,7 @@ describe('taint traces as code flows', () => {
     expect(locationsOf(doc.runs[0].results[0])).toEqual([
       ['views.py', 16, 'Source: http_body'],
       ['views.py', 17, '`data` holds the tainted value'],
-      ['views.py', 20, '`long_url` holds the tainted value'],
+      ['views.py', 20, '`target_url` holds the tainted value'],
       ['views.py', 21, 'Step in post'],
       ['checks.py', 5, 'Sink: ssrf'],
     ]);
@@ -421,7 +421,7 @@ describe('taint traces as code flows', () => {
           source: { file: 'views.py', line: 16 },
           steps: [
             { file: 'views.py', line: 17, note: '`data` holds the tainted value' },
-            { file: 'views.py', line: 21, note: 'Passed to `is_reachable`' },
+            { file: 'views.py', line: 21, note: 'Passed to `probe_ok`' },
           ],
         })],
       },
@@ -430,7 +430,7 @@ describe('taint traces as code flows', () => {
     expect(locationsOf(doc.runs[0].results[0])).toEqual([
       ['views.py', 16, 'Source of the tainted value'],
       ['views.py', 17, '`data` holds the tainted value'],
-      ['views.py', 21, 'Passed to `is_reachable`'],
+      ['views.py', 21, 'Passed to `probe_ok`'],
       ['checks.py', 5, 'Sink: ssrf'],
     ]);
   });
