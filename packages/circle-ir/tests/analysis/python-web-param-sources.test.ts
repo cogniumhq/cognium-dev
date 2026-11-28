@@ -74,7 +74,25 @@ describe('FastAPI route parameters are taint sources', () => {
     expect(byVar.get('cmd')).toMatchObject({ type: 'http_param', line: 12 });
     expect(byVar.get('agent')).toMatchObject({ type: 'http_header', line: 13 });
     expect(byVar.get('session')).toMatchObject({ type: 'http_cookie', line: 14 });
-    expect(byVar.get('limit')).toMatchObject({ type: 'http_param', line: 15 });
+    // Pydantic converts `limit` to an int before the handler runs.
+    expect(byVar.has('limit')).toBe(false);
+  });
+
+  it('text-typed parameters stay sources: Optional[str], a union with str, bytes, URL and e-mail types', async () => {
+    const r = await run([
+      'import os',
+      'from typing import Optional, Union',
+      'from fastapi import FastAPI, Query',
+      'from pydantic import EmailStr, HttpUrl',
+      '',
+      'app = FastAPI()',
+      '',
+      '@app.get("/t")',
+      'def t(a: Optional[str] = None, b: Union[int, str] = 0, c: bytes = b"", d: HttpUrl = Query(...), e: EmailStr = Query(...), f=None):',
+      '    os.system(a)',
+    ]);
+    expect(paramSources(r).map(s => s.variable)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    expect(hasFlow(r, 'command_injection', 9, 10)).toBe(true);
   });
 
   it('a Pydantic body model: its attributes are request input', async () => {
@@ -236,6 +254,104 @@ describe('FastAPI route parameters are taint sources', () => {
     ]);
     expect(paramSources(r).map(s => s.variable).sort()).toEqual(['host', 'host']);
     expect(flowsOf(r, 'command_injection')).toHaveLength(0);
+  });
+
+  it('negative: an int path parameter in an f-string query is not SQL injection', async () => {
+    const r = await run([
+      'import sqlite3',
+      'from fastapi import FastAPI',
+      '',
+      'app = FastAPI()',
+      'cur = sqlite3.connect("app.db").cursor()',
+      '',
+      '@app.get("/items/{item_id}")',
+      'def read_item(item_id: int):',
+      '    cur.execute(f"SELECT * FROM items WHERE id = {item_id}")',
+      '    return {}',
+      '',
+      '@app.get("/names/{name}")',
+      'def read_name(name: str):',
+      '    cur.execute(f"SELECT * FROM items WHERE name = \'{name}\'")',
+      '    return {}',
+    ]);
+    expect(paramSources(r).map(s => s.variable)).toEqual(['name']);
+    expect(flowsOf(r, 'sql_injection').some(f => f.sink_line === 9)).toBe(false);
+    // The str parameter beside it is still reported.
+    expect(hasFlow(r, 'sql_injection', 13, 14)).toBe(true);
+  });
+
+  it('negative: UUID, date, Decimal, Enum, Literal and Optional / list / Annotated forms of them are not sources', async () => {
+    const r = await run([
+      'import os',
+      'import uuid',
+      'from datetime import date',
+      'from decimal import Decimal',
+      'from enum import Enum',
+      'from typing import Annotated, List, Literal, Optional',
+      'from fastapi import FastAPI, Path, Query',
+      '',
+      'app = FastAPI()',
+      '',
+      'class Color(str, Enum):',
+      '    red = "red"',
+      '    blue = "blue"',
+      '',
+      'class Shade(Color):',
+      '    pass',
+      '',
+      '@app.get("/r/{rid}")',
+      'def r(',
+      '    rid: uuid.UUID,',
+      '    day: date = Query(...),',
+      '    price: Decimal = Query(0),',
+      '    color: Color = Color.red,',
+      '    shade: Optional[Shade] = None,',
+      '    mode: Literal["fast", "slow"] = "fast",',
+      '    ids: List[int] = Query([]),',
+      '    n: Annotated[int, Path(gt=0)] = 1,',
+      '    flag: bool | None = None,',
+      '):',
+      '    os.system(f"render {rid} {day} {price} {color} {shade} {mode} {ids} {n} {flag}")',
+    ]);
+    expect(paramSources(r)).toHaveLength(0);
+    expect(flowsOf(r, 'command_injection')).toHaveLength(0);
+  });
+
+  it('negative: a pathlib Path default is not a FastAPI Path marker', async () => {
+    const r = await run([
+      'from pathlib import Path',
+      'from fastapi import FastAPI',
+      '',
+      'app = FastAPI()',
+      '',
+      'def export_report(out_dir: Path = Path("/var/reports")):',
+      '    with open(out_dir / "r.txt", "w") as fh:',
+      '        fh.write("ok")',
+    ]);
+    expect(paramSources(r)).toHaveLength(0);
+    expect(flowsOf(r, 'path_traversal')).toHaveLength(0);
+  });
+
+  it('markers written on the module or imported under another name are markers', async () => {
+    const r = await run([
+      'import os',
+      'import fastapi',
+      'from fastapi import params',
+      'from fastapi import Header as H',
+      '',
+      'def a(x: str = fastapi.Query()):',
+      '    os.system(x)',
+      '',
+      'def b(y: str = params.Cookie()):',
+      '    os.system(y)',
+      '',
+      'def c(z: str = H()):',
+      '    os.system(z)',
+    ], 'deps.py');
+    expect(paramSources(r).map(s => [s.variable, s.type])).toEqual([
+      ['x', 'http_param'], ['y', 'http_cookie'], ['z', 'http_header'],
+    ]);
+    expect(hasFlow(r, 'command_injection', 6, 7)).toBe(true);
   });
 
   it('negative: plain parameters outside a FastAPI route are not sources', async () => {
@@ -452,7 +568,8 @@ describe('findPythonWebParamSources (signature reading)', () => {
       '    return {}',
     ].join('\n');
     const sources = findPythonWebParamSources(code, [fn('x', 4, ['app.get("/x")'])]);
-    expect(sources.map(s => [s.variable, s.line])).toEqual([['a', 4], ['b', 4], ['c', 5]]);
+    // `c: int` is converted before the handler runs.
+    expect(sources.map(s => [s.variable, s.line])).toEqual([['a', 4], ['b', 4]]);
   });
 
   it('no sources from a file that imports neither framework', () => {

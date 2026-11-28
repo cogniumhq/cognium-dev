@@ -17,6 +17,7 @@ export {
 } from './analyzer.js';
 export { javaProjectOpensResponseStream } from './analysis/passes/sink-filter-pass.js';
 export { jsOrmEvidence, type JsOrmEvidence, type JsOrmModuleFacts } from './analysis/js-mass-assignment.js';
+export { pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
 export { TOOL_ARGUMENTS_TAG, TOOL_ARGUMENTS_NOTE } from './analysis/tool-arguments.js';
 
 // SBOM generation (deterministic — CycloneDX 1.5 / SPDX 2.3 from manifests)
