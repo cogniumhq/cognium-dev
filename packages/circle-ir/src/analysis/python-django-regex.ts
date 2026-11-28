@@ -10,26 +10,24 @@
  *   Article.objects.exclude(body__iregex=pattern)        # pattern from the request
  *   Article.objects.filter(Q(**{f'{field}__{op}': value}))
  *
- * The last form is a regex lookup when the lookup name `op` can be `regex` or
- * `iregex`: it comes from the request as is, or from a module-level table
- * (`LOOKUPS[token]`, `LOOKUPS.get(token, 'exact')`) that has a `regex` or
- * `iregex` entry, directly or through a helper function (`field, op, value =
- * parse_filter(request.GET['q'])`) defined in the same file or, with a
- * `resolve` callback, in another module. `value` must come from the request
- * too.
+ * The last form is a regex lookup when the lookup name `op` comes from the
+ * request, so the client can choose `regex`; `value` must come from the
+ * request too.
  *
  * The calls read are `.filter(…)`, `.exclude(…)`, `.get(…)` and `Q(…)`, with
  * keyword arguments, `**{…}` dictionaries and `**name` for a dictionary bound
- * in the same function. Values are followed through assignments, tuple
+ * in the same function. A request value is a read of `request.<bag>` or
+ * `self.request.<bag>` (a class-based view), where the bag is Django's
+ * `GET` / `POST` / `COOKIES` / `headers` / `body`, Django REST framework's
+ * `data` / `query_params`, or Flask's `args` / `form` / `values` / `json` /
+ * `get_json()` / `cookies`. Values are followed through assignments, tuple
  * unpacking, subscripts, method calls on the value (`.strip()`, `.split()`),
- * `str(…)` and `x or '…'`; any other call (`re.escape(q)`, `clean(q)`) ends
- * them. A lookup name compared with `in` / `not in` / `==` before the call is
- * constrained to what it is compared with.
+ * `str(…)` and `x or '…'`; any other call (`re.escape(q)`, `clean(q)`, a
+ * lookup-table read) ends them. A lookup name compared with `in` / `not in`
+ * / `==` before the call is constrained to what it is compared with.
  *
  * Text-based, line-oriented reading of the module: no Node APIs.
  */
-
-import type { CircleIR, TaintFlowInfo } from '../types/index.js';
 
 /** A regex lookup with a pattern from the request: where the call is and where the pattern is read. */
 export interface DjangoRegexLookup {
@@ -40,12 +38,6 @@ export interface DjangoRegexLookup {
   /** The call the lookup is an argument of: `filter`, `exclude`, `get` or `Q`. */
   method: string;
 }
-
-/** What a helper returns, by tuple position: from its parameter, a regex-capable table, or neither. */
-export type HelperElement = 'param' | 'regex' | 'none' | 'unknown';
-
-/** Resolve a called helper (`parse_filter`, `filters.parse_filter`) to what it returns, or null. */
-export type HelperResolver = (callee: string) => HelperElement[] | null;
 
 interface Logical { line: number; indent: number; text: string }
 
@@ -186,7 +178,15 @@ function mentions(text: string, name: string): boolean {
   return false;
 }
 
-/** Does the expression read the request (`request.GET`, `request.args`, `request.get_json()`, …)? */
+/**
+ * `self.request.GET[...]` → `request.GET[...]`: a class-based view's request
+ * is the same object as a function view's `request` parameter.
+ */
+function normaliseRequest(expr: string): string {
+  return expr.replace(/(?<![\w.])self\s*\.\s*request\s*\./g, 'request.');
+}
+
+/** Does the expression read request input (`request.GET`, `self.request.query_params`, `request.get_json()`, …)? */
 function readsRequest(expr: string): boolean {
   let at = expr.indexOf('request.');
   while (at >= 0) {
@@ -197,45 +197,6 @@ function readsRequest(expr: string): boolean {
     at = expr.indexOf('request.', at + 1);
   }
   return false;
-}
-
-/** Module-level dictionaries of string values: name → the values. */
-function moduleTables(logical: readonly Logical[]): Map<string, string[]> {
-  const out = new Map<string, string[]>();
-  for (const l of logical) {
-    if (l.indent !== 0) continue;
-    const eq = l.text.indexOf('=');
-    if (eq <= 0 || l.text[eq + 1] === '=') continue;
-    let name = l.text.slice(0, eq).trim();
-    const colon = name.indexOf(':');
-    if (colon > 0) name = name.slice(0, colon).trim();
-    const rhs = l.text.slice(eq + 1).trim();
-    if (!isIdentifier(name) || rhs[0] !== '{' || closeOf(rhs, 0) !== rhs.length - 1) continue;
-    const values: string[] = [];
-    for (const pair of splitTop(rhs.slice(1, -1), ',')) {
-      const kv = splitTop(pair, ':');
-      const v = kv.length === 2 ? stringLiteral(kv[1]) : null;
-      if (v !== null) values.push(v);
-    }
-    out.set(name, values);
-  }
-  return out;
-}
-
-/** `TABLE[key]` / `TABLE.get(key[, default])` → its parts; null otherwise. */
-function tableLookup(expr: string): { table: string; key: string; fallback?: string } | null {
-  const e = expr.trim();
-  let k = 0;
-  while (isIdentChar(e[k])) k++;
-  const table = e.slice(0, k);
-  if (!isIdentifier(table)) return null;
-  if (e[k] === '[' && closeOf(e, k) === e.length - 1) return { table, key: e.slice(k + 1, -1) };
-  if (e.startsWith('.get(', k) && closeOf(e, k + 4) === e.length - 1) {
-    const args = splitTop(e.slice(k + 5, -1), ',');
-    if (args.length === 0 || args.length > 2) return null;
-    return { table, key: args[0], ...(args[1] !== undefined ? { fallback: args[1] } : {}) };
-  }
-  return null;
 }
 
 /**
@@ -274,25 +235,12 @@ function carrier(expr: string): string | null {
 
 interface Scope {
   env: Map<string, State>;
-  tables: ReadonlyMap<string, string[]>;
-}
-
-function tableCanBeRegex(values: readonly string[]): boolean {
-  return values.some((v) => REGEX_WORDS.has(v));
 }
 
 function evalExpr(expr: string, line: number, scope: Scope): State {
-  const e = expr.trim();
+  const e = normaliseRequest(expr.trim());
   const lit = stringLiteral(e);
   if (lit !== null) return { src: null, lookup: REGEX_WORDS.has(lit) ? 'regex' : 'none' };
-  const t = tableLookup(e);
-  if (t && scope.tables.has(t.table)) {
-    const key = evalExpr(t.key, line, scope);
-    if (key.src === null) return { src: null, lookup: 'none' };
-    const fallback = t.fallback !== undefined ? stringLiteral(t.fallback) : null;
-    const regex = tableCanBeRegex(scope.tables.get(t.table)!) || (fallback !== null && REGEX_WORDS.has(fallback));
-    return { src: key.src, lookup: regex ? 'regex' : 'none' };
-  }
   if (readsRequest(e)) {
     // The request read must carry into the value: `request.GET['q']`, `request.GET.get('q', '')`, `.split()` of one.
     const c = carrier(e);
@@ -306,16 +254,6 @@ function evalExpr(expr: string, line: number, scope: Scope): State {
     for (const [name, st] of scope.env) if (st.src !== null && mentions(f, name)) return { src: st.src, lookup: 'any' };
   }
   return UNKNOWN;
-}
-
-/** The callee of a call expression that is all of `expr` (`parse_filter(…)`, `filters.parse_filter(…)`), with its arguments. */
-function callOf(expr: string): { callee: string; args: string[] } | null {
-  const e = expr.trim();
-  const open = e.indexOf('(');
-  if (open <= 0 || closeOf(e, open) !== e.length - 1) return null;
-  const callee = e.slice(0, open).trim();
-  if (!callee.split('.').every(isIdentifier)) return null;
-  return { callee, args: splitTop(e.slice(open + 1, -1), ',') };
 }
 
 /** The targets of an assignment statement (`a = …`, `a, b = …`, `(a, b) = …`, `a: T = …`), with the right-hand side. */
@@ -392,7 +330,7 @@ function callsIn(text: string, names: ReadonlySet<string>): Array<{ name: string
   return out;
 }
 
-interface FunctionBlock { name: string; params: string[]; line: number; body: Logical[] }
+interface FunctionBlock { line: number; body: Logical[] }
 
 function functions(logical: readonly Logical[]): FunctionBlock[] {
   const out: FunctionBlock[] = [];
@@ -401,59 +339,19 @@ function functions(logical: readonly Logical[]): FunctionBlock[] {
     let t = l.text;
     if (t.startsWith('async ')) t = t.slice(6).trim();
     if (!t.startsWith('def ')) continue;
-    const open = t.indexOf('(');
-    const close = open > 0 ? closeOf(t, open) : -1;
-    if (close < 0) continue;
-    const params = splitTop(t.slice(open + 1, close), ',')
-      .map((p) => p.split('=')[0].split(':')[0].replace('*', '').replace('*', '').trim())
-      .filter((p) => isIdentifier(p) && p !== 'self' && p !== 'cls');
     const body: Logical[] = [];
     for (let j = i + 1; j < logical.length && logical[j].indent > l.indent; j++) body.push(logical[j]);
-    out.push({ name: t.slice(4, open).trim(), params, line: l.line, body });
+    out.push({ line: l.line, body });
   }
   return out;
 }
 
-/** What a helper returns by tuple position, read from its `return` statements. */
-function summarise(fn: FunctionBlock, tables: ReadonlyMap<string, string[]>): HelperElement[] | null {
-  const scope: Scope = { env: new Map(), tables };
-  for (const p of fn.params) scope.env.set(p, { src: fn.line, lookup: 'any' });
-  let result: HelperElement[] | null = null;
-  for (const l of fn.body) {
-    if (l.text.startsWith('return ')) {
-      const parts = splitTop(l.text.slice(7).replace(/^\(|\)$/g, ''), ',');
-      const elems = parts.map((part): HelperElement => {
-        const st = evalExpr(part, l.line, scope);
-        if (st.lookup === 'regex') return 'regex';
-        if (st.lookup === 'none') return 'none';
-        return st.src !== null ? 'param' : 'unknown';
-      });
-      const rank: Record<HelperElement, number> = { param: 3, regex: 2, unknown: 1, none: 0 };
-      result = result === null ? elems : result.map((r, k) => (rank[elems[k] ?? 'unknown'] > rank[r] ? elems[k] ?? r : r));
-      continue;
-    }
-    bind(l, scope, () => null);
-  }
-  return result;
-}
-
 /** Apply one statement's assignment to the scope. */
-function bind(l: Logical, scope: Scope, resolve: HelperResolver): void {
+function bind(l: Logical, scope: Scope): void {
   const a = assignment(l.text);
   if (!a) return;
   if (a.targets.length === 1) {
     scope.env.set(a.targets[0], evalExpr(a.rhs, l.line, scope));
-    return;
-  }
-  const call = callOf(a.rhs);
-  const summary = call ? resolve(call.callee) : null;
-  if (call && summary) {
-    const arg = call.args[0] !== undefined ? evalExpr(call.args[0], l.line, scope) : UNKNOWN;
-    a.targets.forEach((t, k) => {
-      const el = summary[k] ?? 'unknown';
-      if (arg.src === null || el === 'none' || el === 'unknown') scope.env.set(t, { src: null, lookup: el === 'none' ? 'none' : 'unknown' });
-      else scope.env.set(t, { src: arg.src, lookup: el === 'regex' ? 'regex' : 'any' });
-    });
     return;
   }
   // `a, b = request.GET['q'].split(',')`: every target carries the read.
@@ -479,27 +377,29 @@ function regexKey(key: string, l: Logical, fn: FunctionBlock, scope: Scope): boo
 }
 
 /**
- * Regex lookups in the module whose pattern comes from the request. `resolve`
- * answers for helpers defined in other modules; helpers defined in this
- * module are read here.
+ * A file that can hold a regex lookup: it names one (`__regex`, `__iregex`),
+ * builds a lookup key in an f-string (`f'{field}__{op}'`) or builds a `Q`.
  */
-export function findDjangoRegexLookups(code: string, resolve?: HelperResolver): DjangoRegexLookup[] {
-  if (!code.includes('regex') && !code.includes('**')) return [];
+const MAY_HOLD_LOOKUP = /__i?regex\b|__\{|\bQ\s*\(/;
+
+/** The last module read: the sink and flow steps of one file's analysis both ask for it. */
+let lastRead: { code: string; lookups: DjangoRegexLookup[] } | null = null;
+
+/** Regex lookups in the module whose pattern comes from the request. */
+export function findDjangoRegexLookups(code: string): DjangoRegexLookup[] {
+  if (!MAY_HOLD_LOOKUP.test(code)) return [];
+  if (lastRead?.code === code) return lastRead.lookups.map((r) => ({ ...r }));
+  const lookups = readLookups(code);
+  lastRead = { code, lookups };
+  return lookups.map((r) => ({ ...r }));
+}
+
+function readLookups(code: string): DjangoRegexLookup[] {
   const logical = logicalLines(code.split('\n'));
-  const tables = moduleTables(logical);
   const fns = functions(logical);
-  const local = new Map<string, HelperElement[] | null>();
-  const resolver: HelperResolver = (callee) => {
-    const fn = callee.includes('.') ? undefined : fns.find((f) => f.name === callee);
-    if (fn) {
-      if (!local.has(callee)) { local.set(callee, null); local.set(callee, summarise(fn, tables)); }
-      return local.get(callee) ?? null;
-    }
-    return resolve ? resolve(callee) : null;
-  };
   const out: DjangoRegexLookup[] = [];
   for (const fn of fns) {
-    const scope: Scope = { env: new Map(), tables };
+    const scope: Scope = { env: new Map() };
     const dicts = new Map<string, string>();
     for (const l of fn.body) {
       for (const call of callsIn(l.text, SINK_CALLS)) {
@@ -530,132 +430,8 @@ export function findDjangoRegexLookups(code: string, resolve?: HelperResolver): 
       }
       const a = assignment(l.text);
       if (a && a.targets.length === 1 && a.rhs[0] === '{') dicts.set(a.targets[0], a.rhs);
-      bind(l, scope, resolver);
+      bind(l, scope);
     }
   }
   return out;
-}
-
-/**
- * The resolver for helpers imported from other modules of a project:
- * `from .filters import parse_filter`, `from app.filters import parse_filter`,
- * `from . import filters` / `import app.filters as filters` then
- * `filters.parse_filter(…)`. `files` maps each project Python file's path
- * (`/`-separated) to its source.
- */
-export function projectHelperResolver(file: string, code: string, files: ReadonlyMap<string, string>): HelperResolver {
-  const imports = new Map<string, { module: string; name: string | null }>();
-  for (const l of logicalLines(code.split('\n'))) {
-    if (l.indent !== 0) continue;
-    const t = l.text;
-    if (t.startsWith('from ')) {
-      const imp = t.indexOf(' import ');
-      if (imp < 0) continue;
-      const module = t.slice(5, imp).trim();
-      for (const part of splitTop(t.slice(imp + 8).replace(/^\(|\)$/g, ''), ',')) {
-        const [name, alias] = part.split(' as ').map((x) => x.trim());
-        if (!isIdentifier(name)) continue;
-        // `from . import filters` names a module; `from .filters import parse_filter` a function.
-        imports.set(alias ?? name, { module, name });
-      }
-    } else if (t.startsWith('import ')) {
-      for (const part of splitTop(t.slice(7), ',')) {
-        const [module, alias] = part.split(' as ').map((x) => x.trim());
-        imports.set(alias ?? module, { module, name: null });
-      }
-    }
-  }
-  const dir = file.slice(0, file.lastIndexOf('/'));
-  const moduleFile = (module: string): string | undefined => {
-    let base: string;
-    let rel = module;
-    if (rel.startsWith('.')) {
-      let up = dir;
-      let k = 1;
-      while (rel[k] === '.') { up = up.slice(0, up.lastIndexOf('/')); k++; }
-      rel = rel.slice(k);
-      base = rel ? `${up}/${rel.split('.').join('/')}` : up;
-      for (const c of [`${base}.py`, `${base}/__init__.py`]) if (files.has(c)) return c;
-      return undefined;
-    }
-    const tail = `/${module.split('.').join('/')}`;
-    for (const f of files.keys()) if (f.endsWith(`${tail}.py`) || f.endsWith(`${tail}/__init__.py`)) return f;
-    return undefined;
-  };
-  const summaries = new Map<string, HelperElement[] | null>();
-  return (callee) => {
-    const dot = callee.lastIndexOf('.');
-    const head = dot > 0 ? callee.slice(0, dot) : callee;
-    const fnName = dot > 0 ? callee.slice(dot + 1) : callee;
-    const imp = imports.get(head);
-    if (!imp) return null;
-    let target: string | undefined;
-    if (dot > 0) {
-      // `filters.parse_filter`: `filters` is a module, imported directly or from a package.
-      target = imp.name !== null ? moduleFile(`${imp.module}${imp.module.endsWith('.') ? '' : '.'}${imp.name}`) ?? moduleFile(imp.module) : moduleFile(imp.module);
-    } else {
-      if (imp.name === null) return null;
-      target = moduleFile(imp.module);
-    }
-    if (!target || target === file) return null;
-    const key = `${target}#${fnName}`;
-    if (summaries.has(key)) return summaries.get(key) ?? null;
-    summaries.set(key, null);
-    const src = files.get(target)!;
-    const logical = logicalLines(src.split('\n'));
-    const fn = functions(logical).find((f) => f.name === fnName && f.body.length > 0);
-    const s = fn ? summarise(fn, moduleTables(logical)) : null;
-    summaries.set(key, s);
-    return s;
-  };
-}
-
-/**
- * Project step: a regex lookup whose lookup name or pattern comes from a
- * helper in another module (`field, op, value = parse_filter(request.GET['q'])`
- * with `parse_filter` imported). Adds the `redos` sink and the flow from the
- * request read to each file's taint result, unless the file already has one
- * on that line.
- */
-export function addProjectDjangoRegexFlows(
-  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
-  sourceLinesByFile: ReadonlyMap<string, readonly string[]>,
-): void {
-  const files = new Map<string, string>();
-  for (const fa of fileAnalyses) {
-    if (fa.analysis.meta.language !== 'python') continue;
-    const lines = sourceLinesByFile.get(fa.file);
-    if (lines) files.set(fa.file.split('\\').join('/'), lines.join('\n'));
-  }
-  if (files.size < 2) return;
-  for (const fa of fileAnalyses) {
-    const path = fa.file.split('\\').join('/');
-    const code = files.get(path);
-    if (code === undefined || (!code.includes('regex') && !code.includes('**'))) continue;
-    const taint = fa.analysis.taint;
-    for (const r of findDjangoRegexLookups(code, projectHelperResolver(path, code, files))) {
-      if (taint.flows?.some((f) => f.sink_line === r.sinkLine && f.sink_type === 'redos')) continue;
-      const src = taint.sources.find((s) => s.line === r.sourceLine && s.type !== 'interprocedural_param');
-      if (!src) continue;
-      if (!taint.sinks.some((s) => s.line === r.sinkLine && s.type === 'redos')) {
-        taint.sinks.push({
-          type: 'redos', cwe: 'CWE-1333', line: r.sinkLine, confidence: 0.9, method: r.method,
-          location: `Django regex lookup ${r.lookup} at line ${r.sinkLine}`,
-        });
-      }
-      const flow: TaintFlowInfo = {
-        source_line: src.line,
-        sink_line: r.sinkLine,
-        source_type: src.type,
-        sink_type: 'redos',
-        path: [
-          { variable: src.variable ?? 'pattern', line: src.line, type: 'source' },
-          { variable: src.variable ?? 'pattern', line: r.sinkLine, type: 'sink' },
-        ],
-        confidence: (src.confidence ?? 1) * 0.9,
-        sanitized: false,
-      };
-      taint.flows = [...(taint.flows ?? []), flow];
-    }
-  }
 }

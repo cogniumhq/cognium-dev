@@ -11,12 +11,19 @@
  *   `APIRouter()`, receives its path, query, header, cookie, form, file and
  *   body values as parameters. Each parameter is a source unless it is a
  *   framework object (`Request`, `Response`, `BackgroundTasks`, `WebSocket`,
- *   …) or is injected with `Depends(...)` / `Security(...)`.
+ *   …), is injected with `Depends(...)` / `Security(...)`, or is typed so that
+ *   Pydantic converts it to a value that is not text before the handler runs
+ *   (`int`, `float`, `bool`, `UUID`, `date` / `datetime`, `Decimal`, an
+ *   `Enum` declared in the file, `Literal[...]`, and `Optional[...]` or lists
+ *   of these). `str`, `bytes`, URL and e-mail types, Pydantic models and a
+ *   union with any text arm stay sources.
  *   A parameter that carries a FastAPI marker — `Annotated[T, Query()]` or a
  *   default of `Query(...)` (also `Path`, `Body`, `Form`, `Header`, `Cookie`,
  *   `File`) — is a source in any function, since the marker only means
  *   something when FastAPI binds it from the request (a dependency function
- *   declares its inputs the same way).
+ *   declares its inputs the same way). The marker must be imported from
+ *   `fastapi` / `fastapi.params` or written on the module (`fastapi.Query`),
+ *   so `pathlib.Path("/srv")` as a default is not one.
  * - **webargs, flask-apispec.** A function decorated with `@use_kwargs(...)`
  *   or `@use_args(...)` from a `webargs` parser (`webargs.flaskparser`,
  *   `aiohttpparser`, `djangoparser`, `tornadoparser`, …) or from
@@ -238,6 +245,48 @@ const FASTAPI_MARKERS: Record<string, SourceType> = {
   File: 'file_input',
 };
 
+/**
+ * The names this file binds to FastAPI's parameter markers. `local` maps a
+ * bare name to its marker (`from fastapi import Query`, `from fastapi.params
+ * import Path as P`); `modules` holds the names bound to the `fastapi` or
+ * `fastapi.params` module (`import fastapi`, `import fastapi as fa`, `from
+ * fastapi import params`), so `fa.Query(...)` counts. `star` is set by `from
+ * fastapi import *`. A `Path(...)` default that comes from `pathlib` is not
+ * a marker.
+ */
+interface FastApiMarkerNames {
+  local: Map<string, string>;
+  modules: Set<string>;
+  star: boolean;
+}
+
+function fastApiMarkerNames(code: string): FastApiMarkerNames {
+  const out: FastApiMarkerNames = { local: new Map(), modules: new Set(), star: false };
+  const fromRe = /^[ \t]*from[ \t]+(fastapi(?:\.params)?)[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)/gm;
+  for (const m of code.matchAll(fromRe)) {
+    const list = m[2].replace(/^\(|\)$/g, '');
+    for (const part of list.split(',')) {
+      const [name, alias] = part.trim().split(/\s+as\s+/).map(x => x.trim());
+      if (!name) continue;
+      if (name === '*') { out.star = true; continue; }
+      const bound = alias || name;
+      if (Object.hasOwn(FASTAPI_MARKERS, name)) out.local.set(bound, name);
+      else if (m[1] === 'fastapi' && name === 'params') out.modules.add(bound);
+    }
+  }
+  const importRe = /^[ \t]*import[ \t]+([^\n#]+)/gm;
+  for (const m of code.matchAll(importRe)) {
+    for (const part of m[1].split(',')) {
+      const [mod, alias] = part.trim().split(/\s+as\s+/).map(x => x.trim());
+      if (mod === 'fastapi' || mod === 'fastapi.params') {
+        // `import fastapi.params` binds `fastapi`; with `as x` it binds the submodule.
+        out.modules.add(alias || 'fastapi');
+      }
+    }
+  }
+  return out;
+}
+
 /** Injected (not request-bound) parameters. */
 const FASTAPI_INJECTION_MARKER_RE = /^(?:fastapi\s*\.\s*|params\s*\.\s*)?(?:Depends|Security)\s*\(/;
 
@@ -252,6 +301,61 @@ const FASTAPI_FRAMEWORK_TYPES = new Set([
 const SCALAR_TYPE_RE =
   /^(?:str|int|float|bool|bytes|complex|Decimal|UUID|uuid\.UUID|date|datetime|time|timedelta|datetime\.\w+|EmailStr|HttpUrl|AnyUrl|AnyHttpUrl|constr\b.*|conint\b.*|confloat\b.*|Literal\[.*\]|None)$/;
 
+/**
+ * Annotations Pydantic converts to a value that is not text before the
+ * handler runs: numbers, booleans, UUIDs, dates and times, and Pydantic's
+ * constrained and strict forms of these. A request value that does not
+ * convert is rejected with a 422, so the parameter cannot carry injected
+ * text. `Literal[...]` admits only its listed constants. `None` is the empty
+ * arm of `Optional[T]`.
+ */
+const NON_TEXT_TYPES = new Set([
+  'int', 'float', 'bool', 'complex', 'Decimal',
+  'UUID', 'UUID1', 'UUID3', 'UUID4', 'UUID5',
+  'date', 'datetime', 'time', 'timedelta',
+  'conint', 'confloat', 'condecimal', 'condate',
+  'PositiveInt', 'NegativeInt', 'NonNegativeInt', 'NonPositiveInt',
+  'PositiveFloat', 'NegativeFloat', 'NonNegativeFloat', 'NonPositiveFloat', 'FiniteFloat',
+  'StrictInt', 'StrictFloat', 'StrictBool',
+  'PastDate', 'FutureDate', 'PastDatetime', 'FutureDatetime', 'AwareDatetime', 'NaiveDatetime',
+  'Literal', 'None', 'NoneType',
+]);
+
+/** The type's own name: `uuid.UUID` → `UUID`, `conint(gt=0)` → `conint`, `Literal['a']` → `Literal`. */
+function typeHead(annotation: string): string {
+  const t = annotation.trim().replace(/^["']|["']$/g, '');
+  const cut = t.search(/[([]/);
+  return lastSegment(cut >= 0 ? t.slice(0, cut) : t);
+}
+
+/** Classes this file declares as enumerations (`class Color(str, Enum):`, and their subclasses). */
+function enumClasses(code: string): Set<string> {
+  const enums = new Set<string>();
+  const re = /^[ \t]*class\s+([\p{L}_][\p{L}\p{N}_]*)\s*\(([^)]*)\)\s*:/gmu;
+  const declared: Array<[string, string[]]> = [];
+  for (const m of code.matchAll(re)) declared.push([m[1], m[2].split(',').map(b => lastSegment(b.trim()))]);
+  const ENUM_BASES = new Set(['Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag']);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, bases] of declared) {
+      if (enums.has(name)) continue;
+      if (bases.some(b => ENUM_BASES.has(b) || enums.has(b))) {
+        enums.add(name);
+        changed = true;
+      }
+    }
+  }
+  return enums;
+}
+
+/** True when every arm of the annotation converts to a value that is not text (see `NON_TEXT_TYPES`). */
+function isNonTextAnnotation(bases: readonly string[], enums: ReadonlySet<string>): boolean {
+  if (bases.length === 0) return false;
+  const heads = bases.map(typeHead);
+  return heads.every(h => NON_TEXT_TYPES.has(h) || enums.has(h)) && heads.some(h => h !== 'None' && h !== 'NoneType');
+}
+
 /** `Annotated[T, m1, m2]` → { inner: 'T', metadata: ['m1', 'm2'] }; otherwise null. */
 function splitAnnotated(annotation: string): { inner: string; metadata: string[] } | null {
   const m = /^(?:typing\s*\.\s*|typing_extensions\s*\.\s*)?Annotated\s*\[/.exec(annotation);
@@ -264,11 +368,23 @@ function splitAnnotated(annotation: string): { inner: string; metadata: string[]
   return { inner: parts[0], metadata: parts.slice(1) };
 }
 
-/** The FastAPI marker a `Query(...)`-style expression names, if any. */
-function markerOf(expr: string): string | undefined {
-  const m = /^(?:fastapi\s*\.\s*|params\s*\.\s*)?([A-Z]\w*)\s*\(/.exec(expr.trim());
+/**
+ * The FastAPI marker a `Query(...)`-style expression names, if any: a name
+ * imported from `fastapi` / `fastapi.params`, or `<module>.Query(...)` on a
+ * name bound to one of those modules.
+ */
+function markerOf(expr: string, names: FastApiMarkerNames): string | undefined {
+  const m = /^((?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)*)([A-Z]\w*)\s*\(/u.exec(expr.trim());
   if (!m) return undefined;
-  return Object.hasOwn(FASTAPI_MARKERS, m[1]) ? m[1] : undefined;
+  if (m[1] !== '') {
+    // `fa.Query(...)`, `fastapi.params.Query(...)`.
+    const q = m[1].replace(/\s+/g, '').replace(/\.$/, '');
+    const bound = names.modules.has(q) || (q.endsWith('.params') && names.modules.has(q.slice(0, -'.params'.length)));
+    return bound && Object.hasOwn(FASTAPI_MARKERS, m[2]) ? m[2] : undefined;
+  }
+  const local = names.local.get(m[2]);
+  if (local) return local;
+  return names.star && Object.hasOwn(FASTAPI_MARKERS, m[2]) ? m[2] : undefined;
 }
 
 /** Peel `Optional[T]`, `T | None`, `Union[T, None]`, `list[T]`, `List[T]` down to the base names. */
@@ -319,7 +435,7 @@ function pydanticModels(code: string): Set<string> {
  * input. `route` is true when the function is a route handler of a FastAPI
  * app or router in this file.
  */
-function fastApiParamSource(p: PyParam, route: boolean, models: ReadonlySet<string>): SourceType | null {
+function fastApiParamSource(p: PyParam, route: boolean, ctx: FastApiFileContext): SourceType | null {
   if (p.special) return null;
   if (p.name === 'self' || p.name === 'cls') return null;
 
@@ -329,20 +445,26 @@ function fastApiParamSource(p: PyParam, route: boolean, models: ReadonlySet<stri
   if (annotated) {
     if (annotated.metadata.some(md => FASTAPI_INJECTION_MARKER_RE.test(md))) return null;
     for (const md of annotated.metadata) {
-      marker = markerOf(md);
+      marker = markerOf(md, ctx.markers);
       if (marker) break;
     }
     annotation = annotated.inner;
   }
   if (FASTAPI_INJECTION_MARKER_RE.test(p.defaultValue)) return null;
-  if (!marker && p.defaultValue) marker = markerOf(p.defaultValue);
+  if (!marker && p.defaultValue) marker = markerOf(p.defaultValue, ctx.markers);
+  // Outside a route only a marker binds the parameter to the request.
+  if (!marker && !route) return null;
 
-  const bases = baseTypeNames(annotation).map(lastSegment);
+  const rawBases = baseTypeNames(annotation);
+  const bases = rawBases.map(typeHead);
   if (bases.some(b => FASTAPI_FRAMEWORK_TYPES.has(b))) return null;
+  // `item_id: int`, `when: date`, `kind: Color` (an Enum), `mode: Literal['a', 'b']`:
+  // Pydantic has converted the value before the handler runs.
+  if (isNonTextAnnotation(rawBases, ctx.enums)) return null;
+  const models = ctx.models;
 
   const isUpload = bases.some(b => b === 'UploadFile');
   if (marker) return isUpload ? 'file_input' : FASTAPI_MARKERS[marker];
-  if (!route) return null;
   if (isUpload) return 'file_input';
   // No marker: scalars come from the path or query string, a model from the
   // JSON body.
@@ -353,10 +475,17 @@ function fastApiParamSource(p: PyParam, route: boolean, models: ReadonlySet<stri
   return 'http_param';
 }
 
+/** What one file declares that the parameter reading needs. */
+interface FastApiFileContext {
+  markers: FastApiMarkerNames;
+  models: ReadonlySet<string>;
+  enums: ReadonlySet<string>;
+}
+
 function findFastApiFunctions(code: string, lines: string[], types: TypeInfo[]): PythonWebFunction[] {
   if (!FASTAPI_IMPORT_RE.test(code)) return [];
   const receivers = fastApiReceivers(code);
-  const models = pydanticModels(code);
+  const ctx: FastApiFileContext = { markers: fastApiMarkerNames(code), models: pydanticModels(code), enums: enumClasses(code) };
   const out: PythonWebFunction[] = [];
   for (const method of allFunctions(types)) {
     const route = method.annotations.some(a => {
@@ -367,7 +496,7 @@ function findFastApiFunctions(code: string, lines: string[], types: TypeInfo[]):
     if (!sig) continue;
     const sources: TaintSource[] = [];
     for (const p of sig.params) {
-      const type = fastApiParamSource(p, route, models);
+      const type = fastApiParamSource(p, route, ctx);
       if (!type) continue;
       sources.push(paramSource(type, `${FASTAPI_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
     }
