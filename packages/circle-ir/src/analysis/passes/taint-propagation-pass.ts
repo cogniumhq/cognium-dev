@@ -30,6 +30,7 @@ import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.j
 import { javaCanonicalStartsWithAllBare } from '../java-canonical-prefix.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { isPythonWebParamSource } from '../python-web-params.js';
+import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPythonTrailingComment } from '../branch-arms.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 
 export interface TaintPropagationPassResult {
@@ -153,28 +154,6 @@ function hasUncoveredChain(
  * that was also a real source. Returns undefined when nothing can be
  * resolved, so the caller keeps its earliest-source fallback.
  */
-/** Drop a trailing `#…` comment, leaving `#` inside string literals alone. */
-function stripPythonTrailingComment(text: string): string {
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '"' || ch === "'") {
-      const triple = text.startsWith(ch.repeat(3), i);
-      const delim = triple ? ch.repeat(3) : ch;
-      i += delim.length;
-      while (i < text.length && !text.startsWith(delim, i)) {
-        if (text[i] === '\\') { i += 2; continue; }
-        i++;
-      }
-      i += delim.length;
-      continue;
-    }
-    if (ch === '#') return text.slice(0, i);
-    i++;
-  }
-  return text;
-}
-
 /**
  * Keep only the f-string interpolation expression: cut before a top-level
  * `!conversion` or `:format_spec` (Python replacement_field grammar). A `!`
@@ -740,6 +719,24 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       }
 
       if (isCorrelatedPredicateFP(constProp, flow)) return false;
+
+      // Go: the DFG joins the arms of an `if`, so the def that reached it
+      // still reaches the sink when one arm assigns a literal. Apply the
+      // same literal-overwrite test as the expression scan to each step:
+      // `if !allowed[v] { v = "/home" }` still overwrites, a default-value
+      // arm (`if v == "" { v = "/home" }`) does not. A run of steps on one
+      // variable is tested as one span, up to the step that leaves it.
+      if (ctx.language === 'go' && typeof ctx.code === 'string') {
+        for (let i = 0; i + 1 < flow.path.length;) {
+          const variable = flow.path[i].variable;
+          let j = i + 1;
+          while (j + 1 < flow.path.length && flow.path[j].variable === variable) j++;
+          if (isReassignedToLiteralBetween(
+            ctx.code, variable, flow.path[i].line, flow.path[j].line, constProp.unreachableLines, 'go',
+          )) return false;
+          i = j;
+        }
+      }
 
       // Note: Sprint 9 #58.1 sanitizer-guard suppression (regex-allowlist
       // and similar positive sanitizer evidence) is applied as a uniform
@@ -2337,7 +2334,7 @@ function detectCollectionFlows(
               // demonstrably rewritten to a literal between source and sink.
               if (
                 typeof code === 'string' &&
-                isReassignedToLiteralBetween(code, varName, source.line, sink.line, unreachableLines)
+                isReassignedToLiteralBetween(code, varName, source.line, sink.line, unreachableLines, language)
               ) {
                 continue;
               }
@@ -2406,7 +2403,7 @@ function detectCollectionFlows(
                   }
                   if (
                     typeof code === 'string' &&
-                    isReassignedToLiteralBetween(code, collectionVar, source.line, sink.line, unreachableLines)
+                    isReassignedToLiteralBetween(code, collectionVar, source.line, sink.line, unreachableLines, language)
                   ) {
                     continue;
                   }
@@ -2659,7 +2656,7 @@ function detectParameterSinkFlows(
             if (!exists) {
               if (
                 typeof code === 'string' &&
-                isReassignedToLiteralBetween(code, varName, paramSource.line, sink.line, unreachableLines)
+                isReassignedToLiteralBetween(code, varName, paramSource.line, sink.line, unreachableLines, language)
               ) {
                 continue;
               }
@@ -3103,6 +3100,7 @@ function isReassignedToLiteralBetween(
   srcLine: number,
   sinkLine: number,
   unreachableLines?: ReadonlySet<number>,
+  language?: string,
 ): boolean {
   if (!variable || sinkLine - srcLine < 2) return false;
   // Bare identifiers only — attribute paths like `obj.attr` are not
@@ -3152,8 +3150,12 @@ function isReassignedToLiteralBetween(
   for (let i = lo; i < hi; i++) {
     const line = lines[i];
     if (!line) continue;
-    if (reGuarded.test(line)) return true;
-    if (!lineHasNakedLiteralReassign(line)) continue;
+    const guarded = reGuarded.test(line);
+    if (!guarded && !lineHasNakedLiteralReassign(line)) continue;
+    // `if not v: v = "/home"` only replaces an empty value; the tainted one
+    // passes the `if` unchanged (Python, Go).
+    if (defaultValueBranchKeepsTaint(lines, i, variable, srcLine, sinkLine, language)) continue;
+    if (guarded) return true;
     // A literal assigned in one case of a switch only overwrites the value
     // when no case gives the variable anything else. `case 'A': bar = param;`
     // next to `default: bar = "safe";` leaves `bar` tainted on the 'A' path.
@@ -3162,49 +3164,6 @@ function isReassignedToLiteralBetween(
     return true;
   }
   return false;
-}
-
-/** The `{` that encloses position `(line, col)`, with the statement that opens it. */
-function enclosingBrace(
-  lines: string[],
-  line: number,
-  col: number,
-): { line: number; col: number; header: string; headerLine: number } | null {
-  let depth = 0;
-  for (let i = line; i >= 0; i--) {
-    const text = lines[i];
-    for (let c = i === line ? Math.min(col, text.length) - 1 : text.length - 1; c >= 0; c--) {
-      if (text[c] === '}') depth++;
-      else if (text[c] === '{') {
-        if (depth === 0) {
-          // K&R: the statement precedes the brace on this line. Allman: the
-          // brace stands alone and the statement is the line above it.
-          let header = text.slice(0, c).trim();
-          let headerLine = i;
-          for (let h = i - 1; header === '' && h >= 0; h--) {
-            header = lines[h].trim();
-            headerLine = h;
-          }
-          return { line: i, col: c, header, headerLine };
-        }
-        depth--;
-      }
-    }
-  }
-  return null;
-}
-
-/** The `}` matching the `{` at `(line, col)`. */
-function matchingClose(lines: string[], line: number, col: number): { line: number; col: number } | null {
-  let depth = 0;
-  for (let i = line; i < lines.length; i++) {
-    const text = lines[i];
-    for (let c = i === line ? col : 0; c < text.length; c++) {
-      if (text[c] === '{') depth++;
-      else if (text[c] === '}' && --depth === 0) return { line: i, col: c };
-    }
-  }
-  return null;
 }
 
 /**
@@ -5037,6 +4996,7 @@ function detectExpressionScanFlows(
               source.literal_kill_line ?? source.line,
               sink.line,
               unreachableLines,
+              language,
             )
           ) {
             break;
