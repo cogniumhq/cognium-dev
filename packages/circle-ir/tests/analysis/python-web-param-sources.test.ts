@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
-import { analyze, initAnalyzer } from '../../src/analyzer.js';
+import { analyze, analyzeProject, initAnalyzer } from '../../src/analyzer.js';
 import { findPythonWebParamSources, isPythonWebParamSource } from '../../src/analysis/python-web-params.js';
 import type { TypeInfo } from '../../src/types/index.js';
 
@@ -575,5 +575,349 @@ describe('findPythonWebParamSources (signature reading)', () => {
   it('no sources from a file that imports neither framework', () => {
     const code = ['@app.get("/x")', 'def x(a: str):', '    pass'].join('\n');
     expect(findPythonWebParamSources(code, [fn('x', 2, ['app.get("/x")'])])).toEqual([]);
+  });
+});
+
+describe('flask-apispec / aliased webargs imports and **kwargs views', () => {
+  it('flask_apispec use_kwargs: the named field reaches a shell command', async () => {
+    const r = await run([
+      'import subprocess',
+      'from flask import Flask',
+      'from marshmallow import fields',
+      'from flask_apispec import use_kwargs, marshal_with',
+      '',
+      'app = Flask(__name__)',
+      '',
+      '@app.route("/ping")',
+      '@use_kwargs({"host": fields.Str(required=True)}, location="query")',
+      'def ping(host):',
+      '    return str(subprocess.run(f"ping -c 1 {host}", shell=True).returncode)',
+    ]);
+    expect(paramSources(r)[0]).toMatchObject({ type: 'http_param', variable: 'host', in_method: 'ping' });
+    expect(hasFlow(r, 'command_injection', 10, 11)).toBe(true);
+  });
+
+  it('flask_apispec.annotations import: default location is the JSON body', async () => {
+    const r = await run([
+      'import os',
+      'from flask import Flask',
+      'from marshmallow import fields',
+      'from flask_apispec.annotations import use_kwargs',
+      '',
+      'app = Flask(__name__)',
+      '',
+      '@app.route("/echo", methods=["POST"])',
+      '@use_kwargs({"name": fields.Str()})',
+      'def echo(name):',
+      '    os.system("echo " + name)',
+    ]);
+    expect(paramSources(r)[0]).toMatchObject({ type: 'http_body', variable: 'name' });
+    expect(hasFlow(r, 'command_injection', 10, 11)).toBe(true);
+  });
+
+  it('aliased webargs import: the alias is the decorator', async () => {
+    const r = await run([
+      'import os',
+      'from flask import Flask',
+      'from webargs import fields',
+      'from webargs.flaskparser import use_kwargs as uk',
+      '',
+      'app = Flask(__name__)',
+      '',
+      '@app.route("/ping")',
+      '@uk({"host": fields.Str()}, location="query")',
+      'def ping(host):',
+      '    os.system("ping -c 1 " + host)',
+    ]);
+    expect(paramSources(r).map(s => s.variable)).toEqual(['host']);
+    expect(hasFlow(r, 'command_injection', 10, 11)).toBe(true);
+  });
+
+  it('aliased flask_apispec import: the alias is the decorator', async () => {
+    const r = await run([
+      'import os',
+      'from flask import Flask',
+      'from marshmallow import fields',
+      'from flask_apispec import marshal_with, use_args as parse_args',
+      '',
+      'app = Flask(__name__)',
+      '',
+      '@app.route("/a")',
+      '@parse_args({"name": fields.Str()}, location="query")',
+      'def a(args):',
+      '    os.system("echo " + args["name"])',
+    ]);
+    expect(paramSources(r)[0]).toMatchObject({ type: 'http_param', variable: 'args' });
+    expect(hasFlow(r, 'command_injection', 10, 11)).toBe(true);
+  });
+
+  it('negative: an aliased import leaves the original name unbound', async () => {
+    const r = await run([
+      'import os',
+      'from webargs import fields',
+      'from webargs.flaskparser import use_kwargs as uk',
+      'from mylib.decorators import use_kwargs',
+      '',
+      '@use_kwargs({"host": fields.Str()})',
+      'def ping(host):',
+      '    os.system("ping -c 1 " + host)',
+    ]);
+    expect(paramSources(r)).toHaveLength(0);
+  });
+
+  it('negative: use_kwargs from an unrelated package is not a source', async () => {
+    const r = await run([
+      'import os',
+      'from flask import Flask',
+      'from marshmallow import fields',
+      'from mylib.decorators import use_kwargs',
+      '',
+      'app = Flask(__name__)',
+      '',
+      '@app.route("/ping")',
+      '@use_kwargs({"host": fields.Str()})',
+      'def ping(host):',
+      '    os.system("ping -c 1 " + host)',
+    ]);
+    expect(paramSources(r)).toHaveLength(0);
+    // Only the generic unknown-caller parameter hint remains, not request input.
+    expect(flowsOf(r, 'command_injection').every(f => f.source_type === 'interprocedural_param')).toBe(true);
+  });
+
+  it('**kwargs view: kwargs["x"], kwargs[\'x\'] and kwargs.get("x") are request values', async () => {
+    const r = await run([
+      'import os',
+      'from flask import Flask',
+      'from marshmallow import Schema, fields',
+      'from flask_apispec import use_kwargs',
+      '',
+      'app = Flask(__name__)',
+      '',
+      'class CmdSchema(Schema):',
+      '    a = fields.Str()',
+      '    b = fields.Str()',
+      '    c = fields.Str()',
+      '',
+      '@app.route("/run", methods=["POST"])',
+      '@use_kwargs(CmdSchema)',
+      'def run_it(**options):',
+      '    os.system(options["a"])',
+      "    os.system(options['b'])",
+      '    os.system(options.get("c"))',
+    ]);
+    expect(paramSources(r)[0]).toMatchObject({ type: 'http_body', variable: 'options', in_method: 'run_it' });
+    expect(hasFlow(r, 'command_injection', 15, 16)).toBe(true);
+    expect(hasFlow(r, 'command_injection', 15, 17)).toBe(true);
+    expect(hasFlow(r, 'command_injection', 15, 18)).toBe(true);
+  });
+
+  it('negative: **kwargs on an undecorated function is not a source', async () => {
+    const r = await run([
+      'import os',
+      'from flask_apispec import use_kwargs',
+      '',
+      'def helper(**kwargs):',
+      '    os.system(kwargs["cmd"])',
+    ]);
+    expect(paramSources(r)).toHaveLength(0);
+  });
+
+  it('a URL path parameter beside a literal-dict use_kwargs is a route source, not a bound field', async () => {
+    const r = await run([
+      'from flask import Flask',
+      'from marshmallow import fields',
+      'from flask_apispec import use_kwargs',
+      '',
+      'app = Flask(__name__)',
+      '',
+      '@app.route("/items/<slug>")',
+      '@use_kwargs({"name": fields.Str()}, location="query")',
+      'def item(slug, name):',
+      '    return name',
+    ]);
+    expect(paramSources(r).map(s => [s.variable, s.type])).toEqual([['slug', 'http_param'], ['name', 'http_param']]);
+  });
+
+  it('a URL path parameter arriving through **kwargs beside a literal-dict use_kwargs is a request value', async () => {
+    const r = await run([
+      'import logging',
+      'from flask import Flask',
+      'from marshmallow import fields',
+      'from flask_apispec import use_kwargs',
+      '',
+      'app = Flask(__name__)',
+      'log = logging.getLogger(__name__)',
+      '',
+      '@app.route("/items/<slug>")',
+      '@use_kwargs({"name": fields.Str()}, location="query")',
+      'def item(name, **kwargs):',
+      '    log.info("item %s", kwargs["slug"])',
+      '    return name',
+    ]);
+    expect(paramSources(r).map(s => s.variable)).toEqual(['name', 'kwargs']);
+  });
+});
+
+describe('flask-apispec views: request values reach sinks in a sibling module', () => {
+  const view = (decorator: string, signature: string, call: string, imports: string[] = []) => [
+    'from flask import Flask',
+    'from marshmallow import Schema, fields',
+    'from flask_apispec import use_kwargs, marshal_with',
+    ...imports,
+    '',
+    'app = Flask(__name__)',
+    '',
+    '@app.route("/items")',
+    decorator,
+    signature,
+    `    return ${call}`,
+    '',
+  ].join('\n');
+
+  const project = (viewCode: string, helperCode: string) => analyzeProject([
+    { code: helperCode, filePath: 'helpers.py', language: 'python' },
+    { code: viewCode, filePath: 'views.py', language: 'python' },
+  ]);
+
+  const xfile = (r: Awaited<ReturnType<typeof analyzeProject>>, sinkType: string) =>
+    (r.taint_paths ?? []).some(p => p.sink.type === sinkType && p.source.file === 'views.py' && p.sink.file === 'helpers.py');
+
+  it('P1: use_kwargs field → f-string SQL executed in a helper (SQL injection)', async () => {
+    const r = await project(
+      view('@use_kwargs({"q": fields.Str()}, location="query")', 'def search(q):', 'find_items(q)',
+        ['from helpers import find_items']),
+      [
+        'import sqlite3',
+        '',
+        'def find_items(term):',
+        '    conn = sqlite3.connect("app.db")',
+        '    cur = conn.cursor()',
+        '    cur.execute(f"SELECT * FROM items WHERE name = \'{term}\'")',
+        '    return cur.fetchall()',
+        '',
+      ].join('\n'),
+    );
+    expect(xfile(r, 'sql_injection')).toBe(true);
+  });
+
+  it('P2: use_kwargs field → open() in a helper (path traversal)', async () => {
+    const r = await project(
+      view('@use_kwargs({"q": fields.Str()}, location="query")', 'def download(q):', 'read_report(q)',
+        ['from helpers import read_report']),
+      [
+        'import os',
+        '',
+        'def read_report(name):',
+        '    path = os.path.join("/srv/reports", name)',
+        '    with open(path) as fh:',
+        '        return fh.read()',
+        '',
+      ].join('\n'),
+    );
+    expect(xfile(r, 'path_traversal')).toBe(true);
+  });
+
+  it('P3: use_kwargs field → subprocess in a helper (command injection)', async () => {
+    const r = await project(
+      view('@use_kwargs({"q": fields.Str()}, location="query")', 'def ping(q):', 'ping_host(q)',
+        ['from helpers import ping_host']),
+      [
+        'import subprocess',
+        '',
+        'def ping_host(host):',
+        '    return subprocess.check_output("ping -c 1 " + host, shell=True)',
+        '',
+      ].join('\n'),
+    );
+    expect(xfile(r, 'command_injection')).toBe(true);
+  });
+
+  const fetchHelper = [
+    'import requests',
+    '',
+    'def fetch(url):',
+    '    return requests.get(url).text',
+    '',
+  ].join('\n');
+
+  const schemaView = (read: string) => [
+    'from flask import Flask',
+    'from marshmallow import Schema, fields',
+    'from flask_apispec import use_kwargs',
+    'from helpers import fetch',
+    '',
+    'app = Flask(__name__)',
+    '',
+    'class FetchSchema(Schema):',
+    '    url = fields.Url(required=True)',
+    '',
+    '@app.route("/fetch", methods=["POST"])',
+    '@use_kwargs(FetchSchema)',
+    'def fetch_view(**kwargs):',
+    `    return fetch(${read})`,
+    '',
+  ].join('\n');
+
+  it('P4: Schema use_kwargs with **kwargs → kwargs["url"] → requests.get in a helper (SSRF)', async () => {
+    const r = await project(schemaView('kwargs["url"]'), fetchHelper);
+    expect(xfile(r, 'ssrf')).toBe(true);
+  });
+
+  it('P4: the kwargs.get("url") variant (SSRF)', async () => {
+    const r = await project(schemaView('kwargs.get("url")'), fetchHelper);
+    expect(xfile(r, 'ssrf')).toBe(true);
+  });
+
+  it('C1: a URL path parameter not bound by use_kwargs is a route source and reaches the helper (SSRF)', async () => {
+    const r = await analyzeProject([
+      {
+        code: ['import requests', '', 'def fetch(url):', '    return requests.get(url).text', ''].join('\n'),
+        filePath: 'helpers.py', language: 'python',
+      },
+      {
+        code: [
+          'from flask import Flask',
+          'from marshmallow import fields',
+          'from flask_apispec import use_kwargs',
+          'from helpers import fetch',
+          '',
+          'app = Flask(__name__)',
+          '',
+          '@app.route("/items/<slug>")',
+          '@use_kwargs({"name": fields.Str()}, location="query")',
+          'def item(slug, name):',
+          '    return fetch("https://api.example.com/items/" + slug)',
+          '',
+        ].join('\n'),
+        filePath: 'views.py', language: 'python',
+      },
+    ]);
+    const viewSources = (r.files.find(f => f.file === 'views.py')?.analysis.taint.sources ?? [])
+      .filter(s => isPythonWebParamSource(s));
+    expect(viewSources.map(s => s.variable)).toEqual(['slug', 'name']);
+    expect((r.taint_paths ?? []).some(p => p.source.file === 'views.py' && p.sink.file === 'helpers.py' &&
+      p.sink.type === 'ssrf')).toBe(true);
+  });
+
+  it('C2: use_kwargs from an unrelated package does not reach the helper', async () => {
+    const r = await project(
+      [
+        'from mylib.decorators import use_kwargs',
+        'from helpers import ping_host',
+        '',
+        '@use_kwargs({"q": str})',
+        'def ping(q):',
+        '    return ping_host(q)',
+        '',
+      ].join('\n'),
+      [
+        'import subprocess',
+        '',
+        'def ping_host(host):',
+        '    return subprocess.check_output("ping -c 1 " + host, shell=True)',
+        '',
+      ].join('\n'),
+    );
+    expect(xfile(r, 'command_injection')).toBe(false);
   });
 });

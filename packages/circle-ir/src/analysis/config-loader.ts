@@ -2220,6 +2220,22 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'sendFile', class: 'Response', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'download', class: 'Response', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
+  // Node.js promise-based File System API (`fs/promises`, `node:fs/promises`,
+  // `fs.promises`). The class is the module specifier: the taint matcher binds
+  // it through the file's imports (`import { readFile } from 'fs/promises'`,
+  // `import * as fsp from 'fs/promises'`, `const fsp = require('fs/promises')`,
+  // `import { promises as fs } from 'fs'`) and `fs.promises.<method>(...)`.
+  { method: 'readFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'writeFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'appendFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'open', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'readdir', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'unlink', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'rm', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'mkdir', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'copyFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0, 1], languages: ['javascript', 'typescript'] },
+  { method: 'rename', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0, 1], languages: ['javascript', 'typescript'] },
+
   // Node.js SQL (mysql, pg, sqlite, etc.)
   // Language-scoped: generic class names `Pool`/`Connection`/`Client` substring-match
   // unrelated Java identifiers like `cachedThreadPool`, `dbConnection`. See issue #14.
