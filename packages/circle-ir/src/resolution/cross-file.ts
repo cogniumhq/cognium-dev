@@ -277,8 +277,9 @@ function pythonSanitizerNamesFor(ir: CircleIR, sinkType: string): (line: number)
   const byLine = new Map<number, string[]>();
   for (const sa of ir.taint.sanitizers ?? []) {
     if (!(sa.sanitizes as readonly string[]).includes(sinkType)) continue;
-    const name = /([\p{L}_][\p{L}\p{N}_]*)\s*(?:\(\))?$/u.exec(sa.method ?? '')?.[1];
-    if (name) byLine.set(sa.line, [...(byLine.get(sa.line) ?? []), name]);
+    const method = (sa.method ?? '').trim();
+    const name = (method.endsWith('()') ? method.slice(0, -2) : method).split('.').pop()?.trim() ?? '';
+    if (PY_IDENTIFIER.test(name)) byLine.set(sa.line, [...(byLine.get(sa.line) ?? []), name]);
   }
   return line => byLine.get(line) ?? [];
 }
@@ -290,6 +291,9 @@ function pythonMentions(text: string, names: ReadonlySet<string>, sanitizers: re
   }
   return false;
 }
+
+/** A whole Python identifier. */
+const PY_IDENTIFIER = /^[\p{L}_][\p{L}\p{N}_]*$/u;
 
 /** A Python right-hand side that is only a literal (`"x"`, `'x'`, `42`, `None`, `True`). */
 const PY_LITERAL_RHS = /^\s*(?:[rRbBuU]{0,2}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|-?\d+(?:\.\d+)?|None|True|False)\s*$/;
@@ -315,7 +319,8 @@ function pythonDerivedNames(
   const baseIndent = first.length - first.trimStart().length;
   for (let ln = from; ln <= to && ln <= lines.length; ln++) {
     const raw = lines[ln - 1] ?? '';
-    const text = raw.replace(/#.*$/, '');
+    const hash = raw.indexOf('#');
+    const text = hash >= 0 ? raw.slice(0, hash) : raw;
     const sans = sanitizersAt(ln);
     const targets: string[] = [];
     const assign = /^\s*([\p{L}_][\p{L}\p{N}_]*(?:\s*,\s*[\p{L}_][\p{L}\p{N}_]*)*)\s*(?::[^=]*)?([+%]?=)(?!=)(.*)$/u.exec(text);
@@ -325,10 +330,23 @@ function pythonDerivedNames(
         for (const t of assign[1].split(',')) names.delete(t.trim());
       }
     }
-    const forStmt = /^\s*(?:async\s+)?for\s+(.+?)\s+in\s+(.+):/u.exec(text);
-    if (forStmt && pythonMentions(forStmt[2], names, sans)) targets.push(...forStmt[1].replace(/[()[\]]/g, '').split(','));
-    for (const w of text.matchAll(/(?:with|,)\s*([^,:]+?)\s+as\s+([\p{L}_][\p{L}\p{N}_]*)/gu)) {
-      if (pythonMentions(w[1], names, sans)) targets.push(w[2]);
+    let head = text.trimStart();
+    if (head.startsWith('async ')) head = head.slice(6).trimStart();
+    const colon = head.lastIndexOf(':');
+    // `for a, b in rows:`
+    if (/^for\s/.test(head)) {
+      const inAt = head.search(/\sin\s/);
+      if (inAt > 3 && colon > inAt && pythonMentions(head.slice(inAt + 4, colon), names, sans)) {
+        targets.push(...head.slice(4, inAt).replace(/[()[\]]/g, '').split(','));
+      }
+    }
+    // `with open(p) as fh, x as y:`
+    if (/^with\s/.test(head) && colon > 5) {
+      for (const item of head.slice(5, colon).split(',')) {
+        const asAt = item.lastIndexOf(' as ');
+        const target = asAt >= 0 ? item.slice(asAt + 4).trim() : '';
+        if (PY_IDENTIFIER.test(target) && pythonMentions(item.slice(0, asAt), names, sans)) targets.push(target);
+      }
     }
     for (const t of targets) if (t.trim()) names.add(t.trim());
   }
