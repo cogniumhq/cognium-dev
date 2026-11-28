@@ -850,6 +850,29 @@ export interface SastFinding {
    * (measured 0 co-locations at HIGH in the same capture).
    */
   labels?: string[];
+  /**
+   * Where the untrusted value behind a security finding is read: the file
+   * and line of the request or browser read (added 4.25.0). Set by pattern
+   * passes that follow the value themselves (`prototype-pollution`,
+   * `redos-regex-literal`); a taint flow carries its source in
+   * `TaintFlowInfo.source_line`. Optional and additive.
+   */
+  source?: { file: string; line: number };
+  /**
+   * The places between `source` and the finding's own line that the value
+   * passes through, in order: a binding, a lazy initialisation, a call, a
+   * recursive write (added 4.25.0). A step on the source's or the finding's
+   * own line is not repeated here.
+   */
+  steps?: FindingStep[];
+}
+
+/** One place an untrusted value passes through on its way to a finding (`SastFinding.steps`). */
+export interface FindingStep {
+  file: string;
+  line: number;
+  /** What happens there, in a few words. */
+  note: string;
 }
 
 // =============================================================================

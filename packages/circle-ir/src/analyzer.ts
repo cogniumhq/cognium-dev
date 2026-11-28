@@ -95,6 +95,7 @@ import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
 import { dropJsTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
+import { addProjectDjangoRegexFlows } from './analysis/python-django-regex.js';
 import { dropEscapesExplainedByTaintPaths } from './analysis/explained-escape-gate.js';
 import { reportTemplateInjection, ruleSinkType } from './analysis/template-injection.js';
 import { applyProjectProfileTransform, type ProfileResolver } from './analysis/project-profile-transform.js';
@@ -2321,6 +2322,11 @@ export async function analyzeProject(
   //     default export from source text, so it gets the lines first.
   projectGraph.resolver.setSourceLines(sourceLinesByFile);
   dropEscapesToProjectCallees(fileAnalyses, projectGraph);
+
+  // 1.6 — Python: a Django regex lookup whose lookup name or pattern comes
+  //     from a helper another project module defines (`parse_filter`), read
+  //     with that module's source.
+  addProjectDjangoRegexFlows(fileAnalyses, sourceLinesByFile);
 
   // 2. Cross-file analysis
   //    Apply default budget of 300s if not specified by caller. `0` disables.
