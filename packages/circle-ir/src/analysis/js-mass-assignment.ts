@@ -231,7 +231,7 @@ export function findJsMassAssignment(root: SyntaxNode, code: string): JsMassAssi
   const out: JsMassAssignment = { flows: [], sinks: [] };
   if (!/\.body\b|\.json\s*\(/.test(code) && !/\.(?:set|values|save|create|update|insert|upsert|merge)\s*\(/.test(code)) return out;
 
-  const models = modelNames(code);
+  const models = modelNames(root, code);
   const { declarators, calls, news, changed, aliasOf } = indexBodies(root);
 
   /** A local the scope reads a model instance into (`await Model.findByPk(id)`). */
@@ -396,21 +396,52 @@ function isRepository(obj: SyntaxNode): boolean {
  * or from a module whose path names models: `./models`, `../entities/user`,
  * `../db/schema`), or defined in the file as a model.
  */
-function modelNames(code: string): Set<string> {
+function modelNames(root: SyntaxNode, code: string): Set<string> {
   const names = new Set<string>();
   const capital = /^[A-Z][A-Za-z0-9_]*$/;
-  const imports: Array<{ spec: string; clause: string }> = [];
-  const importRe = /import\s+([^'";]+?)\s+from\s*['"]([^'"]+)['"]|(?:const|let|var)\s+(\{[^}]*\}|[A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)/g;
-  for (const m of code.matchAll(importRe)) imports.push({ spec: m[2] ?? m[4] ?? '', clause: m[1] ?? m[3] ?? '' });
-  const fileUsesOrm = imports.some((i) => ORM_PACKAGE.test(i.spec)) || /require\(\s*['"](?:sequelize|mongoose|typeorm)['"]\s*\)/.test(code);
-  for (const { spec, clause } of imports) {
+  // `import { User, Post as P } from '…'`, `import User from '…'`,
+  // `const { User } = require('…')`, `const User = require('…')`: the local names by module.
+  const imports: Array<{ spec: string; locals: string[] }> = [];
+  const stringValue = (n: SyntaxNode | null | undefined): string =>
+    n?.type === 'string' ? n.text.slice(1, -1) : '';
+  for (let i = 0; i < root.namedChildCount; i++) {
+    const stmt = root.namedChild(i);
+    if (stmt?.type === 'import_statement') {
+      const locals: string[] = [];
+      const clause = stmt.namedChildren.find((c) => c?.type === 'import_clause');
+      for (const c of clause?.namedChildren ?? []) {
+        if (c?.type === 'identifier') locals.push(c.text);
+        else if (c?.type === 'named_imports') {
+          for (const sp of c.namedChildren) {
+            if (sp?.type !== 'import_specifier') continue;
+            const local = sp.childForFieldName('alias') ?? sp.childForFieldName('name');
+            if (local) locals.push(local.text);
+          }
+        }
+      }
+      imports.push({ spec: stringValue(stmt.childForFieldName('source')), locals });
+    } else if (stmt?.type === 'lexical_declaration' || stmt?.type === 'variable_declaration') {
+      for (const d of stmt.namedChildren) {
+        if (d?.type !== 'variable_declarator') continue;
+        const value = unwrap(d.childForFieldName('value'));
+        if (value?.type !== 'call_expression' || value.childForFieldName('function')?.text !== 'require') continue;
+        const name = d.childForFieldName('name');
+        const locals: string[] = [];
+        if (name?.type === 'identifier') locals.push(name.text);
+        for (const p of name?.type === 'object_pattern' ? name.namedChildren : []) {
+          if (p?.type === 'shorthand_property_identifier_pattern') locals.push(p.text);
+          else if (p?.type === 'pair_pattern' && p.childForFieldName('value')?.type === 'identifier') locals.push(p.childForFieldName('value')!.text);
+        }
+        imports.push({ spec: stringValue(value.childForFieldName('arguments')?.namedChild(0)), locals });
+      }
+    }
+  }
+  const fileUsesOrm = imports.some((i) => ORM_PACKAGE.test(i.spec));
+  for (const { spec, locals } of imports) {
     const fromOrm = ORM_PACKAGE.test(spec);
     const fromModels = spec.startsWith('.') && (fileUsesOrm || /model|entit|schema|\bdb\b|database|orm/i.test(spec));
     if (!fromOrm && !fromModels) continue;
-    for (const part of clause.replace(/\btype\s+/g, '').replace(/[{}*]/g, ',').split(',')) {
-      const local = part.trim().split(/\s+as\s+|\s*:\s*/).pop()?.trim() ?? '';
-      if (capital.test(local) && !GLOBALS.has(local)) names.add(local);
-    }
+    for (const local of locals) if (capital.test(local) && !GLOBALS.has(local)) names.add(local);
   }
   for (const m of code.matchAll(/(?:const|let|var)\s+([A-Z][\w$]*)\s*=\s*(?:[\w$.]+\.)?(?:model|define)\s*\(/g)) names.add(m[1]!);
   for (const m of code.matchAll(/class\s+([A-Z][\w$]*)\s+extends\s+(?:[\w$.]+\.)?Model\b/g)) names.add(m[1]!);
