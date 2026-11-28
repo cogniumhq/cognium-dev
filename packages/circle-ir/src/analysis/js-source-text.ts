@@ -51,27 +51,28 @@ export function functionBodies(masked: string, starts: readonly number[]): Funct
   const out: FunctionBody[] = [];
   for (let i = 0; i < masked.length; i++) {
     if (masked[i] !== '{') continue;
-    let before = masked.slice(Math.max(0, i - 400), i).replace(/\s+$/, '');
+    let before = masked.slice(Math.max(0, i - 400), i).trimEnd();
     let params: string | undefined;
     if (before.endsWith('=>')) {
-      before = before.slice(0, -2).replace(/\s+$/, '');
       // `(a, b): T =>` — drop a return type after the parameter list.
-      before = before.replace(/\)\s*:\s*[^(){}=;]+$/, ')');
+      before = withoutReturnType(before.slice(0, -2).trimEnd());
       if (before.endsWith(')')) {
         const k = openParen(before);
         params = k >= 0 ? before.slice(k + 1, -1) : undefined;
       } else {
-        params = /([A-Za-z_$][\w$]*)$/.exec(before)?.[1];
+        params = trailingIdentifier(before);
       }
     } else {
-      before = before.replace(/\)\s*:\s*[^(){}=;]+$/, ')');
+      before = withoutReturnType(before);
       if (before.endsWith(')')) {
         const k = openParen(before);
-        const head = before.slice(0, Math.max(0, k)).replace(/\s+$/, '');
-        const word = /([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?$/.exec(head)?.[1];
-        if (k >= 0 && word && !/^(?:if|for|while|switch|catch|with|return|typeof|await)$/.test(word)) {
-          params = before.slice(k + 1, -1);
+        let head = before.slice(0, Math.max(0, k)).trimEnd();
+        if (head.endsWith('>')) {
+          const lt = head.lastIndexOf('<');
+          if (lt >= 0 && !/[<>()]/.test(head.slice(lt + 1, -1))) head = head.slice(0, lt).trimEnd();
         }
+        const word = trailingIdentifier(head);
+        if (k >= 0 && word && !NOT_A_FUNCTION.has(word)) params = before.slice(k + 1, -1);
       }
     }
     if (params === undefined) continue;
@@ -81,14 +82,34 @@ export function functionBodies(masked: string, starts: readonly number[]): Funct
   return out;
 }
 
+/** Keywords whose `(…) {` opens a block, not a function body. */
+const NOT_A_FUNCTION = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'return', 'typeof', 'await']);
+
+/** `text` without a TypeScript return type after its last `)`: `(a): Promise<void>` → `(a)`. */
+export function withoutReturnType(text: string): string {
+  const close = text.lastIndexOf(')');
+  if (close < 0 || close === text.length - 1) return text;
+  const rest = text.slice(close + 1).trimStart();
+  if (!rest.startsWith(':') || /[(){}=;]/.test(rest.slice(1))) return text;
+  return text.slice(0, close + 1);
+}
+
 /** Index of the `(` matching the `)` that ends `text`, or -1. */
-function openParen(text: string): number {
+export function openParen(text: string): number {
   let depth = 0;
   for (let k = text.length - 1; k >= 0; k--) {
     if (text[k] === ')') depth++;
     else if (text[k] === '(' && --depth === 0) return k;
   }
   return -1;
+}
+
+/** The identifier `text` ends with, or undefined. */
+export function trailingIdentifier(text: string): string | undefined {
+  let k = text.length;
+  while (k > 0 && /[\w$]/.test(text[k - 1]!)) k--;
+  const id = text.slice(k);
+  return id !== '' && !/^\d/.test(id) ? id : undefined;
 }
 
 /** Line spans of `functionBodies`. */

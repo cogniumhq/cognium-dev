@@ -22,19 +22,28 @@
  * conversion, a schema parse (zod / joi / yup) whose result is used instead,
  * and `req.params` (always a string). Only a function whose first parameter
  * is named `req` / `request` and that has a second parameter is considered.
+ *
+ * Lines are matched in a compacted form (`compact`): runs of whitespace are
+ * one space, and none is left next to punctuation, so the patterns need no
+ * optional whitespace.
  */
 
 import type { TaintFlowInfo, TaintSink, TaintSource } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
-import { functionBodies, lineStarts } from './js-source-text.js';
+import { functionBodies, lineStarts, openParen, trailingIdentifier, withoutReturnType } from './js-source-text.js';
 
 export const UNTYPED_QUERY_SINK = 'improper_type_validation' as const;
 const CONFIDENCE = 0.6;
 
 const IDENT = String.raw`[A-Za-z_$][\w$]*`;
-/** `req.query.x`, `req.query['x']`, `request.query?.x`. */
-const QUERY_READ = String.raw`(?:req|request)\s*\.\s*query\s*(?:\?\.\s*|\.\s*)(${IDENT})|(?:req|request)\s*\.\s*query\s*(?:\?\.)?\s*\[\s*['"](${IDENT})['"]\s*\]`;
-const STRING_CHECK_METHODS = String.raw`(?:includes|indexOf|lastIndexOf|startsWith|endsWith|match)`;
+/** `req.query.x`, `req.query?.x`, `req.query['x']` in compacted text. */
+const QUERY_READ = String.raw`(?:req|request)\.query(?:\?\.|\.)(${IDENT})|(?:req|request)\.query(?:\?\.)?\[['"](${IDENT})['"]\]`;
+const STRING_CHECKS = ['includes', 'indexOf', 'lastIndexOf', 'startsWith', 'endsWith', 'match'];
+
+/** `text` with whitespace runs as one space and none beside punctuation. */
+export function compact(text: string): string {
+  return text.replace(/\s+/g, ' ').replace(/ ?([.,;:()[\]{}=<>?!&|+*/%-]) ?/g, '$1').trim();
+}
 
 interface Hit {
   sourceLine: number;
@@ -47,45 +56,81 @@ function esc(name: string): string {
   return name.replace(/[$]/g, '\\$');
 }
 
-function mentions(text: string, name: string): boolean {
-  return new RegExp(`(?<![\\w$.])${esc(name)}(?![\\w$])`).test(text);
+/** A parameter's name: `name`, `name: T`, `name = d`, `name?: T`, `...name`. */
+function paramName(param: string): string {
+  let p = param.trim();
+  if (p.startsWith('...')) p = p.slice(3);
+  const cut = p.search(/[?:=]/);
+  return (cut >= 0 ? p.slice(0, cut) : p).trim();
 }
 
-/** A type check of `name` (`typeof name === 'string'`, `Array.isArray(name)`). */
+/** A type check of `name` (`typeof name === 'string'`, `Array.isArray(name)`) in compacted `body`. */
 function typeChecked(body: string, name: string): boolean {
-  const n = name.split('.').map(esc).join(String.raw`\s*\??\.\s*`);
-  return new RegExp(String.raw`typeof\s*\(?\s*${n}\s*\)?\s*[!=]==?\s*['"\`](?:string|object)['"\`]|['"\`](?:string|object)['"\`]\s*[!=]==?\s*typeof\s*\(?\s*${n}(?![\w$])|Array\s*\.\s*isArray\s*\(\s*${n}\s*\)`).test(body);
+  const n = name.split('.').map(esc).join(String.raw`\??\.`);
+  return new RegExp(String.raw`typeof ?\(?${n}\)?[!=]==?['"\`](?:string|object)['"\`]|['"\`](?:string|object)['"\`][!=]==?typeof ?\(?${n}(?![\w$])|Array\.isArray\(${n}\)`).test(body);
+}
+
+/** The name a function body is bound to: `function f(…)`, `const f = (…) =>`, `const f = function (…)`. */
+function functionName(head: string): string | undefined {
+  let h = head.trimEnd();
+  const arrow = h.endsWith('=>');
+  if (arrow) h = h.slice(0, -2).trimEnd();
+  h = withoutReturnType(h);
+  if (h.endsWith(')')) {
+    const k = openParen(h);
+    if (k < 0) return undefined;
+    h = h.slice(0, k).trimEnd();
+  } else if (arrow) {
+    const p = trailingIdentifier(h);
+    if (!p) return undefined;
+    h = h.slice(0, -p.length).trimEnd();
+  } else {
+    return undefined;
+  }
+  if (h.endsWith('>')) {
+    const lt = h.lastIndexOf('<');
+    if (lt >= 0) h = h.slice(0, lt).trimEnd();
+  }
+  const last = trailingIdentifier(h);
+  if (last && last !== 'function' && last !== 'async') {
+    const before = h.slice(0, -last.length).trimEnd();
+    return before.endsWith('function') ? last : undefined;
+  }
+  if (last === 'function' || last === 'async') {
+    h = h.slice(0, -last.length).trimEnd();
+    const again = trailingIdentifier(h);
+    if (again === 'async') h = h.slice(0, -again.length).trimEnd();
+  }
+  if (!h.endsWith('=')) return undefined;
+  const decl = new RegExp(String.raw`(?:const|let|var) (${IDENT})(?::[^=]+)?=$`).exec(compact(h));
+  return decl?.[1];
 }
 
 /**
  * Same-file helpers whose body applies a string check to a parameter:
  * name → the parameter positions it checks.
  */
-function stringCheckHelpers(code: string): Map<string, number[]> {
+function stringCheckHelpers(code: string, masked: string, starts: readonly number[]): Map<string, number[]> {
   const out = new Map<string, number[]>();
-  const masked = maskLiterals(code);
-  const starts = lineStarts(code);
   const lines = code.split('\n');
   for (const fn of functionBodies(masked, starts)) {
-    const head = masked.slice(Math.max(0, fn.open - 400), fn.open);
-    const name = new RegExp(String.raw`(?:function\s+(${IDENT})\s*(?:<[^<>()]*>)?\s*\([^()]*\)(?:\s*:[^{}=;]+)?\s*$|(?:const|let|var)\s+(${IDENT})\s*(?::[^=;]+)?=\s*(?:async\s+)?(?:function\s*)?\(?[^()]*\)?(?:\s*:[^{}=;]+)?\s*(?:=>)?\s*$)`).exec(head);
-    const fname = name?.[1] ?? name?.[2];
+    const fname = functionName(masked.slice(Math.max(0, fn.open - 400), fn.open));
     if (!fname) continue;
-    const params = fn.params.split(',').map(p => p.trim().replace(/^\.\.\./, '').replace(/[?:=][\s\S]*$/, '').trim());
-    const body = lines.slice(fn.startLine - 1, fn.endLine).join('\n');
+    const params = fn.params.split(',').map(paramName);
+    const body = compact(lines.slice(fn.startLine - 1, fn.endLine).join('\n'));
     const checked: number[] = [];
     params.forEach((p, i) => {
-      if (!new RegExp(`^${IDENT}$`).test(p)) return;
-      if (typeChecked(body, p)) return;
-      const onParam = new RegExp(String.raw`(?<![\w$.])${esc(p)}\s*(?:\?\.|\.)\s*${STRING_CHECK_METHODS}\s*\(|\.\s*test\s*\(\s*${esc(p)}\s*\)`);
-      if (onParam.test(body)) checked.push(i);
+      if (!new RegExp(`^${IDENT}$`).test(p) || typeChecked(body, p)) return;
+      const onParam = STRING_CHECKS.some(m => new RegExp(String.raw`(?<![\w$.])${esc(p)}(?:\?\.|\.)${m}\(`).test(body))
+        || new RegExp(String.raw`\.test\(${esc(p)}\)`).test(body);
+      if (onParam) checked.push(i);
     });
     if (checked.length > 0) out.set(fname, checked);
   }
   return out;
 }
 
-/** Top-level arguments of the call whose `(` is at `open` in `text`. */
+/** Top-level arguments of the call whose `(` is at `open` (bracket depth read from `masked`). */
 function argsAt(text: string, masked: string, open: number): string[] {
   const args: string[] = [];
   let depth = 0;
@@ -100,22 +145,66 @@ function argsAt(text: string, masked: string, open: number): string[] {
   return args;
 }
 
+/** `arg` without wrapping parentheses and a string cast: `(name as string)` → `name`. */
+function uncast(arg: string): string {
+  let a = arg.trim();
+  for (let k = 0; k < 2; k++) {
+    if (a.startsWith('(') && a.endsWith(')') && openParen(a) === 0) a = a.slice(1, -1).trim();
+    if (a.endsWith(' as string')) a = a.slice(0, -' as string'.length).trim();
+    if (a.startsWith('<string>')) a = a.slice('<string>'.length).trim();
+  }
+  return a;
+}
+
 /**
  * The first line in `from..end` where `name` is passed to a call or has a
- * method called on it. A conversion (`String(name)`, `parseInt(name)`) counts
- * only when `conversionsCount` is set.
+ * method called on it (lines compacted). A conversion (`String(name)`,
+ * `parseInt(name)`) counts only when `conversionsCount` is set.
  */
 function usedLater(lines: readonly string[], from: number, end: number, name: string, conversionsCount = false): number | undefined {
   const n = esc(name);
-  const asArg = new RegExp(String.raw`[(,]\s*(?:\.\.\.)?${n}\s*(?:[,)]|\?\?|\|\||as\s)|(?<![\w$.])${n}\s*(?:\?\.|\.)\s*${IDENT}\s*\(`);
+  const asArg = new RegExp(String.raw`[(,](?:\.\.\.)?${n}(?:[,)]|\?\?|\|\|| as )|(?<![\w$.])${n}(?:\?\.|\.)${IDENT}\(`);
   // Passing it to a conversion makes a string or a number of it: not a use as a string.
-  const conversion = new RegExp(String.raw`(?<![\w$.])(?:String|Number|Boolean|parseInt|parseFloat|encodeURIComponent)\s*\(\s*${n}\s*(?:as\s+string\s*)?[,)]`, 'g');
+  const conversion = new RegExp(String.raw`(?<![\w$.])(?:String|Number|Boolean|parseInt|parseFloat|encodeURIComponent)\(${n}(?: as string)?[,)]`, 'g');
   for (let l = from; l <= end; l++) {
     const raw = lines[l - 1] ?? '';
     const t = conversionsCount ? raw : raw.replace(conversion, m => ' '.repeat(m.length));
     if (asArg.test(t)) return l;
   }
   return undefined;
+}
+
+/** `x = req.query.f` / `{ f } = req.query`: the locals a compacted line binds to query fields. */
+function queryBindings(line: string): Array<{ name: string; field: string; cast: boolean }> {
+  const out: Array<{ name: string; field: string; cast: boolean }> = [];
+  const decl = new RegExp(String.raw`(?:const|let|var) (${IDENT})(?::string)?=(<string>)?\(?(?:${QUERY_READ})(\)? ?as string\b)?`).exec(line);
+  if (decl) {
+    out.push({ name: decl[1]!, field: (decl[3] ?? decl[4])!, cast: !!decl[2] || !!decl[5] });
+    return out;
+  }
+  const destr = /(?:const|let|var) ?\{([^{}=]*)\}=(?:req|request)\.query(?: as ([^;]+))?;?$/.exec(line);
+  if (!destr) return out;
+  const cast = (destr[2] ?? '').includes(':string');
+  for (const part of destr[1]!.split(',')) {
+    const colon = part.indexOf(':');
+    const key = (colon >= 0 ? part.slice(0, colon) : part).trim();
+    let local = colon >= 0 ? part.slice(colon + 1).trim() : key;
+    const eq = local.indexOf('=');
+    if (eq >= 0) local = local.slice(0, eq).trim();
+    if (!new RegExp(`^${IDENT}$`).test(key)) continue;
+    out.push({ name: new RegExp(`^${IDENT}$`).test(local) ? local : key, field: key, cast });
+  }
+  return out;
+}
+
+/** A ternary `c ? a : b` on the line: a `?` that is not `?.` / `??`, with a `:` after it. */
+function isTernary(text: string): boolean {
+  for (let i = text.indexOf('?'); i >= 0; i = text.indexOf('?', i + 1)) {
+    const next = text[i + 1];
+    if (next === '.' || next === '?' || text[i - 1] === '?') continue;
+    if (text.indexOf(':', i + 1) > i) return true;
+  }
+  return false;
 }
 
 /**
@@ -128,88 +217,75 @@ export function findJsUntypedQueryFlows(
 ): { sources: TaintSource[]; sinks: TaintSink[]; flows: TaintFlowInfo[] } {
   const empty = { sources: [], sinks: [], flows: [] };
   if (language !== 'javascript' && language !== 'typescript') return empty;
-  if (!/\b(?:req|request)\s*\.\s*query\b/.test(code)) return empty;
+  if (!code.includes('.query')) return empty;
   const masked = maskLiterals(code);
   const starts = lineStarts(code);
   const lines = code.split('\n');
-  const helpers = stringCheckHelpers(code);
+  const compacted = lines.map(compact);
+  const helpers = stringCheckHelpers(code, masked, starts);
+  const bodies = functionBodies(masked, starts);
+  const isHandler = (params: string): boolean => {
+    const names = params.split(',').map(paramName);
+    return names.length >= 2 && (names[0] === 'req' || names[0] === 'request');
+  };
   const hits: Hit[] = [];
 
-  for (const fn of functionBodies(masked, starts)) {
-    const params = fn.params.split(',').map(p => p.trim().replace(/[?:=][\s\S]*$/, '').trim());
-    if (params.length < 2 || !/^(?:req|request)$/.test(params[0] ?? '')) continue;
-    const body = lines.slice(fn.startLine - 1, fn.endLine).join('\n');
+  for (const fn of bodies) {
+    if (!isHandler(fn.params)) continue;
+    const body = compacted.slice(fn.startLine - 1, fn.endLine).join('\n');
     // A nested handler is checked on its own.
-    const inner = functionBodies(masked, starts).filter(b => b.open > fn.open && b.endLine <= fn.endLine
-      && /^(?:req|request)$/.test(b.params.split(',')[0]?.trim().replace(/[?:=][\s\S]*$/, '').trim() ?? ''));
+    const inner = bodies.filter(b => b.open > fn.open && b.endLine <= fn.endLine && isHandler(b.params));
     const own = (line: number): boolean => !inner.some(b => line >= b.startLine && line <= b.endLine);
+    const checkedField = (field: string): boolean =>
+      typeChecked(body, `req.query.${field}`) || typeChecked(body, `request.query.${field}`);
 
-    // Locals bound to a query field: `const n = req.query.n`, `const { n } = req.query`.
+    // Locals bound to a query field.
     const bound = new Map<string, { field: string; line: number; cast: boolean }>();
     for (let l = fn.startLine; l <= fn.endLine; l++) {
       if (!own(l)) continue;
-      const t = lines[l - 1] ?? '';
-      const decl = new RegExp(String.raw`(?:const|let|var)\s+(${IDENT})\s*(?::\s*string\s*)?=\s*(<string>\s*)?\(?\s*(?:${QUERY_READ})\s*(\)?\s*as\s+string\b)?`).exec(t);
-      if (decl) {
-        const field = decl[3] ?? decl[4]!;
-        bound.set(decl[1]!, { field, line: l, cast: !!decl[2] || !!decl[5] });
-        continue;
-      }
-      const destr = new RegExp(String.raw`(?:const|let|var)\s*\{([^{}=]*)\}\s*=\s*(?:req|request)\s*\.\s*query\s*(as\s+[^;]+)?;?\s*$`).exec(t);
-      if (destr) {
-        for (const part of destr[1]!.split(',')) {
-          const [key, local] = part.split(':').map(x => x.trim().replace(/\s*=[\s\S]*$/, ''));
-          if (!key || !new RegExp(`^${IDENT}$`).test(key)) continue;
-          const name = local && new RegExp(`^${IDENT}$`).test(local) ? local : key;
-          bound.set(name, { field: key, line: l, cast: /as\s+\{[^}]*:\s*string\b/.test(destr[2] ?? '') });
-        }
-      }
+      for (const b of queryBindings(compacted[l - 1] ?? '')) bound.set(b.name, { field: b.field, line: l, cast: b.cast });
     }
 
     // Shape 1: a cast to string, then used.
     for (const [name, b] of bound) {
-      if (!b.cast || typeChecked(body, name) || typeChecked(body, `req.query.${b.field}`) || typeChecked(body, `request.query.${b.field}`)) continue;
-      const use = usedLater(lines, b.line + 1, fn.endLine, name);
+      if (!b.cast || typeChecked(body, name) || checkedField(b.field)) continue;
+      const use = usedLater(compacted, b.line + 1, fn.endLine, name);
       if (use === undefined || !own(use)) continue;
       hits.push({ sourceLine: b.line, sinkLine: use, variable: name, what: `req.query.${b.field} cast to string` });
     }
     // Shape 1, inline: `f(req.query.x as string)`.
+    const inlineCast = new RegExp(String.raw`[(,]\(?(?:${QUERY_READ})\)? as string\b`);
     for (let l = fn.startLine; l <= fn.endLine; l++) {
       if (!own(l)) continue;
-      const t = lines[l - 1] ?? '';
-      const m = new RegExp(String.raw`[(,]\s*\(?\s*(?:${QUERY_READ})\s*\)?\s*as\s+string\b`).exec(t);
+      const t = compacted[l - 1] ?? '';
+      const m = inlineCast.exec(t);
       if (!m) continue;
-      const field = m[1] ?? m[2]!;
-      if (/^\s*(?:const|let|var)\b/.test(t) && bound.has(t.match(new RegExp(`(?:const|let|var)\\s+(${IDENT})`))?.[1] ?? '')) continue;
-      if (typeChecked(body, `req.query.${field}`) || typeChecked(body, `request.query.${field}`)) continue;
+      const field = (m[1] ?? m[2])!;
+      if (queryBindings(t).length > 0 || checkedField(field)) continue;
       hits.push({ sourceLine: l, sinkLine: l, variable: field, what: `req.query.${field} cast to string` });
     }
 
     // Shape 2: a string-check helper decides whether the value is used.
     if (helpers.size === 0) continue;
-    const callRe = new RegExp(String.raw`(?<![\w$.])(${[...helpers.keys()].map(esc).join('|')})\s*\(`, 'g');
+    const callRe = new RegExp(String.raw`(?<![\w$.])(${[...helpers.keys()].map(esc).join('|')})\(`, 'g');
     for (let l = fn.startLine; l <= fn.endLine; l++) {
       if (!own(l)) continue;
-      const t = lines[l - 1] ?? '';
+      const t = compacted[l - 1] ?? '';
       const mt = maskLiterals(t);
-      const cond = /\bif\s*\(|\?\s*[^:]*:/.test(mt) || /^\s*(?:&&|\|\|)/.test(mt);
+      const cond = mt.includes('if(') || isTernary(mt) || mt.startsWith('&&') || mt.startsWith('||');
       if (!cond) continue;
       for (const m of mt.matchAll(callRe)) {
         const positions = helpers.get(m[1]!) ?? [];
         const args = argsAt(t, mt, m.index! + m[0].length - 1);
         for (const i of positions) {
           // `isSafe(name as string)` / `isSafe(<string>name)` pass the same value.
-          const arg = (args[i] ?? '').trim()
-            .replace(/^\(\s*([\s\S]*?)\s*\)$/, '$1')
-            .replace(/\s+as\s+string$/, '')
-            .replace(/^<string>\s*/, '')
-            .replace(/^\(\s*([\s\S]*?)\s*\)$/, '$1');
+          const arg = uncast(args[i] ?? '');
           let name: string | undefined;
           let sourceLine: number | undefined;
           let field: string | undefined;
           const direct = new RegExp(`^(?:${QUERY_READ})$`).exec(arg);
           if (direct) {
-            field = direct[1] ?? direct[2]!;
+            field = (direct[1] ?? direct[2])!;
             name = `req.query.${field}`;
             sourceLine = l;
           } else if (bound.has(arg)) {
@@ -219,13 +295,13 @@ export function findJsUntypedQueryFlows(
             sourceLine = b.line;
           }
           if (!name || sourceLine === undefined || field === undefined) continue;
-          if (typeChecked(body, name) || typeChecked(body, `req.query.${field}`) || typeChecked(body, `request.query.${field}`)) continue;
+          if (typeChecked(body, name) || checkedField(field)) continue;
           // Used again after the check: on a later line, or later on this one
-          // (`if (ok(req.query.p)) res.render(req.query.p)`).
-          const later = name.includes('.')
-            ? t.split(`query.${field}`).length > 2 || lines.slice(l, fn.endLine).some(x => x.includes(`query.${field}`))
-            // After the check a conversion no longer helps: the check passed on the array.
-            : usedLater(lines, l + 1, fn.endLine, name, true) !== undefined;
+          // (`if (ok(req.query.p)) res.render(req.query.p)`). A conversion no
+          // longer helps after the check: the check passed on the array.
+          const later = direct
+            ? t.split(`query.${field}`).length > 2 || compacted.slice(l, fn.endLine).some(x => x.includes(`query.${field}`))
+            : usedLater(compacted, l + 1, fn.endLine, name, true) !== undefined;
           if (!later) continue;
           hits.push({ sourceLine, sinkLine: l, variable: name, what: `req.query.${field} checked as a string by ${m[1]}()` });
         }

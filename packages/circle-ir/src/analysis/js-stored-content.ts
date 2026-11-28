@@ -45,10 +45,35 @@ const IDENT = String.raw`[A-Za-z_$][\w$]*`;
 const SQL_READ_METHODS = new Set(['get', 'all', 'each', 'query', 'execute', 'first', 'one', 'oneOrNone', 'any', 'many', 'manyOrNone']);
 /** better-sqlite3 / sqlite3 statement readers after `.prepare(sql)`. */
 const STATEMENT_READ_METHODS = new Set(['get', 'all', 'iterate']);
+/**
+ * The select list of a `SELECT … FROM` statement's text (after an optional
+ * `(` and `WITH …` prefix), or undefined when the text is not one.
+ */
+function selectList(sql: string): string | undefined {
+  let t = sql.trimStart();
+  if (t.startsWith('(')) t = t.slice(1).trimStart();
+  const lower = t.toLowerCase();
+  const at = lower.startsWith('with') && /\s/.test(lower[4] ?? '') ? lower.search(/\bselect\s/) : lower.startsWith('select') ? 0 : -1;
+  if (at < 0 || !/\s/.test(lower[at + 6] ?? '')) return undefined;
+  const from = lower.slice(at + 6).search(/\sfrom\s/);
+  return from < 0 ? undefined : t.slice(at + 7, at + 6 + from);
+}
+
 /** A SELECT … FROM (or WITH … SELECT … FROM) statement's text. */
-const SELECT_TEXT = /^\s*\(?\s*(?:with\s[\s\S]*?)?select\s[\s\S]*?\bfrom\s/i;
+function isSelectText(sql: string): boolean {
+  return selectList(sql) !== undefined;
+}
+
+/** Aggregates of numbers only: one per select-list item. */
+const AGGREGATE_ITEM = /^(?:count|sum|avg|total)\s*\([^()]*\)(?:\s+(?:as\s+)?[\w"`]+)?$/i;
+
 /** Only aggregates in the select list: `SELECT COUNT(*) AS n, SUM(x) total FROM …`. */
-const AGGREGATE_ONLY = /^\s*select\s+(?:distinct\s+)?(?:(?:count|sum|avg|total)\s*\([^()]*\)(?:\s+(?:as\s+)?[\w"`]+)?\s*,?\s*)+\s+from\b/i;
+function isAggregateOnly(sql: string): boolean {
+  let list = selectList(sql)?.trim();
+  if (!list) return false;
+  if (/^distinct\s/i.test(list)) list = list.slice(8).trim();
+  return list.split(',').every(item => AGGREGATE_ITEM.test(item.trim()));
+}
 
 /** Sink types a remote API response is followed into. */
 const REMOTE_RESPONSE_SINKS: ReadonlySet<SinkType> = new Set<SinkType>(['sql_injection', 'command_injection', 'path_traversal', 'xss']);
@@ -93,7 +118,8 @@ function boundNames(target: string): string[] {
       const colon = p.indexOf(':');
       if (colon >= 0) p = p.slice(colon + 1).trim();
     }
-    p = p.replace(/\s*=[\s\S]*$/, '').trim();
+    const eq = p.indexOf('=');
+    if (eq >= 0) p = p.slice(0, eq).trim();
     out.push(...boundNames(p));
   }
   return out;
@@ -126,6 +152,22 @@ function callArgs(code: string, masked: string, open: number, close: number): st
   return args;
 }
 
+/** The parameter list of a function expression `text` starts with (`(err, row) => …`, `function (err, row) {…}`). */
+function callbackParams(text: string): string | undefined {
+  let t = text;
+  if (t.startsWith('async')) t = t.slice(5).trimStart();
+  if (t.startsWith('function')) {
+    t = t.slice(8).trimStart();
+    let k = 0;
+    while (k < t.length && /[\w$]/.test(t[k]!)) k++;
+    t = t.slice(k).trimStart();
+  }
+  if (!t.startsWith('(')) return undefined;
+  const close = t.indexOf(')');
+  const inner = close < 0 ? '' : t.slice(1, close);
+  return close < 0 || inner.includes('(') ? undefined : inner;
+}
+
 /**
  * Does the right-hand side at `at` (after `=`) read rows from a database?
  * Returns a short description of the read, or undefined.
@@ -145,7 +187,7 @@ function databaseRead(code: string, masked: string, at: number, knexBound: boole
   if (method === 'prepare' && chain.includes('.')) {
     const next = new RegExp(String.raw`^\s*\.\s*(${IDENT})\s*\(`).exec(after);
     const sql = sqlTextOf(args[0] ?? '', code, at);
-    if (next && STATEMENT_READ_METHODS.has(next[1]!) && sql !== undefined && SELECT_TEXT.test(sql) && !AGGREGATE_ONLY.test(sql)) {
+    if (next && STATEMENT_READ_METHODS.has(next[1]!) && sql !== undefined && isSelectText(sql) && !isAggregateOnly(sql)) {
       return `${chain}(…).${next[1]}(…)`;
     }
     return undefined;
@@ -153,7 +195,7 @@ function databaseRead(code: string, masked: string, at: number, knexBound: boole
   // `db.get('SELECT …', …)`, `pool.query('SELECT …')`, `conn.execute(sql)`.
   if (chain.includes('.') && SQL_READ_METHODS.has(method)) {
     const sql = sqlTextOf(args[0] ?? '', code, at);
-    if (sql !== undefined && SELECT_TEXT.test(sql) && !AGGREGATE_ONLY.test(sql)) return `${chain}(…)`;
+    if (sql !== undefined && isSelectText(sql) && !isAggregateOnly(sql)) return `${chain}(…)`;
   }
   // knex: `knex('t').where(…).first()` / `db('t').select('name')`.
   if (knexBound && !chain.includes('.') && /^\s*['"`][\w.]+['"`]\s*$/.test(args[0] ?? '')) {
@@ -204,10 +246,12 @@ export function findJsDatabaseReadSources(code: string, language: string, types:
     if (close < 0) continue;
     const args = callArgs(code, masked, open, close);
     const sql = sqlTextOf(args[0] ?? '', code, m.index!);
-    if (sql === undefined || !SELECT_TEXT.test(sql) || AGGREGATE_ONLY.test(sql)) continue;
+    if (sql === undefined || !isSelectText(sql) || isAggregateOnly(sql)) continue;
     const last = (args[args.length - 1] ?? '').trim();
-    const params = /^(?:async\s+)?(?:function\s*[\w$]*\s*)?\(([^()]*)\)/.exec(last)?.[1];
-    const second = params?.split(',')[1]?.replace(/[:=][\s\S]*$/, '').trim();
+    const params = callbackParams(last);
+    const rawSecond = params?.split(',')[1];
+    const cut = rawSecond === undefined ? -1 : rawSecond.search(/[:=]/);
+    const second = (cut >= 0 ? rawSecond!.slice(0, cut) : rawSecond)?.trim();
     if (!second || !new RegExp(`^${IDENT}$`).test(second)) continue;
     const lastAt = code.lastIndexOf(last, close);
     found.push({ name: second, line: lineOf(starts, lastAt >= 0 ? lastAt : m.index!), detail: `${chain}(…) callback` });
@@ -327,7 +371,13 @@ function withoutNumericCoercions(text: string): string {
     const end = closing(out, open);
     if (end > open) out = out.slice(0, open + 1) + ' '.repeat(end - open - 1) + out.slice(end);
   }
-  return out.replace(/[\w$.[\]]+\s*\.\s*toFixed\s*\(/g, m => ' '.repeat(m.length));
+  // `row.views.toFixed(1)`: blank the receiver chain before `.toFixed(`.
+  for (let at = out.indexOf('.toFixed('); at >= 0; at = out.indexOf('.toFixed(', at + 1)) {
+    let k = at;
+    while (k > 0 && /[\w$.[\]]/.test(out[k - 1]!)) k--;
+    out = out.slice(0, k) + ' '.repeat(at - k) + out.slice(at);
+  }
+  return out;
 }
 
 /** A string or template literal holding a markup tag (`<h1>`, `</p>`, `<a href=…`). */
