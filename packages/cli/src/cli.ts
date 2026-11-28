@@ -39,7 +39,7 @@ import {
   formatResults, formatJSON, formatSARIF,
   scanNotifications,
   SINK_SEVERITY,
-  flowVulnerability, termSafe, unsupportedFilesText, unsupportedFileTotal,
+  flowVulnerability, passFindingVulnerability, termSafe, unsupportedFilesText, unsupportedFileTotal,
   type ScanResult, type CrossFileData, type ProjectProfileSummary,
 } from './formatters.js';
 import { spinnerFileLabel } from './utils/term-safe.js';
@@ -901,16 +901,7 @@ async function scanFile(filePath: string, language: string, analyzeOpts?: Analyz
 
     // Quality findings from analysis passes (dead-code, missing-await, n-plus-one, etc.)
     for (const finding of (result.findings ?? []) as SastFinding[]) {
-      vulnerabilities.push({
-        type: finding.rule_id,
-        severity: finding.severity,
-        message: finding.message,
-        line: finding.line,
-        cwe: finding.cwe,
-        fix: finding.fix,
-        category: finding.category ?? 'reliability',
-        ...(finding.tags && finding.tags.length > 0 ? { tags: [...finding.tags] } : {}),
-      });
+      vulnerabilities.push(passFindingVulnerability(finding));
     }
 
     const parseErrors = parseErrorsOf(result);
@@ -1144,16 +1135,7 @@ async function scanProject(
   const results: ScanResult[] = projectResult.files.map(({ file, analysis }) => {
     const vulnerabilities: ScanResult['vulnerabilities'] = (analysis.taint.flows || []).map(flow => flowVulnerability(flow, file));
     for (const finding of (analysis.findings ?? []) as SastFinding[]) {
-      vulnerabilities.push({
-        type: finding.rule_id,
-        severity: finding.severity,
-        message: finding.message,
-        line: finding.line,
-        cwe: finding.cwe,
-        fix: finding.fix,
-        category: finding.category ?? 'reliability',
-        ...(finding.tags && finding.tags.length > 0 ? { tags: [...finding.tags] } : {}),
-      });
+      vulnerabilities.push(passFindingVulnerability(finding));
     }
     const parseErrors = parseErrorsOf(analysis);
     return { file, vulnerabilities: dedupeVulnerabilities(vulnerabilities), ...(parseErrors ? { parseErrors } : {}) };
