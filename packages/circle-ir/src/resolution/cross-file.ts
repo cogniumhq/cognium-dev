@@ -2275,6 +2275,8 @@ export class CrossFileResolver {
                   pythonBoundParams(targetIR, targetMethod, call, term.positions))) continue;
             if (ir.meta.language === 'python' && sourceVar
                 && !this.pythonCallerCarries(ir, filePath, call, sourceVar, source.line, sink.type)) continue;
+            if (ir.meta.language === 'python' && !sourceVar && call.location.line === source.line
+                && !this.pythonInlineReadCarried(ir, call, source, sink.type)) continue;
             const key = `${filePath}:${source.line}→${term.file}:${sink.line}`;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -2454,6 +2456,24 @@ export class CrossFileResolver {
     const sanitizersAt = pythonSanitizerNamesFor(ir, sinkType);
     const derived = pythonDerivedNames(lines, sourceLine + 1, call.location.line - 1, [sourceVar], sanitizersAt);
     return call.arguments.some(a => pythonMentions(a.expression ?? a.variable ?? '', derived, sanitizersAt(call.location.line)));
+  }
+
+  /**
+   * Python: a variable-less source read inline in the call's arguments
+   * (`QueryFacade.run(re.escape(request.POST['q']))`, reported as
+   * `<read> in <method>`) reaches the call unless every argument holding the
+   * read holds it inside a sanitizer call for `sinkType`. True when the read
+   * cannot be found in the arguments.
+   */
+  private pythonInlineReadCarried(ir: CircleIR, call: CallInfo, source: TaintSource, sinkType: string): boolean {
+    const suffix = ` in ${source.in_method || 'anonymous'}`;
+    const at = source.location.lastIndexOf(suffix);
+    if (at <= 0) return true;
+    const read = source.location.slice(0, at).trim();
+    const holding = call.arguments.map(a => a.expression ?? '').filter(e => e.includes(read));
+    if (holding.length === 0) return true;
+    const sans = pythonSanitizerNamesFor(ir, sinkType)(call.location.line);
+    return holding.some(e => blankCalls(e, sans).includes(read));
   }
 
   /**
