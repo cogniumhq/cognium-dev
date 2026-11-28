@@ -39,7 +39,8 @@ export interface ResolvedCall {
   injected?: true;
   /**
    * JS/TS: the call was made through an import of a relative module and the
-   * target is the function that module exports.
+   * target is the function that module exports. Python: the call was made
+   * through an import of a project module or of a function it defines.
    */
   moduleExport?: true;
 }
@@ -240,6 +241,105 @@ export function buildFileIndex(ir: CircleIR): FileIndex {
  * key never matches a `\b`-anchored expression, so escaping fixes the crash
  * without changing any resolved flow.
  */
+/**
+ * Python expression text with string literals blanked, keeping the holes of
+ * f-strings (`f"x {name}"` → ` name `), so identifiers inside quotes do not count.
+ */
+function pythonCodeText(text: string): string {
+  return text.replace(
+    /([rRbBuUfF]{0,2})("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g,
+    (_m, prefix: string, body: string) =>
+      /f/i.test(prefix) ? ` ${[...body.matchAll(/\{([^{}]*)\}/g)].map(x => x[1]).join(' ')} ` : ' ',
+  );
+}
+
+/** `text` with every call to one of `names` (its arguments included) blanked. */
+function blankCalls(text: string, names: readonly string[]): string {
+  let out = text;
+  for (const name of names) {
+    const re = new RegExp(`(?<![\\p{L}\\p{N}_])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`, 'gu');
+    for (let m = re.exec(out); m; m = re.exec(out)) {
+      let depth = 0;
+      let end = out.length;
+      for (let i = m.index + m[0].length - 1; i < out.length; i++) {
+        if (out[i] === '(') depth++;
+        else if (out[i] === ')' && --depth === 0) { end = i + 1; break; }
+      }
+      out = out.slice(0, m.index) + ' '.repeat(end - m.index) + out.slice(end);
+      re.lastIndex = m.index;
+    }
+  }
+  return out;
+}
+
+/** Bare names of the sanitizer calls on each line of `ir` that cover `sinkType` (`shlex.quote()` → `quote`). */
+function pythonSanitizerNamesFor(ir: CircleIR, sinkType: string): (line: number) => readonly string[] {
+  const byLine = new Map<number, string[]>();
+  for (const sa of ir.taint.sanitizers ?? []) {
+    if (!(sa.sanitizes as readonly string[]).includes(sinkType)) continue;
+    const name = /([\p{L}_][\p{L}\p{N}_]*)\s*(?:\(\))?$/u.exec(sa.method ?? '')?.[1];
+    if (name) byLine.set(sa.line, [...(byLine.get(sa.line) ?? []), name]);
+  }
+  return line => byLine.get(line) ?? [];
+}
+
+/** Does Python `text` name one of `names` outside string literal text and outside calls to `sanitizers`? */
+function pythonMentions(text: string, names: ReadonlySet<string>, sanitizers: readonly string[]): boolean {
+  for (const id of blankCalls(pythonCodeText(text), sanitizers).match(/[\p{L}_][\p{L}\p{N}_]*/gu) ?? []) {
+    if (names.has(id)) return true;
+  }
+  return false;
+}
+
+/** A Python right-hand side that is only a literal (`"x"`, `'x'`, `42`, `None`, `True`). */
+const PY_LITERAL_RHS = /^\s*(?:[rRbBuU]{0,2}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|-?\d+(?:\.\d+)?|None|True|False)\s*$/;
+
+/**
+ * Python names derived from `seeds` by one forward, text-level walk over the
+ * 1-based lines `from..to`: an assignment (`=`, `+=`, `%=`, annotated or
+ * tuple target) whose right-hand side names a derived name, the target of a
+ * `for` over one, and the `as` target of a `with` over one. String literal
+ * text is not a use (an f-string hole is), nor is anything inside a call to a
+ * sanitizer `sanitizersAt` gives for that line. A literal assigned at no more
+ * indentation than the first line walked overwrites the name.
+ */
+function pythonDerivedNames(
+  lines: string[],
+  from: number,
+  to: number,
+  seeds: Iterable<string>,
+  sanitizersAt: (line: number) => readonly string[],
+): Set<string> {
+  const names = new Set(seeds);
+  const first = lines[from - 1] ?? '';
+  const baseIndent = first.length - first.trimStart().length;
+  for (let ln = from; ln <= to && ln <= lines.length; ln++) {
+    const raw = lines[ln - 1] ?? '';
+    const text = raw.replace(/#.*$/, '');
+    const sans = sanitizersAt(ln);
+    const targets: string[] = [];
+    const assign = /^\s*([\p{L}_][\p{L}\p{N}_]*(?:\s*,\s*[\p{L}_][\p{L}\p{N}_]*)*)\s*(?::[^=]*)?([+%]?=)(?!=)(.*)$/u.exec(text);
+    if (assign) {
+      if (pythonMentions(assign[3], names, sans)) targets.push(...assign[1].split(','));
+      else if (assign[2] === '=' && PY_LITERAL_RHS.test(assign[3]) && raw.length - raw.trimStart().length <= baseIndent) {
+        for (const t of assign[1].split(',')) names.delete(t.trim());
+      }
+    }
+    const forStmt = /^\s*(?:async\s+)?for\s+(.+?)\s+in\s+(.+):/u.exec(text);
+    if (forStmt && pythonMentions(forStmt[2], names, sans)) targets.push(...forStmt[1].replace(/[()[\]]/g, '').split(','));
+    for (const w of text.matchAll(/(?:with|,)\s*([^,:]+?)\s+as\s+([\p{L}_][\p{L}\p{N}_]*)/gu)) {
+      if (pythonMentions(w[1], names, sans)) targets.push(w[2]);
+    }
+    for (const t of targets) if (t.trim()) names.add(t.trim());
+  }
+  return names;
+}
+
+/** `pkg` + `mod` → `pkg.mod`; `.` + `mod` → `.mod`; `..` + `x` → `..x`. */
+function joinPythonModuleSpec(pkg: string, name: string): string {
+  return pkg.endsWith('.') ? `${pkg}${name}` : `${pkg}.${name}`;
+}
+
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -514,6 +614,7 @@ export class CrossFileResolver {
       // binding resolved before it was available.
       this.injectedReceivers.clear();
       this.resolvedCalls.clear();
+      this.pythonSinkReach.clear();
     }
     this.sourceLines = lines;
     this.jsDefaultExportNames.clear();
@@ -524,6 +625,8 @@ export class CrossFileResolver {
 
   addFile(filePath: string, ir: CircleIR): void {
     this.projectTypeIndex = undefined;
+    this.pythonFilesByModuleName = undefined;
+    this.pythonSinkReach.clear();
     this.injectedReceivers.delete(filePath);
     this.fileIRs.set(filePath, ir);
     this.symbolTable.addFromIR(ir, filePath);
@@ -549,10 +652,13 @@ export class CrossFileResolver {
     let resolved: ResolvedCall | undefined;
 
     // JS/TS: a call made through an import of a relative module resolves to
-    // the function that module exports, before any name-based guess.
+    // the function that module exports, before any name-based guess. Python:
+    // the same for a module or function the file imports.
     const lang = this.fileIRs.get(fromFile)?.meta.language;
     if (lang === 'javascript' || lang === 'typescript') {
       resolved = this.resolveJsImportedCall(call, fromFile);
+    } else if (lang === 'python') {
+      resolved = this.resolvePythonImportedCall(call, fromFile);
     }
 
     if (!resolved) {
@@ -722,6 +828,145 @@ export class CrossFileResolver {
       resolution: 'exact',
       moduleExport: true,
     };
+  }
+
+  /**
+   * Python: resolve a call made through an import to the module-level
+   * function of a project module:
+   *   - `from . import search`, `from pkg import mod`, `import pkg.mod as m`,
+   *     then `search.run(…)`, `mod.run(…)`, `m.run(…)`; `import pkg.mod`, then
+   *     `pkg.mod.run(…)`;
+   *   - `from .mod import run`, `from pkg.mod import run as go`,
+   *     `from pkg.mod import *`, then `run(…)` / `go(…)`.
+   * Relative imports resolve from the caller's package directory; an absolute
+   * module path resolves to the project file whose path ends with it (the one
+   * nearest the caller when several do). A name the module itself imports
+   * (`from .impl import run` in `pkg/__init__.py`) is followed up to three
+   * hops. Undefined when the call is not made through such an import or the
+   * function is not found in a project file; the name-based search then runs
+   * as before.
+   */
+  private resolvePythonImportedCall(call: CallInfo, fromFile: string): ResolvedCall | undefined {
+    const ir = this.fileIRs.get(fromFile);
+    if (!ir) return undefined;
+    const imports = ir.imports ?? [];
+    const receiver = call.receiver ?? null;
+    let found: { file: string; ir: CircleIR; method: MethodInfo } | undefined;
+    if (receiver === null) {
+      for (const imp of imports) {
+        if (!imp.from_package || imp.is_wildcard || imp.imported_name === imp.from_package) continue;
+        if ((imp.alias ?? imp.imported_name) !== call.method_name) continue;
+        const file = this.resolvePythonModuleFile(fromFile, imp.from_package);
+        found = file ? this.findPythonFunction(file, imp.imported_name, 0, new Set()) : undefined;
+        if (found) break;
+      }
+      if (!found) {
+        for (const imp of imports) {
+          if (!imp.is_wildcard || !imp.from_package) continue;
+          const file = this.resolvePythonModuleFile(fromFile, imp.from_package);
+          found = file ? this.findPythonFunction(file, call.method_name, 0, new Set()) : undefined;
+          if (found) break;
+        }
+      }
+    } else {
+      if (!/^[\p{L}_][\p{L}\p{N}_]*(?:\.[\p{L}_][\p{L}\p{N}_]*)*$/u.test(receiver)) return undefined;
+      for (const imp of imports) {
+        if (imp.is_wildcard) continue;
+        const spec = !imp.from_package
+          ? imp.imported_name
+          : imp.imported_name === imp.from_package
+            ? imp.from_package
+            : joinPythonModuleSpec(imp.from_package, imp.imported_name);
+        const bound = imp.alias ?? imp.imported_name;
+        if (bound !== receiver && !(imp.alias === null && spec === receiver)) continue;
+        const file = this.resolvePythonModuleFile(fromFile, spec);
+        found = file ? this.findPythonFunction(file, call.method_name, 0, new Set()) : undefined;
+        if (found) break;
+      }
+    }
+    if (!found) return undefined;
+    const pkg = found.ir.meta.package || '';
+    const typeFqn = pkg ? `${pkg}.<module>` : '<module>';
+    return {
+      call,
+      sourceFile: fromFile,
+      targetFile: found.file,
+      targetMethod: `${typeFqn}.${found.method.name}`,
+      targetClass: typeFqn,
+      resolution: 'exact',
+      moduleExport: true,
+    };
+  }
+
+  /** Python project files by module name (file stem, or package directory for `__init__.py`). */
+  private pythonFilesByModuleName?: Map<string, string[]>;
+
+  /**
+   * The project file a Python module path names, from `fromFile`: `.mod` /
+   * `..pkg.mod` relative to the caller's package, `pkg.mod` by path suffix.
+   */
+  private resolvePythonModuleFile(fromFile: string, spec: string): string | undefined {
+    const dots = /^\.*/.exec(spec)![0].length;
+    const rest = spec.slice(dots).split('.').filter(s => s !== '');
+    if (dots > 0) {
+      const parts = fromFile.split('/');
+      parts.pop();
+      for (let i = 1; i < dots; i++) parts.pop();
+      const base = [...parts, ...rest].join('/');
+      const candidates = rest.length > 0 ? [`${base}.py`, `${base}/__init__.py`] : [`${base}/__init__.py`];
+      return candidates.find(c => this.fileIRs.has(c));
+    }
+    if (rest.length === 0) return undefined;
+    if (!this.pythonFilesByModuleName) {
+      const index = new Map<string, string[]>();
+      for (const [file, other] of this.fileIRs) {
+        if (other.meta.language !== 'python') continue;
+        const segs = file.split('/');
+        const leaf = segs[segs.length - 1] === '__init__.py' ? segs[segs.length - 2] : segs[segs.length - 1].replace(/\.py$/, '');
+        if (!leaf) continue;
+        index.set(leaf, [...(index.get(leaf) ?? []), file]);
+      }
+      this.pythonFilesByModuleName = index;
+    }
+    const path = rest.join('/');
+    const matches = (this.pythonFilesByModuleName.get(rest[rest.length - 1]) ?? []).filter(f =>
+      [`${path}.py`, `${path}/__init__.py`].some(s => f === s || f.endsWith(`/${s}`)));
+    if (matches.length <= 1) return matches[0];
+    // Several files end with the module path: take the one nearest the caller.
+    const callerDirs = fromFile.split('/').slice(0, -1);
+    const shared = (f: string): number => {
+      const dirs = f.split('/');
+      let n = 0;
+      while (n < callerDirs.length && dirs[n] === callerDirs[n]) n++;
+      return n;
+    };
+    const ranked = matches.map(f => ({ f, n: shared(f) })).sort((a, b) => b.n - a.n);
+    return ranked[0].n > ranked[1].n ? ranked[0].f : undefined;
+  }
+
+  /** The module-level function `name` of Python `file`, following the module's own imports. */
+  private findPythonFunction(
+    file: string,
+    name: string,
+    depth: number,
+    visited: Set<string>,
+  ): { file: string; ir: CircleIR; method: MethodInfo } | undefined {
+    const ir = this.fileIRs.get(file);
+    const key = `${file}#${name}`;
+    if (!ir || ir.meta.language !== 'python' || visited.has(key)) return undefined;
+    visited.add(key);
+    const method = ir.types.find(t => t.name === '<module>')?.methods.find(m => m.name === name);
+    if (method) return { file, ir, method };
+    if (depth >= 3) return undefined;
+    for (const imp of ir.imports ?? []) {
+      if (!imp.from_package || imp.imported_name === imp.from_package) continue;
+      if (!imp.is_wildcard && (imp.alias ?? imp.imported_name) !== name) continue;
+      const next = this.resolvePythonModuleFile(file, imp.from_package);
+      if (!next || next === file) continue;
+      const found = this.findPythonFunction(next, imp.is_wildcard ? name : imp.imported_name, depth + 1, visited);
+      if (found) return found;
+    }
+    return undefined;
   }
 
   /**
@@ -1572,6 +1817,15 @@ export class CrossFileResolver {
         const reachable = sourceVar
           ? this.collectTaintReachable(ir, sourceVar, source.line, filePath)
           : undefined;
+        // Python has no data-flow graph: follow the source variable through
+        // the locals the enclosing function derives from it, by text
+        // (`data = schema.load(payload)`, `url = data.pop('long_url')`).
+        // Sanitizers are judged per sink below.
+        const pyLines = ir.meta.language === 'python' ? this.sourceLines?.get(filePath) : undefined;
+        if (reachable && sourceVar && pyLines) {
+          const end = this.enclosingMethodEnd(ir, source.line) ?? pyLines.length;
+          for (const n of pythonDerivedNames(pyLines, source.line + 1, end, [sourceVar], () => [])) reachable.names.add(n);
+        }
 
         // Find calls at or after the source line
         for (const call of ir.calls) {
@@ -1646,6 +1900,13 @@ export class CrossFileResolver {
             // else (a constant, a field) is not credited with the caller's value.
             if (resolved.injected && targetIR.meta.language === 'java'
                 && !this.jsParamReachesSinkArgs(targetIR, targetMethod, term.positions, sink, term.file)) continue;
+            // Python: a parameter, or a local the callee derives from one, must
+            // reach the sink's arguments; on the caller side the source value
+            // must reach the call without a sanitizer for this sink type.
+            if (targetIR.meta.language === 'python'
+                && !this.pythonParamReachesSinkArgs(targetIR, targetMethod, sink, term.file)) continue;
+            if (ir.meta.language === 'python' && sourceVar
+                && !this.pythonCallerCarries(ir, filePath, call, sourceVar, source.line, sink.type)) continue;
             const key = `${filePath}:${source.line}→${term.file}:${sink.line}`;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -1721,6 +1982,78 @@ export class CrossFileResolver {
     // (e.g. Python) → no rejection, #146 name decision stands.
     if (this.taintClobbered(ir, call.location.line, matchedName, reachable.defIds)) return undefined;
     return carried;
+  }
+
+  /** Last line of the innermost method of `ir` that contains `line`. */
+  private enclosingMethodEnd(ir: CircleIR, line: number): number | undefined {
+    let best: MethodInfo | undefined;
+    for (const t of ir.types) {
+      for (const m of t.methods) {
+        if (line < m.start_line || line > m.end_line) continue;
+        if (!best || m.end_line - m.start_line < best.end_line - best.start_line) best = m;
+      }
+    }
+    return best?.end_line;
+  }
+
+  /**
+   * Python: does a parameter of `method` reach the arguments of `sink`? Locals
+   * the body assigns from an expression naming a parameter (or such a local)
+   * count as well — `query = "… {0} …".format(term)`, `path = os.path.join(d,
+   * name)`, `for row in rows:` — and so does a `with … as x` target. String
+   * literal text is not a use, an f-string hole is, and neither is anything
+   * inside a call to a sanitizer that covers the sink's type
+   * (`shlex.quote(target)`, `os.path.basename(name)`). Conservative: true when
+   * the source text or the sink call cannot be found.
+   */
+  private pythonParamReachesSinkArgs(ir: CircleIR, method: MethodInfo, sink: TaintSink, file: string): boolean {
+    const key = `${file}#${method.start_line}#${sink.line}#${sink.type}`;
+    let cached = this.pythonSinkReach.get(key);
+    if (cached === undefined) {
+      cached = this.computePythonParamReachesSinkArgs(ir, method, sink, file);
+      this.pythonSinkReach.set(key, cached);
+    }
+    return cached;
+  }
+
+  /** `pythonParamReachesSinkArgs` results by callee file, method, sink line and type. */
+  private readonly pythonSinkReach = new Map<string, boolean>();
+
+  private computePythonParamReachesSinkArgs(ir: CircleIR, method: MethodInfo, sink: TaintSink, file: string): boolean {
+    const lines = this.sourceLines?.get(file);
+    if (!lines) return true;
+    const params = method.parameters.map(p => p.name.replace(/^\*+/, '')).filter(n => n && n !== 'self' && n !== 'cls');
+    if (params.length === 0) return false;
+    const sanitizersAt = pythonSanitizerNamesFor(ir, sink.type);
+    const derived = pythonDerivedNames(lines, method.start_line + 1, method.end_line, params, sanitizersAt);
+    const calls = ir.calls.filter(c => c.location.line === sink.line && (!sink.method || c.method_name === sink.method));
+    if (calls.length === 0) return true;
+    return calls.some(c => c.arguments.some(a =>
+      (!sink.argPositions || sink.argPositions.length === 0 || sink.argPositions.includes(a.position)) &&
+      pythonMentions(a.expression ?? a.variable ?? '', derived, sanitizersAt(sink.line))));
+  }
+
+  /**
+   * Python caller side: does the value of `sourceVar` (bound at `sourceLine`),
+   * or a local derived from it before the call, reach an argument of `call`
+   * without passing through a sanitizer that covers `sinkType`?
+   * `payload = request.get_json()`, `data = self.schema.load(payload)`,
+   * `url = data.pop('long_url')`, `check(url)`. Conservative: true when the
+   * source text is not available.
+   */
+  private pythonCallerCarries(
+    ir: CircleIR,
+    file: string,
+    call: CallInfo,
+    sourceVar: string,
+    sourceLine: number,
+    sinkType: string,
+  ): boolean {
+    const lines = this.sourceLines?.get(file);
+    if (!lines) return true;
+    const sanitizersAt = pythonSanitizerNamesFor(ir, sinkType);
+    const derived = pythonDerivedNames(lines, sourceLine + 1, call.location.line - 1, [sourceVar], sanitizersAt);
+    return call.arguments.some(a => pythonMentions(a.expression ?? a.variable ?? '', derived, sanitizersAt(call.location.line)));
   }
 
   /**
@@ -3425,6 +3758,8 @@ export class CrossFileResolver {
     this.fieldTaintInfo.clear();
     this.resolvedCalls.clear();
     this.jsDefaultExportNames.clear();
+    this.pythonSinkReach.clear();
+    this.pythonFilesByModuleName = undefined;
   }
 
   /** Expose field-taint summary (for tests + diagnostics). */

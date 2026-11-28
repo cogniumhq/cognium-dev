@@ -17,12 +17,17 @@
  *   `File`) — is a source in any function, since the marker only means
  *   something when FastAPI binds it from the request (a dependency function
  *   declares its inputs the same way).
- * - **webargs.** A function decorated with `@use_kwargs(...)` or
- *   `@use_args(...)` from a `webargs` parser (`webargs.flaskparser`,
- *   `aiohttpparser`, `djangoparser`, `tornadoparser`, …) receives the parsed
- *   request values as parameters. For `use_kwargs` with a literal field
- *   dictionary only the parameters named by its keys are sources; otherwise
- *   every parameter except `self`, `cls` and the framework request object.
+ * - **webargs, flask-apispec.** A function decorated with `@use_kwargs(...)`
+ *   or `@use_args(...)` from a `webargs` parser (`webargs.flaskparser`,
+ *   `aiohttpparser`, `djangoparser`, `tornadoparser`, …) or from
+ *   `flask_apispec` receives the parsed request values as parameters. For
+ *   `use_kwargs` with a literal field dictionary only the parameters named by
+ *   its keys are sources; otherwise every parameter except `self`, `cls` and
+ *   the framework request object. A `**kwargs` parameter of a `use_kwargs`
+ *   view holds the parsed values (`use_kwargs(SomeSchema)` then
+ *   `kwargs['x']`), so it is a source too. The `<name>` placeholders of a
+ *   route decorator on the same view (`@bp.route('/docs/<slug>')`) are request
+ *   input as well.
  *
  * Every source names its parameter (`variable`) and enclosing function
  * (`in_method`), so the data-flow seed covers that binding only.
@@ -32,6 +37,7 @@
  */
 
 import type { SourceType, TaintSource, TypeInfo, MethodInfo } from '../types/index.js';
+import { isPythonClassViewMethod, pythonClassViewTypes } from './python-class-views.js';
 
 // ---------------------------------------------------------------------------
 // Signature parsing
@@ -45,6 +51,8 @@ interface PyParam {
   defaultValue: string;
   /** `*args` / `**kwargs` / bare `*` / `/`. */
   special: boolean;
+  /** `**kwargs`. */
+  doubleStar?: boolean;
   /** 0-based offset of the entry inside the signature text. */
   offset: number;
 }
@@ -173,7 +181,10 @@ function readSignature(lines: string[], defLine: number): { params: PyParam[]; s
     if (entry === '') continue;
     const offset = open + 1 + piece.offset + lead;
     if (entry === '*' || entry === '/' || entry.startsWith('*')) {
-      params.push({ name: entry.replace(/^\*+/, '').split(/[:=]/)[0].trim(), annotation: '', defaultValue: '', special: true, offset });
+      params.push({
+        name: entry.replace(/^\*+/, '').split(/[:=]/)[0].trim(), annotation: '', defaultValue: '', special: true,
+        ...(entry.startsWith('**') ? { doubleStar: true } : {}), offset,
+      });
       continue;
     }
     const eq = topLevelEquals(entry);
@@ -369,7 +380,8 @@ function findFastApiFunctions(code: string, lines: string[], types: TypeInfo[]):
 // webargs
 // ---------------------------------------------------------------------------
 
-const WEBARGS_IMPORT_RE = /^[ \t]*(?:from[ \t]+webargs(?:\.[\w.]+)?[ \t]+import\b|import[ \t]+webargs\b)/m;
+const WEBARGS_IMPORT_RE =
+  /^[ \t]*(?:from[ \t]+(?:webargs|flask_apispec)(?:\.[\w.]+)?[ \t]+import\b|import[ \t]+(?:webargs|flask_apispec)\b)/m;
 const WEBARGS_DECORATOR_RE = /^\s*(?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)*(use_kwargs|use_args)\s*\(/u;
 /** The handler's own request / view objects, passed positionally ahead of the parsed values. */
 const WEBARGS_NON_INPUT = new Set(['self', 'cls', 'request', 'req']);
@@ -389,9 +401,29 @@ const WEBARGS_LOCATIONS: Record<string, SourceType> = {
   path: 'http_param',
 };
 
+/** marshmallow / webargs fields whose parsed value is not a string. */
+const NON_TEXT_FIELD_RE =
+  /^\s*(?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)?fields\s*\.\s*(?:Int|Integer|Float|Decimal|Number|Bool|Boolean|UUID|Date|DateTime|NaiveDateTime|AwareDateTime|Time|TimeDelta)\s*\(/u;
+
+/** A route decorator: `@app.route(...)`, `@bp.get(...)`, `@blueprint.route(...)`. */
+const ROUTE_DECORATOR_RE =
+  /^\s*(?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)+(?:route|get|post|put|patch|delete)\s*\(\s*(?:rule\s*=\s*)?[rRuU]?(['"])(.*?)\1/u;
+
+/** Names of the `<name>` / `<converter:name>` placeholders in the route decorators of a view. */
+function routePlaceholders(annotations: string[]): Set<string> {
+  const names = new Set<string>();
+  for (const a of annotations) {
+    const m = ROUTE_DECORATOR_RE.exec(a);
+    if (!m) continue;
+    for (const ph of m[2].matchAll(/<(?:[\p{L}_][\p{L}\p{N}_]*(?:\([^)>]*\))?:)?([\p{L}_][\p{L}\p{N}_]*)>/gu)) names.add(ph[1]);
+  }
+  return names;
+}
+
 function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]): PythonWebFunction[] {
   if (!WEBARGS_IMPORT_RE.test(code)) return [];
   const out: PythonWebFunction[] = [];
+  const views = pythonClassViewTypes(types, code);
   for (const method of allFunctions(types)) {
     const decorators = method.annotations
       .map(a => ({ text: a, m: WEBARGS_DECORATOR_RE.exec(a) }))
@@ -403,27 +435,52 @@ function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]):
     // Names a literal `use_kwargs({...})` binds; null = any parameter.
     let kwargNames: Set<string> | null = new Set();
     let type: SourceType = 'http_body';
+    let bindsKwargs = false;
     for (const d of decorators) {
       const open = d.m[0].length - 1;
       const close = closeBracket(d.text, open);
       const args = close > 0 ? splitTopLevel(d.text.slice(open + 1, close), ',').map(a => a.text.trim()) : [];
-      const loc = args.map(a => /^location\s*=\s*(['"])(\w+)\1$/.exec(a)).find(x => x);
+      // `location='query'`, or flask-apispec's older `locations=('query',)`.
+      const loc = args
+        .map(a => /^location\s*=\s*(['"])(\w+)\1$/.exec(a) ?? /^locations\s*=\s*[([]\s*(['"])(\w+)\1/.exec(a))
+        .find(x => x);
       if (loc && Object.hasOwn(WEBARGS_LOCATIONS, loc[2])) type = WEBARGS_LOCATIONS[loc[2]];
+      if (d.m[1] === 'use_kwargs') bindsKwargs = true;
       const first = args[0] ?? '';
       if (d.m[1] === 'use_kwargs' && first.startsWith('{') && kwargNames) {
         for (const entry of splitTopLevel(first.slice(1, -1), ',')) {
           const key = /^\s*(['"])([\p{L}_][\p{L}\p{N}_]*)\1\s*:/u.exec(entry.text);
-          if (key) kwargNames.add(key[2]);
+          if (!key) continue;
+          // The parser converts a numeric, boolean, UUID or date field before
+          // the view sees it: that value cannot carry injected text.
+          if (NON_TEXT_FIELD_RE.test(entry.text.slice(key[0].length))) continue;
+          kwargNames.add(key[2]);
         }
       } else {
         kwargNames = null;
       }
     }
 
+    const routeNames = routePlaceholders(method.annotations);
+    // A class-based view's verb method gets the URL rule's variables as its
+    // other parameters.
+    const urlParams = isPythonClassViewMethod(method, views);
     const sources: TaintSource[] = [];
     for (const p of sig.params) {
-      if (p.special || WEBARGS_NON_INPUT.has(p.name)) continue;
-      if (kwargNames && !kwargNames.has(p.name)) continue;
+      if (p.special) {
+        // `use_kwargs(...)` hands every parsed value to `**kwargs`.
+        if (p.doubleStar && bindsKwargs && p.name) {
+          sources.push(paramSource(type, `${WEBARGS_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
+        }
+        continue;
+      }
+      if (WEBARGS_NON_INPUT.has(p.name)) continue;
+      if (kwargNames && !kwargNames.has(p.name)) {
+        if (routeNames.has(p.name) || (urlParams && !p.defaultValue)) {
+          sources.push(paramSource('http_param', `${WEBARGS_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
+        }
+        continue;
+      }
       sources.push(paramSource(type, `${WEBARGS_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
     }
     out.push({ method, handler: true, sources });
