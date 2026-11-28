@@ -1,0 +1,762 @@
+/**
+ * Exponential backtracking in a regular expression (ReDoS, CWE-1333).
+ *
+ * A backtracking engine (JavaScript's, Python's `re`) takes exponential time
+ * on an input that almost matches when some part of the pattern can read
+ * the same text in two different ways and then repeat: from one point in the
+ * pattern there are two different paths back to that point over the same
+ * string. Each repetition doubles the ways the engine tries before it fails.
+ * Typical shapes:
+ *
+ *   - nested quantifiers: `(a+)+`, `(a*)*`, `([a-z0-9._-]+)+@`, `(\w+\s?)*$`
+ *     — the body can repeat an unbounded part on its own;
+ *   - overlapping alternation under a quantifier: `(a|a)*`, `(\d|\d\d)+`,
+ *     `(\w|\d)+` — two branches read the same text.
+ *
+ * Method. The pattern is parsed into a small tree and turned into a position
+ * (Glushkov) automaton: one state per character class in the pattern, an
+ * edge for each way one position can follow another, counted (a count of 2
+ * means two different ways, as in `(a*)*`). Zero-width assertions (`^`, `$`,
+ * `\b`, `\B`, lookarounds) are states that are then removed, keeping only
+ * the edges an assertion lets through (`\w+\b\w` cannot continue). The
+ * automaton has exponential ambiguity when, in one strongly connected
+ * component, an edge has two ways, or the product automaton (pairs of
+ * states that read a common character) leads from a pair `(q, q)` to a pair
+ * of different states and back.
+ *
+ * Something must be able to fail after the ambiguous loop: when every state
+ * of the loop can end the match with nothing more required (`(a+)+` with
+ * nothing after it), the first attempt succeeds and nothing backtracks.
+ * `fullMatch` (Python's `re.fullmatch`) adds an implicit end anchor.
+ *
+ * Polynomial (`\d+\d+`) shapes are not reported. Backreferences, atomic
+ * groups, possessive quantifiers, conditionals, JavaScript's `v` flag, and
+ * sources that do not parse are skipped (no answer), and so are patterns
+ * past the size limits below.
+ *
+ * Pure TypeScript, no regular expressions: runs in the browser and Node.
+ */
+
+/** A set of code points as sorted, non-overlapping inclusive ranges. */
+type CharSet = ReadonlyArray<readonly [number, number]>;
+
+type Assertion = 'start' | 'end' | 'word' | 'nonword' | 'look';
+
+export type RegexNode =
+  | { kind: 'char'; set: CharSet }
+  | { kind: 'assert'; what: Assertion }
+  | { kind: 'seq'; items: RegexNode[] }
+  | { kind: 'alt'; alts: RegexNode[] }
+  | { kind: 'repeat'; body: RegexNode; min: number; max: number };
+
+export type RegexDialect = 'js' | 'python';
+
+export interface RegexOptions {
+  /** Syntax to read: JavaScript (default) or Python `re`. */
+  dialect?: RegexDialect;
+  /** Flag letters: `i`, `s`, `m`, `u`, `v` (JS) / `x` (Python verbose). */
+  flags?: string;
+  /** The whole input must match (Python `re.fullmatch`). */
+  fullMatch?: boolean;
+}
+
+/**
+ * Bounds on what the parser reads; past them the pattern is not analysed.
+ * The parser and the tree walks recurse once per group level, so the depth
+ * cap keeps a deeply nested pattern from overflowing the stack.
+ */
+export const MAX_GROUP_DEPTH = 100;
+export const MAX_SOURCE_LENGTH = 10_000;
+/** Positions after bounded repetitions are expanded. */
+const MAX_POSITIONS = 12_000;
+/** States in one strongly connected component that the pair product is built for. */
+const MAX_SCC_SIZE = 200;
+/** Edges of one pair product. */
+const MAX_PRODUCT_EDGES = 400_000;
+
+const MAX_CODE_POINT = 0x10ffff;
+
+class Unsupported extends Error {}
+
+// ---------------------------------------------------------------------------
+// Character sets
+// ---------------------------------------------------------------------------
+
+function normalise(ranges: Array<[number, number]>): CharSet {
+  const sorted = ranges.filter(([a, b]) => a <= b).sort((x, y) => x[0] - y[0]);
+  const out: Array<[number, number]> = [];
+  for (const [a, b] of sorted) {
+    const last = out[out.length - 1];
+    if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+function complement(set: CharSet): CharSet {
+  const out: Array<[number, number]> = [];
+  let next = 0;
+  for (const [a, b] of set) {
+    if (a > next) out.push([next, a - 1]);
+    next = b + 1;
+  }
+  if (next <= MAX_CODE_POINT) out.push([next, MAX_CODE_POINT]);
+  return out;
+}
+
+function intersects(x: CharSet, y: CharSet): boolean {
+  let i = 0;
+  let j = 0;
+  while (i < x.length && j < y.length) {
+    if (x[i][1] < y[j][0]) i++;
+    else if (y[j][1] < x[i][0]) j++;
+    else return true;
+  }
+  return false;
+}
+
+const code = (ch: string): number => ch.codePointAt(0) ?? 0;
+const DIGIT: CharSet = [[0x30, 0x39]];
+const WORD: CharSet = normalise([[0x30, 0x39], [0x41, 0x5a], [0x5f, 0x5f], [0x61, 0x7a]]);
+const SPACE: CharSet = normalise([
+  [0x09, 0x0d], [0x20, 0x20], [0xa0, 0xa0], [0x1680, 0x1680], [0x2000, 0x200a],
+  [0x2028, 0x2029], [0x202f, 0x202f], [0x205f, 0x205f], [0x3000, 0x3000], [0xfeff, 0xfeff],
+]);
+const LINE_TERMINATORS: CharSet = normalise([[0x0a, 0x0a], [0x0d, 0x0d], [0x2028, 0x2029]]);
+const ANY: CharSet = [[0, MAX_CODE_POINT]];
+const NOT_WORD = complement(WORD);
+
+/** Add the other ASCII case of every letter in the set. */
+function caseFold(set: CharSet): CharSet {
+  const extra: Array<[number, number]> = [];
+  for (const [a, b] of set) {
+    const lo = Math.max(a, 0x41);
+    const hi = Math.min(b, 0x5a);
+    if (lo <= hi) extra.push([lo + 32, hi + 32]);
+    const lo2 = Math.max(a, 0x61);
+    const hi2 = Math.min(b, 0x7a);
+    if (lo2 <= hi2) extra.push([lo2 - 32, hi2 - 32]);
+  }
+  return extra.length > 0 ? normalise([...set.map(([a, b]): [number, number] => [a, b]), ...extra]) : set;
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+// ---------------------------------------------------------------------------
+
+interface Flags { i: boolean; s: boolean; m: boolean; x: boolean }
+
+function isDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= '0' && ch <= '9';
+}
+
+function isHex(ch: string | undefined): boolean {
+  return ch !== undefined && ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'));
+}
+
+function isFlagLetter(ch: string | undefined): boolean {
+  return ch !== undefined && 'aiLmsux'.includes(ch);
+}
+
+/**
+ * Parse a pattern into a tree; null when it uses something this analysis
+ * does not model (backreferences, atomic groups, possessive quantifiers,
+ * conditionals, the `v` flag), does not parse, nests groups deeper than
+ * `MAX_GROUP_DEPTH`, or is longer than `MAX_SOURCE_LENGTH`.
+ */
+export function parseRegexTree(source: string, options: RegexOptions = {}): RegexNode | null {
+  if (source.length > MAX_SOURCE_LENGTH) return null;
+  const dialect = options.dialect ?? 'js';
+  const flagText = options.flags ?? '';
+  if (dialect === 'js' && flagText.includes('v')) return null;
+  let flags: Flags = { i: flagText.includes('i'), s: flagText.includes('s'), m: flagText.includes('m'), x: flagText.includes('x') };
+  const python = dialect === 'python';
+  const n = source.length;
+  let i = 0;
+  let depth = 0;
+
+  const charNode = (set: CharSet): RegexNode => ({ kind: 'char', set: flags.i ? caseFold(set) : set });
+  const single = (cp: number): CharSet => [[cp, cp]];
+
+  function skipVerbose(): void {
+    if (!flags.x) return;
+    while (i < n) {
+      const ch = source[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v') { i++; continue; }
+      if (ch === '#') { while (i < n && source[i] !== '\n') i++; continue; }
+      break;
+    }
+  }
+
+  function readHex(len: number): number {
+    let v = '';
+    for (let k = 0; k < len; k++) {
+      if (!isHex(source[i])) throw new Unsupported();
+      v += source[i++];
+    }
+    return parseInt(v, 16);
+  }
+
+  /** An escape at `i` (on the backslash); `inClass` reads `\b` as backspace. */
+  function readEscape(inClass: boolean): { set: CharSet } | { assert: Assertion } {
+    const c = source[i + 1];
+    if (c === undefined) throw new Unsupported();
+    i += 2;
+    switch (c) {
+      case 'd': return { set: DIGIT };
+      case 'D': return { set: complement(DIGIT) };
+      case 'w': return { set: WORD };
+      case 'W': return { set: NOT_WORD };
+      case 's': return { set: SPACE };
+      case 'S': return { set: complement(SPACE) };
+      case 'n': return { set: single(0x0a) };
+      case 'r': return { set: single(0x0d) };
+      case 't': return { set: single(0x09) };
+      case 'f': return { set: single(0x0c) };
+      case 'v': return { set: single(0x0b) };
+      case 'a': if (python) return { set: single(0x07) }; break;
+      case 'b':
+        if (inClass) return { set: single(0x08) };
+        return { assert: 'word' };
+      case 'B':
+        if (inClass) throw new Unsupported();
+        return { assert: 'nonword' };
+      case 'A':
+        if (python && !inClass) return { assert: 'start' };
+        break;
+      case 'Z': case 'z':
+        if (python && !inClass) return { assert: 'end' };
+        break;
+      case 'x': return { set: single(readHex(2)) };
+      case 'u':
+        if (!python && source[i] === '{') {
+          const close = source.indexOf('}', i);
+          if (close < 0) throw new Unsupported();
+          const v = parseInt(source.slice(i + 1, close), 16);
+          i = close + 1;
+          if (!Number.isFinite(v)) throw new Unsupported();
+          return { set: single(v) };
+        }
+        return { set: single(readHex(4)) };
+      case 'U': if (python) return { set: single(readHex(8)) }; break;
+      case 'c':
+        if (!python) {
+          const l = source[i];
+          if (l !== undefined && ((l >= 'a' && l <= 'z') || (l >= 'A' && l <= 'Z'))) { i++; return { set: single(code(l) % 32) }; }
+        }
+        break;
+      case 'p': case 'P': case 'N':
+        if (source[i] === '{') {
+          const close = source.indexOf('}', i);
+          if (close < 0) throw new Unsupported();
+          i = close + 1;
+          return { set: ANY };
+        }
+        break;
+      case 'k':
+        if (source[i] === '<') throw new Unsupported(); // named backreference
+        break;
+      default:
+        break;
+    }
+    if (c >= '1' && c <= '9') {
+      if (inClass && python) throw new Unsupported(); // octal escapes in a class
+      throw new Unsupported(); // backreference
+    }
+    if (c === '0') {
+      // NUL, or an octal escape.
+      let v = 0;
+      let k = 0;
+      while (k < 2 && source[i] !== undefined && source[i] >= '0' && source[i] <= '7') { v = v * 8 + Number(source[i++]); k++; }
+      return { set: single(v) };
+    }
+    return { set: single(code(c)) };
+  }
+
+  function readClass(): CharSet {
+    // at `[`
+    i++;
+    let negate = false;
+    if (source[i] === '^') { negate = true; i++; }
+    const ranges: Array<[number, number]> = [];
+    let first = true;
+    while (i < n) {
+      const ch = source[i];
+      if (ch === ']' && !(python && first)) {
+        i++;
+        const set = normalise(ranges);
+        return negate ? complement(set) : set;
+      }
+      first = false;
+      let lo: CharSet;
+      if (ch === '\\') {
+        const e = readEscape(true);
+        if (!('set' in e)) throw new Unsupported();
+        lo = e.set;
+      } else {
+        lo = single(code(ch));
+        i += ch.length;
+      }
+      // A range `a-z`: both ends single characters.
+      if (source[i] === '-' && source[i + 1] !== undefined && source[i + 1] !== ']' && lo.length === 1 && lo[0][0] === lo[0][1]) {
+        const save = i;
+        i++;
+        let hi: CharSet;
+        if (source[i] === '\\') {
+          const e = readEscape(true);
+          if (!('set' in e)) throw new Unsupported();
+          hi = e.set;
+        } else {
+          hi = single(code(source[i]));
+          i++;
+        }
+        if (hi.length === 1 && hi[0][0] === hi[0][1]) {
+          if (hi[0][0] < lo[0][0]) throw new Unsupported();
+          ranges.push([lo[0][0], hi[0][0]]);
+          continue;
+        }
+        // `[\w-\d]`: the dash is literal.
+        i = save;
+      }
+      for (const [a, b] of lo) ranges.push([a, b]);
+    }
+    throw new Unsupported();
+  }
+
+  /** A quantifier at `i`, or null; throws on a possessive one. */
+  function readQuantifier(): { min: number; max: number } | null {
+    skipVerbose();
+    const ch = source[i];
+    let q: { min: number; max: number } | null = null;
+    if (ch === '*') { q = { min: 0, max: Infinity }; i++; }
+    else if (ch === '+') { q = { min: 1, max: Infinity }; i++; }
+    else if (ch === '?') { q = { min: 0, max: 1 }; i++; }
+    else if (ch === '{') {
+      let j = i + 1;
+      let a = '';
+      while (isDigit(source[j])) a += source[j++];
+      let max: number;
+      if (source[j] === ',') {
+        j++;
+        let b = '';
+        while (isDigit(source[j])) b += source[j++];
+        if (a === '' && (b === '' || !python)) return null; // literal `{`
+        max = b === '' ? Infinity : Number(b);
+      } else {
+        if (a === '') return null;
+        max = Number(a);
+      }
+      if (source[j] !== '}') return null;
+      const min = a === '' ? 0 : Number(a);
+      if (max < min) throw new Unsupported();
+      q = { min, max };
+      i = j + 1;
+    }
+    if (!q) return null;
+    if (source[i] === '?') i++; // lazy: the same paths, tried in another order
+    else if (source[i] === '+') throw new Unsupported(); // possessive
+    return q;
+  }
+
+  function readGroupHead(): { look: boolean; scoped?: Flags } | 'comment' | 'global-flags' {
+    // at `(`
+    if (source[i + 1] !== '?') { i++; return { look: false }; }
+    const k = source[i + 2];
+    if (k === ':') { i += 3; return { look: false }; }
+    if (k === '=' || k === '!') { i += 3; return { look: true }; }
+    if (k === '<' && (source[i + 3] === '=' || source[i + 3] === '!')) { i += 4; return { look: true }; }
+    if (k === '#' && python) {
+      const close = source.indexOf(')', i);
+      if (close < 0) throw new Unsupported();
+      i = close + 1;
+      return 'comment';
+    }
+    if (k === 'P' && python) {
+      if (source[i + 3] === '<') {
+        const close = source.indexOf('>', i + 4);
+        if (close < 0) throw new Unsupported();
+        i = close + 1;
+        return { look: false };
+      }
+      throw new Unsupported(); // `(?P=name)`
+    }
+    if (k === '<') {
+      const close = source.indexOf('>', i + 3);
+      if (close < 0) throw new Unsupported();
+      i = close + 1;
+      return { look: false };
+    }
+    // Inline flags: `(?i)` (Python, whole pattern) or `(?i:…)` / `(?-i:…)` (scoped).
+    let j = i + 2;
+    const on: string[] = [];
+    const off: string[] = [];
+    let minus = false;
+    while (j < n && (isFlagLetter(source[j]) || source[j] === '-')) {
+      if (source[j] === '-') minus = true;
+      else (minus ? off : on).push(source[j]);
+      j++;
+    }
+    if (j === i + 2) throw new Unsupported(); // `(?>`, `(?(`, unknown
+    const apply = (base: Flags): Flags => ({
+      i: off.includes('i') ? false : on.includes('i') || base.i,
+      s: off.includes('s') ? false : on.includes('s') || base.s,
+      m: off.includes('m') ? false : on.includes('m') || base.m,
+      x: off.includes('x') ? false : on.includes('x') || base.x,
+    });
+    if (source[j] === ')' && python && !minus) {
+      flags = apply(flags);
+      i = j + 1;
+      return 'global-flags';
+    }
+    if (source[j] !== ':') throw new Unsupported();
+    i = j + 1;
+    return { look: false, scoped: apply(flags) };
+  }
+
+  function readAlts(inGroup: boolean): RegexNode {
+    const alts: RegexNode[][] = [[]];
+    for (;;) {
+      skipVerbose();
+      if (i >= n) break;
+      const ch = source[i];
+      if (ch === '|') { alts.push([]); i++; continue; }
+      if (ch === ')') {
+        if (!inGroup) throw new Unsupported();
+        break;
+      }
+      let atom: RegexNode;
+      if (ch === '\\') {
+        const e = readEscape(false);
+        atom = 'set' in e ? charNode(e.set) : { kind: 'assert', what: e.assert };
+      } else if (ch === '[') {
+        atom = charNode(readClass());
+      } else if (ch === '.') {
+        i++;
+        atom = { kind: 'char', set: flags.s ? ANY : complement(python ? [[0x0a, 0x0a]] : LINE_TERMINATORS) };
+      } else if (ch === '^') {
+        i++;
+        atom = { kind: 'assert', what: 'start' };
+      } else if (ch === '$') {
+        i++;
+        atom = { kind: 'assert', what: 'end' };
+      } else if (ch === '(') {
+        const head = readGroupHead();
+        if (head === 'comment' || head === 'global-flags') continue;
+        if (++depth > MAX_GROUP_DEPTH) throw new Unsupported();
+        const saved = flags;
+        if (head.scoped) flags = head.scoped;
+        const inner = readAlts(true);
+        flags = saved;
+        depth--;
+        if (source[i] !== ')') throw new Unsupported();
+        i++;
+        atom = head.look ? { kind: 'assert', what: 'look' } : inner;
+      } else if (ch === '*' || ch === '+' || ch === '?') {
+        throw new Unsupported(); // nothing to repeat
+      } else {
+        const cp = code(ch);
+        i += cp > 0xffff ? 2 : 1;
+        atom = charNode(single(cp));
+      }
+      const q = readQuantifier();
+      const seq = alts[alts.length - 1];
+      if (!q) { seq.push(atom); continue; }
+      // A repeated assertion is the assertion (it is zero-width).
+      seq.push(atom.kind === 'assert' ? atom : { kind: 'repeat', body: atom, min: q.min, max: q.max });
+    }
+    const nodes = alts.map((items): RegexNode => (items.length === 1 ? items[0] : { kind: 'seq', items }));
+    return nodes.length === 1 ? nodes[0] : { kind: 'alt', alts: nodes };
+  }
+
+  try {
+    const tree = readAlts(false);
+    return i === n ? tree : null;
+  } catch (e) {
+    if (e instanceof Unsupported) return null;
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Position automaton
+// ---------------------------------------------------------------------------
+
+type Position = { kind: 'char'; set: CharSet } | { kind: 'assert'; what: Assertion };
+/** Position → number of ways (2 means "two or more"). */
+type Ways = Map<number, number>;
+
+interface Built { first: Ways; last: Ways; empty: number }
+
+const sat = (n: number): number => (n > 2 ? 2 : n);
+
+function addWays(into: Ways, from: Ways, times = 1): void {
+  if (times === 0) return;
+  for (const [p, w] of from) into.set(p, sat((into.get(p) ?? 0) + w * times));
+}
+
+class Automaton {
+  readonly positions: Position[] = [];
+  readonly follow = new Map<number, Ways>();
+
+  link(last: Ways, first: Ways): void {
+    for (const [p, wp] of last) {
+      let row = this.follow.get(p);
+      if (!row) { row = new Map(); this.follow.set(p, row); }
+      for (const [q, wq] of first) row.set(q, sat((row.get(q) ?? 0) + wp * wq));
+    }
+  }
+
+  build(node: RegexNode): Built {
+    switch (node.kind) {
+      case 'char':
+      case 'assert': {
+        if (this.positions.length >= MAX_POSITIONS) throw new Unsupported();
+        const p = this.positions.length;
+        this.positions.push(node.kind === 'char' ? { kind: 'char', set: node.set } : { kind: 'assert', what: node.what });
+        return { first: new Map([[p, 1]]), last: new Map([[p, 1]]), empty: 0 };
+      }
+      case 'seq': return this.sequence(node.items.map((item) => () => this.build(item)));
+      case 'alt': {
+        const out: Built = { first: new Map(), last: new Map(), empty: 0 };
+        for (const a of node.alts) {
+          const b = this.build(a);
+          addWays(out.first, b.first);
+          addWays(out.last, b.last);
+          out.empty = sat(out.empty + b.empty);
+        }
+        return out;
+      }
+      case 'repeat': return this.repeat(node);
+    }
+  }
+
+  /** Concatenation, left to right, without copying the growing sets more than needed. */
+  sequence(parts: Array<() => Built>): Built {
+    const first: Ways = new Map();
+    let last: Ways = new Map();
+    let empty = 1;
+    for (const part of parts) {
+      const b = part();
+      if (empty > 0) addWays(first, b.first, empty);
+      this.link(last, b.first);
+      if (b.empty > 0) { const l: Ways = new Map(b.last); addWays(l, last, b.empty); last = l; }
+      else last = b.last;
+      empty = sat(empty * b.empty);
+    }
+    return { first, last, empty };
+  }
+
+  /** `X+`: the last positions of X lead back to its first. */
+  plus(b: Built): Built {
+    this.link(b.last, b.first);
+    return b;
+  }
+
+  repeat(node: { body: RegexNode; min: number; max: number }): Built {
+    const { body, min, max } = node;
+    if (max === 0) return { first: new Map(), last: new Map(), empty: 1 };
+    if (max === Infinity) {
+      if (min <= 1) {
+        const b = this.plus(this.build(body));
+        return min === 0 ? { ...b, empty: sat(b.empty + 1) } : b;
+      }
+      // `X{n,}` with n ≥ 2: one fixed copy, then `X+`.
+      return this.sequence([() => this.build(body), () => this.plus(this.build(body))]);
+    }
+    // Bounded: up to two fixed copies, then up to two nested optional ones,
+    // `X(X)?` rather than `X?X?`, which would read `X` two ways.
+    const parts: Array<() => Built> = [];
+    for (let k = 0; k < Math.min(min, 2); k++) parts.push(() => this.build(body));
+    const extra = Math.min(max - min, 2);
+    if (extra > 0) parts.push(() => this.nestedOptional(body, extra));
+    return this.sequence(parts);
+  }
+
+  /** `(X(X(…)?)?)?`, `count` deep. */
+  nestedOptional(body: RegexNode, count: number): Built {
+    const seq = count > 1
+      ? this.sequence([() => this.build(body), () => this.nestedOptional(body, count - 1)])
+      : this.build(body);
+    return { ...seq, empty: sat(seq.empty + 1) };
+  }
+}
+
+interface Edge { to: number; ways: number }
+
+/** Can `\b` / `\B` hold between a character of `before` and one of `after` (null: input edge)? */
+function boundaryPossible(what: 'word' | 'nonword', before: CharSet | null, after: CharSet | null): boolean {
+  const w = (s: CharSet | null): boolean => s === null || intersects(s, WORD);
+  const nw = (s: CharSet | null): boolean => s === null || intersects(s, NOT_WORD);
+  if (what === 'word') return (w(before) && nw(after)) || (nw(before) && w(after));
+  return (w(before) && w(after)) || (nw(before) && nw(after));
+}
+
+function assertionHolds(what: Assertion, before: CharSet | null, after: CharSet | null, multiline: boolean, atStart: boolean): boolean {
+  switch (what) {
+    case 'look': return true;
+    case 'start': return atStart || (multiline && before !== null && intersects(before, LINE_TERMINATORS));
+    case 'end': return after === null || (multiline && intersects(after, LINE_TERMINATORS));
+    case 'word':
+    case 'nonword': return boundaryPossible(what, atStart ? null : before, after);
+  }
+}
+
+/**
+ * The character-to-character edges of the automaton, assertions removed, with
+ * the number of ways for each; and which characters can end the match with
+ * nothing after them.
+ */
+function characterGraph(a: Automaton, top: Built, multiline: boolean): { edges: Map<number, Edge[]>; acceptsFreely: Set<number> } {
+  const isChar = (p: number): boolean => a.positions[p].kind === 'char';
+  const setOf = (p: number): CharSet | null => {
+    const pos = a.positions[p];
+    return pos.kind === 'char' ? pos.set : null;
+  };
+  const acceptsFreely = new Set<number>();
+  for (const [p] of top.last) if (isChar(p)) acceptsFreely.add(p);
+
+  const edges = new Map<number, Edge[]>();
+  for (let p = 0; p < a.positions.length; p++) {
+    if (!isChar(p)) continue;
+    const ways = new Map<number, number>();
+    const before = setOf(p);
+    // Walk through assertion positions (simple paths only), checking each one between `p` and the next character.
+    const walk = (row: Ways | undefined, asserts: Assertion[], onPath: Set<number>, mult: number): void => {
+      if (!row) return;
+      for (const [q, w] of row) {
+        const m = sat(mult * w);
+        if (isChar(q)) {
+          const after = setOf(q);
+          if (asserts.every((x) => assertionHolds(x, before, after, multiline, false))) ways.set(q, sat((ways.get(q) ?? 0) + m));
+          continue;
+        }
+        if (onPath.has(q)) continue;
+        const pos = a.positions[q];
+        if (pos.kind !== 'assert') continue;
+        onPath.add(q);
+        walk(a.follow.get(q), [...asserts, pos.what], onPath, m);
+        onPath.delete(q);
+      }
+    };
+    walk(a.follow.get(p), [], new Set(), 1);
+    edges.set(p, [...ways].map(([to, w]) => ({ to, ways: w })));
+  }
+  return { edges, acceptsFreely };
+}
+
+/** Strongly connected components (iterative Tarjan). */
+function components(nodes: number[], next: (v: number) => number[]): number[][] {
+  const index = new Map<number, number>();
+  const low = new Map<number, number>();
+  const onStack = new Set<number>();
+  const stack: number[] = [];
+  const out: number[][] = [];
+  let counter = 0;
+  for (const root of nodes) {
+    if (index.has(root)) continue;
+    const work: Array<{ v: number; succ: number[]; k: number }> = [];
+    const open = (v: number): void => {
+      index.set(v, counter);
+      low.set(v, counter);
+      counter++;
+      stack.push(v);
+      onStack.add(v);
+      work.push({ v, succ: next(v), k: 0 });
+    };
+    open(root);
+    while (work.length > 0) {
+      const top = work[work.length - 1];
+      if (top.k < top.succ.length) {
+        const w = top.succ[top.k++];
+        if (!index.has(w)) open(w);
+        else if (onStack.has(w)) low.set(top.v, Math.min(low.get(top.v)!, index.get(w)!));
+        continue;
+      }
+      work.pop();
+      if (work.length > 0) {
+        const parent = work[work.length - 1].v;
+        low.set(parent, Math.min(low.get(parent)!, low.get(top.v)!));
+      }
+      if (low.get(top.v) === index.get(top.v)) {
+        const comp: number[] = [];
+        let w: number;
+        do { w = stack.pop()!; onStack.delete(w); comp.push(w); } while (w !== top.v);
+        out.push(comp);
+      }
+    }
+  }
+  return out;
+}
+
+/** Two different paths from a state back to itself over the same text, inside `scc`? */
+function ambiguousLoop(scc: number[], edges: Map<number, Edge[]>, setOf: (p: number) => CharSet): boolean | null {
+  const inScc = new Set(scc);
+  const local = (p: number): Edge[] => (edges.get(p) ?? []).filter((e) => inScc.has(e.to));
+  for (const p of scc) if (local(p).some((e) => e.ways >= 2)) return true;
+  if (scc.length > MAX_SCC_SIZE) return null;
+  // Pair product: (p, r) → (p', r') when p → p', r → r' and p', r' read a common character.
+  const key = (p: number, r: number): number => p * MAX_POSITIONS + r;
+  const succ = new Map<number, number[]>();
+  const queue: Array<[number, number]> = scc.map((q) => [q, q]);
+  const seen = new Set<number>(queue.map(([p, r]) => key(p, r)));
+  let edgeCount = 0;
+  while (queue.length > 0) {
+    const [p, r] = queue.pop()!;
+    const out: number[] = [];
+    for (const e1 of local(p)) {
+      for (const e2 of local(r)) {
+        if (!intersects(setOf(e1.to), setOf(e2.to))) continue;
+        if (++edgeCount > MAX_PRODUCT_EDGES) return null;
+        const k = key(e1.to, e2.to);
+        out.push(k);
+        if (!seen.has(k)) { seen.add(k); queue.push([e1.to, e2.to]); }
+      }
+    }
+    succ.set(key(p, r), out);
+  }
+  for (const comp of components([...seen], (v) => succ.get(v) ?? [])) {
+    if (comp.length < 2) continue;
+    let diagonal = false;
+    let other = false;
+    for (const k of comp) {
+      if (Math.floor(k / MAX_POSITIONS) === k % MAX_POSITIONS) diagonal = true;
+      else other = true;
+    }
+    if (diagonal && other) return true;
+  }
+  return false;
+}
+
+/**
+ * True when the pattern can backtrack exponentially: some loop of it reads a
+ * text in two different ways, and something after that loop can fail.
+ * False when it cannot, or when the pattern is not analysed (see the module
+ * comment).
+ */
+export function hasExponentialBacktracking(source: string, options: RegexOptions = {}): boolean {
+  const tree = parseRegexTree(source, options);
+  if (!tree) return false;
+  try {
+    const a = new Automaton();
+    const top = a.build(tree);
+    const multiline = (options.flags ?? '').includes('m');
+    const { edges, acceptsFreely } = characterGraph(a, top, multiline);
+    if (options.fullMatch) acceptsFreely.clear();
+    const setOf = (p: number): CharSet => {
+      const pos = a.positions[p];
+      return pos.kind === 'char' ? pos.set : [];
+    };
+    const chars = [...edges.keys()];
+    for (const scc of components(chars, (v) => (edges.get(v) ?? []).map((e) => e.to))) {
+      const loops = scc.length > 1 || (edges.get(scc[0]) ?? []).some((e) => e.to === scc[0]);
+      if (!loops) continue;
+      // Every state of the loop can end the match: the first attempt succeeds.
+      if (scc.some((p) => acceptsFreely.has(p))) continue;
+      if (ambiguousLoop(scc, edges, setOf) === true) return true;
+    }
+    return false;
+  } catch (e) {
+    if (e instanceof Unsupported) return false;
+    throw e;
+  }
+}

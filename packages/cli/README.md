@@ -7,7 +7,18 @@
 ![Trust Score](https://raw.githubusercontent.com/cogniumhq/cognium-dev/badges/trust-badge.svg)
 ![Quality Score](https://raw.githubusercontent.com/cogniumhq/cognium-dev/badges/quality-badge.svg)
 
-Static Application Security Testing CLI for detecting security vulnerabilities via taint tracking.
+**The open-source checking engine behind [Cognium Autonomous Loop](https://cognium.net).**
+
+Deterministic static analysis (SAST) with taint tracking, quality passes and metrics, and SARIF 2.1.0 output, for 8 languages: Java, JavaScript/TypeScript, Python, Go, Rust, Bash, HTML, and C# in preview. It runs on your machine, with no network access and no account.
+
+```bash
+npm install -g cognium-dev
+cognium-dev scan ./src
+```
+
+**Limits.** It is static analysis: it reads source code and does not run it, so it cannot see runtime configuration, deployed infrastructure, or flaws in business logic and authorization that leave no source-to-sink path. It does not look up dependencies against vulnerability databases. C#/.NET is in preview. Benchmark figures, each with its version and mode: [Benchmark Results](https://github.com/cogniumhq/cognium-dev#benchmark-results).
+
+Cognium Autonomous Loop is in early access: [join the waitlist at cognium.net](https://cognium.net/#waitlist). The open-source checking engine runs today.
 
 ## Installation
 

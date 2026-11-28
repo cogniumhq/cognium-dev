@@ -5,7 +5,7 @@
 import { colors } from './utils/colors.js';
 import { termSafe } from './utils/term-safe.js';
 import { version } from './version.js';
-import { ruleTitle, TOOL_ARGUMENTS_NOTE, TOOL_ARGUMENTS_TAG, type TaintPath, type CrossFileCall, type SinkType } from 'circle-ir';
+import { ruleTitle, TOOL_ARGUMENTS_NOTE, TOOL_ARGUMENTS_TAG, type TaintPath, type CrossFileCall, type SinkType, type SastFinding } from 'circle-ir';
 
 // ─── Shared types (canonical definitions, imported by cli.ts) ────────────────
 
@@ -25,6 +25,12 @@ export interface Vulnerability {
    * path reported at its sink.
    */
   source?: { file: string; line: number };
+  /**
+   * Places between `source` and the finding's line that the value passes
+   * through, in order, for a finding whose pass follows the value itself
+   * (`SastFinding.steps`). SARIF `codeFlows` lists them between source and sink.
+   */
+  steps?: Array<{ file: string; line: number; note: string }>;
   /**
    * Optional metadata tags forwarded from `TaintFlowInfo.tags` /
    * `SastFinding.tags` (added in 3.105.0). Used to render a CLI badge
@@ -123,6 +129,24 @@ export function flowVulnerability(
     category: 'security',
     source: { file: flow.source_file ?? file, line: flow.source_line },
     ...(flow.tags && flow.tags.length > 0 ? { tags: [...flow.tags] } : {}),
+  };
+}
+
+/** The finding for one `SastFinding` reported in its file, with the trace its pass recorded. */
+export function passFindingVulnerability(finding: SastFinding): Vulnerability {
+  return {
+    type: finding.rule_id,
+    severity: finding.severity,
+    message: finding.message,
+    line: finding.line,
+    cwe: finding.cwe,
+    fix: finding.fix,
+    category: finding.category ?? 'reliability',
+    ...(finding.source ? { source: { file: finding.source.file, line: finding.source.line } } : {}),
+    ...(finding.steps && finding.steps.length > 0
+      ? { steps: finding.steps.map(st => ({ file: st.file, line: st.line, note: st.note })) }
+      : {}),
+    ...(finding.tags && finding.tags.length > 0 ? { tags: [...finding.tags] } : {}),
   };
 }
 
@@ -1073,7 +1097,7 @@ function generateSarifResults(results: ScanResult[], crossFileData?: CrossFileDa
           ? {
               codeFlows: taintCodeFlows(
                 { file: vuln.source.file, line: vuln.source.line, text: 'Source of the tainted value' },
-                [],
+                (vuln.steps ?? []).map(st => ({ file: st.file, line: st.line, text: st.note })),
                 { file: result.file, line: vuln.line, text: `Sink: ${vuln.type}` },
               ),
             }

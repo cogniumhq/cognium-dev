@@ -36,6 +36,7 @@ import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource } from '../js-stored-content.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
+import { findDjangoRegexLookups } from '../python-django-regex.js';
 
 // ---------------------------------------------------------------------------
 // Pattern tables (moved from analyzer.ts)
@@ -336,6 +337,21 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     additionalSources.push(...findPythonAssignmentSources(code, language));
     // -- Python: FastAPI route / webargs parameters bound from the request --
     if (language === 'python') additionalSources.push(...findPythonWebParamSources(code, types));
+
+    // -- Python: Django `__regex` / `__iregex` lookups with a pattern from the request --
+    if (language === 'python') {
+      for (const r of findDjangoRegexLookups(code)) {
+        if (additionalSinks.some(s => s.line === r.sinkLine && s.type === 'redos')) continue;
+        additionalSinks.push({
+          type: 'redos',
+          cwe: 'CWE-1333',
+          line: r.sinkLine,
+          location: `Django regex lookup ${r.lookup} at line ${r.sinkLine}`,
+          confidence: 0.9,
+          method: r.method,
+        });
+      }
+    }
 
     const pyTaintedVars = language === 'python' ? buildPythonTaintedVars(code) : new Map<string, number>();
     const pySanitizedVars = language === 'python' ? buildPythonSanitizedVars(code, pyTaintedVars) : new Set<string>();
