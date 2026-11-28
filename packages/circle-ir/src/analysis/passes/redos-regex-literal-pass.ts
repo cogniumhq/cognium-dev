@@ -724,8 +724,8 @@ export class RedosRegexLiteralPass implements AnalysisPass<RedosRegexLiteralResu
     for (const call of graph.ir.calls) {
       const line = call.location.line;
       if (seen.has(line)) continue;
-      let regex: RegexRef | null = null;
-      let subject = '';
+      let regex: RegexRef | null;
+      let subject: string;
       if (js) {
         const app = regexApplication(call);
         if (!app) continue;

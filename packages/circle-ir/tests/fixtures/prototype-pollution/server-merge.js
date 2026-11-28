@@ -1,6 +1,6 @@
 // Recursive merges handed request input on the server. Each line marked FLAG
 // gives exactly one finding; SOURCE marks the request read, STEP the write.
-const express = require('express');
+import express from 'express';
 
 const router = express.Router();
 const base = { theme: { color: 'blue' } };
@@ -16,7 +16,7 @@ router.put('/settings', (req, res) => {
   res.json(deepMerge({}, structuredClone(req.body))); // FLAG
 });
 
-module.exports = router;
+export default router;
 
 // Declared after its callers: function declarations are hoisted.
 function deepMerge(target, source) {

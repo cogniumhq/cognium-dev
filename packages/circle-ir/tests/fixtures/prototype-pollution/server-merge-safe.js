@@ -1,5 +1,5 @@
 // Request input merged without reaching the prototype. No finding.
-const express = require('express');
+import express from 'express';
 
 const router = express.Router();
 const base = { theme: { color: 'blue' } };
@@ -20,7 +20,7 @@ router.post('/clone', (req, res) => {
   res.json(merged);
 });
 
-module.exports = router;
+export default router;
 
 function guardedMerge(target, source) {
   for (const key in source) {
