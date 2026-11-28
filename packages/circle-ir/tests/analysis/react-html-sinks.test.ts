@@ -142,7 +142,7 @@ describe('React href / src URL attributes', () => {
       '}',
       'export function Tabs() {',
       '  const pathname = usePathname();',
-      "  return <a href={pathname + '?tab=settings'}>settings</a>;",
+      "  return <a href={pathname + '?view=list'}>list</a>;",
       '}',
       'export function Doc() {',
       '  const u = document.URL;',

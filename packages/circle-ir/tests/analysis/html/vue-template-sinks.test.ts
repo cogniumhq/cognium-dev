@@ -84,7 +84,7 @@ describe('Vue SFC template HTML sinks', () => {
     it('no flow: the route record fields `meta` and `name`', async () => {
       const code = [
         '<template>',
-        '  <div v-html="banner"></div>',
+        '  <div v-html="heading"></div>',
         '  <p v-html="title"></p>',
         '  <p v-html="crumbs"></p>',
         '</template>',
@@ -92,7 +92,7 @@ describe('Vue SFC template HTML sinks', () => {
         "import { computed } from 'vue';",
         "import { useRoute } from 'vue-router';",
         'const route = useRoute();',
-        'const banner = computed(() => route.meta.bannerHtml);',
+        'const heading = computed(() => route.meta.headingHtml);',
         'const title = computed(() => route.name);',
         'const { meta } = useRoute();',
         'const crumbs = meta.crumbsHtml;',
