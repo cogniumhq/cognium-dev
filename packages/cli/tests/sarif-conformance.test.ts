@@ -381,6 +381,60 @@ describe('taint traces as code flows', () => {
     ]);
   });
 
+  test('a cross-file path names its carrying assignments by their notes', () => {
+    const crossFile = {
+      taintPaths: [{
+        id: 'cf-0',
+        source: { file: 'views.py', line: 16, type: 'http_body', code: '' },
+        sink: { file: 'checks.py', line: 5, type: 'ssrf', cwe: 'CWE-918', code: '' },
+        hops: [
+          { file: 'views.py', method: '', line: 16, code: '', variable: '' },
+          { file: 'views.py', method: 'post', line: 17, code: '', variable: 'data', note: '`data` holds the tainted value' },
+          { file: 'views.py', method: 'post', line: 20, code: '', variable: 'long_url', note: '`long_url` holds the tainted value' },
+          { file: 'views.py', method: 'post', line: 21, code: '', variable: '' },
+          { file: 'checks.py', method: '<module>.is_reachable', line: 5, code: '', variable: '' },
+        ],
+        sanitizers_in_path: [],
+        path_exists: true,
+        confidence: 0.7,
+      }],
+      crossFileCalls: [],
+    } as unknown as CrossFileData;
+    const doc = JSON.parse(formatSARIF([], crossFile));
+    expect(validate(doc)).toEqual([]);
+    expect(locationsOf(doc.runs[0].results[0])).toEqual([
+      ['views.py', 16, 'Source: http_body'],
+      ['views.py', 17, '`data` holds the tainted value'],
+      ['views.py', 20, '`long_url` holds the tainted value'],
+      ['views.py', 21, 'Step in post'],
+      ['checks.py', 5, 'Sink: ssrf'],
+    ]);
+  });
+
+  test('a per-file taint finding lists its steps between source and sink', () => {
+    const doc = JSON.parse(formatSARIF([
+      {
+        file: 'checks.py',
+        vulnerabilities: [vuln({
+          type: 'ssrf',
+          line: 5,
+          source: { file: 'views.py', line: 16 },
+          steps: [
+            { file: 'views.py', line: 17, note: '`data` holds the tainted value' },
+            { file: 'views.py', line: 21, note: 'Passed to `is_reachable`' },
+          ],
+        })],
+      },
+    ]));
+    expect(validate(doc)).toEqual([]);
+    expect(locationsOf(doc.runs[0].results[0])).toEqual([
+      ['views.py', 16, 'Source of the tainted value'],
+      ['views.py', 17, '`data` holds the tainted value'],
+      ['views.py', 21, 'Passed to `is_reachable`'],
+      ['checks.py', 5, 'Sink: ssrf'],
+    ]);
+  });
+
   test('a cross-file path with no hops still has its source and sink', () => {
     const crossFile = {
       taintPaths: [{

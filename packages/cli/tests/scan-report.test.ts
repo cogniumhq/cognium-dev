@@ -3,8 +3,9 @@
  *
  *   - a report is written even when nothing could be analysed, and it counts
  *     the files that were skipped because no analyser handles their type;
- *   - a taint finding carries its trace: JSON `source`, SARIF `codeFlows`
- *     ordered source → steps → sink;
+ *   - a taint finding carries its trace: JSON `source` and `steps` (the
+ *     assignments that carry the value and the call that hands it on), SARIF
+ *     `codeFlows` ordered source → steps → sink;
  *   - a call into a helper in another file that the cross-file phase follows
  *     to a real sink is reported once, as that sink, not also as data
  *     escaping to an unknown method.
@@ -178,8 +179,86 @@ describe('a request value passed to a redirect helper in another file', () => {
     expect(results.map((r: { ruleId: string }) => r.ruleId).sort()).toEqual(['cross-file-open_redirect', 'open_redirect']);
     const perFile = results.find((r: { ruleId: string }) => r.ruleId === 'open_redirect');
     const crossFile = results.find((r: { ruleId: string }) => r.ruleId === 'cross-file-open_redirect');
-    expect(steps(perFile)).toEqual(['handler.go:6', 'helper.go:6']);
+    expect(steps(perFile)).toEqual(['handler.go:6', 'handler.go:7', 'helper.go:6']);
     expect(steps(crossFile)).toEqual(['handler.go:6', 'handler.go:7', 'helper.go:6']);
+  }, 30_000);
+});
+
+// ─── The assignments that carry the value ───────────────────────────────────
+
+describe('a Flask class-based view whose value reaches a helper through several assignments', () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = project('flask-methodview-steps', {
+      'views.py': [
+        'from flask import request',
+        'from flask.views import MethodView',
+        'from marshmallow import Schema, fields',
+        '',
+        'from checks import is_reachable',
+        '',
+        '',
+        'class LinkSchema(Schema):',
+        '    long_url = fields.Str(required=True)',
+        '',
+        '',
+        'class LinkAPI(MethodView):',
+        '    schema = LinkSchema()',
+        '',
+        '    def post(self):',
+        '        payload = request.get_json()',
+        '        data = self.schema.load(payload)',
+        '        owner = "anonymous"',
+        "        label = data.get('title', '')",
+        "        long_url = data.pop('long_url')",
+        '        if not is_reachable(long_url):',
+        '            return {"error": "unreachable"}, 400',
+        '        return {"ok": True, "owner": owner, "label": label}, 201',
+        '',
+      ].join('\n'),
+      'checks.py': [
+        'import requests',
+        '',
+        '',
+        'def is_reachable(url):',
+        '    resp = requests.get(url, timeout=5)',
+        '    return resp.status_code < 400',
+        '',
+      ].join('\n'),
+    });
+  });
+
+  test('JSON: the finding lists the assignments and the call as steps; the path lists them as hops', async () => {
+    const { stdout } = await run(dir, 'scan', '.', '-f', 'json', '-q', '--category', 'security');
+    const doc = JSON.parse(stdout);
+    const vulns = doc.results.flatMap((r: { vulnerabilities: Array<{ type: string }> }) => r.vulnerabilities)
+      .filter((v: { type: string }) => v.type === 'ssrf');
+    expect(vulns).toHaveLength(1);
+    const v = vulns[0];
+    expect(v.source.file.endsWith('views.py')).toBe(true);
+    expect(v.source.line).toBe(16);
+    expect(v.steps.map((s: { file: string; line: number; note: string }) => `${s.file.split('/').pop()}:${s.line} ${s.note}`)).toEqual([
+      'views.py:17 `data` holds the tainted value',
+      'views.py:20 `long_url` holds the tainted value',
+      'views.py:21 Passed to `is_reachable`',
+    ]);
+    const [p] = doc.cross_file_taint_paths;
+    expect(p.hops.map((h: { file: string; line: number }) => `${h.file.split('/').pop()}:${h.line}`))
+      .toEqual(['views.py:16', 'views.py:17', 'views.py:20', 'views.py:21', 'checks.py:5']);
+  }, 30_000);
+
+  test('SARIF: valid, and both results trace source → assignments → call → sink', async () => {
+    const { stdout } = await run(dir, 'scan', '.', '-f', 'sarif', '-q', '--category', 'security');
+    const doc = JSON.parse(stdout);
+    expect(schemaErrors(doc)).toEqual([]);
+    const results = doc.runs[0].results;
+    const want = ['views.py:16', 'views.py:17', 'views.py:20', 'views.py:21', 'checks.py:5'];
+    for (const ruleId of ['ssrf', 'cross-file-ssrf']) {
+      const result = results.find((r: { ruleId: string }) => r.ruleId === ruleId);
+      expect(steps(result)).toEqual(want);
+      const texts = result.codeFlows[0].threadFlows[0].locations.map((l: Loc) => l.location.message.text);
+      expect(texts[1]).toBe('`data` holds the tainted value');
+    }
   }, 30_000);
 });
 
