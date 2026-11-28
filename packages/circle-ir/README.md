@@ -3,6 +3,8 @@
 ![Trust Score](https://raw.githubusercontent.com/cogniumhq/cognium-dev/badges/trust-badge.svg)
 ![Quality Score](https://raw.githubusercontent.com/cogniumhq/cognium-dev/badges/quality-badge.svg)
 
+Core library of [cognium-dev](https://github.com/cogniumhq/cognium-dev), the open-source checking engine behind [Cognium Autonomous Loop](https://cognium.net).
+
 A high-performance Static Application Security Testing (SAST) library for detecting security vulnerabilities through taint analysis, and code quality findings through an extensible 36-pass analysis pipeline. Works in Node.js and browsers.
 
 ## Features
