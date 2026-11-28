@@ -349,6 +349,15 @@ export const RULE_DEFINITIONS: Record<SinkType, RuleInfo> = {
     severityLevel: 'high',
     cwe: 'CWE-1333',
   },
+  improper_type_validation: {
+    name: 'Improper Validation of Input Type',
+    shortDescription: 'A query value is used as a string without checking that it is one',
+    fullDescription: 'Express parses `?x[]=a&x[]=b` into an array and `?x[k]=v` into an object, so `req.query.x` is not always a string. A TypeScript `as string` cast checks nothing at run time, and a string check such as `value.includes("..")` answers for the wrong shape: an array whose element holds the forbidden text passes a substring deny-list.',
+    remediation: 'Check the type before using the value (`typeof x === "string"`), convert it (`String(x)`), or parse the query with a schema (zod, joi, yup) and use the parsed result. Configure the query parser to return strings only where arrays are not expected.',
+    cvssScore: '3.7',
+    severityLevel: 'low',
+    cwe: 'CWE-1287',
+  },
   unsafe_memory: {
     name: 'Unsafe Memory Operation',
     shortDescription: 'Tainted value reaches a raw-memory or transmute call',

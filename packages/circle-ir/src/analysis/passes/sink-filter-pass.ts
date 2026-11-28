@@ -3404,6 +3404,11 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           }
         }
 
+        // A line reading a database row or a remote API response (or a local
+        // built from one) keeps its sink; the flow gate decides on HTML.
+        const storedVars = langSources.jsStoredContentVars;
+        if (storedVars && [...storedVars.keys()].some(v => new RegExp(`(?<![\\w$.])${v.replace(/\$/g, '\\$')}(?![\\w$])`).test(sinkLineText))) return true;
+
         // 6d. If known tainted vars exist, require one on this line to keep the sink
         if (jsTaintedVars.size > 0) {
           if ([...jsTaintedVars.keys()].some(v => new RegExp(`\\b${v}\\b`).test(sinkLineText))) return true;

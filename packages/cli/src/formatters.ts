@@ -371,6 +371,7 @@ export const SINK_SEVERITY: Record<SinkType, string> = {
   prototype_pollution: 'high',
   regex_dos: 'high',
   unsafe_memory: 'high',
+  improper_type_validation: 'low',
 };
 
 export const SINK_CWE: Record<SinkType, string> = {
@@ -406,6 +407,7 @@ export const SINK_CWE: Record<SinkType, string> = {
   prototype_pollution: 'CWE-1321',
   regex_dos: 'CWE-1333',
   unsafe_memory: 'CWE-119',
+  improper_type_validation: 'CWE-1287',
 };
 
 // Help text for each vulnerability type
@@ -505,6 +507,10 @@ const VULNERABILITY_HELP: Record<string, { description: string; fix: string }> =
   prompt_injection: {
     description: 'User input flows into a generative-model prompt-construction call — attacker text can override system instructions or induce unintended tool/agent actions downstream',
     fix: 'Keep untrusted text confined to user-role message content; do not concatenate it into system-role or template-controlled sections. Prefer schema-validated tool arguments (JSON-mode / structured outputs). Validate model output before it drives tool execution or code eval.'
+  },
+  improper_type_validation: {
+    description: 'A query value is used as a string without a type check — Express parses `?x[]=a` into an array and `?x[k]=v` into an object, so string checks such as `.includes()` answer for the wrong shape',
+    fix: 'Check `typeof x === "string"` before using the value, convert it with `String(x)`, or parse the query with a schema (zod, joi, yup) and use the parsed result'
   },
 
   // Reliability & performance findings from analysis passes

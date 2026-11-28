@@ -119,6 +119,8 @@ import { findFlaskAuthzFlows } from './analysis/python-flask-authz.js';
 import {
   dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
 } from './analysis/js-mass-assignment.js';
+import { gateJsStoredContentFlows, gateJsStoredContentPaths } from './analysis/js-stored-content.js';
+import { findJsUntypedQueryFlows } from './analysis/js-untyped-query.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
 // Pass classes
@@ -1553,6 +1555,21 @@ async function analyzeFile(
   // browser and URL input only, and not where the URL is checked.
   if (language === 'javascript' || language === 'typescript') gateJsxUrlAttributeFlows(taint, types, code);
 
+  // A database read is followed into an HTML response only (stored XSS), a
+  // remote API response into SQL, command, path and HTML sinks; both at a
+  // lower confidence than request input.
+  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code);
+
+  // Express query values used as strings without a type check (CWE-1287).
+  if (language === 'javascript' || language === 'typescript') {
+    const untyped = findJsUntypedQueryFlows(code, language);
+    for (const s of untyped.sources) {
+      if (!taint.sources.some(x => x.line === s.line && x.type === s.type && x.variable === s.variable)) taint.sources.push(s);
+    }
+    taint.sinks.push(...untyped.sinks);
+    if (untyped.flows.length > 0) taint.flows = [...(taint.flows ?? []), ...untyped.flows];
+  }
+
   // Flask: a record loaded by a path id and deleted or changed with no
   // ownership check (CWE-639); `form.populate_obj(record)` (CWE-915).
   if (language === 'python') {
@@ -2342,6 +2359,10 @@ export async function analyzeProject(
   crossFileResult.taintPaths = await keepWholeBodyMassAssignmentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
 
   // 2.4 (#684) — per-file flows on sink files for cross-file paths (gate parity).
+  // 2.3.6 — a database read or a remote API response reaches only the sinks
+  //         it is followed into in one file (js-stored-content.ts).
+  crossFileResult.taintPaths = gateJsStoredContentPaths(crossFileResult.taintPaths, fileAnalyses, sourceLinesByFile);
+
   promoteCrossFilePathsToSinkFlows(fileAnalyses, crossFileResult.taintPaths);
   markCrossFileToolArgumentPaths(fileAnalyses, crossFileResult.taintPaths);
 
