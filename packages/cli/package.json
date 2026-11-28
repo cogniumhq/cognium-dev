@@ -1,9 +1,9 @@
 {
   "name": "cognium-dev",
   "version": "4.24.0",
-  "description": "The open-source checking engine behind Cognium Autonomous Loop: deterministic static analysis (SAST) with taint tracking, quality passes and SARIF 2.1.0 output",
+  "description": "Deprecated: cognium-dev is now cognium. This release runs cognium with the same arguments; install it with npm i -g cognium",
   "bin": {
-    "cognium-dev": "dist/cli.js"
+    "cognium-dev": "forward.mjs"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit",
     "version": "node -e \"const v = require('./package.json').version; require('fs').writeFileSync('src/version.ts', '/**\\n * Version information\\n *\\n * Kept in sync with package.json via the \\`version\\` npm lifecycle script.\\n * Do not edit manually — use \\`npm version patch|minor|major\\` instead.\\n */\\nexport const version = \\x27' + v + '\\x27;\\n')\" && git add src/version.ts",
     "dogfood": "bun run src/cli.ts scan src/ -q",
-    "prepublishOnly": "bun run build",
+    "prepublishOnly": "node --check forward.mjs",
     "test:coverage": "bun test --coverage"
   },
   "keywords": [
@@ -57,7 +57,8 @@
   },
   "type": "module",
   "files": [
-    "dist",
+    "forward.mjs",
+    "action.yml",
     "README.md",
     "LICENSE"
   ],
@@ -66,8 +67,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
-    "@cognium/project-profile-detect": "1.1.2",
-    "circle-ir": "4.24.0"
+    "cognium": "^5.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

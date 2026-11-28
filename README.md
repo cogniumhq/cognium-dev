@@ -4,14 +4,16 @@
 
 Deterministic static analysis (SAST) with taint analysis, quality passes and metrics, and SARIF 2.1.0 output, for 8 languages. It runs on your machine, with no network access and no account.
 
-[![npm version](https://img.shields.io/npm/v/cognium-dev.svg)](https://www.npmjs.com/package/cognium-dev)
+[![npm version](https://img.shields.io/npm/v/cognium.svg)](https://www.npmjs.com/package/cognium)
 [![npm version](https://img.shields.io/npm/v/circle-ir.svg)](https://www.npmjs.com/package/circle-ir)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ```bash
-npm install -g cognium-dev
-cognium-dev scan ./src
+npm install -g cognium
+cognium scan ./src
 ```
+
+This repository holds the engine's core library, [`circle-ir`](./packages/circle-ir). You use the engine through two packages: the [`cognium`](https://www.npmjs.com/package/cognium) command-line tool and the [`@cognium/mcp-server`](https://www.npmjs.com/package/@cognium/mcp-server) MCP server, both built in [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp). `cognium-dev` 4.x forwards to `cognium` and is deprecated.
 
 Cognium Autonomous Loop is in early access: [join the waitlist at cognium.net](https://cognium.net/#waitlist). The open-source checking engine runs today.
 
@@ -19,7 +21,7 @@ Cognium Autonomous Loop is in early access: [join the waitlist at cognium.net](h
 
 ## Overview
 
-cognium-dev checks source code in 8 languages (Java, JavaScript/TypeScript, Python, Go, Rust, Bash, HTML, and C# in preview) with deterministic taint analysis. It provides:
+The checking engine reads source code in 8 languages (Java, JavaScript/TypeScript, Python, Go, Rust, Bash, HTML, and C# in preview) with deterministic taint analysis. It provides:
 
 - **Security passes** — SQL injection, XSS, command injection, path traversal, SSRF, and more
 - **Quality passes** — Null dereference, resource leaks, dead code, N+1 queries
@@ -62,17 +64,19 @@ Not yet re-measured on 4.12.0:
 
 ## Data handling: where your code goes
 
-- **cognium-dev (this repo)**: analysis runs entirely on the machine that runs the CLI or library. Source code is not sent to Cognium or to any third-party service, and the default `scan` path needs no network access.
+- **`cognium` and `circle-ir` (the open-source engine)**: analysis runs entirely on the machine that runs the CLI or library. Source code is not sent to Cognium or to any third-party service, and the default `scan` path needs no network access.
 - **cognium-ai (separate package)**: its optional AI-assisted mode sends code snippets to the model endpoint you configure, and cloud/engine scans may clone a repository onto Cognium infrastructure. See the cognium-ai documentation for details.
-- **Air-gapped use**: run `cognium-dev`, or cognium-ai with AI-assisted mode off and no remote engine configured. Nothing leaves the machine.
+- **Air-gapped use**: run `cognium` without the optional AI module, or cognium-ai with AI-assisted mode off and no remote engine configured. Nothing leaves the machine.
 
 ## Installation
 
 ### CLI (recommended)
 
 ```bash
-npm install -g cognium-dev
+npm install -g cognium
 ```
+
+Upgrading from `cognium-dev`: the commands are the same (`list-passes` is now `passes`; the old name still works for one release). Every command and flag is mapped in the [migration table](https://github.com/cogniumhq/cognium-mcp/tree/main/packages/cli#migrating-from-cognium-dev-and-cognium-ai).
 
 ### Library
 
@@ -87,33 +91,33 @@ npm install circle-ir
 ### Scan a project
 
 ```bash
-cognium-dev scan ./src
+cognium scan ./src
 ```
 
 ### Scan with specific options
 
 ```bash
 # Output as SARIF for CI integration
-cognium-dev scan ./src --format sarif --output results.sarif
+cognium scan ./src --format sarif --output results.sarif
 
 # Filter by severity
-cognium-dev scan ./src --severity critical,high
+cognium scan ./src --severity critical,high
 
 # Filter by category
-cognium-dev scan ./src --category security
+cognium scan ./src --category security
 ```
 
 ### Generate metrics
 
 ```bash
-cognium-dev metrics ./src
+cognium metrics ./src
 ```
 
 ### List available passes
 
 ```bash
-cognium-dev list-passes
-cognium-dev list-passes security
+cognium passes
+cognium passes security
 ```
 
 ---
@@ -138,7 +142,8 @@ cognium-dev list-passes security
 
 | Package | Description | Distribution |
 |---------|-------------|--------------|
-| [`cognium-dev`](./packages/cli) | CLI for scanning and metrics | [![npm](https://img.shields.io/npm/v/cognium-dev.svg)](https://www.npmjs.com/package/cognium-dev) |
+| [`cognium`](https://github.com/cogniumhq/cognium-mcp/tree/main/packages/cli) | The CLI, built in cogniumhq/cognium-mcp | [![npm](https://img.shields.io/npm/v/cognium.svg)](https://www.npmjs.com/package/cognium) |
+| [`cognium-dev`](./packages/cli) | Deprecated: forwards to `cognium`; keeps the GitHub Action's path | [![npm](https://img.shields.io/npm/v/cognium-dev.svg)](https://www.npmjs.com/package/cognium-dev) |
 | [`circle-ir`](./packages/circle-ir) | Core SAST library | [![npm](https://img.shields.io/npm/v/circle-ir.svg)](https://www.npmjs.com/package/circle-ir) |
 
 The MCP server and the editor plugin are built on these packages and live in
@@ -190,8 +195,8 @@ Create a `cognium.config.json` in your project root:
 ### GitHub Actions
 
 ```yaml
-- name: Run cognium-dev scan
-  uses: cogniumhq/cognium-dev/packages/cli@cognium-dev-v3.23.3
+- name: Run cognium scan
+  uses: cogniumhq/cognium-dev/packages/cli@cognium-dev-v4.26.0
   with:
     path: ./src
     format: sarif
@@ -212,9 +217,9 @@ The action's SARIF upload is built in — set `upload-sarif: true` (default) and
 repos:
   - repo: local
     hooks:
-      - id: cognium-dev
-        name: cognium-dev scan
-        entry: cognium-dev scan
+      - id: cognium
+        name: cognium scan
+        entry: cognium scan
         language: system
         types: [file]
         pass_filenames: false
