@@ -31,7 +31,7 @@ function pythonCodeText(text: string): string {
 }
 
 /** `text` with every call to one of `names` (its arguments included) blanked. */
-function blankCalls(text: string, names: readonly string[]): string {
+export function blankCalls(text: string, names: readonly string[]): string {
   let out = text;
   for (const name of names) {
     const re = new RegExp(`(?<![\\p{L}\\p{N}_])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`, 'gu');

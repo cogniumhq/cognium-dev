@@ -20,7 +20,7 @@ import { SymbolTable, type ExportedSymbol } from './symbol-table.js';
 import { TypeHierarchyResolver } from './type-hierarchy.js';
 import { constLookupTables, isConstTableLookup } from '../analysis/const-table-lookup.js';
 import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
-import { pythonDerivedNames, pythonMentions, pythonSanitizerNamesFor } from '../analysis/python-derived-names.js';
+import { blankCalls, pythonDerivedNames, pythonMentions, pythonSanitizerNamesFor } from '../analysis/python-derived-names.js';
 
 /**
  * Resolved call with target information
@@ -2113,6 +2113,8 @@ export class CrossFileResolver {
                   pythonBoundParams(targetIR, targetMethod, call, term.positions))) continue;
             if (ir.meta.language === 'python' && sourceVar
                 && !this.pythonCallerCarries(ir, filePath, call, sourceVar, source.line, sink.type)) continue;
+            if (ir.meta.language === 'python' && !sourceVar && call.location.line === source.line
+                && !this.pythonInlineReadCarried(ir, call, source, sink.type)) continue;
             const key = `${filePath}:${source.line}→${term.file}:${sink.line}`;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -2292,6 +2294,41 @@ export class CrossFileResolver {
     const sanitizersAt = pythonSanitizerNamesFor(ir, sinkType);
     const derived = pythonDerivedNames(lines, sourceLine + 1, call.location.line - 1, [sourceVar], sanitizersAt);
     return call.arguments.some(a => pythonMentions(a.expression ?? a.variable ?? '', derived, sanitizersAt(call.location.line)));
+  }
+
+  /**
+   * Python: a variable-less source read inline in the call's arguments
+   * (`tasks.run_ping(shlex.quote(request.args['host']))`, reported as
+   * `<read> in <method>`) reaches the call unless every argument holding the
+   * read holds it inside a sanitizer call for `sinkType`. A read reported
+   * around the call itself (`f(g(request.args['p']))` as a whole) is judged by
+   * the narrower reads of the same line nested in it. True when no argument
+   * holds a read.
+   */
+  private pythonInlineReadCarried(ir: CircleIR, call: CallInfo, source: TaintSource, sinkType: string): boolean {
+    const readOf = (s: TaintSource): string | undefined => {
+      const suffix = ` in ${s.in_method || 'anonymous'}`;
+      const at = s.location.lastIndexOf(suffix);
+      return at > 0 ? s.location.slice(0, at).trim() : undefined;
+    };
+    const own = readOf(source);
+    if (own === undefined) return true;
+    const args = call.arguments.map(a => a.expression ?? '');
+    const reads = [own];
+    if (!args.some(e => e.includes(own))) {
+      for (const s of ir.taint.sources) {
+        if (s === source || s.line !== source.line || s.variable || s.in_method !== source.in_method) continue;
+        const r = readOf(s);
+        if (r && r !== own && own.includes(r)) reads.push(r);
+      }
+    }
+    const holding = args.filter(e => reads.some(r => e.includes(r)));
+    if (holding.length === 0) return true;
+    const sans = pythonSanitizerNamesFor(ir, sinkType)(call.location.line);
+    return holding.some(e => {
+      const open = blankCalls(e, sans);
+      return reads.some(r => open.includes(r));
+    });
   }
 
   /**
