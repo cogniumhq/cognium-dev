@@ -2199,6 +2199,11 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'rmdir', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
   { method: 'createReadStream', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
   { method: 'createWriteStream', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
+  // Express `res.sendFile(path, [options], [fn])` / `res.download(path, [filename], [options], [fn])`
+  // read the file at `path` and send it. With a `root` option the path is resolved under that
+  // directory and `..` is refused (sink-filter Stage 15f4 drops that call).
+  { method: 'sendFile', class: 'Response', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'download', class: 'Response', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
   // Node.js SQL (mysql, pg, sqlite, etc.)
   // Language-scoped: generic class names `Pool`/`Connection`/`Client` substring-match

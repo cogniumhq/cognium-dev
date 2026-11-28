@@ -3034,7 +3034,11 @@ function matchesSourcePattern(
         // where `call.resolution.target === 'urllib.request.urlopen'`.
         const target = call.resolution?.target;
         const expectedTail = `${pattern.class}.${pattern.method}`;
-        if (target && (target === expectedTail || target.endsWith('.' + expectedTail))) {
+        if (pattern.class === 'fs' && (language === 'javascript' || language === 'typescript')) {
+          // A function imported from the Node `fs` modules resolves to `fs.*`
+          // so its path argument is a sink; what it reads is not a new source.
+          return false;
+        } else if (target && (target === expectedTail || target.endsWith('.' + expectedTail))) {
           // Resolved bare-import alias matches the class-qualified pattern.
         } else {
           // A bare function call with no receiver can never match a class-qualified method.
@@ -4163,6 +4167,9 @@ export function isInDangerousPosition(
 /**
  * Find sanitizers in method calls and annotated parameters.
  */
+/** Node `path` calls that build or tidy a path without confining it. */
+const JS_PATH_NON_SANITIZERS = new Set(['normalize', 'resolve']);
+
 function findSanitizers(
   calls: CallInfo[],
   types: TypeInfo[],
@@ -4433,6 +4440,13 @@ function findSanitizers(
       if (matchesSanitizerPattern(call, pattern)) {
         if (!pattern.class && noopLocalHelpers.has(call.method_name) && (!call.receiver || call.receiver === 'this' || call.receiver === 'self')) {
           continue; // same-file helper that does no escaping: not credited by name (#581)
+        }
+        // Node's `path.normalize(p)` and `path.resolve(base, p)` keep a leading
+        // `..` (or resolve it out of `base`), so on their own they do not stop a
+        // traversal; a containment check after them is credited separately.
+        if (JS_PATH_NON_SANITIZERS.has(call.method_name) && pattern.class?.toLowerCase() === 'path'
+            && (language === 'javascript' || language === 'typescript' || language === 'tsx')) {
+          continue;
         }
         sanitizers.push({
           type: determineSanitizerType(pattern),
