@@ -1083,6 +1083,13 @@ export interface TaintHop {
   line: number;
   code: string;
   variable: string;
+  /**
+   * The method called at this hop that hands the value to the next one (when
+   * known): the call's name and its start column. Two calls on one line
+   * (`helper(v); metrics.Count(v)`) are then told apart.
+   */
+  callee?: string;
+  column?: number;
 }
 
 // =============================================================================

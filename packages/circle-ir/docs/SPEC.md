@@ -855,6 +855,8 @@ interface TaintHop {
   line: number;
   code: string;
   variable: string;
+  callee?: string;   // Method called at this hop that hands the value on (when known)
+  column?: number;   // Start column of that call
 }
 ```
 
