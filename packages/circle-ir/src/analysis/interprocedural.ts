@@ -28,6 +28,9 @@ import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 const ARGV_CONTAINER_ARG_RE =
   /^\s*(?:Arrays\s*\.\s*asList|List\s*\.\s*of|Collections\s*\.\s*singletonList)\s*\(|^\s*new\s+String\s*\[\s*\]\s*\{/;
 
+/** JS/TS globals that parse or decode a URL string and return the result. */
+const JS_PURE_URL_HELPERS: ReadonlySet<string> = new Set(['URLSearchParams', 'URL', 'decodeURIComponent', 'decodeURI']);
+
 /**
  * Represents a method in the call graph.
  */
@@ -753,6 +756,14 @@ export function analyzeInterprocedural(
             continue;
           }
           // C# — same gate, same reason (#474, sibling of #455/#468).
+          // JS/TS: `new URLSearchParams(x)` / `new URL(x)` parse a string and
+          // `decodeURI[Component](x)` decodes one; each hands the result back,
+          // the taint walk follows it from there, and the value has not left
+          // the program.
+          if ((graph.ir.meta.language === 'javascript' || graph.ir.meta.language === 'typescript') &&
+              JS_PURE_URL_HELPERS.has(call.method_name) && !call.receiver) {
+            continue;
+          }
           if (graph.ir.meta.language === 'csharp' && isCSharpNonEscapeCall(call)) {
             continue;
           }
