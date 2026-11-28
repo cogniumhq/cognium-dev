@@ -368,13 +368,17 @@ function frontendPath(hit: SinkHit, route: BackendRoute, origin: Origin, why: st
   const c = hit.call;
   const callLine = c.node.startPosition.row + 1 + c.unit.lineOffset;
   const methods = route.methods ? [...route.methods].join('|') : 'ANY';
+  const routeHop: TaintHop = {
+    file: route.file, method: route.handler, line: route.line,
+    code: `${methods} /${route.segments.join('/')}`, variable: '',
+  };
+  // The route comes before what its handler reads and returns.
+  const backend = [...origin.hops];
+  const inHandler = backend.findIndex(h => h.file === route.file && h.line >= route.line && h.line <= route.responseLine);
+  backend.splice(inHandler >= 0 ? inHandler : backend.length, 0, routeHop);
   const hops = dedupeHops([
     originHop(origin),
-    ...origin.hops,
-    {
-      file: route.file, method: route.handler, line: route.line,
-      code: `${methods} /${route.segments.join('/')}`, variable: '',
-    },
+    ...backend,
     { file: c.unit.file, method: c.kind, line: callLine, code: (c.unit.lines[callLine - 1] ?? '').trim(), variable: '' },
     ...hit.steps,
     { file: hit.sink.file, method: hit.sink.what, line: hit.sink.line, code: hit.sink.code, variable: why },
