@@ -58,7 +58,7 @@ function helperBody(code: string, name: string): string | null {
 function coveredChars(body: string): Set<string> | null {
   const covered = new Set<string>();
   let calls = 0;
-  const regexCall = /\.replace(All)?\s*\(\s*\/((?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n])+)\/([a-z]*)\s*,/g;
+  const regexCall = /\.replace(All)?\s*\(\s*\/((?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n[])+)\/([a-z]*)\s*,/g;
   for (const m of body.matchAll(regexCall)) {
     calls++;
     const flags = m[3] ?? '';
