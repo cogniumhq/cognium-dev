@@ -1,7 +1,7 @@
 /**
  * Pass: prototype-pollution (CWE-1321, category: security)
  *
- * Pattern pass for JavaScript / TypeScript. Three shapes write an
+ * Pattern pass for JavaScript / TypeScript. Four shapes write an
  * attacker-chosen key into an object at depth, so a `__proto__` (or
  * `constructor` then `prototype`) key reaches `Object.prototype`:
  *
@@ -17,14 +17,39 @@
  *      (`path`, `keys`, `segments`, `parts`, `props`);
  *   3. request keys — `obj[a][b] = …` where both `a` and `b` come from the
  *      HTTP request (`const { a, b } = req.body`, `const a = req.query.x`,
- *      or `req.body.x` written in the brackets).
+ *      or `req.body.x` written in the brackets);
+ *   4. browser keys — the same write with keys from browser input: the page
+ *      URL (`location.search` / `.hash` / `.href` / `.pathname`,
+ *      `document.URL`, the referrer) through `URLSearchParams` / `URL`
+ *      getters, slicing, splitting, decoding and `JSON.parse`, or the `data`
+ *      of a window `message` event.
+ *
+ * Shapes 3 and 4 also match a write through an alias of the first level
+ * (`const bucket = obj[a] || (obj[a] = {}); bucket[b] = …`), a property
+ * written by name through it (`bucket.enabled = …`, `obj[a].enabled = …`:
+ * with `a === '__proto__'` the object is `Object.prototype`), and module
+ * top-level code. Request input is `req.body` / `.query` / `.params` (also
+ * on `request`), followed through bindings and carrier calls (`JSON.parse`,
+ * `structuredClone`, slicing) like browser input. A recursive merge (shape
+ * 1) that a same-file call hands request or browser input, as the object it
+ * copies from, is reported at `high` on that call, with the write that
+ * recurses as a step; with no such call it is reported at its write.
+ *
+ * A finding with request or browser input carries where it is read (the
+ * line of the first key's read, or of the merged object's) and the
+ * bindings, lazy initialisation and recursive write between that read and
+ * the finding (`SastFinding.source` / `steps`).
  *
  * Precision (abstain rather than guess):
- *   - The function (shapes 1 and 2) or handler (shape 3) mentions
+ *   - The function (shapes 1 and 2) or handler (shapes 3 and 4) mentions
  *     `__proto__`, `constructor` or `prototype` in a string literal or as
  *     a name, or passes the key to a function whose name says it checks
- *     the key (`isSafeKey(k)`, `isPrototypeKey(k)`, `assertAllowed(k)`):
- *     that is the guard.
+ *     the key (`isSafeKey(k)`, `isPrototypeKey(k)`, `assertAllowed(k)`), to
+ *     `Object.hasOwn` or to a membership test: that is the guard.
+ *   - A browser key that went through any call other than slicing, decoding
+ *     or parsing (`cleanKey(k)`), or was looked up in another object
+ *     (`TABLE[k]`), is not input; a WebSocket or worker `message` event is
+ *     the app's own data.
  *   - The written object was made with `Object.create(null)`.
  *   - A shallow copy (no recursion, no path walk) is not reported: writing
  *     `__proto__` one level deep changes only that object's own prototype.
@@ -52,10 +77,27 @@ interface Fn {
 
 export interface PrototypePollutionHit {
   line: number;
-  shape: 'recursive-merge' | 'set-by-path' | 'request-keys';
+  shape: 'recursive-merge' | 'set-by-path' | 'request-keys' | 'browser-keys';
   target: string;
   key: string;
   fn: string | null;
+  /**
+   * Recursive merge only: the line of a same-file call that passes it request
+   * or browser input. That call is the finding's line; the write is `writeLine`.
+   */
+  inputLine?: number;
+  /** Recursive merge called with input: the line of the write that recurses. */
+  writeLine?: number;
+  /** One-key write: the property written by name through `obj[key]` (`slot.enabled = …`). */
+  prop?: string;
+  /** The alias of `obj[key]` the write goes through (`slot` for `const slot = obj[key] || …`). */
+  alias?: string;
+  /** Request or browser input. */
+  input?: 'request' | 'browser';
+  /** The line the key, or the merged object, is read from the request or the browser. */
+  sourceLine?: number;
+  /** Lines between the source and the finding, in order, with what happens there. */
+  steps?: Array<{ line: number; note: string }>;
 }
 
 export interface PrototypePollutionResult {
@@ -71,10 +113,9 @@ const PATH_NAME_WORDS: readonly string[] = ['path', 'keys', 'segments', 'segs', 
 
 const GUARD_NAME_WORDS: readonly string[] = [
   'safe', 'proto', 'pollut', 'forbid', 'unsafe', 'danger', 'block', 'allow', 'reserved', 'valid', 'deny', 'illegal',
+  // `Object.hasOwn(target, k)`: only keys the object already owns are written.
+  'hasown',
 ];
-
-const REQUEST_ROOTS: ReadonlySet<string> = new Set(['req', 'request']);
-const REQUEST_BAGS: ReadonlySet<string> = new Set(['body', 'query', 'params']);
 
 const MAX_CODE_LENGTH = 1_000_000;
 
@@ -311,12 +352,19 @@ function hasGuard(raw: string, toks: Tok[], from: number, to: number, keys: Read
   return false;
 }
 
-/** Names written as `X = Object.create(null)` in a range. */
+/** Names written as `X = Object.create(null)` (also `const X: T = Object.create(null)`) in a range. */
 function nullProtoNames(toks: Tok[], from: number, to: number): Set<string> {
   const out = new Set<string>();
-  for (let j = from; j + 6 < to; j++) {
-    if (toks[j + 1].t === '=' && isIdent(toks[j].t) && toks[j + 2].t === 'Object' && toks[j + 3].t === '.' &&
-        toks[j + 4].t === 'create' && toks[j + 5].t === '(' && toks[j + 6].t === 'null') out.add(toks[j].t);
+  for (let j = Math.max(from, 2); j + 4 < to; j++) {
+    if (toks[j].t !== 'Object' || toks[j - 1].t !== '=' || toks[j + 1].t !== '.' || toks[j + 2].t !== 'create' ||
+        toks[j + 3].t !== '(' || toks[j + 4].t !== 'null') continue;
+    if (isIdent(toks[j - 2].t)) out.add(toks[j - 2].t);
+    // A type annotation between the name and `=`: `const store: Record<string, T> = …`.
+    for (let k = j - 2; k > Math.max(from, j - 24); k--) {
+      const t = toks[k].t;
+      if (t === ';' || t === '{' || t === '}' || t === '=') break;
+      if (t === ':' && isIdent(toks[k - 1]?.t) && ['const', 'let', 'var'].includes(toks[k - 2]?.t ?? '')) { out.add(toks[k - 1].t); break; }
+    }
   }
   return out;
 }
@@ -378,9 +426,9 @@ function chainBefore(toks: Tok[], k: number): string | null {
  * recurses only on the source (`clone(src[key])`) writes into fresh objects and is
  * not reported.
  */
-function recursiveMerge(toks: Tok[], fn: Fn): Array<{ pos: number; target: string; key: string }> {
+function recursiveMerge(toks: Tok[], fn: Fn): Array<{ pos: number; target: string; key: string; source: string }> {
   if (!fn.name) return [];
-  const out: Array<{ pos: number; target: string; key: string }> = [];
+  const out: Array<{ pos: number; target: string; key: string; source: string }> = [];
   for (const loop of keyLoops(toks, fn.open, fn.close)) {
     // Targets the function recurses into: `fn(…, target[key], …)`.
     const recursedTargets = new Set<string>();
@@ -404,7 +452,7 @@ function recursiveMerge(toks: Tok[], fn: Fn): Array<{ pos: number; target: strin
       const k = c.end;
       if (recursedTargets.has(c.text) && toks[k]?.t === '[' && toks[k + 1]?.t === loop.key && toks[k + 2]?.t === ']' &&
           isAssign(toks[k + 3]?.t)) {
-        out.push({ pos: toks[j].pos, target: c.text, key: loop.key });
+        out.push({ pos: toks[j].pos, target: c.text, key: loop.key, source: loop.source });
         break;
       }
     }
@@ -520,57 +568,388 @@ function setByPath(toks: Tok[], raw: string, base: number, fn: Fn): Array<{ pos:
   return out;
 }
 
-/** Names bound from the HTTP request inside `[from, to)`: `const { a } = req.body`, `const a = req.query.x`. */
-function requestNames(toks: Tok[], from: number, to: number): Set<string> {
-  const out = new Set<string>();
-  const isBag = (k: number): boolean =>
-    REQUEST_ROOTS.has(toks[k]?.t ?? '') && toks[k + 1]?.t === '.' && REQUEST_BAGS.has(toks[k + 2]?.t ?? '');
+/**
+ * Request input read as a member chain: `req.body`, `req.query`,
+ * `req.params` (also on `request`), with or without a member after it.
+ */
+const REQUEST_CHAIN = /^(?:req|request)\.(?:body|query|params)(?:\.|$)/;
+
+/**
+ * Browser input read as a member chain: the page URL (`location.search`,
+ * `.hash`, `.href`, `.pathname`, with or without `window.` / `document.`),
+ * `document.URL` / `documentURI` / `baseURI` and the referrer.
+ */
+const BROWSER_CHAIN =
+  /^(?:(?:window|document|self|globalThis|top|parent)\.)?location\.(?:search|hash|href|pathname)(?:\.|$)|^(?:window\.)?document\.(?:URL|documentURI|baseURI|referrer)(?:\.|$)/;
+
+/**
+ * Calls whose result still carries the input they are given: string slicing
+ * and decoding, `JSON.parse`, `URLSearchParams` / `URL` and their getters,
+ * key and entry lists, and `structuredClone` (it keeps an own `__proto__`
+ * key). Any other call (`sanitizeKey(k)`, `lookup(k)`, a `replace` that may
+ * strip the underscores) ends the input, and so does a method of an object
+ * that is not itself input (`cache.get(k)` reads what the program stored).
+ */
+const CARRIER_CALLS: ReadonlySet<string> = new Set([
+  'get', 'getAll', 'slice', 'substring', 'substr', 'split', 'trim', 'trimStart', 'trimEnd', 'toLowerCase',
+  'toUpperCase', 'at', 'pop', 'shift', 'concat', 'decodeURIComponent', 'decodeURI',
+  'parse', 'String', 'atob', 'URLSearchParams', 'URL', 'fromEntries', 'entries', 'values', 'keys', 'from',
+  'structuredClone',
+]);
+
+/** Receivers whose methods are plain functions of their arguments (`JSON.parse(x)`, `Object.keys(x)`). */
+const NAMESPACE_RECEIVERS: ReadonlySet<string> = new Set(['JSON', 'Object', 'Array', 'String', 'window', 'globalThis', 'self']);
+
+type InputKind = 'browser' | 'request';
+
+/** Where untrusted input comes from: the line it is read on, and the names it is bound to after that. */
+interface Origin {
+  kind: InputKind;
+  line: number;
+  via: Array<{ line: number; name: string }>;
+}
+
+/** Names bound to untrusted input in one scope, and the parameters that hold a window `message` event. */
+interface InputScope {
+  names: Map<string, Origin>;
+  messageParams: Set<string>;
+}
+
+function chainKind(text: string, scope: InputScope): InputKind | null {
+  if (BROWSER_CHAIN.test(text)) return 'browser';
+  if (REQUEST_CHAIN.test(text)) return 'request';
+  const dot = text.indexOf('.');
+  if (dot > 0 && text.startsWith('data', dot + 1) && scope.messageParams.has(text.slice(0, dot)) &&
+      (text.length === dot + 5 || text[dot + 5] === '.')) return 'browser';
+  return null;
+}
+
+/**
+ * Does `[from, to)` carry untrusted input, and from where? It must read input
+ * (a request or browser chain, or a bound name) and call nothing but carrier
+ * functions; a lookup in another object (`TABLE[k]`) reads what the program
+ * wrote, so its key does not count, and a function literal is not a value
+ * read. The first input read in the range is the origin.
+ */
+function carriedInput(toks: Tok[], from: number, to: number, scope: InputScope, lines: number[]): Origin | null {
+  let origin: Origin | null = null;
   for (let j = from; j < to; j++) {
     const t = toks[j].t;
-    if (t !== 'const' && t !== 'let' && t !== 'var') continue;
-    if (toks[j + 1]?.t === '{') {
-      const close = matchClose(toks, j + 1);
-      if (close < 0 || toks[close + 1]?.t !== '=' || !isBag(close + 2)) continue;
-      let depth = 0;
-      for (let k = j + 2; k < close; k++) {
-        const s = toks[k].t;
-        if (s === '{' || s === '[') depth++;
-        else if (s === '}' || s === ']') depth--;
-        else if (depth === 0 && isIdent(s) && toks[k + 1]?.t !== ':') out.add(s);
+    if (t === 'function' || t === '=>' || t === 'class') return null;
+    if (t === '[') {
+      const before = chainBefore(toks, j);
+      const root = before?.split('.')[0] ?? '';
+      if (!before || !(scope.names.has(root) || chainKind(before, scope))) {
+        const c = matchClose(toks, j);
+        if (c > j) j = c;
       }
-    } else if (isIdent(toks[j + 1]?.t) && toks[j + 2]?.t === '=' && isBag(j + 3)) {
-      out.add(toks[j + 1].t);
+      continue;
+    }
+    if (!isIdent(t)) continue;
+    const afterDot = toks[j - 1]?.t === '.' || toks[j - 1]?.t === '?.';
+    if (toks[j + 1]?.t === '(') {
+      if (!CARRIER_CALLS.has(t)) return null;
+      // A method carries input only from an input receiver; a call result (`).split(`) was checked already.
+      const receiver = afterDot ? chainBefore(toks, j - 1) : null;
+      if (receiver && !NAMESPACE_RECEIVERS.has(receiver) && !scope.names.has(receiver.split('.')[0]) &&
+          !chainKind(receiver, scope)) return null;
+    }
+    if (afterDot) continue;
+    const named = scope.names.get(t);
+    if (named) { origin ??= named; continue; }
+    const c = chainAt(toks, j);
+    const kind = c ? chainKind(c.text, scope) : null;
+    if (kind) origin ??= { kind, line: lines[j], via: [] };
+  }
+  return origin;
+}
+
+/** End (exclusive) of the expression starting at `start`: `;`, `,` or an unmatched closer at depth 0, or a new statement line. */
+function expressionEnd(toks: Tok[], start: number, limit: number, lines: number[]): number {
+  let depth = 0;
+  for (let j = start; j < limit; j++) {
+    const t = toks[j].t;
+    if (t === '(' || t === '[' || t === '{') depth++;
+    else if (t === ')' || t === ']' || t === '}') { if (depth === 0) return j; depth--; }
+    else if (depth === 0 && (t === ';' || t === ',')) return j;
+    else if (depth === 0 && j > start && lines[j] !== lines[j - 1]) {
+      const prev = toks[j - 1].t;
+      const continues = t === '.' || t === '?.' || t === '?' || t === ':' || t === '||' || t === '&&' || t === '??' ||
+        t === '+' || t === '(' || t === '[' || prev === '=' || prev === '(' || prev === ',' || prev === '+' ||
+        prev === '||' || prev === '&&' || prev === '??' || prev === '?' || prev === ':' || prev === '=>';
+      if (!continues) return j;
+    }
+  }
+  return limit;
+}
+
+/** The names a declaration pattern at `[open, close]` (`{ a, b: c }` or `[a, b]`) binds. */
+function patternNames(toks: Tok[], open: number, close: number): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  for (let k = open + 1; k < close; k++) {
+    const s = toks[k].t;
+    if (s === '{' || s === '[' || s === '(') depth++;
+    else if (s === '}' || s === ']' || s === ')') depth--;
+    else if (depth === 0 && isIdent(s) && toks[k + 1]?.t !== ':' && toks[k - 1]?.t !== '=' && toks[k - 1]?.t !== '.') out.push(s);
+  }
+  return out;
+}
+
+/** Index of the `=` after a declared name at `k`, skipping a TypeScript type annotation (`x: T = …`); -1 when there is none. */
+function declarationEquals(toks: Tok[], k: number, to: number): number {
+  let e = k + 1;
+  if (toks[e]?.t === ':') {
+    let depth = 0;
+    for (e = k + 2; e < to; e++) {
+      const s = toks[e].t;
+      if (s === '(' || s === '[' || s === '{') depth++;
+      else if (s === ')' || s === ']' || s === '}') { if (depth === 0) return -1; depth--; }
+      else if (depth === 0 && (s === '=' || s === ';')) break;
+    }
+  }
+  return toks[e]?.t === '=' ? e : -1;
+}
+
+/**
+ * Fill `scope.names` with the names bound to untrusted input in `[from, to)`
+ * (`const p = new URLSearchParams(location.search)`, `const k = p.get('k')`,
+ * `const { a, b } = req.body`, `const obj = JSON.parse(req.body.meta)`,
+ * `[a, b] = location.hash.split('/')`), each with where its value is read.
+ * A name bound again to anything else leaves the set. `skip` masks token
+ * ranges that belong to another scope.
+ */
+function bindInputNames(toks: Tok[], from: number, to: number, lines: number[], scope: InputScope, skip?: (j: number) => boolean): void {
+  for (let pass = 0; pass < 2; pass++) {
+    for (let j = from; j < to; j++) {
+      if (skip?.(j)) continue;
+      const t = toks[j].t;
+      let names: string[] = [];
+      let rhs = -1;
+      if (t === 'const' || t === 'let' || t === 'var') {
+        const k = j + 1;
+        if ((toks[k]?.t === '{' || toks[k]?.t === '[') && toks[matchClose(toks, k) + 1]?.t === '=') {
+          const c = matchClose(toks, k);
+          names = patternNames(toks, k, c);
+          rhs = c + 2;
+        } else if (isIdent(toks[k]?.t)) {
+          const e = declarationEquals(toks, k, to);
+          if (e > 0) { names = [toks[k].t]; rhs = e + 1; }
+        }
+      } else if (isIdent(t) && toks[j + 1]?.t === '=' && toks[j - 1]?.t !== '.' && toks[j - 1]?.t !== '?.') {
+        names = [t];
+        rhs = j + 2;
+      }
+      if (rhs < 0 || names.length === 0) continue;
+      const end = expressionEnd(toks, rhs, to, lines);
+      // The last binding in the scope decides: `k = normalizeKey(k)` ends the input.
+      const origin = carriedInput(toks, rhs, end, scope, lines);
+      const line = lines[j];
+      for (const n of names) {
+        if (!origin) { scope.names.delete(n); continue; }
+        const seenHere = origin.line === line || origin.via.some((v) => v.line === line);
+        scope.names.set(n, { kind: origin.kind, line: origin.line, via: seenHere ? origin.via : [...origin.via, { line, name: n }] });
+      }
+    }
+  }
+}
+
+const WINDOW_NAMES: ReadonlySet<string> = new Set(['window', 'self', 'globalThis', 'top', 'parent']);
+
+/** Cheap pre-checks: a browser chain root in the code (strings masked), or a `message` event name. */
+const BROWSER_INPUT_HINT = /\blocation\b|\bdocument\s*\.\s*(?:URL|documentURI|baseURI|referrer)\b/;
+const MESSAGE_EVENT_HINT = /\bonmessage\b|['"`]message['"`]/;
+
+/** Does the token stream read `req.body` / `.query` / `.params` (or `request.…`) anywhere? */
+function readsRequest(toks: Tok[]): boolean {
+  for (let j = 0; j + 2 < toks.length; j++) {
+    const t = toks[j].t;
+    if ((t === 'req' || t === 'request') && toks[j + 1].t === '.' && REQUEST_CHAIN.test(`${t}.${toks[j + 2].t}`)) return true;
+  }
+  return false;
+}
+
+/** First parameter of every function that handles a `message` event (`addEventListener('message', fn)`, `onmessage = fn`). */
+function messageHandlerParams(toks: Tok[], code: string, fns: Fn[]): Map<Fn, string> {
+  const out = new Map<Fn, string>();
+  const firstFnAfter = (k: number, limit: number): Fn | undefined => {
+    let best: Fn | undefined;
+    for (const f of fns) if (f.open > k && f.open < limit && (!best || f.open < best.open)) best = f;
+    return best;
+  };
+  for (let j = 0; j < toks.length; j++) {
+    const t = toks[j].t;
+    let fn: Fn | undefined;
+    // Only the window's own `message` event: a WebSocket or worker port carries the app's own data.
+    const onWindow = toks[j - 1]?.t !== '.' || WINDOW_NAMES.has(toks[j - 2]?.t ?? '');
+    if (!onWindow) continue;
+    if (t === 'addEventListener' && toks[j + 1]?.t === '(' && toks[j + 2]?.t === '"' && toks[j + 3]?.t === ',') {
+      const lit = code.slice(toks[j + 2].pos + 1, toks[j + 2].pos + 8);
+      if (lit !== 'message' || !/^['"`]/.test(code[toks[j + 2].pos + 8] ?? '')) continue;
+      const close = matchClose(toks, j + 1);
+      const arg = toks[j + 4];
+      if (arg && isIdent(arg.t) && (toks[j + 5]?.t === ')' || toks[j + 5]?.t === ',')) fn = fns.find((f) => f.name === arg.t);
+      else fn = firstFnAfter(j + 3, close < 0 ? toks.length : close);
+    } else if (t === 'onmessage' && toks[j + 1]?.t === '=') {
+      const end = toks.findIndex((x, k) => k > j + 1 && (x.t === ';' || x.t === '}'));
+      fn = firstFnAfter(j + 1, end < 0 ? toks.length : end + 1);
+    }
+    if (fn && fn.params.length > 0) out.set(fn, fn.params[0]);
+  }
+  return out;
+}
+
+/** A key read from untrusted input: its text and where it comes from. */
+interface InputKey { text: string; origin: Origin }
+
+interface KeyWrite {
+  pos: number;
+  target: string;
+  /** The keys, comma-separated: two for `obj[a][b] = …`, one for `obj[a].prop = …`. */
+  key: string;
+  shape: 'request-keys' | 'browser-keys';
+  /** Where the first key, the one that reaches the prototype, is read. */
+  origin: Origin;
+  /** The property written by name through `obj[a]` (`slot.enabled = …`). */
+  prop?: string;
+  /** The alias of `obj[a]` the write goes through, and the line that binds it. */
+  alias?: { name: string; line: number };
+}
+
+/**
+ * Shapes 3 and 4: `obj[a][b] = …` with both keys from the request (shape 3)
+ * or from browser input (shape 4), written directly or through an alias of
+ * `obj[a]` (`const bucket = obj[a] || (obj[a] = {}); bucket[b] = …`), and
+ * `obj[a].prop = …` / `bucket.prop = …` with the first key from that input:
+ * with `a === '__proto__'`, `obj[a]` is `Object.prototype` and `prop` lands
+ * on every object.
+ */
+function nestedKeyWrites(
+  toks: Tok[], fn: Fn, lines: number[], scope: InputScope, skip?: (j: number) => boolean,
+): KeyWrite[] {
+  const keyAt = (open: number, close: number): InputKey | null => {
+    if (close <= open + 1) return null;
+    const origin = carriedInput(toks, open + 1, close, scope, lines);
+    return origin ? { text: toks.slice(open + 1, close).map((x) => x.t).join('').replace(/"/g, '…'), origin } : null;
+  };
+  const out: KeyWrite[] = [];
+  const push = (pos: number, target: string, k1: InputKey, k2: InputKey | null, extra: Partial<KeyWrite>): void => {
+    const browser = k1.origin.kind === 'browser' || k2?.origin.kind === 'browser';
+    out.push({
+      pos, target, key: k2 ? `${k1.text}, ${k2.text}` : k1.text, shape: browser ? 'browser-keys' : 'request-keys',
+      origin: k1.origin, ...extra,
+    });
+  };
+  /** `alias → (target, first key, binding line)` for `const alias = target[k1] …`. */
+  const aliases = new Map<string, { target: string; key: InputKey; line: number }>();
+  for (let j = fn.open + 1; j < fn.close; j++) {
+    if (skip?.(j)) continue;
+    if ((toks[j].t === 'const' || toks[j].t === 'let' || toks[j].t === 'var') && isIdent(toks[j + 1]?.t)) {
+      const e = declarationEquals(toks, j + 1, fn.close);
+      if (e < 0) continue;
+      let k = e + 1;
+      if (toks[k]?.t === '(') k++;
+      const c = chainAt(toks, k);
+      if (c && toks[c.end]?.t === '[') {
+        const close = matchClose(toks, c.end);
+        const after = toks[close + 1]?.t;
+        const key = close > 0 ? keyAt(c.end, close) : null;
+        if (key && after !== '.' && after !== '?.' && after !== '[' && after !== '(') {
+          aliases.set(toks[j + 1].t, { target: c.text, key, line: lines[j] });
+        }
+      }
+      continue;
+    }
+    if (toks[j - 1]?.t === '.' || toks[j - 1]?.t === '?.') continue;
+    const c = chainAt(toks, j);
+    if (!c) continue;
+    if (toks[c.end]?.t !== '[') {
+      // `alias.prop = …` through an alias of `obj[a]`.
+      const dot = c.text.indexOf('.');
+      if (dot > 0 && c.text.indexOf('.', dot + 1) < 0 && isAssign(toks[c.end]?.t)) {
+        const alias = aliases.get(c.text.slice(0, dot));
+        if (alias) {
+          push(toks[j].pos, alias.target, alias.key, null, {
+            prop: c.text.slice(dot + 1), alias: { name: c.text.slice(0, dot), line: alias.line },
+          });
+        }
+      }
+      continue;
+    }
+    const c1 = matchClose(toks, c.end);
+    if (c1 < 0) continue;
+    const alias = aliases.get(c.text);
+    if (alias && isAssign(toks[c1 + 1]?.t)) {
+      const k2 = keyAt(c.end, c1);
+      if (k2) push(toks[j].pos, alias.target, alias.key, k2, { alias: { name: c.text, line: alias.line } });
+      continue;
+    }
+    if (toks[c1 + 1]?.t === '.' && isIdent(toks[c1 + 2]?.t) && isAssign(toks[c1 + 3]?.t)) {
+      // `obj[a].prop = …`
+      const k1 = keyAt(c.end, c1);
+      if (k1) push(toks[j].pos, c.text, k1, null, { prop: toks[c1 + 2].t });
+      continue;
+    }
+    if (toks[c1 + 1]?.t !== '[') continue;
+    const c2 = matchClose(toks, c1 + 1);
+    if (c2 < 0 || !isAssign(toks[c2 + 1]?.t)) continue;
+    const k1 = keyAt(c.end, c1);
+    const k2 = k1 ? keyAt(c1 + 1, c2) : null;
+    if (k1 && k2) push(toks[j].pos, c.text, k1, k2, {});
+  }
+  return out;
+}
+
+/**
+ * Every same-file call to the merge function `name`, outside its own body,
+ * that passes request or browser input as the object it copies from
+ * (argument `sourceIndex`; any argument when that is not a parameter), with
+ * where that input is read. A function declared later in the file counts
+ * (declarations are hoisted).
+ */
+function mergeInputCalls(
+  toks: Tok[], name: string, own: Fn, sourceIndex: number, scopeAt: (j: number) => InputScope, lines: number[],
+): Array<{ line: number; origin: Origin }> {
+  const out: Array<{ line: number; origin: Origin }> = [];
+  for (let j = 0; j < toks.length; j++) {
+    if (toks[j].t !== name || toks[j + 1]?.t !== '(' || (j >= own.open && j <= own.close)) continue;
+    const prev = toks[j - 1]?.t;
+    if (prev === 'function' || (prev === '.' && toks[j - 2]?.t !== 'this')) continue;
+    const close = matchClose(toks, j + 1);
+    // A declaration (`merge(a, b) {`, `merge(a: T): T {`) is not a call.
+    if (close < 0 || toks[close + 1]?.t === '{' || toks[close + 1]?.t === ':') continue;
+    if (out.some((o) => o.line === lines[j])) continue;
+    const scope = scopeAt(j);
+    let argStart = j + 2;
+    let argIndex = 0;
+    let depth = 0;
+    for (let k = j + 2; k <= close; k++) {
+      const t = toks[k].t;
+      if (t === '(' || t === '[' || t === '{') depth++;
+      else if ((t === ')' || t === ']' || t === '}') && k < close) depth--;
+      if (k === close || (depth === 0 && t === ',')) {
+        const wanted = sourceIndex < 0 || argIndex === sourceIndex;
+        argIndex++;
+        const origin = wanted && k > argStart ? carriedInput(toks, argStart, k, scope, lines) : null;
+        if (origin) { out.push({ line: lines[j], origin }); break; }
+        argStart = k + 1;
+      }
     }
   }
   return out;
 }
 
-/** Is the bracket content `[k]` request-controlled? */
-function requestKey(toks: Tok[], open: number, close: number, names: ReadonlySet<string>): string | null {
-  if (close === open + 2 && names.has(toks[open + 1].t)) return toks[open + 1].t;
-  const k = open + 1;
-  if (REQUEST_ROOTS.has(toks[k]?.t ?? '') && toks[k + 1]?.t === '.' && REQUEST_BAGS.has(toks[k + 2]?.t ?? '') &&
-      toks[k + 3]?.t === '.' && isIdent(toks[k + 4]?.t) && close === k + 5) {
-    return `${toks[k].t}.${toks[k + 2].t}.${toks[k + 4].t}`;
-  }
-  return null;
-}
+const INPUT_WORDS: Readonly<Record<InputKind, string>> = { browser: 'browser input', request: 'request input' };
 
-/** Shape 3: `obj[a][b] = …` with both keys from the request. */
-function requestKeys(toks: Tok[], fn: Fn): Array<{ pos: number; target: string; key: string }> {
-  const names = requestNames(toks, fn.open, fn.close);
-  const out: Array<{ pos: number; target: string; key: string }> = [];
-  for (let j = fn.open + 1; j < fn.close; j++) {
-    if (toks[j - 1]?.t === '.') continue;
-    const c = chainAt(toks, j);
-    if (!c || toks[c.end]?.t !== '[') continue;
-    const c1 = matchClose(toks, c.end);
-    if (c1 < 0 || toks[c1 + 1]?.t !== '[') continue;
-    const c2 = matchClose(toks, c1 + 1);
-    if (c2 < 0 || !isAssign(toks[c2 + 1]?.t)) continue;
-    const k1 = requestKey(toks, c.end, c1, names);
-    const k2 = requestKey(toks, c1 + 1, c2, names);
-    if (k1 && k2) out.push({ pos: toks[j].pos, target: c.text, key: `${k1}, ${k2}` });
+/** Steps for the bindings an origin passes through, then `extra`, without the source's or the finding's own line. */
+function traceSteps(origin: Origin, extra: Array<{ line: number; note: string }>, findingLine: number): Array<{ line: number; note: string }> {
+  const steps: Array<{ line: number; note: string }> = [];
+  for (const v of origin.via) steps.push({ line: v.line, note: `\`${v.name}\` holds the ${INPUT_WORDS[origin.kind]}` });
+  steps.push(...extra);
+  const out: Array<{ line: number; note: string }> = [];
+  for (const s of steps) {
+    if (s.line === origin.line || s.line === findingLine || out.some((o) => o.line === s.line)) continue;
+    out.push(s);
   }
   return out;
 }
@@ -584,42 +963,146 @@ export function detectPrototypePollution(code: string): PrototypePollutionHit[] 
   const hits: PrototypePollutionHit[] = [];
   const seen = new Set<number>();
 
-  for (const fn of fns) {
-    const base = toks[fn.open].pos;
-    const raw = code.slice(base, toks[fn.close].pos + 1);
-    const found: Array<{ pos: number; target: string; key: string; shape: PrototypePollutionHit['shape'] }> = [];
-    for (const h of recursiveMerge(toks, fn)) found.push({ ...h, shape: 'recursive-merge' });
-    for (const h of setByPath(toks, raw, base, fn)) found.push({ ...h, shape: 'set-by-path' });
-    for (const h of requestKeys(toks, fn)) found.push({ ...h, shape: 'request-keys' });
+  // 1-based line of every token.
+  const lines: number[] = new Array<number>(toks.length);
+  {
+    let line = 1;
+    let at = 0;
+    for (let j = 0; j < toks.length; j++) {
+      for (; at < toks[j].pos; at++) if (code.charCodeAt(at) === 10) line++;
+      lines[j] = line;
+    }
+  }
+  // Untrusted input: names bound at the top level are visible in every
+  // function; a function adds its own bindings and the `message` event it
+  // handles. A file that names no request or browser input skips all of it.
+  const untrusted = BROWSER_INPUT_HINT.test(masked) || MESSAGE_EVENT_HINT.test(code) || readsRequest(toks);
+  const inFunction = new Uint8Array(untrusted ? toks.length : 0);
+  if (untrusted) for (const fn of fns) for (let j = fn.open; j <= fn.close; j++) inFunction[j] = 1;
+  const topLevel: InputScope = { names: new Map(), messageParams: new Set() };
+  const scopes = new Map<Fn, InputScope>();
+  if (untrusted) {
+    bindInputNames(toks, 0, toks.length, lines, topLevel, (j) => inFunction[j] === 1);
+    const handlers = messageHandlerParams(toks, code, fns);
+    for (const fn of fns) {
+      const scope: InputScope = { names: new Map(topLevel.names), messageParams: new Set() };
+      for (const [h, p] of handlers) if (h.open <= fn.open && fn.close <= h.close) scope.messageParams.add(p);
+      bindInputNames(toks, fn.open + 1, fn.close, lines, scope);
+      scopes.set(fn, scope);
+    }
+  } else {
+    for (const fn of fns) scopes.set(fn, topLevel);
+  }
+  const scopeAt = (j: number): InputScope => {
+    let best: Fn | undefined;
+    for (const fn of fns) if (fn.open < j && j < fn.close && (!best || fn.open > best.open)) best = fn;
+    return best ? scopes.get(best)! : topLevel;
+  };
+
+  type Found =
+    | { pos: number; target: string; key: string; shape: 'recursive-merge'; source: string }
+    | { pos: number; target: string; key: string; shape: 'set-by-path' }
+    | KeyWrite;
+
+  // The top level is one more scope; a write inside a function belongs to that function.
+  const top: Fn = { name: null, open: -1, close: toks.length, params: [] };
+  for (const fn of untrusted ? [...fns, top] : fns) {
+    const isTop = fn === top;
+    const base = isTop ? 0 : toks[fn.open].pos;
+    const raw = isTop ? code : code.slice(base, toks[fn.close].pos + 1);
+    const found: Found[] = [];
+    if (!isTop) {
+      for (const h of recursiveMerge(toks, fn)) found.push({ ...h, shape: 'recursive-merge' });
+      for (const h of setByPath(toks, raw, base, fn)) found.push({ ...h, shape: 'set-by-path' });
+    }
+    const scope = isTop ? topLevel : scopes.get(fn)!;
+    for (const h of nestedKeyWrites(toks, fn, lines, scope, isTop ? (j) => inFunction[j] === 1 : undefined)) found.push(h);
     if (found.length === 0) continue;
     const keys = new Set<string>();
-    for (const h of found) for (const k of h.key.split(', ')) keys.add(k);
-    if (hasGuard(raw, toks, fn.open, fn.close, keys)) continue;
-    const nullProto = nullProtoNames(toks, fn.open, fn.close);
+    for (const h of found) {
+      for (const k of h.key.split(', ')) {
+        // A key may be an expression (`state.section`, `req.body.k`); a check on any name in it counts.
+        if (h.shape === 'browser-keys' || h.shape === 'request-keys') { for (const part of k.split(/[^\w$]+/)) if (part) keys.add(part); }
+        else keys.add(k);
+      }
+    }
+    if (hasGuard(raw, toks, Math.max(0, fn.open), Math.min(toks.length, fn.close), keys)) continue;
+    const nullProto = isTop ? fileNullProto : nullProtoNames(toks, fn.open, fn.close);
     for (const h of found) {
       const root = h.target.split('.')[0];
       if (nullProto.has(root) || fileNullProto.has(root)) continue;
       const line = lineOf(code, h.pos);
+      if (h.shape === 'recursive-merge' && fn.name) {
+        // Called with untrusted input: each such call is the finding, the write a step.
+        const calls = mergeInputCalls(toks, fn.name, fn, fn.params.indexOf(h.source), scopeAt, lines);
+        for (const call of calls) {
+          if (seen.has(call.line)) continue;
+          seen.add(call.line);
+          hits.push({
+            line: call.line, shape: h.shape, target: h.target, key: h.key, fn: fn.name, inputLine: call.line,
+            writeLine: line, input: call.origin.kind, sourceLine: call.origin.line,
+            steps: traceSteps(call.origin, [{
+              line, note: `\`${fn.name}\` writes each key of the input into \`${h.target}[${h.key}]\` and recurses into it`,
+            }], call.line),
+          });
+        }
+        if (calls.length > 0) continue;
+      }
       if (seen.has(line)) continue;
       seen.add(line);
-      hits.push({ line, shape: h.shape, target: h.target, key: h.key, fn: fn.name });
+      const hit: PrototypePollutionHit = { line, shape: h.shape, target: h.target, key: h.key, fn: fn.name };
+      if (h.shape === 'request-keys' || h.shape === 'browser-keys') {
+        if (h.prop !== undefined) hit.prop = h.prop;
+        if (h.alias) hit.alias = h.alias.name;
+        hit.input = h.origin.kind;
+        hit.sourceLine = h.origin.line;
+        const words = INPUT_WORDS[h.origin.kind];
+        hit.steps = traceSteps(h.origin, h.alias ? [{
+          line: h.alias.line,
+          note: `\`${h.alias.name}\` is \`${h.target}[…]\` with a key from ${words}: \`Object.prototype\` for the key \`__proto__\``,
+        }] : [], line);
+      }
+      hits.push(hit);
     }
   }
   return hits.sort((a, b) => a.line - b.line);
 }
 
+/** `` `slot` is `flags[…]` `` / `` `flags[…]` `` — how the message names the object written through. */
+function writtenThrough(h: PrototypePollutionHit): string {
+  return h.alias ? `\`${h.alias}\` (\`${h.target}[…]\`)` : `\`${h.target}[…]\``;
+}
+
+function keyWriteMessage(h: PrototypePollutionHit, words: string): string {
+  if (h.prop !== undefined) {
+    return `${writtenThrough(h)} is reached with a key from ${words} (${h.key}) and \`${h.prop}\` is written on it: ` +
+      `with \`__proto__\` as the key that object is \`Object.prototype\`, so every object gets \`${h.prop}\`.`;
+  }
+  return `\`${h.target}[…][…]\` is written with keys from ${words} (${h.key}): \`__proto__\` as the first key ` +
+    'writes the second key into `Object.prototype`.';
+}
+
 const MESSAGES: Record<PrototypePollutionHit['shape'], (h: PrototypePollutionHit) => string> = {
   'recursive-merge': (h) =>
-    `Recursive merge${h.fn ? ` \`${h.fn}\`` : ''} copies every key into \`${h.target}\` without rejecting ` +
-    '`__proto__`, `constructor` or `prototype`: a source object with a `__proto__` key (for example from ' +
-    '`JSON.parse`) writes into `Object.prototype`.',
+    h.inputLine !== undefined
+      ? `Recursive merge${h.fn ? ` \`${h.fn}\`` : ''} is called with ${INPUT_WORDS[h.input ?? 'request']} as the object ` +
+        `it copies from, and copies every key into \`${h.target}\` (line ${h.writeLine ?? h.line}) without rejecting ` +
+        '`__proto__`, `constructor` or `prototype`: a `__proto__` key in the input (for example from `JSON.parse`) ' +
+        'writes into `Object.prototype`.'
+      : `Recursive merge${h.fn ? ` \`${h.fn}\`` : ''} copies every key into \`${h.target}\` without rejecting ` +
+        '`__proto__`, `constructor` or `prototype`: a source object with a `__proto__` key (for example from ' +
+        '`JSON.parse`) writes into `Object.prototype`.',
   'set-by-path': (h) =>
     `Set-by-path${h.fn ? ` \`${h.fn}\`` : ''} walks \`${h.target}\` along a key path without rejecting ` +
     '`__proto__`, `constructor` or `prototype`: a path such as `__proto__.isAdmin` writes into `Object.prototype`.',
-  'request-keys': (h) =>
-    `\`${h.target}[…][…]\` is written with keys from the request (${h.key}): \`__proto__\` as the first key ` +
-    'writes the second key into `Object.prototype`.',
+  'request-keys': (h) => keyWriteMessage(h, 'the request'),
+  'browser-keys': (h) => keyWriteMessage(h, 'browser input'),
 };
+
+/** The keys come from the request or browser input, or the merge is called with it. */
+function isUntrustedInput(h: PrototypePollutionHit): boolean {
+  return h.shape === 'request-keys' || h.shape === 'browser-keys' || h.inputLine !== undefined;
+}
 
 export class PrototypePollutionPass implements AnalysisPass<PrototypePollutionResult> {
   readonly name = 'prototype-pollution';
@@ -637,15 +1120,23 @@ export class PrototypePollutionPass implements AnalysisPass<PrototypePollutionRe
         category: this.category,
         rule_id: this.name,
         cwe: 'CWE-1321',
-        severity: h.shape === 'request-keys' ? 'high' : 'medium',
-        level: h.shape === 'request-keys' ? 'error' : 'warning',
+        severity: isUntrustedInput(h) ? 'high' : 'medium',
+        level: isUntrustedInput(h) ? 'error' : 'warning',
         message: MESSAGES[h.shape](h),
         file,
         line: h.line,
         fix:
           'Skip the keys `__proto__`, `constructor` and `prototype` before writing, or write into an object made ' +
           'with `Object.create(null)` or a `Map`.',
-        evidence: { shape: h.shape, target: h.target, key: h.key, ...(h.fn ? { function: h.fn } : {}) },
+        ...(h.sourceLine !== undefined ? { source: { file, line: h.sourceLine } } : {}),
+        ...(h.steps && h.steps.length > 0 ? { steps: h.steps.map((s) => ({ file, line: s.line, note: s.note })) } : {}),
+        evidence: {
+          shape: h.shape, target: h.target, key: h.key,
+          ...(h.fn ? { function: h.fn } : {}),
+          ...(h.prop !== undefined ? { property: h.prop } : {}),
+          ...(h.inputLine !== undefined ? { inputLine: h.inputLine } : {}),
+          ...(h.writeLine !== undefined ? { writeLine: h.writeLine } : {}),
+        },
       });
     }
     return { findings };

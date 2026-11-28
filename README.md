@@ -50,7 +50,7 @@ Measured with the published CLI (`cognium-dev scan <dir> --format json --categor
 
 [cogniumhq/sast-benchmarks](https://github.com/cogniumhq/sast-benchmarks) scores the **default configuration** (all categories) of later versions, so its figures differ: for example OWASP BenchmarkJava on 4.17.0 is 92.7% TPR, 19.7% FPR. Each figure there names its engine version, configuration and run.
 
-**Not the same as the figure on cognium.net.** cognium.net shows 107 of 120 on CWE-Bench-Java. That is **research mode**: the run is given the fixed file and the weakness class for each CVE, so it measures locating a known weakness, not finding one. It is not what this CLI does, and it is not comparable with the 39 of 120 above. How each mode works: [cognium.net/how-it-works](https://cognium.net/how-it-works/).
+**Not the same as the figure on cognium.net.** cognium.net shows 107 of 120 on CWE-Bench-Java. That is **research mode**: the run is given the fixed file and the weakness class for each CVE, so it measures locating a known weakness, not finding one. It is not what this CLI does, and it is not comparable with the 39 of 120 above. How research mode works: [cognium.net/proof](https://cognium.net/proof/#evidence).
 
 Not yet re-measured on 4.12.0:
 

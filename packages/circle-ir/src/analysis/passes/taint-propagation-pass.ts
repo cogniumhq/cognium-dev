@@ -31,6 +31,7 @@ import { javaCanonicalStartsWithAllBare } from '../java-canonical-prefix.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { isPythonWebParamSource } from '../python-web-params.js';
 import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPythonTrailingComment } from '../branch-arms.js';
+import { findDjangoRegexLookups } from '../python-django-regex.js';
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
@@ -879,6 +880,30 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             sanitized: false,
           });
         }
+      }
+    }
+
+    // Supplement: Django regex lookups (`filter(title__regex=q)`,
+    // `Q(**{f'{field}__{op}': value})`) with a pattern from the request. The
+    // sink LanguageSourcesPass synthesises for them has no arguments to match,
+    // so the detector that found it names the request read as well.
+    if (ctx.language === 'python' && typeof ctx.code === 'string') {
+      for (const r of findDjangoRegexLookups(ctx.code)) {
+        const sink = sinks.find(sk => sk.line === r.sinkLine && sk.type === 'redos');
+        const src = sources.find(sc => sc.line === r.sourceLine && sc.type !== 'interprocedural_param');
+        if (!sink || !src || constProp.unreachableLines.has(r.sinkLine)) continue;
+        pushIfNew({
+          source_line: src.line,
+          sink_line: r.sinkLine,
+          source_type: src.type,
+          sink_type: 'redos',
+          path: [
+            { variable: src.variable ?? 'pattern', line: src.line, type: 'source' as const },
+            { variable: src.variable ?? 'pattern', line: r.sinkLine, type: 'sink' as const },
+          ],
+          confidence: (src.confidence ?? 1) * (sink.confidence ?? 1),
+          sanitized: false,
+        });
       }
     }
 
