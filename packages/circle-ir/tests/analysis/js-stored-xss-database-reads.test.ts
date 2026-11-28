@@ -141,6 +141,80 @@ profileRouter.get('/orders', async (req, res) => {
     expect(flows).toEqual(['19->20:db_input', '9->15:db_input']);
   });
 
+  describe('an imported database accessor, a braced auth check and a markup template over several lines', () => {
+    const lib = (form: 'arrow' | 'function'): string => `import sqlite3 from "sqlite3";
+import { open, type Database } from "sqlite";
+let handle: Database;
+export async function initDb() {
+  handle = await open({ filename: "app.db", driver: sqlite3.Database });
+}
+${form === 'arrow' ? 'export const conn = () => handle;' : 'export function conn() {\n  return handle;\n}'}
+`;
+    /** The route: `fields` are the template's two interpolations, `send` the response line. */
+    const route = (opts: { sql?: string; fields?: [string, string]; send?: string; imports?: string } = {}): string => {
+      const [a, b] = opts.fields ?? ['row.display_name', 'row.bio'];
+      return `import express from "express";
+import { conn } from "../lib/store.js";
+${opts.imports ?? ''}
+export const statementRouter = express.Router();
+statementRouter.get('/statement', async (req, res) => {
+  if (!res.locals.account) {
+    return res.status(401).send('Unauthorized');
+  }
+  const member_id = req.query.member_id;
+  const row = await conn().get(\`${opts.sql ?? 'SELECT * FROM members WHERE member_id = ?'}\`, member_id);
+  const page = \`
+    <html>
+      <body>
+        <div class="member">
+          <h2>Hello \${${a}}</h2>
+          <p>\${${b}}</p>
+        </div>
+      </body>
+    </html>\`;
+
+  ${opts.send ?? 'return res.status(200).send(page);'}
+});
+`;
+    };
+    // Lines in `route()`: 10 the conn().get read, 21 the response.
+    const xssOf = async (code: string, form: 'arrow' | 'function' = 'arrow') => {
+      const r = await analyzeProject([
+        { filePath: 'src/lib/store.ts', language: 'typescript', code: lib(form) },
+        { filePath: 'src/routes/statement.ts', language: 'typescript', code },
+      ]);
+      return r.files.find(f => f.file === 'src/routes/statement.ts')!.analysis.taint.flows
+        .filter(f => f.sink_type === 'xss').map(f => `${f.source_line}->${f.sink_line}:${f.source_type}`).sort();
+    };
+
+    it('stored XSS from the conn().get line to the send line, for an arrow or a function accessor', async () => {
+      expect(await xssOf(route())).toEqual(['10->21:db_input']);
+      expect(await xssOf(route(), 'function')).toEqual(['10->21:db_input']);
+    });
+
+    it('one raw field next to an escaped one is still reported', async () => {
+      expect(await xssOf(route({ imports: 'import escapeHtml from "escape-html";', fields: ['escapeHtml(row.display_name)', 'row.bio'] })))
+        .toEqual(['10->21:db_input']);
+    });
+
+    it('a request value in a template over several lines is reflected XSS', async () => {
+      expect(await xssOf(route({ fields: ['member_id', '"-"'] }))).toEqual(['9->21:http_param']);
+    });
+
+    it('no flow: res.json(row), escaped fields, numeric fields, an aggregate-only query', async () => {
+      expect(await xssOf(route({ send: 'return res.status(200).json(row);' }))).toEqual([]);
+      expect(await xssOf(route({ imports: 'import escapeHtml from "escape-html";', fields: ['escapeHtml(row.display_name)', 'escapeHtml(row.bio)'] }))).toEqual([]);
+      expect(await xssOf(route({ fields: ['Number(row.visits)', 'parseInt(row.age, 10)'] }))).toEqual([]);
+      // The request value is only a bound parameter of the query: the count is not it.
+      expect(await xssOf(route({ sql: 'SELECT COUNT(*) AS n FROM members WHERE member_id = ?', fields: ['row.n', '"-"'] }))).toEqual([]);
+    });
+
+    it('a request value concatenated into the SQL text still taints the rows', async () => {
+      const code = route({ sql: "SELECT COUNT(*) AS n FROM members WHERE member_id = '${member_id}'", fields: ['row.n', '"-"'] });
+      expect(await xssOf(code)).toEqual(['9->21:http_param']);
+    });
+  });
+
   describe('negatives', () => {
     it('a JSON response, or text sent without markup or an HTML type', async () => {
       expect(await xss(sqlite("  const rows = await db.all('SELECT title FROM posts');\n  res.json(rows);"))).toEqual([]);

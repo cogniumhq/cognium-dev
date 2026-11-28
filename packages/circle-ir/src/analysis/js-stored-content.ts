@@ -32,7 +32,7 @@
  * input.
  */
 
-import type { CircleIR, MethodInfo, SinkType, TaintFlowInfo, TaintPath, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
+import type { CircleIR, DFGDef, MethodInfo, SinkType, TaintFlowInfo, TaintPath, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { closing, functionSpans, lineOf, lineStarts } from './js-source-text.js';
 
@@ -398,6 +398,74 @@ function remoteResponseCallLines(code: string): Map<number, { callLine: number; 
 /** The step a finding from a remote API response lists for the read of its text. */
 function responseReadNote(name: string): string {
   return name ? `\`${name}\` holds the response text` : 'The response text is read';
+}
+
+/** One string literal, or a template literal without `${…}`: its text. */
+function singleLiteralText(text: string): string | undefined {
+  const t = text.trim();
+  if (/^'(?:[^'\\\n]|\\.)*'$/.test(t) || /^"(?:[^"\\\n]|\\.)*"$/.test(t)) return t.slice(1, -1);
+  if (/^`(?:[^`\\$]|\\.|\$(?!\{))*`$/.test(t)) return t.slice(1, -1);
+  return undefined;
+}
+
+/** The SQL text of a first argument that is one literal, or a `const` bound to one before `before`. */
+function fixedSqlText(firstArg: string, code: string, before: number): string | undefined {
+  const a = firstArg.trim();
+  const lit = singleLiteralText(a);
+  if (lit !== undefined) return lit;
+  if (!new RegExp(`^${IDENT}$`).test(a)) return undefined;
+  const decl = new RegExp(String.raw`(?<![\w$.])const\s+${a.replace(/\$/g, '\\$')}\s*(?::[^=;]+)?=\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|\`(?:[^\`\\$]|\\.|\$(?!\{))*\`)\s*;?\s*$`, 'gm');
+  let text: string | undefined;
+  for (const m of code.slice(0, before).matchAll(decl)) text = m[1]!.slice(1, -1);
+  return text;
+}
+
+/**
+ * DFG def ids of locals bound to the rows of a parameterised SELECT:
+ *
+ *   const row = await conn().get(`SELECT * FROM t WHERE id = ?`, req.query.id);
+ *   const n = db.prepare('SELECT COUNT(*) AS n FROM t WHERE o = ?').get(owner);
+ *
+ * The SQL text is one literal (or a `const` bound to one) with no `${…}`, so
+ * a request value reaches the query only as a bound parameter: the rows are
+ * stored data, not that value, and request taint does not flow into them. A
+ * row read is still a `db_input` source of its own (`findJsDatabaseReadSources`).
+ */
+export function jsParameterisedReadDefIds(defs: readonly DFGDef[], code: string, language: string): Set<number> {
+  const out = new Set<number>();
+  if (language !== 'javascript' && language !== 'typescript') return out;
+  if (!/\bselect\s/i.test(code)) return out;
+  const masked = maskLiterals(code);
+  const starts = lineStarts(code);
+  const bound = new Set<string>();
+  const declRe = new RegExp(String.raw`(?<![\w$.])(?:(?:const|let|var)\s+(${IDENT}|\{[^{}=]*\}|\[[^\[\]=]*\])|(${IDENT}))\s*(?::[^=;]+?)?=(?![=>])`, 'g');
+  for (const m of masked.matchAll(declRe)) {
+    const at = m.index! + m[0].length;
+    const segs = readChain(masked, at);
+    const fixedSelect = (sg: ChainSegment): boolean => {
+      const sql = fixedSqlText(callArgs(code, masked, sg.open, sg.close)[0] ?? '', code, at);
+      return sql !== undefined && isSelectText(sql);
+    };
+    let read = false;
+    for (let k = 1; k < segs.length && !read; k++) {
+      const sg = segs[k]!;
+      if (sg.open < 0) continue;
+      if (sg.name === 'prepare') {
+        const next = segs[k + 1];
+        read = !!next && next.open >= 0 && STATEMENT_READ_METHODS.has(next.name) && fixedSelect(sg);
+        break;
+      }
+      read = SQL_READ_METHODS.has(sg.name) && fixedSelect(sg);
+    }
+    if (!read) continue;
+    const line = lineOf(starts, m.index!);
+    for (const name of boundNames(m[1] ?? m[2]!)) bound.add(`${line}:${name}`);
+  }
+  if (bound.size === 0) return out;
+  for (const def of defs) {
+    if (def.kind === 'local' && bound.has(`${def.line}:${def.variable}`)) out.add(def.id);
+  }
+  return out;
 }
 
 /** Is `s` a database-read or remote-response source found here? */

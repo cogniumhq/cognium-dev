@@ -122,7 +122,7 @@ import { findFlaskAuthzFlows } from './analysis/python-flask-authz.js';
 import {
   dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
 } from './analysis/js-mass-assignment.js';
-import { gateJsStoredContentFlows, gateJsStoredContentPaths } from './analysis/js-stored-content.js';
+import { gateJsStoredContentFlows, gateJsStoredContentPaths, jsParameterisedReadDefIds } from './analysis/js-stored-content.js';
 import { findJsUntypedQueryFlows } from './analysis/js-untyped-query.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
@@ -1324,6 +1324,7 @@ async function analyzeFile(
     ...boundedMakeDefIds(dfg.defs, code, language),
     ...constTableLookupDefIds(dfg.defs, code, language),
     ...honoEnvDefIds(dfg.defs, dfg.uses, code, language),
+    ...jsParameterisedReadDefIds(dfg.defs, code, language),
   ]);
   phaseEnd('buildCodeGraph', tGraph);
   checkDeadline('buildCodeGraph');
@@ -1834,8 +1835,20 @@ async function keepWholeBodyMassAssignmentPaths(
       const callerHops = p.hops.filter(h => h.file === p.source.file);
       const callLine = callerHops.length > 0 ? callerHops[callerHops.length - 1]!.line : p.source.line;
       const tree = await treeOf(p.source.file, lang);
-      const bag = tree ? jsWholeBodyArgument(tree.rootNode, callLine, method.name, index) : null;
-      if (bag && bag.startPosition.row + 1 === p.source.line) kept.push(p);
+      const whole = tree ? jsWholeBodyArgument(tree.rootNode, callLine, method.name, index) : null;
+      if (!whole || whole.bag.startPosition.row + 1 !== p.source.line) continue;
+      // The locals the body passed through on its way to the call (`const record: Account = payload`).
+      const callAt = p.hops.findIndex(h => h.file === p.source.file && h.line === callLine);
+      const callHop = callAt >= 0 ? p.hops[callAt]! : undefined;
+      if (callHop) {
+        const lines = sourceLines.get(p.source.file) ?? [];
+        const have = new Set(p.hops.filter(h => h.file === p.source.file).map(h => h.line));
+        const added = whole.steps
+          .filter(st => !have.has(st.line) && st.line > p.source.line && st.line < callLine)
+          .map(st => ({ file: p.source.file, method: callHop.method, line: st.line, code: (lines[st.line - 1] ?? '').trim(), variable: st.name }));
+        if (added.length > 0) p.hops = [...p.hops.slice(0, callAt), ...added, ...p.hops.slice(callAt)];
+      }
+      kept.push(p);
     }
     return kept;
   } finally {

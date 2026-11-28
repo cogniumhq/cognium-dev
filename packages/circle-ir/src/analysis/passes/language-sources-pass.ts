@@ -30,6 +30,7 @@ import { javaCallArgument, javaCanonicalBaseLacksSeparator } from '../java-canon
 import { findGoStringsReplacerSanitizers } from '../go-strings-replacer.js';
 import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js';
 import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js';
+import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
@@ -4913,8 +4914,14 @@ export function buildJavaScriptTaintedVars(
         continue;
       }
       let rhs = line.slice(matchIndex + assignmentMatch[0].length).trim();
-      const semi = rhs.indexOf(';');
-      if (semi >= 0) rhs = rhs.slice(0, semi).trim();
+      // A template literal that opens here and closes on a later line
+      // (`const html = \`` then `<p>${row.name}</p>` lines): read it whole.
+      const continued = jsTemplateContinuation(lines, i, matchIndex + assignmentMatch[0].length);
+      if (continued !== undefined) rhs = continued.trim();
+      else {
+        const semi = rhs.indexOf(';');
+        if (semi >= 0) rhs = rhs.slice(0, semi).trim();
+      }
       if (isConstTableLookup(rhs, lookupTables)) continue; // #667
       const isDirectSource = JS_TAINTED_PATTERNS.some((p) => p.pattern.test(rhs));
       const isTaintedPropagation =
