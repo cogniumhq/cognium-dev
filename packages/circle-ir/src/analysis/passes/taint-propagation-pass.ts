@@ -3827,9 +3827,20 @@ function detectExpressionScanFlows(
   // unaffected, because the sanitizer call alone does not actually
   // sanitize the original `host` variable.
   const aliasSanitizedFor = new Map<string, Set<string>>();
-  // The same, for the Python handler-parameter aliases below, keyed
-  // `<function>:<alias>` because those aliases are local to one handler.
+  // The same, for the Python per-function aliases below, keyed
+  // `<function start line>:<alias>` because those aliases are local to one
+  // function. `handlerAliasScopes` lists each function that derived an alias.
   const handlerAliasSanitizedFor = new Map<string, Set<string>>();
+  const handlerAliasScopes = new Map<string, Array<{ start: number; end: number }>>();
+  /** `<start>:<alias>` of the innermost function holding `line` that derived `variable`, if any. */
+  const handlerAliasKeyAt = (line: number, variable: string): string | undefined => {
+    let best: { start: number; end: number } | undefined;
+    for (const s of handlerAliasScopes.get(variable) ?? []) {
+      if (line < s.start || line > s.end) continue;
+      if (!best || s.end - s.start < best.end - best.start) best = s;
+    }
+    return best ? `${best.start}:${variable}` : undefined;
+  };
 
   // Python alias expansion (#20): seed the scan with not only direct source
   // variables (e.g. `uid` from `uid = request.form.get(...)`) but also any
@@ -3996,20 +4007,35 @@ function detectExpressionScanFlows(
   // request-bound parameters (FastAPI / webargs / flask-apispec,
   // `python-web-params.ts`) and its assignment sources. Each alias is tagged
   // with its function, so it reaches sinks in that function only.
+  //
+  // Functions are told apart by their start line, not their name: two
+  // class-based views each have a `get`, and one's aliases and sanitisers say
+  // nothing about the other's. Inside a function that derived an alias here,
+  // that function's own sanitiser verdict for the alias decides, not the
+  // file-wide one (which reads only the alias's last assignment in the file).
   if (language === 'python' && typeof code === 'string' && types) {
     const seedSources = realSourcesWithVar.filter(s => s.type !== 'interprocedural_param');
     if (seedSources.length > 0) {
       const codeLines = code.split('\n');
-      const have = new Set(sourcesWithVar.map(s => `${s.in_method ?? ''}:${s.variable}`));
-      const byMethod = new Map<MethodInfo, Array<typeof sourcesWithVar[0]>>();
       const allMethods = types.flatMap(t => t.methods);
-      for (const s of seedSources) {
+      /** The innermost function holding `line`, named `name` when given. */
+      const methodAt = (line: number, name?: string): MethodInfo | undefined => {
         let m: MethodInfo | undefined;
         for (const mm of allMethods) {
-          if (s.line < mm.start_line || s.line > mm.end_line) continue;
-          if (s.in_method && mm.name !== s.in_method) continue;
+          if (line < mm.start_line || line > mm.end_line) continue;
+          if (name && mm.name !== name) continue;
           if (!m || mm.end_line - mm.start_line < m.end_line - m.start_line) m = mm;
         }
+        return m;
+      };
+      const have = new Set<string>();
+      for (const s of sourcesWithVar) {
+        const owner = s.in_method ? methodAt(s.line, s.in_method) : undefined;
+        if (owner) have.add(`${owner.start_line}:${s.variable}`);
+      }
+      const byMethod = new Map<MethodInfo, Array<typeof sourcesWithVar[0]>>();
+      for (const s of seedSources) {
+        const m = methodAt(s.line, s.in_method);
         if (!m) continue;
         byMethod.set(m, [...(byMethod.get(m) ?? []), s]);
       }
@@ -4023,28 +4049,51 @@ function detectExpressionScanFlows(
         const local = new Map<string, number>();
         const shifted = new Map([...seedMap].map(([v, line]) => [v, line - offset] as const));
         for (const [v, line] of buildPythonTaintedVars(body, shifted)) local.set(v, line + offset);
-        for (const [varName, originLine] of local) {
-          if (seedMap.has(varName)) continue;
-          const key = `${m.name}:${varName}`;
-          if (have.has(key)) continue;
-          const anchor = resolvePythonDerivedAnchor(varName, local, seedByVar, codeLines, new Set()) ?? seeds[0];
-          sourcesWithVar.push({ ...anchor, variable: varName, in_method: m.name });
-          have.add(key);
+        const covered = new Map<string, Set<string>>();
+        const copies: Array<{ lhs: string; upstream: string }> = [];
+        // Coverage is read for the seeds too (`leaf_r = basename(request…)`
+        // is a source and sanitised), so a copy of one inherits it.
+        for (const [varName, originLine] of new Map([...seedMap, ...local])) {
+          if (!seedMap.has(varName)) {
+            const key = `${m.start_line}:${varName}`;
+            const scopes = handlerAliasScopes.get(varName);
+            if (scopes) scopes.push({ start: m.start_line, end: m.end_line });
+            else handlerAliasScopes.set(varName, [{ start: m.start_line, end: m.end_line }]);
+            if (!have.has(key)) {
+              const anchor = resolvePythonDerivedAnchor(varName, local, seedByVar, codeLines, new Set()) ?? seeds[0];
+              sourcesWithVar.push({ ...anchor, variable: varName, in_method: m.name });
+              have.add(key);
+            }
+          }
+          const lineText = codeLines[originLine - 1] ?? '';
+          // `leaf = leaf_r`: a pure copy inherits the upstream alias's coverage (#120).
+          const copy = lineText.match(/^\s*([\p{L}\p{N}_]+)\s*=\s*([\p{L}\p{N}_]+)\s*$/u);
+          if (copy && copy[1] === varName) copies.push({ lhs: varName, upstream: copy[2] });
           // Sanitizer on the alias's own assignment (`cmd = "ping " + shlex.quote(host)`),
           // as for the file-wide aliases above (#65 pt2), scoped to this handler.
           if (!sanitizers) continue;
-          const lineText = codeLines[originLine - 1] ?? '';
           const rhs = lineText.slice(lineText.indexOf('=') + 1);
           for (const san of sanitizers) {
             if (san.line !== originLine || !san.method.endsWith('()')) continue;
             // `shlex.quote()` → `quote`
             const sanName = san.method.slice(0, -2).split('.').pop() ?? '';
             if (!sanName || !rhs.includes(`${sanName}(`)) continue;
-            let set = handlerAliasSanitizedFor.get(key);
-            if (!set) { set = new Set<string>(); handlerAliasSanitizedFor.set(key, set); }
+            let set = covered.get(varName);
+            if (!set) { set = new Set<string>(); covered.set(varName, set); }
             for (const t of san.sanitizes) set.add(t);
           }
         }
+        for (let changed = true, guard = 0; changed && guard < copies.length + 2; guard++) {
+          changed = false;
+          for (const { lhs, upstream } of copies) {
+            const up = covered.get(upstream);
+            if (!up || up.size === 0) continue;
+            let down = covered.get(lhs);
+            if (!down) { down = new Set<string>(); covered.set(lhs, down); }
+            for (const t of up) if (!down.has(t)) { down.add(t); changed = true; }
+          }
+        }
+        for (const [varName, set] of covered) handlerAliasSanitizedFor.set(`${m.start_line}:${varName}`, set);
       }
     }
   }
@@ -5023,13 +5072,12 @@ function detectExpressionScanFlows(
           // was created by an assignment that wraps the tainted operand
           // in a sanitizer covering this sink type (e.g.
           // `cmd = "ping " + shlex.quote(host)` → command_injection).
-          if (aliasSanitizedFor.get(source.variable)?.has(sink.type)) {
-            break;
-          }
-          if (
-            source.in_method !== undefined &&
-            handlerAliasSanitizedFor.get(`${source.in_method}:${source.variable}`)?.has(sink.type)
-          ) {
+          // Python: inside a function that derived this alias itself, its own
+          // verdict decides (see the per-function alias block).
+          const handlerKey = handlerAliasScopes.size > 0 ? handlerAliasKeyAt(sink.line, source.variable) : undefined;
+          if (handlerKey !== undefined) {
+            if (handlerAliasSanitizedFor.get(handlerKey)?.has(sink.type)) break;
+          } else if (aliasSanitizedFor.get(source.variable)?.has(sink.type)) {
             break;
           }
 
