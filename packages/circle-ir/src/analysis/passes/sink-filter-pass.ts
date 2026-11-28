@@ -38,6 +38,8 @@ import { LIBRARY_API_SURFACE_TAG } from '../library-api-surface-downgrade.js';
 import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
+import { jsHelperCallCleansHtml } from '../js-html-escape-helper.js';
+import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
 import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
@@ -3362,7 +3364,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // 6a. If a sanitizer is used on this line, suppress the finding.
         // The sanitizer covers its own operand. A source operand that is
         // still outside that call keeps the sink (#641).
-        if (JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
+        // A same-file helper named like one (`escapeHtml`) that does not cover
+        // where its result is written (a DOM-text escape inside `alt="…"`) is
+        // not a sanitizer here: the flow decides.
+        const uncovering = (callsByLine.get(sink.line) ?? []).some(c =>
+          !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
+          && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
+        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
@@ -3393,12 +3401,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // 6c. Validation-guard heuristic: suppress .href / location sinks inside validated blocks.
         // If nearby lines (within 5 lines above) contain a conditional validation pattern
         // (if + includes/startsWith/indexOf/test/match/endsWith), suppress the sink.
+        // A `javascript:` blocklist (`if (u.indexOf('javascript:') !== 0)`) is not
+        // such a validation: leading spaces or a tab in the scheme get past it.
         if (/\.href\s*=|location\s*=/.test(sinkLineText)) {
           const guardPatterns = /\b(?:includes|startsWith|endsWith|indexOf|test|match)\s*\(/;
           const startLine = Math.max(0, sink.line - 6);
           for (let i = startLine; i < sink.line - 1; i++) {
             const line = sourceLines[i] ?? '';
-            if (/\bif\s*\(/.test(line) && guardPatterns.test(line)) {
+            if (/\bif\s*\(/.test(line) && guardPatterns.test(line) && !isJavascriptSchemeBlocklist(line)) {
               return false;
             }
           }

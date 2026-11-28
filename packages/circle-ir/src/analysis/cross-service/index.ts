@@ -269,12 +269,17 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
       }
       matchedCalls = matched.size;
 
+      const reported = new Set<string>();
       for (const hit of tracer.hits) {
         for (const r of matched.get(hit.call) ?? []) {
           const origin = hitOrigin(hit, r.response);
           if (!origin) continue;
           const verdict = sanitised(hit, origin);
           if (verdict.safe) continue;
+          // One path per source and sink line: a template two writes reach is one finding per write place.
+          const key = `${origin.file}:${origin.line}>${hit.sink.file}:${hit.sink.line}`;
+          if (reported.has(key)) continue;
+          reported.add(key);
           taintPaths.push(frontendPath(hit, r, origin, verdict.why, taintPaths.length));
         }
       }

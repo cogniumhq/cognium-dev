@@ -3,9 +3,13 @@
  * covers that place.
  *
  * An escape that replaces `& < >` is enough between tags but not inside a
- * double-quoted attribute, where `"` ends the value. No HTML escape stops a
- * `javascript:` URL in `href`/`src`: only a fixed leading path or scheme
- * does, or an encoding of `:` (`encodeURIComponent`).
+ * double-quoted attribute, where `"` ends the value. Escaping through the DOM
+ * (`d.textContent = s; return d.innerHTML`) is such an escape: serialising a
+ * text node escapes `& < >` and no quote. An unquoted attribute ends at
+ * whitespace, so entity-escaping `< > & " '` does not keep a value in it
+ * either. No HTML escape stops a `javascript:` URL in `href`/`src`: only a
+ * fixed leading path or scheme does, or an encoding of `:`
+ * (`encodeURIComponent`); a fixed path does not stop a `"` breakout.
  */
 import { DYNAMIC } from './paths.js';
 
@@ -162,7 +166,7 @@ export function safeIn(ctx: HtmlContext, esc: Escape | undefined, backendPrefix?
       if (esc.project && !['<', '>', '"', "'"].every(c => esc.chars.has(c))) return false;
       if (ctx.quote === '"' && !esc.chars.has('"')) return false;
       if (ctx.quote === "'" && !esc.chars.has("'")) return false;
-      if (ctx.quote === '' && !(esc.chars.has(' ') && esc.chars.has('>'))) return false;
+      if (ctx.quote === '' && !coversUnquoted(esc.chars)) return false;
       if (URL_ATTRS.has(ctx.name)) {
         return esc.urlSafe || pinsScheme(ctx.valuePrefix) || (ctx.valuePrefix === '' && pinsScheme(backendPrefix));
       }
@@ -171,6 +175,20 @@ export function safeIn(ctx: HtmlContext, esc: Escape | undefined, backendPrefix?
     default:
       return false;
   }
+}
+
+/**
+ * The characters an escape must replace to keep a value inside an unquoted
+ * attribute: the value ends at whitespace or `>` (HTML spec, attribute value
+ * (unquoted) state; the input stream turns CR into LF), so `x onerror=alert(1)`
+ * breaks out of `alt=${v}`; `=` and `` ` `` are the parse-error characters
+ * OWASP lists with them.
+ */
+export const UNQUOTED_BREAKERS: readonly string[] = [' ', '\t', '\n', '\r', '\f', '>', '=', '`'];
+
+/** Whether an escape replacing `chars` keeps a value inside an unquoted attribute. */
+export function coversUnquoted(chars: ReadonlySet<string>): boolean {
+  return UNQUOTED_BREAKERS.every(c => chars.has(c));
 }
 
 /** A short description of `ctx` for a finding's path. */
@@ -196,7 +214,7 @@ export function knownEscape(callee: string): Escape | undefined {
     return { chars: ALL_HTML, urlSafe: false, name };
   }
   if (name === 'encodeURIComponent') {
-    return { chars: new Set(['<', '>', '"', '&', ' ', ':', '/', '?', '#', '=']), urlSafe: true, name };
+    return { chars: new Set(['<', '>', '"', '&', ' ', '\t', '\n', '\r', '\f', '`', ':', '/', '?', '#', '=']), urlSafe: true, name };
   }
   if (name === 'encodeURI') return { chars: new Set(['<', '>', '"', ' ']), urlSafe: false, name };
   return undefined;
@@ -216,8 +234,10 @@ export function escapeFromBody(name: string, body: string): Escape | undefined {
     const pat = m[2];
     if (pat.startsWith('/')) {
       const end = pat.lastIndexOf('/');
-      if (!pat.slice(end + 1).includes('g') && m[1] !== 'All') continue;
+      const flags = pat.slice(end + 1);
+      if (!flags.includes('g') && m[1] !== 'All') continue;
       for (const ch of regexChars(pat.slice(1, end))) chars.add(ch);
+      for (const ch of regexMatches(pat.slice(1, end), flags)) chars.add(ch);
     } else {
       const lit = pat.slice(1, -1).replace(/\\(.)/g, '$1');
       if (lit.length === 1 && m[1] === 'All') chars.add(lit);
@@ -229,11 +249,27 @@ export function escapeFromBody(name: string, body: string): Escape | undefined {
   }
   if (/\bencodeURIComponent\s*\(/.test(body)) {
     // A helper that hands the value to `encodeURIComponent` is that library call.
-    for (const c of ['<', '>', '"', '&', ' ', ':', '/']) chars.add(c);
+    for (const c of ['<', '>', '"', '&', ' ', '\t', '\n', '\r', '\f', '`', '=', ':', '/']) chars.add(c);
     return { chars, urlSafe: true, name };
   }
   if (chars.size === 0) return undefined;
   return { chars, urlSafe: chars.has(':'), name, project: true };
+}
+
+/**
+ * The quote, markup and whitespace characters a regex matches on its own,
+ * tested on the compiled pattern: `/[^\w]/g` and `/\s/g` cover characters no
+ * literal in their source names. `:` and `/` are left to `regexChars`, which
+ * reads them only from a literal in the pattern.
+ */
+function regexMatches(src: string, flags: string): string[] {
+  let re: RegExp;
+  try {
+    re = new RegExp(src, flags.replace(/[gy]/g, ''));
+  } catch {
+    return [];
+  }
+  return [...new Set(['&', '<', '>', '"', "'", ...UNQUOTED_BREAKERS])].filter(c => re.test(c));
 }
 
 /** The HTML-relevant characters a regex source (`[&<>"']`, `&`, `\x3c`) matches. */

@@ -16,6 +16,7 @@ import { getDefaultConfig } from './config-loader.js';
 import { javaReplaceCrLfCoverage } from './java-crlf-strip.js';
 import { jsChainTextAt, jsReplaceChainVerdict } from './js-crlf-strip.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from './constant-propagation/patterns.js';
+import { jsHelperCallCleansHtml } from './js-html-escape-helper.js';
 import {
   resolveIdentifierType,
   resolveCallReturnType,
@@ -4470,11 +4471,22 @@ function findSanitizers(
             && (language === 'javascript' || language === 'typescript' || language === 'tsx')) {
           continue;
         }
+        let removes = pattern.removes;
+        // A same-file helper named like an HTML escape (`escapeHtml`) is credited
+        // for XSS only where what it escapes covers the place its result is
+        // written: a DOM-text escape (`& < >`) inside `alt="…"` is not
+        // (js-html-escape-helper.ts).
+        if (!pattern.class && !call.receiver && removes.includes('xss') && sourceLines
+            && (language === 'javascript' || language === 'typescript' || language === 'tsx')
+            && !jsHelperCallCleansHtml(jsCodeOf(sourceLines), sourceLines, call.method_name, call.location.line, call.location.column)) {
+          removes = removes.filter(r => r !== 'xss');
+          if (removes.length === 0) continue;
+        }
         sanitizers.push({
           type: determineSanitizerType(pattern),
           method: formatSanitizerMethod(call),
           line: call.location.line,
-          sanitizes: pattern.removes,
+          sanitizes: removes,
         });
       }
     }
@@ -4653,6 +4665,15 @@ function isGoNoopBody(
  * `trim` / `toLowerCase` / `toUpperCase` / `toString` / `String()`. Any other
  * body keeps the by-name credit, and so does a name with a non-no-op overload.
  */
+const JS_CODE_OF = new WeakMap<string[], string>();
+
+/** The file text of `sourceLines`, joined once per array. */
+function jsCodeOf(sourceLines: string[]): string {
+  let code = JS_CODE_OF.get(sourceLines);
+  if (code === undefined) JS_CODE_OF.set(sourceLines, code = sourceLines.join('\n'));
+  return code;
+}
+
 function findJsNoopHelpers(types: TypeInfo[], sourceLines: string[]): Set<string> {
   const fromDecl = new Set<string>();
   const otherDecl = new Set<string>();

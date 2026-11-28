@@ -65,8 +65,9 @@ describe('cross-service taint on two-sided fixtures', () => {
   it('Spring REST + JPA → static page: escapes count only where they cover the context', async () => {
     const p = await scan('spring-static');
     expect(paths('spring-static', p)).toEqual([
-      // caption: escapeHtml() covers & < > but not " in alt="...".
-      'src/main/java/com/example/gallery/ItemController.java:36 -> src/main/resources/static/index.html:37',
+      // caption: escapeHtml() covers & < > but not " in alt="...", reported on
+      // the attribute's line in the template helper (the innerHTML write at 37 is a hop).
+      'src/main/java/com/example/gallery/ItemController.java:36 -> src/main/resources/static/index.html:30',
       // website: full escaping does not stop a javascript: URL in href.
       'src/main/java/com/example/gallery/ItemController.java:37 -> src/main/resources/static/index.html:41',
     ]);
@@ -75,14 +76,40 @@ describe('cross-service taint on two-sided fixtures', () => {
     // decided clean by their route. /api/banner (line 53) is a path no backend
     // route serves: data from an unknown remote stays untrusted, so the per-file
     // response-data flow there is kept.
-    expect(xssFlowLines('spring-static', p, 'src/main/resources/static/index.html')).toEqual([37, 41, 53]);
+    expect(xssFlowLines('spring-static', p, 'src/main/resources/static/index.html')).toEqual([30, 41, 53]);
     const page = p.files.find(f => f.file.endsWith('static/index.html'));
     expect(page?.analysis.taint.flows?.find(f => f.sink_line === 53)?.source_type).toBe('http_response');
-    const path = p.taint_paths.find(t => t.sink.line === 37 && t.tags?.includes('cross-service'));
+    const path = p.taint_paths.find(t => t.sink.line === 30 && t.tags?.includes('cross-service'));
     expect(path?.hops.map(h => `${rel('spring-static', h.file).split('/').pop()}:${h.line}`)).toEqual(expect.arrayContaining([
-      'ItemController.java:36', 'ItemController.java:41', 'ItemController.java:45', 'index.html:34', 'index.html:37',
+      'ItemController.java:36', 'ItemController.java:41', 'ItemController.java:45', 'index.html:34', 'index.html:37', 'index.html:30',
     ]));
     expect(path?.source.type).toBe('http_param');
+  });
+
+  it('Spring REST → static page: a DOM text escape covers element content, not a quoted attribute', async () => {
+    const name = 'spring-dom-escape';
+    const p = await scan(name);
+    const controller = 'src/main/java/com/example/records/EntryController.java';
+    const page = 'src/main/resources/static/index.html';
+    expect(paths(name, p)).toEqual([
+      // label (@RequestParam, line 28) in alt="..." in tile() and title="..." in row().
+      `${controller}:28 -> ${page}:26`,
+      `${controller}:28 -> ${page}:35`,
+      // picture ("/media/" + the upload's file name, line 31): the fixed path
+      // stops a javascript: URL but not a `"` breakout of src="...".
+      `${controller}:31 -> ${page}:26`,
+      `${controller}:31 -> ${page}:34`,
+    ]);
+    // <h5>/<span> text (escaped), data-origin (a constant), chip() (an escape that
+    // covers quotes) and the textContent write stay clean; the innerHTML writes
+    // (50-52) are decided by the route.
+    expect(xssFlowLines(name, p, page)).toEqual([26, 34, 35]);
+    const path = p.taint_paths.find(t => t.sink.line === 35 && t.tags?.includes('cross-service'));
+    expect(path?.source).toMatchObject({ line: 28, type: 'http_param' });
+    expect(path?.hops.map(h => `${rel(name, h.file).split('/').pop()}:${h.line}`)).toEqual(expect.arrayContaining([
+      'EntryController.java:28', 'EntryController.java:33', 'EntryController.java:24', 'index.html:46', 'index.html:51', 'index.html:31', 'index.html:35',
+    ]));
+    expect(path?.hops.at(-1)?.variable).toBe('escapeHtml() does not cover quoted title attribute');
   });
 
   it('NestJS → Angular: a handler returning @Query() text reaches bypassSecurityTrustHtml', async () => {

@@ -41,7 +41,14 @@ export interface ClientCall {
 
 type Level = 'resp' | 'body';
 
-type Event = { kind: 'escape'; esc: Escape } | { kind: 'ctx'; ctx: HtmlContext };
+/** Where a value is substituted into markup. */
+interface Place {
+  file: string;
+  line: number;
+  code: string;
+}
+
+type Event = { kind: 'escape'; esc: Escape } | { kind: 'ctx'; ctx: HtmlContext; at?: Place };
 
 interface Label {
   level: Level;
@@ -100,6 +107,23 @@ function enclosingName(n: SyntaxNode): string {
     p = p.parent;
   }
   return '';
+}
+
+function placeOf(unit: ScriptUnit, n: SyntaxNode): Place {
+  const line = lineOf(n, unit.lineOffset);
+  return { file: unit.file, line, code: (unit.lines[line - 1] ?? '').trim() };
+}
+
+/**
+ * What a label's events say, for telling work items apart: the same value can
+ * reach one node escaped for an attribute and escaped for element content.
+ */
+function eventsKey(events: readonly Event[]): string {
+  return events.map(e => {
+    if (e.kind === 'escape') return `e:${e.esc.name}`;
+    const c = e.ctx;
+    return c.kind === 'attr' ? `a:${c.name}:${c.quote}:${c.valuePrefix}` : c.kind === 'raw' ? `r:${c.tag}` : c.kind;
+  }).join('|');
 }
 
 function addStep(label: Label, step: TaintHop): Label {
@@ -366,7 +390,7 @@ export class FrontendTracer {
     let budget = MAX_WORK;
     while (work.length > 0 && budget-- > 0) {
       const w = work.pop() as Work;
-      const key = `${w.unit.file}:${w.unit.lineOffset}:${w.node.id}:${w.label.level}:${w.label.path.join('.')}:${w.label.events.length}:${w.stack.length}`;
+      const key = `${w.unit.file}:${w.unit.lineOffset}:${w.node.id}:${w.label.level}:${w.label.path.join('.')}:${eventsKey(w.label.events)}:${w.stack.length}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const line = lineOf(w.node, w.unit.lineOffset);
@@ -459,14 +483,14 @@ export class FrontendTracer {
         const tpl = parent.parent;
         if (tpl?.type !== 'template_string') return;
         const before = templateTextBefore(tpl, parent);
-        next(tpl, { ...label, events: [...label.events, { kind: 'ctx', ctx: contextAfter(before) }] });
+        next(tpl, { ...label, events: [...label.events, { kind: 'ctx', ctx: contextAfter(before), at: placeOf(unit, parent) }] });
         return;
       }
       case 'binary_expression': {
         const op = parent.childForFieldName('operator')?.text ?? parent.children.find(c => !c.isNamed)?.text ?? '';
         if (op === '+') {
           const before = concatTextBefore(parent, node);
-          const l = before !== '' ? { ...label, events: [...label.events, { kind: 'ctx' as const, ctx: contextAfter(before) }] } : label;
+          const l = before !== '' ? { ...label, events: [...label.events, { kind: 'ctx' as const, ctx: contextAfter(before), at: placeOf(unit, node) }] } : label;
           next(parent, l);
         } else if (op === '||' || op === '??' || op === '&&') {
           next(parent);
@@ -890,13 +914,16 @@ export class FrontendTracer {
     let lines = this.sinkLines.get(call)?.get(unit.file);
     if (!lines) { lines = new Set(); this.sinkLines.get(call)?.set(unit.file, lines); }
     lines.add(line);
-    this.hits.push({
-      call,
-      path: label.path,
-      events: label.events,
-      steps: label.steps,
-      sink: { file: unit.file, line, code: (unit.lines[line - 1] ?? '').trim(), what },
-    });
+    // A value substituted into an attribute (`<img alt="${esc(r.label)}">` in a
+    // `tile(r)` template helper) is reported on that attribute's line: each
+    // attribute is its own sink, wherever the markup is written.
+    const first = label.events.find(e => e.kind === 'ctx');
+    const place = first?.kind === 'ctx' && first.ctx.kind === 'attr' && first.at ? first.at : undefined;
+    const sink = place && (place.file !== unit.file || place.line !== line)
+      ? { ...place, what }
+      : { file: unit.file, line, code: (unit.lines[line - 1] ?? '').trim(), what };
+    if (sink.file === unit.file) lines.add(sink.line);
+    this.hits.push({ call, path: label.path, events: label.events, steps: label.steps, sink });
   }
 }
 

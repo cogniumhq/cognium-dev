@@ -21,8 +21,12 @@
  *
  * A value that passes through a call argument on the way
  * (`DOMPurify.sanitize(data.bio)`, `encodeURI(link)`, `format(link)`) is not
- * followed: the callee decides what comes out. Rendering the value as text
- * (`{link}` as a JSX child) is not a sink.
+ * followed: the callee decides what comes out. The exception is an escape
+ * helper written in the file and substituted into HTML text where what it
+ * escapes does not cover (`alt=${esc(v)}`: an unquoted value ends at a
+ * space; js-html-escape-helper.ts). Rendering the value as text (`{link}` as
+ * a JSX child) is not a sink. `href` is a sink on `<a>` and on the UI-library
+ * components that render one (jsx-link-components.ts).
  *
  * The flows are built here from the syntax tree; each starts at the line that
  * reads the response data and ends at an XSS sink the taint matcher already
@@ -35,6 +39,8 @@
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import type { TaintFlowInfo, TaintFlowStep, TaintSink } from '../types/index.js';
+import { jsxElementRendersAnchor } from '../core/extractors/jsx-link-components.js';
+import { jsHelperCallCleansHtml, jsTextBeforeCall } from './js-html-escape-helper.js';
 
 type Kind = 'axiosResponse' | 'fetchResponse' | 'data';
 
@@ -132,7 +138,9 @@ export function findJsResponseDataFlows(root: SyntaxNode, code: string, sinks: r
 
   const bindings = new Map<string, Binding[]>();
   const axiosClients = new Set<string>(['axios']);
-  const setters = new Map<string, { state: string; scope: SyntaxNode }>();
+  // Several components of one file may each declare `const [value, setValue] = useState(…)`.
+  const setters = new Map<string, Array<{ state: string; scope: SyntaxNode }>>();
+  const lines = code.split('\n');
   const declarators: SyntaxNode[] = [];
   const calls: SyntaxNode[] = [];
   const sinkExprs: SyntaxNode[] = [];
@@ -170,7 +178,9 @@ export function findJsResponseDataFlows(root: SyntaxNode, code: string, sinks: r
       const state = name.namedChild(0);
       const setter = name.namedChild(1);
       if (state?.type === 'identifier' && setter?.type === 'identifier') {
-        setters.set(setter.text, { state: state.text, scope: enclosingScope(d) });
+        const list = setters.get(setter.text) ?? [];
+        list.push({ state: state.text, scope: enclosingScope(d) });
+        setters.set(setter.text, list);
       }
     }
   }
@@ -224,9 +234,17 @@ export function findJsResponseDataFlows(root: SyntaxNode, code: string, sinks: r
     return null;
   };
 
+  /** A call of a same-file escape helper, substituted into HTML text it does not cover. */
+  const helperLeavesHtml = (call: SyntaxNode, name: string): boolean => {
+    const line = call.startPosition.row + 1;
+    const column = call.startPosition.column;
+    return jsTextBeforeCall(lines, line, column).includes('<') && !jsHelperCallCleansHtml(code, lines, name, line, column);
+  };
+
   /**
    * The identifier in `expr` that carries response data, without passing
-   * through a call argument or a nested function; null when none does.
+   * through a call argument (other than `helperLeavesHtml`) or a nested
+   * function; null when none does.
    */
   const carrier = (expr: SyntaxNode): { id: SyntaxNode; b: Binding; read: SyntaxNode } | null => {
     const todo: SyntaxNode[] = [expr];
@@ -234,9 +252,13 @@ export function findJsResponseDataFlows(root: SyntaxNode, code: string, sinks: r
       const n = todo.pop()!;
       if (n.id !== expr.id && FUNCTION_TYPES.has(n.type)) continue;
       if (n.type === 'call_expression' || n.type === 'new_expression') {
-        // The callee chain (`link.trim()`) is followed; the arguments are not.
+        // The callee chain (`link.trim()`) is followed; the arguments are not,
+        // unless a same-file escape helper does not cover the HTML it is written into.
         const f = n.childForFieldName('function') ?? n.childForFieldName('constructor');
         if (f && n.type === 'call_expression') todo.push(f);
+        if (f?.type === 'identifier' && n.type === 'call_expression' && helperLeavesHtml(n, f.text)) {
+          for (const a of n.childForFieldName('arguments')?.namedChildren ?? []) if (a) todo.push(a);
+        }
         continue;
       }
       if (n.type === 'identifier' || n.type === 'shorthand_property_identifier') {
@@ -356,9 +378,9 @@ export function findJsResponseDataFlows(root: SyntaxNode, code: string, sinks: r
     for (const call of calls) {
       const fn = call.childForFieldName('function');
       if (fn?.type !== 'identifier') continue;
-      const s = setters.get(fn.text);
+      const s = (setters.get(fn.text) ?? []).find((x) => isAncestor(x.scope, call));
       const arg = call.childForFieldName('arguments')?.namedChild(0);
-      if (!s || !arg || !isAncestor(s.scope, call)) continue;
+      if (!s || !arg) continue;
       const c = carrier(arg);
       if (!c) continue;
       changed = bind(s.state, {
@@ -405,7 +427,8 @@ function collectSinkExpr(n: SyntaxNode, out: SyntaxNode[]): void {
   if (n.type === 'jsx_attribute') {
     const name = n.namedChild(0)?.text ?? '';
     const element = n.parent?.childForFieldName('name')?.text ?? '';
-    if (!JSX_URL_SINK_ELEMENTS[name]?.has(element)) return;
+    const anchor = name === 'href' && !!n.parent && jsxElementRendersAnchor(n.parent);
+    if (!anchor && !JSX_URL_SINK_ELEMENTS[name]?.has(element)) return;
     for (let i = 0; i < n.namedChildCount; i++) {
       const c = n.namedChild(i);
       if (c?.type === 'jsx_expression' && c.namedChild(0)) out.push(c.namedChild(0)!);

@@ -102,6 +102,19 @@ describe('HTML contexts', () => {
     expect(safeIn(contextAfter('<img alt="'), knownEscape('encodeURIComponent'))).toBe(true);
   });
 
+  it('an unquoted attribute needs whitespace, `=` and `` ` `` escaped, not only `< > & " \'`', () => {
+    const entities = escapeFromBody('encodeEntities', ".replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;')")!;
+    // A negated class is read from the compiled pattern: it covers quotes and whitespace.
+    const encodeAll = escapeFromBody('encodeAll', ".replace(/[^\\w.-]/g, c => '&#' + c.charCodeAt(0) + ';')")!;
+    expect([...encodeAll.chars].sort()).toEqual(expect.arrayContaining(['"', "'", '<', '>', ' ', '\t', '\n', '=', '`']));
+    expect(encodeAll.urlSafe).toBe(false);
+    expect(safeIn(contextAfter('<img src="/p.png" alt='), entities)).toBe(false);
+    expect(safeIn(contextAfter('<img src="/p.png" alt="'), entities)).toBe(true);
+    expect(safeIn(contextAfter('<img src="/p.png" alt='), encodeAll)).toBe(true);
+    expect(safeIn(contextAfter('<img src="/p.png" alt='), knownEscape('encodeURIComponent'))).toBe(true);
+    expect(safeIn(contextAfter('<img src="/p.png" alt='), knownEscape('_.escape'))).toBe(false);
+  });
+
   it('pins a scheme only with a leading path, query, fragment or web scheme', () => {
     expect(pinsScheme('/uploads/')).toBe(true);
     expect(pinsScheme('https://cdn.example.com/')).toBe(true);
