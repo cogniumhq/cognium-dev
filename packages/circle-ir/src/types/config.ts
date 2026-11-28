@@ -157,6 +157,8 @@ export interface SanitizerPattern {
   annotation?: string;
   removes: SinkType[];  // Which sink types this sanitizes
   note?: string;
+  /** Languages the pattern applies to (all when absent), as for sources and sinks. */
+  languages?: SupportedLanguage[];
 }
 
 // =============================================================================
