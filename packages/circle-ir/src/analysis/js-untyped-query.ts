@@ -16,7 +16,7 @@
  * inline or by name, in this file or, through `analyzeProject`, from another
  * file (`router.get('/u', users.list)`). Its first parameter is the request.
  *
- *   1. Opt-in (`includeSpeculative`): `const f = req.query.filter as string`
+ *   1. Opt-in (`includeSpeculative`, tagged `speculative`): `const f = req.query.filter as string`
  *      (or `<string>req.query.filter`, or the cast inline in a call), then the
  *      value is passed to a call or has a method called on it. The flow ends
  *      at that use. With the option, a function whose first parameter is typed
@@ -44,6 +44,7 @@ import type { TaintFlowInfo, TaintSink, TaintSource } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { functionBodies, lineStarts, openParen, trailingIdentifier, withoutReturnType, type FunctionBody } from './js-source-text.js';
 import { expressRegistrations, importsExpress } from './js-express-handlers.js';
+import { SPECULATIVE_TAG } from './python-flask-authz.js';
 
 export const UNTYPED_QUERY_SINK = 'improper_type_validation' as const;
 const CONFIDENCE = 0.6;
@@ -482,11 +483,15 @@ export function findJsUntypedQueryFlows(
   const sinks: TaintSink[] = [];
   const flows: TaintFlowInfo[] = [];
   const seen = new Set<string>();
+  // A read the string-check shape reports is not reported again as a cast.
+  const checked = new Set(hits.filter(h => !h.cast).map(h => h.sourceLine));
   for (const h of hits) {
     const key = `${h.sourceLine}:${h.sinkLine}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key) || (h.cast && checked.has(h.sourceLine))) continue;
     seen.add(key);
     const confidence = h.cast ? CAST_CONFIDENCE : CONFIDENCE;
+    // The opt-in shape carries the tag every speculative rule's findings carry.
+    const tags = h.cast ? { tags: [SPECULATIVE_TAG] } : {};
     sources.push({
       type: 'http_param',
       location: h.what,
@@ -502,6 +507,7 @@ export function findJsUntypedQueryFlows(
         line: h.sinkLine,
         location: `${h.what}; an array or object query value is not a string`,
         confidence,
+        ...tags,
       });
     }
     flows.push({
@@ -515,12 +521,17 @@ export function findJsUntypedQueryFlows(
       ],
       confidence,
       sanitized: false,
+      ...tags,
     });
   }
   return { sources, sinks, flows };
 }
 
-/** Add CWE-1287 results to a file's taint, skipping flows (by source and sink line) it already has. */
+/**
+ * Add CWE-1287 results to a file's taint, skipping flows (by source and sink
+ * line) it already has. A cast flow (opt-in) of a read a string-check flow
+ * now reports is taken out: one read is reported once.
+ */
 export function addUntypedQueryFlows(
   taint: { sources: TaintSource[]; sinks: TaintSink[]; flows?: TaintFlowInfo[] },
   found: { sources: TaintSource[]; sinks: TaintSink[]; flows: TaintFlowInfo[] },
@@ -528,6 +539,17 @@ export function addUntypedQueryFlows(
   const have = new Set((taint.flows ?? []).filter(f => f.sink_type === UNTYPED_QUERY_SINK).map(f => `${f.source_line}:${f.sink_line}`));
   const flows = found.flows.filter(f => !have.has(`${f.source_line}:${f.sink_line}`));
   if (flows.length === 0) return;
+  const isCast = (f: TaintFlowInfo): boolean => f.sink_type === UNTYPED_QUERY_SINK && (f.tags ?? []).includes(SPECULATIVE_TAG);
+  const checked = new Set(flows.filter(f => !isCast(f)).map(f => f.source_line));
+  if (checked.size > 0 && taint.flows) {
+    const dropped = taint.flows.filter(f => isCast(f) && checked.has(f.source_line));
+    if (dropped.length > 0) {
+      taint.flows = taint.flows.filter(f => !dropped.includes(f));
+      const ends = new Set(taint.flows.filter(f => f.sink_type === UNTYPED_QUERY_SINK).map(f => f.sink_line));
+      taint.sinks = taint.sinks.filter(sk => sk.type !== UNTYPED_QUERY_SINK || ends.has(sk.line) || !dropped.some(f => f.sink_line === sk.line));
+      taint.sources = taint.sources.filter(so => !(dropped.some(f => f.source_line === so.line) && so.location.endsWith('cast to string')));
+    }
+  }
   const lines = new Set(flows.flatMap(f => [f.source_line, f.sink_line]));
   for (const s of found.sources) {
     if (!lines.has(s.line)) continue;

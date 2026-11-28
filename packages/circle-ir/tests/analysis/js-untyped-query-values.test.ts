@@ -44,7 +44,9 @@ describe('Express query values used as strings without a type check', () => {
     expect(await speculative(cast)).toEqual(['9->10']);
     expect(await untyped(cast)).toEqual([]);
     const ir = await analyze(cast, 'src/app.ts', 'typescript', { includeSpeculative: true });
-    expect(ir.taint.flows.find(f => f.sink_type === 'improper_type_validation')!.confidence).toBeLessThan(0.6);
+    const castFlow = ir.taint.flows.find(f => f.sink_type === 'improper_type_validation')!;
+    expect(castFlow.confidence).toBeLessThan(0.6);
+    expect(castFlow.tags).toContain('speculative');
     expect(await speculative(app(`app.get('/search', (req: Request, res: Response) => {
   res.json(search(req.query.q as string));
 });`))).toEqual(['9->9']);
@@ -123,6 +125,29 @@ userRouter.get('/greet', userController.greet);
     // Not registered anywhere: the helper shape is not reported.
     expect(await project(false, [['src/controllers/UserController.ts', controller]])).toEqual([]);
     expect(await untyped(code, 'src/controllers/UserController.ts')).toEqual([]);
+  });
+
+  it('a cast read that a string-check helper decides on is reported once, by the helper shape', async () => {
+    const controller = `import { Request, Response } from 'express';
+function isSafe(name: string) { return !name.includes('..'); }
+export class FilesController {
+  file = async (req: Request, res: Response) => {
+    if (!isSafe(req.query.name as string)) return res.status(400).end();
+    res.json({ name: req.query.name });
+  };
+}
+export const filesController = new FilesController();
+`;
+    const routes = "import { Router } from 'express';\nimport { filesController } from './files';\nexport const r = Router();\nr.get('/f', filesController.file);\n";
+    for (const includeSpeculative of [false, true]) {
+      const res = await analyzeProject([
+        { filePath: 'src/files.ts', code: controller, language: 'typescript' },
+        { filePath: 'src/routes.ts', code: routes, language: 'typescript' },
+      ], { includeSpeculative });
+      const ir = res.files.find(f => f.file === 'src/files.ts')!.analysis;
+      expect(ir.taint.flows.filter(f => f.sink_type === 'improper_type_validation').map(f => `${f.source_line}->${f.sink_line}`)).toEqual(['5->2']);
+      expect(ir.taint.sinks.filter(sk => sk.type === 'improper_type_validation').map(sk => sk.line)).toEqual([2]);
+    }
   });
 
   it('registered through router.route(), a wrapper call, a named handler and app.use', async () => {
