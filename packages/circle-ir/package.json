@@ -1,7 +1,7 @@
 {
   "name": "circle-ir",
   "version": "4.24.0",
-  "description": "High-performance Static Application Security Testing (SAST) library for detecting security vulnerabilities through taint analysis",
+  "description": "Core library of the cognium-dev checking engine: deterministic taint analysis (SAST) and quality passes for 8 languages",
   "main": "dist/index.js",
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -66,7 +66,9 @@
     "xss",
     "command-injection",
     "path-traversal",
-    "owasp"
+    "owasp",
+    "cognium",
+    "sarif"
   ],
   "author": {
     "name": "Cognium Labs",
@@ -78,7 +80,7 @@
     "url": "git+https://github.com/cogniumhq/cognium-dev.git",
     "directory": "packages/circle-ir"
   },
-  "homepage": "https://github.com/cogniumhq/cognium-dev/tree/main/packages/circle-ir#readme",
+  "homepage": "https://cognium.dev",
   "bugs": {
     "url": "https://github.com/cogniumhq/cognium-dev/issues"
   },
