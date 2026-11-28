@@ -215,6 +215,24 @@ describe('formatJSON', () => {
     expect(v.source).toEqual({ file: 'main.go', line: 6 });
   });
 
+  test('a taint finding carries the steps its flow lists, in JSON', () => {
+    const v = flowVulnerability({
+      sink_type: 'ssrf', source_line: 16, source_file: 'views.py', sink_line: 5,
+      steps: [
+        { file: 'views.py', line: 17, note: '`data` holds the tainted value' },
+        { file: 'views.py', line: 21, note: 'Passed to `probe_ok`' },
+      ],
+    }, 'checks.py');
+    expect(v.steps).toEqual([
+      { file: 'views.py', line: 17, note: '`data` holds the tainted value' },
+      { file: 'views.py', line: 21, note: 'Passed to `probe_ok`' },
+    ]);
+    const parsed = JSON.parse(formatJSON([makeResult('checks.py', [v])]));
+    expect(parsed.results[0].vulnerabilities[0].steps.map((s: { line: number }) => s.line)).toEqual([17, 21]);
+    // A flow with no steps has no `steps` field.
+    expect(flowVulnerability({ sink_type: 'ssrf', source_line: 4, sink_line: 5 }, 'a.py').steps).toBeUndefined();
+  });
+
   test('a template-engine finding is reported with CWE-1336', () => {
     const v = flowVulnerability({ sink_type: 'template_injection', source_line: 9, sink_line: 10 }, 'main.go');
     expect(v.cwe).toBe('CWE-1336');
