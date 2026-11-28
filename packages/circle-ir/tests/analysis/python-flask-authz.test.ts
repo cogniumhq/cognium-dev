@@ -244,6 +244,154 @@ describe('Flask IDOR', () => {
   });
 });
 
+describe('Flask IDOR: the Flask-Login user model', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  const USERS = [
+    'from flask import Blueprint, abort',                         // 1
+    'from flask_login import LoginManager, UserMixin, current_user, login_required', // 2
+    'from flask_sqlalchemy import SQLAlchemy',                    // 3
+    'from .forms import UserForm',                                // 4
+    'from .auth import admin_required',                           // 5
+    'db = SQLAlchemy()',                                          // 6
+    "bp = Blueprint('users', __name__)",                          // 7
+    'class User(UserMixin, db.Model):',                           // 8
+    '    id = db.Column(db.Integer, primary_key=True)',           // 9
+    '    email = db.Column(db.String(120))',                      // 10
+    "@bp.route('/delete/<int:id>', methods=['POST'])",            // 11
+    '@login_required',                                            // 12
+    'def delete(id):',                                            // 13
+    '    u = User.query.filter_by(id=id).first_or_404()',         // 14
+    '    u.delete()',                                             // 15
+    '    db.session.commit()',                                    // 16
+    "@bp.route('/users/<int:id>/edit', methods=['POST'])",        // 17
+    '@login_required',                                            // 18
+    'def edit(id):',                                              // 19
+    '    user = User.query.get_or_404(id)',                       // 20
+    '    form = UserForm(obj=user)',                              // 21
+    '    if form.validate_on_submit():',                          // 22
+    '        form.populate_obj(user)',                            // 23
+    '        db.session.commit()',                                // 24
+    "@bp.route('/users/<int:id>/close', methods=['POST'])",       // 25
+    '@login_required',                                            // 26
+    'def close(id):',                                             // 27
+    '    u = User.query.get_or_404(id)',                          // 28
+    '    if u.id != current_user.id:',                            // 29
+    '        abort(403)',                                         // 30
+    '    db.session.delete(u)',                                   // 31
+    '    db.session.commit()',                                    // 32
+    "@bp.route('/users/<int:id>/ban', methods=['POST'])",         // 33
+    '@login_required',                                            // 34
+    '@admin_required',                                            // 35
+    'def ban(id):',                                               // 36
+    '    u = User.query.get_or_404(id)',                          // 37
+    '    u.banned = True',                                        // 38
+    '    db.session.commit()',                                    // 39
+  ].join('\n');
+
+  it('deleting or editing another user by path id is reported; an owner check or a role decorator is not', async () => {
+    const r = await analyze(USERS, 'users.py', 'python', { includeSpeculative: true });
+    expect(of(r, 'idor')).toEqual([[13, 15], [19, 23]]);
+    // Off by default.
+    expect(of(await analyze(USERS, 'users.py', 'python'), 'idor')).toEqual([]);
+  });
+
+  it('a denying before_request on the blueprint authorises its routes', async () => {
+    const guarded = USERS.replace(
+      "bp = Blueprint('users', __name__)",
+      "bp = Blueprint('users', __name__)\n@bp.before_request\ndef staff_only():\n    if not current_user.is_staff:\n        abort(403)",
+    );
+    expect(of(await analyze(guarded, 'users.py', 'python', { includeSpeculative: true }), 'idor')).toEqual([]);
+  });
+
+  const MODELS = [
+    'from flask_sqlalchemy import SQLAlchemy',
+    'from sqlalchemy.orm import relationship',
+    'db = SQLAlchemy()',
+    'roles_members = db.Table("roles_members")',
+    'class Account(db.Model):',
+    "    __tablename__ = 'accounts'",
+    '    id = db.Column(db.Integer, primary_key=True)',
+    "    team_id = db.Column(db.Integer, db.ForeignKey('teams.id'))",
+    'class Message(db.Model):',
+    '    id = db.Column(db.Integer, primary_key=True)',
+    '    recipient_id = db.Column(',
+    "        db.Integer, db.ForeignKey('accounts.id'),",
+    '    )',
+    'class Avatar(db.Model):',
+    '    id = db.Column(db.Integer, primary_key=True)',
+    "    person = relationship('Account')",
+    'class Team(db.Model):',
+    "    __tablename__ = 'teams'",
+    '    id = db.Column(db.Integer, primary_key=True)',
+    "    members = relationship('Account', backref='team')",
+    'class Role(db.Model):',
+    '    id = db.Column(db.Integer, primary_key=True)',
+    "    members = relationship('Account', secondary=roles_members)",
+  ].join('\n');
+
+  const LOADER = [
+    'from flask_login import LoginManager',
+    'from .models import Account',
+    'login_manager = LoginManager()',
+    '@login_manager.user_loader',
+    'def load_account(account_id):',
+    '    return Account.query.get(int(account_id))',
+  ].join('\n');
+
+  const deleteRoute = (model: string, at: number) => [
+    `@bp.route('/${model.toLowerCase()}/<int:id>/delete', methods=['POST'])`,
+    '@login_required',
+    `def delete_${model.toLowerCase()}(id):`,                     // at
+    `    rec = ${model}.query.get_or_404(id)`,
+    '    db.session.delete(rec)',                                 // at + 2
+    '    db.session.commit()',
+  ].map((l, i) => (i === 2 ? `${l}  # ${at}` : l));
+
+  it('analyzeProject: the class a user_loader returns, and models with a foreign key or a relationship to it', async () => {
+    const routes = [
+      'from flask import Blueprint',
+      'from flask_login import login_required',
+      'from .models import db, Account, Message, Avatar, Team, Role',
+      "bp = Blueprint('admin', __name__)",
+      ...['Account', 'Message', 'Avatar', 'Team', 'Role'].flatMap((m, k) => deleteRoute(m, 7 + 6 * k)),
+    ].join('\n');
+    const files = [
+      { code: MODELS, filePath: '/app/models.py', language: 'python' as const },
+      { code: LOADER, filePath: '/app/login.py', language: 'python' as const },
+      { code: routes, filePath: '/app/routes.py', language: 'python' as const },
+    ];
+    const project = await analyzeProject(files, { includeSpeculative: true });
+    const r = project.files.find((f) => f.file.endsWith('routes.py'))!.analysis;
+    // Account (the loaded user), Message (foreign key), Avatar (relationship).
+    // Team holds many accounts (the account has the foreign key) and Role is
+    // many-to-many: neither is owned by one user.
+    expect(of(r, 'idor')).toEqual([[7, 9], [13, 15], [19, 21]]);
+    expect(pythonProjectOwnedModels(files)).toEqual(['Account', 'Avatar', 'Message']);
+    // Without the loader, nothing marks Account as the user model.
+    expect(pythonProjectOwnedModels(files.filter((f) => !f.filePath.endsWith('login.py')))).toEqual([]);
+  });
+
+  it('pythonOwnedModels: a UserMixin subclass, its subclass, a loader registered by call, ForeignKey(User.id)', () => {
+    const code = [
+      'class Member(db.Model, flask_login.UserMixin):',
+      '    id = db.Column(db.Integer, primary_key=True)',
+      'class Admin(Member):',
+      '    pass',
+      'class Upload(db.Model):',
+      '    by_id = db.Column(db.Integer, db.ForeignKey(Member.id))',
+      'class Folder(db.Model):',
+      '    name = db.Column(db.String(40))',
+      'def load(uid):',
+      '    return db.session.get(Person, uid)',
+      'lm.user_loader(load)',
+    ].join('\n');
+    expect([...pythonOwnedModels(code)].sort()).toEqual(['Admin', 'Member', 'Person', 'Upload']);
+  });
+});
+
 describe('Flask IDOR: ownership evidence', () => {
   beforeAll(async () => {
     await initAnalyzer();

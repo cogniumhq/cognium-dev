@@ -260,13 +260,19 @@ interface FastApiMarkerNames {
   star: boolean;
 }
 
+/** `Query as Q` → ['Query', 'Q']; `Query` → ['Query', undefined]. */
+function nameAndAlias(part: string): [string, string | undefined] {
+  const words = part.split(/\s/).filter(Boolean);
+  return words.length === 3 && words[1] === 'as' ? [words[0]!, words[2]] : [words[0] ?? '', undefined];
+}
+
 function fastApiMarkerNames(code: string): FastApiMarkerNames {
   const out: FastApiMarkerNames = { local: new Map(), modules: new Set(), star: false };
   const fromRe = /^[ \t]*from[ \t]+(fastapi(?:\.params)?)[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)/gm;
   for (const m of code.matchAll(fromRe)) {
     const list = m[2].replace(/^\(|\)$/g, '');
     for (const part of list.split(',')) {
-      const [name, alias] = part.trim().split(/\s+as\s+/).map(x => x.trim());
+      const [name, alias] = nameAndAlias(part);
       if (!name) continue;
       if (name === '*') { out.star = true; continue; }
       const bound = alias || name;
@@ -277,7 +283,7 @@ function fastApiMarkerNames(code: string): FastApiMarkerNames {
   const importRe = /^[ \t]*import[ \t]+([^\n#]+)/gm;
   for (const m of code.matchAll(importRe)) {
     for (const part of m[1].split(',')) {
-      const [mod, alias] = part.trim().split(/\s+as\s+/).map(x => x.trim());
+      const [mod, alias] = nameAndAlias(part);
       if (mod === 'fastapi' || mod === 'fastapi.params') {
         // `import fastapi.params` binds `fastapi`; with `as x` it binds the submodule.
         out.modules.add(alias || 'fastapi');

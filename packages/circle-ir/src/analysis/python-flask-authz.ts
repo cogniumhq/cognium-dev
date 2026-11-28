@@ -20,8 +20,13 @@
  *     the naming the Flask, Flask-SQLAlchemy and SQLAlchemy documentation
  *     use for a record's owner) — or another function in the project checks
  *     the current user against a record of that model or queries it scoped
- *     to the current user. A model with neither (a category, a tag) holds
- *     shared records, and writing one by id is not an ownership bypass;
+ *     to the current user. The Flask-Login user model (a `UserMixin`
+ *     subclass, or the class a `user_loader` / `request_loader` returns) is
+ *     owned by the user it represents, and so is a model with a foreign key
+ *     or a relationship to it (not a many-to-many one, and not a model the
+ *     user model holds a foreign key to, such as its team). A model with
+ *     none of these (a category, a tag) holds shared records, and writing
+ *     one by id is not an ownership bypass;
  *   - the function shows no authorisation of its own:
  *       - no decorator other than the route and an authentication-only one
  *         (`login_required`, `fresh_login_required`, `jwt_required`,
@@ -470,8 +475,8 @@ function formFieldsByClass(root: SyntaxNode): Map<string, { fields: string[]; fl
 // before any of them is analysed)
 // ---------------------------------------------------------------------------
 
-/** A Python block: the header line and the lines indented under it. */
-interface Block { header: string; lines: string[] }
+/** A Python block: the header line, its index, and the lines indented under it. */
+interface Block { header: string; start: number; lines: string[] }
 
 /** `class …:` / `def …:` blocks of a module, by indentation; nested blocks are listed too. */
 function blocks(code: string, keyword: 'class' | 'def'): Block[] {
@@ -489,42 +494,141 @@ function blocks(code: string, keyword: 'class' | 'def'): Block[] {
       if (l.length - l.trimStart().length <= indent) break;
       body.push(l);
     }
-    out.push({ header: lines[i]!, lines: body });
+    out.push({ header: lines[i]!, start: i, lines: body });
   }
+  return out;
+}
+
+/** Physical lines joined into statements: a line with an open bracket continues on the next. */
+function statements(lines: readonly string[]): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let depth = 0;
+  for (const l of lines) {
+    cur = cur ? `${cur} ${l.trim()}` : l;
+    let quote = '';
+    for (let k = 0; k < l.length; k++) {
+      const ch = l[k]!;
+      if (quote) {
+        if (ch === '\\') k++;
+        else if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '#') break;
+      else if (ch === '(' || ch === '[' || ch === '{') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    }
+    if (depth === 0) { out.push(cur); cur = ''; }
+  }
+  if (cur) out.push(cur);
   return out;
 }
 
 /** Column / relationship constructors of SQLAlchemy, Flask-SQLAlchemy, SQLModel and peewee. */
 const COLUMN_CALL = /^\s*([A-Za-z_]\w*)\s*(?::[^=]*)?=\s*(?:[\w.]+\.)?(?:Column|mapped_column|relationship|ForeignKey|ForeignKeyField|ReferenceField|Field)\s*\(/;
 
-/**
- * Models one module gives ownership evidence for (see the module comment):
- * a class with an owner column, or a record of the model checked against the
- * current user — compared with it (`if note.user_id != current_user.id`) or
- * read by a query that names the current user (`Note.query.filter_by(id=id,
- * user_id=current_user.id)`, `Note.query.filter_by(owner=current_user)`).
- */
-export function pythonOwnedModels(code: string): Set<string> {
-  const out = new Set<string>();
-  if (/\bclass\b/.test(code) && /_id\b|\b(?:user|owner|author|creator|created_by)\s*[:=]/.test(code)) {
-    for (const b of blocks(code, 'class')) {
-      const name = /class\s+([A-Za-z_]\w*)/.exec(b.header)?.[1];
-      if (!name) continue;
-      const own = b.lines.some((l) => {
-        const m = COLUMN_CALL.exec(l);
-        return !!m && OWNER_COLUMN.test(m[1]!);
-      });
-      if (own) out.add(name);
+/** A foreign key or relationship one model declares to another class or table. */
+interface ModelRef { model: string; kind: 'fk' | 'relationship'; toClass?: string; toTable?: string }
+
+/** What one module says about ownership; `resolveOwnership` combines the modules of a project. */
+interface OwnershipFacts {
+  /** Models with direct evidence: an owner column, or a check against the current user. */
+  owned: Set<string>;
+  /** Class → the last names of its bases. */
+  bases: Map<string, string[]>;
+  /** Classes a Flask-Login `user_loader` / `request_loader` returns. */
+  loaderModels: Set<string>;
+  /** Class → its `__tablename__`. */
+  tables: Map<string, string>;
+  refs: ModelRef[];
+}
+
+/** The table Flask-SQLAlchemy names a model by default: `UserAccount` → `user_account`. */
+function defaultTableName(cls: string): string {
+  return cls.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').toLowerCase();
+}
+
+/** `'auth.users.id'` → `users`: the table of a dotted `table.column` reference. */
+function tableOfColumnRef(ref: string): string | undefined {
+  const parts = ref.split('.');
+  return parts.length >= 2 ? parts[parts.length - 2] : undefined;
+}
+
+/** Foreign keys and relationships in one statement of a class body. */
+function modelRefs(model: string, stmt: string): ModelRef[] {
+  const out: ModelRef[] = [];
+  for (const m of stmt.matchAll(/\bForeignKey\s*\(\s*['"]([\w.]+)['"]/g)) {
+    const t = tableOfColumnRef(m[1]!);
+    if (t) out.push({ model, kind: 'fk', toTable: t });
+  }
+  for (const m of stmt.matchAll(/\bforeign_key\s*=\s*['"]([\w.]+)['"]/g)) {
+    const t = tableOfColumnRef(m[1]!);
+    if (t) out.push({ model, kind: 'fk', toTable: t });
+  }
+  // `ForeignKey(User.id)`, Django's `ForeignKey(User, …)`, peewee's `ForeignKeyField(User)`.
+  for (const m of stmt.matchAll(/\bForeignKey(?:Field)?\s*\(\s*['"]?([A-Z]\w*)\b/g)) {
+    out.push({ model, kind: 'fk', toClass: m[1]! });
+  }
+  // A many-to-many relationship (`secondary=`) is shared by many users, not owned by one.
+  if (!/\bsecondary\s*=/.test(stmt)) {
+    for (const m of stmt.matchAll(/\brelationship\s*\(\s*['"]?([A-Z]\w*)\b/g)) {
+      out.push({ model, kind: 'relationship', toClass: m[1]! });
     }
   }
-  if (!CURRENT_USER.test(code)) return out;
+  return out;
+}
+
+/** The model classes a function body reads or builds: `User.query.get(…)`, `db.session.get(User, …)`, `User.get(…)`. */
+function modelsReadIn(lines: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const l of lines) {
+    const m = loadedModel(l)
+      ?? /\b([A-Z]\w*)\s*\.\s*(?:get|get_by_id|get_or_none|find_by_id|objects)\b/.exec(l)?.[1]
+      ?? /\breturn\s+([A-Z]\w*)\s*\(/.exec(l)?.[1];
+    if (m) out.push(m);
+  }
+  return out;
+}
+
+function ownershipFacts(code: string): OwnershipFacts {
+  const facts: OwnershipFacts = { owned: new Set(), bases: new Map(), loaderModels: new Set(), tables: new Map(), refs: [] };
+  if (/\bclass\b/.test(code)) {
+    for (const b of blocks(code, 'class')) {
+      const head = /class\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?/.exec(b.header);
+      const name = head?.[1];
+      if (!name) continue;
+      facts.bases.set(name, (head[2] ?? '').split(',').map((x) => x.trim().split('.').pop()!.trim()).filter(Boolean));
+      for (const stmt of statements(b.lines)) {
+        const table = /^\s*__tablename__\s*=\s*['"](\w+)['"]/.exec(stmt);
+        if (table) facts.tables.set(name, table[1]!);
+        const col = COLUMN_CALL.exec(stmt);
+        if (col && OWNER_COLUMN.test(col[1]!)) facts.owned.add(name);
+        facts.refs.push(...modelRefs(name, stmt));
+      }
+    }
+  }
+  // Flask-Login's loaders return the user model: `@login_manager.user_loader`,
+  // or `login_manager.user_loader(load_user)`.
+  if (/\.(?:user_loader|request_loader)\b/.test(code)) {
+    const lines = code.split('\n');
+    const byCall = new Set([...code.matchAll(/\.(?:user_loader|request_loader)\s*\(\s*([A-Za-z_]\w*)\s*\)/g)].map((m) => m[1]!));
+    for (const b of blocks(code, 'def')) {
+      let decorated = false;
+      for (let i = b.start - 1; i >= 0 && /^\s*@/.test(lines[i]!); i--) {
+        if (/\.(?:user_loader|request_loader)\b/.test(lines[i]!)) decorated = true;
+      }
+      const fnName = /def\s+([A-Za-z_]\w*)/.exec(b.header)?.[1] ?? '';
+      if (!decorated && !byCall.has(fnName)) continue;
+      for (const m of modelsReadIn(b.lines)) facts.loaderModels.add(m);
+    }
+  }
+  if (!CURRENT_USER.test(code)) return facts;
   for (const b of blocks(code, 'def')) {
     const vars = new Map<string, string>();
     for (const l of b.lines) {
       const model = loadedModel(l);
       if (!model) continue;
       // A query that names the current user reads only that user's records.
-      if (CURRENT_USER.test(l)) out.add(model);
+      if (CURRENT_USER.test(l)) facts.owned.add(model);
       const a = /^\s*([A-Za-z_]\w*)\s*=/.exec(l);
       if (a) vars.set(a[1]!, model);
     }
@@ -534,24 +638,83 @@ export function pythonOwnedModels(code: string): Set<string> {
         `${attr}\\s*(?:!=|==|\\bis\\s+not\\b|\\bis\\b)\\s*(?:${CURRENT_USER.source})` +
         `|(?:${CURRENT_USER.source})[\\w.()]*\\s*(?:!=|==|\\bis\\s+not\\b|\\bis\\b)\\s*${attr}`,
       );
-      if (b.lines.some((l) => cmp.test(l))) out.add(model);
+      if (b.lines.some((l) => cmp.test(l))) facts.owned.add(model);
     }
   }
-  return out;
+  return facts;
+}
+
+/**
+ * The owned models of a set of modules. Besides each module's direct
+ * evidence:
+ *   - the Flask-Login user model — a `UserMixin` subclass (also through a
+ *     subclass of one), or a class a `user_loader` / `request_loader`
+ *     returns. Its record belongs to the user it represents, so its owner
+ *     check is `record.id == current_user.id`;
+ *   - a model with a foreign key to the user model (by table, `'user.id'`,
+ *     or by class, `ForeignKey(User.id)`), which belongs to the user it
+ *     names;
+ *   - a model with a relationship to the user model, unless it is
+ *     many-to-many (`secondary=`) or the user model holds the foreign key to
+ *     it: then the model is the parent of many users (a company, a team), not
+ *     owned by one.
+ */
+function resolveOwnership(all: readonly OwnershipFacts[]): Set<string> {
+  const owned = new Set<string>();
+  const bases = new Map<string, string[]>();
+  const tables = new Map<string, string>();
+  const refs: ModelRef[] = [];
+  const users = new Set<string>();
+  for (const f of all) {
+    for (const m of f.owned) owned.add(m);
+    for (const [c, b] of f.bases) bases.set(c, b);
+    for (const [c, t] of f.tables) tables.set(c, t);
+    for (const m of f.loaderModels) users.add(m);
+    refs.push(...f.refs);
+  }
+  for (const [c, b] of bases) if (b.some((x) => x.endsWith('UserMixin'))) users.add(c);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [c, b] of bases) {
+      if (!users.has(c) && b.some((x) => users.has(x))) { users.add(c); changed = true; }
+    }
+  }
+  if (users.size === 0) return owned;
+  const tableOf = (c: string): string => tables.get(c) ?? defaultTableName(c);
+  const userTables = new Set([...users].map(tableOf));
+  const toUser = (r: ModelRef): boolean =>
+    (r.toClass !== undefined && users.has(r.toClass)) || (r.toTable !== undefined && userTables.has(r.toTable));
+  const parentOfUsers = (m: string): boolean =>
+    refs.some((r) => r.kind === 'fk' && users.has(r.model) && (r.toClass === m || r.toTable === tableOf(m)));
+  for (const u of users) owned.add(u);
+  for (const r of refs) {
+    if (!toUser(r)) continue;
+    if (r.kind === 'fk' || (!users.has(r.model) && !parentOfUsers(r.model))) owned.add(r.model);
+  }
+  return owned;
+}
+
+/**
+ * Models one module gives ownership evidence for (see the module comment and
+ * `resolveOwnership`): a class with an owner column, the Flask-Login user
+ * model and models that point to it, or a record of the model checked
+ * against the current user — compared with it (`if note.user_id !=
+ * current_user.id`) or read by a query that names the current user
+ * (`Note.query.filter_by(id=id, user_id=current_user.id)`).
+ */
+export function pythonOwnedModels(code: string): Set<string> {
+  return resolveOwnership([ownershipFacts(code)]);
 }
 
 /**
  * Ownership evidence across a project's Python files, for
  * `AnalyzerOptions.pythonOwnedModels`: the models a record of which is owned
- * by a user, by any module's declaration or checks.
+ * by a user, by any module's declaration or checks. The user model, its
+ * loader and the models that point to it may each be in another module.
  */
 export function pythonProjectOwnedModels(
   files: ReadonlyArray<{ code: string; language: string }>,
 ): string[] {
-  const out = new Set<string>();
-  for (const f of files) {
-    if (f.language !== 'python') continue;
-    for (const m of pythonOwnedModels(f.code)) out.add(m);
-  }
-  return [...out].sort();
+  const facts = files.filter((f) => f.language === 'python').map((f) => ownershipFacts(f.code));
+  return [...resolveOwnership(facts)].sort();
 }
