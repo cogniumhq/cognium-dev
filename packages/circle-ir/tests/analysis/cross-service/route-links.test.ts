@@ -295,7 +295,7 @@ describe('the response is followed through the page\'s own functions', () => {
     expect(crossService(p)).toEqual(['server/app.js:5 -> static/index.html:5', 'server/app.js:5 -> static/index.html:9']);
   });
 
-  it('callers two modules away from the call are found, one round each', async () => {
+  it('callers three modules away from the call are found, a round each', async () => {
     const p = await runProject({
       'server/app.js': server,
       'web/api.js': lines(
