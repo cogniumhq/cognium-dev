@@ -3554,6 +3554,10 @@ function matchesSinkPattern(
       // extend ClassLoader): the receiver-name heuristic below must not turn
       // it into the sink class. Unresolved types still use the heuristic.
       return false;
+    } else if (jsAccessorReceiver(call.receiver, language) !== undefined
+      && receiverMightBeClass(jsAccessorReceiver(call.receiver, language)!, pattern.class)) {
+      // JS/TS: `db().exec(sql)` / `getPool().query(sql)` — a zero-argument
+      // accessor returns the handle its name says (`db`, `pool`, `connection`).
     } else if (call.receiver && !receiverMightBeClass(call.receiver, pattern.class)) {
       // Heuristic match failed; fall back to TypeHierarchyResolver if available
       if (typeHierarchy && typeHierarchy.couldBeType(call.receiver, pattern.class)) {
@@ -3636,10 +3640,28 @@ function matchesSinkPattern(
     if (isKnownSafeReceiverForMethod(call.receiver, call.method_name, pattern.type)) {
       return false;
     }
+    // `getDb().exec(sql)` is the handle's method, like `db.exec(sql)`.
+    const accessor = jsAccessorReceiver(call.receiver, language);
+    if (accessor !== undefined && isKnownSafeReceiverForMethod(accessor, call.method_name, pattern.type)) {
+      return false;
+    }
   }
 
   // If no class specified, match any receiver (or no receiver)
   return true;
+}
+
+/**
+ * JS/TS: the handle name a zero-argument accessor call receiver stands for:
+ * `db()` → `db`, `getPool()` → `pool`, `getConnection()` → `connection`.
+ * Undefined for any other receiver or language.
+ */
+function jsAccessorReceiver(receiver: string | null | undefined, language: SupportedLanguage | undefined): string | undefined {
+  if (!receiver || (language !== 'javascript' && language !== 'typescript' && language !== 'tsx')) return undefined;
+  if (!receiver.endsWith('()')) return undefined;
+  const name = receiver.slice(0, -2);
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return undefined;
+  return /^get[A-Z]/.test(name) ? name.charAt(3).toLowerCase() + name.slice(4) : name;
 }
 
 /**
