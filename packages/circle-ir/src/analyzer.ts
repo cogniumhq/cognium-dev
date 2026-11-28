@@ -230,6 +230,7 @@ import { honoEnvDefIds } from './analysis/hono-env.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
 import { makeCommentOnlyLineTest } from './analysis/comment-lines.js';
+import { analyzeCrossService, applySuperseded } from './analysis/cross-service/index.js';
 
 export interface AnalyzerOptions {
   /**
@@ -2274,6 +2275,22 @@ export async function analyzeProject(
 
   // 2.3.5 (#1187) — JS/TS test-only sources must not taint production sinks.
   crossFileResult.taintPaths = dropJsTestToProductionTaintPaths(crossFileResult.taintPaths);
+
+  // 2.3.6 — HTTP routes between a backend and a front end in this project:
+  //   request data a route returns, or stores and later returns, followed into
+  //   the front end's HTML sinks and into Thymeleaf templates. A per-file flow
+  //   whose source is the response of a call to a project route is decided by
+  //   that route instead (cross-service/index.ts).
+  if (!(options.disabledPasses ?? []).includes('cross-service-taint')) {
+    // Only files the per-file phase analysed, so its size and time ceilings hold here too.
+    const analysed = new Set(fileAnalyses.map(f => f.file));
+    const crossService = await analyzeCrossService({ files: files.filter(f => analysed.has(f.filePath)), analyses: fileAnalyses });
+    crossFileResult.taintPaths = applySuperseded(fileAnalyses, crossFileResult.taintPaths, crossService.superseded);
+    crossFileResult.taintPaths.push(...crossService.taintPaths);
+    if (crossService.stats.matchedCalls > 0 || crossService.taintPaths.length > 0) {
+      logger.debug('analyzeProject: cross-service routes', { ...crossService.stats });
+    }
+  }
 
   // 2.4 (#684) — per-file flows on sink files for cross-file paths (gate parity).
   // 2.3.6 — a database read or a remote API response reaches only the sinks

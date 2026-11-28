@@ -1,0 +1,134 @@
+/**
+ * Two-sided repos (a backend and a front end, or a backend and its
+ * templates): taint follows the HTTP route between them, and only to sinks
+ * the escapes on the way do not cover.
+ */
+import { describe, it, expect, beforeAll } from 'vitest';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { initAnalyzer, analyzeProject } from '../../../src/analyzer.js';
+import type { ProjectAnalysis, SupportedLanguage } from '../../../src/types/index.js';
+
+const here = fileURLToPath(new URL('.', import.meta.url));
+const root = join(here, '..', '..', 'fixtures', 'cross-service');
+
+const LANG: Record<string, SupportedLanguage> = {
+  '.java': 'java', '.ts': 'typescript', '.tsx': 'typescript', '.js': 'javascript', '.jsx': 'javascript',
+  '.go': 'go', '.py': 'python', '.html': 'html',
+};
+
+function load(name: string): Array<{ code: string; filePath: string; language: SupportedLanguage }> {
+  const out: Array<{ code: string; filePath: string; language: SupportedLanguage }> = [];
+  const walk = (d: string): void => {
+    for (const n of readdirSync(d).sort()) {
+      const p = join(d, n);
+      if (statSync(p).isDirectory()) { walk(p); continue; }
+      const ext = n.slice(n.lastIndexOf('.'));
+      if (LANG[ext]) out.push({ code: readFileSync(p, 'utf8'), filePath: p, language: LANG[ext] });
+    }
+  };
+  walk(join(root, name));
+  return out;
+}
+
+const rel = (name: string, f: string): string => relative(join(root, name), f);
+
+/** `source file:line -> sink file:line` of the cross-service paths. */
+function paths(name: string, p: ProjectAnalysis): string[] {
+  return p.taint_paths
+    .filter(t => t.tags?.includes('cross-service'))
+    .map(t => `${rel(name, t.source.file)}:${t.source.line} -> ${rel(name, t.sink.file)}:${t.sink.line}`)
+    .sort();
+}
+
+/** `file:line` of every XSS taint flow reported in a file (per-file or mirrored). */
+function xssFlowLines(name: string, p: ProjectAnalysis, file: string): number[] {
+  const fa = p.files.find(f => rel(name, f.file) === file);
+  return [...new Set((fa?.analysis.taint.flows ?? []).filter(f => f.sink_type === 'xss').map(f => f.sink_line))].sort((a, b) => a - b);
+}
+
+const cache = new Map<string, ProjectAnalysis>();
+async function scan(name: string): Promise<ProjectAnalysis> {
+  const hit = cache.get(name);
+  if (hit) return hit;
+  const p = await analyzeProject(load(name));
+  cache.set(name, p);
+  return p;
+}
+
+describe('cross-service taint on two-sided fixtures', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  it('Spring REST + JPA → static page: escapes count only where they cover the context', async () => {
+    const p = await scan('spring-static');
+    expect(paths('spring-static', p)).toEqual([
+      // caption: escapeHtml() covers & < > but not " in alt="...".
+      'src/main/java/com/example/gallery/ItemController.java:36 -> src/main/resources/static/index.html:37',
+      // website: full escaping does not stop a javascript: URL in href.
+      'src/main/java/com/example/gallery/ItemController.java:37 -> src/main/resources/static/index.html:41',
+    ]);
+    // titles (text context, escaped), owner (set to a constant), image URL (fixed
+    // "/uploads/" prefix, quotes escaped), the constant /info route and the
+    // unrouted /api/banner stay clean.
+    expect(xssFlowLines('spring-static', p, 'src/main/resources/static/index.html')).toEqual([37, 41]);
+    const path = p.taint_paths.find(t => t.sink.line === 37 && t.tags?.includes('cross-service'));
+    expect(path?.hops.map(h => `${rel('spring-static', h.file).split('/').pop()}:${h.line}`)).toEqual(expect.arrayContaining([
+      'ItemController.java:36', 'ItemController.java:41', 'ItemController.java:45', 'index.html:34', 'index.html:37',
+    ]));
+    expect(path?.source.type).toBe('http_param');
+  });
+
+  it('NestJS → Angular: a handler returning @Query() text reaches bypassSecurityTrustHtml', async () => {
+    const p = await scan('nest-angular');
+    expect(paths('nest-angular', p)).toEqual([
+      'backend/src/auth/auth.controller.ts:6 -> frontend/src/app/auth/invite.component.ts:30',
+    ]);
+    // The constant /terms route and the numeric /invite/count route decide their
+    // calls' responses: the per-file flows from the subscribe callbacks go.
+    // The unrouted /auth/banner call keeps its per-file flow.
+    expect(xssFlowLines('nest-angular', p, 'frontend/src/app/auth/invite.component.ts')).toEqual([30, 39]);
+    const component = p.files.find(f => f.file.endsWith('invite.component.ts'));
+    const at30 = component?.analysis.taint.flows?.find(f => f.sink_line === 30);
+    expect(at30?.source_file).toMatch(/auth\.controller\.ts$/);
+  });
+
+  it('gorilla/mux + Mongo → React: a decoded, inserted struct reaches dangerouslySetInnerHTML', async () => {
+    const p = await scan('mux-react');
+    expect(paths('mux-react', p)).toEqual(['backend/main.go:37 -> frontend/src/Pages.jsx:22']);
+    // notice (constant route), views (an int field), drafts (no route) stay clean.
+    expect(xssFlowLines('mux-react', p, 'frontend/src/Pages.jsx')).toEqual([22]);
+  });
+
+  it('Spring MVC + Thymeleaf: th:utext and [(...)] of a saved, request-bound entity', async () => {
+    const p = await scan('thymeleaf');
+    expect(paths('thymeleaf', p)).toEqual([
+      'src/main/java/com/example/shop/ProductController.java:40 -> src/main/resources/templates/fragments/card.html:6',
+      'src/main/java/com/example/shop/ProductController.java:40 -> src/main/resources/templates/products/list.html:11',
+      'src/main/java/com/example/shop/ProductController.java:40 -> src/main/resources/templates/products/show.html:8',
+    ]);
+    // th:text, [[...]], a field without a setter (sku) and an entity only a
+    // seeder writes (announcement) stay clean.
+    expect(xssFlowLines('thymeleaf', p, 'src/main/resources/templates/products/list.html')).toEqual([11]);
+    expect(xssFlowLines('thymeleaf', p, 'src/main/resources/templates/fragments/footer.html')).toEqual([]);
+  });
+
+  it('Express router mounted under /api → fetch', async () => {
+    const p = await scan('express-fetch');
+    expect(paths('express-fetch', p)).toEqual(['server/routes/greet.js:6 -> public/app.js:7']);
+    expect(xssFlowLines('express-fetch', p, 'public/app.js')).toEqual([7]);
+  });
+
+  it('Flask → fetch', async () => {
+    const p = await scan('flask-fetch');
+    expect(paths('flask-fetch', p)).toEqual(['app.py:8 -> static/profile.js:4']);
+    expect(xssFlowLines('flask-fetch', p, 'static/profile.js')).toEqual([4]);
+  });
+
+  it('can be turned off', async () => {
+    const p = await analyzeProject(load('flask-fetch'), { disabledPasses: ['cross-service-taint'] });
+    expect(paths('flask-fetch', p)).toEqual([]);
+  });
+});
