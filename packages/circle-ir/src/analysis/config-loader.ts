@@ -532,6 +532,11 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   { property: 'search', object: 'location', type: 'http_param', severity: 'high', property_tainted: true },
   { property: 'href', object: 'location', type: 'http_path', severity: 'high', property_tainted: true },
   { property: 'pathname', object: 'location', type: 'http_path', severity: 'medium', property_tainted: true },
+  // The page URL read whole: `document.URL`, `document.documentURI` and
+  // `location.toString()` (the same string as `location.href`).
+  { property: 'URL', object: 'document', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
+  { property: 'documentURI', object: 'document', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
+  { property: 'toString', object: 'location', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
   { property: 'data', object: 'event', type: 'dom_input', severity: 'high', property_tainted: true },
   { property: 'data', object: 'e', type: 'dom_input', severity: 'high', property_tainted: true },
   { property: 'data', object: 'msg', type: 'dom_input', severity: 'high', property_tainted: true },

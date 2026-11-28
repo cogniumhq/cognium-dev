@@ -157,6 +157,88 @@ describe('Vue SFC template HTML sinks', () => {
     });
   });
 
+  describe('flows from a `<script setup>` computed() getter', () => {
+    it('location.href split on `?`, indexed, ternary, URLSearchParams.get(): href line → template line', async () => {
+      const code = [
+        '<script setup>',
+        "import { computed } from 'vue'",
+        '',
+        'const folderPath = computed(() => {',
+        "  const parts = window.location.href.split('?')",
+        "  const qs = parts.length > 1 ? parts[1] : ''",
+        "  return new URLSearchParams(qs).get('name') || 'UNKNOWN'",
+        '})',
+        '</script>',
+        '',
+        '<template>',
+        '  <div v-html="folderPath" />',
+        '</template>',
+      ].join('\n');
+      const r = await analyze(code, 'Folder.vue', 'vue');
+      expect(xssFlows(r)).toEqual([[5, 12]]);
+      // The URL parser is not an external escape of the value.
+      expect((r.taint.flows ?? []).filter((f) => f.sink_type !== 'xss')).toEqual([]);
+    });
+
+    it('document.URL, location.toString() in a `get()` and a `function` getter', async () => {
+      const code = [
+        '<script setup>',
+        "import { computed } from 'vue'",
+        'const page = computed(() => {',
+        '  const url = document.URL',
+        "  const tail = url.split('#')[1]",
+        "  return tail ? decodeURIComponent(tail) : ''",
+        '})',
+        'const here = computed({',
+        '  get() {',
+        "    return new URL(window.location.toString()).searchParams.get('title')",
+        '  },',
+        '})',
+        'const label = computed(function () {',
+        "  const parts = window.location.href.split('?')",
+        '  return parts[1]',
+        '})',
+        '</script>',
+        '<template>',
+        '  <section v-html="page"></section>',
+        '  <h1 v-html="here"></h1>',
+        '  <p v-html="label"></p>',
+        '</template>',
+      ].join('\n');
+      const r = await analyze(code, 'A.vue', 'vue');
+      expect(xssFlows(r).sort((a, b) => a[1] - b[1])).toEqual([[4, 19], [10, 20], [14, 21]]);
+      expect((r.taint.flows ?? []).filter((f) => f.sink_type !== 'xss')).toEqual([]);
+    });
+
+    it('no flow: the getter sanitises, returns only literals, or returns a constant', async () => {
+      const code = [
+        '<script setup>',
+        "import { computed } from 'vue'",
+        "import DOMPurify from 'dompurify'",
+        'const folderPath = computed(() => {',
+        "  const parts = window.location.href.split('?')",
+        "  const qs = parts.length > 1 ? parts[1] : ''",
+        "  return DOMPurify.sanitize(new URLSearchParams(qs).get('name') || 'UNKNOWN')",
+        '})',
+        'const status = computed(() => {',
+        "  const parts = window.location.href.split('?')",
+        "  return parts.length > 1 ? '<b>filtered</b>' : 'UNKNOWN'",
+        '})',
+        'const fallback = computed(() => {',
+        "  return 'UNKNOWN'",
+        '})',
+        '</script>',
+        '<template>',
+        '  <div v-html="folderPath" />',
+        '  <div v-html="status" />',
+        '  <div v-html="fallback" />',
+        '  <p>{{ folderPath }}</p>',
+        '</template>',
+      ].join('\n');
+      expect(xssFlows(await analyze(code, 'Safe.vue', 'vue'))).toEqual([]);
+    });
+  });
+
   describe('no flow', () => {
     it('value passed through DOMPurify.sanitize', async () => {
       const code = [

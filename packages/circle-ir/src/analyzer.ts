@@ -114,6 +114,7 @@ import {
 } from './analysis/html/vue-template-xss-pass.js';
 import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows } from './analysis/jsx-url-attribute-gate.js';
+import { findJsResponseDataFlows } from './analysis/js-response-data-flows.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
 // Pass classes
@@ -1546,7 +1547,17 @@ async function analyzeFile(
 
   // `<a href={x}>` / `<iframe src={x}>` / `<script src={x}>` are sinks for
   // browser and URL input only, and not where the URL is checked.
-  if (language === 'javascript' || language === 'typescript') gateJsxUrlAttributeFlows(taint, types, code);
+  // Data an HTTP client hands back (`res.data`, `await r.json()`, React state
+  // set from it) reaching an HTML or URL sink is stored XSS.
+  if (language === 'javascript' || language === 'typescript') {
+    const response = findJsResponseDataFlows(tree.rootNode, code, taint.sinks);
+    if (response.length > 0) {
+      const have = new Set((taint.flows ?? []).map(f => `${f.source_line}|${f.sink_line}|${f.sink_type}`));
+      const added = response.filter(f => !have.has(`${f.source_line}|${f.sink_line}|${f.sink_type}`));
+      if (added.length > 0) taint.flows = [...(taint.flows ?? []), ...added];
+    }
+    gateJsxUrlAttributeFlows(taint, types, code);
+  }
 
   // 3.105.0 — propagate tags from `TaintSink.tags` onto every emitted
   // `TaintFlowInfo.tags` so downstream consumers (CLI, SARIF) can apply
