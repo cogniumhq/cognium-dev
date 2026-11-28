@@ -240,3 +240,114 @@ describe('Python: a source chained on the sink call', () => {
     expect((r.taint.flows ?? []).some(f => f.sink_type === 'ssrf' && f.sink_line === 5)).toBe(true);
   });
 });
+
+describe('Python: multi-line queries and how arguments bind to helper parameters', () => {
+  const lookup = py('catalog/lookup.py', [
+    'from django.db import connection',
+    '',
+    'def find_rows(owner_id, term):',
+    '    query = (',
+    '        "SELECT id, name FROM catalog_item "',
+    '        "WHERE owner = {0} AND (name LIKE \'%{1}%\' OR body LIKE \'%{1}%\')"',
+    '    ).format(owner_id, term)',
+    '    with connection.cursor() as cursor:',
+    '        cursor.execute(query)',
+    '        return cursor.fetchall()',
+    '',
+    'def audit_rows(note, owner_id):',
+    '    print("audit", note)',
+    '    with connection.cursor() as cursor:',
+    '        cursor.execute("DELETE FROM audit WHERE owner = {0}".format(owner_id))',
+  ]);
+
+  it('Django views → a sibling helper, the value as 2nd argument, a parenthesised .format() query', async () => {
+    const r = await analyzeProject([
+      py('catalog/views.py', [
+        'from django.http import JsonResponse',
+        'from django.views import View',
+        '',
+        'def search(request, slug):',
+        '    from .lookup import find_rows',
+        '    project = Project.objects.get(slug=slug)',
+        "    term = request.GET.get('q', '')",
+        '    results = find_rows(project.pk, term)',
+        '    return JsonResponse({"results": results})',
+        '',
+        'class SearchView(View):',
+        '    def get(self, request, slug):',
+        '        project = Project.objects.get(slug=slug)',
+        "        term = request.GET.get('q', '')",
+        '        results = find_rows(project.pk, term)',
+        '        return JsonResponse({"results": results})',
+        '',
+        'from .lookup import find_rows  # noqa: E402',
+      ]),
+      lookup,
+      py('catalog/__init__.py', []),
+    ]);
+    expect(paths(r, 'sql_injection')).toEqual(expect.arrayContaining([
+      'catalog/views.py:7 -> catalog/lookup.py:9',
+      'catalog/views.py:14 -> catalog/lookup.py:9',
+    ]));
+  });
+
+  it('a method whose decorator injects a parameter before the bound ones', async () => {
+    const r = await analyzeProject([
+      py('pkg/api/views.py', [
+        'from flask import request, jsonify, g',
+        'from flask.views import MethodView',
+        '',
+        'from pkg.model.lookup import LookupManager',
+        '',
+        'class SearchAPI(MethodView):',
+        '    def get(self):',
+        '        user = g.user',
+        "        term = request.args.get('q', '')",
+        '        rows = LookupManager().search(user.id, term)',
+        '        return jsonify(rows=rows)',
+      ]),
+      py('pkg/model/lookup.py', [
+        'from pkg.model.db import dbconnection',
+        '',
+        'class LookupManager:',
+        '    @dbconnection',
+        '    def search(self, db, owner_id, term):',
+        '        query = (',
+        '            "SELECT id, name FROM items "',
+        '            "WHERE owner = {0} AND (name LIKE \'%{1}%\' OR body LIKE \'%{1}%\')"',
+        '        ).format(owner_id, term)',
+        '        return db.execute(query).fetchall()',
+      ]),
+      py('pkg/model/db.py', [
+        'import functools, sqlite3',
+        '',
+        'def dbconnection(func):',
+        '    @functools.wraps(func)',
+        '    def wrapper(self, *args, **kwargs):',
+        '        return func(self, sqlite3.connect("/srv/app.db"), *args, **kwargs)',
+        '    return wrapper',
+      ]),
+      py('pkg/__init__.py', []), py('pkg/api/__init__.py', []), py('pkg/model/__init__.py', []),
+    ]);
+    expect(paths(r, 'sql_injection')).toContain('pkg/api/views.py:9 -> pkg/model/lookup.py:10');
+  });
+
+  const caller = (call: string) => py('catalog/views.py', [
+    'from .lookup import audit_rows',
+    '',
+    'def audit(request, project):',
+    "    term = request.GET.get('q', '')",
+    `    ${call}`,
+  ]);
+  const audit = async (call: string) => paths(await analyzeProject([caller(call), lookup, py('catalog/__init__.py', [])]), 'sql_injection');
+
+  it('no path: the value binds, by position or by keyword, to a parameter the query does not use', async () => {
+    expect(await audit('audit_rows(term, project.pk)')).toEqual([]);
+    expect(await audit('audit_rows(owner_id=project.pk, note=term)')).toEqual([]);
+  });
+
+  it('a keyword argument bound to the parameter the query uses', async () => {
+    expect(await audit('audit_rows(note="x", owner_id=term)')).toEqual(['catalog/views.py:4 -> catalog/lookup.py:15']);
+    expect(await audit('audit_rows("x", term)')).toEqual(['catalog/views.py:4 -> catalog/lookup.py:15']);
+  });
+});

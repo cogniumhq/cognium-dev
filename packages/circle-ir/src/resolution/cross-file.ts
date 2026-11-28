@@ -298,6 +298,109 @@ const PY_IDENTIFIER = /^[\p{L}_][\p{L}\p{N}_]*$/u;
 /** A Python right-hand side that is only a literal (`"x"`, `'x'`, `42`, `None`, `True`). */
 const PY_LITERAL_RHS = /^\s*(?:[rRbBuU]{0,2}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|-?\d+(?:\.\d+)?|None|True|False)\s*$/;
 
+/** Decorators that keep a Python function's parameters as written. */
+const PY_SIGNATURE_KEEPING_DECORATORS: ReadonlySet<string> = new Set([
+  'staticmethod', 'classmethod', 'property', 'cached_property', 'abstractmethod', 'override',
+  'overload', 'lru_cache', 'cache', 'wraps', 'setter', 'getter', 'deleter',
+]);
+
+/** A Python keyword argument: `term=q` → `term`. */
+const PY_KEYWORD_ARG = /^\s*([\p{L}_][\p{L}\p{N}_]*)\s*=(?!=)/u;
+
+/**
+ * The parameters of Python `method` that the arguments at `positions` of
+ * `call` bind: a keyword argument (`term=q`) by its name, a positional one by
+ * its position, after the `self` / `cls` a bound method call fills. When the
+ * positions cannot be trusted every parameter but `self` / `cls` is returned,
+ * as the match by name did before: a decorator other than a few that keep the
+ * signature (one may inject an argument, `@dbconnection def search(self, db,
+ * owner_id, term)`), a `*` / `**` argument or parameter, more positional
+ * arguments than parameters, or a keyword the signature does not name.
+ */
+function pythonBoundParams(ir: CircleIR, method: MethodInfo, call: CallInfo, positions: readonly number[]): string[] {
+  const names = method.parameters.map(p => p.name);
+  const all = names.map(n => n.replace(/^\*+/, '')).filter(n => n && n !== 'self' && n !== 'cls');
+  const owner = ir.types.find(t => t.methods.includes(method));
+  const decorators = method.annotations.map(a => {
+    const paren = a.indexOf('(');
+    return (paren >= 0 ? a.slice(0, paren) : a).split('.').pop()?.trim() ?? '';
+  });
+  if (decorators.some(d => !PY_SIGNATURE_KEEPING_DECORATORS.has(d))) return all;
+  if (names.some(n => n.startsWith('*'))) return all;
+  const isStatic = decorators.includes('staticmethod');
+  // `obj.m(x)` and `Cls.m(x)` on a classmethod fill the first parameter;
+  // `Cls.m(obj, x)` on a plain method does not.
+  const unbound = owner !== undefined && call.receiver === owner.name && !decorators.includes('classmethod');
+  const bound = owner !== undefined && owner.name !== '<module>' && !isStatic && !unbound;
+  const params = bound ? names.slice(1) : names;
+  const out = new Set<string>();
+  let positional = 0;
+  for (const arg of call.arguments) {
+    const expr = arg.expression ?? '';
+    if (expr.trimStart().startsWith('*')) return all;
+    const kw = PY_KEYWORD_ARG.exec(expr);
+    if (kw) {
+      if (!params.includes(kw[1])) return all;
+      if (positions.includes(arg.position)) out.add(kw[1]);
+      continue;
+    }
+    if (positional >= params.length) return all;
+    if (positions.includes(arg.position)) out.add(params[positional]);
+    positional++;
+  }
+  return out.size > 0 ? [...out] : all;
+}
+
+/** Most physical lines one Python statement is read across. */
+const PY_MAX_STATEMENT_LINES = 40;
+
+/**
+ * The Python statement that starts on 1-based line `ln`, comments dropped and
+ * its continuation lines joined with a space: lines inside open brackets, after
+ * a trailing backslash, or inside a triple-quoted string. `last` is the last
+ * line it takes. A character scan, so a `#` or bracket inside a string literal
+ * does not count.
+ */
+function pythonLogicalLine(lines: string[], ln: number): { text: string; last: number } {
+  let depth = 0;
+  let triple: string | null = null;
+  let text = '';
+  let last = ln;
+  for (let cur = ln; cur <= lines.length && cur < ln + PY_MAX_STATEMENT_LINES; cur++) {
+    const raw = lines[cur - 1] ?? '';
+    let code = '';
+    let i = 0;
+    while (i < raw.length) {
+      const c = raw[i];
+      if (triple !== null) {
+        if (raw.startsWith(triple, i)) { code += triple; i += 3; triple = null; continue; }
+        code += c === '\\' ? raw.slice(i, i + 2) : c;
+        i += c === '\\' ? 2 : 1;
+        continue;
+      }
+      if (c === '#') break;
+      if (c === '"' || c === "'") {
+        if (raw.startsWith(c.repeat(3), i)) { triple = c.repeat(3); code += triple; i += 3; continue; }
+        let j = i + 1;
+        while (j < raw.length && raw[j] !== c) j += raw[j] === '\\' ? 2 : 1;
+        code += raw.slice(i, j + 1);
+        i = j + 1;
+        continue;
+      }
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if ((c === ')' || c === ']' || c === '}') && depth > 0) depth--;
+      code += c;
+      i++;
+    }
+    last = cur;
+    const backslash = triple === null && code.trimEnd().endsWith('\\');
+    if (backslash) code = code.trimEnd().slice(0, -1);
+    text = cur === ln ? code : `${text} ${code.trim()}`;
+    if (triple === null && depth === 0 && !backslash) break;
+  }
+  return { text, last };
+}
+
 /**
  * Python names derived from `seeds` by one forward, text-level walk over the
  * 1-based lines `from..to`: an assignment (`=`, `+=`, `%=`, annotated or
@@ -319,9 +422,11 @@ function pythonDerivedNames(
   const baseIndent = first.length - first.trimStart().length;
   for (let ln = from; ln <= to && ln <= lines.length; ln++) {
     const raw = lines[ln - 1] ?? '';
-    const hash = raw.indexOf('#');
-    const text = hash >= 0 ? raw.slice(0, hash) : raw;
-    const sans = sanitizersAt(ln);
+    // One statement, with its continuation lines: `query = (` … `).format(a, b)`.
+    const { text, last } = pythonLogicalLine(lines, ln);
+    const sans: string[] = [];
+    for (let k = ln; k <= last; k++) sans.push(...sanitizersAt(k));
+    ln = last;
     const targets: string[] = [];
     const assign = /^\s*([\p{L}_][\p{L}\p{N}_]*(?:\s*,\s*[\p{L}_][\p{L}\p{N}_]*)*)\s*(?::[^=]*)?([+%]?=)(?!=)(.*)$/u.exec(text);
     if (assign) {
@@ -1922,7 +2027,8 @@ export class CrossFileResolver {
             // reach the sink's arguments; on the caller side the source value
             // must reach the call without a sanitizer for this sink type.
             if (targetIR.meta.language === 'python'
-                && !this.pythonParamReachesSinkArgs(targetIR, targetMethod, sink, term.file)) continue;
+                && !this.pythonParamReachesSinkArgs(targetIR, targetMethod, sink, term.file,
+                  pythonBoundParams(targetIR, targetMethod, call, term.positions))) continue;
             if (ir.meta.language === 'python' && sourceVar
                 && !this.pythonCallerCarries(ir, filePath, call, sourceVar, source.line, sink.type)) continue;
             const key = `${filePath}:${source.line}→${term.file}:${sink.line}`;
@@ -2002,6 +2108,26 @@ export class CrossFileResolver {
     return carried;
   }
 
+  /**
+   * The callee parameter index the argument at `argIdx` of `call` binds. For a
+   * Python caller a keyword argument (`owner_id=x`) binds the parameter it
+   * names; otherwise the argument index is used, as before.
+   */
+  private boundParamIndex(
+    callerIR: CircleIR,
+    call: CallInfo,
+    argIdx: number,
+    methodIndex: Map<string, { ir: CircleIR; method: MethodInfo }>,
+    resolved: ResolvedCall,
+  ): number {
+    if (callerIR.meta.language !== 'python') return argIdx;
+    const kw = PY_KEYWORD_ARG.exec(call.arguments[argIdx]?.expression ?? '');
+    if (!kw) return argIdx;
+    const params = this.calleeNodeOf(methodIndex, resolved)?.method.parameters ?? [];
+    const at = params.findIndex(p => p.name === kw[1]);
+    return at >= 0 ? at : argIdx;
+  }
+
   /** Last line of the innermost method of `ir` that contains `line`. */
   private enclosingMethodEnd(ir: CircleIR, line: number): number | undefined {
     let best: MethodInfo | undefined;
@@ -2015,7 +2141,8 @@ export class CrossFileResolver {
   }
 
   /**
-   * Python: does a parameter of `method` reach the arguments of `sink`? Locals
+   * Python: does one of `params` (parameters of `method`, see
+   * `pythonBoundParams`) reach the arguments of `sink`? Locals
    * the body assigns from an expression naming a parameter (or such a local)
    * count as well — `query = "… {0} …".format(term)`, `path = os.path.join(d,
    * name)`, `for row in rows:` — and so does a `with … as x` target. String
@@ -2024,11 +2151,17 @@ export class CrossFileResolver {
    * (`shlex.quote(target)`, `os.path.basename(name)`). Conservative: true when
    * the source text or the sink call cannot be found.
    */
-  private pythonParamReachesSinkArgs(ir: CircleIR, method: MethodInfo, sink: TaintSink, file: string): boolean {
-    const key = `${file}#${method.start_line}#${sink.line}#${sink.type}`;
+  private pythonParamReachesSinkArgs(
+    ir: CircleIR,
+    method: MethodInfo,
+    sink: TaintSink,
+    file: string,
+    params: readonly string[],
+  ): boolean {
+    const key = `${file}#${method.start_line}#${sink.line}#${sink.type}#${params.join(',')}`;
     let cached = this.pythonSinkReach.get(key);
     if (cached === undefined) {
-      cached = this.computePythonParamReachesSinkArgs(ir, method, sink, file);
+      cached = this.computePythonParamReachesSinkArgs(ir, method, sink, file, params);
       this.pythonSinkReach.set(key, cached);
     }
     return cached;
@@ -2037,13 +2170,18 @@ export class CrossFileResolver {
   /** `pythonParamReachesSinkArgs` results by callee file, method, sink line and type. */
   private readonly pythonSinkReach = new Map<string, boolean>();
 
-  private computePythonParamReachesSinkArgs(ir: CircleIR, method: MethodInfo, sink: TaintSink, file: string): boolean {
+  private computePythonParamReachesSinkArgs(
+    ir: CircleIR,
+    method: MethodInfo,
+    sink: TaintSink,
+    file: string,
+    params: readonly string[],
+  ): boolean {
     const lines = this.sourceLines?.get(file);
     if (!lines) return true;
-    const params = method.parameters.map(p => p.name.replace(/^\*+/, '')).filter(n => n && n !== 'self' && n !== 'cls');
     if (params.length === 0) return false;
     const sanitizersAt = pythonSanitizerNamesFor(ir, sink.type);
-    const derived = pythonDerivedNames(lines, method.start_line + 1, method.end_line, params, sanitizersAt);
+    const derived = pythonDerivedNames(lines, method.start_line, method.end_line, params, sanitizersAt);
     const calls = ir.calls.filter(c => c.location.line === sink.line && (!sink.method || c.method_name === sink.method));
     if (calls.length === 0) return true;
     return calls.some(c => c.arguments.some(a =>
@@ -2495,7 +2633,7 @@ export class CrossFileResolver {
             if (callee.taintedParams.length === 0 || callee.sanitizes) continue;
 
             for (let argIdx = 0; argIdx < call.arguments.length; argIdx++) {
-              if (!callee.taintedParams.includes(argIdx)) continue;
+              if (!callee.taintedParams.includes(this.boundParamIndex(callerIR, call, argIdx, methodIndex, resolved))) continue;
 
               const arg = call.arguments[argIdx];
               const matched = this.matchTaintedArg(arg, tainted,
@@ -2832,7 +2970,7 @@ export class CrossFileResolver {
             if (!callee || callee.sanitizes || callee.taintedParams.length === 0) continue;
 
             for (let argIdx = 0; argIdx < call.arguments.length; argIdx++) {
-              if (!callee.taintedParams.includes(argIdx)) continue;
+              if (!callee.taintedParams.includes(this.boundParamIndex(callerIR, call, argIdx, methodIndex, resolved))) continue;
               const matched = this.matchTaintedArg(call.arguments[argIdx], tainted);
               if (!matched) continue;
               const calleeNode = this.calleeNodeOf(methodIndex, resolved);
@@ -3006,7 +3144,7 @@ export class CrossFileResolver {
             if (!calleeNode) continue;
 
             for (let argIdx = 0; argIdx < call.arguments.length; argIdx++) {
-              if (!callee.taintedParams.includes(argIdx)) continue;
+              if (!callee.taintedParams.includes(this.boundParamIndex(callerIR, call, argIdx, methodIndex, resolved))) continue;
               const matched = this.matchTaintedArg(call.arguments[argIdx], tainted);
               if (!matched) continue;
               if (this.taintClobbered(callerIR, call.location.line, matched.var, matched.origin.defIds)) {
