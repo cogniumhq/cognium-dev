@@ -92,6 +92,7 @@ import { coalesceNoteLevelFindings } from './analysis/note-coalescer.js';
 import { applyRequireEntryPath } from './analysis/require-entry-path.js';
 import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } from './analysis/constant-caller-gate.js';
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
+import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
 import { dropJsTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
@@ -120,7 +121,7 @@ import { findFlaskAuthzFlows } from './analysis/python-flask-authz.js';
 import {
   dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
 } from './analysis/js-mass-assignment.js';
-import { gateJsStoredContentFlows, gateJsStoredContentPaths } from './analysis/js-stored-content.js';
+import { gateJsStoredContentFlows, gateJsStoredContentPaths, jsParameterisedReadDefIds } from './analysis/js-stored-content.js';
 import { findJsUntypedQueryFlows } from './analysis/js-untyped-query.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
@@ -1296,6 +1297,7 @@ async function analyzeFile(
     ...boundedMakeDefIds(dfg.defs, code, language),
     ...constTableLookupDefIds(dfg.defs, code, language),
     ...honoEnvDefIds(dfg.defs, dfg.uses, code, language),
+    ...jsParameterisedReadDefIds(dfg.defs, code, language),
   ]);
   phaseEnd('buildCodeGraph', tGraph);
   checkDeadline('buildCodeGraph');
@@ -1570,7 +1572,7 @@ async function analyzeFile(
   // A database read is followed into an HTML response only (stored XSS), a
   // remote API response into SQL, command, path and HTML sinks; both at a
   // lower confidence than request input.
-  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code);
+  if (language === 'javascript' || language === 'typescript') gateJsStoredContentFlows(taint, types, code, filePath);
 
   // Express query values used as strings without a type check (CWE-1287).
   if (language === 'javascript' || language === 'typescript') {
@@ -1633,6 +1635,10 @@ async function analyzeFile(
   // `String[]`, a commons-cli option, a Mojo `@Parameter`) is tagged and
   // reported at half its confidence.
   if (language === 'java') markToolArgumentFlows({ meta, types, calls, imports, taint });
+
+  // Python, JS/TS, Go: each flow lists the assignments that carry the value
+  // from its source to its sink (`TaintFlowInfo.steps`).
+  addFlowCarrierSteps({ meta, types, calls, dfg, taint }, code.split('\n'));
 
   const unresolved = detectUnresolved(calls, types, dfg);
   const enriched   = buildEnriched(types, calls, taint.sources, taint.sinks);
@@ -1801,8 +1807,20 @@ async function keepWholeBodyMassAssignmentPaths(
       const callerHops = p.hops.filter(h => h.file === p.source.file);
       const callLine = callerHops.length > 0 ? callerHops[callerHops.length - 1]!.line : p.source.line;
       const tree = await treeOf(p.source.file, lang);
-      const bag = tree ? jsWholeBodyArgument(tree.rootNode, callLine, method.name, index) : null;
-      if (bag && bag.startPosition.row + 1 === p.source.line) kept.push(p);
+      const whole = tree ? jsWholeBodyArgument(tree.rootNode, callLine, method.name, index) : null;
+      if (!whole || whole.bag.startPosition.row + 1 !== p.source.line) continue;
+      // The locals the body passed through on its way to the call (`const record: Account = payload`).
+      const callAt = p.hops.findIndex(h => h.file === p.source.file && h.line === callLine);
+      const callHop = callAt >= 0 ? p.hops[callAt]! : undefined;
+      if (callHop) {
+        const lines = sourceLines.get(p.source.file) ?? [];
+        const have = new Set(p.hops.filter(h => h.file === p.source.file).map(h => h.line));
+        const added = whole.steps
+          .filter(st => !have.has(st.line) && st.line > p.source.line && st.line < callLine)
+          .map(st => ({ file: p.source.file, method: callHop.method, line: st.line, code: (lines[st.line - 1] ?? '').trim(), variable: st.name }));
+        if (added.length > 0) p.hops = [...p.hops.slice(0, callAt), ...added, ...p.hops.slice(callAt)];
+      }
+      kept.push(p);
     }
     return kept;
   } finally {

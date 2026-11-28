@@ -26,6 +26,7 @@ import { logger } from '../../utils/logger.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { CSharpCredit } from './csharp-sanitizer-credit.js';
 import { calleeReturnMayCarryParam, csharpParamReachesSink } from './interprocedural-pass.js';
+import { addCallerCarrierHops } from '../carrier-steps.js';
 
 export interface CrossFilePassResult {
   /** Inter-file method calls (source file → target file). */
@@ -358,6 +359,11 @@ export class CrossFilePass {
       }
       return true;
     });
+
+    // --- 2c. Caller-side steps --------------------------------------------
+    // The assignments between the source and the call that carry the value
+    // (`data = schema.load(payload)`, `url = data.pop('u')`) become hops.
+    addCallerCarrierHops(filteredTaintPaths, file => projectGraph.getIR(file), sourceLines);
 
     // --- 3. Type hierarchy --------------------------------------------------
     const typeHierarchy: TypeHierarchy = projectGraph.typeHierarchy.toTypeHierarchyData();

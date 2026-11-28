@@ -32,7 +32,7 @@
  * input.
  */
 
-import type { CircleIR, MethodInfo, SinkType, TaintFlowInfo, TaintPath, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
+import type { CircleIR, DFGDef, MethodInfo, SinkType, TaintFlowInfo, TaintPath, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { closing, functionSpans, lineOf, lineStarts } from './js-source-text.js';
 
@@ -307,25 +307,43 @@ export function findJsDatabaseReadSources(code: string, language: string, types:
   return toSources(found, types, 'db_input', LOCATION_DB);
 }
 
+/** A read of a remote API response's text, and the line of the call that returned the response. */
+interface RemoteRead extends Found {
+  /** The line of `const <response> = await X.create(…)`; undefined when the binding is not above the read. */
+  callLine?: number;
+  /** The name the response is bound to. */
+  response: string;
+}
+
 /**
- * Names bound to the text a remote chat-completion or messages API call
- * returns, with their lines.
+ * Reads of the text a remote chat-completion or messages API call returns:
+ * the names bound to it (or '' for a read used inline on its line), with
+ * their lines and the line of the call that returned the response.
  */
-export function findJsRemoteResponseSources(code: string, language: string, types: readonly TypeInfo[]): TaintSource[] {
-  if (language !== 'javascript' && language !== 'typescript') return [];
+function remoteResponseReads(code: string): RemoteRead[] {
   if (!REMOTE_API_CALL.test(code)) return [];
   const masked = maskLiterals(code);
   const starts = lineStarts(code);
   // Names bound to a response: `const r = await client.chat.completions.create(…)`.
-  const responses = new Set<string>();
+  const bindings: Array<{ name: string; line: number }> = [];
   const respRe = new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+(${IDENT})\s*(?::[^=;]+?)?=\s*(?:await\s+)?${IDENT}(?:\s*\.\s*${IDENT})*?(?:\.chat\.completions|\.completions|\.responses|\.messages)\s*\.\s*create\s*\(`, 'g');
-  for (const m of masked.matchAll(respRe)) responses.add(m[1]!);
-  if (responses.size === 0) return [];
-  const names = [...responses].map(n => n.replace(/\$/g, '\\$')).join('|');
+  for (const m of masked.matchAll(respRe)) bindings.push({ name: m[1]!, line: lineOf(starts, m.index!) });
+  if (bindings.length === 0) return [];
+  const names = [...new Set(bindings.map(b => b.name))].map(n => n.replace(/\$/g, '\\$')).join('|');
   const opt = String.raw`\s*(?:\?\.|\.)\s*`;
   const index = String.raw`\s*(?:\?\.)?\s*\[\s*\d+\s*\]`;
-  const text = new RegExp(String.raw`(?<![\w$.])(?:${names})(?:${opt}choices${index}${opt}(?:message${opt}content|text)|${opt}output_text|${opt}content${index}${opt}text)(?![\w$])`);
-  const found: Found[] = [];
+  const text = new RegExp(String.raw`(?<![\w$.])(${names})(?:${opt}choices${index}${opt}(?:message${opt}content|text)|${opt}output_text|${opt}content${index}${opt}text)(?![\w$])`);
+  /** The nearest binding of `response` above the read on `line`. */
+  const callLineOf = (response: string, line: number): number | undefined => {
+    let best: number | undefined;
+    for (const b of bindings) if (b.name === response && b.line < line && (best === undefined || b.line > best)) best = b.line;
+    return best;
+  };
+  const found: RemoteRead[] = [];
+  const add = (name: string, line: number, detail: string, response: string): void => {
+    const callLine = callLineOf(response, line);
+    found.push({ name, line, detail, response, ...(callLine !== undefined ? { callLine } : {}) });
+  };
   const declRe = new RegExp(String.raw`(?<![\w$.])(?:(?:const|let|var)\s+)?(${IDENT})\s*(?::[^=;]+?)?=(?![=>])`, 'g');
   for (const m of masked.matchAll(declRe)) {
     const at = m.index! + m[0].length;
@@ -338,18 +356,116 @@ export function findJsRemoteResponseSources(code: string, language: string, type
       rhs += '\n' + code.slice(k + 1, next < 0 ? code.length : next);
       k = next < 0 ? code.length : next;
     }
-    if (!text.test(rhs)) continue;
-    found.push({ name: m[1]!, line: lineOf(starts, m.index!), detail: rhs.trim().slice(0, 60) });
+    const read = text.exec(rhs);
+    if (!read) continue;
+    add(m[1]!, lineOf(starts, m.index!), rhs.trim().slice(0, 60), read[1]!);
   }
   // Read inline, as a call argument (`exec('echo ' + out.output_text)`): a
   // source on that line only.
   const lines = code.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
-    if (!text.test(line) || found.some(f => f.line === i + 1)) continue;
-    found.push({ name: '', line: i + 1, detail: line.trim().slice(0, 60) });
+    const read = text.exec(line);
+    if (!read || found.some(f => f.line === i + 1)) continue;
+    add('', i + 1, line.trim().slice(0, 60), read[1]!);
   }
-  return toSources(found, types, 'network_input', LOCATION_REMOTE);
+  return found;
+}
+
+/**
+ * Names bound to the text a remote chat-completion or messages API call
+ * returns, with their lines.
+ */
+export function findJsRemoteResponseSources(code: string, language: string, types: readonly TypeInfo[]): TaintSource[] {
+  if (language !== 'javascript' && language !== 'typescript') return [];
+  return toSources(remoteResponseReads(code), types, 'network_input', LOCATION_REMOTE);
+}
+
+/**
+ * For each line that reads a remote API response's text below the call that
+ * returned the response: that call's line, and the name the read binds
+ * ('' inline). A finding from the read names the call as its source and the
+ * read as a step.
+ */
+function remoteResponseCallLines(code: string): Map<number, { callLine: number; name: string }> {
+  const out = new Map<number, { callLine: number; name: string }>();
+  for (const r of remoteResponseReads(code)) {
+    if (r.callLine !== undefined && !out.has(r.line)) out.set(r.line, { callLine: r.callLine, name: r.name });
+  }
+  return out;
+}
+
+/** The step a finding from a remote API response lists for the read of its text. */
+function responseReadNote(name: string): string {
+  return name ? `\`${name}\` holds the response text` : 'The response text is read';
+}
+
+/** One string literal, or a template literal without `${…}`: its text. */
+function singleLiteralText(text: string): string | undefined {
+  const t = text.trim();
+  if (/^'(?:[^'\\\n]|\\.)*'$/.test(t) || /^"(?:[^"\\\n]|\\.)*"$/.test(t)) return t.slice(1, -1);
+  if (/^`(?:[^`\\$]|\\.|\$(?!\{))*`$/.test(t)) return t.slice(1, -1);
+  return undefined;
+}
+
+/** The SQL text of a first argument that is one literal, or a `const` bound to one before `before`. */
+function fixedSqlText(firstArg: string, code: string, before: number): string | undefined {
+  const a = firstArg.trim();
+  const lit = singleLiteralText(a);
+  if (lit !== undefined) return lit;
+  if (!new RegExp(`^${IDENT}$`).test(a)) return undefined;
+  const decl = new RegExp(String.raw`(?<![\w$.])const\s+${a.replace(/\$/g, '\\$')}\s*(?::[^=;]+)?=\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|\`(?:[^\`\\$]|\\.|\$(?!\{))*\`)\s*;?\s*$`, 'gm');
+  let text: string | undefined;
+  for (const m of code.slice(0, before).matchAll(decl)) text = m[1]!.slice(1, -1);
+  return text;
+}
+
+/**
+ * DFG def ids of locals bound to the rows of a parameterised SELECT:
+ *
+ *   const row = await conn().get(`SELECT * FROM t WHERE id = ?`, req.query.id);
+ *   const n = db.prepare('SELECT COUNT(*) AS n FROM t WHERE o = ?').get(owner);
+ *
+ * The SQL text is one literal (or a `const` bound to one) with no `${…}`, so
+ * a request value reaches the query only as a bound parameter: the rows are
+ * stored data, not that value, and request taint does not flow into them. A
+ * row read is still a `db_input` source of its own (`findJsDatabaseReadSources`).
+ */
+export function jsParameterisedReadDefIds(defs: readonly DFGDef[], code: string, language: string): Set<number> {
+  const out = new Set<number>();
+  if (language !== 'javascript' && language !== 'typescript') return out;
+  if (!/\bselect\s/i.test(code)) return out;
+  const masked = maskLiterals(code);
+  const starts = lineStarts(code);
+  const bound = new Set<string>();
+  const declRe = new RegExp(String.raw`(?<![\w$.])(?:(?:const|let|var)\s+(${IDENT}|\{[^{}=]*\}|\[[^\[\]=]*\])|(${IDENT}))\s*(?::[^=;]+?)?=(?![=>])`, 'g');
+  for (const m of masked.matchAll(declRe)) {
+    const at = m.index! + m[0].length;
+    const segs = readChain(masked, at);
+    const fixedSelect = (sg: ChainSegment): boolean => {
+      const sql = fixedSqlText(callArgs(code, masked, sg.open, sg.close)[0] ?? '', code, at);
+      return sql !== undefined && isSelectText(sql);
+    };
+    let read = false;
+    for (let k = 1; k < segs.length && !read; k++) {
+      const sg = segs[k]!;
+      if (sg.open < 0) continue;
+      if (sg.name === 'prepare') {
+        const next = segs[k + 1];
+        read = !!next && next.open >= 0 && STATEMENT_READ_METHODS.has(next.name) && fixedSelect(sg);
+        break;
+      }
+      read = SQL_READ_METHODS.has(sg.name) && fixedSelect(sg);
+    }
+    if (!read) continue;
+    const line = lineOf(starts, m.index!);
+    for (const name of boundNames(m[1] ?? m[2]!)) bound.add(`${line}:${name}`);
+  }
+  if (bound.size === 0) return out;
+  for (const def of defs) {
+    if (def.kind === 'local' && bound.has(`${def.line}:${def.variable}`)) out.add(def.id);
+  }
+  return out;
 }
 
 /** Is `s` a database-read or remote-response source found here? */
@@ -481,6 +597,7 @@ export function gateJsStoredContentPaths(
 ): TaintPath[] {
   const irOf = new Map(files.map(f => [f.file, f.analysis]));
   const scopes = new Map<string, (line: number) => [number, number] | undefined>();
+  const callLines = new Map<string, Map<number, { callLine: number; name: string }>>();
   return paths.filter(p => {
     const src = irOf.get(p.source.file);
     const read = src?.taint.sources.find(s => s.line === p.source.line && s.type === p.source.type && isJsStoredContentSource(s));
@@ -498,18 +615,52 @@ export function gateJsStoredContentPaths(
       if (!isHtmlResponse(sinkIR.taint.sinks, lines, sinkIR.types.flatMap(t => t.methods), scopeOf, p.sink.line, from)) return false;
     }
     p.confidence = Math.min(p.confidence, STORED_CONTENT_CONFIDENCE);
+    if (kind === 'remote') {
+      const srcLines = sourceLines.get(p.source.file) ?? [];
+      let calls = callLines.get(p.source.file);
+      if (!calls) callLines.set(p.source.file, calls = remoteResponseCallLines(srcLines.join('\n')));
+      anchorPathAtResponseCall(p, calls, srcLines);
+    }
     return true;
   });
 }
 
 /**
+ * A path from a remote API response's text starts at the call that returned
+ * the response; the read of its text becomes the hop after the source.
+ */
+function anchorPathAtResponseCall(
+  p: TaintPath,
+  calls: ReadonlyMap<number, { callLine: number; name: string }>,
+  lines: readonly string[],
+): void {
+  const read = p.source.line;
+  const call = calls.get(read);
+  if (!call) return;
+  const callCode = lines[call.callLine - 1] ?? '';
+  p.source = { ...p.source, line: call.callLine, code: callCode };
+  const first = p.hops[0];
+  if (first && first.file === p.source.file && first.line === read) {
+    const readHop = { ...first, variable: call.name, note: responseReadNote(call.name) };
+    p.hops[0] = { ...first, line: call.callLine, code: callCode, variable: '' };
+    // A read on the line of the next hop or of the sink is that hop.
+    const next = p.hops[1];
+    const atNext = next ? next.file === p.source.file && next.line === read : p.sink.file === p.source.file && p.sink.line === read;
+    if (!atNext) p.hops.splice(1, 0, readHop);
+  }
+}
+
+/**
  * Keep a flow from a database read or a remote API response only where the
  * module comment says, at the lower confidence. Other flows are untouched.
+ * A kept flow from a remote API response's text names the call that returned
+ * the response as its source and the read of the text as a step (in `file`).
  */
 export function gateJsStoredContentFlows(
   taint: { sources: TaintSource[]; sinks: TaintSink[]; flows?: TaintFlowInfo[] },
   types: readonly TypeInfo[],
   code: string,
+  file = '',
 ): void {
   if (!taint.flows || taint.flows.length === 0) return;
   const kindAt = new Map<number, 'db' | 'remote'>();
@@ -555,6 +706,7 @@ export function gateJsStoredContentFlows(
     return d;
   };
   const kept = new Set<string>();
+  const responseCalls = [...kindAt.values()].includes('remote') ? remoteResponseCallLines(code) : new Map<number, { callLine: number; name: string }>();
   taint.flows = taint.flows.filter(f => {
     const kind = kindAt.get(f.source_line);
     if (!kind) return true;
@@ -574,11 +726,21 @@ export function gateJsStoredContentFlows(
     const names = derivedOf(f.source_line);
     if ([...names].some(n => mentions(sinkText, n))
         && ![...names].some(n => mentions(withoutNumericCoercions(sinkText), n))) return false;
-    const key = `${f.source_line}:${f.sink_line}:${f.sink_type}`;
+    // Two reads of one response into one sink are one finding, from the call.
+    const call = kind === 'remote' ? responseCalls.get(f.source_line) : undefined;
+    const key = `${call?.callLine ?? f.source_line}:${f.sink_line}:${f.sink_type}`;
     if (kept.has(key)) return false;
     kept.add(key);
     if (f.sink_type === 'xss' && !htmlResponse(f.source_line, f.sink_line)) return false;
     f.confidence = Math.min(f.confidence, STORED_CONTENT_CONFIDENCE);
+    if (call) {
+      const read = f.source_line;
+      f.source_line = call.callLine;
+      for (const step of f.path) if (step.line === read && step.type === 'source') step.line = call.callLine;
+      if (read !== f.sink_line) {
+        f.steps = [{ file, line: read, note: responseReadNote(call.name) }, ...(f.steps ?? []).filter(st => st.line !== read)];
+      }
+    }
     return true;
   });
 }

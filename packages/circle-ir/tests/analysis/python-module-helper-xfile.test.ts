@@ -351,3 +351,48 @@ describe('Python: multi-line queries and how arguments bind to helper parameters
     expect(await audit('audit_rows("x", term)')).toEqual(['catalog/views.py:4 -> catalog/lookup.py:15']);
   });
 });
+
+describe('Python: a request read wrapped inline in a sanitizer at the call', () => {
+  const tasks = py('ops/tasks.py', [
+    'import os',
+    'import re',
+    '',
+    'def run_ping(host):',
+    '    return os.system("ping -c 1 " + host)',
+    '',
+    'def matches(pattern, text):',
+    '    return re.compile(pattern).search(text)',
+  ]);
+  const view = (ping: string, find: string) => py('ops/views.py', [
+    'import re',                                              // 1
+    'import shlex',                                           // 2
+    'from flask import Blueprint, request',                   // 3
+    'from . import tasks',                                    // 4
+    'bp = Blueprint("ops", __name__)',                        // 5
+    '@bp.route("/ping")',                                     // 6
+    'def ping():',                                            // 7
+    `    tasks.run_ping(${ping})`,                            // 8
+    '    return "", 204',                                     // 9
+    '@bp.route("/search")',                                   // 10
+    'def search_view():',                                     // 11
+    `    return {"hit": bool(tasks.matches(${find}, "text"))}`,  // 12
+  ]);
+  const run = async (ping: string, find: string) => {
+    const r = await analyzeProject([view(ping, find), tasks, py('ops/__init__.py', [])]);
+    return [...paths(r, 'command_injection'), ...paths(r, 'redos')];
+  };
+
+  it('the raw read reaches the helper sinks', async () => {
+    expect(await run('request.args["host"]', 'request.args["p"]'))
+      .toEqual(['ops/views.py:8 -> ops/tasks.py:5', 'ops/views.py:12 -> ops/tasks.py:8']);
+  });
+
+  it('no path: shlex.quote(…) for the command, re.escape(…) for the pattern', async () => {
+    expect(await run('shlex.quote(request.args["host"])', 're.escape(request.args["p"])')).toEqual([]);
+  });
+
+  it('a sanitizer for another sink type does not clear the value', async () => {
+    expect(await run('re.escape(request.args["host"])', 'shlex.quote(request.args["p"])'))
+      .toEqual(['ops/views.py:8 -> ops/tasks.py:5', 'ops/views.py:12 -> ops/tasks.py:8']);
+  });
+});
