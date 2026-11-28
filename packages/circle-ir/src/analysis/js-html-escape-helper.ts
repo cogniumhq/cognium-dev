@@ -30,6 +30,8 @@
  * Only helpers made of such calls are judged. A helper that delegates to a
  * library (`DOMPurify.sanitize`, `escapeHtml`, `he.encode`, …) or does
  * anything else is `unknown`, and the caller keeps its existing behaviour.
+ * What a body covers is decided in one place (html-escape-chars.ts), which
+ * the project-level route analysis reads too.
  *
  * Some places no HTML escape makes safe (`jsHelperCleansHtmlAt`): a URL
  * attribute, where a `javascript:` URL needs no markup, unless the value
@@ -38,8 +40,9 @@
  * the same bar (cross-service/html-context.ts).
  */
 
-import { contextAfter, pinsScheme, UNQUOTED_BREAKERS, URL_ATTRS } from './cross-service/html-context.js';
+import { contextAfter, pinsScheme, URL_ATTRS } from './cross-service/html-context.js';
 import { DYNAMIC } from './cross-service/paths.js';
+import { ALL_CHARS, QUOTED_CHARS, htmlEscapeCharsOfBody } from './html-escape-chars.js';
 
 /**
  * What a same-file helper escapes: every character that can end an attribute
@@ -47,19 +50,6 @@ import { DYNAMIC } from './cross-service/paths.js';
  * (`content`); none of them (`none`); or it cannot be told (`unknown`).
  */
 export type JsHtmlEscape = 'unquoted' | 'attribute' | 'content' | 'none' | 'unknown';
-
-const QUOTED_CHARS = ['<', '>', '"', "'"];
-const ALL_CHARS = [...new Set([...QUOTED_CHARS, ...UNQUOTED_BREAKERS])];
-
-/**
- * Escaping through the DOM: the value is set as text (`.textContent =`,
- * `.innerText =`, `createTextNode(`) and the element's `innerHTML` is read back.
- */
-const DOM_TEXT_WRITE = /\.(?:textContent|innerText)\s*=(?!=)|\bcreateTextNode\s*\(/;
-const DOM_HTML_READ = /\.innerHTML\b(?!\s*=[^=])/;
-
-const LIBRARY_CALL =
-  /\b(?:DOMPurify|purify|sanitizeHtml|xss|filterXSS|he|entities|validator|escapeHtml|htmlEscape|lodash|_)\s*[.(]/;
 
 /** The body text of the single same-file declaration of `name`, or null. */
 export function helperBody(code: string, name: string): string | null {
@@ -87,49 +77,14 @@ export function helperBody(code: string, name: string): string | null {
   return null;
 }
 
-/** The quote, markup and whitespace characters that the replace calls in `body` neutralise. */
-function coveredChars(body: string): Set<string> | null {
-  const covered = new Set<string>();
-  let calls = 0;
-  const regexCall = /\.replace(All)?\s*\(\s*\/((?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n[])+)\/([a-z]*)\s*,/g;
-  for (const m of body.matchAll(regexCall)) {
-    calls++;
-    const flags = m[3] ?? '';
-    if (!flags.includes('g')) continue;
-    let re: RegExp;
-    try {
-      re = new RegExp(m[2]!, flags.replace(/[gy]/g, ''));
-    } catch {
-      continue;
-    }
-    for (const c of ALL_CHARS) {
-      if (re.test(c)) covered.add(c);
-    }
-  }
-  const stringCall = /\.replace(All)?\s*\(\s*(['"`])((?:\\.|(?!\2).)*)\2\s*,/g;
-  for (const m of body.matchAll(stringCall)) {
-    calls++;
-    const text = (m[3] ?? '').replace(/\\(.)/g, '$1');
-    if (m[1] === 'All' && text.length === 1) covered.add(text);
-  }
-  return calls > 0 ? covered : null;
-}
-
 /**
  * What the same-file helper `name` escapes, judged from its body (see the
  * module comment).
  */
 export function jsHelperHtmlEscape(code: string, name: string): JsHtmlEscape {
   const body = helperBody(code, name);
-  if (body === null || LIBRARY_CALL.test(body)) return 'unknown';
-  const replaced = coveredChars(body);
-  const viaDom = DOM_TEXT_WRITE.test(body) && DOM_HTML_READ.test(body);
-  if (replaced === null && !viaDom) return 'unknown';
-  const covered = replaced ?? new Set<string>();
-  if (viaDom) {
-    covered.add('<');
-    covered.add('>');
-  }
+  const covered = body === null ? null : htmlEscapeCharsOfBody(body);
+  if (covered === null) return 'unknown';
   if (ALL_CHARS.every((c) => covered.has(c))) return 'unquoted';
   if (QUOTED_CHARS.every((c) => covered.has(c))) return 'attribute';
   if (covered.has('<') && covered.has('>')) return 'content';

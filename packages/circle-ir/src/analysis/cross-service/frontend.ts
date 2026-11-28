@@ -10,10 +10,23 @@
  * `dangerouslySetInnerHTML`, `bypassSecurityTrustHtml`). Along the way it
  * notes every escape the value passes through and the HTML context it is
  * substituted into, so the caller can decide whether the escape covers it.
+ *
+ * A URL is read through constants, local variables, class fields and the
+ * exported constants of imported project modules. Its base counts as the
+ * project's own API (`OWN`, paths.ts) only when the code shows it is: the
+ * page's own location (`location.pathname`, `document.baseURI`; the page's
+ * origin is no base at all), the `baseURL` of an axios instance when that is
+ * a build setting (`process.env.*`, `import.meta.env.*`), or a value of an
+ * Angular environment module (`environments/environment*.ts`, which the
+ * Angular CLI swaps per build). Any other unreadable base is unknown.
+ *
+ * The tracer is incremental: `addUnits` adds scripts and returns the HTTP
+ * calls found in them, and `resume` carries every call already traced into
+ * the callers and modules the new scripts hold.
  */
 import type { TaintHop } from '../../types/index.js';
 import { lineOf, literalString, nodesWithin, allNodes, type SyntaxNode } from './syntax.js';
-import { DYNAMIC, clientUrl, type ClientUrl } from './paths.js';
+import { DYNAMIC, OWN, clientUrl, isOwnUrlText, stripOrigin, type ClientUrl } from './paths.js';
 import { contextAfter, escapeFromBody, knownEscape, type Escape, type HtmlContext } from './html-context.js';
 import { resolveModule } from './modules.js';
 
@@ -80,6 +93,25 @@ interface Work {
   stack: Frame[];
 }
 
+/** A call's trace, kept so that it can go on when more scripts are added. */
+interface TraceState {
+  call: ClientCall;
+  work: Work[];
+  seen: Set<string>;
+  budget: number;
+  touched: Map<string, Set<number>>;
+  /** Functions the response is returned from: callers found later get it too. */
+  returns: Array<{ fn: SyntaxNode; unit: ScriptUnit; label: Label; pushed: number }>;
+  /** Work that stopped at a function imported from a module not loaded yet, by module file. */
+  deferred: Map<string, Work[]>;
+}
+
+/** An axios client: `axios` itself (`create: null`) or an `axios.create(...)` instance. */
+interface AxiosClient {
+  create: SyntaxNode | null;
+  unit: ScriptUnit;
+}
+
 const FUNCTION_TYPES = new Set(['arrow_function', 'function_expression', 'function', 'function_declaration', 'method_definition', 'generator_function', 'generator_function_declaration']);
 const SCOPE_TYPES = new Set([...FUNCTION_TYPES, 'program', 'class_body']);
 const WRAPPERS = new Set(['await_expression', 'parenthesized_expression', 'as_expression', 'non_null_expression', 'satisfies_expression', 'type_assertion']);
@@ -93,6 +125,16 @@ const ELEMENT_CALLBACKS = new Set(['map', 'flatMap', 'forEach', 'filter', 'find'
 const TRUST_BYPASS = /^bypassSecurityTrust(?:Html|Script|Url|ResourceUrl)$/;
 const MAX_STEPS = 8;
 const MAX_WORK = 4000;
+
+/** The page's own location: its origin parts (no path), or a URL that includes its path. */
+const PAGE_LOCATION = /^(?:(?:window|self|globalThis|document)\.)?location(?:\.(origin|protocol|host|hostname|port|pathname|href))?$/;
+const PAGE_URL = /^document\.(?:baseURI|URL|documentURI)$/;
+/** A build-time setting: `process.env.API_URL`, `import.meta.env.VITE_API_URL`. */
+const BUILD_SETTING = /^(?:process\.env|import\.meta\.env)(?:\.[\w$]+|\[['"][^'"]+['"]\])$/;
+/** String methods that keep a page-location value one: `location.pathname.replace(/\/[^/]*$/, '')`. */
+const PATH_TEXT_METHODS = new Set(['replace', 'replaceAll', 'substring', 'substr', 'slice', 'split', 'join', 'trim', 'trimEnd', 'toString']);
+/** An Angular environment module, which the Angular CLI replaces per build configuration. */
+const ENVIRONMENT_MODULE = /(?:^|\/)environments\/environment(?:\.[\w-]+)?\.[cm]?[jt]s$/;
 
 function hopOf(unit: ScriptUnit, n: SyntaxNode, method: string, variable = ''): TaintHop {
   const line = lineOf(n, unit.lineOffset);
@@ -126,6 +168,14 @@ function eventsKey(events: readonly Event[]): string {
   }).join('|');
 }
 
+function workKey(w: Work): string {
+  return `${w.unit.file}:${w.unit.lineOffset}:${w.node.id}:${w.label.level}:${w.label.path.join('.')}:${eventsKey(w.label.events)}:${w.stack.length}`;
+}
+
+function unitKey(u: ScriptUnit): string {
+  return `${u.file}:${u.lineOffset}`;
+}
+
 function addStep(label: Label, step: TaintHop): Label {
   const last = label.steps[label.steps.length - 1];
   if (last && last.file === step.file && last.line === step.line) return label;
@@ -133,22 +183,43 @@ function addStep(label: Label, step: TaintHop): Label {
   return { ...label, steps: [...label.steps, step] };
 }
 
+/** The part of URL text before its query or fragment. */
+function pathPart(t: string): string {
+  const i = t.search(/[?#]/);
+  return i >= 0 ? t.slice(0, i) : t;
+}
+
+/**
+ * URL text for a value that is one of two (`a || b`, `c ? a : b`): the
+ * first when both have the same path, the project's own base when both
+ * reach it, and unknown otherwise.
+ */
+function eitherUrl(a: string, b: string): string {
+  if (pathPart(a) === pathPart(b)) return a;
+  if (isOwnUrlText(a) && isOwnUrlText(b)) return OWN;
+  return DYNAMIC;
+}
+
 // ---------------------------------------------------------------------------
-// Per-unit facts: string constants, axios instances, HttpClient fields
+// Per-unit facts: string constants, axios clients, HttpClient fields, calls
 // ---------------------------------------------------------------------------
 
 interface UnitFacts {
-  consts: Map<string, string>;
-  /** Local name → axios instance base URL text ('' for `axios` itself). */
-  axios: Map<string, string>;
+  /** Local name → the axios client it holds. */
+  axios: Map<string, AxiosClient>;
   /** Names of `this.<field>` that hold an Angular `HttpClient`. */
   httpFields: Set<string>;
   /** Imported local name → source module file. */
   imports: Map<string, { file: string; imported: string }>;
+  /** Every call expression, in source order. */
+  calls: SyntaxNode[];
+  /** Calls by callee name (`f(…)` and `x.f(…)` under `f`). */
+  callsByName: Map<string, SyntaxNode[]>;
+  /** Typed parameters and class fields, for telling what a receiver holds. */
+  typed: SyntaxNode[];
+  /** `const [x, setX] = useState(…)`: scope node id → setter name → `x`. */
+  states: Map<number, Map<string, SyntaxNode>>;
 }
-
-/** Exported axios instances per file: export name (`default` for a default export) → base URL text. */
-type AxiosExports = Map<string, Map<string, string>>;
 
 function functionOf(n: SyntaxNode): SyntaxNode | null {
   let p = n.parent;
@@ -156,13 +227,25 @@ function functionOf(n: SyntaxNode): SyntaxNode | null {
   return p;
 }
 
+function nearestScope(n: SyntaxNode): SyntaxNode | null {
+  let p = n.parent;
+  while (p && !SCOPE_TYPES.has(p.type)) p = p.parent;
+  return p;
+}
+
 export class FrontendTracer {
   readonly units: ScriptUnit[] = [];
+  private readonly unitByFile = new Map<string, ScriptUnit>();
   private readonly facts = new Map<ScriptUnit, UnitFacts>();
-  private readonly axiosExports: AxiosExports = new Map();
-  private readonly escapeCache = new Map<number, Escape | null>();
-  private readonly callerCache = new Map<string, Array<{ node: SyntaxNode; unit: ScriptUnit }>>();
+  /** Exported axios instances per file: export name (`default` for a default export) → client. */
+  private readonly axiosExports = new Map<string, Map<string, AxiosClient>>();
+  private readonly escapeCache = new Map<string, Escape | null>();
+  private readonly callerCache = new Map<string, { name?: string; cls?: string; list: Array<{ node: SyntaxNode; unit: ScriptUnit }>; scanned: number }>();
   private readonly receiverCache = new Map<string, boolean>();
+  private readonly assignCache = new Map<string, Array<{ op: string; right: SyntaxNode | null }>>();
+  private readonly declCache = new Map<number, Map<string, SyntaxNode>>();
+  private readonly identCache = new Map<number, Map<string, SyntaxNode[]>>();
+  private readonly states = new Map<ClientCall, TraceState>();
   readonly hits: SinkHit[] = [];
   /** Lines (per file) the response of each call was bound or used on. */
   readonly touched = new Map<ClientCall, Map<string, Set<number>>>();
@@ -170,75 +253,113 @@ export class FrontendTracer {
   readonly sinkLines = new Map<ClientCall, Map<string, Set<number>>>();
   /** Names of functions that return a response, whose callers were looked for. */
   readonly wanted = new Set<string>();
+  /** Project modules a URL is read from, not loaded yet. */
+  readonly wantedModules = new Set<string>();
   private readonly fileSet: ReadonlySet<string>;
-  /** `touched` of the call being traced. */
-  private touching: Map<string, Set<number>> | null = null;
+  private readonly loadable: (file: string) => boolean;
+  /** Calls whose URL needs a module not loaded yet. */
+  private pending: Array<{ node: SyntaxNode; unit: ScriptUnit }> = [];
+  /** Set while classifying a call whose URL reads a module that is not loaded. */
+  private missing = false;
+  private current: TraceState | null = null;
+  private currentWork: Work | null = null;
+  private readonly variantCache = new Map<string, string[]>();
 
-  constructor(units: ScriptUnit[], projectFiles: ReadonlySet<string>) {
+  /**
+   * `loadable` says whether a project file can still be added as a unit; a
+   * URL or a callee that needs such a file waits for it (`wantedModules`).
+   */
+  constructor(projectFiles: ReadonlySet<string>, loadable: (file: string) => boolean = () => false) {
     this.fileSet = projectFiles;
-    this.units.push(...units);
-    for (const u of units) this.collectExports(u);
-    for (const u of units) this.facts.set(u, this.collectFacts(u));
+    this.loadable = loadable;
   }
 
-  private collectExports(u: ScriptUnit): void {
-    const local = new Map<string, string>();
-    const nodes = allNodes(u.root);
-    for (const n of nodes) {
-      if (n.type !== 'variable_declarator') continue;
-      const name = n.childForFieldName('name');
-      const value = n.childForFieldName('value');
-      if (name?.type === 'identifier' && value?.type === 'call_expression' && /^axios\.create$/.test(value.childForFieldName('function')?.text ?? '')) {
-        local.set(name.text, this.axiosBase(value, new Map()));
+  /** Add scripts; returns the HTTP calls found in them and in earlier calls that waited for them. */
+  addUnits(units: readonly ScriptUnit[]): ClientCall[] {
+    const fresh = units.filter(u => !this.facts.has(u));
+    for (const u of fresh) {
+      this.units.push(u);
+      if (u.lineOffset === 0 && !this.unitByFile.has(u.file)) this.unitByFile.set(u.file, u);
+      this.facts.set(u, this.collectFacts(u));
+    }
+    for (const u of fresh) this.collectExports(u);
+    // An instance another module exports, imported here.
+    for (const u of this.units) {
+      const facts = this.facts.get(u) as UnitFacts;
+      for (const [local, imp] of facts.imports) {
+        const client = this.axiosExports.get(imp.file)?.get(imp.imported);
+        if (client) facts.axios.set(local, client);
       }
     }
-    if (local.size === 0) return;
-    const exp = new Map<string, string>();
-    for (const n of nodes) {
-      if (n.type !== 'export_statement') continue;
-      const m = /^export\s+default\s+(\w+)/.exec(n.text);
-      if (m && local.has(m[1])) exp.set('default', local.get(m[1]) as string);
-      const decl = n.namedChildren.find(c => c.type === 'lexical_declaration' || c.type === 'variable_declaration');
-      for (const d of decl?.namedChildren ?? []) {
-        const nm = d.childForFieldName('name')?.text;
-        if (nm && local.has(nm)) exp.set(nm, local.get(nm) as string);
+    for (const f of fresh) this.wantedModules.delete(f.file);
+    const out: ClientCall[] = [];
+    const retry = this.pending;
+    this.pending = [];
+    for (const p of retry) {
+      const c = this.classifyAt(p.node, p.unit, false);
+      if (c) out.push(c);
+    }
+    for (const u of fresh) {
+      for (const n of (this.facts.get(u) as UnitFacts).calls) {
+        const c = this.classifyAt(n, u, false);
+        if (c) out.push(c);
       }
     }
-    if (/module\.exports\s*=\s*(\w+)/.test(u.root.text)) {
-      const m = /module\.exports\s*=\s*(\w+)/.exec(u.root.text);
-      if (m && local.has(m[1])) exp.set('default', local.get(m[1]) as string);
-    }
-    this.axiosExports.set(u.file, exp);
+    return out;
   }
 
-  private axiosBase(createCall: SyntaxNode, consts: Map<string, string>): string {
-    const cfg = createCall.childForFieldName('arguments')?.namedChildren[0];
-    if (cfg?.type !== 'object') return '';
-    for (const p of cfg.namedChildren) {
-      if (p.type === 'pair' && /^['"]?baseURL['"]?$/.test(p.childForFieldName('key')?.text ?? '')) {
-        return this.urlText(p.childForFieldName('value'), consts);
-      }
+  /** Calls still waiting for a module, read with what is loaded. */
+  flushPending(): ClientCall[] {
+    const out: ClientCall[] = [];
+    const retry = this.pending;
+    this.pending = [];
+    for (const p of retry) {
+      const c = this.classifyAt(p.node, p.unit, true);
+      if (c) out.push(c);
     }
-    return '';
+    return out;
+  }
+
+  private factsOf(u: ScriptUnit): UnitFacts {
+    return this.facts.get(u) as UnitFacts;
   }
 
   private collectFacts(u: ScriptUnit): UnitFacts {
-    const facts: UnitFacts = { consts: new Map(), axios: new Map(), httpFields: new Set(), imports: new Map() };
-    const nodes = allNodes(u.root);
-    for (const n of nodes) {
-      if (n.type === 'variable_declarator') {
+    const facts: UnitFacts = {
+      axios: new Map(), httpFields: new Set(), imports: new Map(),
+      calls: [], callsByName: new Map(), typed: [], states: new Map(),
+    };
+    for (const n of allNodes(u.root)) {
+      if (n.type === 'call_expression') {
+        facts.calls.push(n);
+        const f = n.childForFieldName('function');
+        const name = f?.type === 'identifier' ? f.text : f?.type === 'member_expression' ? f.childForFieldName('property')?.text : undefined;
+        if (name) {
+          const list = facts.callsByName.get(name);
+          if (list) list.push(n); else facts.callsByName.set(name, [n]);
+        }
+      } else if (n.type === 'variable_declarator') {
         const name = n.childForFieldName('name');
         const value = n.childForFieldName('value');
-        if (name?.type !== 'identifier' || !value) continue;
-        const s = literalString(value);
-        if (s !== null && functionOf(n) === null) facts.consts.set(name.text, s);
+        if (!name || !value) continue;
+        if (name.type === 'array_pattern' && value.type === 'call_expression'
+          && /^(?:React\.)?use(?:State|Reducer)$/.test(value.childForFieldName('function')?.text ?? '')) {
+          const [v, s] = name.namedChildren;
+          const scope = nearestScope(n);
+          if (v?.type === 'identifier' && s?.type === 'identifier' && scope) {
+            const byName = facts.states.get(scope.id) ?? new Map<string, SyntaxNode>();
+            if (!byName.has(s.text)) byName.set(s.text, v);
+            facts.states.set(scope.id, byName);
+          }
+        }
+        if (name.type !== 'identifier') continue;
         if (value.type === 'call_expression') {
           const fn = value.childForFieldName('function')?.text ?? '';
-          if (fn === 'axios.create') facts.axios.set(name.text, this.axiosBase(value, facts.consts));
+          if (fn === 'axios.create') facts.axios.set(name.text, { create: value, unit: u });
           if (/^(?:inject)$/.test(fn) && /HttpClient/.test(value.text)) facts.httpFields.add(name.text);
           const req = /^require\(\s*['"]([^'"]+)['"]\s*\)$/.exec(value.text);
           if (req) {
-            if (req[1] === 'axios') facts.axios.set(name.text, '');
+            if (req[1] === 'axios') facts.axios.set(name.text, { create: null, unit: u });
             const target = resolveModule(u.file, req[1], this.fileSet);
             if (target) facts.imports.set(name.text, { file: target, imported: 'default' });
           }
@@ -250,7 +371,7 @@ export class FrontendTracer {
         const clause = n.namedChildren.find(c => c.type === 'import_clause');
         for (const c of clause?.namedChildren ?? []) {
           if (c.type === 'identifier') {
-            if (spec === 'axios') facts.axios.set(c.text, '');
+            if (spec === 'axios') facts.axios.set(c.text, { create: null, unit: u });
             if (target) facts.imports.set(c.text, { file: target, imported: 'default' });
           } else if (c.type === 'named_imports') {
             for (const s of c.namedChildren.filter(x => x.type === 'import_specifier')) {
@@ -260,24 +381,55 @@ export class FrontendTracer {
             }
           }
         }
-      } else if ((n.type === 'required_parameter' || n.type === 'optional_parameter') && /HttpClient\b/.test(n.childForFieldName('type')?.text ?? '')) {
-        const p = n.childForFieldName('pattern');
-        if (p) facts.httpFields.add(p.text);
-      } else if (n.type === 'public_field_definition' && /HttpClient\b/.test(n.text)) {
-        const p = n.childForFieldName('name');
-        if (p) facts.httpFields.add(p.text);
+      } else if (n.type === 'required_parameter' || n.type === 'optional_parameter') {
+        facts.typed.push(n);
+        if (/HttpClient\b/.test(n.childForFieldName('type')?.text ?? '')) {
+          const p = n.childForFieldName('pattern');
+          if (p) facts.httpFields.add(p.text);
+        }
+      } else if (n.type === 'public_field_definition') {
+        facts.typed.push(n);
+        if (/HttpClient\b/.test(n.text)) {
+          const p = n.childForFieldName('name');
+          if (p) facts.httpFields.add(p.text);
+        }
       }
-    }
-    for (const [local, imp] of facts.imports) {
-      const base = this.axiosExports.get(imp.file)?.get(imp.imported);
-      if (base !== undefined) facts.axios.set(local, base);
     }
     return facts;
   }
 
-  /** The URL a node builds, as text with `DYNAMIC` for what cannot be read. */
-  urlText(n: SyntaxNode | null | undefined, consts: ReadonlyMap<string, string>): string {
-    if (!n) return DYNAMIC;
+  private collectExports(u: ScriptUnit): void {
+    const facts = this.factsOf(u);
+    const local = new Map<string, AxiosClient>();
+    for (const [name, c] of facts.axios) if (c.create && c.unit === u) local.set(name, c);
+    if (local.size === 0) return;
+    const exp = new Map<string, AxiosClient>();
+    for (const n of u.root.namedChildren) {
+      if (n.type !== 'export_statement') continue;
+      const m = /^export\s+default\s+(\w+)/.exec(n.text);
+      if (m && local.has(m[1])) exp.set('default', local.get(m[1]) as AxiosClient);
+      const decl = n.namedChildren.find(c => c.type === 'lexical_declaration' || c.type === 'variable_declaration');
+      for (const d of decl?.namedChildren ?? []) {
+        const nm = d.childForFieldName('name')?.text;
+        if (nm && local.has(nm)) exp.set(nm, local.get(nm) as AxiosClient);
+      }
+    }
+    const m = /module\.exports\s*=\s*(\w+)/.exec(u.root.text);
+    if (m && local.has(m[1])) exp.set('default', local.get(m[1]) as AxiosClient);
+    this.axiosExports.set(u.file, exp);
+  }
+
+  // -------------------------------------------------------------------------
+  // URLs
+  // -------------------------------------------------------------------------
+
+  /**
+   * The URL a node builds, as text with `DYNAMIC` for what cannot be read and
+   * a leading `OWN` for a base that is the project's own API. `setting`: the
+   * node is an axios `baseURL`, where a build setting is the app's own API.
+   */
+  urlText(n: SyntaxNode | null | undefined, u: ScriptUnit, setting = false, depth = 0): string {
+    if (!n || depth > 12) return DYNAMIC;
     const s = literalString(n);
     if (s !== null) return s;
     switch (n.type) {
@@ -287,48 +439,208 @@ export class FrontendTracer {
         for (const c of n.namedChildren) {
           if (c.type !== 'template_substitution') continue;
           out += n.text.slice(pos - n.startIndex, c.startIndex - n.startIndex);
-          out += this.urlText(c.namedChildren[0], consts);
+          out += this.urlText(c.namedChildren[0], u, setting, depth + 1);
           pos = c.endIndex;
         }
         out += n.text.slice(pos - n.startIndex, n.text.length - 1);
         return out;
       }
-      case 'binary_expression':
-        return this.urlText(n.childForFieldName('left'), consts) + this.urlText(n.childForFieldName('right'), consts);
-      case 'identifier':
-        return consts.get(n.text) ?? DYNAMIC;
+      case 'binary_expression': {
+        const op = n.childForFieldName('operator')?.text ?? n.children.find(c => !c.isNamed)?.text ?? '';
+        const l = this.urlText(n.childForFieldName('left'), u, setting, depth + 1);
+        const r = this.urlText(n.childForFieldName('right'), u, setting, depth + 1);
+        if (op === '+') return l + r;
+        if (op === '||' || op === '??') return eitherUrl(l, r);
+        return DYNAMIC;
+      }
+      case 'ternary_expression':
+        return eitherUrl(
+          this.urlText(n.childForFieldName('consequence'), u, setting, depth + 1),
+          this.urlText(n.childForFieldName('alternative'), u, setting, depth + 1),
+        );
       case 'parenthesized_expression':
-        return this.urlText(n.namedChildren[0], consts);
+        return this.urlText(n.namedChildren[0], u, setting, depth + 1);
+      case 'identifier':
+        return this.identifierUrl(n, u, setting, depth);
+      case 'member_expression':
+      case 'subscript_expression':
+        return this.memberUrl(n, u, setting, depth);
+      case 'call_expression':
+        return this.callUrl(n, u, setting, depth);
       default:
         return DYNAMIC;
     }
+  }
+
+  private identifierUrl(n: SyntaxNode, u: ScriptUnit, setting: boolean, depth: number): string {
+    if (n.text === 'undefined') return DYNAMIC;
+    const d = this.declarationOf(n);
+    if (d) {
+      const decl = d.ident.parent;
+      if (decl?.type !== 'variable_declarator' || decl.childForFieldName('name')?.id !== d.ident.id) return DYNAMIC;
+      const v = decl.childForFieldName('value');
+      if (!v) return DYNAMIC;
+      let text = this.urlText(v, u, setting, depth + 1);
+      for (const a of this.assignmentsTo(d.ident, d.scope, u)) {
+        const r = this.urlText(a.right, u, setting, depth + 1);
+        if (a.op === '=') text = eitherUrl(text, r);
+        // `url += '?q=' + q` keeps the path; any other addition changes it.
+        else if (a.op !== '+=' || (r !== '' && !/^[?&#]/.test(r))) return DYNAMIC;
+      }
+      return text;
+    }
+    const imp = this.factsOf(u).imports.get(n.text);
+    if (imp) return this.moduleUrl(imp.file, imp.imported, null, setting, depth);
+    return DYNAMIC;
+  }
+
+  /** Assignments to the variable `ident` declares, other than its declaration. */
+  private assignmentsTo(ident: SyntaxNode, scope: SyntaxNode, u: ScriptUnit): Array<{ op: string; right: SyntaxNode | null }> {
+    const key = `${unitKey(u)}:${ident.id}`;
+    const cached = this.assignCache.get(key);
+    if (cached) return cached;
+    const out: Array<{ op: string; right: SyntaxNode | null }> = [];
+    for (const n of nodesWithin(scope, () => false)) {
+      if (n.type !== 'assignment_expression' && n.type !== 'augmented_assignment_expression') continue;
+      const left = n.childForFieldName('left');
+      if (left?.type !== 'identifier' || left.text !== ident.text || this.shadowed(left, scope, ident.text)) continue;
+      const op = n.childForFieldName('operator')?.text ?? (n.type === 'assignment_expression' ? '=' : '');
+      out.push({ op, right: n.childForFieldName('right') });
+    }
+    this.assignCache.set(key, out);
+    return out;
+  }
+
+  private memberUrl(n: SyntaxNode, u: ScriptUnit, setting: boolean, depth: number): string {
+    const text = n.text.replace(/\s+/g, '');
+    const loc = PAGE_LOCATION.exec(text);
+    // A local named `location` is not the page's.
+    const root = /^[\w$]+/.exec(text)?.[0] ?? '';
+    const rootIsGlobal = root !== 'location' || !this.declaredAt(n, 'location');
+    if (loc && rootIsGlobal) return loc[1] && /^(?:origin|protocol|host|hostname|port)$/.test(loc[1]) ? '' : OWN;
+    if (PAGE_URL.test(text)) return OWN;
+    if (BUILD_SETTING.test(text)) return setting ? OWN : DYNAMIC;
+    if (n.type !== 'member_expression') return DYNAMIC;
+    const obj = n.childForFieldName('object');
+    const prop = n.childForFieldName('property')?.text;
+    if (!obj || !prop) return DYNAMIC;
+    if (obj.type === 'this') return this.thisFieldUrl(n, prop, u, setting, depth);
+    if (obj.type !== 'identifier') return DYNAMIC;
+    const d = this.declarationOf(obj);
+    if (d) {
+      const decl = d.ident.parent;
+      const v = decl?.type === 'variable_declarator' && decl.childForFieldName('name')?.id === d.ident.id ? decl.childForFieldName('value') : null;
+      const pv = v?.type === 'object' ? objectPropNode(v, prop) : null;
+      return pv ? this.urlText(pv, u, setting, depth + 1) : DYNAMIC;
+    }
+    const imp = this.factsOf(u).imports.get(obj.text);
+    if (imp) return this.moduleUrl(imp.file, imp.imported, prop, setting, depth);
+    return DYNAMIC;
+  }
+
+  /** `this.apiUrl` with a class field `apiUrl = …` in the enclosing class. */
+  private thisFieldUrl(n: SyntaxNode, prop: string, u: ScriptUnit, setting: boolean, depth: number): string {
+    let cls: SyntaxNode | null = n.parent;
+    while (cls && cls.type !== 'class_body') cls = cls.parent;
+    for (const c of cls?.namedChildren ?? []) {
+      if (c.type !== 'public_field_definition' && c.type !== 'field_definition') continue;
+      if ((c.childForFieldName('name') ?? c.childForFieldName('property'))?.text !== prop) continue;
+      return this.urlText(c.childForFieldName('value'), u, setting, depth + 1);
+    }
+    return DYNAMIC;
+  }
+
+  private callUrl(n: SyntaxNode, u: ScriptUnit, setting: boolean, depth: number): string {
+    const fn = n.childForFieldName('function');
+    const args = n.childForFieldName('arguments')?.namedChildren ?? [];
+    if (fn?.type === 'identifier' && fn.text === 'String') return this.urlText(args[0], u, setting, depth + 1);
+    if (fn?.type !== 'member_expression') return DYNAMIC;
+    const prop = fn.childForFieldName('property')?.text ?? '';
+    if (!PATH_TEXT_METHODS.has(prop)) return DYNAMIC;
+    // The page's path, cut or rejoined, is still a path on the page's server.
+    return this.urlText(fn.childForFieldName('object'), u, setting, depth + 1).startsWith(OWN) ? OWN : DYNAMIC;
+  }
+
+  /** Whether a function or block around `n` declares `name`. */
+  private declaredAt(n: SyntaxNode, name: string): boolean {
+    let scope: SyntaxNode | null = n.parent;
+    while (scope) {
+      if (SCOPE_TYPES.has(scope.type) && this.declarationIn(scope, name)) return true;
+      scope = scope.parent;
+    }
+    return false;
+  }
+
+  /**
+   * The URL text of `exported` (or its property `prop`) in project module
+   * `file`. An Angular environment module and its build variants are read
+   * together: they hold the app's own API base, with the host it is served
+   * from in each build, so the host is dropped and differing paths leave
+   * the base unknown but the app's own.
+   */
+  private moduleUrl(file: string, exported: string, prop: string | null, setting: boolean, depth: number): string {
+    const env = ENVIRONMENT_MODULE.test(file);
+    const texts: string[] = [];
+    for (const f of env ? this.environmentVariants(file) : [file]) {
+      const unit = this.unitByFile.get(f);
+      if (!unit) {
+        if (this.loadable(f)) {
+          this.wantedModules.add(f);
+          this.missing = true;
+        }
+        continue;
+      }
+      let v = exportedValue(unit.root, exported);
+      if (v && prop !== null) v = v.type === 'object' ? objectPropNode(v, prop) : null;
+      if (v) texts.push(this.urlText(v, unit, setting || env, depth + 1));
+    }
+    if (texts.length === 0) return DYNAMIC;
+    if (!env) return texts.reduce(eitherUrl);
+    const paths = texts.map(t => (t.startsWith(DYNAMIC) ? OWN : stripOrigin(t)));
+    return paths.every(p => p === paths[0]) ? paths[0] : OWN;
+  }
+
+  /** `environment.ts` and the files beside it that replace it per build (`environment.prod.ts`). */
+  private environmentVariants(file: string): string[] {
+    const dir = file.slice(0, file.lastIndexOf('/') + 1);
+    const cached = this.variantCache.get(dir);
+    if (cached) return cached;
+    const out = [...this.fileSet].filter(f => f.startsWith(dir) && !f.slice(dir.length).includes('/') && ENVIRONMENT_MODULE.test(f)).sort();
+    this.variantCache.set(dir, out);
+    return out;
+  }
+
+  private axiosBaseText(c: AxiosClient): string {
+    if (!c.create) return '';
+    const cfg = c.create.childForFieldName('arguments')?.namedChildren[0];
+    const v = cfg?.type === 'object' ? objectPropNode(cfg, 'baseURL') : null;
+    return v ? this.urlText(v, c.unit, true) : '';
   }
 
   // -------------------------------------------------------------------------
   // Client calls
   // -------------------------------------------------------------------------
 
-  /** Every HTTP client call in the units. */
-  findCalls(): ClientCall[] {
-    const out: ClientCall[] = [];
-    for (const u of this.units) {
-      const facts = this.facts.get(u) as UnitFacts;
-      for (const n of allNodes(u.root)) {
-        if (n.type !== 'call_expression') continue;
-        const c = this.classify(n, u, facts);
-        if (c) out.push(c);
-      }
+  private classifyAt(n: SyntaxNode, u: ScriptUnit, final: boolean): ClientCall | null {
+    this.missing = false;
+    const c = this.classify(n, u, this.factsOf(u));
+    if (this.missing && !final) {
+      // Read the URL again once the module it needs is loaded.
+      this.pending.push({ node: n, unit: u });
+      this.missing = false;
+      return null;
     }
-    return out;
+    this.missing = false;
+    return c;
   }
 
   private classify(n: SyntaxNode, u: ScriptUnit, facts: UnitFacts): ClientCall | null {
     const fn = n.childForFieldName('function');
-    const args = n.childForFieldName('arguments')?.namedChildren ?? [];
     if (!fn) return null;
-    const fnText = fn.text;
-    const mk = (kind: ClientKind, method: string, urlNode: SyntaxNode | null | undefined, base: string, level: Level): ClientCall | null => {
-      let text = this.urlText(urlNode, facts.consts);
+    const args = n.childForFieldName('arguments')?.namedChildren ?? [];
+    const mk = (kind: ClientKind, method: string, urlNode: SyntaxNode | null | undefined, client: AxiosClient | null, level: Level): ClientCall | null => {
+      let text = this.urlText(urlNode, u);
+      const base = client ? this.axiosBaseText(client) : '';
       if (base && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(text) && !text.startsWith('//')) {
         let b = base;
         while (b.endsWith('/')) b = b.slice(0, -1);
@@ -337,35 +649,41 @@ export class FrontendTracer {
       const url = clientUrl(text);
       return url ? { unit: u, node: n, kind, method: method.toUpperCase(), url, level } : null;
     };
-    if (fnText === 'fetch' || fnText === 'window.fetch' || fnText === 'globalThis.fetch') {
-      return mk('fetch', objectProp(args[1], 'method') ?? 'GET', args[0], '', 'resp');
-    }
-    if (fn.type === 'identifier' && facts.axios.has(fnText)) {
+    if (fn.type === 'identifier') {
+      const name = fn.text;
+      if (name === 'fetch') return mk('fetch', objectProp(args[1], 'method') ?? 'GET', args[0], null, 'resp');
+      const client = facts.axios.get(name);
+      if (!client) return null;
       if (args[0]?.type === 'object') {
-        return mk('axios', objectProp(args[0], 'method') ?? 'GET', objectPropNode(args[0], 'url'), facts.axios.get(fnText) ?? '', 'resp');
+        return mk('axios', objectProp(args[0], 'method') ?? 'GET', objectPropNode(args[0], 'url'), client, 'resp');
       }
-      return mk('axios', objectProp(args[1], 'method') ?? 'GET', args[0], facts.axios.get(fnText) ?? '', 'resp');
+      return mk('axios', objectProp(args[1], 'method') ?? 'GET', args[0], client, 'resp');
     }
     if (fn.type !== 'member_expression') return null;
+    // The property first: most calls are none of these, and reading it is cheap.
     const prop = fn.childForFieldName('property')?.text ?? '';
+    if (prop !== 'fetch' && prop !== 'getJSON' && !HTTP_VERBS.has(prop)) return null;
     const obj = fn.childForFieldName('object');
+    if (prop === 'fetch') {
+      return obj?.text === 'window' || obj?.text === 'globalThis' ? mk('fetch', objectProp(args[1], 'method') ?? 'GET', args[0], null, 'resp') : null;
+    }
     // jQuery: `$.getJSON(url, cb)`, `$.get(url).done(cb)`.
     if ((obj?.text === '$' || obj?.text === 'jQuery') && /^(?:getJSON|get|post)$/.test(prop)) {
-      const c = mk('jquery', prop === 'post' ? 'POST' : 'GET', args[0], '', 'body');
-      return c;
+      return mk('jquery', prop === 'post' ? 'POST' : 'GET', args[0], null, 'body');
     }
     if (!obj || !HTTP_VERBS.has(prop)) return null;
     if (obj.type === 'identifier' && facts.axios.has(obj.text)) {
+      const client = facts.axios.get(obj.text) as AxiosClient;
       if (prop === 'request') {
-        return mk('axios', objectProp(args[0], 'method') ?? 'GET', objectPropNode(args[0], 'url'), facts.axios.get(obj.text) ?? '', 'resp');
+        return mk('axios', objectProp(args[0], 'method') ?? 'GET', objectPropNode(args[0], 'url'), client, 'resp');
       }
-      return mk('axios', prop, args[0], facts.axios.get(obj.text) ?? '', 'resp');
+      return mk('axios', prop, args[0], client, 'resp');
     }
     const field = obj.type === 'member_expression' && obj.childForFieldName('object')?.type === 'this'
       ? obj.childForFieldName('property')?.text : obj.type === 'identifier' ? obj.text : undefined;
     if (field && facts.httpFields.has(field)) {
-      if (prop === 'request') return mk('angular', literalString(args[0]) ?? 'GET', args[1], '', 'body');
-      return mk('angular', prop, args[0], '', 'body');
+      if (prop === 'request') return mk('angular', literalString(args[0]) ?? 'GET', args[1], null, 'body');
+      return mk('angular', prop, args[0], null, 'body');
     }
     return null;
   }
@@ -375,30 +693,64 @@ export class FrontendTracer {
   // -------------------------------------------------------------------------
 
   trace(call: ClientCall): void {
-    const work: Work[] = [];
-    const seen = new Set<string>();
-    const touched = new Map<string, Set<number>>();
-    this.touched.set(call, touched);
-    this.touching = touched;
+    if (this.states.has(call)) return;
+    const state: TraceState = {
+      call, work: [], seen: new Set(), budget: MAX_WORK, touched: new Map(), returns: [], deferred: new Map(),
+    };
+    this.states.set(call, state);
+    this.touched.set(call, state.touched);
     this.sinkLines.set(call, new Map());
     const start: Label = { level: call.level, path: [], events: [], steps: [] };
-    work.push({ node: call.node, unit: call.unit, label: start, stack: [] });
+    state.work.push({ node: call.node, unit: call.unit, label: start, stack: [] });
+    this.current = state;
     if (call.kind === 'jquery') {
       const cb = (call.node.childForFieldName('arguments')?.namedChildren ?? []).slice(1).find(a => FUNCTION_TYPES.has(a.type) || a.type === 'identifier');
-      if (cb) this.callback(call, call.unit, cb, 0, start, null, [], work);
+      if (cb) this.callback(call, call.unit, cb, 0, start, null, [], state.work);
     }
-    let budget = MAX_WORK;
-    while (work.length > 0 && budget-- > 0) {
+    this.run(state);
+  }
+
+  /** Carry every traced call on into the scripts added since: callers of the functions it is returned from, and modules it waited for. */
+  resume(): void {
+    for (const state of this.states.values()) {
+      this.current = state;
+      for (const r of state.returns) {
+        const all = this.callersOf(r.fn, r.unit);
+        for (const site of all.slice(r.pushed)) {
+          state.work.push({ node: site.node, unit: site.unit, label: addStep(r.label, hopOf(site.unit, site.node, enclosingName(site.node))), stack: [] });
+        }
+        r.pushed = all.length;
+      }
+      for (const [file, items] of state.deferred) {
+        if (!this.unitByFile.has(file)) continue;
+        state.deferred.delete(file);
+        for (const w of items) {
+          state.seen.delete(workKey(w));
+          state.work.push(w);
+        }
+      }
+      if (state.work.length > 0) this.run(state);
+    }
+    this.current = null;
+  }
+
+  private run(state: TraceState): void {
+    this.current = state;
+    const { call, work, seen, touched } = state;
+    while (work.length > 0 && state.budget > 0) {
+      state.budget--;
       const w = work.pop() as Work;
-      const key = `${w.unit.file}:${w.unit.lineOffset}:${w.node.id}:${w.label.level}:${w.label.path.join('.')}:${eventsKey(w.label.events)}:${w.stack.length}`;
+      const key = workKey(w);
       if (seen.has(key)) continue;
       seen.add(key);
       const line = lineOf(w.node, w.unit.lineOffset);
       let lines = touched.get(w.unit.file);
       if (!lines) { lines = new Set(); touched.set(w.unit.file, lines); }
       lines.add(line);
+      this.currentWork = w;
       this.step(call, w, work);
     }
+    this.currentWork = null;
   }
 
   private push(work: Work[], node: SyntaxNode, unit: ScriptUnit, label: Label, stack: Frame[]): void {
@@ -407,10 +759,23 @@ export class FrontendTracer {
 
   /** Note that the response is bound at `n` (a parameter or variable declaring it). */
   private touch(unit: ScriptUnit, n: SyntaxNode): void {
-    if (!this.touching) return;
-    let lines = this.touching.get(unit.file);
-    if (!lines) { lines = new Set(); this.touching.set(unit.file, lines); }
+    const t = this.current?.touched;
+    if (!t) return;
+    let lines = t.get(unit.file);
+    if (!lines) { lines = new Set(); t.set(unit.file, lines); }
     lines.add(lineOf(n, unit.lineOffset));
+  }
+
+  /**
+   * Hold the current work item until `file` is added (for another reason: a
+   * caller or a URL module), then take it up again.
+   */
+  private defer(file: string): void {
+    const state = this.current;
+    const w = this.currentWork;
+    if (!state || !w || !this.loadable(file)) return;
+    const list = state.deferred.get(file);
+    if (list) list.push(w); else state.deferred.set(file, [w]);
   }
 
   private step(call: ClientCall, w: Work, work: Work[]): void {
@@ -610,7 +975,7 @@ export class FrontendTracer {
     }
     if (fn.type === 'identifier') {
       // React state: `setItems(res.data)` makes `items` the response.
-      const setter = this.useStateValue(fn);
+      const setter = this.useStateValue(fn, unit);
       if (setter) {
         this.bindIdentifier(call, setter.ident, setter.scope, unit, addStep(label, hopOf(unit, callNode, enclosingName(callNode), setter.ident.text)), stack, work);
         return;
@@ -646,7 +1011,7 @@ export class FrontendTracer {
     if (!fn) {
       // `.then(setItems)`: a state setter passed directly.
       if (fnNode.type === 'identifier') {
-        const s = this.useStateValue(fnNode);
+        const s = this.useStateValue(fnNode, unit);
         if (s) this.bindIdentifier(call, s.ident, s.scope, unit, label, stack, work);
       }
       return;
@@ -666,66 +1031,60 @@ export class FrontendTracer {
       return;
     }
     if (stack.some(f => f.fn.id === fn.id)) return;
-    // A function that returns the response: every caller gets it.
-    for (const site of this.callersOf(fn, w.unit)) {
+    // A function that returns the response: every caller gets it, also callers in scripts added later.
+    const all = this.callersOf(fn, w.unit);
+    for (const site of all) {
       this.push(work, site.node, site.unit, addStep(label, hopOf(site.unit, site.node, enclosingName(site.node))), []);
     }
+    this.current?.returns.push({ fn, unit: w.unit, label, pushed: all.length });
   }
 
+  /** The call sites of `fn` in every unit so far. */
   private callersOf(fn: SyntaxNode, unit: ScriptUnit): Array<{ node: SyntaxNode; unit: ScriptUnit }> {
-    const key = `${unit.file}:${unit.lineOffset}:${fn.id}`;
-    const cached = this.callerCache.get(key);
-    if (cached) return cached;
-    const found = this.findCallers(fn, unit);
-    this.callerCache.set(key, found);
-    return found;
+    const key = `${unitKey(unit)}:${fn.id}`;
+    let entry = this.callerCache.get(key);
+    if (!entry) {
+      entry = { ...calleeIdentity(fn), list: [], scanned: 0 };
+      this.callerCache.set(key, entry);
+      if (entry.name) this.wanted.add(entry.name);
+    }
+    if (entry.name && entry.scanned < this.units.length) {
+      for (const u of this.units.slice(entry.scanned)) this.findCallersIn(entry.name, entry.cls, unit, u, entry.list);
+    }
+    entry.scanned = this.units.length;
+    return entry.list;
   }
 
-  private findCallers(fn: SyntaxNode, unit: ScriptUnit): Array<{ node: SyntaxNode; unit: ScriptUnit }> {
-    let name: string | undefined;
-    let cls: string | undefined;
-    if (fn.type === 'function_declaration') name = fn.childForFieldName('name')?.text;
-    else if (fn.type === 'method_definition') {
-      name = fn.childForFieldName('name')?.text;
-      const c = fn.parent?.parent;
-      cls = c?.childForFieldName('name')?.text;
-    } else if (fn.parent?.type === 'variable_declarator') name = fn.parent.childForFieldName('name')?.text;
-    else if (fn.parent?.type === 'pair') name = fn.parent.childForFieldName('key')?.text;
-    if (!name) return [];
-    this.wanted.add(name);
-    const out: Array<{ node: SyntaxNode; unit: ScriptUnit }> = [];
-    for (const u of this.units) {
-      const sameFile = u.file === unit.file;
-      if (!sameFile && !u.root.text.includes(name)) continue;
-      const facts = this.facts.get(u) as UnitFacts;
-      const importedHere = facts.imports.get(name)?.file === unit.file;
-      for (const n of allNodes(u.root)) {
-        if (n.type !== 'call_expression') continue;
-        const f = n.childForFieldName('function');
-        if (!f) continue;
-        if (f.type === 'identifier' && f.text === name && cls === undefined && (sameFile || importedHere)) out.push({ node: n, unit: u });
-        else if (f.type === 'member_expression' && f.childForFieldName('property')?.text === name) {
-          const recv = f.childForFieldName('object');
-          if (!recv) continue;
-          if (cls === undefined) {
-            // `api.getItems()` with `import * as api from './api'` or a default export object.
-            const base = recv.type === 'identifier' ? facts.imports.get(recv.text)?.file : undefined;
-            if (base === unit.file) out.push({ node: n, unit: u });
-            continue;
-          }
-          if (recv.type === 'this' && sameFile) { out.push({ node: n, unit: u }); continue; }
-          if (this.receiverIs(recv, cls, u)) out.push({ node: n, unit: u });
-        }
+  private findCallersIn(name: string, cls: string | undefined, unit: ScriptUnit, u: ScriptUnit, out: Array<{ node: SyntaxNode; unit: ScriptUnit }>): void {
+    const sameFile = u.file === unit.file;
+    const facts = this.factsOf(u);
+    const importedHere = facts.imports.get(name)?.file === unit.file;
+    for (const n of facts.callsByName.get(name) ?? []) {
+      const f = n.childForFieldName('function');
+      if (!f) continue;
+      if (f.type === 'identifier') {
+        if (cls === undefined && (sameFile || importedHere)) out.push({ node: n, unit: u });
+        continue;
       }
+      if (f.type !== 'member_expression') continue;
+      const recv = f.childForFieldName('object');
+      if (!recv) continue;
+      if (cls === undefined) {
+        // `api.getItems()` with `import * as api from './api'` or a default export object.
+        const base = recv.type === 'identifier' ? facts.imports.get(recv.text)?.file : undefined;
+        if (base === unit.file) out.push({ node: n, unit: u });
+        continue;
+      }
+      if (recv.type === 'this' && sameFile) { out.push({ node: n, unit: u }); continue; }
+      if (this.receiverIs(recv, cls, u)) out.push({ node: n, unit: u });
     }
-    return out;
   }
 
   /** Whether `recv` (`this.authService`, `authService`) holds an instance of `cls`. */
   private receiverIs(recv: SyntaxNode, cls: string, u: ScriptUnit): boolean {
     const name = recv.type === 'member_expression' ? recv.childForFieldName('property')?.text : recv.type === 'identifier' ? recv.text : undefined;
     if (!name) return false;
-    const key = `${u.file}:${u.lineOffset}:${name}:${cls}`;
+    const key = `${unitKey(u)}:${name}:${cls}`;
     const cached = this.receiverCache.get(key);
     if (cached !== undefined) return cached;
     const r = this.receiverTyped(name, cls, u);
@@ -734,9 +1093,8 @@ export class FrontendTracer {
   }
 
   private receiverTyped(name: string, cls: string, u: ScriptUnit): boolean {
-    for (const n of allNodes(u.root)) {
-      if ((n.type === 'required_parameter' || n.type === 'optional_parameter' || n.type === 'public_field_definition')
-        && (n.childForFieldName('pattern') ?? n.childForFieldName('name'))?.text === name) {
+    for (const n of this.factsOf(u).typed) {
+      if ((n.childForFieldName('pattern') ?? n.childForFieldName('name'))?.text === name) {
         const t = n.childForFieldName('type')?.text ?? n.text;
         if (new RegExp(`\\b${cls}\\b`).test(t)) return true;
       }
@@ -786,10 +1144,8 @@ export class FrontendTracer {
   ): void {
     const name = ident.text;
     this.touch(unit, ident);
-    for (const n of nodesWithin(scope, () => false)) {
+    for (const n of this.identifiersIn(scope, name)) {
       if (n.id === ident.id || n.id === except?.id) continue;
-      if (n.type !== 'identifier' && n.type !== 'shorthand_property_identifier') continue;
-      if (n.text !== name) continue;
       if (this.shadowed(n, scope, name)) continue;
       // Skip the left side of an assignment and declarations of the same name.
       const p = n.parent;
@@ -824,18 +1180,17 @@ export class FrontendTracer {
   }
 
   private scopeOfDeclaration(ident: SyntaxNode): SyntaxNode | null {
-    let p = ident.parent;
     // A parameter's scope is its function; a variable's, the enclosing function or program.
-    while (p && !SCOPE_TYPES.has(p.type)) p = p.parent;
-    return p;
+    return nearestScope(ident);
   }
 
   /** The declaration (identifier and scope) a reference resolves to. */
   private declarationOf(ref: SyntaxNode): { ident: SyntaxNode; scope: SyntaxNode } | null {
     let scope: SyntaxNode | null = ref.parent;
+    const name = ref.text;
     while (scope) {
       if (SCOPE_TYPES.has(scope.type)) {
-        const d = findDeclaration(scope, ref.text);
+        const d = this.declarationIn(scope, name);
         if (d) return { ident: d, scope };
       }
       scope = scope.parent;
@@ -843,20 +1198,37 @@ export class FrontendTracer {
     return null;
   }
 
+  /** The identifier that declares `name` directly in `scope` (`declarationsIn`, read once per scope). */
+  private declarationIn(scope: SyntaxNode, name: string): SyntaxNode | null {
+    let names = this.declCache.get(scope.id);
+    if (!names) this.declCache.set(scope.id, names = declarationsIn(scope));
+    return names.get(name) ?? null;
+  }
+
+  /** The identifiers named `name` in `scope`, once per scope and name. */
+  private identifiersIn(scope: SyntaxNode, name: string): SyntaxNode[] {
+    let byName = this.identCache.get(scope.id);
+    if (!byName) {
+      byName = new Map();
+      for (const n of nodesWithin(scope, () => false)) {
+        if (n.type !== 'identifier' && n.type !== 'shorthand_property_identifier') continue;
+        const list = byName.get(n.text);
+        if (list) list.push(n); else byName.set(n.text, [n]);
+      }
+      this.identCache.set(scope.id, byName);
+    }
+    return byName.get(name) ?? [];
+  }
+
   /** For a `setX` from `const [x, setX] = useState(...)`, the `x` declaration. */
-  private useStateValue(setter: SyntaxNode): { ident: SyntaxNode; scope: SyntaxNode } | null {
+  private useStateValue(setter: SyntaxNode, unit: ScriptUnit): { ident: SyntaxNode; scope: SyntaxNode } | null {
+    const states = this.facts.get(unit)?.states;
+    if (!states || states.size === 0) return null;
     let scope: SyntaxNode | null = setter.parent;
     while (scope) {
       if (SCOPE_TYPES.has(scope.type)) {
-        for (const n of nodesWithin(scope, c => FUNCTION_TYPES.has(c.type))) {
-          if (n.type !== 'variable_declarator') continue;
-          const name = n.childForFieldName('name');
-          const value = n.childForFieldName('value');
-          if (name?.type !== 'array_pattern' || value?.type !== 'call_expression') continue;
-          if (!/^(?:React\.)?use(?:State|Reducer)$/.test(value.childForFieldName('function')?.text ?? '')) continue;
-          const [v, s] = name.namedChildren;
-          if (s?.text === setter.text && v?.type === 'identifier') return { ident: v, scope };
-        }
+        const v = states.get(scope.id)?.get(setter.text);
+        if (v) return { ident: v, scope };
       }
       scope = scope.parent;
     }
@@ -879,11 +1251,14 @@ export class FrontendTracer {
       }
       const imp = this.facts.get(unit)?.imports.get(fn.text);
       if (imp) {
-        for (const u of this.units) {
-          if (u.file !== imp.file) continue;
-          const f = exportedFunction(u.root, imp.imported);
-          if (f) return { fn: f, unit: u };
+        const u = this.unitByFile.get(imp.file);
+        if (!u) {
+          // A function of a module not loaded: take this value up again if it is added.
+          this.defer(imp.file);
+          return null;
         }
+        const f = exportedFunction(u.root, imp.imported);
+        if (f) return { fn: f, unit: u };
       }
       return null;
     }
@@ -897,13 +1272,18 @@ export class FrontendTracer {
     return null;
   }
 
+  /**
+   * The escape a function written in the project is, judged from its body
+   * (html-context.ts). A function that returns nothing, or builds markup,
+   * is not one: the value is followed into it instead.
+   */
   private escapeOf(fn: SyntaxNode, unit: ScriptUnit): Escape | null {
-    const key = fn.id * 31 + unit.lineOffset;
+    const key = `${unitKey(unit)}:${fn.id}`;
     if (this.escapeCache.has(key)) return this.escapeCache.get(key) ?? null;
     const name = (fn.childForFieldName('name')?.text ?? (fn.parent?.type === 'variable_declarator' ? fn.parent.childForFieldName('name')?.text : '')) ?? '';
-    const body = fn.childForFieldName('body')?.text ?? '';
-    // A function that builds markup is not an escape, whatever it replaces.
-    const esc = /<\w/.test(body.replace(/'<'|"<"|\/<\/|&lt;/g, '')) ? undefined : escapeFromBody(name, body);
+    const body = fn.childForFieldName('body');
+    const text = body?.text ?? '';
+    const esc = body && returnsValue(fn) && !/<\w/.test(text.replace(/'<'|"<"|\/<\/|&lt;/g, '')) ? escapeFromBody(name, text) : undefined;
     this.escapeCache.set(key, esc ?? null);
     return esc ?? null;
   }
@@ -925,6 +1305,25 @@ export class FrontendTracer {
     if (sink.file === unit.file) lines.add(sink.line);
     this.hits.push({ call, path: label.path, events: label.events, steps: label.steps, sink });
   }
+}
+
+/** The name (and class, for a method) callers use for `fn`. */
+function calleeIdentity(fn: SyntaxNode): { name?: string; cls?: string } {
+  if (fn.type === 'function_declaration') return { name: fn.childForFieldName('name')?.text };
+  if (fn.type === 'method_definition') {
+    return { name: fn.childForFieldName('name')?.text, cls: fn.parent?.parent?.childForFieldName('name')?.text };
+  }
+  if (fn.parent?.type === 'variable_declarator') return { name: fn.parent.childForFieldName('name')?.text };
+  if (fn.parent?.type === 'pair') return { name: fn.parent.childForFieldName('key')?.text };
+  return {};
+}
+
+/** Whether a function hands back a value: an expression body, or a `return` with one. */
+function returnsValue(fn: SyntaxNode): boolean {
+  const body = fn.childForFieldName('body');
+  if (!body) return false;
+  if (body.type !== 'statement_block') return true;
+  return nodesWithin(body, c => FUNCTION_TYPES.has(c.type)).some(n => n.type === 'return_statement' && n.namedChildren.length > 0);
 }
 
 function paramList(fn: SyntaxNode): SyntaxNode[] {
@@ -955,35 +1354,38 @@ function patternNames(p: SyntaxNode | null | undefined): string[] {
   return p.namedChildren.flatMap(patternNames);
 }
 
-/** The identifier that declares `name` directly in `scope` (not in a nested function). */
-function findDeclaration(scope: SyntaxNode, name: string): SyntaxNode | null {
-  if (FUNCTION_TYPES.has(scope.type)) {
-    for (const p of paramList(scope)) {
-      const id = findIdent(p, name);
-      if (id) return id;
-    }
-  }
+/**
+ * The names declared directly in `scope` (not in a nested function), each
+ * with the identifier that declares it: a function scope's parameters first,
+ * then the first declaration of the name in source order.
+ */
+function declarationsIn(scope: SyntaxNode): Map<string, SyntaxNode> {
+  const out = new Map<string, SyntaxNode>();
+  const add = (p: SyntaxNode | null | undefined): void => {
+    for (const id of patternIdents(p)) if (!out.has(id.text)) out.set(id.text, id);
+  };
+  if (FUNCTION_TYPES.has(scope.type)) for (const p of paramList(scope)) add(p);
   for (const n of nodesWithin(scope, c => c.id !== scope.id && FUNCTION_TYPES.has(c.type))) {
-    if (n.type === 'variable_declarator') {
-      const id = findIdent(n.childForFieldName('name'), name);
-      if (id) return id;
-    } else if (n.type === 'function_declaration' && n.id !== scope.id && n.childForFieldName('name')?.text === name) {
-      return n.childForFieldName('name');
+    if (n.type === 'variable_declarator') add(n.childForFieldName('name'));
+    else if (n.type === 'function_declaration' && n.id !== scope.id) {
+      const id = n.childForFieldName('name');
+      if (id && !out.has(id.text)) out.set(id.text, id);
     }
   }
-  return null;
+  return out;
 }
 
-function findIdent(p: SyntaxNode | null | undefined, name: string): SyntaxNode | null {
-  if (!p) return null;
-  if ((p.type === 'identifier' || p.type === 'shorthand_property_identifier_pattern') && p.text === name) return p;
+/** The identifiers a declaration pattern holds, in source order. */
+function patternIdents(p: SyntaxNode | null | undefined): SyntaxNode[] {
+  if (!p) return [];
+  if (p.type === 'identifier' || p.type === 'shorthand_property_identifier_pattern') return [p];
+  const out: SyntaxNode[] = [];
   for (const c of p.namedChildren) {
     if (c.type === 'type_annotation') continue;
     if (p.type === 'pair_pattern' && c.id === p.childForFieldName('key')?.id) continue;
-    const r = findIdent(c, name);
-    if (r) return r;
+    out.push(...patternIdents(c));
   }
-  return null;
+  return out;
 }
 
 function exportedFunction(root: SyntaxNode, name: string): SyntaxNode | null {
@@ -998,6 +1400,41 @@ function exportedFunction(root: SyntaxNode, name: string): SyntaxNode | null {
         const v = d.childForFieldName('value');
         if (d.childForFieldName('name')?.text === name && v && FUNCTION_TYPES.has(v.type)) return v;
       }
+    }
+  }
+  return null;
+}
+
+/**
+ * The value a module exports as `name`: `export const name = …`,
+ * `const name = …` with `export { name }`, or `export default …`.
+ */
+function exportedValue(root: SyntaxNode, name: string): SyntaxNode | null {
+  const topLevel = (local: string): SyntaxNode | null => {
+    for (const n of root.namedChildren) {
+      const decl = n.type === 'export_statement' ? n.namedChildren.find(c => c.type === 'lexical_declaration' || c.type === 'variable_declaration') : n;
+      if (decl?.type !== 'lexical_declaration' && decl?.type !== 'variable_declaration') continue;
+      for (const d of decl.namedChildren) {
+        if (d.type === 'variable_declarator' && d.childForFieldName('name')?.text === local) return d.childForFieldName('value');
+      }
+    }
+    return null;
+  };
+  for (const n of root.namedChildren) {
+    if (n.type !== 'export_statement') continue;
+    if (name === 'default' && /^export\s+default\b/.test(n.text)) {
+      const v = n.childForFieldName('value');
+      return v?.type === 'identifier' ? topLevel(v.text) : v;
+    }
+    const decl = n.namedChildren.find(c => c.type === 'lexical_declaration' || c.type === 'variable_declaration');
+    for (const d of decl?.namedChildren ?? []) {
+      if (d.type === 'variable_declarator' && d.childForFieldName('name')?.text === name) return d.childForFieldName('value');
+    }
+    const clause = n.namedChildren.find(c => c.type === 'export_clause');
+    for (const s of clause?.namedChildren ?? []) {
+      if (s.type !== 'export_specifier') continue;
+      const local = s.childForFieldName('name')?.text ?? '';
+      if ((s.childForFieldName('alias')?.text ?? local) === name) return topLevel(local);
     }
   }
   return null;

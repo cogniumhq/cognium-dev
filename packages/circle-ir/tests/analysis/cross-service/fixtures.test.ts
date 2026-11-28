@@ -112,6 +112,33 @@ describe('cross-service taint on two-sided fixtures', () => {
     expect(path?.hops.at(-1)?.variable).toBe('escapeHtml() does not cover quoted title attribute');
   });
 
+  it('Spring REST → static page: fetched rows passed through page functions reach each attribute', async () => {
+    const name = 'spring-page-helpers';
+    const p = await scan(name);
+    const controller = 'src/main/java/com/example/exhibits/ExhibitController.java';
+    const page = 'src/main/resources/static/index.html';
+    // The page's URL is built on its own path (a tail match, 0.6). The rows go
+    // refresh() → render() → rows.map(x => card(x)) / entry(x); escapeText() is a
+    // DOM text escape, which covers no quote.
+    expect(paths(name, p)).toEqual([
+      // caption (line 28) in alt="..." of card(), maker (29) in title="..." of entry().
+      `${controller}:28 -> ${page}:24`,
+      `${controller}:29 -> ${page}:30`,
+      // The upload's file name (34) in src="...".
+      `${controller}:34 -> ${page}:24`,
+    ]);
+    const tails = p.taint_paths.filter(t => t.tags?.includes('cross-service')).map(t => t.confidence);
+    expect(tails).toEqual([0.6, 0.6, 0.6]);
+    // render() sets text and writes innerHTML but returns nothing: it is followed, not taken for an escape.
+    const path = p.taint_paths.find(t => t.sink.line === 30 && t.tags?.includes('cross-service'));
+    expect(path?.hops.map(h => `${rel(name, h.file).split('/').pop()}:${h.line}`)).toEqual(expect.arrayContaining([
+      'ExhibitController.java:29', 'ExhibitController.java:33', 'index.html:41', 'index.html:42', 'index.html:33', 'index.html:36',
+      'index.html:29', 'index.html:30',
+    ]));
+    // The figcaption and link text are escaped for element content.
+    expect(paths(name, p).some(x => x.endsWith(`${page}:25`) || x.endsWith(`${page}:31`))).toBe(false);
+  });
+
   it('NestJS → Angular: a handler returning @Query() text reaches bypassSecurityTrustHtml', async () => {
     const p = await scan('nest-angular');
     expect(paths('nest-angular', p)).toEqual([

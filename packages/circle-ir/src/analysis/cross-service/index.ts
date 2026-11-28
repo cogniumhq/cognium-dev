@@ -13,30 +13,53 @@
  * Thymeleaf templates are checked against the model their handlers set.
  *
  * Every finding is an XSS (CWE-79) taint path from the backend source line,
- * through the save and the route, to the sink.
+ * through the save and the route, to the sink. Its confidence is the
+ * strength of the call's match to the route (paths.ts): a whole known path
+ * on the page's own server, a path after a base that is the project's own
+ * API, or a weak match (another host, a dynamic segment standing for a
+ * literal one), which is reported only with `includeSpeculative`. Only a
+ * whole-path match decides the per-file flows of the call's response.
  *
- * The module parses only files that can take part: backend files that
- * register routes and front-end files that make HTTP calls (or call a
- * function that does). It needs the parser initialised (`initAnalyzer`), and
- * does nothing without it.
+ * The module reads only files that can take part: backend files that
+ * register routes (and, for Go, the files that declare handlers, structs or
+ * stores) and front-end files that make HTTP calls, call a function that
+ * does, or hold a module a URL is read from. It reuses the syntax trees the
+ * caller kept, parses the rest, and skips files over its size budget, which
+ * it names in `skipped`. It needs the parser initialised (`initAnalyzer`),
+ * and does nothing without it.
  */
 import type { CircleIR, SupportedLanguage, TaintHop, TaintPath } from '../../types/index.js';
 import { parse, disposeTree, isInitialized, type Tree } from '../../core/parser.js';
+import { logger } from '../../utils/logger.js';
 import { buildJavaIndex, analyzeJavaFile } from './java-backend.js';
 import { analyzeNestFile, analyzeExpressFile, expressRoutes, nestGlobalPrefixes, type ExpressFile } from './js-backend.js';
 import { analyzeGoFile, emptyGoIndex, indexGoFile } from './go-backend.js';
 import { analyzePythonFile, pythonPrefixes } from './py-backend.js';
 import { FrontendTracer, type ClientCall, type ScriptUnit, type SinkHit } from './frontend.js';
 import { analyzeTemplates } from './thymeleaf.js';
-import { matchRoutes } from './paths.js';
+import { MATCH_CONFIDENCE, matchRoutes, type RouteMatch } from './paths.js';
 import { resolveModule } from './modules.js';
 import { safeIn, describeContext, type Escape, type HtmlContext } from './html-context.js';
 import { firstOrigin, hasOpaque, lookup, merge, resolveReads } from './value.js';
 import type { BackendRoute, Origin, StoreWrite, TV, ViewModel } from './types.js';
 
+type InputFile = { code: string; filePath: string; language: SupportedLanguage };
+
 export interface CrossServiceInput {
-  files: ReadonlyArray<{ code: string; filePath: string; language: SupportedLanguage }>;
+  files: ReadonlyArray<InputFile>;
   analyses: ReadonlyArray<{ file: string; analysis: CircleIR }>;
+  /**
+   * Syntax trees of whole files the caller already parsed, by file path, with
+   * the grammar this module would use. They are read, not disposed: the
+   * caller keeps them and disposes them.
+   */
+  trees?: ReadonlyMap<string, Tree>;
+  /** Also report links that rest on a weak match (another host, a dynamic segment for a literal one). */
+  includeSpeculative?: boolean;
+  /** A file longer than this (characters) is not read. Default 512 KiB. */
+  maxFileChars?: number;
+  /** The phase reads at most this many characters of source in all. Default 24 MiB. */
+  maxTotalChars?: number;
 }
 
 /**
@@ -53,6 +76,8 @@ export interface Superseded {
 export interface CrossServiceResult {
   taintPaths: TaintPath[];
   superseded: Superseded[];
+  /** Files the phase did not read, with the reason. */
+  skipped: Array<{ file: string; reason: string }>;
   stats: { routes: number; clientCalls: number; matchedCalls: number; templates: number; ms: number };
 }
 
@@ -61,43 +86,116 @@ export const CROSS_SERVICE_TAG = 'cross-service';
 const BACKEND_JAVA = /@(?:Rest)?Controller\b|@(?:Get|Post|Put|Delete|Patch|Request)Mapping\b/;
 // A NestJS controller, or a module that loads Express.
 const BACKEND_JS = /@nestjs\/common|\brequire\(\s*['"]express['"]\s*\)|\bfrom\s+['"]express['"]/;
+// What the NestJS and Express readers act on: a controller class, or an app or router made in the file.
+const NEST_CONTROLLER = /@Controller\s*\(/;
+const EXPRESS_FACTORY = /\bexpress\s*\(|\bRouter\b|require\(\s*['"]express['"]\s*\)\s*\(/;
 // A route registration: a router method called with a path literal.
 const BACKEND_GO = /\.(?:HandleFunc|Handle|GET|POST|PUT|DELETE|PATCH|Any|Get|Post|Put|Delete|Patch|Route|Group|PathPrefix)\(\s*"(?:[A-Z]+ )?\//;
+// What a Go file can add to the route analysis: a struct a body decodes into, a
+// handler or helper that takes the response, a collection variable, a mount.
+const GO_FACTS = /\bstruct\s*\{|http\.ResponseWriter|\*http\.Request|\*gin\.Context|echo\.Context|fiber\.Ctx|\.Collection\(|\.Mount\(/;
 const BACKEND_PY = /@\w+\.(?:route|get|post|put|delete|patch|api_route)\(/;
 const CLIENT_JS = /\bfetch\s*\(|\baxios\b|\bHttpClient\b|(?:\$|\bjQuery)\.(?:getJSON|get|post)\s*\(/;
 const TEMPLATE = /\bth:utext\b|\[\(/;
 
+const DEFAULT_MAX_FILE_CHARS = 512 * 1024;
+const DEFAULT_MAX_TOTAL_CHARS = 24 * 1024 * 1024;
+
 /** Names too common to pick the files a wrapper's callers may be in by text. */
 const COMMON_NAMES = new Set(['get', 'post', 'put', 'delete', 'patch', 'request', 'fetch', 'then', 'load', 'send', 'init', 'run']);
 
-function empty(ms = 0): CrossServiceResult {
-  return { taintPaths: [], superseded: [], stats: { routes: 0, clientCalls: 0, matchedCalls: 0, templates: 0, ms } };
+function empty(ms = 0, skipped: Array<{ file: string; reason: string }> = []): CrossServiceResult {
+  return { taintPaths: [], superseded: [], skipped, stats: { routes: 0, clientCalls: 0, matchedCalls: 0, templates: 0, ms } };
+}
+
+function isScript(language: SupportedLanguage): boolean {
+  return language === 'javascript' || language === 'typescript' || language === 'tsx';
 }
 
 function grammarFor(file: string, language: SupportedLanguage): SupportedLanguage {
   const lower = file.toLowerCase();
-  if (language === 'javascript' || language === 'typescript' || language === 'tsx') {
+  if (isScript(language)) {
     return lower.endsWith('.tsx') || lower.endsWith('.jsx') ? 'tsx' : language === 'tsx' ? 'tsx' : language;
   }
   return language;
 }
 
+interface Selection {
+  backend: InputFile[];
+  /** Front-end files: scripts and pages that make HTTP calls, and modules that import such a script. */
+  clients: InputFile[];
+  templates: InputFile[];
+}
+
+/** The files the phase starts from. */
+function selectFiles(files: ReadonlyArray<InputFile>): Selection | null {
+  const backend = files.filter(f =>
+    (f.language === 'java' && BACKEND_JAVA.test(f.code))
+    || (isScript(f.language) && BACKEND_JS.test(f.code))
+    || (f.language === 'go' && BACKEND_GO.test(f.code))
+    || (f.language === 'python' && BACKEND_PY.test(f.code)));
+  if (backend.length === 0) return null;
+  const clients = files.filter(f =>
+    (isScript(f.language) && CLIENT_JS.test(f.code))
+    || (f.language === 'html' && /<script\b/i.test(f.code) && CLIENT_JS.test(f.code)));
+  const templates = files.filter(f => f.language === 'html' && TEMPLATE.test(f.code) && /\/templates\//.test(f.filePath));
+  if (clients.length === 0 && templates.length === 0) return null;
+  // A module that imports a client module (an axios instance, an API helper) can call it.
+  const projectFiles = new Set(files.map(f => f.filePath));
+  const clientSet = new Set(clients.map(f => f.filePath));
+  for (const f of files) {
+    if (!isScript(f.language) || clientSet.has(f.filePath)) continue;
+    for (const m of f.code.matchAll(/(?:\bfrom\s*|\brequire\(\s*)['"](\.[^'"\n]*)['"]/g)) {
+      const target = resolveModule(f.filePath, m[1], projectFiles);
+      if (target && clientSet.has(target)) { clients.push(f); break; }
+    }
+  }
+  return { backend, clients, templates };
+}
+
+/**
+ * The whole files whose syntax trees the route phase reads first, so a
+ * caller that parses them anyway can keep the trees for it (`trees`). Files
+ * it reads only in a later round are parsed then. Empty when the project has
+ * no backend route or no front end for one.
+ */
+export function crossServiceTreeFiles(files: ReadonlyArray<InputFile>): Set<string> {
+  const sel = selectFiles(files);
+  const out = new Set<string>();
+  if (!sel) return out;
+  for (const f of sel.backend) {
+    if (f.language === 'go') continue;
+    // A JS/TS module is read only for a controller class or an app or router made in it.
+    if (isScript(f.language) && !NEST_CONTROLLER.test(f.code) && !EXPRESS_FACTORY.test(f.code)) continue;
+    out.add(f.filePath);
+  }
+  if (sel.backend.some(f => f.language === 'go')) {
+    for (const f of files) if (f.language === 'go' && (BACKEND_GO.test(f.code) || GO_FACTS.test(f.code))) out.add(f.filePath);
+  }
+  if (sel.backend.length > 0) for (const f of sel.clients) if (f.language !== 'html') out.add(f.filePath);
+  return out;
+}
+
 /** Inline `<script>` blocks of a page that hold JavaScript, with the line each starts on. */
 export function inlineScripts(html: string): Array<{ code: string; lineOffset: number }> {
   const out: Array<{ code: string; lineOffset: number }> = [];
+  const lower = html.toLowerCase();
   const re = /<script\b([^>]*)>/gi;
+  let line = 0;
+  let counted = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(html)) !== null) {
     const attrs = m[1];
     const start = m.index + m[0].length;
-    const end = html.toLowerCase().indexOf('</script', start);
+    const end = lower.indexOf('</script', start);
     if (end < 0) break;
     re.lastIndex = end;
     if (/\bsrc\s*=/.test(attrs)) continue;
     const type = /\btype\s*=\s*["']?([^"'\s>]+)/i.exec(attrs)?.[1]?.toLowerCase();
     if (type && !/^(?:text\/javascript|application\/javascript|module|text\/babel)$/.test(type)) continue;
-    const lineOffset = html.slice(0, start).split('\n').length - 1;
-    out.push({ code: html.slice(start, end), lineOffset });
+    for (let i = html.indexOf('\n', counted); i >= 0 && i < start; i = html.indexOf('\n', i + 1)) line++;
+    counted = start;
+    out.push({ code: html.slice(start, end), lineOffset: line });
   }
   return out;
 }
@@ -107,26 +205,43 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
   if (!isInitialized()) return empty();
   const codeOf = new Map(input.files.map(f => [f.filePath, f]));
   const linesOf = (file: string): string[] => (codeOf.get(file)?.code ?? '').split('\n');
+  const maxFileChars = input.maxFileChars ?? DEFAULT_MAX_FILE_CHARS;
+  const maxTotalChars = input.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS;
+  const skipped: Array<{ file: string; reason: string }> = [];
+  const skippedSet = new Set<string>();
+  let totalChars = 0;
+  /** Whether a file is within the size budget; counts it when it is. */
+  const admit = (f: InputFile): boolean => {
+    if (skippedSet.has(f.filePath)) return false;
+    let reason: string | undefined;
+    if (f.code.length > maxFileChars) reason = `longer than the HTTP-route phase reads (${maxFileChars} characters)`;
+    else if (totalChars + f.code.length > maxTotalChars) reason = `past the HTTP-route phase's size budget (${maxTotalChars} characters)`;
+    if (reason) {
+      skippedSet.add(f.filePath);
+      skipped.push({ file: f.filePath, reason });
+      return false;
+    }
+    totalChars += f.code.length;
+    return true;
+  };
 
-  const backend = input.files.filter(f =>
-    (f.language === 'java' && BACKEND_JAVA.test(f.code))
-    || ((f.language === 'javascript' || f.language === 'typescript' || f.language === 'tsx') && BACKEND_JS.test(f.code))
-    || (f.language === 'go' && BACKEND_GO.test(f.code))
-    || (f.language === 'python' && BACKEND_PY.test(f.code)));
-  if (backend.length === 0) return empty(Date.now() - t0);
-  const isScript = (f: { language: SupportedLanguage }): boolean => f.language === 'javascript' || f.language === 'typescript' || f.language === 'tsx';
-  const clientFiles = input.files.filter(f =>
-    (isScript(f) && CLIENT_JS.test(f.code))
-    || (f.language === 'html' && /<script\b/i.test(f.code) && CLIENT_JS.test(f.code)));
+  const sel = selectFiles(input.files);
+  if (!sel) return empty(Date.now() - t0);
+  const { backend, clients: clientFiles, templates } = sel;
 
-  const templates = input.files.filter(f => f.language === 'html' && TEMPLATE.test(f.code) && /\/templates\//.test(f.filePath));
-  if (clientFiles.length === 0 && templates.length === 0) return empty(Date.now() - t0);
-
-  const trees: Tree[] = [];
-  const parseFile = async (code: string, file: string, language: SupportedLanguage): Promise<Tree | null> => {
+  const owned: Tree[] = [];
+  const read = new Map<string, Tree | null>();
+  /** A whole file's tree: the caller's, or parsed here once. */
+  const treeOf = async (f: InputFile): Promise<Tree | null> => {
+    if (read.has(f.filePath)) return read.get(f.filePath) ?? null;
+    const tree = !admit(f) ? null : input.trees?.get(f.filePath) ?? await parseOwned(f.code, grammarFor(f.filePath, f.language));
+    read.set(f.filePath, tree);
+    return tree;
+  };
+  const parseOwned = async (code: string, grammar: SupportedLanguage): Promise<Tree | null> => {
     try {
-      const t = await parse(code, grammarFor(file, language));
-      trees.push(t);
+      const t = await parse(code, grammar);
+      owned.push(t);
       return t;
     } catch {
       return null;
@@ -140,13 +255,12 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
     const views: ViewModel[] = [];
     const projectFiles = new Set(input.files.map(f => f.filePath));
 
-    const javaFiles = input.files.filter(f => f.language === 'java');
     if (backend.some(f => f.language === 'java')) {
       const index = buildJavaIndex(input.analyses
         .filter(a => a.analysis.meta.language === 'java')
         .map(a => ({ file: a.file, ir: a.analysis, code: codeOf.get(a.file)?.code ?? '' })));
-      for (const f of javaFiles.filter(x => BACKEND_JAVA.test(x.code))) {
-        const tree = await parseFile(f.code, f.filePath, 'java');
+      for (const f of backend.filter(x => x.language === 'java')) {
+        const tree = await treeOf(f);
         if (!tree) continue;
         const facts = analyzeJavaFile(f.filePath, tree.rootNode, linesOf(f.filePath), index);
         routes.push(...facts.routes);
@@ -155,16 +269,19 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
       }
     }
 
-    const jsBackend = backend.filter(f => f.language === 'javascript' || f.language === 'typescript' || f.language === 'tsx');
+    const jsBackend = backend.filter(f => isScript(f.language));
     if (jsBackend.length > 0) {
       const prefixes = input.files
         .filter(f => f.language === 'typescript' || f.language === 'javascript')
         .flatMap(f => nestGlobalPrefixes(f.code));
       const express = new Map<string, ExpressFile>();
       for (const f of jsBackend) {
-        const tree = await parseFile(f.code, f.filePath, f.language);
+        const nest = NEST_CONTROLLER.test(f.code) && /@nestjs\/common/.test(f.code);
+        // A module that only imports types or decorators registers no route.
+        if (!nest && !EXPRESS_FACTORY.test(f.code)) continue;
+        const tree = await treeOf(f);
         if (!tree) continue;
-        if (/@Controller\s*\(/.test(f.code) && /@nestjs\/common/.test(f.code)) routes.push(...analyzeNestFile(f.filePath, tree.rootNode, linesOf(f.filePath), prefixes));
+        if (nest) routes.push(...analyzeNestFile(f.filePath, tree.rootNode, linesOf(f.filePath), prefixes));
         const ex = analyzeExpressFile(f.filePath, tree.rootNode, linesOf(f.filePath), projectFiles);
         if (ex) express.set(f.filePath, ex);
       }
@@ -174,8 +291,8 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
     if (backend.some(f => f.language === 'go')) {
       const goIndex = emptyGoIndex();
       const goTrees: Array<{ file: string; tree: Tree }> = [];
-      for (const f of input.files.filter(x => x.language === 'go')) {
-        const tree = await parseFile(f.code, f.filePath, 'go');
+      for (const f of input.files.filter(x => x.language === 'go' && (BACKEND_GO.test(x.code) || GO_FACTS.test(x.code)))) {
+        const tree = await treeOf(f);
         if (!tree) continue;
         indexGoFile(f.filePath, tree.rootNode, f.code, goIndex);
         goTrees.push({ file: f.filePath, tree });
@@ -192,7 +309,7 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
       const prefixes = new Map<string, string>();
       for (const f of input.files.filter(x => x.language === 'python')) pythonPrefixes(f.code, prefixes);
       for (const f of pyBackend) {
-        const tree = await parseFile(f.code, f.filePath, 'python');
+        const tree = await treeOf(f);
         if (tree) routes.push(...analyzePythonFile(f.filePath, tree.rootNode, linesOf(f.filePath), prefixes));
       }
     }
@@ -212,78 +329,106 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
 
     // ---- Front end --------------------------------------------------------
     if (clientFiles.length > 0 && routes.length > 0) {
-      // A module that imports a client module (an axios instance, an API helper) can call it.
-      const clientSet = new Set(clientFiles.map(f => f.filePath));
-      for (const f of input.files) {
-        if (!isScript(f) || clientSet.has(f.filePath)) continue;
-        for (const m of f.code.matchAll(/(?:\bfrom\s*|\brequire\(\s*)['"](\.[^'"\n]*)['"]/g)) {
-          const target = resolveModule(f.filePath, m[1], projectFiles);
-          if (target && clientSet.has(target)) { clientFiles.push(f); break; }
-        }
-      }
-      const units: ScriptUnit[] = [];
       const loaded = new Set<string>();
-      const load = async (f: { code: string; filePath: string; language: SupportedLanguage }): Promise<void> => {
-        if (loaded.has(f.filePath)) return;
+      const loadable = (file: string): boolean => {
+        const f = codeOf.get(file);
+        return !!f && isScript(f.language) && !loaded.has(file) && !skippedSet.has(file);
+      };
+      const tracer = new FrontendTracer(projectFiles, loadable);
+      const load = async (f: InputFile): Promise<ScriptUnit[]> => {
+        if (loaded.has(f.filePath)) return [];
         loaded.add(f.filePath);
         const lines = f.code.split('\n');
         if (f.language === 'html') {
+          if (!admit(f)) return [];
+          const out: ScriptUnit[] = [];
           for (const s of inlineScripts(f.code)) {
-            const tree = await parseFile(s.code, f.filePath + '.js', 'javascript');
-            if (tree) units.push({ file: f.filePath, lineOffset: s.lineOffset, root: tree.rootNode, lines });
+            const tree = await parseOwned(s.code, 'javascript');
+            if (tree) out.push({ file: f.filePath, lineOffset: s.lineOffset, root: tree.rootNode, lines });
           }
-          return;
+          return out;
         }
-        const tree = await parseFile(f.code, f.filePath, f.language);
-        if (tree) units.push({ file: f.filePath, lineOffset: 0, root: tree.rootNode, lines });
+        const tree = await treeOf(f);
+        return tree ? [{ file: f.filePath, lineOffset: 0, root: tree.rootNode, lines }] : [];
       };
-      for (const f of clientFiles) await load(f);
 
-      // A function that returns a call's response is followed to its callers,
-      // which may be in files with no HTTP call of their own: load the files
-      // that name it and trace again (a few rounds at most).
-      let tracer = new FrontendTracer(units, projectFiles);
-      let matched = new Map<ClientCall, BackendRoute[]>();
-      const searched = new Set<string>();
-      for (let round = 0; round < 3; round++) {
-        tracer = new FrontendTracer(units, projectFiles);
-        matched = new Map();
-        const calls = tracer.findCalls();
-        clientCalls = calls.length;
+      const matched = new Map<ClientCall, RouteMatch>();
+      const take = (calls: readonly ClientCall[]): void => {
         for (const c of calls) {
-          const rs = matchRoutes(c.method, c.url, routes, []);
-          if (rs.length === 0) continue;
-          matched.set(c, rs);
+          clientCalls++;
+          const m = matchRoutes(c.method, c.url, routes, []);
+          if (m.routes.length === 0) continue;
+          if (m.strength === 'weak' && input.includeSpeculative !== true) continue;
+          matched.set(c, m);
           tracer.trace(c);
         }
-        const fresh = [...tracer.wanted].filter(n => !searched.has(n) && !COMMON_NAMES.has(n));
-        if (fresh.length === 0) break;
-        for (const n of fresh) searched.add(n);
-        const before = units.length;
+      };
+      const first: ScriptUnit[] = [];
+      for (const f of clientFiles) first.push(...await load(f));
+      take(tracer.addUnits(first));
+
+      // A function that returns a call's response is followed to its callers,
+      // which may be in files with no HTTP call of their own; a URL or a
+      // response value may need a module the front end imports. Load the
+      // files that name such a function, and those modules, and go on (a few
+      // rounds at most). Which files call a name is read once, on demand.
+      let callers: Map<string, string[]> | null = null;
+      const callersByName = (): Map<string, string[]> => {
+        if (callers) return callers;
+        callers = new Map();
         for (const f of input.files) {
-          if (loaded.has(f.filePath)) continue;
-          if (!(f.language === 'javascript' || f.language === 'typescript' || f.language === 'tsx')) continue;
-          if (fresh.some(n => f.code.includes(n + '('))) await load(f);
+          if (!isScript(f.language) || loaded.has(f.filePath)) continue;
+          const names = new Set<string>();
+          for (const m of f.code.matchAll(/([A-Za-z_$][\w$]*)\s*\(/g)) names.add(m[1]);
+          for (const n of names) {
+            const list = callers.get(n);
+            if (list) list.push(f.filePath); else callers.set(n, [f.filePath]);
+          }
         }
-        if (units.length === before) break;
+        return callers;
+      };
+      const searched = new Set<string>();
+      for (let round = 0; round < 3; round++) {
+        const names = [...tracer.wanted].filter(n => !searched.has(n) && !COMMON_NAMES.has(n));
+        for (const n of names) searched.add(n);
+        const toLoad = new Set<string>(tracer.wantedModules);
+        if (names.length > 0) for (const n of names) for (const file of callersByName().get(n) ?? []) toLoad.add(file);
+        const added: ScriptUnit[] = [];
+        for (const file of toLoad) {
+          const f = codeOf.get(file);
+          if (f && isScript(f.language)) added.push(...await load(f));
+        }
+        for (const file of toLoad) tracer.wantedModules.delete(file);
+        if (added.length === 0) break;
+        const calls = tracer.addUnits(added);
+        tracer.resume();
+        take(calls);
       }
+      take(tracer.flushPending());
       matchedCalls = matched.size;
 
-      const reported = new Set<string>();
+      // One path per source and sink line, from the strongest match that reaches it.
+      const best = new Map<string, TaintPath>();
       for (const hit of tracer.hits) {
-        for (const r of matched.get(hit.call) ?? []) {
+        const m = matched.get(hit.call);
+        if (!m) continue;
+        for (const r of m.routes) {
           const origin = hitOrigin(hit, r.response);
           if (!origin) continue;
           const verdict = sanitised(hit, origin);
           if (verdict.safe) continue;
-          // One path per source and sink line: a template two writes reach is one finding per write place.
           const key = `${origin.file}:${origin.line}>${hit.sink.file}:${hit.sink.line}`;
-          if (reported.has(key)) continue;
-          reported.add(key);
-          taintPaths.push(frontendPath(hit, r, origin, verdict.why, taintPaths.length));
+          const confidence = MATCH_CONFIDENCE[m.strength];
+          const have = best.get(key);
+          if (have && have.confidence >= confidence) continue;
+          best.set(key, frontendPath(hit, r, origin, verdict.why, confidence));
         }
       }
-      for (const [c, rs] of matched) {
+      for (const p of best.values()) taintPaths.push({ ...p, id: `cs-${taintPaths.length}-${p.id}` });
+      for (const [c, m] of matched) {
+        // Only a whole known path on the project's own server decides the call's response.
+        if (m.strength !== 'exact') continue;
+        const rs = m.routes;
         // A handler the analysis could not read decides nothing.
         if (rs.some(r => r.unresolved || hasOpaque(r.response))) continue;
         const clean = rs.every(r => !firstOrigin(r.response));
@@ -320,13 +465,17 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
       }
     }
 
+    if (skipped.length > 0) {
+      logger.warn('analyzeCrossService: files over the size budget were not read', { skipped: skipped.length, maxFileChars, maxTotalChars });
+    }
     return {
       taintPaths,
       superseded,
+      skipped,
       stats: { routes: routes.length, clientCalls, matchedCalls, templates: templates.length, ms: Date.now() - t0 },
     };
   } finally {
-    for (const t of trees) disposeTree(t);
+    for (const t of owned) disposeTree(t);
   }
 }
 
@@ -371,7 +520,7 @@ function dedupeHops(hops: TaintHop[]): TaintHop[] {
   return out;
 }
 
-function frontendPath(hit: SinkHit, route: BackendRoute, origin: Origin, why: string, n: number): TaintPath {
+function frontendPath(hit: SinkHit, route: BackendRoute, origin: Origin, why: string, confidence: number): TaintPath {
   const c = hit.call;
   const callLine = c.node.startPosition.row + 1 + c.unit.lineOffset;
   const methods = route.methods ? [...route.methods].join('|') : 'ANY';
@@ -391,13 +540,13 @@ function frontendPath(hit: SinkHit, route: BackendRoute, origin: Origin, why: st
     { file: hit.sink.file, method: hit.sink.what, line: hit.sink.line, code: hit.sink.code, variable: why },
   ]);
   return {
-    id: `cs-${n}-${origin.file}:${origin.line}→${hit.sink.file}:${hit.sink.line}`,
+    id: `${origin.file}:${origin.line}→${hit.sink.file}:${hit.sink.line}`,
     source: { file: origin.file, line: origin.line, type: origin.type, code: origin.code },
     sink: { file: hit.sink.file, line: hit.sink.line, type: 'xss', cwe: 'CWE-79', code: hit.sink.code },
     hops,
     sanitizers_in_path: [],
     path_exists: true,
-    confidence: 0.8,
+    confidence,
     tags: [CROSS_SERVICE_TAG],
   };
 }

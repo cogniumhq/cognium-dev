@@ -71,7 +71,23 @@ function pathArgs(args: SyntaxNode[]): string[] {
 // Expression evaluation in a handler
 // ---------------------------------------------------------------------------
 
-const CLEAN_CALLS = /^(?:Number|parseInt|parseFloat|Boolean|isNaN|encodeURIComponent|encodeURI|escape|escapeHtml|sanitize|sanitizeHtml|xss|filterXSS|(?:validator|he|_|lodash|DOMPurify|purify|Math|crypto|bcrypt|uuid)\.\w+|Date\.now)$/;
+/**
+ * Calls whose result carries no request text: HTML escapes and sanitisers
+ * (`he.encode`, `validator.escape`, `_.escape`, `DOMPurify.sanitize`), URL
+ * encoders, number, boolean and date conversions, validator checks
+ * (`validator.isEmail`), hashes and ids. A decoder (`he.decode`,
+ * `validator.unescape`, `_.unescape`) or any other library call is not one:
+ * `_.template(t)` compiles the text and `_.get(req.body, 'x')` returns it.
+ */
+const CLEAN_CALLS = new RegExp('^(?:' + [
+  'Number', 'parseInt', 'parseFloat', 'Boolean', 'isNaN', 'encodeURIComponent', 'encodeURI', 'escape', 'escapeHtml',
+  'sanitize', 'sanitizeHtml', 'xss', 'filterXSS', 'Date\\.now',
+  'he\\.(?:encode|escape)', 'validator\\.(?:escape|is\\w+|to(?:Int|Float|Boolean|Date))',
+  '(?:_|lodash)\\.(?:escape|is\\w+|to(?:Number|Integer|Finite|SafeInteger|Length)|size|random|uniqueId|now)',
+  '(?:DOMPurify|purify)\\.sanitize', '(?:Math|crypto|bcrypt|uuid)\\.\\w+',
+].join('|') + ')$');
+/** `_.get(obj, 'a.b')` / `_.get(obj, ['a', 'b'])`: a property path read off `obj`. */
+const PATH_GET = /^(?:_|lodash)\.get$/;
 const TEXT_METHODS = new Set([
   'trim', 'trimStart', 'trimEnd', 'toLowerCase', 'toUpperCase', 'slice', 'substring', 'substr', 'concat', 'replace',
   'replaceAll', 'padStart', 'padEnd', 'repeat', 'toString', 'normalize', 'join', 'split', 'map', 'filter', 'flat',
@@ -184,6 +200,14 @@ class JsEval {
     const args = (n.childForFieldName('arguments')?.namedChildren ?? []).filter(a => !FUNCTION_TYPES.has(a.type));
     const fnText = fn?.text ?? '';
     if (CLEAN_CALLS.test(fnText)) return null;
+    if (PATH_GET.test(fnText)) {
+      const p = args[1];
+      const keys = literalString(p)?.split('.')
+        ?? (p?.type === 'array' ? p.namedChildren.map(literalString).filter((k): k is string => k !== null) : null);
+      let v = this.eval(args[0]);
+      for (const k of keys ?? []) v = member(v, k);
+      return v;
+    }
     if (fnText === 'String') return asText(this.eval(args[0]));
     if (fnText === 'JSON.stringify' || fnText === 'JSON.parse' || fnText === 'Object.assign') return mergeAll(args.map(a => this.eval(a)));
     if (fn?.type === 'member_expression') {
