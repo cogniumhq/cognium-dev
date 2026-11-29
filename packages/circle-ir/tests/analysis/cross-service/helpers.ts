@@ -1,4 +1,4 @@
-import { analyzeProject } from '../../../src/analyzer.js';
+import { analyzeProject, type AnalyzerOptions } from '../../../src/analyzer.js';
 import type { ProjectAnalysis, SupportedLanguage } from '../../../src/types/index.js';
 
 const LANG: Record<string, SupportedLanguage> = {
@@ -13,8 +13,16 @@ export function projectFiles(files: Record<string, string>): Array<{ code: strin
   }));
 }
 
-export function runProject(files: Record<string, string>): Promise<ProjectAnalysis> {
-  return analyzeProject(projectFiles(files));
+export function runProject(files: Record<string, string>, options: AnalyzerOptions = {}): Promise<ProjectAnalysis> {
+  return analyzeProject(projectFiles(files), options);
+}
+
+/** `source:line -> sink:line @confidence` of each cross-service path, sorted. */
+export function crossServiceWithConfidence(p: ProjectAnalysis): string[] {
+  return p.taint_paths
+    .filter(t => t.tags?.includes('cross-service'))
+    .map(t => `${t.source.file}:${t.source.line} -> ${t.sink.file}:${t.sink.line} @${t.confidence}`)
+    .sort();
 }
 
 /** `source:line -> sink:line` of each cross-service path, sorted. */

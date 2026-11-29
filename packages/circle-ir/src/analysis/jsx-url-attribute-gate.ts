@@ -34,12 +34,24 @@
  * at `low`. `src`, DOM `.href` writes and `dangerouslySetInnerHTML` are not
  * affected.
  *
+ * A check for the `javascript:` scheme by its text (`t.indexOf('javascript:')
+ * === 0`, `startsWith`, `includes`, `/javascript:/i.test(t)`, with or without
+ * `toLowerCase()`) is a blocklist, not a URL check: browsers drop leading
+ * spaces and control characters and ignore tabs and newlines inside the
+ * scheme, so `" javascript:alert(1)"` and `"java\tscript:alert(1)"` pass it
+ * and still run. Such a check written inline was never a check here; a
+ * same-file helper named like one (`isSafeUrl`) whose body is only such a
+ * blocklist is not one either. An allowlist on the parsed scheme
+ * (`new URL(t).protocol`), a `^https?://` pattern and a URL sanitiser
+ * (`@braintree/sanitize-url`'s `sanitizeUrl`) are.
+ *
  * `encodeURI` / `encodeURIComponent` are XSS sanitizers in the registry and
  * already end the flow.
  */
 
 import type { CallInfo, MethodInfo, SourceType, TaintFlowInfo, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
 import { JSX_URL_ATTRIBUTE_RECEIVER } from '../core/extractors/calls.js';
+import { helperBody } from './js-html-escape-helper.js';
 import { checkOperand, fixesUrlScheme, isWholePageUrl, mentions, urlFlowFacts, type UrlFlowFacts } from './jsx-url-attribute-flow.js';
 import { resolveNpmMajor } from './dependency-versions.js';
 
@@ -70,10 +82,37 @@ const BROWSER_OR_URL_SOURCES: ReadonlySet<SourceType> = new Set<SourceType>([
 /** A URL check in the function that renders the attribute. */
 const URL_CHECK_ALL =
   /\b(?:is|sanitize|safe|valid|validate|allow|allowed|check|assert|ensure|clean)[A-Za-z]*U(?:rl|RL|ri|RI)[A-Za-z]*\s*\(|\.protocol\b|\^https\?:|\bstartsWith\(\s*['"`]https?:/g;
+const URL_CHECK = new RegExp(URL_CHECK_ALL.source);
 
-/** Whether `text` (the rendering function) checks the URL held by one of `facts.holders`. */
-function checksHeldUrl(text: string, facts: UrlFlowFacts): boolean {
+/**
+ * A text check for the `javascript:` scheme: `indexOf` / `lastIndexOf` /
+ * `startsWith` / `includes` / `search` / `match` of a `javascript:` string, or
+ * a regex naming `javascript:` tested against the value.
+ */
+const JS_SCHEME_TEXT_CHECK =
+  /\b(?:indexOf|lastIndexOf|startsWith|includes|search|match)\s*\(\s*(['"`])\s*javascript:\s*\1|\/[^/\n]*javascript:[^/\n]*\/[a-z]*\.test\s*\(/i;
+
+/**
+ * Whether `text` checks for the `javascript:` scheme only by its text (a
+ * blocklist that leading spaces or a tab in the scheme get past), with no URL
+ * check that holds (an allowlist, a parsed scheme, a URL sanitiser call).
+ */
+export function isJavascriptSchemeBlocklist(text: string): boolean {
+  return JS_SCHEME_TEXT_CHECK.test(text) && !URL_CHECK.test(text);
+}
+
+/**
+ * Whether `text` (the rendering function) checks the URL held by one of
+ * `facts.holders`. A call to a same-file helper named like a URL check whose
+ * body is only a `javascript:` blocklist checks nothing.
+ */
+function checksHeldUrl(text: string, facts: UrlFlowFacts, code: string): boolean {
   for (const m of text.matchAll(URL_CHECK_ALL)) {
+    const call = /^([A-Za-z_$][\w$]*)\s*\($/.exec(m[0]);
+    if (call) {
+      const body = helperBody(code, call[1]!);
+      if (body !== null && isJavascriptSchemeBlocklist(body)) continue;
+    }
     const at = m.index ?? 0;
     const operand = checkOperand(text, at, at + m[0].length);
     if ([...facts.holders].some((h) => mentions(operand, h))) return true;
@@ -160,7 +199,7 @@ export function gateJsxUrlAttributeFlows(
     const facts = urlFlowFacts(lines, from, to, f.sink_line, f.source_line, expr, seed);
     const steps = f.path.filter((st) => st.type !== 'source' && st.type !== 'sink').map((st) => st.line);
     if (isWholePageUrl(lines, f.source_line, facts, steps, expr)) return false;
-    if (checksHeldUrl(lines.slice(from - 1, to).join('\n'), facts)) return false;
+    if (checksHeldUrl(lines.slice(from - 1, to).join('\n'), facts, code)) return false;
     if (options.reactBlocksJavascriptUrls && [...urlSinks.get(f.sink_line)!].every((a) => a === 'href')) {
       f.confidence *= REACT_BLOCKED_CONFIDENCE_FACTOR;
       if (!f.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG)) f.tags = [...(f.tags ?? []), REACT_BLOCKS_JAVASCRIPT_URL_TAG];

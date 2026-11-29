@@ -33,7 +33,7 @@ import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js'
 import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
-import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, type JsHtmlEscape } from '../js-html-escape-helper.js';
+import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
 import {
@@ -8253,7 +8253,7 @@ function findJsWrapperFunctionSanitizers(code: string): TaintSanitizer[] {
       const call = callRe.exec(lines[i]);
       if (!call) continue;
       const escape = escapes.get(name);
-      const cleansHtml = escape === undefined || jsHelperCleansHtmlAt(escape, lines[i].slice(0, call.index));
+      const cleansHtml = escape === undefined || jsHelperCleansHtmlAt(escape, jsTextBeforeCall(lines, i + 1, call.index));
       const sanitizes = cleansHtml ? [...kinds] : [...kinds].filter(k => k !== 'xss');
       if (sanitizes.length === 0 || (sanitizes.length === 1 && sanitizes[0] === 'external_taint_escape' && !kinds.has('log_injection'))) continue;
       sanitizers.push({

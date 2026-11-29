@@ -60,6 +60,7 @@ import {
   initParser,
   parse,
   disposeTree,
+  type Tree,
   extractParseStatus,
   hasGrammar,
   extractMeta,
@@ -116,7 +117,7 @@ import {
 import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows, reactBlocksJavascriptUrls } from './analysis/jsx-url-attribute-gate.js';
 import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
-import { findJsResponseDataFlows } from './analysis/js-response-data-flows.js';
+import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { findFlaskAuthzFlows, pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
 import {
   dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsOrmEvidence, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
@@ -241,7 +242,7 @@ import { honoEnvDefIds } from './analysis/hono-env.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
 import { makeCommentOnlyLineTest } from './analysis/comment-lines.js';
-import { analyzeCrossService, applySuperseded } from './analysis/cross-service/index.js';
+import { analyzeCrossService, applySuperseded, crossServiceTreeFiles } from './analysis/cross-service/index.js';
 
 export interface AnalyzerOptions {
   /**
@@ -482,6 +483,12 @@ export interface AnalyzerOptions {
    * the full uncapped, unfiltered stream.
    *
    * Added in circle-ir 3.94.0 as the pre-req infrastructure for #153.
+   *
+   * In `analyzeProject` it also adds the HTTP-route taint paths
+   * (`cross-service-taint`) that rest on a weak match of a client call to a
+   * route — a URL to another host, or a dynamic URL segment standing for a
+   * literal one — at confidence 0.4; such a match never decides the call's
+   * per-file flows.
    */
   includeSpeculative?: boolean;
 
@@ -1088,9 +1095,25 @@ export async function analyze(
   language: SupportedLanguage,
   options: AnalyzerOptions = {}
 ): Promise<CircleIR> {
+  return analyzeKeepingTree(code, filePath, language, options);
+}
+
+/**
+ * `analyze()`, handing the file's syntax tree to `keep` when the whole file
+ * was parsed as written (no over-long line blanked). `keep` returns true to
+ * take the tree over (the caller then disposes it); otherwise it is disposed
+ * here as usual.
+ */
+async function analyzeKeepingTree(
+  code: string,
+  filePath: string,
+  language: SupportedLanguage,
+  options: AnalyzerOptions,
+  keep?: (tree: Tree) => boolean,
+): Promise<CircleIR> {
   options.onFileStart?.(filePath);
   try {
-    return await analyzeFile(code, filePath, language, options);
+    return await analyzeFile(code, filePath, language, options, keep);
   } finally {
     options.onFileEnd?.(filePath);
   }
@@ -1100,7 +1123,8 @@ async function analyzeFile(
   code: string,
   filePath: string,
   language: SupportedLanguage,
-  options: AnalyzerOptions
+  options: AnalyzerOptions,
+  keep?: (tree: Tree) => boolean,
 ): Promise<CircleIR> {
   if (!initialized) {
     await initAnalyzer(options);
@@ -1152,6 +1176,8 @@ async function analyzeFile(
   // this before parse means a 73 KB one-line bundle (#460) never reaches the
   // DFG, and a sibling sink on the next line still does.
   const neutralized = neutralizeOverlongLines(code);
+  // The tree of edited text is not the file's: nobody else may take it.
+  if (neutralized.dropped > 0) keep = undefined;
   if (neutralized.dropped > 0) {
     logger.warn('Neutralized over-long lines before analysis', {
       filePath, language, droppedLines: neutralized.dropped,
@@ -1196,6 +1222,7 @@ async function analyzeFile(
   const tParse = phaseStart();
   const tree = await parse(code, parseGrammar);
   phaseEnd('parse', tParse);
+  let analysed = false;
   try {
   if (fileDeadline > 0 && Date.now() > fileDeadline) {
     throw new AnalysisTimeoutError(filePath, Date.now() - (fileDeadline - fileTimeoutMs), 'parse');
@@ -1362,7 +1389,10 @@ async function analyzeFile(
   // filter sees the added sinks. Java-only; no-op on other languages.
   if (!disabledPasses.has('mybatis-annotation-sql-sink'))
     pipeline.add(new MyBatisAnnotationSqlSinkPass());
-  pipeline.add(new SinkFilterPass(options.javaOpensResponseStream === true));
+  pipeline.add(new SinkFilterPass(
+    options.javaOpensResponseStream === true,
+    language === 'javascript' || language === 'typescript' ? jsResponseDataSinkLines(tree.rootNode, code) : undefined,
+  ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
   // with the curated <Class>#<method> registry (configs/sink-semantics.json).
   // Runs after SinkFilterPass so upstream FP suppressions have already fired,
@@ -1756,6 +1786,7 @@ async function analyzeFile(
     }, code.split('\n'));
   }
 
+  analysed = true;
   return {
     meta, types, calls, cfg, dfg, taint, imports, exports, unresolved, enriched,
     findings: cappedFindings.length > 0 ? cappedFindings : undefined,
@@ -1764,7 +1795,7 @@ async function analyzeFile(
     parse_status: parseStatus,
   };
   } finally {
-    disposeTree(tree);
+    if (!(analysed && keep?.(tree))) disposeTree(tree);
   }
 }
 
@@ -2332,6 +2363,20 @@ export async function analyzeProject(
   files: Array<{ code: string; filePath: string; language: SupportedLanguage }>,
   options: AnalyzerOptions = {},
 ): Promise<ProjectAnalysis> {
+  // Trees the per-file phase hands to the HTTP-route phase; whatever is left is disposed here.
+  const keptTrees = new Map<string, Tree>();
+  try {
+    return await analyzeProjectKeepingTrees(files, options, keptTrees);
+  } finally {
+    for (const t of keptTrees.values()) disposeTree(t);
+  }
+}
+
+async function analyzeProjectKeepingTrees(
+  files: Array<{ code: string; filePath: string; language: SupportedLanguage }>,
+  options: AnalyzerOptions,
+  keptTrees: Map<string, Tree>,
+): Promise<ProjectAnalysis> {
   const fileAnalyses: Array<{ file: string; analysis: CircleIR }> = [];
   const timedOutFiles: Array<{ file: string; elapsed_ms: number; phase: string }> = [];
   const failedFiles: Array<{ file: string; message: string }> = [];
@@ -2370,6 +2415,11 @@ export async function analyzeProject(
       ? { pythonOwnedModels: pythonProjectOwnedModels(files) }
       : {}),
   };
+  // The HTTP-route phase (2.3.6) reads the trees of the backend and client
+  // files again: keep them from this loop instead of parsing twice. Only an
+  // in-process analysis has them, and they are disposed after that phase.
+  const treeFiles = !options.analyzeFile && !(options.disabledPasses ?? []).includes('cross-service-taint')
+    ? crossServiceTreeFiles(files) : new Set<string>();
   for (const { code, filePath, language } of files) {
     if (maxProjectFiles > 0 && fileAnalyses.length >= maxProjectFiles) {
       projectSizeBudgetExceeded = true;
@@ -2400,10 +2450,13 @@ export async function analyzeProject(
       break;
     }
     let ir: CircleIR;
+    const keep = treeFiles.has(filePath)
+      ? (tree: Tree): boolean => { keptTrees.set(filePath, tree); return true; }
+      : undefined;
     try {
       ir = options.analyzeFile
         ? await options.analyzeFile(code, filePath, language)
-        : await analyze(code, filePath, language, fileOptions);
+        : await analyzeKeepingTree(code, filePath, language, fileOptions, keep);
     } catch (err) {
       if (err instanceof AnalysisTimeoutError) {
         timedOutFiles.push({ file: filePath, elapsed_ms: err.elapsedMs, phase: err.phase });
@@ -2464,6 +2517,7 @@ export async function analyzeProject(
   crossFileResult.taintPaths = dropJsTestToProductionTaintPaths(crossFileResult.taintPaths);
   crossFileResult.taintPaths = await keepWholeBodyMassAssignmentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
 
+  let crossServiceSkipped: Array<{ file: string; reason: string }> = [];
   // 2.3.6 — HTTP routes between a backend and a front end in this project:
   //   request data a route returns, or stores and later returns, followed into
   //   the front end's HTML sinks and into Thymeleaf templates. A per-file flow
@@ -2472,13 +2526,21 @@ export async function analyzeProject(
   if (!(options.disabledPasses ?? []).includes('cross-service-taint')) {
     // Only files the per-file phase analysed, so its size and time ceilings hold here too.
     const analysed = new Set(fileAnalyses.map(f => f.file));
-    const crossService = await analyzeCrossService({ files: files.filter(f => analysed.has(f.filePath)), analyses: fileAnalyses });
+    const crossService = await analyzeCrossService({
+      files: files.filter(f => analysed.has(f.filePath)),
+      analyses: fileAnalyses,
+      trees: keptTrees,
+      includeSpeculative: options.includeSpeculative === true,
+    });
     crossFileResult.taintPaths = applySuperseded(fileAnalyses, crossFileResult.taintPaths, crossService.superseded);
     crossFileResult.taintPaths.push(...crossService.taintPaths);
+    crossServiceSkipped = crossService.skipped;
     if (crossService.stats.matchedCalls > 0 || crossService.taintPaths.length > 0) {
       logger.debug('analyzeProject: cross-service routes', { ...crossService.stats });
     }
   }
+  for (const t of keptTrees.values()) disposeTree(t);
+  keptTrees.clear();
 
   // 2.4 (#684) — per-file flows on sink files for cross-file paths (gate parity).
   // 2.3.6 — a database read or a remote API response reaches only the sinks
@@ -2595,6 +2657,9 @@ export async function analyzeProject(
   }
   if (projectSizeBudgetExceeded) {
     projectAnalysis.project_size_budget_exceeded = true;
+  }
+  if (crossServiceSkipped.length > 0) {
+    projectAnalysis.cross_service_skipped = crossServiceSkipped;
   }
   if (entryPathDropped > 0) {
     projectAnalysis.entry_path_dropped = entryPathDropped;

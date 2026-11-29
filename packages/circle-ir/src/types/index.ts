@@ -1260,6 +1260,14 @@ export interface ProjectAnalysis {
    */
   failed_files?: Array<{ file: string; message: string }>;
   /**
+   * Files the HTTP-route phase (`cross-service-taint`) did not read because
+   * they pass its size budget (a file over 512 KiB, or past 24 MiB of source
+   * read in all), with the reason. Their per-file results are unchanged;
+   * only taint across a route into or out of them was not looked for.
+   * Present only when at least one file was skipped.
+   */
+  cross_service_skipped?: Array<{ file: string; reason: string }>;
+  /**
    * `true` when the PER-FILE phase of `analyzeProject` stopped at a size
    * ceiling (see `AnalyzerOptions.maxProjectSourceChars` /
    * `maxProjectFiles`). As with `per_file_budget_exceeded`, files were

@@ -5,6 +5,7 @@
 import type { Node, Tree } from 'web-tree-sitter';
 import type { CallInfo, ArgumentInfo, CallResolution } from '../../types/index.js';
 import { findNodes, findAncestor, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
+import { jsxElementRendersAnchor } from './jsx-link-components.js';
 
 // Context for tracking types in the current file
 interface ResolutionContext {
@@ -937,7 +938,8 @@ const JSX_URL_ATTRIBUTES: Readonly<Record<string, ReadonlySet<string>>> = {
 export const JSX_URL_ATTRIBUTE_RECEIVER = 'JSXUrlAttribute';
 
 /**
- * Emit a synthetic CallInfo for `href={expr}` on `<a>` and `src={expr}` on
+ * Emit a synthetic CallInfo for `href={expr}` on `<a>` (or a UI-library
+ * component that renders one, jsx-link-components.ts) and `src={expr}` on
  * `<iframe>` / `<script>`. A quoted value (`href="/home"`) is a constant and
  * is skipped. The call sits on the line of the value expression.
  */
@@ -951,7 +953,9 @@ function extractJSXUrlAttributeSink(attr: Node): CallInfo | null {
   const element = attr.parent;
   if (!element || (element.type !== 'jsx_opening_element' && element.type !== 'jsx_self_closing_element')) return null;
   const elementName = element.childForFieldName('name');
-  if (!elementName || !elements.has(getNodeText(elementName))) return null;
+  if (!elementName) return null;
+  // `<Button href={x}>` from reactstrap, MUI, react-bootstrap or `next/link` renders an `<a>`.
+  if (!elements.has(getNodeText(elementName)) && !(attrName === 'href' && jsxElementRendersAnchor(element))) return null;
 
   let valueExpr: Node | null = null;
   for (let i = 0; i < attr.childCount; i++) {
