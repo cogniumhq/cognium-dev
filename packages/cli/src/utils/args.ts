@@ -67,7 +67,7 @@ export const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
     'language', 'l', 'format', 'f', 'output', 'o', 'quiet', 'q', 'verbose', 'v',
     'threads', 'file-timeout-ms', 'severity', 'category', 'exclude-cwe', 'disable-pass',
     'exclude-tests', 'profile', 'p', 'project-profile', 'no-project-profile',
-    'project-profile-explain', 'cross-file-budget-ms', 'max-project-source-chars',
+    'project-profile-explain', 'cross-file-budget-ms', 'max-project-source-chars', 'include-speculative',
   ],
   metrics: ['language', 'l', 'format', 'f', 'output', 'o', 'quiet', 'q', 'category', 'exclude-tests', 'profile', 'p'],
   sbom: ['format', 'f', 'output', 'o', 'name', 'prod-only', 'prod', 'deterministic', 'license-map', 'profile', 'p'],
@@ -197,6 +197,8 @@ SCAN OPTIONS:
                                - Default: auto-detect from build files (pom.xml, build.gradle)
   --no-project-profile       Disable project-profile auto-detection (every file → unknown).
   --project-profile-explain  Print detected per-module profiles + reason chain, then exit.
+  --include-speculative      Also report speculative rules (heuristic findings with known
+                               false-positive modes, such as Flask IDOR, CWE-639)
   -o, --output <file>        Write results to file
   -q, --quiet                Suppress progress output
   -v, --verbose              Show detailed output
