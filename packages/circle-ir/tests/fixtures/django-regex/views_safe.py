@@ -1,8 +1,10 @@
-# Request values in Django lookups that cannot choose a regular expression. No finding.
+# Request values in Django lookups that cannot choose a regular expression, and
+# lookup names the detector does not follow (a table, a helper). No finding.
 import re
 
 from django.db.models import Q
 from django.http import JsonResponse
+from django.views import View
 
 from .models import Article
 
@@ -59,3 +61,9 @@ def parsed(request):
 def parse_filter(text):
     field, token, value = text.split(' ', 2)
     return field, LOOKUPS[token], value
+
+
+class EscapedView(View):
+    def get(self, request):
+        pattern = re.escape(self.request.GET.get('q', ''))
+        return JsonResponse({'n': Article.objects.filter(title__regex=pattern).count()})

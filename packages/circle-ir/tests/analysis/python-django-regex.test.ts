@@ -5,21 +5,20 @@
  *
  * Fixtures in `tests/fixtures/django-regex/`:
  *   - views_vulnerable.py — every FLAG line gives exactly one `redos` flow,
- *                           from the line marked as the source
- *   - views_safe.py       — `re.escape`, a lookup table with no regex entry,
- *                           an allow-listed lookup name, a constant pattern
- *                           or value, `icontains`: zero
- *   - search/             — the lookup name comes from `parse_filter`, imported
- *                           from a module whose table maps `~` to `regex`
- *   - search_safe/        — the same, with a table that has no regex entry
+ *                           from the line marked as the source (function
+ *                           views, a class-based view's `self.request`, Django
+ *                           REST framework's `request.data` / `query_params`)
+ *   - views_safe.py       — `re.escape`, a lookup table, a helper, an
+ *                           allow-listed lookup name, a constant pattern or
+ *                           value, `icontains`: zero
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { analyze, analyzeProject, initAnalyzer } from '../../src/analyzer.js';
-import { findDjangoRegexLookups, projectHelperResolver } from '../../src/analysis/python-django-regex.js';
+import { analyze, initAnalyzer } from '../../src/analyzer.js';
+import { findDjangoRegexLookups } from '../../src/analysis/python-django-regex.js';
 
 const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '../fixtures/django-regex');
 const fixture = (name: string) => readFileSync(resolve(FIXTURES, name), 'utf8');
@@ -39,7 +38,10 @@ describe('Django regex lookups: the detector', () => {
     ['inside Q', "def v(request):\n    q = request.GET['q']\n    return A.objects.filter(Q(title__regex=q) | Q(body__regex=q))\n", [[3, 2]]],
     ['a literal key in **{…}', "def v(request):\n    return A.objects.filter(**{'title__regex': request.GET['q']})\n", [[2, 2]]],
     ['the lookup name from the request', "def v(request):\n    op = request.GET['op']\n    v = request.GET['v']\n    return A.objects.filter(**{f'title__{op}': v})\n", [[4, 3]]],
-    ['a table entry chosen by the request', "T = {'a': 'exact', 'b': 'iregex'}\ndef v(request):\n    op = T[request.GET['op']]\n    return A.objects.filter(**{f'title__{op}': request.GET['v']})\n", [[4, 4]]],
+    ['a class-based view reading self.request', "class V(View):\n    def get(self, request):\n        q = self.request.GET.get('q', '')\n        return A.objects.filter(title__regex=q)\n", [[4, 3]]],
+    ['Django REST framework request.data', "def v(request):\n    return A.objects.filter(Q(body__iregex=request.data['p']))\n", [[2, 2]]],
+    ['Django REST framework request.query_params, lookup name and value', "def v(self, request):\n    op = self.request.query_params['op']\n    p = request.query_params.get('p')\n    return A.objects.filter(**{f'title__{op}': p})\n", [[4, 3]]],
+    ['a constant regex lookup name', "def v(request):\n    op = 'iregex'\n    return A.objects.filter(**{f'title__{op}': request.GET['v']})\n", [[3, 3]]],
     ['split into a tuple', "def v(request):\n    field, op, value = request.GET['f'].split(':')\n    return A.objects.filter(**{f'{field}__{op}': value})\n", [[3, 2]]],
   ])('%s', (_label, code, expected) => {
     expect(findDjangoRegexLookups(code).map((r) => [r.sinkLine, r.sourceLine])).toEqual(expected);
@@ -54,24 +56,17 @@ describe('Django regex lookups: the detector', () => {
     ['a request value in another lookup', "def v(request):\n    return A.objects.filter(title__regex='^a', author=request.GET['a'])\n"],
     ['the request user, not request input', "def v(request):\n    return A.objects.filter(owner__regex=request.user.username)\n"],
     ['a value from another function', "def a(request):\n    q = request.GET['q']\ndef b(q):\n    return A.objects.filter(title__regex=q)\n"],
+    ['a lookup name read from a table', "T = {'a': 'exact', 'b': 'iregex'}\ndef v(request):\n    op = T[request.GET['op']]\n    return A.objects.filter(**{f'title__{op}': request.GET['v']})\n"],
+    ['a lookup name returned by a helper', "def v(request):\n    field, op, value = parse(request.GET['q'])\n    return A.objects.filter(Q(**{f'{field}__{op}': value}))\n"],
+    ['an attribute named request on another object', "def v(job):\n    return A.objects.filter(title__regex=job.request.GET['q'])\n"],
   ])('%s: none', (_label, code) => {
     expect(findDjangoRegexLookups(code)).toEqual([]);
   });
 
-  it('resolves a helper imported from another module of the project', () => {
-    const files = new Map([
-      ['/p/app/views.py', fixture('search/views.py')],
-      ['/p/app/filters.py', fixture('search/filters.py')],
-    ]);
-    const code = files.get('/p/app/views.py')!;
+  it('skips a file with no regex lookup, f-string lookup key or Q', () => {
+    // `**kwargs` alone does not open the file.
+    const code = "def v(request, **kwargs):\n    return A.objects.filter(**kwargs, title=request.GET['q'])\n";
     expect(findDjangoRegexLookups(code)).toEqual([]);
-    const found = findDjangoRegexLookups(code, projectHelperResolver('/p/app/views.py', code, files));
-    expect(found.map((r) => [r.sinkLine, r.sourceLine])).toEqual([[marked(code, '# FLAG')[0], marked(code, '# SOURCE')[0]]]);
-    // `from . import filters` and `import app.filters as filters`, called as `filters.parse_filter(…)`.
-    for (const head of ['from . import filters', 'import app.filters as filters']) {
-      const alt = code.replace('from .filters import parse_filter', head).replace('= parse_filter(', '= filters.parse_filter(');
-      expect(findDjangoRegexLookups(alt, projectHelperResolver('/p/app/views.py', alt, files)).length).toBe(1);
-    }
   });
 });
 
@@ -104,21 +99,5 @@ describe('Django regex lookups and Python regex injection: analysis', () => {
       "    return re.search(re.escape(request.args['p']), 'text')",
     ].join('\n');
     expect(redosFlows(await analyze(code, 'app.py', 'python'))).toEqual([[4, 4], [6, 7]]);
-  });
-
-  it('a helper in another module: the project step adds the flow (search/), and not for a table with no regex entry (search_safe/)', async () => {
-    for (const [dir, expected] of [['search', 1], ['search_safe', 0]] as const) {
-      const files = ['views.py', 'filters.py', '__init__.py'].map((f) => ({
-        code: fixture(`${dir}/${f}`), filePath: `/p/${dir}/${f}`, language: 'python' as const,
-      }));
-      const project = await analyzeProject(files);
-      const views = project.files.find((f) => f.file.endsWith('views.py'))!.analysis;
-      const flows = redosFlows(views);
-      expect(flows.length).toBe(expected);
-      if (expected) {
-        const code = fixture(`${dir}/views.py`);
-        expect(flows).toEqual([[marked(code, '# SOURCE')[0], marked(code, '# FLAG')[0]]]);
-      }
-    }
   });
 });

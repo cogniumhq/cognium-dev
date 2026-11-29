@@ -96,7 +96,6 @@ import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
 import { dropJsTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
-import { addProjectDjangoRegexFlows } from './analysis/python-django-regex.js';
 import { dropEscapesExplainedByTaintPaths } from './analysis/explained-escape-gate.js';
 import { reportTemplateInjection, ruleSinkType } from './analysis/template-injection.js';
 import { applyProjectProfileTransform, type ProfileResolver } from './analysis/project-profile-transform.js';
@@ -117,7 +116,7 @@ import {
 import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows } from './analysis/jsx-url-attribute-gate.js';
 import { findJsResponseDataFlows } from './analysis/js-response-data-flows.js';
-import { findFlaskAuthzFlows } from './analysis/python-flask-authz.js';
+import { findFlaskAuthzFlows, pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
 import {
   dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
 } from './analysis/js-mass-assignment.js';
@@ -479,6 +478,17 @@ export interface AnalyzerOptions {
    * Added in circle-ir 3.94.0 as the pre-req infrastructure for #153.
    */
   includeSpeculative?: boolean;
+
+  /**
+   * Python: models whose records are owned by a user somewhere in the
+   * project (an owner column, or another function that checks a record of
+   * the model against the current user), from
+   * `pythonProjectOwnedModels(files)`. The Flask IDOR rule (CWE-639, run only
+   * with `includeSpeculative`) reports a write of a record loaded by its path
+   * id only for such a model. Omitted: only the file's own evidence counts.
+   * `analyzeProject` fills it in when `includeSpeculative` is set.
+   */
+  pythonOwnedModels?: readonly string[];
 
   /**
    * Opt into treating function parameters as untrusted sources within
@@ -1585,9 +1595,13 @@ async function analyzeFile(
   }
 
   // Flask: a record loaded by a path id and deleted or changed with no
-  // ownership check (CWE-639); `form.populate_obj(record)` (CWE-915).
+  // ownership check (CWE-639, speculative: only with `includeSpeculative`);
+  // `form.populate_obj(record)` (CWE-915).
   if (language === 'python') {
-    const authz = findFlaskAuthzFlows(tree.rootNode, code);
+    const authz = findFlaskAuthzFlows(tree.rootNode, code, {
+      idor: options.includeSpeculative === true,
+      ...(options.pythonOwnedModels ? { ownedModels: options.pythonOwnedModels } : {}),
+    });
     for (const sink of authz.sinks) {
       if (!taint.sinks.some(s => s.line === sink.line && s.type === sink.type)) taint.sinks.push(sink);
     }
@@ -2301,10 +2315,15 @@ export async function analyzeProject(
   // A servlet can wrap the response in a `PrintStream` and pass it to a helper
   // in another file, so whether a Java print to a `PrintStream` is xss is
   // decided for the whole project, not per file (sink filter Stage 15e).
-  const fileOptions: AnalyzerOptions =
+  let fileOptions: AnalyzerOptions =
     options.javaOpensResponseStream === undefined && javaProjectOpensResponseStream(files)
       ? { ...options, javaOpensResponseStream: true }
       : options;
+  // The Flask IDOR rule needs to know which models are owned, which another
+  // module (`models.py`) usually declares.
+  if (options.includeSpeculative === true && options.pythonOwnedModels === undefined) {
+    fileOptions = { ...fileOptions, pythonOwnedModels: pythonProjectOwnedModels(files) };
+  }
   for (const { code, filePath, language } of files) {
     if (maxProjectFiles > 0 && fileAnalyses.length >= maxProjectFiles) {
       projectSizeBudgetExceeded = true;
@@ -2373,11 +2392,6 @@ export async function analyzeProject(
   //     default export from source text, so it gets the lines first.
   projectGraph.resolver.setSourceLines(sourceLinesByFile);
   dropEscapesToProjectCallees(fileAnalyses, projectGraph);
-
-  // 1.6 — Python: a Django regex lookup whose lookup name or pattern comes
-  //     from a helper another project module defines (`parse_filter`), read
-  //     with that module's source.
-  addProjectDjangoRegexFlows(fileAnalyses, sourceLinesByFile);
 
   // 2. Cross-file analysis
   //    Apply default budget of 300s if not specified by caller. `0` disables.

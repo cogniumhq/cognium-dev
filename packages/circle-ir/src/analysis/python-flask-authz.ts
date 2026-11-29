@@ -8,20 +8,48 @@
  * (`db.session.delete(note)`, `note.delete()`, `Note.query.filter_by(id=id)
  * .delete()`) or changes it (`note.title = …`, `setattr(note, …)`,
  * `form.populate_obj(note)`, followed by a commit or save) lets any signed-in
- * user act on another user's record by changing the number. Reported, at
- * medium severity, when the function shows no authorisation of its own:
+ * user act on another user's record by changing the number. The rule is
+ * speculative: it runs only when the caller opts in (`idor`, set from
+ * `AnalyzerOptions.includeSpeculative`), and its flows are tagged
+ * `speculative`. Reported, at medium severity, when:
  *
- *   - no decorator other than the route and an authentication-only one
- *     (`login_required`, `fresh_login_required`, `jwt_required`,
- *     `auth_required`, `token_required`, `requires_auth`) — a role,
- *     permission, admin or owner decorator (`@roles_required`,
- *     `@admin_required`, `@permission_required('edit')`, any other
- *     `*_required`) counts as authorisation;
- *   - no `current_user` / `g.user` / `session[...]` in the function (an
- *     owner comparison `if note.owner_id != current_user.id: abort(403)`, or
- *     a query scoped to the user, `filter_by(id=id, owner=current_user)`);
- *   - no `abort(403)` / `abort(401)`, `Forbidden`, `PermissionDenied` and no
- *     call named like a permission check (`check_owner(note)`, `can_edit`);
+ *   - the record's model has an owner. Either the project declares it with
+ *     an owner column — `user_id`, `owner_id`, `author_id`, `creator_id`,
+ *     `created_by` or the relationship `user` / `owner` / `author` /
+ *     `creator` (`db.Column`, `mapped_column`, `relationship`, `ForeignKey`,
+ *     the naming the Flask, Flask-SQLAlchemy and SQLAlchemy documentation
+ *     use for a record's owner) — or another function in the project checks
+ *     the current user against a record of that model or queries it scoped
+ *     to the current user. The Flask-Login user model (a `UserMixin`
+ *     subclass, or the class a `user_loader` / `request_loader` returns) is
+ *     owned by the user it represents, and so is a model with a foreign key
+ *     or a relationship to it (not a many-to-many one, and not a model the
+ *     user model holds a foreign key to, such as its team). A model with
+ *     none of these (a category, a tag) holds shared records, and writing
+ *     one by id is not an ownership bypass;
+ *   - the function shows no authorisation of its own:
+ *       - no decorator other than the route and an authentication-only one
+ *         (`login_required`, `fresh_login_required`, `jwt_required`,
+ *         `auth_required`, `token_required`, `requires_auth`). A decorator
+ *         whose name has an authorisation word — role, permission, admin,
+ *         owner, staff, superuser, privilege, policy, group, scope,
+ *         authorise — counts (`@roles_required`, `@admin_required`,
+ *         `@permission_required('edit')`), as do the decorators of an
+ *         authorisation object (`@admin_permission.require()`, `@editor.require()`
+ *         on a Flask-Principal `Permission`, Flask-Authorize's `@authorize.read`)
+ *         and `@auth.login_required(role='admin')` (Flask-HTTPAuth). Other `*_required` decorators
+ *         (`@json_required`, `@args_required`) check the request, not the
+ *         user, and do not;
+ *       - no `before_request` function on the route's blueprint or app (or a
+ *         `before_app_request` one) that denies a request: `abort(401|403)`,
+ *         `raise Forbidden` / `Unauthorized` / `PermissionDenied`, a 401 /
+ *         403 response, a redirect, or a role / permission check;
+ *       - no `current_user` / `g.user` / `session[...]` in the function (an
+ *         owner comparison `if note.owner_id != current_user.id: abort(403)`,
+ *         or a query scoped to the user, `filter_by(id=id, owner=current_user)`);
+ *       - no `abort(403)` / `abort(401)`, `Forbidden`, `PermissionDenied` and
+ *         no call named like a permission check (`check_owner(note)`,
+ *         `can_edit`);
  *   - the load filters on the id alone.
  * The path parameter is the source and the delete or first change is the sink.
  *
@@ -39,12 +67,40 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 import type { TaintFlowInfo, TaintSink } from '../types/index.js';
 
 const AUTHN_ONLY = /^(?:login_required|fresh_login_required|jwt_required|auth_required|token_required|requires_auth|authenticated)$/;
-const AUTHZ_DECORATOR = /required|role|permission|admin|owner|access|authori[sz]|allow|scope|privilege|policy|staff|superuser|can_/i;
+/**
+ * Words that make a decorator an authorisation check, matched against the
+ * whole words of its dotted, snake_case or camelCase name.
+ */
+const AUTHZ_WORDS = new Set([
+  'role', 'roles', 'permission', 'permissions', 'perm', 'perms', 'privilege', 'privileges',
+  'admin', 'administrator', 'superuser', 'staff', 'owner', 'ownership', 'policy', 'policies',
+  'group', 'groups', 'scope', 'scopes', 'acl', 'rbac', 'authz',
+  'authorize', 'authorise', 'authorized', 'authorised', 'authorization', 'authorisation',
+]);
+/**
+ * Words that make the decorator's receiver an authorisation object, so any
+ * of its decorators checks (`@admin_permission.require()`, Flask-Authorize's
+ * `@authorize.read`, Flask-RBAC's `@rbac.allow(...)`). A role word alone does
+ * not: `@admin_ns.expect(model)` is an API namespace's decorator.
+ */
+const AUTHZ_RECEIVER_WORDS = new Set([
+  'permission', 'permissions', 'perm', 'perms', 'privilege', 'privileges', 'policy', 'policies',
+  'acl', 'rbac', 'authz', 'authorize', 'authorise', 'authorization', 'authorisation',
+]);
+/** A decorator argument that names what the user must hold (`@auth.login_required(role='admin')`). */
+const AUTHZ_ARGUMENT = /(?:^|[(,\s])(?:role|roles|permission|permissions|scope|scopes|group|groups)\s*=/;
 const ROUTE_METHOD = /^(?:route|get|post|put|patch|delete)$/;
 const PATH_PARAM = /<(?:[A-Za-z_]+(?:\([^)]*\))?:)?([A-Za-z_]\w*)>/g;
 const GUARD =
   /\bcurrent_user\b|\bg\.user\b|(?<![\w.])session\s*(?:\[|\.get\s*\()|\babort\s*\(\s*(?:403|401|HTTPStatus\.(?:FORBIDDEN|UNAUTHORIZED))|\bForbidden\b|\bPermissionDenied\b|\bUnauthorized\b|\b(?:check|require|ensure|assert|verify|authori[sz]e|can|has|is)_\w*(?:owner|permission|perm|access|admin|role|allowed|authori[sz]ed)\w*\s*\(|\bcan_(?:edit|delete|modify|update|change|manage)\b|\bhas_permission\b/;
 const LOAD = /\.query\b|\bdb\.session\b|\bdb\.(?:get_or_404|first_or_404|one_or_404)\s*\(|\bsession\.get\s*\(/;
+/** What a request is denied with in a `before_request` function. */
+const DENIAL =
+  /\babort\s*\(\s*(?:401|403|HTTPStatus\.(?:FORBIDDEN|UNAUTHORIZED))|\braise\s+(?:[\w.]+\.)?(?:Forbidden|Unauthorized|PermissionDenied)\b|\breturn\b[^\n]*,\s*(?:401|403)\b|\bredirect\s*\(|\.(?:is_admin|is_staff|is_superuser|roles?|permissions?)\b|\bhas_(?:role|roles|permission|permissions|perm|perms)\s*\(/;
+/** The current user, as Flask code reads it. */
+const CURRENT_USER = /\bcurrent_user\b|\bg\.user\b|(?<![\w.])session\s*(?:\[|\.get\s*\()|\bget_jwt_identity\s*\(|\bget_current_user\s*\(/;
+/** A model's owner, by the naming the Flask, Flask-SQLAlchemy and SQLAlchemy documentation use. */
+const OWNER_COLUMN = /^(?:(?:user|owner|author|creator)(?:_id)?|created_by(?:_id)?)$/;
 const PRIVILEGED_FIELD =
   /^(?:is_)?(?:admin|administrator|superuser|staff|moderator|active|verified|confirmed|approved|banned|locked)$|(?:^|_)(?:role|roles|permission|permissions|owner|owner_id|user_id|author_id|created_by|account_id|tenant_id|org_id|organization_id|group_id|balance|credit|credits)(?:$|_)/i;
 
@@ -52,6 +108,24 @@ interface Load {
   name: string;
   line: number;
   param: string;
+  /** The model the record is loaded from (`Note` in `Note.query.get(id)`), when the load names one. */
+  model?: string;
+}
+
+/**
+ * The model a load reads: `Note.query…`, `db.session.get(Note, id)`,
+ * `db.get_or_404(Note, id)`, `db.session.query(Note)`, `db.select(Note)`.
+ */
+export function loadedModel(text: string): string | undefined {
+  const m = /\b([A-Z]\w*)\s*\.\s*query\b/.exec(text)
+    ?? /\b(?:get|get_or_404|first_or_404|one_or_404)\s*\(\s*([A-Z]\w*)\s*,/.exec(text)
+    ?? /\b(?:query|select)\s*\(\s*([A-Z]\w*)\s*\)/.exec(text);
+  return m?.[1];
+}
+
+/** Words of a dotted, snake_case or camelCase name, lower-cased. */
+function nameWords(name: string): string[] {
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
 }
 
 /** Text of a decorator without its `@`, and its callee's last name. */
@@ -106,11 +180,91 @@ export interface FlaskAuthz {
   sinks: TaintSink[];
 }
 
+export interface FlaskAuthzOptions {
+  /** Report IDOR (CWE-639). Speculative: off unless the caller opts in. */
+  idor?: boolean;
+  /**
+   * Models with ownership evidence anywhere in the project
+   * (`pythonProjectOwnedModels`). The file's own evidence is always added.
+   */
+  ownedModels?: Iterable<string>;
+}
+
+/** Tag on every IDOR flow: the rule runs only on request (see the module comment). */
+export const SPECULATIVE_TAG = 'speculative';
+
+/** Is this decorator an authorisation check (see the module comment)? */
+function isAuthzDecorator(d: SyntaxNode, permissionObjects: ReadonlySet<string>): boolean {
+  const { text, last } = decoratorName(d);
+  const expr = d.namedChild(0);
+  const args = expr?.type === 'call' ? expr.childForFieldName('arguments')?.text ?? '' : '';
+  if (AUTHZ_ARGUMENT.test(args)) return true;
+  if (AUTHN_ONLY.test(last)) return false;
+  // `@editor.require()`, with `editor = Permission(RoleNeed('editor'))`.
+  const receiver = text.includes('.') ? text.slice(0, text.lastIndexOf('.')) : '';
+  if (last === 'require' && permissionObjects.has(receiver)) return true;
+  return nameWords(last).some((w) => AUTHZ_WORDS.has(w)) || nameWords(receiver).some((w) => AUTHZ_RECEIVER_WORDS.has(w));
+}
+
+/** Names this file binds to a permission object: `editor = Permission(RoleNeed('editor'))`. */
+function permissionObjectNames(code: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of code.matchAll(/^[ \t]*([A-Za-z_]\w*)\s*=\s*(?:[\w.]+\.)?Permission\s*\(/gm)) out.add(m[1]!);
+  return out;
+}
+
+/**
+ * Receivers whose routes a `before_request` function guards, and whether one
+ * guards every route of the app (`@app.before_request` on a `Flask(...)`
+ * app, or a blueprint's `before_app_request`).
+ */
+function beforeRequestGuards(root: SyntaxNode, code: string): { receivers: Set<string>; all: boolean } {
+  const out = { receivers: new Set<string>(), all: false };
+  if (!/\bbefore_(?:app_)?request\b/.test(code)) return out;
+  const apps = new Set<string>();
+  for (const m of code.matchAll(/^[ \t]*([A-Za-z_]\w*)\s*=\s*(?:flask\s*\.\s*)?Flask\s*\(/gm)) apps.add(m[1]!);
+  const denies = new Map<string, boolean>();
+  const hooks: Array<{ receiver: string; hook: string; fn?: string; body?: string }> = [];
+  for (const n of root.namedChildren) {
+    if (!n) continue;
+    const def = n.type === 'decorated_definition' ? n.childForFieldName('definition') : n;
+    if (def?.type === 'function_definition') {
+      const name = def.childForFieldName('name')?.text ?? '';
+      const body = def.childForFieldName('body')?.text ?? '';
+      denies.set(name, DENIAL.test(body));
+      if (n.type !== 'decorated_definition') continue;
+      for (const d of n.namedChildren) {
+        if (d?.type !== 'decorator') continue;
+        const m = /^([A-Za-z_][\w.]*)\.(before_request|before_app_request)$/.exec(decoratorName(d).text);
+        if (m) hooks.push({ receiver: m[1]!, hook: m[2]!, body });
+      }
+    } else if (n.type === 'expression_statement') {
+      // `bp.before_request(check_admin)`
+      const call = n.namedChild(0);
+      if (call?.type !== 'call') continue;
+      const m = /^([A-Za-z_][\w.]*)\.(before_request|before_app_request)$/.exec(call.childForFieldName('function')?.text ?? '');
+      const arg = call.childForFieldName('arguments')?.namedChild(0);
+      if (m && arg?.type === 'identifier') hooks.push({ receiver: m[1]!, hook: m[2]!, fn: arg.text });
+    }
+  }
+  for (const h of hooks) {
+    const guards = h.body !== undefined ? DENIAL.test(h.body) : denies.get(h.fn ?? '') === true;
+    if (!guards) continue;
+    if (h.hook === 'before_app_request' || apps.has(h.receiver)) out.all = true;
+    else out.receivers.add(h.receiver);
+  }
+  return out;
+}
+
 /** Flask IDOR and `populate_obj` mass-assignment flows of a Python file (see the module comment). */
-export function findFlaskAuthzFlows(root: SyntaxNode, code: string): FlaskAuthz {
+export function findFlaskAuthzFlows(root: SyntaxNode, code: string, options: FlaskAuthzOptions = {}): FlaskAuthz {
   const out: FlaskAuthz = { flows: [], sinks: [] };
   if (!/@[\w.]+\.(?:route|get|post|put|patch|delete)\s*\(/.test(code) || !/<[^<>]*\w>/.test(code)) return out;
   const formClasses = formFieldsByClass(root);
+  const idor = options.idor === true;
+  const owned = idor ? new Set([...pythonOwnedModels(code), ...(options.ownedModels ?? [])]) : new Set<string>();
+  const permissionObjects = idor ? permissionObjectNames(code) : new Set<string>();
+  const hooks = idor ? beforeRequestGuards(root, code) : { receivers: new Set<string>(), all: false };
 
   const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {
@@ -125,19 +279,20 @@ export function findFlaskAuthzFlows(root: SyntaxNode, code: string): FlaskAuthz 
     const decorators = n.namedChildren.filter((c): c is SyntaxNode => c?.type === 'decorator');
 
     const pathParams = new Set<string>();
-    let authzDecorator = false;
+    let authorised = hooks.all;
     for (const d of decorators) {
-      const { last } = decoratorName(d);
+      const { text, last } = decoratorName(d);
       const expr = d.namedChild(0);
       if (ROUTE_METHOD.test(last) && expr?.type === 'call') {
         const route = firstStringArg(expr);
         if (route !== null) {
           for (const m of route.matchAll(PATH_PARAM)) pathParams.add(m[1]!);
+          // A route of a blueprint or app whose `before_request` denies requests.
+          if (hooks.receivers.has(text.slice(0, text.lastIndexOf('.')))) authorised = true;
           continue;
         }
       }
-      // `@admin_permission.require(403)` names the permission on its receiver.
-      if (!AUTHN_ONLY.test(last) && AUTHZ_DECORATOR.test(decoratorName(d).text)) authzDecorator = true;
+      if (idor && isAuthzDecorator(d, permissionObjects)) authorised = true;
     }
     if (pathParams.size === 0) continue;
     const params = (fn.childForFieldName('parameters')?.namedChildren ?? [])
@@ -146,7 +301,7 @@ export function findFlaskAuthzFlows(root: SyntaxNode, code: string): FlaskAuthz 
     const body = fn.childForFieldName('body');
     if (params.length === 0 || !body) continue;
     const defLine = fn.startPosition.row + 1;
-    const guarded = authzDecorator || GUARD.test(body.text);
+    const guarded = authorised || GUARD.test(body.text);
 
     // Records loaded by a path id.
     const loads: Load[] = [];
@@ -155,22 +310,25 @@ export function findFlaskAuthzFlows(root: SyntaxNode, code: string): FlaskAuthz 
       const right = a.childForFieldName('right');
       if (left?.type !== 'identifier' || !right || right.type !== 'call') continue;
       const param = loadedBy(right, params);
-      if (param) loads.push({ name: left.text, line: a.startPosition.row + 1, param });
+      const model = loadedModel(right.text);
+      if (param) loads.push({ name: left.text, line: a.startPosition.row + 1, param, ...(model ? { model } : {}) });
     }
     const calls = bodyNodes(body, 'call');
     const commitAfter = (line: number): boolean =>
       calls.some((c) => c.startPosition.row + 1 >= line && /\.(?:commit|save)\s*\(\s*\)$/.test(c.text));
 
-    // IDOR
-    if (!guarded) {
+    // IDOR, for a record whose model has an owner.
+    if (idor && !guarded) {
       let reported = false;
       for (const load of loads) {
+        if (!load.model || !owned.has(load.model)) continue;
         const sink = firstWrite(body, calls, load, commitAfter);
         if (!sink) continue;
         out.flows.push(flow(defLine, load.param, load, sink.line, 'idor'));
         out.sinks.push({
-          type: 'idor', cwe: 'CWE-639', line: sink.line, confidence: 0.6, method: sink.method,
+          type: 'idor', cwe: 'CWE-639', line: sink.line, confidence: 0.5, method: sink.method,
           location: `Record loaded by path parameter ${load.param} is ${sink.method === 'delete' ? 'deleted' : 'changed'} without an ownership check`,
+          tags: [SPECULATIVE_TAG],
         });
         reported = true;
         break;
@@ -181,16 +339,18 @@ export function findFlaskAuthzFlows(root: SyntaxNode, code: string): FlaskAuthz 
           if (!/\.delete\s*\(\s*\)$/.test(c.text)) continue;
           const obj = c.childForFieldName('function')?.childForFieldName('object');
           const param = obj?.type === 'call' ? loadedBy(obj, params) : null;
-          if (!param) continue;
+          const model = obj ? loadedModel(obj.text) : undefined;
+          if (!param || !model || !owned.has(model)) continue;
           const line = c.startPosition.row + 1;
           out.flows.push({
             source_line: defLine, sink_line: line, source_type: 'http_path', sink_type: 'idor',
             path: [{ variable: param, line: defLine, type: 'source' }, { variable: param, line, type: 'sink' }],
-            confidence: 0.6, sanitized: false,
+            confidence: 0.5, sanitized: false, tags: [SPECULATIVE_TAG],
           });
           out.sinks.push({
-            type: 'idor', cwe: 'CWE-639', line, confidence: 0.6, method: 'delete',
+            type: 'idor', cwe: 'CWE-639', line, confidence: 0.5, method: 'delete',
             location: `Records selected by path parameter ${param} are deleted without an ownership check`,
+            tags: [SPECULATIVE_TAG],
           });
           break;
         }
@@ -249,8 +409,9 @@ function flow(defLine: number, param: string, load: Load, sinkLine: number, type
       { variable: load.name, line: load.line, type: 'assignment' },
       { variable: load.name, line: sinkLine, type: 'sink' },
     ],
-    confidence: 0.6,
+    confidence: 0.5,
     sanitized: false,
+    tags: [SPECULATIVE_TAG],
   };
 }
 
@@ -307,4 +468,253 @@ function formFieldsByClass(root: SyntaxNode): Map<string, { fields: string[]; fl
     out.set(cls.childForFieldName('name')?.text ?? '', { fields, flaskForm: /\bFlaskForm\b/.test(bases) });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Ownership evidence (text-based, so it can read every file of a project
+// before any of them is analysed)
+// ---------------------------------------------------------------------------
+
+/** A Python block: the header line, its index, and the lines indented under it. */
+interface Block { header: string; start: number; lines: string[] }
+
+/** `class …:` / `def …:` blocks of a module, by indentation; nested blocks are listed too. */
+function blocks(code: string, keyword: 'class' | 'def'): Block[] {
+  const lines = code.split('\n');
+  const head = keyword === 'class' ? /^([ \t]*)class\s+[A-Za-z_]\w*/ : /^([ \t]*)(?:async\s+)?def\s+[A-Za-z_]\w*/;
+  const out: Block[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = head.exec(lines[i]!);
+    if (!m) continue;
+    const indent = m[1]!.length;
+    const body: string[] = [];
+    for (let j = i + 1; j < lines.length; j++) {
+      const l = lines[j]!;
+      if (l.trim() === '' || l.trimStart().startsWith('#')) continue;
+      if (l.length - l.trimStart().length <= indent) break;
+      body.push(l);
+    }
+    out.push({ header: lines[i]!, start: i, lines: body });
+  }
+  return out;
+}
+
+/** Physical lines joined into statements: a line with an open bracket continues on the next. */
+function statements(lines: readonly string[]): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let depth = 0;
+  for (const l of lines) {
+    cur = cur ? `${cur} ${l.trim()}` : l;
+    let quote = '';
+    for (let k = 0; k < l.length; k++) {
+      const ch = l[k]!;
+      if (quote) {
+        if (ch === '\\') k++;
+        else if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '#') break;
+      else if (ch === '(' || ch === '[' || ch === '{') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    }
+    if (depth === 0) { out.push(cur); cur = ''; }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/** Column / relationship constructors of SQLAlchemy, Flask-SQLAlchemy, SQLModel and peewee. */
+const COLUMN_CALL = /^\s*([A-Za-z_]\w*)\s*(?::[^=]*)?=\s*(?:[\w.]+\.)?(?:Column|mapped_column|relationship|ForeignKey|ForeignKeyField|ReferenceField|Field)\s*\(/;
+
+/** A foreign key or relationship one model declares to another class or table. */
+interface ModelRef { model: string; kind: 'fk' | 'relationship'; toClass?: string; toTable?: string }
+
+/** What one module says about ownership; `resolveOwnership` combines the modules of a project. */
+interface OwnershipFacts {
+  /** Models with direct evidence: an owner column, or a check against the current user. */
+  owned: Set<string>;
+  /** Class → the last names of its bases. */
+  bases: Map<string, string[]>;
+  /** Classes a Flask-Login `user_loader` / `request_loader` returns. */
+  loaderModels: Set<string>;
+  /** Class → its `__tablename__`. */
+  tables: Map<string, string>;
+  refs: ModelRef[];
+}
+
+/** The table Flask-SQLAlchemy names a model by default: `UserAccount` → `user_account`. */
+function defaultTableName(cls: string): string {
+  return cls.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/([A-Z])([A-Z][a-z])/g, '$1_$2').toLowerCase();
+}
+
+/** `'auth.users.id'` → `users`: the table of a dotted `table.column` reference. */
+function tableOfColumnRef(ref: string): string | undefined {
+  const parts = ref.split('.');
+  return parts.length >= 2 ? parts[parts.length - 2] : undefined;
+}
+
+/** Foreign keys and relationships in one statement of a class body. */
+function modelRefs(model: string, stmt: string): ModelRef[] {
+  const out: ModelRef[] = [];
+  for (const m of stmt.matchAll(/\bForeignKey\s*\(\s*['"]([\w.]+)['"]/g)) {
+    const t = tableOfColumnRef(m[1]!);
+    if (t) out.push({ model, kind: 'fk', toTable: t });
+  }
+  for (const m of stmt.matchAll(/\bforeign_key\s*=\s*['"]([\w.]+)['"]/g)) {
+    const t = tableOfColumnRef(m[1]!);
+    if (t) out.push({ model, kind: 'fk', toTable: t });
+  }
+  // `ForeignKey(User.id)`, Django's `ForeignKey(User, …)`, peewee's `ForeignKeyField(User)`.
+  for (const m of stmt.matchAll(/\bForeignKey(?:Field)?\s*\(\s*['"]?([A-Z]\w*)\b/g)) {
+    out.push({ model, kind: 'fk', toClass: m[1]! });
+  }
+  // A many-to-many relationship (`secondary=`) is shared by many users, not owned by one.
+  if (!/\bsecondary\s*=/.test(stmt)) {
+    for (const m of stmt.matchAll(/\brelationship\s*\(\s*['"]?([A-Z]\w*)\b/g)) {
+      out.push({ model, kind: 'relationship', toClass: m[1]! });
+    }
+  }
+  return out;
+}
+
+/** The model classes a function body reads or builds: `User.query.get(…)`, `db.session.get(User, …)`, `User.get(…)`. */
+function modelsReadIn(lines: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const l of lines) {
+    const m = loadedModel(l)
+      ?? /\b([A-Z]\w*)\s*\.\s*(?:get|get_by_id|get_or_none|find_by_id|objects)\b/.exec(l)?.[1]
+      ?? /\breturn\s+([A-Z]\w*)\s*\(/.exec(l)?.[1];
+    if (m) out.push(m);
+  }
+  return out;
+}
+
+function ownershipFacts(code: string): OwnershipFacts {
+  const facts: OwnershipFacts = { owned: new Set(), bases: new Map(), loaderModels: new Set(), tables: new Map(), refs: [] };
+  if (/\bclass\b/.test(code)) {
+    for (const b of blocks(code, 'class')) {
+      const head = /class\s+([A-Za-z_]\w*)\s*(?:\(([^)]*)\))?/.exec(b.header);
+      const name = head?.[1];
+      if (!name) continue;
+      facts.bases.set(name, (head[2] ?? '').split(',').map((x) => x.trim().split('.').pop()!.trim()).filter(Boolean));
+      for (const stmt of statements(b.lines)) {
+        const table = /^\s*__tablename__\s*=\s*['"](\w+)['"]/.exec(stmt);
+        if (table) facts.tables.set(name, table[1]!);
+        const col = COLUMN_CALL.exec(stmt);
+        if (col && OWNER_COLUMN.test(col[1]!)) facts.owned.add(name);
+        facts.refs.push(...modelRefs(name, stmt));
+      }
+    }
+  }
+  // Flask-Login's loaders return the user model: `@login_manager.user_loader`,
+  // or `login_manager.user_loader(load_user)`.
+  if (/\.(?:user_loader|request_loader)\b/.test(code)) {
+    const lines = code.split('\n');
+    const byCall = new Set([...code.matchAll(/\.(?:user_loader|request_loader)\s*\(\s*([A-Za-z_]\w*)\s*\)/g)].map((m) => m[1]!));
+    for (const b of blocks(code, 'def')) {
+      let decorated = false;
+      for (let i = b.start - 1; i >= 0 && /^\s*@/.test(lines[i]!); i--) {
+        if (/\.(?:user_loader|request_loader)\b/.test(lines[i]!)) decorated = true;
+      }
+      const fnName = /def\s+([A-Za-z_]\w*)/.exec(b.header)?.[1] ?? '';
+      if (!decorated && !byCall.has(fnName)) continue;
+      for (const m of modelsReadIn(b.lines)) facts.loaderModels.add(m);
+    }
+  }
+  if (!CURRENT_USER.test(code)) return facts;
+  for (const b of blocks(code, 'def')) {
+    const vars = new Map<string, string>();
+    for (const l of b.lines) {
+      const model = loadedModel(l);
+      if (!model) continue;
+      // A query that names the current user reads only that user's records.
+      if (CURRENT_USER.test(l)) facts.owned.add(model);
+      const a = /^\s*([A-Za-z_]\w*)\s*=/.exec(l);
+      if (a) vars.set(a[1]!, model);
+    }
+    for (const [v, model] of vars) {
+      const attr = `\\b${v}\\.\\w+`;
+      const cmp = new RegExp(
+        `${attr}\\s*(?:!=|==|\\bis\\s+not\\b|\\bis\\b)\\s*(?:${CURRENT_USER.source})` +
+        `|(?:${CURRENT_USER.source})[\\w.()]*\\s*(?:!=|==|\\bis\\s+not\\b|\\bis\\b)\\s*${attr}`,
+      );
+      if (b.lines.some((l) => cmp.test(l))) facts.owned.add(model);
+    }
+  }
+  return facts;
+}
+
+/**
+ * The owned models of a set of modules. Besides each module's direct
+ * evidence:
+ *   - the Flask-Login user model — a `UserMixin` subclass (also through a
+ *     subclass of one), or a class a `user_loader` / `request_loader`
+ *     returns. Its record belongs to the user it represents, so its owner
+ *     check is `record.id == current_user.id`;
+ *   - a model with a foreign key to the user model (by table, `'user.id'`,
+ *     or by class, `ForeignKey(User.id)`), which belongs to the user it
+ *     names;
+ *   - a model with a relationship to the user model, unless it is
+ *     many-to-many (`secondary=`) or the user model holds the foreign key to
+ *     it: then the model is the parent of many users (a company, a team), not
+ *     owned by one.
+ */
+function resolveOwnership(all: readonly OwnershipFacts[]): Set<string> {
+  const owned = new Set<string>();
+  const bases = new Map<string, string[]>();
+  const tables = new Map<string, string>();
+  const refs: ModelRef[] = [];
+  const users = new Set<string>();
+  for (const f of all) {
+    for (const m of f.owned) owned.add(m);
+    for (const [c, b] of f.bases) bases.set(c, b);
+    for (const [c, t] of f.tables) tables.set(c, t);
+    for (const m of f.loaderModels) users.add(m);
+    refs.push(...f.refs);
+  }
+  for (const [c, b] of bases) if (b.some((x) => x.endsWith('UserMixin'))) users.add(c);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [c, b] of bases) {
+      if (!users.has(c) && b.some((x) => users.has(x))) { users.add(c); changed = true; }
+    }
+  }
+  if (users.size === 0) return owned;
+  const tableOf = (c: string): string => tables.get(c) ?? defaultTableName(c);
+  const userTables = new Set([...users].map(tableOf));
+  const toUser = (r: ModelRef): boolean =>
+    (r.toClass !== undefined && users.has(r.toClass)) || (r.toTable !== undefined && userTables.has(r.toTable));
+  const parentOfUsers = (m: string): boolean =>
+    refs.some((r) => r.kind === 'fk' && users.has(r.model) && (r.toClass === m || r.toTable === tableOf(m)));
+  for (const u of users) owned.add(u);
+  for (const r of refs) {
+    if (!toUser(r)) continue;
+    if (r.kind === 'fk' || (!users.has(r.model) && !parentOfUsers(r.model))) owned.add(r.model);
+  }
+  return owned;
+}
+
+/**
+ * Models one module gives ownership evidence for (see the module comment and
+ * `resolveOwnership`): a class with an owner column, the Flask-Login user
+ * model and models that point to it, or a record of the model checked
+ * against the current user — compared with it (`if note.user_id !=
+ * current_user.id`) or read by a query that names the current user
+ * (`Note.query.filter_by(id=id, user_id=current_user.id)`).
+ */
+export function pythonOwnedModels(code: string): Set<string> {
+  return resolveOwnership([ownershipFacts(code)]);
+}
+
+/**
+ * Ownership evidence across a project's Python files, for
+ * `AnalyzerOptions.pythonOwnedModels`: the models a record of which is owned
+ * by a user, by any module's declaration or checks. The user model, its
+ * loader and the models that point to it may each be in another module.
+ */
+export function pythonProjectOwnedModels(
+  files: ReadonlyArray<{ code: string; language: string }>,
+): string[] {
+  const facts = files.filter((f) => f.language === 'python').map((f) => ownershipFacts(f.code));
+  return [...resolveOwnership(facts)].sort();
 }
