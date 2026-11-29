@@ -533,7 +533,7 @@ export function pythonStringValue(text: string): string | null {
 }
 
 const PY_FLAG_LETTERS: Readonly<Record<string, string>> = {
-  I: 'i', IGNORECASE: 'i', S: 's', DOTALL: 's', M: 'm', MULTILINE: 'm', X: 'x', VERBOSE: 'x',
+  I: 'i', IGNORECASE: 'i', S: 's', DOTALL: 's', M: 'm', MULTILINE: 'm', X: 'x', VERBOSE: 'x', A: 'a', ASCII: 'a',
 };
 
 /** Flag letters named in Python `re` flag arguments (`re.I | re.X`, `flags=re.DOTALL`). */
@@ -575,6 +575,11 @@ function pythonPatternNames(lines: readonly string[]): { compiled: Map<string, R
   return { compiled, strings };
 }
 
+/** A `bytes` literal (`b'…'`, `rb'…'`): its `\\w`, `\\d`, `\\s` are ASCII, as with `re.ASCII`. */
+function pythonBytesFlag(literal: string): string {
+  return /^\s*(?:pattern\s*=\s*)?(?:[rR][bB]|[bB][rR]?)['"]/.test(literal) ? 'a' : '';
+}
+
 /** `re.compile(<literal>[, flags])` → the pattern; null otherwise. */
 function pythonCompile(text: string): RegexRef | null {
   const t = text.trim();
@@ -582,7 +587,7 @@ function pythonCompile(text: string): RegexRef | null {
   const args = splitArgs(t.slice('re.compile('.length, -1));
   if (args.length === 0) return null;
   const source = pythonStringValue(args[0].startsWith('pattern=') ? args[0].slice(8) : args[0]);
-  return source === null ? null : { source, flags: pythonFlags(args.slice(1)), literal: args[0] };
+  return source === null ? null : { source, flags: pythonFlags(args.slice(1)) + pythonBytesFlag(args[0]), literal: args[0] };
 }
 
 const PY_MATCHERS: ReadonlySet<string> = new Set(['match', 'search', 'fullmatch', 'findall', 'finditer', 'split', 'sub', 'subn']);
@@ -606,7 +611,7 @@ function pythonApplication(
     if (!pat) return null;
     let regex: RegexRef | null = null;
     const lit = pythonStringValue(pat);
-    if (lit !== null) regex = { source: lit, flags: '', literal: pat };
+    if (lit !== null) regex = { source: lit, flags: pythonBytesFlag(pat), literal: pat };
     else if (isIdentifier(pat)) {
       regex = names.compiled.get(pat) ?? null;
       const s = names.strings.get(pat);

@@ -35,6 +35,7 @@ import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
+import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
 import {
   findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
 } from '../js-stored-content.js';
@@ -103,14 +104,16 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\bdocument\.URL\b/, type: 'http_path' as const },
   { pattern: /\bdocument\.documentURI\b/, type: 'http_path' as const },
   { pattern: /\blocation\.pathname\b/, type: 'http_path' as const },
-  // Vue Router: the current route's query string and path parameters, read as
-  // `this.$route.query` / `$route.params` (Options API and templates) or
-  // `useRoute().query` (Composition API; a `route = useRoute()` binding is a
-  // source through `useRoute` itself).
-  { pattern: /\$route\s*\.\s*(?:query|hash|fullPath)\b/, type: 'http_param' as const },
-  { pattern: /\$route\s*\.\s*params\b/, type: 'http_path' as const },
-  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*(?:query|hash|fullPath)\b/, type: 'http_param' as const },
-  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*params\b/, type: 'http_path' as const },
+  // Vue Router: the current route's query string, hash, path parameters and
+  // path, read as `this.$route.query` / `$route.params` (Options API and
+  // templates) or `useRoute().query` (Composition API; a `route = useRoute()`
+  // binding is followed in vue-route-sources.ts). `path` / `fullPath` reach
+  // HTML sinks only (`gateVueRoutePathFlows`); `name` and `meta` are the
+  // app's own route records.
+  { pattern: /\$route\s*\.\s*(?:query|hash)\b/, type: 'http_param' as const },
+  { pattern: /\$route\s*\.\s*(?:params|path|fullPath)\b/, type: 'http_path' as const },
+  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*(?:query|hash)\b/, type: 'http_param' as const },
+  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*(?:params|path|fullPath)\b/, type: 'http_path' as const },
   // DOM propagation globals - deprecated/obscure but still exploitable as taint conduits.
   // Writing attacker-controlled data here and reading it back preserves taint (DOMPropagation pattern).
   { pattern: /\bwindow\.status\b/, type: 'dom_input' as const },
@@ -2853,6 +2856,7 @@ function findJavaScriptAssignmentSources(
     ? [...JS_TAINTED_PATTERNS, { pattern: /\bparams\s*[.[]/, type: 'http_path' as const }]
     : [...JS_TAINTED_PATTERNS];
   patterns.push(...destructuredRequestPatterns(sourceCode));
+  patterns.push(...vueRouteFieldPatterns(sourceCode));
 
   // #667: `REGISTRY[req.query.mod]` on a constant table yields a value the
   // program wrote, not request data.
@@ -2929,6 +2933,9 @@ function findJavaScriptAssignmentSources(
   sources.push(...findJavaScriptCallbackParamSources(sourceCode));
   sources.push(...findJavaScriptSubscribeCallbackParamSources(sourceCode));
   sources.push(...findExpressDestructuredRequestSources(sourceCode));
+  for (const s of findVueRouteSources(sourceCode)) {
+    if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
+  }
   if (language === 'javascript' || language === 'typescript') {
     sources.push(...findGraphqlResolverArgSources(sourceCode));
     sources.push(...findH3EventHandlerSources(sourceCode, language));

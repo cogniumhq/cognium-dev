@@ -98,6 +98,8 @@ export interface PrototypePollutionHit {
   sourceLine?: number;
   /** Lines between the source and the finding, in order, with what happens there. */
   steps?: Array<{ line: number; note: string }>;
+  /** A merge of `req.query`: its parser drops the prototype keys (`RequestKeys`). */
+  speculative?: boolean;
 }
 
 export interface PrototypePollutionResult {
@@ -336,18 +338,104 @@ function lineOf(code: string, pos: number): number {
   return line;
 }
 
-/** True when the raw text of a range names a prototype key, or the key goes through a checking function. */
-function hasGuard(raw: string, toks: Tok[], from: number, to: number, keys: ReadonlySet<string>): boolean {
-  if (raw.includes('__proto__') || raw.includes('constructor') || raw.includes('prototype')) return true;
+const PROTO_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+const EQUALITY: ReadonlySet<string> = new Set(['===', '==', '!==', '!=']);
+/** Tokens that end an operand of a comparison. */
+const OPERAND_END: ReadonlySet<string> = new Set([
+  '{', '}', ';', ',', '&&', '||', '??', '?', ':', '!', '=', '===', '==', '!==', '!=', 'return', 'if', 'case',
+]);
+
+/** The text of the string literal whose opening quote is at `pos` in `code`. */
+function literalAt(code: string, pos: number): string {
+  const q = code[pos];
+  const end = code.indexOf(q ?? '', pos + 1);
+  return end < 0 ? '' : code.slice(pos + 1, end);
+}
+
+/**
+ * Does the operand next to the operator at `op`, read towards `step` (−1
+ * before, +1 after), name one of `keys` (`key`, `String(key)`,
+ * `key.toLowerCase()`)?
+ */
+function operandNames(toks: Tok[], op: number, step: -1 | 1, from: number, to: number, keys: ReadonlySet<string>): boolean {
+  const enter = step === -1 ? [')', ']'] : ['(', '['];
+  const leave = step === -1 ? ['(', '['] : [')', ']'];
+  let depth = 0;
+  for (let k = op + step; k >= from && k < to; k += step) {
+    const t = toks[k].t;
+    if (enter.includes(t)) { depth++; continue; }
+    if (leave.includes(t)) { if (depth === 0) return false; depth--; continue; }
+    if (depth === 0 && OPERAND_END.has(t)) return false;
+    if (keys.has(t) && toks[k - 1]?.t !== '.') return true;
+  }
+  return false;
+}
+
+/** The first argument of the call whose `(` is at `open` names one of `names` as its root. */
+function firstArgRoot(toks: Tok[], open: number, names: ReadonlySet<string>): boolean {
+  const c = chainAt(toks, open + 1);
+  return !!c && names.has(c.text.split('.')[0]!);
+}
+
+/**
+ * True when the function checks the key before writing it: the key compared
+ * with `'__proto__'`, `'constructor'` or `'prototype'` (`k === '__proto__'`,
+ * a `case`, a pattern of them tested on the key, `k in Object.prototype`);
+ * the key passed to a function whose name says it checks keys
+ * (`isSafeKey(k)`) or to a membership test (`BLOCKED.has(k)`); or
+ * `Object.hasOwn` / `hasOwnProperty` asked of the written object itself
+ * (`Object.hasOwn(target, k)`: only keys it already owns are written). A
+ * prototype word anywhere else is not a check: `src[k].constructor ===
+ * Object`, the plain-object test of the textbook merge, lets `__proto__`
+ * through; and `source.hasOwnProperty(k)` is true for a `__proto__` key that
+ * `JSON.parse` made.
+ */
+function hasGuard(code: string, toks: Tok[], from: number, to: number, keys: ReadonlySet<string>, targets: ReadonlySet<string>): boolean {
+  let switchOnKey = false;
   for (let j = from; j < to; j++) {
     const t = toks[j].t;
+    if (t === 'switch' && toks[j + 1]?.t === '(') {
+      const c = matchClose(toks, j + 1);
+      for (let k = j + 2; k < c; k++) if (keys.has(toks[k].t)) switchOnKey = true;
+    }
+    if (t === '"' && PROTO_KEYS.has(literalAt(code, toks[j].pos))) {
+      if (EQUALITY.has(toks[j - 1]?.t ?? '') && operandNames(toks, j - 1, -1, from, to, keys)) return true;
+      if (EQUALITY.has(toks[j + 1]?.t ?? '') && operandNames(toks, j + 1, 1, from, to, keys)) return true;
+      if (toks[j - 1]?.t === 'case' && switchOnKey) return true;
+      continue;
+    }
+    // `k in Object.prototype`
+    if (t === 'in' && keys.has(toks[j - 1]?.t ?? '') && toks[j + 1]?.t === 'Object' && toks[j + 2]?.t === '.' &&
+        toks[j + 3]?.t === 'prototype') return true;
     if (!isIdent(t) || toks[j + 1]?.t !== '(') continue;
+    const close = matchClose(toks, j + 1);
+    let keyArg = false;
+    for (let k = j + 2; k < close; k++) if (keys.has(toks[k].t)) keyArg = true;
+    if (!keyArg) continue;
     const lower = t.toLowerCase();
+    const receiver = toks[j - 1]?.t === '.' ? chainBefore(toks, j - 1) : null;
+    // `/^(?:__proto__|constructor|prototype)$/.test(k)`, or a pattern bound to a
+    // name (`PROTO_KEY.test(k)`): regex literals are not masked, so their words are in the text.
+    if (t === 'test' && toks[j - 1]?.t === '.') {
+      const lineStart = code.lastIndexOf('\n', toks[j].pos) + 1;
+      if (receiver === null && /__proto__|constructor|prototype/.test(code.slice(lineStart, toks[j].pos))) return true;
+      if (receiver !== null && /^[A-Za-z_$][\w$]*$/.test(receiver) &&
+          new RegExp(String.raw`\b${receiver.replace(/\$/g, '\\$')}\s*=\s*/[^\n]*(?:__proto__|constructor|prototype)`).test(code)) return true;
+    }
+    // `Object.prototype.hasOwnProperty.call(target, k)`, `{}.hasOwnProperty.call(target, k)`.
+    if ((t === 'call' || t === 'apply') && toks[j - 1]?.t === '.' && /^hasown/i.test(toks[j - 2]?.t ?? '')) {
+      if (firstArgRoot(toks, j + 1, targets)) return true;
+      continue;
+    }
+    if (lower.includes('hasown')) {
+      // On the written object: `Object.hasOwn(target, k)`, `target.hasOwnProperty(k)`.
+      const on = receiver === null || receiver === 'Object' ? firstArgRoot(toks, j + 1, targets) : targets.has(receiver.split('.')[0]!);
+      if (on || receiver === 'Object.prototype') return true;
+      continue;
+    }
     // A set / list membership test on the key (`BLOCKED.has(k)`, `ALLOWED.includes(k)`) is a key check.
     const membership = toks[j - 1]?.t === '.' && (t === 'has' || t === 'includes' || t === 'indexOf');
-    if (!membership && !GUARD_NAME_WORDS.some((w) => lower.includes(w))) continue;
-    const close = matchClose(toks, j + 1);
-    for (let k = j + 2; k < close; k++) if (keys.has(toks[k].t)) return true;
+    if (membership || GUARD_NAME_WORDS.some((w) => lower.includes(w))) return true;
   }
   return false;
 }
@@ -575,6 +663,24 @@ function setByPath(toks: Tok[], raw: string, base: number, fn: Fn): Array<{ pos:
 const REQUEST_CHAIN = /^(?:req|request)\.(?:body|query|params)(?:\.|$)/;
 
 /**
+ * Whose keys a request object carries, when it is the object a merge copies
+ * from. Absent: the sender's (a JSON body, anything `JSON.parse` returns).
+ *   - `route`: `req.params` holds the route's own placeholder names as keys,
+ *     and its values are strings: merging it cannot reach the prototype.
+ *   - `parser`: `req.query` is built by Express's query parser. In Express 4
+ *     that is `qs`, which drops `__proto__`, `constructor` and every other
+ *     `Object.prototype` key; Express 5's default parser yields only strings
+ *     and arrays. A merge of it is reported only as speculative.
+ */
+type RequestKeys = 'route' | 'parser';
+
+function requestKeys(chain: string): RequestKeys | undefined {
+  if (/^(?:req|request)\.params(?:\.|$)/.test(chain)) return 'route';
+  if (/^(?:req|request)\.query(?:\.|$)/.test(chain)) return 'parser';
+  return undefined;
+}
+
+/**
  * Browser input read as a member chain: the page URL (`location.search`,
  * `.hash`, `.href`, `.pathname`, with or without `window.` / `document.`),
  * `document.URL` / `documentURI` / `baseURI` and the referrer.
@@ -607,6 +713,8 @@ interface Origin {
   kind: InputKind;
   line: number;
   via: Array<{ line: number; name: string }>;
+  /** Request input: whose keys it carries as a merged object (`RequestKeys`). */
+  keys?: RequestKeys;
 }
 
 /** Names bound to untrusted input in one scope, and the parameters that hold a window `message` event. */
@@ -633,6 +741,8 @@ function chainKind(text: string, scope: InputScope): InputKind | null {
  */
 function carriedInput(toks: Tok[], from: number, to: number, scope: InputScope, lines: number[]): Origin | null {
   let origin: Origin | null = null;
+  /** Whose keys each input read in the range carries. */
+  const keyKinds: Array<RequestKeys | undefined> = [];
   for (let j = from; j < to; j++) {
     const t = toks[j].t;
     if (t === 'function' || t === '=>' || t === 'class') return null;
@@ -656,12 +766,24 @@ function carriedInput(toks: Tok[], from: number, to: number, scope: InputScope, 
     }
     if (afterDot) continue;
     const named = scope.names.get(t);
-    if (named) { origin ??= named; continue; }
+    if (named) { origin ??= named; keyKinds.push(named.keys); continue; }
     const c = chainAt(toks, j);
     const kind = c ? chainKind(c.text, scope) : null;
-    if (kind) origin ??= { kind, line: lines[j], via: [] };
+    if (!kind || !c) continue;
+    const keys = kind === 'request' ? requestKeys(c.text) : undefined;
+    origin ??= { kind, line: lines[j], via: [], ...(keys ? { keys } : {}) };
+    keyKinds.push(keys);
   }
-  return origin;
+  if (!origin) return null;
+  // The keys of the whole value: the sender's when any input in it carries the
+  // sender's (`{ ...req.params, ...req.body }`), or when it goes through
+  // `JSON.parse` (`JSON.parse(req.query.data)`).
+  let keys: RequestKeys | undefined = keyKinds.includes(undefined) ? undefined : keyKinds.includes('parser') ? 'parser' : 'route';
+  for (let j = from; keys !== undefined && j + 3 < to; j++) {
+    if (toks[j].t === 'JSON' && toks[j + 1].t === '.' && toks[j + 2].t === 'parse' && toks[j + 3].t === '(') keys = undefined;
+  }
+  if (keys === origin.keys) return origin;
+  return { kind: origin.kind, line: origin.line, via: origin.via, ...(keys ? { keys } : {}) };
 }
 
 /** End (exclusive) of the expression starting at `start`: `;`, `,` or an unmatched closer at depth 0, or a new statement line. */
@@ -748,7 +870,10 @@ function bindInputNames(toks: Tok[], from: number, to: number, lines: number[], 
       for (const n of names) {
         if (!origin) { scope.names.delete(n); continue; }
         const seenHere = origin.line === line || origin.via.some((v) => v.line === line);
-        scope.names.set(n, { kind: origin.kind, line: origin.line, via: seenHere ? origin.via : [...origin.via, { line, name: n }] });
+        scope.names.set(n, {
+          kind: origin.kind, line: origin.line, via: seenHere ? origin.via : [...origin.via, { line, name: n }],
+          ...(origin.keys ? { keys: origin.keys } : {}),
+        });
       }
     }
   }
@@ -931,7 +1056,8 @@ function mergeInputCalls(
         const wanted = sourceIndex < 0 || argIndex === sourceIndex;
         argIndex++;
         const origin = wanted && k > argStart ? carriedInput(toks, argStart, k, scope, lines) : null;
-        if (origin) { out.push({ line: lines[j], origin }); break; }
+        // Route parameters: the route's own names as keys.
+        if (origin && origin.keys !== 'route') { out.push({ line: lines[j], origin }); break; }
         argStart = k + 1;
       }
     }
@@ -940,6 +1066,10 @@ function mergeInputCalls(
 }
 
 const INPUT_WORDS: Readonly<Record<InputKind, string>> = { browser: 'browser input', request: 'request input' };
+
+const QUERY_PARSER_NOTE =
+  ' The input is the parsed query string: Express\'s query parsers do not produce a `__proto__` or `constructor` ' +
+  'key (`qs` drops them; the simple parser yields strings and arrays), so this needs a custom parser to be exploitable.';
 
 /** Steps for the bindings an origin passes through, then `extra`, without the source's or the finding's own line. */
 function traceSteps(origin: Origin, extra: Array<{ line: number; note: string }>, findingLine: number): Array<{ line: number; note: string }> {
@@ -1026,7 +1156,12 @@ export function detectPrototypePollution(code: string): PrototypePollutionHit[] 
         else keys.add(k);
       }
     }
-    if (hasGuard(raw, toks, Math.max(0, fn.open), Math.min(toks.length, fn.close), keys)) continue;
+    const targets = new Set<string>();
+    for (const h of found) {
+      targets.add(h.target.split('.')[0]!);
+      if ((h.shape === 'browser-keys' || h.shape === 'request-keys') && h.alias) targets.add(h.alias.name);
+    }
+    if (hasGuard(code, toks, Math.max(0, fn.open), Math.min(toks.length, fn.close), keys, targets)) continue;
     const nullProto = isTop ? fileNullProto : nullProtoNames(toks, fn.open, fn.close);
     for (const h of found) {
       const root = h.target.split('.')[0];
@@ -1041,6 +1176,7 @@ export function detectPrototypePollution(code: string): PrototypePollutionHit[] 
           hits.push({
             line: call.line, shape: h.shape, target: h.target, key: h.key, fn: fn.name, inputLine: call.line,
             writeLine: line, input: call.origin.kind, sourceLine: call.origin.line,
+            ...(call.origin.keys === 'parser' ? { speculative: true } : {}),
             steps: traceSteps(call.origin, [{
               line, note: `\`${fn.name}\` writes each key of the input into \`${h.target}[${h.key}]\` and recurses into it`,
             }], call.line),
@@ -1122,7 +1258,9 @@ export class PrototypePollutionPass implements AnalysisPass<PrototypePollutionRe
         cwe: 'CWE-1321',
         severity: isUntrustedInput(h) ? 'high' : 'medium',
         level: isUntrustedInput(h) ? 'error' : 'warning',
-        message: MESSAGES[h.shape](h),
+        // A merge of `req.query`: only with `includeSpeculative`.
+        ...(h.speculative ? { confidence: 'medium' as const } : {}),
+        message: MESSAGES[h.shape](h) + (h.speculative ? QUERY_PARSER_NOTE : ''),
         file,
         line: h.line,
         fix:
