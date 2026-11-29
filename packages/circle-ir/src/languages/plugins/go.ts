@@ -654,29 +654,25 @@ export class GoPlugin extends BaseLanguagePlugin {
         severity: 'high',
         argPositions: [0],
       },
+      // `ParseFiles(names...)` / `ParseGlob(pattern)` read template files by
+      // name or glob: the argument selects files (path traversal), it is not
+      // template text. `ParseFS(fsys, patterns...)` reads inside an `fs.FS`,
+      // whose paths cannot climb out of it (`io/fs.ValidPath`): no sink.
       {
         method: 'ParseFiles',
         class: 'template',
-        type: 'code_injection',
-        cwe: 'CWE-1336',
+        type: 'path_traversal',
+        cwe: 'CWE-22',
         severity: 'high',
         argPositions: [],
       },
       {
         method: 'ParseGlob',
         class: 'template',
-        type: 'code_injection',
-        cwe: 'CWE-1336',
+        type: 'path_traversal',
+        cwe: 'CWE-22',
         severity: 'high',
         argPositions: [0],
-      },
-      {
-        method: 'ParseFS',
-        class: 'template',
-        type: 'code_injection',
-        cwe: 'CWE-1336',
-        severity: 'high',
-        argPositions: [],
       },
     ];
   }

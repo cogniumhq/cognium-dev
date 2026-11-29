@@ -12,8 +12,8 @@
  *              variable's declared type matches `DATA_PARSER_TYPES`.
  *
  *   9b (#156): compiled-template render / process / merge / renderTo.
- *              Risk lives at the compile step (`getTemplate(tainted)`),
- *              not at the render step. Suppressed when the receiver
+ *              The render step takes a data model, not template text
+ *              (`getTemplate(tainted)` selects a template file: a path). Suppressed when the receiver
  *              variable's declared type matches
  *              `COMPILED_TEMPLATE_TYPES`.
  *
@@ -29,9 +29,9 @@
  *
  * Recall lock: any code_injection sink whose receiver type or arg
  * shape doesn't match one of the four known-safe shapes continues to
- * fire. Tainted `Class.forName(userInput)`,
- * `spel.parseExpression(userInput)`, and the compile-step
- * `engine.getTemplate(tainted)` remain detected.
+ * fire. Tainted `Class.forName(userInput)` and
+ * `spel.parseExpression(userInput)` remain detected; a tainted
+ * `engine.getTemplate(name)` is a path-traversal flow.
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
@@ -220,7 +220,7 @@ public class DangerousSpel {
     expect(countCodeInjectionSinks(r.taint?.sinks)).toBeGreaterThanOrEqual(1);
   });
 
-  it('Recall — engine.getTemplate(tainted) compile step: code_injection sink fires', async () => {
+  it('engine.getTemplate(tainted) loads a template file by name: path traversal, no code_injection sink', async () => {
     const code = `import freemarker.template.Configuration;
 import freemarker.template.Template;
 import javax.servlet.http.HttpServletRequest;
@@ -234,7 +234,8 @@ public class DangerousCompile {
 }
 `;
     const r = await analyze(code, 'DangerousCompile.java', 'java');
-    expect(countCodeInjectionSinks(r.taint?.sinks)).toBeGreaterThanOrEqual(1);
+    expect(countCodeInjectionSinks(r.taint?.sinks)).toBe(0);
+    expect((r.taint?.flows ?? []).filter(f => f.sink_type === 'path_traversal')).toHaveLength(1);
   });
 
   it('Regression — GroovyShell.parse(userInput) existing real sink shape: code_injection sink fires', async () => {

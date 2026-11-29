@@ -3139,6 +3139,112 @@ export function jsSinkArgumentValues(lineText: string, method?: string): string[
   return [...out];
 }
 
+/**
+ * The object literal an options argument is: the argument itself, or the
+ * literal the nearest preceding `const` / `let` / `var` declaration of that
+ * name binds (`const options = { root: … }`), with the lines it spans.
+ * Undefined for anything else, and for a binding assigned or mutated again
+ * before the call (`options = …`, `options.root = …`).
+ */
+function jsOptionsObject(
+  lines: readonly string[],
+  expr: string,
+  callLine: number,
+): { text: string; startLine: number; endLine: number } | undefined {
+  if (expr.startsWith('{')) return { text: expr, startLine: callLine, endLine: callLine };
+  if (!/^[A-Za-z_$][\w$]*$/.test(expr)) return undefined;
+  const decl = new RegExp(`(?:^\\s*|[;{]\\s*)(?:const|let|var)\\s+${expr.replace(/\$/g, '\\$')}\\s*(?::[^=]*)?=\\s*\\{`);
+  const reassigned = new RegExp(`(?<![\\w$.])${expr.replace(/\$/g, '\\$')}\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*\\s*|\\[[^\\]]*\\]\\s*)?=(?![=>])|Object\\.assign\\s*\\(\\s*${expr.replace(/\$/g, '\\$')}\\b`);
+  for (let l = callLine - 1; l >= 1 && l >= callLine - 200; l--) {
+    const text = lines[l - 1] ?? '';
+    const m = decl.exec(text);
+    if (!m) {
+      if (reassigned.test(text)) return undefined;
+      continue;
+    }
+    // Collect the literal from its `{` until its braces balance.
+    let body = text.slice(m.index + m[0].length - 1);
+    let end = l;
+    let depth = 0;
+    let closed = -1;
+    for (let k = l; k <= Math.min(lines.length, l + 40); k++) {
+      const chunk = k === l ? body : (lines[k - 1] ?? '');
+      if (k !== l) body += '\n' + chunk;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (ch === '"' || ch === "'" || ch === '`') {
+          for (i++; i < chunk.length && chunk[i] !== ch; i++) if (chunk[i] === '\\') i++;
+        } else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) { closed = body.length - chunk.length + i; break; }
+      }
+      end = k;
+      if (closed >= 0) break;
+    }
+    if (closed < 0) return undefined;
+    for (let k = end + 1; k < callLine; k++) if (reassigned.test(lines[k - 1] ?? '')) return undefined;
+    return { text: body.slice(0, closed + 1), startLine: l, endLine: end };
+  }
+  return undefined;
+}
+
+/**
+ * The value text of the top-level property `key` of the object literal `text`.
+ * Undefined when a spread (`...other`) may set it instead.
+ */
+function jsObjectProperty(text: string, key: string): string | undefined {
+  const t = text.trim();
+  if (!t.startsWith('{') || !t.endsWith('}')) return undefined;
+  let depth = 0;
+  let start = 1;
+  const entries: string[] = [];
+  for (let i = 1; i < t.length - 1; i++) {
+    const ch = t[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      for (i++; i < t.length && t[i] !== ch; i++) if (t[i] === '\\') i++;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) { entries.push(t.slice(start, i)); start = i + 1; }
+  }
+  entries.push(t.slice(start, t.length - 1));
+  if (entries.some(e => e.trim().startsWith('...'))) return undefined;
+  for (const raw of entries) {
+    const entry = raw.trim();
+    if (entry === key) return key;
+    const colon = entry.indexOf(':');
+    if (colon > 0 && entry.slice(0, colon).trim().replace(/^(['"])(.*)\1$/, '$2') === key) return entry.slice(colon + 1).trim();
+  }
+  return undefined;
+}
+
+/**
+ * Does `expr`, a property value of the object literal `object` (written on
+ * lines `from`..`to`), read a tainted value: a variable the propagation marked
+ * tainted, a source's variable, or a source read inside that literal that
+ * holds the value or sits in it?
+ */
+function jsExpressionReadsTaint(
+  expr: string,
+  object: string,
+  from: number,
+  to: number,
+  tainted: ReadonlySet<string>,
+  sources: ReadonlyArray<TaintSource>,
+): boolean {
+  const names = new Set(expr.match(/[A-Za-z_$][\w$]*/g) ?? []);
+  if ([...names].some(n => tainted.has(n))) return true;
+  if (sources.some(s => s.variable !== undefined && names.has(s.variable))) return true;
+  const compact = expr.replace(/\s+/g, '');
+  const literal = object.replace(/\s+/g, '');
+  return sources.some(s => {
+    if (s.line < from || s.line > to || s.type === 'interprocedural_param') return false;
+    const at = (s.location ?? '').lastIndexOf(' in ');
+    const read = (at >= 0 ? (s.location ?? '').slice(0, at) : (s.location ?? '')).replace(/\s+/g, '');
+    // A source whose text is a whole enclosing function (a one-line handler)
+    // is not a read inside the literal.
+    return read !== '' && literal.includes(read) && (read.includes(compact) || compact.includes(read));
+  });
+}
+
 /** True if a guard line mentions one of the sink's values as a whole name. */
 function guardTestsValue(line: string, values: string[]): boolean {
   return values.some(v => new RegExp(
@@ -4243,16 +4349,26 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // Stage 15f4 — JS/TS: Express `res.sendFile(p, { root })` /
     // `res.download(p, name, { root })` resolve `p` under `root` and refuse a
     // path that climbs out of it with `..`, so the file read stays inside that
-    // directory. An options object literal with a `root` key, inline in the
-    // call, is the only shape credited.
+    // directory. The options are an object literal with a `root` key, inline
+    // in the call or bound to a name the call passes (`const options = { root:
+    // path.join(__dirname, 'public') }`, as in Express's documentation). The
+    // root itself must not come from the request: `{ root: req.query.base }`
+    // confines nothing.
     if (['javascript', 'typescript'].includes(language)) {
+      const lines = ctx.code.split('\n');
       filtered = filtered.filter(sink => {
         if (sink.type !== 'path_traversal' || (sink.method !== 'sendFile' && sink.method !== 'download')) return true;
         const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
           && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
         if (!call) return true;
-        return !call.arguments.some(a => a.position > 0
-          && /^\{[\s\S]*(?:^|[{,\s])root\s*[:,}]/.test((a.expression ?? '').trim()));
+        return !call.arguments.some(a => {
+          if (a.position === 0) return false;
+          const options = jsOptionsObject(lines, (a.expression ?? '').trim(), call.location.line);
+          if (!options) return false;
+          const root = jsObjectProperty(options.text, 'root');
+          return root !== undefined
+            && !jsExpressionReadsTaint(root, options.text, options.startLine, options.endLine, constProp.tainted, executableSources);
+        });
       });
     }
 

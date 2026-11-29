@@ -173,6 +173,41 @@ ${body}
     expect(await flows(route("  res.sendFile(path.join(__dirname, 'index.html'));"), 'path_traversal')).toEqual([]);
   });
 
+  it('NEGATIVE: the options object bound to a name in the handler (the Express documentation example)', async () => {
+    const docs = route([
+      '  const options = {',
+      "    root: path.join(__dirname, 'public'),",
+      "    dotfiles: 'deny',",
+      "    headers: { 'x-sent': true },",
+      '  };',
+      '  res.sendFile(name, options, (err) => { if (err) res.status(404).end(); });',
+    ].join('\n'));
+    expect(await flows(docs, 'path_traversal')).toEqual([]);
+    // A one-line handler: the handler's own source spans the whole line.
+    const oneLine = "const express = require('express');\nconst path = require('path');\nconst ROOT = path.join(__dirname, 'public');\nconst app = express();\napp.get('/f/:n', (req, res) => res.sendFile(req.params.n, { root: ROOT }));\n";
+    expect(await flows(oneLine, 'path_traversal')).toEqual([]);
+    // Module-level options, and `res.download(name, filename, options)`.
+    expect(await flows(route("  res.download(name, 'report.pdf', FILES);", "const FILES = { root: path.join(__dirname, 'files') };\n"), 'path_traversal')).toEqual([]);
+  });
+
+  it('a root taken from the request confines nothing: inline, through a local, or set on the options later', async () => {
+    expect(await flows(route('  res.sendFile(name, { root: req.query.base });'), 'path_traversal')).toContain('5->6');
+    expect(await flows(route('  const base = req.query.base;\n  res.sendFile(name, { root: base });'), 'path_traversal')).toEqual(['5->7']);
+    const mutated = route([
+      "  const options = { root: path.join(__dirname, 'public') };",
+      '  options.root = req.query.base;',
+      '  res.sendFile(name, options);',
+    ].join('\n'));
+    expect(await flows(mutated, 'path_traversal')).toEqual(['5->8']);
+    // A spread of request input may set `root` itself.
+    expect(await flows(route("  res.sendFile(name, { root: path.join(__dirname, 'public'), ...req.query });"), 'path_traversal')).toContain('5->6');
+  });
+
+  it('an options name that is not an object literal with a root is not credited', async () => {
+    expect(await flows(route('  const options = makeOptions();\n  res.sendFile(name, options);'), 'path_traversal')).toEqual(['5->7']);
+    expect(await flows(route("  const options = { dotfiles: 'deny' };\n  res.sendFile(name, options);"), 'path_traversal')).toEqual(['5->7']);
+  });
+
   it('fs/promises reads through a named import, a default import and a CommonJS require', async () => {
     const es = (imp: string, call: string): string => `${imp}
 import express from 'express';

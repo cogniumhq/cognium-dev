@@ -211,6 +211,77 @@ describe('template_injection: sinks that compile request text', () => {
     expect(flowLines(ir, 'template_injection')).toEqual([]);
   });
 
+  it('Java: a FreeMarker template name is path traversal; a data model is no sink', async () => {
+    const ir = await scan([
+      'import java.io.StringWriter;',                                                     // 1
+      'import java.util.Map;',                                                            // 2
+      'import javax.servlet.http.HttpServletRequest;',                                    // 3
+      'import freemarker.template.Configuration;',                                        // 4
+      'import freemarker.template.Template;',                                             // 5
+      'public class Views {',                                                             // 6
+      '    public void show(HttpServletRequest request, Configuration cfg) throws Exception {', // 7
+      '        String skin = request.getParameter("skin");',                            // 8
+      '        Template t = cfg.getTemplate(skin + "/home.ftl");',                       // 9
+      '        t.process(Map.of("q", request.getParameter("q")), new StringWriter());',  // 10
+      '    }',                                                                            // 11
+      '    public void fixed(HttpServletRequest request, Configuration cfg) throws Exception {', // 12
+      '        Template t = cfg.getTemplate("home.ftl");',                                // 13
+      '    }',                                                                            // 14
+      '}',
+    ].join('\n'), 'Views.java', 'java');
+    expect(flowLines(ir, 'template_injection')).toEqual([]);
+    expect(flowLines(ir, 'code_injection')).toEqual([]);
+    expect(flowLines(ir, 'path_traversal')).toEqual([9]);
+    expect(ir.taint.sinks.find(s => s.line === 9 && s.type === 'path_traversal')?.cwe).toBe('CWE-22');
+  });
+
+  it('JavaScript: nunjucks.render(name) is path traversal; a fixed name with request data is no finding', async () => {
+    const ir = await scan([
+      "const express = require('express');",                                                       // 1
+      "const nunjucks = require('nunjucks');",                                                     // 2
+      'const app = express();',                                                                    // 3
+      "app.get('/p', (req, res) => { res.send(nunjucks.render(req.query.view + '.njk', { a: 1 })); });", // 4
+      "app.get('/q', (req, res) => { res.send(nunjucks.render('home.njk', { q: req.query.q })); });",    // 5
+    ].join('\n'), 'views.js', 'javascript');
+    expect(flowLines(ir, 'template_injection')).toEqual([]);
+    expect(flowLines(ir, 'code_injection')).toEqual([]);
+    expect(flowLines(ir, 'path_traversal')).toEqual([4]);
+  });
+
+  it('Go: ParseFiles / ParseGlob take file names and globs (path traversal); ParseFS stays inside its fs.FS', async () => {
+    const ir = await scan([
+      'package main',                                                          // 1
+      'import ("embed"; "net/http"; "html/template")',                         // 2
+      'var views embed.FS',                                                    // 3
+      'func show(w http.ResponseWriter, r *http.Request) {',                   // 4
+      '	name := r.URL.Query().Get("p")',                                      // 5
+      '	t1, _ := template.ParseFiles("views/" + name)',                      // 6
+      '	t2, _ := template.ParseGlob(name + "/*.tmpl")',                       // 7
+      '	t3, _ := template.ParseFS(views, name)',                              // 8
+      '	t4, _ := template.ParseFiles("views/index.tmpl")',                    // 9
+      '	_, _, _, _ = t1, t2, t3, t4',                                         // 10
+      '}',
+    ].join('\n'), 'show.go', 'go');
+    expect(flowLines(ir, 'template_injection')).toEqual([]);
+    expect(flowLines(ir, 'code_injection')).toEqual([]);
+    expect(flowLines(ir, 'path_traversal')).toEqual([6, 7]);
+  });
+
+  it('Python: Jinja2 Template.render(**context) renders data: XSS without autoescape, not template injection', async () => {
+    const ir = await scan([
+      'from jinja2 import Environment',
+      'from flask import request',
+      '',
+      'def show():',
+      "    name = request.args.get('name')",
+      "    template = Environment().get_template('home.html')",
+      '    return template.render(user=name)',
+    ].join('\n'), 'views.py', 'python');
+    expect(flowLines(ir, 'template_injection')).toEqual([]);
+    expect(flowLines(ir, 'code_injection')).toEqual([]);
+    expect(flowLines(ir, 'xss')).toEqual([7]);
+  });
+
   it('a cross-file path into a template sink carries the template type and CWE-1336', async () => {
     const r = await analyzeProject([
       {
