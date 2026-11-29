@@ -257,6 +257,26 @@ describe('redos-regex-literal: overlapping alternation and other dialects', () =
     expect(py('^(a++)+$')).toBe(false); // possessive: skipped
   });
 
+  it('Python: \\w, \\d, \\s and \\b are Unicode classes unless re.ASCII', () => {
+    const py = (src: string, flags = '') => hasExponentialBacktracking(src, { dialect: 'python', flags });
+    // `\w` reads `é`, and so does `[À-ÿ]`.
+    expect(py('^(?:\\w|[À-ÿ])+$')).toBe(true);
+    expect(py('^(?:\\d|[\u0660-\u0669])+$')).toBe(true);
+    expect(py('^(?:\\s|\\x1c)+$')).toBe(true);
+    // `\\b` between `é` and `a`: none in Unicode (both are word characters), one in ASCII.
+    expect(py('^(?:é\\ba|éa)+!$')).toBe(false);
+    expect(py('^(?:é\\ba|éa)+!$', 'a')).toBe(true);
+    // JavaScript, `re.ASCII` and `(?a)`: ASCII classes.
+    expect(isExponentialRegex('^(?:\\w|[À-ÿ])+$')).toBe(false);
+    expect(py('^(?:\\w|[À-ÿ])+$', 'a')).toBe(false);
+    expect(py('(?a)^(?:\\w|[À-ÿ])+$')).toBe(false);
+    expect(py('^(?:\\d|[\u0660-\u0669])+$', 'a')).toBe(false);
+    // What Python's `\\w` does not read: emoji, punctuation, white space.
+    expect(py('^(?:\\w|[\\U0001F600-\\U0001F64F])+$')).toBe(false);
+    expect(py('^(?:\\w|[\u2010-\u2027])+$')).toBe(false);
+    expect(py('^(?:\\w|\\s)+$')).toBe(false);
+  });
+
   it('reads literal arguments of the RegExp constructor and Python strings', () => {
     expect(regExpConstructorLiteral("new RegExp('^(a+)+$', 'i')")).toEqual({ source: '^(a+)+$', flags: 'i' });
     expect(regExpConstructorLiteral('RegExp("\\\\d+")')).toEqual({ source: '\\d+', flags: '' });
@@ -297,6 +317,25 @@ describe('redos-regex-literal: h3 handlers and Python views', () => {
 
   it('flask_safe.py: no finding', async () => {
     expect(redos(await analyze(fixture('flask_safe.py'), 'flask_safe.py', 'python'))).toEqual([]);
+  });
+
+  it('a Unicode \\w overlapping a Latin-1 range; re.ASCII and a bytes pattern keep it ASCII', async () => {
+    const code = [
+      'import re',
+      'from flask import Flask, request',
+      'app = Flask(__name__)',
+      '',
+      "@app.route('/name')",
+      'def name():',
+      "    if re.match(r'^(?:\\w|[À-ÿ])+$', request.args['n']):",
+      "        return 'ok'",
+      "    if re.match(r'^(?:\\w|[À-ÿ])+$', request.args['m'], re.ASCII):",
+      "        return 'ok'",
+      "    if re.compile(rb'^(?:\\w|[\\xc0-\\xff])+$').match(request.args['b'].encode()):",
+      "        return 'ok'",
+      "    return 'no'",
+    ].join('\n');
+    expect(redos(await analyze(code, 'names.py', 'python')).map(f => [f.line, f.source?.line])).toEqual([[7, 7]]);
   });
 
   it('Express: `new RegExp` bound once, a request value through a local', async () => {

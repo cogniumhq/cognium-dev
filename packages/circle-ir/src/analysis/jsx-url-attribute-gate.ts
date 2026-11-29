@@ -4,16 +4,35 @@
  * `<a href={x}>`, `<iframe src={x}>` and `<script src={x}>` run a
  * `javascript:` URL, so a URL the attacker writes is CWE-79. The value is far
  * more often the app's own data (a prop, state built from constants, an API
- * field), and React does not block `javascript:` URLs, so flagging every
- * tainted value would bury the real cases. A flow into one of these sinks is
- * kept only when:
+ * field), and React before 19 does not block `javascript:` URLs, so flagging
+ * every tainted value would bury the real cases. A flow into one of these
+ * sinks is kept only when:
  *
- *   - its source line carries browser or URL input (the query string, hash or
- *     path, the referrer, route parameters, a `postMessage` payload, DOM input
- *     or browser storage) or HTTP response data, and
+ *   - its source line carries browser or URL input (the query string, hash,
+ *     route parameters, a `postMessage` payload, DOM input or browser
+ *     storage) or HTTP response data,
+ *   - that input is a value the attacker writes whole: the page's own URL or
+ *     path (`location.href`, `document.URL`, `location.pathname`,
+ *     `usePathname()`) and the referrer, read whole, are `http(s)` URLs or
+ *     paths and never a `javascript:` URL (a part cut out of them still
+ *     counts; jsx-url-attribute-flow.ts),
  *   - the enclosing function does not check the URL: no call named like a URL
  *     check (`isSafeUrl(u)`, `sanitizeUrl(u)`, `validateUrl(u)`), no
- *     `.protocol` test, no `^https?:` pattern and no `startsWith('http…')`.
+ *     `.protocol` test, no `^https?:` pattern and no `startsWith('http…')`
+ *     applied to the value or to a name bound from it (`location.protocol`,
+ *     or a check of another variable, is not a check of this one), and
+ *   - the value does not start with fixed text that fixes its scheme: a
+ *     string literal joined with `+` (`'mailto:' + user.email`,
+ *     `'https://example.com/u/' + id`) or a template literal's leading text
+ *     (`` `tel:${phone}` ``). This holds for the HTTP response data flows of
+ *     js-response-data-flows.ts too, which end here.
+ *
+ * React 19 replaces a `javascript:` URL in `href` with one that throws
+ * (react-dom `sanitizeURL`). When the project declares `react-dom` (or
+ * `react`) 19 or later, a flow into a JSX `href` is kept at half its
+ * confidence and tagged `react-19:javascript-url-blocked`, which reports it
+ * at `low`. `src`, DOM `.href` writes and `dangerouslySetInnerHTML` are not
+ * affected.
  *
  * A check for the `javascript:` scheme by its text (`t.indexOf('javascript:')
  * === 0`, `startsWith`, `includes`, `/javascript:/i.test(t)`, with or without
@@ -30,9 +49,19 @@
  * already end the flow.
  */
 
-import type { MethodInfo, SourceType, TaintFlowInfo, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
+import type { CallInfo, MethodInfo, SourceType, TaintFlowInfo, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
 import { JSX_URL_ATTRIBUTE_RECEIVER } from '../core/extractors/calls.js';
 import { helperBody } from './js-html-escape-helper.js';
+import { checkOperand, fixesUrlScheme, isWholePageUrl, mentions, urlFlowFacts, type UrlFlowFacts } from './jsx-url-attribute-flow.js';
+import { resolveNpmMajor } from './dependency-versions.js';
+
+/** Tag on a flow into a JSX `href` in a project on React 19 or later. */
+export const REACT_BLOCKS_JAVASCRIPT_URL_TAG = 'react-19:javascript-url-blocked';
+
+/** The words a reader sees next to a tagged finding. */
+export const REACT_BLOCKS_JAVASCRIPT_URL_NOTE = 'React 19 and later block `javascript:` URLs in `href`';
+
+const REACT_BLOCKED_CONFIDENCE_FACTOR = 0.5;
 
 const BROWSER_OR_URL_SOURCES: ReadonlySet<SourceType> = new Set<SourceType>([
   'http_param',
@@ -51,10 +80,9 @@ const BROWSER_OR_URL_SOURCES: ReadonlySet<SourceType> = new Set<SourceType>([
 ]);
 
 /** A URL check in the function that renders the attribute. */
-const URL_CHECK_SOURCE =
-  String.raw`\b(?:is|sanitize|safe|valid|validate|allow|allowed|check|assert|ensure|clean)[A-Za-z]*U(?:rl|RL|ri|RI)[A-Za-z]*\s*\(|\.protocol\b|\^https\?:|\bstartsWith\(\s*['"\x60]https?:`;
-const URL_CHECK = new RegExp(URL_CHECK_SOURCE);
-const URL_CHECK_ALL = new RegExp(URL_CHECK_SOURCE, 'g');
+const URL_CHECK_ALL =
+  /\b(?:is|sanitize|safe|valid|validate|allow|allowed|check|assert|ensure|clean)[A-Za-z]*U(?:rl|RL|ri|RI)[A-Za-z]*\s*\(|\.protocol\b|\^https\?:|\bstartsWith\(\s*['"`]https?:/g;
+const URL_CHECK = new RegExp(URL_CHECK_ALL.source);
 
 /**
  * A text check for the `javascript:` scheme: `indexOf` / `lastIndexOf` /
@@ -74,16 +102,20 @@ export function isJavascriptSchemeBlocklist(text: string): boolean {
 }
 
 /**
- * Whether the function text `text` checks the URL: a URL_CHECK match, other
- * than a call to a same-file helper whose body is only a `javascript:`
- * blocklist.
+ * Whether `text` (the rendering function) checks the URL held by one of
+ * `facts.holders`. A call to a same-file helper named like a URL check whose
+ * body is only a `javascript:` blocklist checks nothing.
  */
-function checksUrl(text: string, code: string): boolean {
+function checksHeldUrl(text: string, facts: UrlFlowFacts, code: string): boolean {
   for (const m of text.matchAll(URL_CHECK_ALL)) {
     const call = /^([A-Za-z_$][\w$]*)\s*\($/.exec(m[0]);
-    if (!call) return true;
-    const body = helperBody(code, call[1]!);
-    if (body === null || !isJavascriptSchemeBlocklist(body)) return true;
+    if (call) {
+      const body = helperBody(code, call[1]!);
+      if (body !== null && isJavascriptSchemeBlocklist(body)) continue;
+    }
+    const at = m.index ?? 0;
+    const operand = checkOperand(text, at, at + m[0].length);
+    if ([...facts.holders].some((h) => mentions(operand, h))) return true;
   }
   return false;
 }
@@ -97,35 +129,81 @@ function enclosing(methods: MethodInfo[], line: number): MethodInfo | undefined 
 }
 
 /**
+ * Whether the project's manifest puts React DOM at 19 or later: `react-dom`
+ * when it is declared (it renders the attribute), else `react`. Unknown
+ * (no manifest, a range such as `>=18`) is false.
+ */
+export function reactBlocksJavascriptUrls(dependencyContext: { js?: { packageJson?: string; packageLock?: string } } | undefined): boolean {
+  const js = dependencyContext?.js;
+  const major = (resolveNpmMajor(js, 'react-dom') ?? resolveNpmMajor(js, 'react'))?.major;
+  return major !== undefined && major >= 19;
+}
+
+export interface JsxUrlAttributeGateOptions {
+  /** The file's calls: each JSX URL attribute is a synthetic call carrying its value expression. */
+  calls?: readonly CallInfo[];
+  /** The project declares `react-dom` (or `react`) 19 or later. */
+  reactBlocksJavascriptUrls?: boolean;
+}
+
+/**
  * Drop flows into JSX URL attribute sinks that do not come from browser or URL
- * input, or that the rendering function checks. Flows to a line that also
- * holds another XSS sink are left alone.
+ * input the attacker writes whole, or that the rendering function checks.
+ * Flows to a line that also holds another XSS sink are left alone.
  */
 export function gateJsxUrlAttributeFlows(
   taint: { sources: TaintSource[]; sinks: TaintSink[]; flows?: TaintFlowInfo[] },
   types: TypeInfo[],
   code: string,
+  options: JsxUrlAttributeGateOptions = {},
 ): void {
   if (!taint.flows || taint.flows.length === 0) return;
   const xssSinks = taint.sinks.filter((s) => s.type === 'xss');
   const otherXssLines = new Set(xssSinks.filter((s) => s.class !== JSX_URL_ATTRIBUTE_RECEIVER).map((s) => s.line));
-  const urlSinkLines = new Set(
-    xssSinks.filter((s) => s.class === JSX_URL_ATTRIBUTE_RECEIVER && !otherXssLines.has(s.line)).map((s) => s.line),
-  );
-  if (urlSinkLines.size === 0) return;
+  /** Sink line → the attributes written there (`href`, `src`). */
+  const urlSinks = new Map<number, Set<string>>();
+  for (const s of xssSinks) {
+    if (s.class !== JSX_URL_ATTRIBUTE_RECEIVER || otherXssLines.has(s.line)) continue;
+    const at = urlSinks.get(s.line) ?? new Set<string>();
+    at.add(s.method ?? '');
+    urlSinks.set(s.line, at);
+  }
+  if (urlSinks.size === 0) return;
 
   const lines = code.split('\n');
   const methods = types.flatMap((t) => t.methods);
-  const checked = (sinkLine: number): boolean => {
-    const m = enclosing(methods, sinkLine);
-    const text = m ? lines.slice(m.start_line - 1, m.end_line).join('\n') : lines[sinkLine - 1] ?? '';
-    return checksUrl(text, code);
-  };
+  /** Sink line → the attribute value expressions written there. */
+  const exprsAt = new Map<number, string[]>();
+  for (const c of options.calls ?? []) {
+    if (c.receiver_type !== JSX_URL_ATTRIBUTE_RECEIVER || !urlSinks.has(c.location.line)) continue;
+    const e = c.arguments[0]?.expression;
+    if (e) exprsAt.set(c.location.line, [...(exprsAt.get(c.location.line) ?? []), e]);
+  }
   const browserInputAt = (line: number): boolean =>
     taint.sources.some((s) => s.line === line && BROWSER_OR_URL_SOURCES.has(s.type));
 
   taint.flows = taint.flows.filter((f) => {
-    if (f.sink_type !== 'xss' || !urlSinkLines.has(f.sink_line)) return true;
-    return (BROWSER_OR_URL_SOURCES.has(f.source_type) || browserInputAt(f.source_line)) && !checked(f.sink_line);
+    if (f.sink_type !== 'xss' || !urlSinks.has(f.sink_line)) return true;
+    if (!BROWSER_OR_URL_SOURCES.has(f.source_type) && !browserInputAt(f.source_line)) return false;
+    const m = enclosing(methods, f.sink_line);
+    const from = m ? m.start_line : f.sink_line;
+    const to = m ? m.end_line : f.sink_line;
+    const exprs = exprsAt.get(f.sink_line);
+    // `'mailto:' + user.email`, `` `tel:${phone}` ``: the fixed scheme keeps out `javascript:`.
+    if (exprs && exprs.every(fixesUrlScheme)) return false;
+    const expr = (exprs ?? [lines[f.sink_line - 1] ?? '']).join('\n');
+    const seed = [
+      ...taint.sources.filter((s) => s.line === f.source_line && s.variable).map((s) => s.variable!),
+      ...f.path.map((st) => st.variable.split(/[^\w$]/)[0] ?? ''),
+    ].filter((n) => n !== '');
+    const facts = urlFlowFacts(lines, from, to, f.sink_line, f.source_line, expr, seed);
+    const steps = f.path.filter((st) => st.type !== 'source' && st.type !== 'sink').map((st) => st.line);
+    if (isWholePageUrl(lines, f.source_line, facts, steps, expr)) return false;
+    if (checksHeldUrl(lines.slice(from - 1, to).join('\n'), facts, code)) return false;
+    if (options.reactBlocksJavascriptUrls && [...urlSinks.get(f.sink_line)!].every((a) => a === 'href')) {
+      f.confidence *= REACT_BLOCKED_CONFIDENCE_FACTOR;
+      if (!f.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG)) f.tags = [...(f.tags ?? []), REACT_BLOCKS_JAVASCRIPT_URL_TAG];
+    }
+    return true;
   });
 }
