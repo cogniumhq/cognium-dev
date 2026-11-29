@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.25.0] - 2026-11-28
+
 ### Added
 
 - **`scan`: a JSX `href` finding in a project on React 19 or later is reported at `low`.** When circle-ir tags a flow `react-19:javascript-url-blocked` (the project's manifest puts `react-dom` or `react` at 19 or later, which blocks `javascript:` URLs in `href`), the finding's severity is `low` (SARIF `warning`) and its message ends with "— React 19 and later block `javascript:` URLs in `href`".
@@ -15,9 +17,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`scan`: pass findings that follow the value themselves carry its trace.** A finding whose pass records where the untrusted value is read and what it passes through (circle-ir `SastFinding.source` / `steps`, set by `prototype-pollution` and `redos-regex-literal`) has JSON `source: { file, line }` and `steps: [{ file, line, note }]`, and its SARIF result has `codeFlows` running source → steps → finding, like a taint finding.
 - **`scan` reads Vue single-file components (`.vue`).** A folder of `.vue` files no longer reports "No supported files found"; `--language vue` selects them. circle-ir analyses their `<script>` / `<script setup>` blocks and reports a raw-HTML template binding (`v-html`, `:innerHTML`) fed by the script's input as XSS at the binding's line.
 - **`scan`: the report names skipped files and carries each taint finding's trace.** Files the walk finds but no analyser handles are counted by extension (`.properties` / `.plist` resources, dot-files and files left out by `--language`, include/exclude or `--exclude-tests` are not counted): JSON `summary.unsupportedFiles` and `summary.unsupportedFilesByExtension` (`{ ".vue": 1 }`), a SARIF `note` notification with reason `unsupported-files` and the counts in its `properties`, and a stderr line when nothing was analysed (and in `--verbose` text summaries). A scan with no supported files still writes its JSON or SARIF report (and any `-o` file), now with those counts. A finding built from a taint flow carries `source: { file, line }` in JSON (the message is unchanged); `file` is the source's own file for a cross-file path mirrored onto its sink file. In SARIF every taint result, per file and cross-file, has `codeFlows[0].threadFlows[0].locations` ordered source → hops → sink, each with its artifact, `region.startLine` and a short message. Template-engine findings are reported as `template_injection` with CWE-1336 and critical severity.
-
 - **`scan`: a Java path-traversal finding from the tool's own arguments says so.** When circle-ir tags a flow `tool-arguments:local-input` (`main`'s `String[]`, a commons-cli option, a Mojo `@Parameter`), its message ends with "— input from the tool's own arguments (lower risk for a local tool)" in text, JSON and SARIF, and it carries the tag. Severity is unchanged. A cross-file path from such a source shows the same note in text and SARIF, and the tag in JSON and SARIF `properties.tags`. Where flows from other sources reach the same sink, the finding keeps the plain message.
 - **`scan --include-speculative` reports the speculative rules.** The new flag sets circle-ir `includeSpeculative`, so pass findings marked `confidence: 'medium'` / `'low'` and flows tagged `speculative` are reported; without it they are not. The `idor` findings above are speculative and need the flag. A directory scan also passes circle-ir the models the project gives an owner (`pythonProjectOwnedModels`), which the IDOR rule requires.
+
+### Pull requests
+
+Every pull request merged since `circle-ir-v4.24.0`, newest first.
+
+**CLI**
+
+- #1504: Directory scans give circle-ir each JS/TS module's ORM evidence, so a mass-assignment finding needs a model or repository. Lands #1499, #1500 and #1503.
+- #1501: A JSX `href` finding in a project on React 19 or later is reported at `low`.
+- #1498: `scan --include-speculative` sets circle-ir `includeSpeculative`.
+- #1496: Taint findings list the assignments that carry the value.
+- #1494: `scan` reports `idor` findings (CWE-639, medium).
+- #1490: `scan` reports `improper_type_validation` findings (CWE-1287, low).
+- #1482: Package description, keywords and README carry the current public copy.
+- #1478: Pass findings that follow the value carry its trace.
+- #1475: `scan` reads Vue single-file components (`.vue`).
+- #1474: Reports name skipped files; SARIF carries code flows.
+- #1469: A Java path-traversal finding from the tool's own arguments says so.
+
+**circle-ir 4.25.0 (changes what `scan` reports)**
+
+- #1505: flask-apispec and `**kwargs` webargs sources; `fs/promises` path sinks; logging only a value's shape is not log injection.
+- #1502: Template names and files are not template injection; Express `sendFile` options in a variable; the NestJS decorator scan; a Node CLI's own arguments are tagged.
+- #1495: Mass assignment survives field edits on the body; stored XSS through imported database accessors and multi-line templates.
+- #1488: JS/TS controller modules and module-level service instances are followed across files.
+- #1477: JS/TS taint follows module helpers; h3 inputs; NestJS handler returns.
+- #1476: FastAPI and webargs inputs are taint sources; sqlx query sinks.
+- #1473: Taint follows calls through constructor-injected services.
+- #1444: Java: JNDI LDAP sinks are scoped to Java only (#1433).
+- #1472: Java: Maven tag names are matched exactly, and only a no-argument `execute()` is a goal.
+- #1470: Java: Maven packaging is read per module, and plugin goals are entry points.
+
+**Elsewhere in the repository (tests, CI, tooling, docs; nothing shipped)**
+
+- #1491: circle-ir exports its pass registry as code; `scan` output is unchanged.
+- #1484: Docs: the research-mode note points at the current proof page.
 
 ## [4.24.0] - 2026-11-26
 

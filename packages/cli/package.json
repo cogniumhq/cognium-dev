@@ -1,6 +1,6 @@
 {
   "name": "cognium-dev",
-  "version": "4.24.0",
+  "version": "4.25.0",
   "description": "The open-source checking engine behind Cognium Autonomous Loop: deterministic static analysis (SAST) with taint tracking, quality passes and SARIF 2.1.0 output",
   "bin": {
     "cognium-dev": "dist/cli.js"
@@ -67,7 +67,7 @@
   },
   "dependencies": {
     "@cognium/project-profile-detect": "1.1.2",
-    "circle-ir": "4.24.0"
+    "circle-ir": "4.25.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

@@ -1,6 +1,6 @@
 {
   "name": "circle-ir",
-  "version": "4.24.0",
+  "version": "4.25.0",
   "description": "Core library of the cognium-dev checking engine: deterministic taint analysis (SAST) and quality passes for 8 languages",
   "main": "dist/index.js",
   "module": "dist/index.js",
