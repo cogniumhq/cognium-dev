@@ -151,7 +151,14 @@ export function sinkPatternImportApplies(
   pattern: SinkPattern,
   imports: ReadonlyArray<ImportInfo> | undefined,
 ): boolean {
-  const required = pattern.requires_import;
+  return importsOneOf(pattern.requires_import, imports);
+}
+
+/**
+ * The file imports one of `required` (exact name, or a subpath of it); true
+ * when nothing is required. Shared by sink and source `requires_import`.
+ */
+function importsOneOf(required: readonly string[] | undefined, imports: ReadonlyArray<ImportInfo> | undefined): boolean {
   if (!required || required.length === 0) return true;
   if (!imports || imports.length === 0) return false;
   return imports.some((imp) => {
@@ -358,12 +365,13 @@ function findSources(
   // JS/TS `@Query` must not fire on Spring Data Java `@Query`. Filtering
   // once and reusing the filtered set keeps the same semantics with fewer
   // per-iteration comparisons.
-  const patternsForLanguage =
+  const patternsForLanguage = (
     language === undefined
       ? patterns
       : patterns.filter(
           (p) => !p.languages || p.languages.length === 0 || p.languages.includes(language),
-        );
+        )
+  ).filter((p) => importsOneOf(p.requires_import, imports));
 
   // Check method calls
   for (const call of calls) {
