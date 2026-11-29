@@ -50,7 +50,7 @@
  * not end it.
  *
  * When the value is a parameter of the enclosing function
- * (`saveUser(user) { db.update(t).set(user) }`) the write is returned as a
+ * (`storeAccount(user) { db.update(t).set(user) }`) the write is returned as a
  * sink for the cross-file phase, which links the callers that pass the body.
  */
 
@@ -331,7 +331,7 @@ export interface JsWholeBodyArgument {
 
 /**
  * The request-body read that the argument `index` of the call to `method` on
- * `line` passes whole (`saveUser(id, user)` after `const user = req.body`), or
+ * `line` passes whole (`storeAccount(id, user)` after `const user = req.body`), or
  * null when that argument is not the whole body.
  */
 export function jsWholeBodyArgument(root: SyntaxNode, line: number, method: string, index: number): JsWholeBodyArgument | null {

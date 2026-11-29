@@ -491,7 +491,7 @@ class GoEval {
       return mergeAll(args.slice(1).map(a => this.eval(a)));
     }
     if (full === 'render.JSON' || full === 'render.PlainText' || full === 'render.HTML') return this.eval(args[args.length - 1]);
-    // A project helper that takes the ResponseWriter: `respondWithJSON(w, 200, payload)`.
+    // A project helper that takes the ResponseWriter: `writeJSON(w, 200, payload)`.
     if (!recv && args[0]?.text === this.writerName && args.length >= 2) {
       const helper = this.ctx.index.funcs.get(name)?.[0];
       if (helper && /http\.ResponseWriter/.test(helper.node.childForFieldName('parameters')?.text ?? '')) {

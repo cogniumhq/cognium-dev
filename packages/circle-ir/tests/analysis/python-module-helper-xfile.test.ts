@@ -1,7 +1,7 @@
 /**
  * Python: taint follows a call into a helper defined in another module.
  *
- * `from . import export, search` then `search.run_search(q)`, and
+ * `from . import export, search` then `search.find_matches(q)`, and
  * `from pkg.mod import fn` then `fn(x)`, resolved by method name alone: the
  * first project function of that name won, so `export.archive(target)` called
  * from a view that is itself named `archive` resolved to the view. A call
@@ -39,7 +39,7 @@ const views = py('app/api/views.py', [
   'def do_search():',
   '    term = request.args.get("q", "")',
   '    label = request.args.get("label")',
-  '    rows = search.run_search(term)',
+  '    rows = search.find_matches(term)',
   '    search.log_label(label or search.DEFAULT_LABEL)',
   '    return {"rows": rows}',
   '',
@@ -72,7 +72,7 @@ const search = py('app/api/search.py', [
   '',
   'DEFAULT_LABEL = "web"',
   '',
-  'def run_search(term):',
+  'def find_matches(term):',
   '    query = "SELECT id, title FROM docs WHERE title LIKE \'%{0}%\'".format(term)',
   '    return db.session.execute(query).fetchall()',
   '',
@@ -307,10 +307,10 @@ describe('Python: multi-line queries and how arguments bind to helper parameters
         '        return jsonify(rows=rows)',
       ]),
       py('pkg/model/lookup.py', [
-        'from pkg.model.db import dbconnection',
+        'from pkg.model.db import with_conn',
         '',
         'class LookupManager:',
-        '    @dbconnection',
+        '    @with_conn',
         '    def search(self, db, owner_id, term):',
         '        query = (',
         '            "SELECT id, name FROM items "',
@@ -321,7 +321,7 @@ describe('Python: multi-line queries and how arguments bind to helper parameters
       py('pkg/model/db.py', [
         'import functools, sqlite3',
         '',
-        'def dbconnection(func):',
+        'def with_conn(func):',
         '    @functools.wraps(func)',
         '    def wrapper(self, *args, **kwargs):',
         '        return func(self, sqlite3.connect("/srv/app.db"), *args, **kwargs)',

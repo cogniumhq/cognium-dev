@@ -3,7 +3,7 @@ import { Controller, Get, Query } from '@nestjs/common';
 @Controller('auth')
 export class AuthController {
   @Get('invite/message')
-  inviteMessage(@Query('name') name: string): string {
+  welcomeNote(@Query('name') name: string): string {
     const greeting = `Welcome, <b>${name}</b>! You have been invited.`;
     return greeting;
   }

@@ -144,15 +144,15 @@ describe('JS/TS mass assignment', () => {
       '  const user: User = req.body;',                                      // 8
       '  const check = UserSchema.safeParse(user);',                         // 9
       '  if (!check.success) return res.status(400).end();',                 // 10
-      '  await userService.saveUser(Number(req.params.id), user);',          // 11
+      '  await userService.storeAccount(Number(req.params.id), user);',          // 11
       '});',                                                                 // 12
       "router.patch('/users/:id/name', async (req, res) => {",               // 13
       '  const body = req.body;',                                            // 14
-      '  await userService.saveUser(Number(req.params.id), { name: body.name });', // 15
+      '  await userService.storeAccount(Number(req.params.id), { name: body.name });', // 15
       '});',                                                                 // 16
       "router.post('/users/:id/profile', async (req, res) => {",             // 17
       '  const parsed = UserSchema.strict().parse(req.body);',               // 18
-      '  await userService.saveUser(Number(req.params.id), parsed);',        // 19
+      '  await userService.storeAccount(Number(req.params.id), parsed);',        // 19
       '});',                                                                 // 20
       'export default router;',                                              // 21
     ].join('\n');
@@ -161,7 +161,7 @@ describe('JS/TS mass assignment', () => {
       "import { db } from '../db';",
       "import { usersTable, User } from '../db/schema';",
       'export class UserService {',
-      '  async saveUser(id: number, user: Partial<User>) {',
+      '  async storeAccount(id: number, user: Partial<User>) {',
       '    await db.update(usersTable).set(user).where(eq(usersTable.id, id));',
       '  }',
       '}',

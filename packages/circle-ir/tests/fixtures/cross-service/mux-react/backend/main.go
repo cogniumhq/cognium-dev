@@ -15,7 +15,7 @@ import (
 type Page struct {
 	ID       string `json:"id,omitempty" bson:"_id,omitempty"`
 	Title    string `json:"title" bson:"title"`
-	HTMLBody string `json:"htmlBody" bson:"htmlBody"`
+	HTMLBody string `json:"bodyMarkup" bson:"bodyMarkup"`
 	Views    int    `json:"views" bson:"views"`
 }
 
@@ -25,14 +25,14 @@ type Notice struct {
 
 var collection *mongo.Collection
 
-func respondWithJSON(w http.ResponseWriter, code int, payload interface{}) {
+func writeJSON(w http.ResponseWriter, code int, payload interface{}) {
 	response, _ := json.Marshal(payload)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	w.Write(response)
 }
 
-func createPage(w http.ResponseWriter, r *http.Request) {
+func createDoc(w http.ResponseWriter, r *http.Request) {
 	var page Page
 	if err := json.NewDecoder(r.Body).Decode(&page); err != nil {
 		http.Error(w, "invalid body", http.StatusBadRequest)
@@ -42,10 +42,10 @@ func createPage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "insert failed", http.StatusInternalServerError)
 		return
 	}
-	respondWithJSON(w, http.StatusCreated, page)
+	writeJSON(w, http.StatusCreated, page)
 }
 
-func listPages(w http.ResponseWriter, r *http.Request) {
+func listDocs(w http.ResponseWriter, r *http.Request) {
 	cursor, err := collection.Find(context.TODO(), bson.M{})
 	if err != nil {
 		http.Error(w, "query failed", http.StatusInternalServerError)
@@ -56,7 +56,7 @@ func listPages(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "decode failed", http.StatusInternalServerError)
 		return
 	}
-	respondWithJSON(w, http.StatusOK, pages)
+	writeJSON(w, http.StatusOK, pages)
 }
 
 func getNotice(w http.ResponseWriter, r *http.Request) {
@@ -73,8 +73,8 @@ func main() {
 
 	r := mux.NewRouter()
 	api := r.PathPrefix("/api").Subrouter()
-	api.HandleFunc("/pages", listPages).Methods("GET")
-	api.HandleFunc("/pages", createPage).Methods("POST")
+	api.HandleFunc("/pages", listDocs).Methods("GET")
+	api.HandleFunc("/pages", createDoc).Methods("POST")
 	api.HandleFunc("/notice", getNotice).Methods("GET")
 	log.Fatal(http.ListenAndServe(":8080", r))
 }

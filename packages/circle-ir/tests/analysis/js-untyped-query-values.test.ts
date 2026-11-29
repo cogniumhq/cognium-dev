@@ -86,8 +86,8 @@ interface QueryShape {
 
 export class UserController {
   public getUsers: RequestHandler = async (_req: Request, res: Response) => {
-    const filterQuery: string = _req.query.filter as string || '';
-    const result = await userService.findAll({ filter: filterQuery });
+    const filterText: string = _req.query.filter as string || '';
+    const result = await userService.findAll({ filter: filterText });
     res.json(result);
   };
 

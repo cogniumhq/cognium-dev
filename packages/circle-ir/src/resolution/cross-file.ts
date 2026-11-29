@@ -285,7 +285,7 @@ const PY_KEYWORD_ARG = /^\s*([\p{L}_][\p{L}\p{N}_]*)\s*=(?!=)/u;
  * its position, after the `self` / `cls` a bound method call fills. When the
  * positions cannot be trusted every parameter but `self` / `cls` is returned,
  * as the match by name did before: a decorator other than a few that keep the
- * signature (one may inject an argument, `@dbconnection def search(self, db,
+ * signature (one may inject an argument, `@with_conn def search(self, db,
  * owner_id, term)`), a `*` / `**` argument or parameter, more positional
  * arguments than parameters, or a keyword the signature does not name.
  */
