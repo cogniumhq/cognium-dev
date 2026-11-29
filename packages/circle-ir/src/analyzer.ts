@@ -145,6 +145,7 @@ import { DeserializationSafetyGatePass } from './analysis/passes/deserialization
 import { PromptInjectionSafetyGatePass } from './analysis/passes/prompt-injection-safety-gate-pass.js';
 import { SpeculativePromptParamSourcePass, detectPromptConstructionFlows } from './analysis/passes/speculative-prompt-param-source-pass.js';
 import { ParamSourceFlowGatePass } from './analysis/passes/param-source-flow-gate-pass.js';
+import { ValueShapeFlowGatePass } from './analysis/passes/value-shape-flow-gate-pass.js';
 import { CliMainReflectionSuppressPass } from './analysis/passes/cli-main-reflection-suppress-pass.js';
 import { LibraryProfileSinkGatePass, LibraryProfileCwe22PathGatePass } from './analysis/passes/library-profile-sink-gate-pass.js';
 import { LibraryProfileXssGatePass } from './analysis/passes/library-profile-xss-gate-pass.js';
@@ -1432,6 +1433,10 @@ async function analyzeFile(
   // so it filters the authoritative flow list; sources are left intact.
   if (!disabledPasses.has('param-source-flow-gate'))
     pipeline.add(new ParamSourceFlowGatePass(options.speculativeParamSources === true));
+  // Python log_injection: drop flows that reach the log call only as len(x),
+  // json.dumps(x) or the keys of a **kwargs dict (value shape, not content).
+  if (!disabledPasses.has('value-shape-flow-gate'))
+    pipeline.add(new ValueShapeFlowGatePass());
   // cognium-dev #245 RC1 (belt-and-suspenders): under `library/*`
   // profile, drop CWE-22 (`path_traversal`) flows whose source shape
   // is `interprocedural_param` / `constructor_field` — the same
