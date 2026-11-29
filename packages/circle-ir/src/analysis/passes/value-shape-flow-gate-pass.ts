@@ -8,10 +8,13 @@
  * See `py-log-value-shape.ts` for the rules and why they hold.
  *
  * Narrow by construction: Python only, `log_injection` only, and only when
- * the variable on the sink step appears on the sink line and every
- * occurrence of it there is inside a recognised shape. Anything else, such
- * as `kwargs['q']`, `kwargs.get('q')`, `list(kwargs.values())`, `kwargs`
- * itself or `json.dumps(kwargs) + kwargs['q']`, leaves the flow in place.
+ * the whole logging call (read to its matching closing parenthesis, over
+ * up to 40 lines; a longer call keeps its flow) uses the variable on the sink step inside a recognised
+ * shape and uses no other name as a value, so an alias of the variable or a
+ * raw read next to a shape is not dropped with it. Anything else, such as
+ * `kwargs['q']`, `kwargs.get('q')`, `list(kwargs.values())`, `kwargs` itself,
+ * `json.dumps(kwargs) + kwargs['q']` or a call whose parentheses cannot be
+ * matched, leaves the flow in place.
  * Only flows are gated; sources are untouched.
  */
 
@@ -19,7 +22,7 @@ import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { InterproceduralPassResult } from './interprocedural-pass.js';
 import type { MethodInfo, TaintFlowInfo } from '../../types/index.js';
 import { pythonCatchAllParams } from '../python-web-params.js';
-import { isKeyLoopVariable, logLineUsesOnlyValueShape } from '../py-log-value-shape.js';
+import { isKeyLoopVariable, logCallUsesOnlyValueShape, readCallText } from '../py-log-value-shape.js';
 
 export interface ValueShapeFlowGateResult {
   applied: boolean;
@@ -55,12 +58,12 @@ export class ValueShapeFlowGatePass implements AnalysisPass<ValueShapeFlowGateRe
       let keep = true;
       if (f.sink_type === 'log_injection' && f.path.length > 0) {
         const variable = f.path[f.path.length - 1]!.variable;
-        const sinkText = lines[f.sink_line - 1] ?? '';
+        const call = readCallText(lines, f.sink_line);
         const m = enclosingMethod(methods, f.sink_line);
         const dicts = new Set(m ? pythonCatchAllParams(lines, m.start_line) : []);
-        if (variable && logLineUsesOnlyValueShape(sinkText, variable, dicts)) keep = false;
-        else if (variable && m && dicts.size > 0 &&
-          isKeyLoopVariable(lines.slice(m.start_line, f.sink_line - 1), variable, dicts)) keep = false;
+        const linesAbove = m ? lines.slice(m.start_line, f.sink_line - 1) : [];
+        const isKeyVariable = (name: string): boolean => dicts.size > 0 && isKeyLoopVariable(linesAbove, name, dicts);
+        if (variable && call && logCallUsesOnlyValueShape(call, variable, dicts, isKeyVariable)) keep = false;
       }
       if (keep) flows[w++] = f;
       else result.dropped++;
