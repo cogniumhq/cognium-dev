@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **cognium-dev is now cognium (forwarding release).** This last `cognium-dev` release depends on `cognium@^5`, runs it with the same arguments (`list-passes` becomes `passes`), prints one stderr line naming `npm i -g cognium` (`COGNIUM_DEV_NO_NOTICE=1` silences it) and exits with its exit code. The package ships only `forward.mjs`, the Action, the README and the licence; the programmatic API is gone (use `circle-ir`). The Action (`packages/cli/action.yml`) keeps its path and inputs and installs and runs `cognium`; its `version` input is now the `cognium` version. After this release every `cognium-dev` version is deprecated, and the CLI source in `packages/cli/src` is removed one release later (one-CLI plan, design §7).
+
 ## [4.25.0] - 2026-11-28
 
 ### Added
