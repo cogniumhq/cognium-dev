@@ -28,6 +28,7 @@ import {
 import { isNonExecutableSourceLine } from './non-executable-lines.js';
 import { isPythonWebParamSource } from './python-web-params.js';
 import { ARGV_NO_SHELL_TAG } from './js-spawn-argv.js';
+import { REACT_BLOCKS_JAVASCRIPT_URL_TAG } from './jsx-url-attribute-gate.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { walkBackwardDefs } from './dfg-walk.js';
 import { isProvablyLiteralExpression } from './literal-expression.js';
@@ -535,6 +536,19 @@ export function generateFindings(
     }
   }
 
+  // a JSX `href` sink whose every flow is tagged as guarded by React 19's
+  // `javascript:` URL blocking: report it at low.
+  const reactGuarded = new Set<string>();
+  const reactUnguarded = new Set<string>();
+  for (const fl of flows) {
+    const key = `${fl.sink_line}:${fl.sink_type}`;
+    (fl.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG) ? reactGuarded : reactUnguarded).add(key);
+  }
+  for (const f of deduped) {
+    const key = `${f.sink.line}:${f.type}`;
+    if (reactGuarded.has(key) && !reactUnguarded.has(key)) f.severity = 'low';
+  }
+
   // Sort by severity and confidence
   deduped.sort((a, b) => {
     const severityOrder = { critical: 0, high: 1, medium: 2, low: 3 };
@@ -678,7 +692,7 @@ export function canSourceReachSink(sourceType: string, sinkType: SinkType): bool
     // `serialize.unserialize(req.cookies.profile)` was dropped while the req.body form fired.
     // cache_poisoning added (cognium-dev #900): request-derived strings written
     // into a shared in-memory cache (Map.set value arg, OIDC/mr-title-frag shapes).
-    http_param: ['sql_injection', 'command_injection', 'path_traversal', 'xss', 'xpath_injection', 'ldap_injection', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'deserialization', 'xxe', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
+    http_param: ['sql_injection', 'command_injection', 'path_traversal', 'xss', 'xpath_injection', 'ldap_injection', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'deserialization', 'xxe', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos', 'improper_type_validation'],
     http_body: ['sql_injection', 'command_injection', 'deserialization', 'xxe', 'xss', 'code_injection', 'mybatis_mapper_call', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
     http_header: ['sql_injection', 'xss', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'open_redirect', 'trust_boundary', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
     http_cookie: ['sql_injection', 'xss', 'mybatis_mapper_call', 'code_injection', 'crlf', 'open_redirect', 'trust_boundary', 'deserialization', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'redos'],

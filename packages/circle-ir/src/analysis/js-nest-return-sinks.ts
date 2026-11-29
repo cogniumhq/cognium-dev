@@ -36,8 +36,11 @@
  * `@Header('Content-Type', …)` naming a non-HTML type, a handler that takes
  * `@Res()` / `@Response()` without `passthrough` (it writes the response
  * itself), a `@Render(...)` or `@Sse()` handler, a carrier only passed
- * through an HTML encoder or a numeric conversion, a parameter declared
- * `number`, `boolean` or `Date`, and a `return` inside a nested function.
+ * through an HTML encoder or a numeric conversion, a parameter with a
+ * conversion pipe (`@Param('id', ParseIntPipe)`), a parameter declared
+ * `number`, `boolean` or `Date` under a transforming `ValidationPipe`, and a
+ * `return` inside a nested function. A bare `n: number` is not trusted: Nest
+ * does not convert the request string without a pipe or `transform: true`.
  */
 
 import type { TypeInfo } from '../types/index.js';
@@ -114,25 +117,78 @@ function rawValueCode(expr: string): string {
   return out;
 }
 
-/** Decorator texts written on the lines directly above `line` (1-based). */
+/** Closing minus opening brackets of a line (string and comment text masked). */
+function bracketBalance(masked: string): number {
+  let n = 0;
+  for (const ch of masked) {
+    if (ch === ')' || ch === ']' || ch === '}') n++;
+    else if (ch === '(' || ch === '[' || ch === '{') n--;
+  }
+  return n;
+}
+
+/**
+ * Decorator texts written on the lines directly above `line` (1-based).
+ *
+ * Read upward one decorator at a time. A decorator ends in `)` or is a bare
+ * `@Name`; while its brackets are not balanced the lines above are its
+ * wrapped arguments, and it starts at the `@` line that balances them. Any
+ * other line ends the scan: the previous member (`ping() { return 'pong' }`,
+ * written without a semicolon, or a closing `}`) is not a decorator.
+ */
 function decoratorsAbove(lines: readonly string[], line: number): string[] {
   const out: string[] = [];
   let buf = '';
+  let depth = 0;
   for (let i = line - 2; i >= 0; i--) {
-    const t = (lines[i] ?? '').trim();
-    if (t === '' || t.startsWith('//')) continue;
+    const raw = lines[i] ?? '';
+    const masked = maskLiterals(raw).trim();
+    if (masked === '') continue;
+    const t = raw.trim().slice(0, masked.length).trim();
+    if (depth === 0 && !masked.endsWith(')') && !/^@[\w$.]+$/.test(masked)) break;
     buf = buf ? `${t} ${buf}` : t;
-    if (t.startsWith('@')) {
-      out.unshift(buf);
-      buf = '';
-      continue;
-    }
-    // A decorator whose arguments wrap over several lines.
-    if (/^[)\]},'"`\w]/.test(t) && !/[;{]$/.test(t) && !/^(?:export|class|public|private|protected|static|async)\b/.test(t)) continue;
-    break;
+    depth += bracketBalance(masked);
+    if (depth > 0) continue;
+    if (!masked.startsWith('@')) break;
+    out.unshift(buf);
+    buf = '';
+    depth = 0;
   }
   return out;
 }
+
+/**
+ * The argument text of the request decorator on parameter `name` in a
+ * handler signature: `'id', ParseIntPipe` for `@Param('id', ParseIntPipe) id`.
+ */
+function paramDecoratorArgs(signature: string, name: string): string | undefined {
+  const masked = maskLiterals(signature);
+  const re = /@(?:Query|Param|Body|Headers)\s*\(/g;
+  for (let m = re.exec(masked); m; m = re.exec(masked)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < masked.length; i++) {
+      if (masked[i] === '(') depth++;
+      else if (masked[i] === ')' && --depth === 0) { close = i; break; }
+    }
+    if (close < 0) return undefined;
+    const after = masked.slice(close + 1).trimStart();
+    if (after.startsWith(name) && !/[\w$]/.test(after[name.length] ?? '')) return signature.slice(open + 1, close);
+  }
+  return undefined;
+}
+
+/**
+ * Nest's built-in pipes that convert a parameter to a non-text value (or
+ * reject the request): `ParseIntPipe`, `ParseFloatPipe`, `ParseBoolPipe`,
+ * `ParseUUIDPipe`, `ParseEnumPipe`, `ParseDatePipe`. `ParseArrayPipe` keeps
+ * string items.
+ */
+const NON_TEXT_PIPE = /\bParse(?:Int|Float|Bool|UUID|Enum|Date)Pipe\b/;
+
+/** `new ValidationPipe({ …, transform: true })`: parameters are converted to their declared type. */
+const TRANSFORMING_VALIDATION = /\bValidationPipe\s*\(\s*\{[^}]*\btransform\s*:\s*true\b/;
 
 /** The statement starting at offset `from` of `text`, up to a top-level `;` or an unmatched closer. */
 function readStatement(text: string, from: number): string {
@@ -309,13 +365,25 @@ export function findJsNestReturnSinks(
       if (!redirect && contentType !== undefined && !/html/i.test(contentType)) continue;
       const declaredString = /\)\s*:\s*(?:Promise\s*<\s*string\s*>|string)\s*$/.test(signature);
 
+      // A declared `number` / `boolean` / `Date` type is only a TypeScript
+      // annotation: Nest hands the handler the request string unless a
+      // transforming ValidationPipe applies (on the handler, its class, or the
+      // file's global pipes).
+      const transforms = TRANSFORMING_VALIDATION.test(code)
+        && [...decorators, ...decoratorsAbove(lines, t.start_line), code.includes('useGlobalPipes') ? code : '']
+          .some(d => TRANSFORMING_VALIDATION.test(d));
+
       // Seeds: request-bound parameters, then in-method sources with a variable.
       const seeds = new Map<string, { line: number; text: boolean }>();
       for (const p of m.parameters) {
         if (!p.annotations.some(a => REQUEST_PARAM_DECORATOR.test(a))) continue;
         if (!new RegExp(`^${IDENT}$`).test(p.name)) continue;
         const type = (p.type ?? '').trim();
-        if (NON_TEXT_TYPE.test(type)) continue;
+        // A conversion pipe on the parameter: the handler gets a number,
+        // boolean, UUID, enum value or date.
+        const args = paramDecoratorArgs(signature, p.name) ?? '';
+        if (NON_TEXT_PIPE.test(args)) continue;
+        if (NON_TEXT_TYPE.test(type) && (transforms || TRANSFORMING_VALIDATION.test(args))) continue;
         const keyed = new RegExp(String.raw`@(?:Query|Param|Headers)\s*\(\s*(['"\`])[^'"\`]*\1\s*(?:,[^)]*)?\)\s*${esc(p.name)}(?![\w$])`).test(signature);
         seeds.set(p.name, { line: p.line ?? m.start_line, text: /^string\b/.test(type) || (type === '' && keyed) });
       }

@@ -532,6 +532,11 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   { property: 'search', object: 'location', type: 'http_param', severity: 'high', property_tainted: true },
   { property: 'href', object: 'location', type: 'http_path', severity: 'high', property_tainted: true },
   { property: 'pathname', object: 'location', type: 'http_path', severity: 'medium', property_tainted: true },
+  // The page URL read whole: `document.URL`, `document.documentURI` and
+  // `location.toString()` (the same string as `location.href`).
+  { property: 'URL', object: 'document', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
+  { property: 'documentURI', object: 'document', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
+  { property: 'toString', object: 'location', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
   { property: 'data', object: 'event', type: 'dom_input', severity: 'high', property_tainted: true },
   { property: 'data', object: 'e', type: 'dom_input', severity: 'high', property_tainted: true },
   { property: 'data', object: 'msg', type: 'dom_input', severity: 'high', property_tainted: true },
@@ -1696,7 +1701,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
 
   // FreeMarker Template Engine (XSS sinks)
   { method: 'process', class: 'Template', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'getTemplate', class: 'Configuration', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  // `Configuration.getTemplate(name)`: the name selects a file and is not
+  // rendered (path traversal, below).
   { method: 'put', class: 'SimpleHash', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1] },
 
   // Velocity Template Engine (XSS sinks)
@@ -1813,7 +1819,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'merge', class: 'VelocityEngine', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0, 1] },
   // `Velocity.evaluate(context, writer, logTag, templateText)`: the text is argument 3.
   { method: 'evaluate', class: 'Velocity', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [3] },
-  { method: 'process', class: 'Template', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
+  // FreeMarker `Template.process(dataModel, out)` renders an already parsed
+  // template: argument 0 is the data model, not template text, and is no sink.
   // Configuration update (common RCE vector)
   { method: 'update', class: 'Configuration', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
   // Jenkins/CI Pipeline execution
@@ -1837,8 +1844,13 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // Struts OGNL
   { method: 'setValue', class: 'OgnlValueStack', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
   { method: 'findValue', class: 'OgnlValueStack', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
-  // Additional template engines (CWE-1336, as above)
-  { method: 'render', class: 'Template', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
+  // Additional template engines (CWE-1336, as above). `Template.render(model)`
+  // renders a compiled template with a data model, not template text: no
+  // template sink. Python Jinja2 does not escape that data unless the
+  // environment turns autoescape on, so there it is an XSS sink (the
+  // autoescape gate in the taint matcher clears it for an escaping
+  // environment).
+  { method: 'render', class: 'Template', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['python'] },
   { method: 'render', class: 'Pebble', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
   { method: 'render', class: 'Freemarker', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
   { method: 'compile', class: 'Handlebars', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
@@ -1890,7 +1902,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // FreeMarker direct template construction (CVE-2022-26336 and similar).
   // Template engines: CWE-1336, as above.
   { method: 'Template', class: 'Template', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [1] },  // new Template(name, tainted)
-  { method: 'getTemplate', class: 'Configuration', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
+  // `cfg.getTemplate(name)` loads a template file by name through the
+  // configured loader: the name selects a file (path traversal), it is not
+  // template text.
+  { method: 'getTemplate', class: 'Configuration', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
   // Jinjava (Java Jinja template engine)
   { method: 'render', class: 'Jinjava', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
   { method: 'renderForResult', class: 'Jinjava', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
@@ -2199,6 +2214,27 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'rmdir', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
   { method: 'createReadStream', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
   { method: 'createWriteStream', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
+  // Express `res.sendFile(path, [options], [fn])` / `res.download(path, [filename], [options], [fn])`
+  // read the file at `path` and send it. With a `root` option the path is resolved under that
+  // directory and `..` is refused (sink-filter Stage 15f4 drops that call).
+  { method: 'sendFile', class: 'Response', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'download', class: 'Response', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+
+  // Node.js promise-based File System API (`fs/promises`, `node:fs/promises`,
+  // `fs.promises`). The class is the module specifier: the taint matcher binds
+  // it through the file's imports (`import { readFile } from 'fs/promises'`,
+  // `import * as fsp from 'fs/promises'`, `const fsp = require('fs/promises')`,
+  // `import { promises as fs } from 'fs'`) and `fs.promises.<method>(...)`.
+  { method: 'readFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'writeFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'appendFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'open', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'readdir', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'unlink', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'rm', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'mkdir', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'copyFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0, 1], languages: ['javascript', 'typescript'] },
+  { method: 'rename', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0, 1], languages: ['javascript', 'typescript'] },
 
   // Node.js SQL (mysql, pg, sqlite, etc.)
   // Language-scoped: generic class names `Pool`/`Connection`/`Client` substring-match
@@ -2482,7 +2518,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'render',   class: 'pug',        type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'compile',  class: 'pug',        type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'render',   class: 'mustache',   type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'render',   class: 'nunjucks',   type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  // `nunjucks.render(name, ctx)` loads the template file `name` from the
+  // configured search paths (path traversal); `renderString(src, ctx)` takes
+  // the template text.
+  { method: 'render',   class: 'nunjucks',   type: 'path_traversal', cwe: 'CWE-22',   severity: 'high',     arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'renderString', class: 'nunjucks', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
   // doT (`require('dot')`): `doT.template(text)` compiles the text to a function.
   { method: 'template',     class: 'doT',      type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
@@ -3555,7 +3594,7 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   { method: 'forJavaScript', class: 'Encode', removes: ['xss'] },
   { method: 'encode_text', removes: ['xss'] },  // Rust html_escape crate
   { method: 'encode_safe', removes: ['xss'] },  // Rust html_escape crate
-  { method: 'render', class: 'Template', removes: ['xss'] },  // Rust askama auto-escapes
+  { method: 'render', class: 'Template', removes: ['xss'], languages: ['rust'] },  // Rust askama auto-escapes
   { method: 'encodeForJavaScript', removes: ['xss'] },
   { method: 'encodeForCSS', removes: ['xss'] },
 

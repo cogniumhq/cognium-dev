@@ -37,7 +37,8 @@
  * controller's `repo.find(q)` into a repository that runs the query itself.
  * JavaScript and TypeScript also use it for a call made through an import of a
  * relative module that the resolver binds to the function the module exports
- * (`const { ping } = require('./ping'); ping(host)`).
+ * (`const { ping } = require('./ping'); ping(host)`), and for a call on an
+ * instance of a project class (`const svc = new Svc(); svc.read(name)`).
  * Other Java, JavaScript and TypeScript calls keep their escapes.
  */
 
@@ -51,14 +52,14 @@ const ESCAPE = 'external_taint_escape';
  * Which resolved calls the gate may decide, per language: C# any exact
  * resolution; Java a call through an injected receiver, whose target is taken
  * from the receiver's declared type; JavaScript a call through an import of a
- * relative module to the function it exports; TypeScript either of the last
- * two. Other calls keep their escapes.
+ * relative module to the function it exports, or on an instance of a project
+ * class; TypeScript any of the last three. Other calls keep their escapes.
  */
 const GATE_BY_LANGUAGE: Readonly<Record<string, (r: ResolvedCall) => boolean>> = {
   csharp: r => r.resolution === 'exact',
   java: r => r.injected === true,
-  javascript: r => r.moduleExport === true,
-  typescript: r => r.injected === true || r.moduleExport === true,
+  javascript: r => r.moduleExport === true || r.constructed === true,
+  typescript: r => r.injected === true || r.moduleExport === true || r.constructed === true,
 };
 
 /**
@@ -186,7 +187,7 @@ function calleeDecidedBySinks(
       const resolver = projectGraph.resolver;
       const chained = forwards.every(call => {
         const r = resolver.resolveCall(call, file);
-        return !!r && (r.resolution === 'exact' || r.injected === true) && r.targetFile !== file
+        return !!r && (r.resolution === 'exact' || r.injected === true || r.constructed === true) && r.targetFile !== file
           && receiverMatchesTarget(call, r.targetClass)
           && calleeDecidedBySinks(projectGraph, r.targetFile, r.targetMethod, depth + 1, new Set(visited));
       });

@@ -1988,7 +1988,9 @@ function extractModifiers(node: Node): string[] {
   const modifiers: string[] = [];
   const modifierKeywords = new Set([
     'public', 'private', 'protected', 'static', 'final',
-    'abstract', 'synchronized', 'native', 'transient', 'volatile'
+    'abstract', 'synchronized', 'native', 'transient', 'volatile',
+    // Java interface method with a body (`default void f() { … }`).
+    'default',
   ]);
 
   for (let i = 0; i < node.childCount; i++) {
@@ -2538,9 +2540,11 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
           for (let j = 0; j < fieldList.childCount; j++) {
             const field = fieldList.child(j);
             if (!field || field.type !== 'field_declaration') continue;
-            const fieldName = field.childForFieldName('name');
             const fieldType = field.childForFieldName('type');
-            if (fieldName) {
+            // `x, y int` declares two fields of one type.
+            for (let k = 0; k < field.childCount; k++) {
+              const fieldName = field.child(k);
+              if (!fieldName || fieldName.type !== 'field_identifier') continue;
               fields.push({
                 name: getNodeText(fieldName),
                 type: fieldType ? getNodeText(fieldType) : null,
@@ -2557,8 +2561,9 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
       for (const md of methodDecls) {
         const receiver = md.childForFieldName('receiver');
         if (!receiver) continue;
-        const receiverText = getNodeText(receiver);
-        if (receiverText.includes(name)) {
+        // The receiver's base type is this type: `(s *Service)`, `(Service)`,
+        // `(s *Set[T])` — not a type whose name merely contains this one.
+        if (goReceiverTypeName(receiver) === name) {
           const methodNameNode = md.childForFieldName('name');
           const params = md.childForFieldName('parameters');
           const result = md.childForFieldName('result');
@@ -2645,7 +2650,28 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
 }
 
 /**
- * Extract parameters from a Go parameter_list node.
+ * The base type a Go method receiver (`parameter_list` node) names:
+ * `(s *Service)` → `Service`, `(Service)` → `Service`, `(s *Set[T])` → `Set`.
+ */
+function goReceiverTypeName(receiver: Node): string | undefined {
+  let decl: Node | null = null;
+  for (let i = 0; i < receiver.namedChildCount; i++) {
+    const c = receiver.namedChild(i);
+    if (c?.type === 'parameter_declaration') { decl = c; break; }
+  }
+  let t: Node | null = decl?.childForFieldName('type') ?? null;
+  for (let guard = 0; t && guard < 4; guard++) {
+    if (t.type === 'type_identifier') return getNodeText(t);
+    if (t.type === 'generic_type') t = t.childForFieldName('type');
+    else if (t.type === 'pointer_type' || t.type === 'parenthesized_type') t = t.namedChild(0);
+    else return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Extract parameters from a Go parameter_list node. `a, b string` declares
+ * two parameters of one type, at positions 0 and 1.
  */
 function extractGoParameters(params: Node): ParameterInfo[] {
   const parameters: ParameterInfo[] = [];
@@ -2654,10 +2680,10 @@ function extractGoParameters(params: Node): ParameterInfo[] {
     const child = params.child(i);
     if (!child || child.type !== 'parameter_declaration') continue;
 
-    const nameNode = child.childForFieldName('name');
     const typeNode = child.childForFieldName('type');
-
-    if (nameNode) {
+    for (let j = 0; j < child.childCount; j++) {
+      const nameNode = child.child(j);
+      if (!nameNode || nameNode.type !== 'identifier' || nameNode === typeNode) continue;
       parameters.push({
         name: getNodeText(nameNode),
         type: typeNode ? getNodeText(typeNode) : null,

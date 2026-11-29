@@ -5,7 +5,7 @@
 import { colors } from './utils/colors.js';
 import { termSafe } from './utils/term-safe.js';
 import { version } from './version.js';
-import { ruleTitle, TOOL_ARGUMENTS_NOTE, TOOL_ARGUMENTS_TAG, type TaintPath, type CrossFileCall, type SinkType, type SastFinding } from 'circle-ir';
+import { ruleTitle, REACT_BLOCKS_JAVASCRIPT_URL_NOTE, REACT_BLOCKS_JAVASCRIPT_URL_TAG, TOOL_ARGUMENTS_NOTE, TOOL_ARGUMENTS_TAG, type TaintPath, type CrossFileCall, type SinkType, type SastFinding } from 'circle-ir';
 
 // ─── Shared types (canonical definitions, imported by cli.ts) ────────────────
 
@@ -27,8 +27,10 @@ export interface Vulnerability {
   source?: { file: string; line: number };
   /**
    * Places between `source` and the finding's line that the value passes
-   * through, in order, for a finding whose pass follows the value itself
-   * (`SastFinding.steps`). SARIF `codeFlows` lists them between source and sink.
+   * through, in order: the assignments that carry a taint flow's value and the
+   * call that hands it to another file (`TaintFlowInfo.steps`), or what a pass
+   * that follows the value itself records (`SastFinding.steps`). SARIF
+   * `codeFlows` lists them between source and sink.
    */
   steps?: Array<{ file: string; line: number; note: string }>;
   /**
@@ -89,24 +91,31 @@ export const ARGV_NO_SHELL_TAG = 'argv-no-shell:argument-injection';
 
 /**
  * Apply policy-driven severity downgrade for taint flows tagged at a
- * library API surface or as argv-only. Returns a new severity string;
- * non-tagged inputs pass through unchanged. The circle-ir post-processing
- * pipeline also downgrades SastFinding-based emissions; this helper covers
- * the parallel TaintFlow → Vulnerability path that bypasses that pipeline.
+ * library API surface or as argv-only (to `medium`), or as a JSX `href` in a
+ * project on React 19 or later, which blocks `javascript:` URLs there (to
+ * `low`). Returns a new severity string; non-tagged inputs pass through
+ * unchanged. The circle-ir post-processing pipeline also downgrades
+ * SastFinding-based emissions; this helper covers the parallel TaintFlow →
+ * Vulnerability path that bypasses that pipeline.
  */
 export function applyTagSeverityDowngrade(severity: string, tags: string[] | undefined): string {
-  if (!tags || !(tags.includes(LIBRARY_API_SURFACE_TAG) || tags.includes(ARGV_NO_SHELL_TAG))) return severity;
+  if (!tags) return severity;
+  if (tags.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG)) return 'low';
+  if (!(tags.includes(LIBRARY_API_SURFACE_TAG) || tags.includes(ARGV_NO_SHELL_TAG))) return severity;
   if (severity === 'critical' || severity === 'high') return 'medium';
   return severity;
 }
 
 /**
  * The message of a finding built from a taint flow. A flow whose source is
- * the tool's own arguments (`tool-arguments:local-input`) says so.
+ * the tool's own arguments (`tool-arguments:local-input`), or into a JSX
+ * `href` that React 19 guards, says so.
  */
 export function taintFlowMessage(flow: { sink_type: string; source_line: number; sink_line: number; tags?: string[] }): string {
   const message = `${flow.sink_type} vulnerability: tainted data flows from line ${flow.source_line} to line ${flow.sink_line}`;
-  return flow.tags?.includes(TOOL_ARGUMENTS_TAG) ? `${message} — ${TOOL_ARGUMENTS_NOTE}` : message;
+  if (flow.tags?.includes(TOOL_ARGUMENTS_TAG)) return `${message} — ${TOOL_ARGUMENTS_NOTE}`;
+  if (flow.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG)) return `${message} — ${REACT_BLOCKS_JAVASCRIPT_URL_NOTE}`;
+  return message;
 }
 
 /** The finding for one taint flow reported in `file`. */
@@ -117,6 +126,7 @@ export function flowVulnerability(
     source_file?: string;
     sink_line: number;
     tags?: string[];
+    steps?: Array<{ file: string; line: number; note: string }>;
   },
   file: string,
 ): Vulnerability {
@@ -128,6 +138,9 @@ export function flowVulnerability(
     cwe: SINK_CWE[flow.sink_type],
     category: 'security',
     source: { file: flow.source_file ?? file, line: flow.source_line },
+    ...(flow.steps && flow.steps.length > 0
+      ? { steps: flow.steps.map(st => ({ file: st.file, line: st.line, note: st.note })) }
+      : {}),
     ...(flow.tags && flow.tags.length > 0 ? { tags: [...flow.tags] } : {}),
   };
 }
@@ -365,11 +378,13 @@ export const SINK_SEVERITY: Record<SinkType, string> = {
   format_string: 'high',
   crlf: 'medium',
   mass_assignment: 'high',
+  idor: 'medium',
   prompt_injection: 'high',
   insecure_storage: 'medium',
   prototype_pollution: 'high',
   regex_dos: 'high',
   unsafe_memory: 'high',
+  improper_type_validation: 'low',
 };
 
 export const SINK_CWE: Record<SinkType, string> = {
@@ -399,11 +414,13 @@ export const SINK_CWE: Record<SinkType, string> = {
   format_string: 'CWE-134',
   crlf: 'CWE-113',
   mass_assignment: 'CWE-915',
+  idor: 'CWE-639',
   prompt_injection: 'CWE-1427',
   insecure_storage: 'CWE-922',
   prototype_pollution: 'CWE-1321',
   regex_dos: 'CWE-1333',
   unsafe_memory: 'CWE-119',
+  improper_type_validation: 'CWE-1287',
 };
 
 // Help text for each vulnerability type
@@ -484,6 +501,10 @@ const VULNERABILITY_HELP: Record<string, { description: string; fix: string }> =
     description: 'Data crosses trust boundary without validation',
     fix: 'Validate and sanitize data when crossing trust boundaries'
   },
+  idor: {
+    description: 'A record named by a URL parameter is deleted or changed without checking that the user may act on it',
+    fix: 'Scope the query to the current user or compare the record owner and return 403; or require a role or permission for the route'
+  },
   cache_poisoning: {
     description: 'Untrusted data is stored in a shared in-memory cache keyed by attacker-influenced input',
     fix: 'Do not use request-derived host or path as cache keys for security-sensitive entries; validate issuer URLs and isolate per-tenant caches'
@@ -499,6 +520,10 @@ const VULNERABILITY_HELP: Record<string, { description: string; fix: string }> =
   prompt_injection: {
     description: 'User input flows into a generative-model prompt-construction call — attacker text can override system instructions or induce unintended tool/agent actions downstream',
     fix: 'Keep untrusted text confined to user-role message content; do not concatenate it into system-role or template-controlled sections. Prefer schema-validated tool arguments (JSON-mode / structured outputs). Validate model output before it drives tool execution or code eval.'
+  },
+  improper_type_validation: {
+    description: 'A query value is used as a string without a type check — Express parses `?x[]=a` into an array and `?x[k]=v` into an object, so string checks such as `.includes()` answer for the wrong shape',
+    fix: 'Check `typeof x === "string"` before using the value, convert it with `String(x)`, or parse the query with a schema (zod, joi, yup) and use the parsed result'
   },
 
   // Reliability & performance findings from analysis passes
@@ -1129,7 +1154,7 @@ function generateSarifResults(results: ScanResult[], crossFileData?: CrossFileDa
       ],
       codeFlows: taintCodeFlows(
         { file: p.source.file, line: p.source.line, text: `Source: ${p.source.type}` },
-        (p.hops ?? []).map(h => ({ file: h.file, line: h.line, text: h.method ? `Step in ${h.method}` : 'Step' })),
+        (p.hops ?? []).map(h => ({ file: h.file, line: h.line, text: h.note ?? (h.method ? `Step in ${h.method}` : 'Step') })),
         { file: p.sink.file, line: p.sink.line, text: `Sink: ${p.sink.type}` },
       ),
       properties: {

@@ -14,10 +14,20 @@ import type {
   DFGDef,
   DFGUse,
   TypeInfo,
+  SinkType,
+  ParameterInfo,
 } from '../types/index.js';
 import { SymbolTable, type ExportedSymbol } from './symbol-table.js';
 import { TypeHierarchyResolver } from './type-hierarchy.js';
 import { constLookupTables, isConstTableLookup } from '../analysis/const-table-lookup.js';
+import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
+import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
+import { isTestPath } from '../analysis/path-classification.js';
+import {
+  goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
+  type GoBinding,
+} from './go-receivers.js';
+import { blankCalls, pythonDerivedNames, pythonMentions, pythonSanitizerNamesFor } from '../analysis/python-derived-names.js';
 
 /**
  * Resolved call with target information
@@ -39,9 +49,17 @@ export interface ResolvedCall {
   injected?: true;
   /**
    * JS/TS: the call was made through an import of a relative module and the
-   * target is the function that module exports.
+   * target is the function that module exports. Python: the call was made
+   * through an import of a project module or of a function it defines.
    */
   moduleExport?: true;
+  /**
+   * JS/TS: the receiver holds an instance of a project class, created with
+   * `new X(…)` in the caller's file or exported as one by an imported module
+   * (`export default new X()`, `module.exports = new X()`), and the target is
+   * that class's method.
+   */
+  constructed?: true;
 }
 
 /**
@@ -76,6 +94,9 @@ export interface CrossFileTaintFlow {
   callLine?: number;
   /** Method in `sourceFile` that makes that call. */
   callMethod?: string;
+  /** Name of the method that call calls, and its start column. */
+  callee?: string;
+  callColumn?: number;
 }
 
 /**
@@ -88,7 +109,15 @@ export interface CrossFileTaintFlow {
 export interface InterproceduralTaintPath {
   source: { file: string; line: number; type: string };
   sink:   { file: string; line: number; type: string; cwe: string };
-  hops:   Array<{ file: string; line: number; method: string; kind: 'source' | 'wrapper_return' | 'field_write' | 'field_read' | 'sink_call' | 'callback' | 'sink' }>;
+  hops:   Array<{
+    file: string;
+    line: number;
+    method: string;
+    kind: 'source' | 'wrapper_return' | 'field_write' | 'field_read' | 'sink_call' | 'callback' | 'sink';
+    /** At a `sink_call`: the name of the method called and the call's start column. */
+    callee?: string;
+    column?: number;
+  }>;
   confidence: number;
   /**
    * The callee argument position the tainted value enters through, when the
@@ -240,9 +269,91 @@ export function buildFileIndex(ir: CircleIR): FileIndex {
  * key never matches a `\b`-anchored expression, so escaping fixes the crash
  * without changing any resolved flow.
  */
+
+/** Decorators that keep a Python function's parameters as written. */
+const PY_SIGNATURE_KEEPING_DECORATORS: ReadonlySet<string> = new Set([
+  'staticmethod', 'classmethod', 'property', 'cached_property', 'abstractmethod', 'override',
+  'overload', 'lru_cache', 'cache', 'wraps', 'setter', 'getter', 'deleter',
+]);
+
+/** A Python keyword argument: `term=q` → `term`. */
+const PY_KEYWORD_ARG = /^\s*([\p{L}_][\p{L}\p{N}_]*)\s*=(?!=)/u;
+
+/**
+ * The parameters of Python `method` that the arguments at `positions` of
+ * `call` bind: a keyword argument (`term=q`) by its name, a positional one by
+ * its position, after the `self` / `cls` a bound method call fills. When the
+ * positions cannot be trusted every parameter but `self` / `cls` is returned,
+ * as the match by name did before: a decorator other than a few that keep the
+ * signature (one may inject an argument, `@with_conn def search(self, db,
+ * owner_id, term)`), a `*` / `**` argument or parameter, more positional
+ * arguments than parameters, or a keyword the signature does not name.
+ */
+function pythonBoundParams(ir: CircleIR, method: MethodInfo, call: CallInfo, positions: readonly number[]): string[] {
+  const names = method.parameters.map(p => p.name);
+  const all = names.map(n => n.replace(/^\*+/, '')).filter(n => n && n !== 'self' && n !== 'cls');
+  const owner = ir.types.find(t => t.methods.includes(method));
+  const decorators = method.annotations.map(a => {
+    const paren = a.indexOf('(');
+    return (paren >= 0 ? a.slice(0, paren) : a).split('.').pop()?.trim() ?? '';
+  });
+  if (decorators.some(d => !PY_SIGNATURE_KEEPING_DECORATORS.has(d))) return all;
+  if (names.some(n => n.startsWith('*'))) return all;
+  const isStatic = decorators.includes('staticmethod');
+  // `obj.m(x)` and `Cls.m(x)` on a classmethod fill the first parameter;
+  // `Cls.m(obj, x)` on a plain method does not.
+  const unbound = owner !== undefined && call.receiver === owner.name && !decorators.includes('classmethod');
+  const bound = owner !== undefined && owner.name !== '<module>' && !isStatic && !unbound;
+  const params = bound ? names.slice(1) : names;
+  const out = new Set<string>();
+  let positional = 0;
+  for (const arg of call.arguments) {
+    const expr = arg.expression ?? '';
+    if (expr.trimStart().startsWith('*')) return all;
+    const kw = PY_KEYWORD_ARG.exec(expr);
+    if (kw) {
+      if (!params.includes(kw[1])) return all;
+      if (positions.includes(arg.position)) out.add(kw[1]);
+      continue;
+    }
+    if (positional >= params.length) return all;
+    if (positions.includes(arg.position)) out.add(params[positional]);
+    positional++;
+  }
+  return out.size > 0 ? [...out] : all;
+}
+
+/** `pkg` + `mod` → `pkg.mod`; `.` + `mod` → `.mod`; `..` + `x` → `..x`. */
+function joinPythonModuleSpec(pkg: string, name: string): string {
+  return pkg.endsWith('.') ? `${pkg}${name}` : `${pkg}.${name}`;
+}
+
+/**
+ * A test source: a file under a test directory (`src/test/java/…`, `test/`,
+ * `tests/`, `__tests__/`) or a test file by its name (`*Test.java`,
+ * `*.spec.ts`, `*_test.go`). Test code is not on the production classpath or
+ * in the production bundle, so a production call never dispatches into it.
+ */
+function isTestSource(file: string): boolean {
+  return /(?:^|[\\/])(?:test|tests|__tests__)[\\/]/i.test(file) || isTestPath(file);
+}
+
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+
+/**
+ * First elements of Go standard library import paths (`net/http`, `os/exec`).
+ * An import path whose first element has no dot and is one of these is a
+ * standard library package, never a project package of the same last name.
+ */
+const GO_STD_ROOTS = new Set([
+  'archive', 'bufio', 'builtin', 'bytes', 'cmp', 'compress', 'container', 'context', 'crypto', 'database',
+  'debug', 'embed', 'encoding', 'errors', 'expvar', 'flag', 'fmt', 'go', 'hash', 'html', 'image', 'index',
+  'io', 'iter', 'log', 'maps', 'math', 'mime', 'net', 'os', 'path', 'plugin', 'reflect', 'regexp',
+  'runtime', 'slices', 'sort', 'strconv', 'strings', 'sync', 'syscall', 'testing', 'text', 'time',
+  'unicode', 'unique', 'unsafe', 'weak',
+]);
 
 /** Directory part of a file path (`/`- or `\\`-separated); '' when there is none. */
 function dirOf(file: string): string {
@@ -483,6 +594,27 @@ export class CrossFileResolver {
   // Resolved calls cache
   private resolvedCalls: Map<string, ResolvedCall> = new Map();
 
+  /** Per file: lines holding a call that resolves into another file (see `forwardReachableDefs`). */
+  private crossFileCallLinesByFile: Map<string, Set<number>> = new Map();
+
+  /** Per file: `variable@line` of a source → what `collectTaintReachable` found for it. */
+  private taintReachableByFile: Map<string, Map<string, { names: Set<string>; defIds: Set<number> }>> = new Map();
+
+  /** Per file: the constant lookup tables its source declares (see `constTablesOf`). */
+  private constTablesByFile: Map<string, Set<string>> = new Map();
+
+  /** Go: the project's Go files by directory (package), built on first use. */
+  private goFilesByDir?: Map<string, Array<{ file: string; ir: CircleIR }>>;
+
+  /** Go: every struct type of a project Go file outside tests, built on first use. */
+  private goStructs?: Array<{ file: string; type: TypeInfo }>;
+
+  /** Call sites `resolveCall` found no target for (same keys as `resolvedCalls`). */
+  private unresolvedCalls: Set<string> = new Set();
+
+  /** Go: per directory, its package-level variables (see `goPackageVar`). */
+  private goPackageVarsByDir: Map<string, Map<string, Array<{ file: string; binding: GoBinding }>>> = new Map();
+
   /** JS/TS file → the `<module>` method it exports as default (null: none found). */
   private jsDefaultExportNames: Map<string, string | null> = new Map();
 
@@ -514,9 +646,12 @@ export class CrossFileResolver {
       // binding resolved before it was available.
       this.injectedReceivers.clear();
       this.resolvedCalls.clear();
+      this.pythonSinkReach.clear();
+      this.clearReachabilityCaches();
     }
     this.sourceLines = lines;
     this.jsDefaultExportNames.clear();
+    this.jsNewBindings.clear();
     for (const [path, ir] of this.fileIRs) {
       this.analyzeJavaStaticFieldPairs(ir, path);
     }
@@ -524,7 +659,12 @@ export class CrossFileResolver {
 
   addFile(filePath: string, ir: CircleIR): void {
     this.projectTypeIndex = undefined;
+    this.pythonFilesByModuleName = undefined;
+    this.pythonSinkReach.clear();
     this.injectedReceivers.delete(filePath);
+    this.jsNewBindings.delete(filePath);
+    // Which calls resolve into another file depends on every file.
+    this.clearReachabilityCaches();
     this.fileIRs.set(filePath, ir);
     this.symbolTable.addFromIR(ir, filePath);
     this.typeHierarchy.addFromIR(ir, filePath);
@@ -541,18 +681,42 @@ export class CrossFileResolver {
    * Resolve a call to its target method(s)
    */
   resolveCall(call: CallInfo, fromFile: string): ResolvedCall | undefined {
-    const cacheKey = `${fromFile}:${call.location.line}:${call.method_name}`;
+    // One entry per call site: `a.run(x) + b.run(y)` holds two calls of the
+    // same name on one line, with different receivers and columns.
+    const cacheKey = `${fromFile}:${call.location.line}:${call.location.column}:${call.receiver ?? ''}:${call.method_name}:${call.arguments.length}`;
     if (this.resolvedCalls.has(cacheKey)) {
       return this.resolvedCalls.get(cacheKey);
     }
+    if (this.unresolvedCalls.has(cacheKey)) return undefined;
 
     let resolved: ResolvedCall | undefined;
 
     // JS/TS: a call made through an import of a relative module resolves to
-    // the function that module exports, before any name-based guess.
+    // the function that module exports, before any name-based guess. Python:
+    // the same for a module or function the file imports.
     const lang = this.fileIRs.get(fromFile)?.meta.language;
     if (lang === 'javascript' || lang === 'typescript') {
       resolved = this.resolveJsImportedCall(call, fromFile);
+      // A receiver holding an instance of a known class is that class's
+      // method; a class outside the project (or one without the method) is
+      // not a project method that merely shares the name.
+      if (!resolved) {
+        const constructed = this.resolveJsConstructedReceiver(call, fromFile);
+        if (constructed === null) return undefined;
+        resolved = constructed;
+      }
+    } else if (lang === 'python') {
+      resolved = this.resolvePythonImportedCall(call, fromFile);
+    } else if (lang === 'go') {
+      // A call on a value is the method of the value's static type, or no
+      // project method at all; a plain or package-qualified call is a
+      // function of that package.
+      const go = this.resolveGoCall(call, fromFile);
+      if (go === null) {
+        this.unresolvedCalls.add(cacheKey);
+        return undefined;
+      }
+      resolved = go;
     }
 
     if (!resolved) {
@@ -564,6 +728,8 @@ export class CrossFileResolver {
 
     if (resolved) {
       this.resolvedCalls.set(cacheKey, resolved);
+    } else {
+      this.unresolvedCalls.add(cacheKey);
     }
 
     return resolved;
@@ -725,6 +891,371 @@ export class CrossFileResolver {
   }
 
   /**
+   * Python: resolve a call made through an import to the module-level
+   * function of a project module:
+   *   - `from . import search`, `from pkg import mod`, `import pkg.mod as m`,
+   *     then `search.run(…)`, `mod.run(…)`, `m.run(…)`; `import pkg.mod`, then
+   *     `pkg.mod.run(…)`;
+   *   - `from .mod import run`, `from pkg.mod import run as go`,
+   *     `from pkg.mod import *`, then `run(…)` / `go(…)`.
+   * Relative imports resolve from the caller's package directory; an absolute
+   * module path resolves to the project file whose path ends with it (the one
+   * nearest the caller when several do). A name the module itself imports
+   * (`from .impl import run` in `pkg/__init__.py`) is followed up to three
+   * hops. Undefined when the call is not made through such an import or the
+   * function is not found in a project file; the name-based search then runs
+   * as before.
+   */
+  private resolvePythonImportedCall(call: CallInfo, fromFile: string): ResolvedCall | undefined {
+    const ir = this.fileIRs.get(fromFile);
+    if (!ir) return undefined;
+    const imports = ir.imports ?? [];
+    const receiver = call.receiver ?? null;
+    let found: { file: string; ir: CircleIR; method: MethodInfo } | undefined;
+    if (receiver === null) {
+      for (const imp of imports) {
+        if (!imp.from_package || imp.is_wildcard || imp.imported_name === imp.from_package) continue;
+        if ((imp.alias ?? imp.imported_name) !== call.method_name) continue;
+        const file = this.resolvePythonModuleFile(fromFile, imp.from_package);
+        found = file ? this.findPythonFunction(file, imp.imported_name, 0, new Set()) : undefined;
+        if (found) break;
+      }
+      if (!found) {
+        for (const imp of imports) {
+          if (!imp.is_wildcard || !imp.from_package) continue;
+          const file = this.resolvePythonModuleFile(fromFile, imp.from_package);
+          found = file ? this.findPythonFunction(file, call.method_name, 0, new Set()) : undefined;
+          if (found) break;
+        }
+      }
+    } else {
+      if (!/^[\p{L}_][\p{L}\p{N}_]*(?:\.[\p{L}_][\p{L}\p{N}_]*)*$/u.test(receiver)) return undefined;
+      for (const imp of imports) {
+        if (imp.is_wildcard) continue;
+        const spec = !imp.from_package
+          ? imp.imported_name
+          : imp.imported_name === imp.from_package
+            ? imp.from_package
+            : joinPythonModuleSpec(imp.from_package, imp.imported_name);
+        const bound = imp.alias ?? imp.imported_name;
+        if (bound !== receiver && !(imp.alias === null && spec === receiver)) continue;
+        const file = this.resolvePythonModuleFile(fromFile, spec);
+        found = file ? this.findPythonFunction(file, call.method_name, 0, new Set()) : undefined;
+        if (found) break;
+      }
+    }
+    if (!found) return undefined;
+    const pkg = found.ir.meta.package || '';
+    const typeFqn = pkg ? `${pkg}.<module>` : '<module>';
+    return {
+      call,
+      sourceFile: fromFile,
+      targetFile: found.file,
+      targetMethod: `${typeFqn}.${found.method.name}`,
+      targetClass: typeFqn,
+      resolution: 'exact',
+      moduleExport: true,
+    };
+  }
+
+  /** Python project files by module name (file stem, or package directory for `__init__.py`). */
+  private pythonFilesByModuleName?: Map<string, string[]>;
+
+  /**
+   * The project file a Python module path names, from `fromFile`: `.mod` /
+   * `..pkg.mod` relative to the caller's package, `pkg.mod` by path suffix.
+   */
+  private resolvePythonModuleFile(fromFile: string, spec: string): string | undefined {
+    const dots = /^\.*/.exec(spec)![0].length;
+    const rest = spec.slice(dots).split('.').filter(s => s !== '');
+    if (dots > 0) {
+      const parts = fromFile.split('/');
+      parts.pop();
+      for (let i = 1; i < dots; i++) parts.pop();
+      const base = [...parts, ...rest].join('/');
+      const candidates = rest.length > 0 ? [`${base}.py`, `${base}/__init__.py`] : [`${base}/__init__.py`];
+      return candidates.find(c => this.fileIRs.has(c));
+    }
+    if (rest.length === 0) return undefined;
+    if (!this.pythonFilesByModuleName) {
+      const index = new Map<string, string[]>();
+      for (const [file, other] of this.fileIRs) {
+        if (other.meta.language !== 'python') continue;
+        const segs = file.split('/');
+        const leaf = segs[segs.length - 1] === '__init__.py' ? segs[segs.length - 2] : segs[segs.length - 1].replace(/\.py$/, '');
+        if (!leaf) continue;
+        index.set(leaf, [...(index.get(leaf) ?? []), file]);
+      }
+      this.pythonFilesByModuleName = index;
+    }
+    const path = rest.join('/');
+    const matches = (this.pythonFilesByModuleName.get(rest[rest.length - 1]) ?? []).filter(f =>
+      [`${path}.py`, `${path}/__init__.py`].some(s => f === s || f.endsWith(`/${s}`)));
+    if (matches.length <= 1) return matches[0];
+    // Several files end with the module path: take the one nearest the caller.
+    const callerDirs = fromFile.split('/').slice(0, -1);
+    const shared = (f: string): number => {
+      const dirs = f.split('/');
+      let n = 0;
+      while (n < callerDirs.length && dirs[n] === callerDirs[n]) n++;
+      return n;
+    };
+    const ranked = matches.map(f => ({ f, n: shared(f) })).sort((a, b) => b.n - a.n);
+    return ranked[0].n > ranked[1].n ? ranked[0].f : undefined;
+  }
+
+  /** The module-level function `name` of Python `file`, following the module's own imports. */
+  private findPythonFunction(
+    file: string,
+    name: string,
+    depth: number,
+    visited: Set<string>,
+  ): { file: string; ir: CircleIR; method: MethodInfo } | undefined {
+    const ir = this.fileIRs.get(file);
+    const key = `${file}#${name}`;
+    if (!ir || ir.meta.language !== 'python' || visited.has(key)) return undefined;
+    visited.add(key);
+    const method = ir.types.find(t => t.name === '<module>')?.methods.find(m => m.name === name);
+    if (method) return { file, ir, method };
+    if (depth >= 3) return undefined;
+    for (const imp of ir.imports ?? []) {
+      if (!imp.from_package || imp.imported_name === imp.from_package) continue;
+      if (!imp.is_wildcard && (imp.alias ?? imp.imported_name) !== name) continue;
+      const next = this.resolvePythonModuleFile(file, imp.from_package);
+      if (!next || next === file) continue;
+      const found = this.findPythonFunction(next, imp.is_wildcard ? name : imp.imported_name, depth + 1, visited);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  /**
+   * JS/TS: resolve `svc.method(…)` when `svc` holds an instance of a class:
+   *   - `const svc = new Svc(…)` at module level, or earlier in the function
+   *     the call is in;
+   *   - an import of a relative module that exports an instance
+   *     (`import svc from './svc'` with `export default new Svc()`,
+   *     `const svc = require('./svc')` with `module.exports = new Svc()`,
+   *     `import { svc } from './svc'` with `export const svc = new Svc()`).
+   * `Svc` is a class the file declares, or one it imports from a relative
+   * module (default, named or namespace import, CommonJS require, through
+   * re-exports). The target is the method on that class or its nearest
+   * project superclass.
+   *
+   * Returns undefined when the receiver is not such a binding, or the class
+   * cannot be decided; null when the class is known not to be a project
+   * class holding the method (an imported library class, a built-in such as
+   * `Map`, a project class without that method).
+   */
+  private resolveJsConstructedReceiver(call: CallInfo, fromFile: string): ResolvedCall | null | undefined {
+    const receiver = call.receiver;
+    if (!receiver || !/^[A-Za-z_$][\w$]*$/.test(receiver)) return undefined;
+    const ir = this.fileIRs.get(fromFile);
+    if (!ir) return undefined;
+    let ctor: { name: string; file: string; ir: CircleIR } | undefined;
+    const local = this.jsConstructedBinding(fromFile, ir, receiver, call.location.line);
+    if (local) {
+      ctor = { name: local, file: fromFile, ir };
+    } else {
+      const imp = (ir.imports ?? []).find(i =>
+        !i.is_type_only && !!i.from_package && i.from_package.startsWith('.')
+        && (i.alias ?? i.imported_name) === receiver);
+      if (!imp?.from_package) return undefined;
+      const targetFile = this.resolveJsModuleFile(fromFile, imp.from_package);
+      const targetIR = targetFile ? this.fileIRs.get(targetFile) : undefined;
+      if (!targetFile || !targetIR) return undefined;
+      const exported = imp.is_wildcard || imp.imported_name === 'default' ? 'default' : imp.imported_name;
+      const name = this.jsExportedInstanceClass(targetFile, exported);
+      if (!name) return undefined;
+      ctor = { name, file: targetFile, ir: targetIR };
+    }
+    const type = this.resolveJsClass(ctor.name, ctor.file, ctor.ir, 0, new Set());
+    if (!type) return type;
+    const owner = this.typeDeclaringMethod(type, call.method_name, 0);
+    if (!owner) return null;
+    return {
+      call,
+      sourceFile: fromFile,
+      targetFile: owner.file,
+      targetMethod: `${owner.fqn}.${call.method_name}`,
+      targetClass: owner.fqn,
+      resolution: 'exact',
+      constructed: true,
+    };
+  }
+
+  /** `const NAME = new X(…)` (optionally `await`ed, type-annotated) → X, per line. */
+  private static readonly JS_NEW_BINDING =
+    /(?<![\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*new\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*(?:<[^>()]*>\s*)?\(/g;
+
+  /** Per file: binding name → the `new X(…)` declarations of it (line, X). */
+  private jsNewBindings: Map<string, Map<string, Array<{ line: number; className: string }>>> = new Map();
+
+  private jsNewBindingsOf(file: string): Map<string, Array<{ line: number; className: string }>> {
+    const cached = this.jsNewBindings.get(file);
+    if (cached) return cached;
+    const out = new Map<string, Array<{ line: number; className: string }>>();
+    const lines = this.sourceLines?.get(file) ?? [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i] ?? '';
+      if (!line.includes('new')) continue;
+      for (const m of line.matchAll(CrossFileResolver.JS_NEW_BINDING)) {
+        const list = out.get(m[1]!) ?? [];
+        list.push({ line: i + 1, className: m[2]! });
+        out.set(m[1]!, list);
+      }
+    }
+    this.jsNewBindings.set(file, out);
+    return out;
+  }
+
+  /**
+   * The class `receiver` was created from at `line`: its `new X(…)`
+   * declaration in the innermost function around the call (the last one before
+   * the call), else its only module-level declaration.
+   */
+  private jsConstructedBinding(file: string, ir: CircleIR, receiver: string, line: number): string | undefined {
+    const decls = this.jsNewBindingsOf(file).get(receiver);
+    if (!decls || decls.length === 0) return undefined;
+    const methods = ir.types.flatMap(t => t.methods);
+    const inside = (l: number, m: MethodInfo): boolean => l >= m.start_line && l <= m.end_line;
+    let owner: MethodInfo | undefined;
+    for (const m of methods) {
+      if (inside(line, m) && (!owner || m.end_line - m.start_line < owner.end_line - owner.start_line)) owner = m;
+    }
+    if (owner) {
+      const own = decls.filter(d => d.line <= line && inside(d.line, owner!));
+      if (own.length > 0) return own[own.length - 1]!.className;
+    }
+    const moduleLevel = decls.filter(d => !methods.some(m => inside(d.line, m)));
+    return moduleLevel.length === 1 ? moduleLevel[0]!.className : undefined;
+  }
+
+  /**
+   * The class of the instance a JS/TS module exports as `symbol`
+   * (`default` for `export default new X()` / `module.exports = new X()`;
+   * a name for `export const svc = new X()` / `exports.svc = new X()`).
+   */
+  private jsExportedInstanceClass(file: string, symbol: string): string | undefined {
+    const lines = this.sourceLines?.get(file);
+    if (!lines) return undefined;
+    const NEW = String.raw`(?:await\s+)?new\s+([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*(?:<[^>()]*>\s*)?\(`;
+    // `$` is legal in a JS identifier and a RegExp anchor: escape the name.
+    const name = escapeRegExp(symbol);
+    const res = symbol === 'default'
+      ? [new RegExp(String.raw`^(?:export\s+default|module\.exports\s*=)\s*${NEW}`)]
+      : [new RegExp(String.raw`^export\s+(?:const|let|var)\s+${name}\s*(?::[^=]+)?=\s*${NEW}`),
+         new RegExp(String.raw`^(?:module\.)?exports\.${name}\s*=\s*${NEW}`)];
+    for (const raw of lines) {
+      const text = raw.trim();
+      for (const re of res) {
+        const m = re.exec(text);
+        if (m) return m[1];
+      }
+    }
+    // `const svc = new X(); export default svc;` / `module.exports = svc;`
+    const bare = symbol === 'default'
+      ? lines.map(l => /^(?:export\s+default|module\.exports\s*=)\s*([A-Za-z_$][\w$]*)\s*;?$/.exec(l.trim())?.[1]).find(Boolean)
+      : undefined;
+    if (bare) {
+      const ir = this.fileIRs.get(file);
+      const decls = this.jsNewBindingsOf(file).get(bare) ?? [];
+      const methods = ir?.types.flatMap(t => t.methods) ?? [];
+      const top = decls.filter(d => !methods.some(m => d.line >= m.start_line && d.line <= m.end_line));
+      if (top.length === 1) return top[0]!.className;
+    }
+    return undefined;
+  }
+
+  /**
+   * The project class `name` denotes in `file`: one the file declares, or one
+   * it imports from a relative module (following re-exports up to three
+   * hops). `ns.X` names `X` in the module bound to `ns`. null for a name
+   * bound to a package import, or a name neither declared nor imported that
+   * no project class has (a built-in such as `Map` or `URL`); undefined when
+   * it cannot be decided.
+   */
+  private resolveJsClass(
+    name: string,
+    file: string,
+    ir: CircleIR,
+    depth: number,
+    visited: Set<string>,
+  ): ProjectType | null | undefined {
+    const key = `${file}#${name}`;
+    if (visited.has(key) || depth > 3) return undefined;
+    visited.add(key);
+    const index = this.projectTypes();
+    const dot = name.indexOf('.');
+    const head = dot < 0 ? name : name.slice(0, dot);
+    const member = dot < 0 ? undefined : name.slice(dot + 1);
+    if (member === undefined) {
+      const own = (index.byName.get(name) ?? []).filter(t => t.file === file && t.type.kind === 'class');
+      if (own.length === 1) return own[0];
+      if (own.length > 1) return undefined;
+    }
+    const imp = (ir.imports ?? []).find(i => !i.is_type_only && (i.alias ?? i.imported_name) === head);
+    if (!imp) {
+      if (member !== undefined) return undefined;
+      const anywhere = index.byName.get(name) ?? [];
+      return anywhere.length === 0 ? null : undefined;
+    }
+    const spec = imp.from_package ?? '';
+    if (!spec.startsWith('.')) return null;
+    const target = this.resolveJsModuleFile(file, spec);
+    const targetIR = target ? this.fileIRs.get(target) : undefined;
+    if (!target || !targetIR) return undefined;
+    const wholeModule = imp.is_wildcard || imp.imported_name === 'default';
+    let exported: string;
+    if (member !== undefined) {
+      if (!wholeModule) return undefined;
+      exported = member;
+    } else {
+      exported = wholeModule ? 'default' : imp.imported_name;
+    }
+    return this.findJsExportedClass(target, targetIR, exported, depth, visited);
+  }
+
+  /** The class `file` exports as `symbol` (`default` for its default export). */
+  private findJsExportedClass(
+    file: string,
+    ir: CircleIR,
+    symbol: string,
+    depth: number,
+    visited: Set<string>,
+  ): ProjectType | null | undefined {
+    const index = this.projectTypes();
+    let name: string | undefined = symbol;
+    if (symbol === 'default') {
+      const lines = this.sourceLines?.get(file) ?? [];
+      name = undefined;
+      for (const raw of lines) {
+        const t = raw.trim();
+        const m = /^(?:export\s+default\s+(?:abstract\s+)?class\s+|module\.exports\s*=\s*class\s+)([A-Za-z_$][\w$]*)/.exec(t)
+          ?? /^(?:export\s+default|module\.exports\s*=)\s*([A-Za-z_$][\w$]*)\s*;?$/.exec(t)
+          ?? /^export\s*\{[^}]*?\b([A-Za-z_$][\w$]*)\s+as\s+default\b[^}]*\}/.exec(t);
+        if (m) { name = m[1]; break; }
+      }
+      if (!name) return undefined;
+    }
+    const own = (index.byName.get(name) ?? []).filter(t => t.file === file && t.type.kind === 'class');
+    if (own.length === 1) return own[0];
+    if (own.length > 1) return undefined;
+    // Imported into the module and re-exported under that name, or `export * from`.
+    const viaImport = this.resolveJsClass(name, file, ir, depth + 1, visited);
+    if (viaImport) return viaImport;
+    for (const imp of ir.imports ?? []) {
+      if (!imp.is_wildcard || imp.alias !== null || !imp.from_package?.startsWith('.')) continue;
+      const next = this.resolveJsModuleFile(file, imp.from_package);
+      const nextIR = next ? this.fileIRs.get(next) : undefined;
+      if (!next || !nextIR || next === file) continue;
+      const found = this.findJsExportedClass(next, nextIR, symbol, depth + 1, visited);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  /**
    * Bind a call made through an injected receiver to the receiver's declared
    * type (Java, TypeScript). The target is the declared class, the nearest
    * project superclass declaring the method, or, for an interface or an
@@ -751,6 +1282,10 @@ export class CrossFileResolver {
       ? undefined
       : this.typeDeclaringMethod(declaredType, call.method_name, 0);
     const abstractMethod = owner?.type.methods.find(m => m.name === call.method_name)?.modifiers.includes('abstract');
+    // Java: an interface `default` method is the body an implementation
+    // that does not override it runs.
+    const interfaceDefault = ir.meta.language === 'java' && declaredType.type.kind === 'interface'
+      && declaredType.type.methods.some(m => m.name === call.method_name && m.modifiers.includes('default'));
     let dispatched = false;
     if (!owner || abstractMethod) {
       if (owner === undefined && declaredType.type.kind !== 'interface') return null;
@@ -759,15 +1294,19 @@ export class CrossFileResolver {
         : this.typeHierarchy.getAllSubtypes(declaredType.fqn);
       const concrete = new Map<string, ProjectType>();
       for (const fqn of lookup) {
-        const types = this.projectTypes().byFqn.get(fqn) ?? [];
-        if (types.length !== 1) return undefined;
+        const types = (this.projectTypes().byFqn.get(fqn) ?? []).filter(t => !isTestSource(t.file));
+        if (types.length > 1) return undefined;
         const t = types[0];
-        if (t.type.kind !== 'class') continue;
+        // A class only test sources declare is not on the production classpath.
+        if (!t || t.type.kind !== 'class') continue;
         const impl = this.typeDeclaringMethod(t, call.method_name, 0);
         if (impl && !impl.type.methods.find(m => m.name === call.method_name)?.modifiers.includes('abstract')) {
           concrete.set(impl.fqn, impl);
+        } else if (!impl && interfaceDefault) {
+          concrete.set(declaredType.fqn, declaredType);
         }
       }
+      if (concrete.size === 0 && interfaceDefault) concrete.set(declaredType.fqn, declaredType);
       if (concrete.size === 0) return null;
       if (concrete.size > 1) return undefined;
       owner = [...concrete.values()][0];
@@ -1572,6 +2111,15 @@ export class CrossFileResolver {
         const reachable = sourceVar
           ? this.collectTaintReachable(ir, sourceVar, source.line, filePath)
           : undefined;
+        // Python has no data-flow graph: follow the source variable through
+        // the locals the enclosing function derives from it, by text
+        // (`data = schema.load(payload)`, `url = data.pop('target_url')`).
+        // Sanitizers are judged per sink below.
+        const pyLines = ir.meta.language === 'python' ? this.sourceLines?.get(filePath) : undefined;
+        if (reachable && sourceVar && pyLines) {
+          const end = this.enclosingMethodEnd(ir, source.line) ?? pyLines.length;
+          for (const n of pythonDerivedNames(pyLines, source.line + 1, end, [sourceVar], () => [])) reachable.names.add(n);
+        }
 
         // Find calls at or after the source line
         for (const call of ir.calls) {
@@ -1590,7 +2138,8 @@ export class CrossFileResolver {
           // call's arguments must reference it — or a variable DFG-derived
           // from it (#146) — directly or by expression.
           if (reachable) {
-            carriedPositions = this.carriedArgPositions(ir, call, reachable);
+            carriedPositions = this.carriedArgPositions(ir, call, reachable)
+              ?? this.jsArgsHoldingSourceRead(ir, call, source);
             if (!carriedPositions) continue;
           }
 
@@ -1600,7 +2149,7 @@ export class CrossFileResolver {
           const startIR = this.fileIRs.get(resolved.targetFile);
           const startPositions = carriedPositions ?? call.arguments.map((_, i) => i);
           const terminals: Array<{ file: string; method: string; positions: number[] }> =
-            startIR?.meta.language === 'csharp' || resolved.injected
+            startIR?.meta.language === 'csharp' || resolved.injected || resolved.constructed
               ? this.forwarderChainTerminals(resolved.targetFile, resolved.targetMethod, startPositions, 0, new Set())
               : startIR?.meta.language === 'go'
                 ? this.goChainTerminals(resolved.targetFile, resolved.targetMethod, startPositions, 0, new Set())
@@ -1617,12 +2166,7 @@ export class CrossFileResolver {
           // Find the target method in the target file so we can locate sinks within it.
           // `resolved.targetMethod` is a FQN like "ClassName.methodName"; we match on
           // the suffix after the last dot.
-          const shortName = term.method.split('.').pop() ?? term.method;
-          let targetMethod: MethodInfo | undefined;
-          for (const type of targetIR.types) {
-            const m = type.methods.find(m => m.name === shortName);
-            if (m) { targetMethod = m; break; }
-          }
+          const targetMethod = this.methodByFqn(targetIR, term.method);
           if (!targetMethod) continue;
 
           // Only emit a flow when at least one known sink falls inside the target method.
@@ -1646,6 +2190,16 @@ export class CrossFileResolver {
             // else (a constant, a field) is not credited with the caller's value.
             if (resolved.injected && targetIR.meta.language === 'java'
                 && !this.jsParamReachesSinkArgs(targetIR, targetMethod, term.positions, sink, term.file)) continue;
+            // Python: a parameter, or a local the callee derives from one, must
+            // reach the sink's arguments; on the caller side the source value
+            // must reach the call without a sanitizer for this sink type.
+            if (targetIR.meta.language === 'python'
+                && !this.pythonParamReachesSinkArgs(targetIR, targetMethod, sink, term.file,
+                  pythonBoundParams(targetIR, targetMethod, call, term.positions))) continue;
+            if (ir.meta.language === 'python' && sourceVar
+                && !this.pythonCallerCarries(ir, filePath, call, sourceVar, source.line, sink.type)) continue;
+            if (ir.meta.language === 'python' && !sourceVar && call.location.line === source.line
+                && !this.pythonInlineReadCarried(ir, call, source, sink.type)) continue;
             const key = `${filePath}:${source.line}→${term.file}:${sink.line}`;
             if (seen.has(key)) continue;
             seen.add(key);
@@ -1661,6 +2215,8 @@ export class CrossFileResolver {
               taintedArgPositions: term.positions,
               callLine: call.location.line,
               ...(call.in_method ? { callMethod: call.in_method } : {}),
+              callee: call.method_name,
+              callColumn: call.location.column,
             });
           }
           }
@@ -1724,6 +2280,165 @@ export class CrossFileResolver {
   }
 
   /**
+   * The callee parameter index the argument at `argIdx` of `call` binds. For a
+   * Python caller a keyword argument (`owner_id=x`) binds the parameter it
+   * names; otherwise the argument index is used, as before.
+   */
+  private boundParamIndex(
+    callerIR: CircleIR,
+    call: CallInfo,
+    argIdx: number,
+    methodIndex: Map<string, { ir: CircleIR; method: MethodInfo }>,
+    resolved: ResolvedCall,
+  ): number {
+    if (callerIR.meta.language !== 'python') return argIdx;
+    const kw = PY_KEYWORD_ARG.exec(call.arguments[argIdx]?.expression ?? '');
+    if (!kw) return argIdx;
+    const params = this.calleeNodeOf(methodIndex, resolved)?.method.parameters ?? [];
+    const at = params.findIndex(p => p.name === kw[1]);
+    return at >= 0 ? at : argIdx;
+  }
+
+  /** Last line of the innermost method of `ir` that contains `line`. */
+  private enclosingMethodEnd(ir: CircleIR, line: number): number | undefined {
+    let best: MethodInfo | undefined;
+    for (const t of ir.types) {
+      for (const m of t.methods) {
+        if (line < m.start_line || line > m.end_line) continue;
+        if (!best || m.end_line - m.start_line < best.end_line - best.start_line) best = m;
+      }
+    }
+    return best?.end_line;
+  }
+
+  /**
+   * Python: does one of `params` (parameters of `method`, see
+   * `pythonBoundParams`) reach the arguments of `sink`? Locals
+   * the body assigns from an expression naming a parameter (or such a local)
+   * count as well — `query = "… {0} …".format(term)`, `path = os.path.join(d,
+   * name)`, `for row in rows:` — and so does a `with … as x` target. String
+   * literal text is not a use, an f-string hole is, and neither is anything
+   * inside a call to a sanitizer that covers the sink's type
+   * (`shlex.quote(target)`, `os.path.basename(name)`). Conservative: true when
+   * the source text or the sink call cannot be found.
+   */
+  private pythonParamReachesSinkArgs(
+    ir: CircleIR,
+    method: MethodInfo,
+    sink: TaintSink,
+    file: string,
+    params: readonly string[],
+  ): boolean {
+    const key = `${file}#${method.start_line}#${sink.line}#${sink.type}#${params.join(',')}`;
+    let cached = this.pythonSinkReach.get(key);
+    if (cached === undefined) {
+      cached = this.computePythonParamReachesSinkArgs(ir, method, sink, file, params);
+      this.pythonSinkReach.set(key, cached);
+    }
+    return cached;
+  }
+
+  /** `pythonParamReachesSinkArgs` results by callee file, method, sink line and type. */
+  private readonly pythonSinkReach = new Map<string, boolean>();
+
+  private computePythonParamReachesSinkArgs(
+    ir: CircleIR,
+    method: MethodInfo,
+    sink: TaintSink,
+    file: string,
+    params: readonly string[],
+  ): boolean {
+    const lines = this.sourceLines?.get(file);
+    if (!lines) return true;
+    if (params.length === 0) return false;
+    const sanitizersAt = pythonSanitizerNamesFor(ir, sink.type);
+    const derived = pythonDerivedNames(lines, method.start_line, method.end_line, params, sanitizersAt);
+    const calls = ir.calls.filter(c => c.location.line === sink.line && (!sink.method || c.method_name === sink.method));
+    if (calls.length === 0) return true;
+    return calls.some(c => c.arguments.some(a =>
+      (!sink.argPositions || sink.argPositions.length === 0 || sink.argPositions.includes(a.position)) &&
+      pythonMentions(a.expression ?? a.variable ?? '', derived, sanitizersAt(sink.line))));
+  }
+
+  /**
+   * Python caller side: does the value of `sourceVar` (bound at `sourceLine`),
+   * or a local derived from it before the call, reach an argument of `call`
+   * without passing through a sanitizer that covers `sinkType`?
+   * `payload = request.get_json()`, `data = self.schema.load(payload)`,
+   * `url = data.pop('target_url')`, `check(url)`. Conservative: true when the
+   * source text is not available.
+   */
+  private pythonCallerCarries(
+    ir: CircleIR,
+    file: string,
+    call: CallInfo,
+    sourceVar: string,
+    sourceLine: number,
+    sinkType: string,
+  ): boolean {
+    const lines = this.sourceLines?.get(file);
+    if (!lines) return true;
+    const sanitizersAt = pythonSanitizerNamesFor(ir, sinkType);
+    const derived = pythonDerivedNames(lines, sourceLine + 1, call.location.line - 1, [sourceVar], sanitizersAt);
+    return call.arguments.some(a => pythonMentions(a.expression ?? a.variable ?? '', derived, sanitizersAt(call.location.line)));
+  }
+
+  /**
+   * Python: a variable-less source read inline in the call's arguments
+   * (`tasks.run_ping(shlex.quote(request.args['host']))`, reported as
+   * `<read> in <method>`) reaches the call unless every argument holding the
+   * read holds it inside a sanitizer call for `sinkType`. A read reported
+   * around the call itself (`f(g(request.args['p']))` as a whole) is judged by
+   * the narrower reads of the same line nested in it. True when no argument
+   * holds a read.
+   */
+  private pythonInlineReadCarried(ir: CircleIR, call: CallInfo, source: TaintSource, sinkType: string): boolean {
+    const readOf = (s: TaintSource): string | undefined => {
+      const suffix = ` in ${s.in_method || 'anonymous'}`;
+      const at = s.location.lastIndexOf(suffix);
+      return at > 0 ? s.location.slice(0, at).trim() : undefined;
+    };
+    const own = readOf(source);
+    if (own === undefined) return true;
+    const args = call.arguments.map(a => a.expression ?? '');
+    const reads = [own];
+    if (!args.some(e => e.includes(own))) {
+      for (const s of ir.taint.sources) {
+        if (s === source || s.line !== source.line || s.variable || s.in_method !== source.in_method) continue;
+        const r = readOf(s);
+        if (r && r !== own && own.includes(r)) reads.push(r);
+      }
+    }
+    const holding = args.filter(e => reads.some(r => e.includes(r)));
+    if (holding.length === 0) return true;
+    const sans = pythonSanitizerNamesFor(ir, sinkType)(call.location.line);
+    return holding.some(e => {
+      const open = blankCalls(e, sans);
+      return reads.some(r => open.includes(r));
+    });
+  }
+
+  /**
+   * JS/TS: the argument positions of `call` that hold the request read a
+   * variable-less source names (`svc.read(req.query.name)`, reported as
+   * `req.query.name in <method>`), on the source's own line. Such a source is
+   * otherwise bound to the line's assigned local (`const data = await
+   * svc.read(req.query.name)` → `data`), which the call's arguments do not
+   * mention. Undefined when no argument holds it.
+   */
+  private jsArgsHoldingSourceRead(ir: CircleIR, call: CallInfo, source: TaintSource): number[] | undefined {
+    if (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript') return undefined;
+    if (source.variable || call.location.line !== source.line) return undefined;
+    const suffix = ` in ${source.in_method || 'anonymous'}`;
+    if (!source.location.endsWith(suffix)) return undefined;
+    const read = source.location.slice(0, -suffix.length).trim();
+    if (!/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*|\[[^\]]*\])+$/.test(read)) return undefined;
+    const re = new RegExp(`(?<![\\w$.])${escapeRegExp(read)}(?![\\w$])`);
+    const positions = call.arguments.flatMap((a, i) => re.test(a.expression ?? '') ? [i] : []);
+    return positions.length > 0 ? positions : undefined;
+  }
+
+  /**
    * JS/TS: does a value in one of the parameters at `positions` of `method` reach the
    * arguments of `sink`? Names derived from those parameters by def-use chains are matched
    * against the sink call's dangerous arguments (`argPositions`, else all). Conservative:
@@ -1743,7 +2458,7 @@ export class CrossFileResolver {
       .filter(c => c.method_name === sink.method
         && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
     if (calls.length === 0) return true;
-    const names = this.jsNamesFromParams(ir, method, params, file);
+    const names = this.jsNamesFromParams(ir, method, params, file, sink.type);
     const res = [...names].map(n => new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`));
     return calls.some(c => c.arguments
       .filter(a => !sink.argPositions || sink.argPositions.length === 0 || sink.argPositions.includes(a.position))
@@ -1761,6 +2476,7 @@ export class CrossFileResolver {
     method: { start_line: number; end_line: number },
     params: string[],
     file: string,
+    sinkType?: string,
   ): Set<string> {
     const names = new Set<string>(params);
     const seeds = ir.dfg.defs
@@ -1778,6 +2494,9 @@ export class CrossFileResolver {
         visited.add(ch.to_def);
         const d = defById.get(ch.to_def);
         if (!d || (lines && literalOnlyAssignment(lines[d.line - 1] ?? '', d.variable))) continue;
+        // `const p = join(dir, basename(name))`: a sanitizer for the sink's
+        // type holds every use of the carried names on that line.
+        if (sinkType && lines && sanitizedAssignment(ir, lines[d.line - 1] ?? '', d.line, d.variable, names, sinkType)) continue;
         if (d.variable) names.add(d.variable);
         frontier.push(ch.to_def);
       }
@@ -1825,8 +2544,8 @@ export class CrossFileResolver {
   ): Array<{ file: string; method: string; positions: number[] }> {
     const ir = this.fileIRs.get(file);
     if (!ir) return [];
-    const shortName = methodFqn.split('.').pop() ?? methodFqn;
-    const method = ir.types.flatMap(t => t.methods).find(m => m.name === shortName);
+    // The method of the type the FQN names, not the first of that name.
+    const method = this.methodByFqn(ir, methodFqn);
     if (!method) return [];
     const idx = this.getFileIndex(ir);
     const here = [{ file, method: methodFqn, positions }];
@@ -1903,10 +2622,7 @@ export class CrossFileResolver {
           const derived = this.jsNamesFromParams(targetIR, callee, tainted, resolved.targetFile);
           const derivedRes = [...derived].map(wordRe);
           const calleeCalls = this.getFileIndex(targetIR).callsByMethod.get(callee) ?? [];
-          const calleeLines = this.sourceLines?.get(resolved.targetFile);
-          const tables = calleeLines
-            ? constLookupTables(calleeLines.join('\n'), targetIR.meta.language)
-            : new Set<string>();
+          const tables = this.constTablesOf(resolved.targetFile, targetIR);
 
           for (let j = 0; j < callee.parameters.length && j < call.arguments.length; j++) {
             const cbName = callee.parameters[j]?.name;
@@ -1938,7 +2654,7 @@ export class CrossFileResolver {
                   seen.add(key);
                   const hops: InterproceduralTaintPath['hops'] = [
                     { file: filePath, line: source.line, method: '', kind: 'source' },
-                    { file: filePath, line: call.location.line, method: call.in_method ?? '', kind: 'sink_call' },
+                    { file: filePath, line: call.location.line, method: call.in_method ?? '', kind: 'sink_call', callee: call.method_name, column: call.location.column },
                     { file: resolved.targetFile, line: cbCall.location.line, method: resolved.targetMethod, kind: 'callback' },
                     { file: filePath, line: sink.line, method: fn.name, kind: 'sink' },
                   ];
@@ -1956,6 +2672,17 @@ export class CrossFileResolver {
       }
     }
     return paths;
+  }
+
+  /** The constant lookup tables `file` declares, read once per file. */
+  private constTablesOf(file: string, ir: CircleIR): Set<string> {
+    let tables = this.constTablesByFile.get(file);
+    if (!tables) {
+      const lines = this.sourceLines?.get(file);
+      tables = lines ? constLookupTables(lines.join('\n'), ir.meta.language) : new Set<string>();
+      this.constTablesByFile.set(file, tables);
+    }
+    return tables;
   }
 
   /**
@@ -1995,6 +2722,360 @@ export class CrossFileResolver {
     return undefined;
   }
 
+  // ---------------------------------------------------------------------------
+  // Go: calls resolved by Go's own scoping and static types
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Go: the target of a call.
+   *   - A call on a value (`s.next.Add(v)`, `t.Add(v)`) calls the method
+   *     of the value's static type: read from the method's receiver, a
+   *     parameter, a local's declaration, a package-level variable, and the
+   *     struct fields along the selector. An interface type calls the one
+   *     project type that implements it. When that type is not known, or is
+   *     not a project type declaring the method, the result is `null`: no
+   *     other method of the same name is the target.
+   *   - A plain call (`redirectTo(…)`) calls a function of the caller's own
+   *     package (directory); a package-qualified one (`nav.Back(…)`) a
+   *     function of the package the qualifier imports. `null` for a standard
+   *     library package.
+   * `undefined` leaves the call to the name-based search: a file with a dot
+   * import, or an import more than one project directory could be.
+   */
+  private resolveGoCall(call: CallInfo, fromFile: string): ResolvedCall | null | undefined {
+    const ir = this.fileIRs.get(fromFile);
+    if (!ir) return undefined;
+    const receiver = call.receiver?.trim();
+    const fn = this.goEnclosingFunction(ir, call.location.line);
+
+    if (!receiver) {
+      const found = this.goFunctionIn(dirOf(fromFile), call.method_name, fromFile);
+      if (found) return this.goResolved(call, fromFile, found, 'exact');
+      return ir.imports.some(i => i.alias === '.') ? undefined : null;
+    }
+
+    const path = /^[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*$/.test(receiver)
+      ? receiver.split('.').map(p => p.trim())
+      : undefined;
+    if (path && path.length === 1 && !this.goValueBound(fromFile, fn, path[0]!, call.location.line)) {
+      const dir = this.goImportDir(ir, path[0]!);
+      if (dir !== undefined) {
+        // A package-qualified call.
+        if (dir === null) return null;
+        if (dir === false) return undefined;
+        const found = this.goFunctionIn(dir, call.method_name);
+        return found ? this.goResolved(call, fromFile, found, 'exact') : null;
+      }
+    }
+    if (!path) return null;
+    const type = this.goValueType(fromFile, ir, fn, path, call.location.line, 0);
+    return type ? this.goMethodOf(type, call, fromFile) : null;
+  }
+
+  private goResolved(
+    call: CallInfo,
+    fromFile: string,
+    target: { file: string; type: TypeInfo },
+    resolution: 'exact' | 'polymorphic',
+  ): ResolvedCall {
+    const typeFqn = target.type.package ? `${target.type.package}.${target.type.name}` : target.type.name;
+    const targetMethod = `${typeFqn}.${call.method_name}`;
+    return {
+      call,
+      sourceFile: fromFile,
+      targetFile: target.file,
+      targetMethod,
+      targetClass: typeFqn,
+      resolution,
+      ...(resolution === 'polymorphic' ? { candidates: [targetMethod] } : {}),
+    };
+  }
+
+  /** The innermost function or method declared around `line`. */
+  private goEnclosingFunction(ir: CircleIR, line: number): MethodInfo | undefined {
+    let owner: MethodInfo | undefined;
+    for (const t of ir.types) {
+      for (const m of t.methods) {
+        if (line < m.start_line || line > m.end_line) continue;
+        if (!owner || m.end_line - m.start_line < owner.end_line - owner.start_line) owner = m;
+      }
+    }
+    return owner;
+  }
+
+  /** The Go files of the project in `dir` (`first` before the others). */
+  private goFilesIn(dir: string, first?: string): Array<{ file: string; ir: CircleIR }> {
+    if (!this.goFilesByDir) {
+      this.goFilesByDir = new Map();
+      for (const [file, ir] of this.fileIRs) {
+        if (ir.meta.language !== 'go') continue;
+        const list = this.goFilesByDir.get(dirOf(file));
+        if (list) list.push({ file, ir }); else this.goFilesByDir.set(dirOf(file), [{ file, ir }]);
+      }
+    }
+    const files = this.goFilesByDir.get(dir) ?? [];
+    const own = first === undefined ? -1 : files.findIndex(f => f.file === first);
+    return own <= 0 ? files : [files[own]!, ...files.filter((_, i) => i !== own)];
+  }
+
+  /** A package-level function `name` of the package in `dir`. */
+  private goFunctionIn(dir: string, name: string, first?: string): { file: string; type: TypeInfo; method: MethodInfo } | undefined {
+    for (const { file, ir } of this.goFilesIn(dir, first)) {
+      const type = ir.types.find(t => t.name === '<module>');
+      const method = type?.methods.find(m => m.name === name);
+      if (type && method) return { file, type, method };
+    }
+    return undefined;
+  }
+
+  /** The named types (structs, interfaces) the package in `dir` declares as `name`. */
+  private goTypesIn(dir: string, name: string): Array<{ file: string; type: TypeInfo }> {
+    const out: Array<{ file: string; type: TypeInfo }> = [];
+    for (const { file, ir } of this.goFilesIn(dir)) {
+      for (const type of ir.types) if (type.name === name) out.push({ file, type });
+    }
+    return out;
+  }
+
+  private goDirSet(): Iterable<string> {
+    this.goFilesIn('');
+    return this.goFilesByDir!.keys();
+  }
+
+  /**
+   * The project directory of the package a Go file imports as `qualifier`:
+   * the directory whose path shares the most trailing segments with the import
+   * path. `undefined` when `qualifier` is not an import of the file; `null`
+   * for a standard library package or one no project directory matches;
+   * `false` when several directories match equally.
+   */
+  private goImportDir(ir: CircleIR, qualifier: string): string | null | false | undefined {
+    const imp = ir.imports.find(i => (i.alias ?? i.imported_name) === qualifier && !!i.from_package);
+    if (!imp?.from_package) return undefined;
+    const want = imp.from_package.split('/');
+    if (!want[0]!.includes('.') && GO_STD_ROOTS.has(want[0]!)) return null;
+    let best: string | null = null;
+    let bestLen = 0;
+    let tie = false;
+    for (const dir of this.goDirSet()) {
+      const have = dir.split(/[\\/]/);
+      let k = 0;
+      while (k < want.length && k < have.length && want[want.length - 1 - k] === have[have.length - 1 - k]) k++;
+      if (k === 0) continue;
+      if (k > bestLen) { best = dir; bestLen = k; tie = false; } else if (k === bestLen) tie = true;
+    }
+    return tie ? false : best;
+  }
+
+  /** Is `name` a value in scope at `line`: the receiver, a parameter or a local of `fn`? */
+  private goValueBound(file: string, fn: MethodInfo | undefined, name: string, line: number): boolean {
+    return this.goBindingsOf(file, fn, name, line).length > 0;
+  }
+
+  /**
+   * The declarations of `name` in `fn` up to `line`: its receiver, a
+   * parameter, its locals. The call extractor writes a receiver that is the
+   * method's receiver or a parameter as that one's type name (`c.Redirect`
+   * on `c *gin.Context` reads `Context`, for the sink registry): a name that
+   * no declaration binds but a receiver or parameter type ends in stands for
+   * that receiver or parameter.
+   */
+  private goBindingsOf(file: string, fn: MethodInfo | undefined, name: string, line: number): GoBinding[] {
+    if (!fn) return [];
+    const out: GoBinding[] = [];
+    const lines = this.sourceLines?.get(file);
+    const recv = lines ? goMethodReceiver(lines[fn.start_line - 1] ?? '') : undefined;
+    if (recv?.name === name) out.push({ kind: 'type', text: recv.type });
+    for (const p of fn.parameters) {
+      if (p.name === name) out.push(p.type ? { kind: 'type', text: p.type } : { kind: 'unknown' });
+    }
+    if (lines) {
+      for (let l = fn.start_line + 1; l <= Math.min(line, fn.end_line); l++) {
+        out.push(...goDeclarationsOf(lines[l - 1] ?? '', name));
+      }
+    }
+    if (out.length === 0) {
+      const typed = [...(recv ? [recv.type] : []), ...fn.parameters.map(p => p.type ?? '')];
+      for (const t of typed) if (goNamedType(t)?.name === name) out.push({ kind: 'type', text: t });
+    }
+    return out;
+  }
+
+  /** A package-level variable `name` of the package in `dir`. */
+  private goPackageVar(dir: string, name: string): Array<{ file: string; binding: GoBinding }> {
+    let vars = this.goPackageVarsByDir.get(dir);
+    if (!vars) {
+      vars = new Map();
+      for (const { file } of this.goFilesIn(dir)) {
+        for (const [n, bindings] of goPackageVars(this.sourceLines?.get(file) ?? [])) {
+          const list = vars.get(n) ?? [];
+          for (const binding of bindings) list.push({ file, binding });
+          vars.set(n, list);
+        }
+      }
+      this.goPackageVarsByDir.set(dir, vars);
+    }
+    return vars.get(name) ?? [];
+  }
+
+  /**
+   * The static type of the value `path` names (`s`, `s.next`, `cfg.store.db`)
+   * at `line` of `fn`, as a type of a project package directory. Undefined
+   * when it cannot be read.
+   */
+  private goValueType(
+    file: string,
+    ir: CircleIR,
+    fn: MethodInfo | undefined,
+    path: readonly string[],
+    line: number,
+    depth: number,
+  ): { dir: string; name: string } | undefined {
+    if (depth > 3 || path.length === 0) return undefined;
+    const [head, ...rest] = path;
+    let type: { dir: string; name: string } | undefined;
+    const local = this.goBindingsOf(file, fn, head!, line);
+    if (local.length > 0) {
+      type = this.goUniqueType(local.map(binding => ({ file, binding })), fn, line, depth);
+    } else {
+      const dir = this.goImportDir(ir, head!);
+      if (dir === undefined) {
+        type = this.goUniqueType(this.goPackageVar(dirOf(file), head!), undefined, line, depth);
+      } else {
+        // `pkg.Var`: a package-level variable of an imported project package.
+        const name = rest.shift();
+        if (typeof dir !== 'string' || !name) return undefined;
+        type = this.goUniqueType(this.goPackageVar(dir, name), undefined, line, depth);
+      }
+    }
+    for (const field of rest) {
+      if (!type) return undefined;
+      type = this.goFieldType(type, field);
+    }
+    return type;
+  }
+
+  /** The one type all `bindings` give, or undefined when one is unknown or they differ. */
+  private goUniqueType(
+    bindings: ReadonlyArray<{ file: string; binding: GoBinding }>,
+    fn: MethodInfo | undefined,
+    line: number,
+    depth: number,
+  ): { dir: string; name: string } | undefined {
+    let found: { dir: string; name: string } | undefined;
+    if (bindings.length === 0) return undefined;
+    for (const { file, binding } of bindings) {
+      const t = this.goTypeOfBinding(file, binding, fn, line, depth);
+      if (!t || (found && (found.dir !== t.dir || found.name !== t.name))) return undefined;
+      found = t;
+    }
+    return found;
+  }
+
+  private goTypeOfBinding(
+    file: string,
+    binding: GoBinding,
+    fn: MethodInfo | undefined,
+    line: number,
+    depth: number,
+  ): { dir: string; name: string } | undefined {
+    const ir = this.fileIRs.get(file);
+    if (!ir) return undefined;
+    switch (binding.kind) {
+      case 'type':
+        return this.goTypeRef(file, ir, binding.text);
+      case 'value':
+        return this.goValueType(file, ir, fn, binding.path.split('.'), line, depth + 1);
+      case 'call': {
+        const dot = binding.callee.indexOf('.');
+        const qualifier = dot < 0 ? undefined : binding.callee.slice(0, dot);
+        const name = dot < 0 ? binding.callee : binding.callee.slice(dot + 1);
+        let dir = dirOf(file);
+        if (qualifier !== undefined) {
+          if (this.goBindingsOf(file, fn, qualifier, line).length > 0) return undefined; // a method's result
+          const imported = this.goImportDir(ir, qualifier);
+          if (typeof imported !== 'string') return undefined;
+          dir = imported;
+        }
+        const ctor = this.goFunctionIn(dir, name);
+        if (ctor) {
+          const result = goResultType(ctor.method.return_type, binding.index);
+          const ctorIR = this.fileIRs.get(ctor.file);
+          return result && ctorIR ? this.goTypeRef(ctor.file, ctorIR, result) : undefined;
+        }
+        // A conversion `T(x)` to a project type.
+        return binding.index === 0 && this.goTypesIn(dir, name).length > 0 ? { dir, name } : undefined;
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  /** The project package directory and name of the type `text` names in `file`. */
+  private goTypeRef(file: string, ir: CircleIR, text: string): { dir: string; name: string } | undefined {
+    const named = goNamedType(text);
+    if (!named) return undefined;
+    if (!named.qualifier) return { dir: dirOf(file), name: named.name };
+    const dir = this.goImportDir(ir, named.qualifier);
+    return typeof dir === 'string' ? { dir, name: named.name } : undefined;
+  }
+
+  /** The type of field `field` of the struct `type`. */
+  private goFieldType(type: { dir: string; name: string }, field: string): { dir: string; name: string } | undefined {
+    for (const decl of this.goTypesIn(type.dir, type.name)) {
+      const f = decl.type.fields.find(x => x.name === field);
+      const declIR = this.fileIRs.get(decl.file);
+      if (f && declIR) return f.type ? this.goTypeRef(decl.file, declIR, f.type) : undefined;
+    }
+    return undefined;
+  }
+
+  /**
+   * The method `call` names on the project type `type`: declared on it, or,
+   * for an interface, on the one project type (outside test files) whose
+   * methods cover the interface's. `null` when there is none or several.
+   */
+  private goMethodOf(type: { dir: string; name: string }, call: CallInfo, fromFile: string): ResolvedCall | null {
+    const decls = this.goTypesIn(type.dir, type.name);
+    const iface = decls.find(d => d.type.kind === 'interface');
+    if (!iface) {
+      const owner = decls.find(d => d.type.methods.some(m => m.name === call.method_name));
+      return owner ? this.goResolved(call, fromFile, owner, 'exact') : null;
+    }
+    const lines = this.sourceLines?.get(iface.file);
+    if (!lines) return null;
+    const listed = goInterfaceMethods(lines, iface.type.start_line, iface.type.end_line).methods;
+    const required = new Set([...listed, call.method_name]);
+    if (!this.goStructs) {
+      this.goStructs = [];
+      for (const [file, ir] of this.fileIRs) {
+        if (ir.meta.language !== 'go' || /_test\.go$/.test(file)) continue;
+        for (const t of ir.types) if (t.kind === 'class' && t.name !== '<module>') this.goStructs.push({ file, type: t });
+      }
+    }
+    const impls = this.goStructs.filter(({ type: t }) => {
+      const names = new Set(t.methods.map(m => m.name));
+      return [...required].every(n => names.has(n));
+    });
+    return impls.length === 1 ? this.goResolved(call, fromFile, impls[0]!, 'polymorphic') : null;
+  }
+
+  /**
+   * The method `fqn` (`pkg.Type.method`) names in `ir`: the method of that
+   * type. Go: only that type's (a method of another type, or a package
+   * function, is a different target). Other languages fall back to the first
+   * method of that name, as the FQN may not spell the type as the IR does.
+   */
+  private methodByFqn(ir: CircleIR, fqn: string): MethodInfo | undefined {
+    const parts = fqn.split('.');
+    const name = parts.pop() ?? fqn;
+    const owner = parts.pop();
+    const typed = owner === undefined ? undefined
+      : ir.types.find(t => t.name === owner && t.methods.some(m => m.name === name));
+    if (typed || ir.meta.language === 'go') return typed?.methods.find(m => m.name === name);
+    return ir.types.flatMap(t => t.methods).find(m => m.name === name);
+  }
+
   /**
    * Go: the methods a value passed into `methodFqn` (at `positions`) ends in.
    * The callee itself when it holds a sink; otherwise the callees of the pure
@@ -2013,8 +3094,9 @@ export class CrossFileResolver {
   ): Array<{ file: string; method: string; positions: number[] }> {
     const ir = this.fileIRs.get(file);
     if (!ir) return [];
-    const shortName = methodFqn.split('.').pop() ?? methodFqn;
-    const method = ir.types.flatMap(t => t.methods).find(m => m.name === shortName);
+    // The method of the type the FQN names (`pkg.Shell.Add`), not the first
+    // method of that name in the file (`Notes.Add`).
+    const method = this.methodByFqn(ir, methodFqn);
     if (!method) return [];
     const idx = this.getFileIndex(ir);
     if ((idx.sinksByMethod.get(method) ?? []).length > 0) return [{ file, method: methodFqn, positions }];
@@ -2027,9 +3109,12 @@ export class CrossFileResolver {
     for (const call of names.length > 0 ? idx.callsByMethod.get(method) ?? [] : []) {
       const carried = call.arguments.flatMap((a, i) => names.includes((a.expression ?? '').trim()) ? [i] : []);
       if (carried.length === 0) continue;
+      // A method call resolves by its receiver's static type, a plain or
+      // package-qualified call to that package's function (`resolveGoCall`).
+      // A name-only match, left when the package is ambiguous, counts inside
+      // the caller's own package (directory).
       const r = this.resolveCall(call, file);
-      // A name-only match counts inside the caller's own package (directory).
-      if (!r || (r.resolution !== 'exact' && dirOf(r.targetFile) !== dirOf(file))) continue;
+      if (!r || (r.resolution === 'inferred' && dirOf(r.targetFile) !== dirOf(file))) continue;
       out.push(...this.goChainTerminals(r.targetFile, r.targetMethod, carried, depth + 1, visited));
     }
     visited.delete(key);
@@ -2144,7 +3229,7 @@ export class CrossFileResolver {
             if (callee.taintedParams.length === 0 || callee.sanitizes) continue;
 
             for (let argIdx = 0; argIdx < call.arguments.length; argIdx++) {
-              if (!callee.taintedParams.includes(argIdx)) continue;
+              if (!callee.taintedParams.includes(this.boundParamIndex(callerIR, call, argIdx, methodIndex, resolved))) continue;
 
               const arg = call.arguments[argIdx];
               const matched = this.matchTaintedArg(arg, tainted,
@@ -2178,7 +3263,7 @@ export class CrossFileResolver {
 
                 const hops: InterproceduralTaintPath['hops'] = [
                   ...matched.origin.hopChain,
-                  { file: callerFile, line: call.location.line, method: method.name, kind: 'sink_call' },
+                  { file: callerFile, line: call.location.line, method: method.name, kind: 'sink_call', callee: call.method_name, column: call.location.column },
                   { file: callee.file, line: sink.line, method: resolved.targetMethod, kind: 'sink' },
                 ];
 
@@ -2481,7 +3566,7 @@ export class CrossFileResolver {
             if (!callee || callee.sanitizes || callee.taintedParams.length === 0) continue;
 
             for (let argIdx = 0; argIdx < call.arguments.length; argIdx++) {
-              if (!callee.taintedParams.includes(argIdx)) continue;
+              if (!callee.taintedParams.includes(this.boundParamIndex(callerIR, call, argIdx, methodIndex, resolved))) continue;
               const matched = this.matchTaintedArg(call.arguments[argIdx], tainted);
               if (!matched) continue;
               const calleeNode = this.calleeNodeOf(methodIndex, resolved);
@@ -2494,7 +3579,7 @@ export class CrossFileResolver {
                 seen.add(key);
                 const hops: InterproceduralTaintPath['hops'] = [
                   ...matched.origin.hopChain,
-                  { file: callerFile, line: call.location.line, method: method.name, kind: 'sink_call' },
+                  { file: callerFile, line: call.location.line, method: method.name, kind: 'sink_call', callee: call.method_name, column: call.location.column },
                   { file: callee.file, line: sink.line, method: resolved.targetMethod, kind: 'sink' },
                 ];
                 const decay = Math.max(0.3, Math.pow(0.85, Math.max(hops.length - 1, 0)));
@@ -2655,7 +3740,7 @@ export class CrossFileResolver {
             if (!calleeNode) continue;
 
             for (let argIdx = 0; argIdx < call.arguments.length; argIdx++) {
-              if (!callee.taintedParams.includes(argIdx)) continue;
+              if (!callee.taintedParams.includes(this.boundParamIndex(callerIR, call, argIdx, methodIndex, resolved))) continue;
               const matched = this.matchTaintedArg(call.arguments[argIdx], tainted);
               if (!matched) continue;
               if (this.taintClobbered(callerIR, call.location.line, matched.var, matched.origin.defIds)) {
@@ -3107,11 +4192,31 @@ export class CrossFileResolver {
     const m = /^@[\w$.]+ ([A-Za-z_$][\w$]*) in ([A-Za-z_$][\w$]*)$/.exec(source.location ?? '');
     if (!m) return undefined;
     const [, param, methodName] = m;
-    const declared = ir.types.some(t => t.methods.some(method =>
-      method.name === methodName
-      && source.line >= method.start_line && source.line <= method.end_line
-      && method.parameters.some(p => p.name === param)));
-    return declared ? param : undefined;
+    let declared: ParameterInfo | undefined;
+    for (const t of ir.types) {
+      for (const method of t.methods) {
+        if (method.name !== methodName || source.line < method.start_line || source.line > method.end_line) continue;
+        declared ??= method.parameters.find(p => p.name === param);
+      }
+    }
+    if (!declared) return undefined;
+    // Java: the framework converts the request value to the declared type
+    // first. A number, boolean, UUID, date or enum carries no text onward,
+    // as in the single-file analysis of the handler.
+    if (ir.meta.language === 'java' && (isJavaNonTextParamType(declared.type) || this.isJavaProjectEnum(declared.type))) {
+      return undefined;
+    }
+    return param;
+  }
+
+  /** Is `typeText` (simple or qualified) the name of an enum a project Java file declares? */
+  private isJavaProjectEnum(typeText: string | null | undefined): boolean {
+    const name = (typeText ?? '').trim().replace(/^(?:[\w]+\.)+/, '');
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
+    for (const ir of this.fileIRs.values()) {
+      if (ir.meta.language === 'java' && ir.types.some(t => t.kind === 'enum' && t.name === name)) return true;
+    }
+    return false;
   }
 
   /**
@@ -3138,6 +4243,26 @@ export class CrossFileResolver {
    * are still followed.
    */
   private collectTaintReachable(
+    ir: CircleIR,
+    sourceVar: string,
+    sourceLine: number,
+    filePath: string,
+  ): { names: Set<string>; defIds: Set<number> } {
+    // The walks call this once per source and caller; the result depends only
+    // on the file, the variable and the line. Callers may add to the sets, so
+    // each gets its own copy.
+    let byKey = this.taintReachableByFile.get(filePath);
+    if (!byKey) { byKey = new Map(); this.taintReachableByFile.set(filePath, byKey); }
+    const key = `${sourceVar}@${sourceLine}`;
+    let found = byKey.get(key);
+    if (!found) {
+      found = this.computeTaintReachable(ir, sourceVar, sourceLine, filePath);
+      byKey.set(key, found);
+    }
+    return { names: new Set(found.names), defIds: new Set(found.defIds) };
+  }
+
+  private computeTaintReachable(
     ir: CircleIR,
     sourceVar: string,
     sourceLine: number,
@@ -3184,12 +4309,16 @@ export class CrossFileResolver {
     const lineByDefId = new Map<number, number>();
     for (const d of ir.dfg.defs) lineByDefId.set(d.id, d.line);
 
-    const crossFileCallLines = new Set<number>();
-    for (const call of ir.calls) {
-      const resolved = this.resolveCall(call, filePath);
-      if (resolved && resolved.targetFile !== filePath) {
-        crossFileCallLines.add(call.location.line);
+    let crossFileCallLines = this.crossFileCallLinesByFile.get(filePath);
+    if (!crossFileCallLines) {
+      crossFileCallLines = new Set<number>();
+      for (const call of ir.calls) {
+        const resolved = this.resolveCall(call, filePath);
+        if (resolved && resolved.targetFile !== filePath) {
+          crossFileCallLines.add(call.location.line);
+        }
       }
+      this.crossFileCallLinesByFile.set(filePath, crossFileCallLines);
     }
 
     const frontier = [...seedDefIds];
@@ -3246,11 +4375,60 @@ export class CrossFileResolver {
     taintDefIds: Set<number> | undefined,
   ): boolean {
     if (!taintDefIds || taintDefIds.size === 0) return false;
+    if (ir.meta.language === 'go') return this.goTaintClobbered(ir, callLine, varName, taintDefIds);
     const use = ir.dfg.uses.find(
       u => u.line === callLine && u.variable === varName && u.def_id !== null,
     );
     if (!use || use.def_id === null) return false;
     return !taintDefIds.has(use.def_id);
+  }
+
+  /**
+   * Go half of `taintClobbered`. The Go DFG joins the arms of an `if`, so a use
+   * can have several reaching defs. Clobbered when none of them carries the
+   * taint, or when one that does not was made in an `if` arm, as the literal
+   * fallback of an allowlist check is. The exception is a literal that only
+   * replaces a default value (`if v == "" { v = "/home" }`): the tainted value
+   * passes that `if` unchanged.
+   */
+  private goTaintClobbered(
+    ir: CircleIR,
+    callLine: number,
+    varName: string,
+    taintDefIds: Set<number>,
+  ): boolean {
+    const reaching = new Set<number>();
+    for (const u of ir.dfg.uses) {
+      if (u.line === callLine && u.variable === varName && u.def_id !== null) reaching.add(u.def_id);
+    }
+    if (reaching.size === 0) return false;
+    const taintedLines: number[] = [];
+    const clean: number[] = [];
+    const lineOf = new Map<number, number>();
+    for (const d of ir.dfg.defs) lineOf.set(d.id, d.line);
+    for (const id of reaching) {
+      if (taintDefIds.has(id)) taintedLines.push(lineOf.get(id) ?? 0);
+      else clean.push(id);
+    }
+    if (taintedLines.length === 0) return true;
+    if (clean.length === 0) return false;
+    const lines = this.linesOfIR(ir);
+    if (!lines) return true;
+    const from = Math.min(...taintedLines);
+    return clean.some(id => {
+      const line = lineOf.get(id);
+      return line === undefined || !defaultValueBranchKeepsTaint(lines, line - 1, varName, from, callLine, 'go');
+    });
+  }
+
+  /** Source lines of the file `ir` was built from, when known. */
+  private linesOfIR(ir: CircleIR): string[] | undefined {
+    const direct = this.sourceLines?.get(ir.meta.file);
+    if (direct) return direct;
+    for (const [file, other] of this.fileIRs) {
+      if (other === ir) return this.sourceLines?.get(file);
+    }
+    return undefined;
   }
 
   /**
@@ -3293,7 +4471,7 @@ export class CrossFileResolver {
   ): boolean {
     const v = src.variable;
     if (!v || !/^[A-Za-z_$][\w$]*$/.test(v)) return false;
-    const decl = new RegExp(`^\\s*(?:final\\s+)?[\\w<>\\[\\].]+\\s+${v}\\s*=[^;]*;\\s*$`);
+    const decl = new RegExp(`^\\s*(?:final\\s+)?[\\w<>\\[\\].]+\\s+${escapeRegExp(v)}\\s*=[^;]*;\\s*$`);
     if (!decl.test(stripJavaLiterals(lines[src.line - 1] ?? ''))) return false;
     const mention = new RegExp(`(?<![\\w$.])${v.replace(/\$/g, '\\$')}(?![\\w$])`);
     for (let l = src.line + 1; l <= method.end_line; l++) {
@@ -3425,6 +4603,19 @@ export class CrossFileResolver {
     this.fieldTaintInfo.clear();
     this.resolvedCalls.clear();
     this.jsDefaultExportNames.clear();
+    this.pythonSinkReach.clear();
+    this.pythonFilesByModuleName = undefined;
+    this.clearReachabilityCaches();
+  }
+
+  private clearReachabilityCaches(): void {
+    this.crossFileCallLinesByFile.clear();
+    this.taintReachableByFile.clear();
+    this.constTablesByFile.clear();
+    this.goFilesByDir = undefined;
+    this.goStructs = undefined;
+    this.goPackageVarsByDir.clear();
+    this.unresolvedCalls.clear();
   }
 
   /** Expose field-taint summary (for tests + diagnostics). */
@@ -3512,6 +4703,47 @@ function isJdkClassReceiver(receiver: string, language: string | undefined): boo
 // A JS literal: quoted string, a template literal without `${…}`, number, boolean, null, undefined.
 const JS_LITERAL = '(?:\'(?:[^\'\\\\]|\\\\.)*\'|"(?:[^"\\\\]|\\\\.)*"|`[^`$\\\\]*`|-?\\d+(?:\\.\\d+)?|true|false|null|undefined)';
 const LITERAL_RHS = new RegExp(`^(?:${JS_LITERAL}|[^?;]+\\?\\s*${JS_LITERAL}\\s*:\\s*${JS_LITERAL})$`);
+
+/**
+ * JS/TS: on the line of `variable`'s assignment, does a sanitizer of
+ * `sinkType` recorded on that line (`path.basename(…)`) enclose every
+ * mention of the `carried` names in the right-hand side? Then the assigned
+ * value is the sanitizer's result, not the carried value.
+ */
+function sanitizedAssignment(
+  ir: CircleIR,
+  lineText: string,
+  line: number,
+  variable: string,
+  carried: ReadonlySet<string>,
+  sinkType: string,
+): boolean {
+  const sans = (ir.taint.sanitizers ?? []).filter(s => s.line === line && s.sanitizes.includes(sinkType as SinkType));
+  if (sans.length === 0) return false;
+  const eq = new RegExp(`(?<![\\w$.])${escapeRegExp(variable)}\\s*(?::[^=]+)?=(?![=>])`).exec(lineText);
+  if (!eq) return false;
+  let rhs = lineText.slice(eq.index + eq[0].length);
+  let masked = false;
+  for (const san of sans) {
+    const callee = san.method.replace(/\(\)$/, '');
+    if (!/^[A-Za-z_$][\w$.]*$/.test(callee)) continue;
+    const re = new RegExp(`(?<![\\w$.])${escapeRegExp(callee)}\\s*\\(`, 'g');
+    for (let m = re.exec(rhs); m; m = re.exec(rhs)) {
+      const open = m.index + m[0].length - 1;
+      let depth = 0;
+      let close = -1;
+      for (let i = open; i < rhs.length; i++) {
+        if (rhs[i] === '(') depth++;
+        else if (rhs[i] === ')' && --depth === 0) { close = i; break; }
+      }
+      if (close < 0) break;
+      rhs = rhs.slice(0, open + 1) + ' '.repeat(close - open - 1) + rhs.slice(close);
+      masked = true;
+    }
+  }
+  if (!masked) return false;
+  return ![...carried].some(n => new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`).test(rhs));
+}
 
 /**
  * True when the line assigns `variable` a literal-only value: a literal, or a

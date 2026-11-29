@@ -182,6 +182,54 @@ describe('prototype-pollution: recursive merge of request input on the server', 
     expect(detectPrototypePollution(code).map((h) => [h.line, h.sourceLine])).toEqual([[2, 2], [3, 3]]);
   });
 
+  const MERGE = 'function merge(t, s) { for (const k in s) { if (typeof s[k] === "object") t[k] = merge(t[k] || {}, s[k]); else t[k] = s[k]; } return t; }';
+
+  it('route parameters are not merge input: their keys are the route\'s own names', () => {
+    const code = [
+      MERGE,
+      'router.get("/a/:section/:key", (req, res) => { res.json(merge({}, req.params)); });',
+      'router.get("/b/:id", (req, res) => { const p = req.params; res.json(merge({}, p)); });',
+    ].join('\n');
+    expect(detectPrototypePollution(code).map((h) => [h.line, h.inputLine])).toEqual([[1, undefined]]);
+  });
+
+  it('route parameters as written keys still count: `obj[req.params.a][req.params.b] = v`', () => {
+    const code = 'router.put("/:a/:b", (req, res) => { store[req.params.a][req.params.b] = req.body.v; res.end(); });';
+    expect(detectPrototypePollution(code)).toMatchObject([{ line: 1, shape: 'request-keys', input: 'request' }]);
+  });
+
+  it('the parsed query string merged is speculative; parsed from JSON, or mixed with the body, it is not', async () => {
+    const code = [
+      MERGE,
+      'router.get("/q", (req, res) => { res.json(merge({}, req.query)); });',
+      'router.get("/j", (req, res) => { res.json(merge({}, JSON.parse(req.query.data))); });',
+      'router.post("/m", (req, res) => { res.json(merge({}, { ...req.params, ...req.body })); });',
+    ].join('\n');
+    expect(detectPrototypePollution(code).map((h) => [h.line, h.speculative === true])).toEqual([[2, true], [3, false], [4, false]]);
+    const shown = pp(await analyze(code, 'q.js', 'javascript'));
+    expect(shown.map((f) => f.line)).toEqual([3, 4]);
+    const all = pp(await analyze(code, 'q.js', 'javascript', { includeSpeculative: true }));
+    expect(all.map((f) => [f.line, f.confidence])).toEqual([[2, 'medium'], [3, undefined], [4, undefined]]);
+    expect(all[0].message).toContain('query parsers');
+    expect(all[0].source).toEqual({ file: 'q.js', line: 2 });
+  });
+
+  it('the textbook merge with a plain-object test, handed a parsed body, is reported at the call', () => {
+    const code = [
+      'function merge(target, src) {',
+      '  for (const k in src) {',
+      '    if (src[k] && typeof src[k] === "object" && src[k].constructor === Object) {',
+      '      if (!target[k]) target[k] = {};',
+      '      merge(target[k], src[k]);',
+      '    } else target[k] = src[k];',
+      '  }',
+      '  return target;',
+      '}',
+      'app.post("/p", (req, res) => { res.json(merge({}, JSON.parse(req.body.prefs))); });',
+    ].join('\n');
+    expect(detectPrototypePollution(code)).toMatchObject([{ line: 10, inputLine: 10, writeLine: 4, input: 'request' }]);
+  });
+
   it('the merged object is the target, not the source: not handed input', () => {
     const code = [
       'function merge(t, s) { for (const k in s) { if (typeof s[k] === "object") t[k] = merge(t[k] || {}, s[k]); else t[k] = s[k]; } return t; }',

@@ -19,6 +19,8 @@ import {
   type AnalyzerOptions as CircleAnalyzerOptions,
   type CircleIR,
   javaProjectOpensResponseStream,
+  jsOrmEvidence,
+  pythonProjectOwnedModels,
   TOOL_ARGUMENTS_TAG,
   parseNpmDependencies, parseNpmLockDependencies,
   parsePnpmLockDependencies, parseYarnLockDependencies, pnpmLockImporters,
@@ -442,6 +444,12 @@ interface ScanOptions {
    * stderr and exit before running analysis. Added in 3.106.0.
    */
   projectProfileExplain?: boolean;
+  /**
+   * `--include-speculative`: circle-ir `AnalyzerOptions.includeSpeculative`.
+   * Also reports the speculative rules' findings (`confidence: 'medium'` /
+   * `'low'` pass findings, flows tagged `speculative` such as Flask IDOR).
+   */
+  includeSpeculative?: boolean;
 }
 
 interface MetricsOptions {
@@ -824,6 +832,8 @@ export async function collectResourceFiles(
 interface AnalyzeOptions {
   passOptions?: PassOptions;
   disabledPasses?: string[];
+  /** `--include-speculative`, circle-ir `includeSpeculative`. */
+  includeSpeculative?: boolean;
   /** Per-file analysis time limit (ms), circle-ir `fileTimeoutMs` (#1007). 0/absent = off. */
   fileTimeoutMs?: number;
   /** S3: the hard bound behind `fileTimeoutMs`; its hooks go to circle-ir `onFileStart` / `onFileEnd`. */
@@ -890,6 +900,7 @@ async function scanFile(filePath: string, language: string, analyzeOpts?: Analyz
     const result = await analyze(code, filePath, language as SupportedLanguage, {
       passOptions: analyzeOpts?.passOptions,
       disabledPasses: analyzeOpts?.disabledPasses,
+      ...(analyzeOpts?.includeSpeculative ? { includeSpeculative: true } : {}),
       ...(analyzeOpts?.projectProfile !== undefined ? { projectProfile: analyzeOpts.projectProfile } : {}),
       ...(analyzeOpts?.fileTimeoutMs ? { fileTimeoutMs: analyzeOpts.fileTimeoutMs } : {}),
       ...(analyzeOpts?.watchdog ? { onFileStart: analyzeOpts.watchdog.onFileStart, onFileEnd: analyzeOpts.watchdog.onFileEnd } : {}),
@@ -1121,6 +1132,13 @@ async function scanProject(
     // another file. `analyzeProject` decides this for its own per-file loop;
     // the worker pool below analyses each file without it, so pass it here.
     ...(javaProjectOpensResponseStream(filesWithCode) ? { javaOpensResponseStream: true } : {}),
+    // The same for what a JS/TS module defines as an ORM model or repository.
+    jsOrmEvidence: jsOrmEvidence(filesWithCode),
+    // The speculative Flask IDOR rule needs the models the project gives an
+    // owner, usually declared in another module; worked out here for the same reason.
+    ...(analyzeOpts?.includeSpeculative
+      ? { includeSpeculative: true, pythonOwnedModels: pythonProjectOwnedModels(filesWithCode) }
+      : {}),
   };
   // #1324: with more than one thread, the per-file phase runs on a worker pool.
   // At one thread this is the in-process loop, unchanged.
@@ -1536,6 +1554,7 @@ async function runScan(targetPath: string, options: ScanOptions): Promise<void> 
     const analyzeOpts: AnalyzeOptions = {
       passOptions,
       disabledPasses,
+      ...(options.includeSpeculative ? { includeSpeculative: true } : {}),
       ...(options.fileTimeoutMs ? { fileTimeoutMs: options.fileTimeoutMs } : {}),
       ...(resolvedProfiles
         ? { projectProfile: resolvedProfiles }
@@ -2716,6 +2735,7 @@ async function main(): Promise<void> {
       projectProfile: parseProjectProfileArg(options['project-profile']),
       noProjectProfile: options['no-project-profile'] === true,
       projectProfileExplain: options['project-profile-explain'] === true,
+      includeSpeculative: options['include-speculative'] === true,
     };
 
     await runScan(targetPath, scanOptions);

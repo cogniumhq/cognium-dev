@@ -19,7 +19,10 @@
  *
  * The probe keeps the script's line numbers. Template expressions are
  * appended after the script's last line (one per line), and Options API
- * member values are wrapped where they stand, without adding a line.
+ * member values are wrapped where they stand, without adding a line. The
+ * returned values of a `<script setup>` `computed()` getter are wrapped the
+ * same way, so a value the getter builds from `location.href` (split, indexed,
+ * parsed with `URLSearchParams`) is reported from the line that reads it.
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
@@ -70,6 +73,12 @@ export interface VueTemplateProbe {
   sinkLines: Map<number, VueHtmlBinding>;
   /** Number of lines of the original script; later probe lines are appended. */
   scriptLineCount: number;
+  /**
+   * Lines of the `computed(` calls whose getter values are wrapped. A source
+   * matched there stands for a read inside the getter, which the wrapped
+   * value already reports from its own line.
+   */
+  getterDeclLines: Set<number>;
 }
 
 /**
@@ -205,6 +214,113 @@ function optionsApiMembers(root: SyntaxNode, code: string): Map<string, Wrap[]> 
   return members;
 }
 
+/**
+ * The top-level `computed()` bindings of a script block (`<script setup>`):
+ * `const name = computed(() => …)`, `computed(function () { … })` and
+ * `computed({ get() { … } })`. Each returned expression of the getter is a
+ * member value, so the value is decided inside the getter, where its source is
+ * read, and not at the `computed(` line. A returned value built from literals
+ * alone (`ok ? '<b>yes</b>' : 'UNKNOWN'`) carries no input and is not wrapped.
+ *
+ * @returns the line of each binding's `computed(` call, by binding name
+ */
+function setupComputedMembers(root: SyntaxNode, code: string, members: Map<string, Wrap[]>): Map<string, number> {
+  const decls = new Map<string, number>();
+  for (let i = 0; i < root.childCount; i++) {
+    let stmt = root.child(i);
+    if (stmt?.type === 'export_statement') stmt = stmt.childForFieldName('declaration');
+    if (!stmt || (stmt.type !== 'lexical_declaration' && stmt.type !== 'variable_declaration')) continue;
+    for (let j = 0; j < stmt.namedChildCount; j++) {
+      const decl = stmt.namedChild(j);
+      if (decl?.type !== 'variable_declarator') continue;
+      const name = decl.childForFieldName('name');
+      const value = decl.childForFieldName('value');
+      if (name?.type !== 'identifier' || value?.type !== 'call_expression') continue;
+      const callee = value.childForFieldName('function')?.text.replace(/\s+/g, '') ?? '';
+      if (callee !== 'computed' && !/^[A-Za-z_$][\w$]*\.computed$/.test(callee)) continue;
+      const getter = value.childForFieldName('arguments')?.namedChild(0);
+      if (!getter) continue;
+      // `computed({ get() { … }, set(v) { … } })` reads through its getter.
+      const fn = getter.type === 'object' ? objectMembers(getter).find(([k]) => k === 'get')?.[1] : getter;
+      if (!fn) continue;
+      const returns = fn.type === 'pair' || fn.type === 'method_definition' ? functionReturns(fn) : functionReturnsOf(fn);
+      if (returns.length === 0) continue;
+      const declLine = value.startPosition.row + 1;
+      decls.set(name.text, declLine);
+      for (const ret of returns) {
+        if (literalValued(ret) || code.slice(ret.startIndex, ret.endIndex) !== ret.text) continue;
+        const list = members.get(name.text) ?? [];
+        list.push({ start: ret.startIndex, end: ret.endIndex, line: ret.startPosition.row + 1 });
+        members.set(name.text, list);
+      }
+    }
+  }
+  return decls;
+}
+
+/**
+ * True when the expression's value is made of literals only: a string without
+ * substitutions, a number, `true` / `false` / `null`, or a conditional or
+ * concatenation of such values (the condition picks a literal; it is not part
+ * of the value).
+ */
+function literalValued(node: SyntaxNode): boolean {
+  switch (node.type) {
+    case 'string':
+    case 'number':
+    case 'true':
+    case 'false':
+    case 'null':
+      return true;
+    case 'template_string':
+      return !node.namedChildren.some((c) => c?.type === 'template_substitution');
+    case 'parenthesized_expression':
+      return node.namedChildCount === 1 && literalValued(node.namedChild(0)!);
+    case 'ternary_expression': {
+      const a = node.childForFieldName('consequence');
+      const b = node.childForFieldName('alternative');
+      return !!a && !!b && literalValued(a) && literalValued(b);
+    }
+    case 'binary_expression': {
+      if (node.childForFieldName('operator')?.text !== '+') return false;
+      const l = node.childForFieldName('left');
+      const r = node.childForFieldName('right');
+      return !!l && !!r && literalValued(l) && literalValued(r);
+    }
+    default:
+      return false;
+  }
+}
+
+/** The returned expressions of a function or arrow function node. */
+function functionReturnsOf(fn: SyntaxNode): SyntaxNode[] {
+  if (!['function_expression', 'function', 'arrow_function'].includes(fn.type)) return [];
+  const body = fn.childForFieldName('body');
+  if (!body) return [];
+  if (body.type !== 'statement_block') return [body];
+  return returnsIn(body);
+}
+
+/** `return` arguments in a function body, not counting nested functions. */
+function returnsIn(body: SyntaxNode): SyntaxNode[] {
+  const out: SyntaxNode[] = [];
+  const stack: SyntaxNode[] = [body];
+  while (stack.length > 0) {
+    const n = stack.pop()!;
+    if (n !== body && /function|arrow_function|method_definition|class/.test(n.type)) continue;
+    if (n.type === 'return_statement') {
+      const arg = n.namedChild(0);
+      if (arg) out.push(arg);
+      continue;
+    }
+    for (let i = n.childCount - 1; i >= 0; i--) {
+      const c = n.child(i);
+      if (c) stack.push(c);
+    }
+  }
+  return out;
+}
+
 /** `key → member node` for the pairs, methods and shorthand keys of an object literal. */
 function objectMembers(obj: SyntaxNode): Array<[string, SyntaxNode]> {
   const out: Array<[string, SyntaxNode]> = [];
@@ -249,23 +365,7 @@ function functionReturns(member: SyntaxNode): SyntaxNode[] {
   const body = fn.childForFieldName('body');
   if (!body) return [];
   if (body.type !== 'statement_block') return [body];
-
-  const out: SyntaxNode[] = [];
-  const stack: SyntaxNode[] = [body];
-  while (stack.length > 0) {
-    const n = stack.pop()!;
-    if (n !== body && /function|arrow_function|method_definition|class/.test(n.type)) continue;
-    if (n.type === 'return_statement') {
-      const arg = n.namedChild(0);
-      if (arg) out.push(arg);
-      continue;
-    }
-    for (let i = n.childCount - 1; i >= 0; i--) {
-      const c = n.child(i);
-      if (c) stack.push(c);
-    }
-  }
-  return out;
+  return returnsIn(body);
 }
 
 /**
@@ -286,18 +386,25 @@ export function buildVueTemplateProbes(
   if (bindings.length === 0) return [];
   const scriptLineCount = code.split('\n').length;
   const members = scriptRoot ? optionsApiMembers(scriptRoot, code) : new Map<string, Wrap[]>();
+  const computedDecls = scriptRoot ? setupComputedMembers(scriptRoot, code, members) : new Map<string, number>();
 
-  const groups: Array<{ bindings: VueHtmlBinding[]; wraps: Map<number, { wrap: Wrap; binding: VueHtmlBinding }> }> = [];
+  const groups: Array<{
+    bindings: VueHtmlBinding[];
+    wraps: Map<number, { wrap: Wrap; binding: VueHtmlBinding }>;
+    getterDeclLines: Set<number>;
+  }> = [];
   for (const binding of bindings) {
     const root = memberRoot(binding.expression);
     const wraps = root ? members.get(root) ?? [] : [];
     let group = groups.find((g) => wraps.every((w) => !g.wraps.has(w.line)));
     if (!group) {
-      group = { bindings: [], wraps: new Map() };
+      group = { bindings: [], wraps: new Map(), getterDeclLines: new Set() };
       groups.push(group);
     }
     group.bindings.push(binding);
     for (const w of wraps) group.wraps.set(w.line, { wrap: w, binding });
+    const declLine = root ? computedDecls.get(root) : undefined;
+    if (declLine !== undefined) group.getterDeclLines.add(declLine);
   }
 
   return groups.map((g) => {
@@ -318,7 +425,7 @@ export function buildVueTemplateProbes(
       const oneLine = b.expression.split('\n').map((part) => part.trim()).join(' ');
       return `;${VUE_PROBE_SINK}.innerHTML = (${oneLine});`;
     });
-    return { code: `${body}\n${appended.join('\n')}`, sinkLines, scriptLineCount };
+    return { code: `${body}\n${appended.join('\n')}`, sinkLines, scriptLineCount, getterDeclLines: g.getterDeclLines };
   });
 }
 
@@ -345,15 +452,27 @@ export function mapVueProbeFlows(
   const toFileLine = (line: number, binding: VueHtmlBinding): number =>
     line > probe.scriptLineCount ? binding.line : line + shift;
 
+  const templateFlows = (probeIr.taint.flows ?? []).filter((flow) =>
+    flow.sink_type === 'xss' &&
+    probe.sinkLines.has(flow.sink_line) &&
+    probeSinkLines.has(flow.sink_line) &&
+    !own.has(`${flow.source_line}:${flow.sink_line}:${flow.sink_type}`));
+  // A `computed()` binding's value is decided at its getter's wrapped return
+  // values. A source matched at the `computed(` line stands for a read inside
+  // the getter: it is not followed to the template reference of the binding,
+  // and a binding reached from a read in the getter is reported from that read.
+  const fromGetterDecl = (f: TaintFlowInfo): boolean => probe.getterDeclLines.has(f.source_line);
+  const readInGetter = new Set(
+    templateFlows.filter((f) => !fromGetterDecl(f)).map((f) => probe.sinkLines.get(f.sink_line)),
+  );
+
   const flows: TaintFlowInfo[] = [];
   const sinks = new Map<number, TaintSink>();
   const sources = new Map<string, TaintSource>();
   const seen = new Set<string>();
-  for (const flow of probeIr.taint.flows ?? []) {
-    if (flow.sink_type !== 'xss') continue;
-    const binding = probe.sinkLines.get(flow.sink_line);
-    if (!binding || !probeSinkLines.has(flow.sink_line)) continue;
-    if (own.has(`${flow.source_line}:${flow.sink_line}:${flow.sink_type}`)) continue;
+  for (const flow of templateFlows) {
+    const binding = probe.sinkLines.get(flow.sink_line)!;
+    if (fromGetterDecl(flow) && (flow.sink_line > probe.scriptLineCount || readInGetter.has(binding))) continue;
     const sourceLine = toFileLine(flow.source_line, binding);
     const key = `${sourceLine}:${binding.line}`;
     if (seen.has(key)) continue;

@@ -289,6 +289,15 @@ export const RULE_DEFINITIONS: Record<SinkType, RuleInfo> = {
     severityLevel: 'high',
     cwe: 'CWE-915',
   },
+  idor: {
+    name: 'Insecure Direct Object Reference',
+    shortDescription: 'A record named by a URL parameter is changed without an ownership check',
+    fullDescription: 'A route takes a record id from its path, loads the record by that id alone and deletes or changes it, and nothing in the route checks that the signed-in user owns the record or may act on it: no owner comparison, no role or permission decorator, no 403 path. Any authenticated user can delete or edit another user\'s record by changing the id in the URL (CWE-639).',
+    remediation: 'Scope the query to the user (`Note.query.filter_by(id=id, owner=current_user).first_or_404()`), or compare the owner and return 403 (`if note.owner_id != current_user.id: abort(403)`), or protect the route with a role or permission check.',
+    cvssScore: '6.5',
+    severityLevel: 'medium',
+    cwe: 'CWE-639',
+  },
   mybatis_mapper_call: {
     name: 'MyBatis Mapper Method Call',
     shortDescription: 'Tainted argument passed to a MyBatis mapper interface method',
@@ -339,6 +348,15 @@ export const RULE_DEFINITIONS: Record<SinkType, RuleInfo> = {
     cvssScore: '7.5',
     severityLevel: 'high',
     cwe: 'CWE-1333',
+  },
+  improper_type_validation: {
+    name: 'Improper Validation of Input Type',
+    shortDescription: 'A query value is used as a string without checking that it is one',
+    fullDescription: 'Express parses `?x[]=a&x[]=b` into an array and `?x[k]=v` into an object, so `req.query.x` is not always a string. A TypeScript `as string` cast checks nothing at run time, and a string check such as `value.includes("..")` answers for the wrong shape: an array whose element holds the forbidden text passes a substring deny-list.',
+    remediation: 'Check the type before using the value (`typeof x === "string"`), convert it (`String(x)`), or parse the query with a schema (zod, joi, yup) and use the parsed result. Configure the query parser to return strings only where arrays are not expected.',
+    cvssScore: '3.7',
+    severityLevel: 'low',
+    cwe: 'CWE-1287',
   },
   unsafe_memory: {
     name: 'Unsafe Memory Operation',

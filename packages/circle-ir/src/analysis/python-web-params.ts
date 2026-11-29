@@ -11,18 +11,33 @@
  *   `APIRouter()`, receives its path, query, header, cookie, form, file and
  *   body values as parameters. Each parameter is a source unless it is a
  *   framework object (`Request`, `Response`, `BackgroundTasks`, `WebSocket`,
- *   …) or is injected with `Depends(...)` / `Security(...)`.
+ *   …), is injected with `Depends(...)` / `Security(...)`, or is typed so that
+ *   Pydantic converts it to a value that is not text before the handler runs
+ *   (`int`, `float`, `bool`, `UUID`, `date` / `datetime`, `Decimal`, an
+ *   `Enum` declared in the file, `Literal[...]`, and `Optional[...]` or lists
+ *   of these). `str`, `bytes`, URL and e-mail types, Pydantic models and a
+ *   union with any text arm stay sources.
  *   A parameter that carries a FastAPI marker — `Annotated[T, Query()]` or a
  *   default of `Query(...)` (also `Path`, `Body`, `Form`, `Header`, `Cookie`,
  *   `File`) — is a source in any function, since the marker only means
  *   something when FastAPI binds it from the request (a dependency function
- *   declares its inputs the same way).
- * - **webargs.** A function decorated with `@use_kwargs(...)` or
- *   `@use_args(...)` from a `webargs` parser (`webargs.flaskparser`,
- *   `aiohttpparser`, `djangoparser`, `tornadoparser`, …) receives the parsed
- *   request values as parameters. For `use_kwargs` with a literal field
+ *   declares its inputs the same way). The marker must be imported from
+ *   `fastapi` / `fastapi.params` or written on the module (`fastapi.Query`),
+ *   so `pathlib.Path("/srv")` as a default is not one.
+ * - **webargs, flask-apispec.** A function decorated with `@use_kwargs(...)`
+ *   or `@use_args(...)` from a `webargs` parser (`webargs.flaskparser`,
+ *   `aiohttpparser`, `djangoparser`, `tornadoparser`, …) or from
+ *   `flask_apispec` (thin wrappers over webargs, same `location=` and
+ *   default) receives the parsed request values as parameters. A bare
+ *   decorator name must be one the file imported from either package, under
+ *   its own name or an `as` alias. For `use_kwargs` with a literal field
  *   dictionary only the parameters named by its keys are sources; otherwise
  *   every parameter except `self`, `cls` and the framework request object.
+ *   A `**kwargs` parameter of a `use_kwargs` view holds the parsed values no
+ *   named parameter takes (`use_kwargs(SomeSchema)` then `kwargs['x']`), so
+ *   it is a source too. The `<name>` placeholders of a route
+ *   decorator on the same view (`@bp.route('/docs/<slug>')`) are request
+ *   input as well.
  *
  * Every source names its parameter (`variable`) and enclosing function
  * (`in_method`), so the data-flow seed covers that binding only.
@@ -32,6 +47,7 @@
  */
 
 import type { SourceType, TaintSource, TypeInfo, MethodInfo } from '../types/index.js';
+import { isPythonClassViewMethod, pythonClassViewTypes } from './python-class-views.js';
 
 // ---------------------------------------------------------------------------
 // Signature parsing
@@ -45,6 +61,8 @@ interface PyParam {
   defaultValue: string;
   /** `*args` / `**kwargs` / bare `*` / `/`. */
   special: boolean;
+  /** `**kwargs`: the catch-all keyword parameter. */
+  doubleStar?: boolean;
   /** 0-based offset of the entry inside the signature text. */
   offset: number;
 }
@@ -173,7 +191,10 @@ function readSignature(lines: string[], defLine: number): { params: PyParam[]; s
     if (entry === '') continue;
     const offset = open + 1 + piece.offset + lead;
     if (entry === '*' || entry === '/' || entry.startsWith('*')) {
-      params.push({ name: entry.replace(/^\*+/, '').split(/[:=]/)[0].trim(), annotation: '', defaultValue: '', special: true, offset });
+      params.push({
+        name: entry.replace(/^\*+/, '').split(/[:=]/)[0].trim(), annotation: '', defaultValue: '', special: true,
+        ...(entry.startsWith('**') ? { doubleStar: true } : {}), offset,
+      });
       continue;
     }
     const eq = topLevelEquals(entry);
@@ -227,6 +248,54 @@ const FASTAPI_MARKERS: Record<string, SourceType> = {
   File: 'file_input',
 };
 
+/**
+ * The names this file binds to FastAPI's parameter markers. `local` maps a
+ * bare name to its marker (`from fastapi import Query`, `from fastapi.params
+ * import Path as P`); `modules` holds the names bound to the `fastapi` or
+ * `fastapi.params` module (`import fastapi`, `import fastapi as fa`, `from
+ * fastapi import params`), so `fa.Query(...)` counts. `star` is set by `from
+ * fastapi import *`. A `Path(...)` default that comes from `pathlib` is not
+ * a marker.
+ */
+interface FastApiMarkerNames {
+  local: Map<string, string>;
+  modules: Set<string>;
+  star: boolean;
+}
+
+/** `Query as Q` → ['Query', 'Q']; `Query` → ['Query', undefined]. */
+function nameAndAlias(part: string): [string, string | undefined] {
+  const words = part.split(/\s/).filter(Boolean);
+  return words.length === 3 && words[1] === 'as' ? [words[0]!, words[2]] : [words[0] ?? '', undefined];
+}
+
+function fastApiMarkerNames(code: string): FastApiMarkerNames {
+  const out: FastApiMarkerNames = { local: new Map(), modules: new Set(), star: false };
+  const fromRe = /^[ \t]*from[ \t]+(fastapi(?:\.params)?)[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)/gm;
+  for (const m of code.matchAll(fromRe)) {
+    const list = m[2].replace(/^\(|\)$/g, '');
+    for (const part of list.split(',')) {
+      const [name, alias] = nameAndAlias(part);
+      if (!name) continue;
+      if (name === '*') { out.star = true; continue; }
+      const bound = alias || name;
+      if (Object.hasOwn(FASTAPI_MARKERS, name)) out.local.set(bound, name);
+      else if (m[1] === 'fastapi' && name === 'params') out.modules.add(bound);
+    }
+  }
+  const importRe = /^[ \t]*import[ \t]+([^\n#]+)/gm;
+  for (const m of code.matchAll(importRe)) {
+    for (const part of m[1].split(',')) {
+      const [mod, alias] = nameAndAlias(part);
+      if (mod === 'fastapi' || mod === 'fastapi.params') {
+        // `import fastapi.params` binds `fastapi`; with `as x` it binds the submodule.
+        out.modules.add(alias || 'fastapi');
+      }
+    }
+  }
+  return out;
+}
+
 /** Injected (not request-bound) parameters. */
 const FASTAPI_INJECTION_MARKER_RE = /^(?:fastapi\s*\.\s*|params\s*\.\s*)?(?:Depends|Security)\s*\(/;
 
@@ -241,6 +310,61 @@ const FASTAPI_FRAMEWORK_TYPES = new Set([
 const SCALAR_TYPE_RE =
   /^(?:str|int|float|bool|bytes|complex|Decimal|UUID|uuid\.UUID|date|datetime|time|timedelta|datetime\.\w+|EmailStr|HttpUrl|AnyUrl|AnyHttpUrl|constr\b.*|conint\b.*|confloat\b.*|Literal\[.*\]|None)$/;
 
+/**
+ * Annotations Pydantic converts to a value that is not text before the
+ * handler runs: numbers, booleans, UUIDs, dates and times, and Pydantic's
+ * constrained and strict forms of these. A request value that does not
+ * convert is rejected with a 422, so the parameter cannot carry injected
+ * text. `Literal[...]` admits only its listed constants. `None` is the empty
+ * arm of `Optional[T]`.
+ */
+const NON_TEXT_TYPES = new Set([
+  'int', 'float', 'bool', 'complex', 'Decimal',
+  'UUID', 'UUID1', 'UUID3', 'UUID4', 'UUID5',
+  'date', 'datetime', 'time', 'timedelta',
+  'conint', 'confloat', 'condecimal', 'condate',
+  'PositiveInt', 'NegativeInt', 'NonNegativeInt', 'NonPositiveInt',
+  'PositiveFloat', 'NegativeFloat', 'NonNegativeFloat', 'NonPositiveFloat', 'FiniteFloat',
+  'StrictInt', 'StrictFloat', 'StrictBool',
+  'PastDate', 'FutureDate', 'PastDatetime', 'FutureDatetime', 'AwareDatetime', 'NaiveDatetime',
+  'Literal', 'None', 'NoneType',
+]);
+
+/** The type's own name: `uuid.UUID` → `UUID`, `conint(gt=0)` → `conint`, `Literal['a']` → `Literal`. */
+function typeHead(annotation: string): string {
+  const t = annotation.trim().replace(/^["']|["']$/g, '');
+  const cut = t.search(/[([]/);
+  return lastSegment(cut >= 0 ? t.slice(0, cut) : t);
+}
+
+/** Classes this file declares as enumerations (`class Color(str, Enum):`, and their subclasses). */
+function enumClasses(code: string): Set<string> {
+  const enums = new Set<string>();
+  const re = /^[ \t]*class\s+([\p{L}_][\p{L}\p{N}_]*)\s*\(([^)]*)\)\s*:/gmu;
+  const declared: Array<[string, string[]]> = [];
+  for (const m of code.matchAll(re)) declared.push([m[1], m[2].split(',').map(b => lastSegment(b.trim()))]);
+  const ENUM_BASES = new Set(['Enum', 'IntEnum', 'StrEnum', 'Flag', 'IntFlag']);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [name, bases] of declared) {
+      if (enums.has(name)) continue;
+      if (bases.some(b => ENUM_BASES.has(b) || enums.has(b))) {
+        enums.add(name);
+        changed = true;
+      }
+    }
+  }
+  return enums;
+}
+
+/** True when every arm of the annotation converts to a value that is not text (see `NON_TEXT_TYPES`). */
+function isNonTextAnnotation(bases: readonly string[], enums: ReadonlySet<string>): boolean {
+  if (bases.length === 0) return false;
+  const heads = bases.map(typeHead);
+  return heads.every(h => NON_TEXT_TYPES.has(h) || enums.has(h)) && heads.some(h => h !== 'None' && h !== 'NoneType');
+}
+
 /** `Annotated[T, m1, m2]` → { inner: 'T', metadata: ['m1', 'm2'] }; otherwise null. */
 function splitAnnotated(annotation: string): { inner: string; metadata: string[] } | null {
   const m = /^(?:typing\s*\.\s*|typing_extensions\s*\.\s*)?Annotated\s*\[/.exec(annotation);
@@ -253,11 +377,23 @@ function splitAnnotated(annotation: string): { inner: string; metadata: string[]
   return { inner: parts[0], metadata: parts.slice(1) };
 }
 
-/** The FastAPI marker a `Query(...)`-style expression names, if any. */
-function markerOf(expr: string): string | undefined {
-  const m = /^(?:fastapi\s*\.\s*|params\s*\.\s*)?([A-Z]\w*)\s*\(/.exec(expr.trim());
+/**
+ * The FastAPI marker a `Query(...)`-style expression names, if any: a name
+ * imported from `fastapi` / `fastapi.params`, or `<module>.Query(...)` on a
+ * name bound to one of those modules.
+ */
+function markerOf(expr: string, names: FastApiMarkerNames): string | undefined {
+  const m = /^((?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)*)([A-Z]\w*)\s*\(/u.exec(expr.trim());
   if (!m) return undefined;
-  return Object.hasOwn(FASTAPI_MARKERS, m[1]) ? m[1] : undefined;
+  if (m[1] !== '') {
+    // `fa.Query(...)`, `fastapi.params.Query(...)`.
+    const q = m[1].replace(/\s+/g, '').replace(/\.$/, '');
+    const bound = names.modules.has(q) || (q.endsWith('.params') && names.modules.has(q.slice(0, -'.params'.length)));
+    return bound && Object.hasOwn(FASTAPI_MARKERS, m[2]) ? m[2] : undefined;
+  }
+  const local = names.local.get(m[2]);
+  if (local) return local;
+  return names.star && Object.hasOwn(FASTAPI_MARKERS, m[2]) ? m[2] : undefined;
 }
 
 /** Peel `Optional[T]`, `T | None`, `Union[T, None]`, `list[T]`, `List[T]` down to the base names. */
@@ -308,7 +444,7 @@ function pydanticModels(code: string): Set<string> {
  * input. `route` is true when the function is a route handler of a FastAPI
  * app or router in this file.
  */
-function fastApiParamSource(p: PyParam, route: boolean, models: ReadonlySet<string>): SourceType | null {
+function fastApiParamSource(p: PyParam, route: boolean, ctx: FastApiFileContext): SourceType | null {
   if (p.special) return null;
   if (p.name === 'self' || p.name === 'cls') return null;
 
@@ -318,20 +454,26 @@ function fastApiParamSource(p: PyParam, route: boolean, models: ReadonlySet<stri
   if (annotated) {
     if (annotated.metadata.some(md => FASTAPI_INJECTION_MARKER_RE.test(md))) return null;
     for (const md of annotated.metadata) {
-      marker = markerOf(md);
+      marker = markerOf(md, ctx.markers);
       if (marker) break;
     }
     annotation = annotated.inner;
   }
   if (FASTAPI_INJECTION_MARKER_RE.test(p.defaultValue)) return null;
-  if (!marker && p.defaultValue) marker = markerOf(p.defaultValue);
+  if (!marker && p.defaultValue) marker = markerOf(p.defaultValue, ctx.markers);
+  // Outside a route only a marker binds the parameter to the request.
+  if (!marker && !route) return null;
 
-  const bases = baseTypeNames(annotation).map(lastSegment);
+  const rawBases = baseTypeNames(annotation);
+  const bases = rawBases.map(typeHead);
   if (bases.some(b => FASTAPI_FRAMEWORK_TYPES.has(b))) return null;
+  // `item_id: int`, `when: date`, `kind: Color` (an Enum), `mode: Literal['a', 'b']`:
+  // Pydantic has converted the value before the handler runs.
+  if (isNonTextAnnotation(rawBases, ctx.enums)) return null;
+  const models = ctx.models;
 
   const isUpload = bases.some(b => b === 'UploadFile');
   if (marker) return isUpload ? 'file_input' : FASTAPI_MARKERS[marker];
-  if (!route) return null;
   if (isUpload) return 'file_input';
   // No marker: scalars come from the path or query string, a model from the
   // JSON body.
@@ -342,10 +484,17 @@ function fastApiParamSource(p: PyParam, route: boolean, models: ReadonlySet<stri
   return 'http_param';
 }
 
+/** What one file declares that the parameter reading needs. */
+interface FastApiFileContext {
+  markers: FastApiMarkerNames;
+  models: ReadonlySet<string>;
+  enums: ReadonlySet<string>;
+}
+
 function findFastApiFunctions(code: string, lines: string[], types: TypeInfo[]): PythonWebFunction[] {
   if (!FASTAPI_IMPORT_RE.test(code)) return [];
   const receivers = fastApiReceivers(code);
-  const models = pydanticModels(code);
+  const ctx: FastApiFileContext = { markers: fastApiMarkerNames(code), models: pydanticModels(code), enums: enumClasses(code) };
   const out: PythonWebFunction[] = [];
   for (const method of allFunctions(types)) {
     const route = method.annotations.some(a => {
@@ -356,7 +505,7 @@ function findFastApiFunctions(code: string, lines: string[], types: TypeInfo[]):
     if (!sig) continue;
     const sources: TaintSource[] = [];
     for (const p of sig.params) {
-      const type = fastApiParamSource(p, route, models);
+      const type = fastApiParamSource(p, route, ctx);
       if (!type) continue;
       sources.push(paramSource(type, `${FASTAPI_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
     }
@@ -369,8 +518,46 @@ function findFastApiFunctions(code: string, lines: string[], types: TypeInfo[]):
 // webargs
 // ---------------------------------------------------------------------------
 
-const WEBARGS_IMPORT_RE = /^[ \t]*(?:from[ \t]+webargs(?:\.[\w.]+)?[ \t]+import\b|import[ \t]+webargs\b)/m;
-const WEBARGS_DECORATOR_RE = /^\s*(?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)*(use_kwargs|use_args)\s*\(/u;
+/**
+ * `from webargs[.x] import ...` / `from flask_apispec[.x] import ...` (also
+ * parenthesised, multi-line) and `import webargs` / `import flask_apispec`.
+ * flask-apispec's `use_kwargs` / `use_args` wrap the webargs ones with the
+ * same `location=` argument and default.
+ */
+const WEBARGS_FROM_IMPORT_RE =
+  /^[ \t]*from[ \t]+(?:webargs|flask_apispec)(?:\.[\w.]+)?[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)/gm;
+const WEBARGS_MODULE_IMPORT_RE = /^[ \t]*import[ \t]+(?:webargs|flask_apispec)\b/m;
+const WEBARGS_DECORATOR_NAMES = new Set(['use_kwargs', 'use_args']);
+/** `@<name>(...)` or `@<receiver>.<name>(...)`; group 1 = receiver chain, group 2 = name. */
+const WEBARGS_DECORATOR_RE = /^\s*((?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)*)([\p{L}_][\p{L}\p{N}_]*)\s*\(/u;
+
+/**
+ * The webargs / flask-apispec decorators this file can name. `bare` maps a
+ * local name (the imported one or its `as` alias) to `use_kwargs` /
+ * `use_args`; `module` is true when either package is imported at all, which
+ * is what an attribute form (`@parser.use_args(...)`) needs.
+ */
+function webargsDecorators(code: string): { bare: Map<string, string>; module: boolean } {
+  const bare = new Map<string, string>();
+  let module = WEBARGS_MODULE_IMPORT_RE.test(code);
+  for (const m of code.matchAll(WEBARGS_FROM_IMPORT_RE)) {
+    module = true;
+    const list = m[1].replace(/^\(|\)$/g, '').replace(/#[^\n]*/g, '');
+    for (const item of list.split(',')) {
+      // `name` or `name as alias`.
+      const [name, alias] = nameAndAlias(item);
+      if (name === '*') {
+        for (const d of WEBARGS_DECORATOR_NAMES) bare.set(d, d);
+        continue;
+      }
+      if (!WEBARGS_DECORATOR_NAMES.has(name)) continue;
+      const local = alias ?? name;
+      if (/^[\p{L}_][\p{L}\p{N}_]*$/u.test(local)) bare.set(local, name);
+    }
+  }
+  return { bare, module };
+}
+
 /** The handler's own request / view objects, passed positionally ahead of the parsed values. */
 const WEBARGS_NON_INPUT = new Set(['self', 'cls', 'request', 'req']);
 
@@ -389,13 +576,40 @@ const WEBARGS_LOCATIONS: Record<string, SourceType> = {
   path: 'http_param',
 };
 
+/** marshmallow / webargs fields whose parsed value is not a string. */
+const NON_TEXT_FIELD_RE =
+  /^\s*(?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)?fields\s*\.\s*(?:Int|Integer|Float|Decimal|Number|Bool|Boolean|UUID|Date|DateTime|NaiveDateTime|AwareDateTime|Time|TimeDelta)\s*\(/u;
+
+/** A route decorator: `@app.route(...)`, `@bp.get(...)`, `@blueprint.route(...)`. */
+const ROUTE_DECORATOR_RE =
+  /^\s*(?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)+(?:route|get|post|put|patch|delete)\s*\(\s*(?:rule\s*=\s*)?[rRuU]?(['"])(.*?)\1/u;
+
+/** Names of the `<name>` / `<converter:name>` placeholders in the route decorators of a view. */
+function routePlaceholders(annotations: string[]): Set<string> {
+  const names = new Set<string>();
+  for (const a of annotations) {
+    const m = ROUTE_DECORATOR_RE.exec(a);
+    if (!m) continue;
+    for (const ph of m[2].matchAll(/<(?:[\p{L}_][\p{L}\p{N}_]*(?:\([^)>]*\))?:)?([\p{L}_][\p{L}\p{N}_]*)>/gu)) names.add(ph[1]);
+  }
+  return names;
+}
+
 function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]): PythonWebFunction[] {
-  if (!WEBARGS_IMPORT_RE.test(code)) return [];
+  const known = webargsDecorators(code);
+  if (!known.module) return [];
   const out: PythonWebFunction[] = [];
+  const views = pythonClassViewTypes(types, code);
   for (const method of allFunctions(types)) {
-    const decorators = method.annotations
-      .map(a => ({ text: a, m: WEBARGS_DECORATOR_RE.exec(a) }))
-      .filter((d): d is { text: string; m: RegExpExecArray } => d.m !== null);
+    const decorators: Array<{ text: string; open: number; kind: string }> = [];
+    for (const a of method.annotations) {
+      const m = WEBARGS_DECORATOR_RE.exec(a);
+      if (!m) continue;
+      // A bare name must be one this file imported from webargs / flask-apispec;
+      // an attribute form (`parser.use_args`) is the webargs parser method.
+      const kind = m[1] ? (WEBARGS_DECORATOR_NAMES.has(m[2]) ? m[2] : undefined) : known.bare.get(m[2]);
+      if (kind) decorators.push({ text: a, open: m[0].length - 1, kind });
+    }
     if (decorators.length === 0) continue;
     const sig = readSignature(lines, method.start_line);
     if (!sig) continue;
@@ -403,27 +617,52 @@ function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]):
     // Names a literal `use_kwargs({...})` binds; null = any parameter.
     let kwargNames: Set<string> | null = new Set();
     let type: SourceType = 'http_body';
+    let bindsKwargs = false;
     for (const d of decorators) {
-      const open = d.m[0].length - 1;
+      const open = d.open;
       const close = closeBracket(d.text, open);
       const args = close > 0 ? splitTopLevel(d.text.slice(open + 1, close), ',').map(a => a.text.trim()) : [];
-      const loc = args.map(a => /^location\s*=\s*(['"])(\w+)\1$/.exec(a)).find(x => x);
+      // `location='query'`, or flask-apispec's older `locations=('query',)`.
+      const loc = args
+        .map(a => /^location\s*=\s*(['"])(\w+)\1$/.exec(a) ?? /^locations\s*=\s*[([]\s*(['"])(\w+)\1/.exec(a))
+        .find(x => x);
       if (loc && Object.hasOwn(WEBARGS_LOCATIONS, loc[2])) type = WEBARGS_LOCATIONS[loc[2]];
+      if (d.kind === 'use_kwargs') bindsKwargs = true;
       const first = args[0] ?? '';
-      if (d.m[1] === 'use_kwargs' && first.startsWith('{') && kwargNames) {
+      if (d.kind === 'use_kwargs' && first.startsWith('{') && kwargNames) {
         for (const entry of splitTopLevel(first.slice(1, -1), ',')) {
           const key = /^\s*(['"])([\p{L}_][\p{L}\p{N}_]*)\1\s*:/u.exec(entry.text);
-          if (key) kwargNames.add(key[2]);
+          if (!key) continue;
+          // The parser converts a numeric, boolean, UUID or date field before
+          // the view sees it: that value cannot carry injected text.
+          if (NON_TEXT_FIELD_RE.test(entry.text.slice(key[0].length))) continue;
+          kwargNames.add(key[2]);
         }
       } else {
         kwargNames = null;
       }
     }
 
+    const routeNames = routePlaceholders(method.annotations);
+    // A class-based view's verb method gets the URL rule's variables as its
+    // other parameters.
+    const urlParams = isPythonClassViewMethod(method, views);
     const sources: TaintSource[] = [];
     for (const p of sig.params) {
-      if (p.special || WEBARGS_NON_INPUT.has(p.name)) continue;
-      if (kwargNames && !kwargNames.has(p.name)) continue;
+      if (p.special) {
+        // `use_kwargs(...)` hands every parsed value to `**kwargs`.
+        if (p.doubleStar && bindsKwargs && p.name) {
+          sources.push(paramSource(type, `${WEBARGS_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
+        }
+        continue;
+      }
+      if (WEBARGS_NON_INPUT.has(p.name)) continue;
+      if (kwargNames && !kwargNames.has(p.name)) {
+        if (routeNames.has(p.name) || (urlParams && !p.defaultValue)) {
+          sources.push(paramSource('http_param', `${WEBARGS_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
+        }
+        continue;
+      }
       sources.push(paramSource(type, `${WEBARGS_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
     }
     out.push({ method, handler: true, sources });
@@ -437,6 +676,16 @@ function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]):
 
 const FASTAPI_LOCATION = 'FastAPI parameter';
 const WEBARGS_LOCATION = 'webargs parameter';
+
+/**
+ * Names of the catch-all `**kwargs` parameters of the function whose `def` is
+ * on 1-based `defLine`. Empty when there is none or the signature cannot be read.
+ */
+export function pythonCatchAllParams(lines: string[], defLine: number): string[] {
+  const sig = readSignature(lines, defLine);
+  if (!sig) return [];
+  return sig.params.filter(p => p.doubleStar && p.name).map(p => p.name);
+}
 
 /**
  * True for a source this module emitted. Such a source names exactly one

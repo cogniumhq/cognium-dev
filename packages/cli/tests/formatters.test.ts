@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'bun:test';
 import { formatResults, formatJSON, formatSARIF, applyTagSeverityDowngrade, flowVulnerability, ARGV_NO_SHELL_TAG, termSafe, type ScanResult, type CrossFileData } from '../src/formatters.js';
+import { REACT_BLOCKS_JAVASCRIPT_URL_NOTE, REACT_BLOCKS_JAVASCRIPT_URL_TAG } from 'circle-ir';
 import { version } from '../src/version.js';
 
 function makeResult(file: string, vulns: ScanResult['vulnerabilities'], error?: string): ScanResult {
@@ -215,6 +216,24 @@ describe('formatJSON', () => {
     expect(v.source).toEqual({ file: 'main.go', line: 6 });
   });
 
+  test('a taint finding carries the steps its flow lists, in JSON', () => {
+    const v = flowVulnerability({
+      sink_type: 'ssrf', source_line: 16, source_file: 'views.py', sink_line: 5,
+      steps: [
+        { file: 'views.py', line: 17, note: '`data` holds the tainted value' },
+        { file: 'views.py', line: 21, note: 'Passed to `probe_ok`' },
+      ],
+    }, 'checks.py');
+    expect(v.steps).toEqual([
+      { file: 'views.py', line: 17, note: '`data` holds the tainted value' },
+      { file: 'views.py', line: 21, note: 'Passed to `probe_ok`' },
+    ]);
+    const parsed = JSON.parse(formatJSON([makeResult('checks.py', [v])]));
+    expect(parsed.results[0].vulnerabilities[0].steps.map((s: { line: number }) => s.line)).toEqual([17, 21]);
+    // A flow with no steps has no `steps` field.
+    expect(flowVulnerability({ sink_type: 'ssrf', source_line: 4, sink_line: 5 }, 'a.py').steps).toBeUndefined();
+  });
+
   test('a template-engine finding is reported with CWE-1336', () => {
     const v = flowVulnerability({ sink_type: 'template_injection', source_line: 9, sink_line: 10 }, 'main.go');
     expect(v.cwe).toBe('CWE-1336');
@@ -338,6 +357,17 @@ describe('applyTagSeverityDowngrade', () => {
   test('untagged severity is unchanged', () => {
     expect(applyTagSeverityDowngrade('critical', undefined)).toBe('critical');
     expect(applyTagSeverityDowngrade('critical', ['other'])).toBe('critical');
+  });
+
+  test('a JSX href that React 19 guards is reported at low, with a note', () => {
+    expect(applyTagSeverityDowngrade('high', [REACT_BLOCKS_JAVASCRIPT_URL_TAG])).toBe('low');
+    const v = flowVulnerability(
+      { sink_type: 'xss', source_line: 2, sink_line: 3, tags: [REACT_BLOCKS_JAVASCRIPT_URL_TAG] }, 'Next.jsx',
+    );
+    expect(v.severity).toBe('low');
+    expect(v.message).toContain(REACT_BLOCKS_JAVASCRIPT_URL_NOTE);
+    expect(v.source).toEqual({ file: 'Next.jsx', line: 2 });
+    expect(flowVulnerability({ sink_type: 'xss', source_line: 2, sink_line: 3 }, 'Next.jsx').severity).toBe('high');
   });
 });
 

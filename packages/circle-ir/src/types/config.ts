@@ -45,6 +45,14 @@ export interface SourcePattern {
    */
   languages?: SupportedLanguage[];
 
+  /**
+   * Apply the pattern only to files that import one of these modules, as
+   * `SinkPattern.requires_import`: for a hook or function whose name several
+   * libraries export with different meanings (`useRoute` in React
+   * Navigation and in Vue Router).
+   */
+  requires_import?: string[];
+
   note?: string;
 }
 
@@ -157,6 +165,8 @@ export interface SanitizerPattern {
   annotation?: string;
   removes: SinkType[];  // Which sink types this sanitizes
   note?: string;
+  /** Languages the pattern applies to (all when absent), as for sources and sinks. */
+  languages?: SupportedLanguage[];
 }
 
 // =============================================================================
