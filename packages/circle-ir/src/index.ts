@@ -16,6 +16,7 @@ export {
   type AnalyzerOptions,
 } from './analyzer.js';
 export { javaProjectOpensResponseStream } from './analysis/passes/sink-filter-pass.js';
+export { jsOrmEvidence, type JsOrmEvidence, type JsOrmModuleFacts } from './analysis/js-mass-assignment.js';
 export { pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
 export { TOOL_ARGUMENTS_TAG, TOOL_ARGUMENTS_NOTE } from './analysis/tool-arguments.js';
 export { REACT_BLOCKS_JAVASCRIPT_URL_TAG, REACT_BLOCKS_JAVASCRIPT_URL_NOTE } from './analysis/jsx-url-attribute-gate.js';
