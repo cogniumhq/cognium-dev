@@ -5,7 +5,7 @@
  *         def post(self):
  *             payload = request.get_json()
  *             data = self.schema.load(payload)   # validates types, does not sanitise
- *             url = data.pop('long_url')
+ *             url = data.pop('target_url')
  *             if not url_is_reachable(url):      # helper in another module: requests.get(url)
  *
  * was not reported. In one file, aliases of a local that two handlers both
@@ -40,7 +40,7 @@ describe('MethodView handlers: each verb method cites its own source', () => {
     'from marshmallow import Schema, fields',
     '',
     'class LinkSchema(Schema):',
-    '    long_url = fields.Str(required=True)',
+    '    target_url = fields.Str(required=True)',
     '',
     'class LinkAPI(MethodView):',
     '    schema = LinkSchema()',
@@ -48,12 +48,12 @@ describe('MethodView handlers: each verb method cites its own source', () => {
     '    def post(self):',
     '        payload = request.get_json()',
     '        data = self.schema.load(payload)',
-    '        url = data.pop("long_url")',
+    '        url = data.pop("target_url")',
     '        return requests.get(url, timeout=5).text',
     '',
     '    def put(self):',
     '        data = self.schema.loads(request.data)',
-    '        return requests.get(data["long_url"], timeout=5).text',
+    '        return requests.get(data["target_url"], timeout=5).text',
     '',
     '    def patch(self):',
     '        data = request.get_json()',
@@ -66,8 +66,8 @@ describe('MethodView handlers: each verb method cites its own source', () => {
     '        os.system("rm " + name)',
     '',
     '    def options(self):',
-    '        data = {"long_url": "https://status.example.com"}',
-    '        return requests.get(data["long_url"], timeout=5).text',
+    '        data = {"target_url": "https://status.example.com"}',
+    '        return requests.get(data["target_url"], timeout=5).text',
   ];
 
   it('schema.load then dict.pop: SSRF from the handler input', async () => {
@@ -155,7 +155,7 @@ describe('MethodView handler → helper in another module', () => {
       'from .checks import url_is_reachable',
       '',
       'class LinkSchema(Schema):',
-      '    long_url = fields.Url(required=True)',
+      '    target_url = fields.Url(required=True)',
       '',
       'class LinkAPI(MethodView):',
       '    schema = LinkSchema()',
@@ -163,7 +163,7 @@ describe('MethodView handler → helper in another module', () => {
       '    def post(self):',
       '        payload = request.get_json()',
       '        data = self.schema.load(payload)',
-      '        url = data.pop("long_url")',
+      '        url = data.pop("target_url")',
       `        if not ${check}:`,
       '            return jsonify(error="unreachable"), 400',
       '        return jsonify(url=url), 201',

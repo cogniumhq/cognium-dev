@@ -1094,6 +1094,13 @@ export interface TaintHop {
   variable: string;
   /** What happens at the hop, in a few words, when the hop says (`` `data` holds the tainted value ``). */
   note?: string;
+  /**
+   * The method called at this hop that hands the value to the next one (when
+   * known): the call's name and its start column. Two calls on one line
+   * (`helper(v); metrics.Count(v)`) are then told apart.
+   */
+  callee?: string;
+  column?: number;
 }
 
 // =============================================================================
@@ -1252,6 +1259,14 @@ export interface ProjectAnalysis {
    * report them, not treat them as clean.
    */
   failed_files?: Array<{ file: string; message: string }>;
+  /**
+   * Files the HTTP-route phase (`cross-service-taint`) did not read because
+   * they pass its size budget (a file over 512 KiB, or past 24 MiB of source
+   * read in all), with the reason. Their per-file results are unchanged;
+   * only taint across a route into or out of them was not looked for.
+   * Present only when at least one file was skipped.
+   */
+  cross_service_skipped?: Array<{ file: string; reason: string }>;
   /**
    * `true` when the PER-FILE phase of `analyzeProject` stopped at a size
    * ceiling (see `AnalyzerOptions.maxProjectSourceChars` /

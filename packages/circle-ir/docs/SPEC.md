@@ -856,6 +856,8 @@ interface TaintHop {
   code: string;
   variable: string;  // names an assignment hop binds; '' otherwise
   note?: string;     // what happens there ("`data` holds the tainted value")
+  callee?: string;   // Method called at this hop that hands the value on (when known)
+  column?: number;   // Start column of that call
 }
 ```
 

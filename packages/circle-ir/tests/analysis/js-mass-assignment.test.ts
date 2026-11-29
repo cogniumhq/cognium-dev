@@ -55,7 +55,7 @@ describe('JS/TS mass assignment', () => {
       '  await user.update(req.body);',                                               // 31
       '});',                                                                          // 32
       "router.post('/orders', async (req, res) => {",                                 // 33
-      '  await this.orderRepository.save(req.body);',                                 // 34
+      '  await AppDataSource.getRepository(Order).save(req.body);',                   // 34
       '});',                                                                          // 35
     ].join('\n');
     const r = await analyze(code, 'routes.ts', 'typescript');
@@ -144,15 +144,15 @@ describe('JS/TS mass assignment', () => {
       '  const user: User = req.body;',                                      // 8
       '  const check = UserSchema.safeParse(user);',                         // 9
       '  if (!check.success) return res.status(400).end();',                 // 10
-      '  await userService.saveUser(Number(req.params.id), user);',          // 11
+      '  await userService.storeAccount(Number(req.params.id), user);',          // 11
       '});',                                                                 // 12
       "router.patch('/users/:id/name', async (req, res) => {",               // 13
       '  const body = req.body;',                                            // 14
-      '  await userService.saveUser(Number(req.params.id), { name: body.name });', // 15
+      '  await userService.storeAccount(Number(req.params.id), { name: body.name });', // 15
       '});',                                                                 // 16
       "router.post('/users/:id/profile', async (req, res) => {",             // 17
       '  const parsed = UserSchema.strict().parse(req.body);',               // 18
-      '  await userService.saveUser(Number(req.params.id), parsed);',        // 19
+      '  await userService.storeAccount(Number(req.params.id), parsed);',        // 19
       '});',                                                                 // 20
       'export default router;',                                              // 21
     ].join('\n');
@@ -161,7 +161,7 @@ describe('JS/TS mass assignment', () => {
       "import { db } from '../db';",
       "import { usersTable, User } from '../db/schema';",
       'export class UserService {',
-      '  async saveUser(id: number, user: Partial<User>) {',
+      '  async storeAccount(id: number, user: Partial<User>) {',
       '    await db.update(usersTable).set(user).where(eq(usersTable.id, id));',
       '  }',
       '}',
@@ -322,5 +322,189 @@ describe('JS/TS mass assignment', () => {
     expect(paths[0]!.hops.map((h) => [h.file.split('/').pop(), h.line])).toEqual([
       ['accountController.ts', 8], ['accountController.ts', 12], ['accountController.ts', 13], ['accountStore.ts', 6],
     ]);
+  });
+});
+
+describe('JS/TS mass assignment: model and repository evidence', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  const handler = (imports: string, body: string): string => [
+    "const express = require('express');",   // 1
+    imports,                                  // 2
+    'const app = express();',                 // 3
+    "app.post('/r', async (req, res) => {",   // 4
+    body,                                     // 5
+    '  res.status(201).end();',               // 6
+    '});',                                    // 7
+  ].join('\n');
+
+  it('a module path names models only by a whole segment', async () => {
+    // `orm` inside `format`, `platform`, `transform`, `normalize` is not a models path.
+    for (const [imports, body] of [
+      ["const { Formatter } = require('./format');", '  res.send(Formatter.build(req.body));'],
+      ["const Report = require('../services/platform/report');", '  await Report.create(req.body);'],
+      ["const { Transformer } = require('./transform');", '  await Transformer.create(req.body);'],
+      ["const { Normalizer } = require('../lib/normalize');", '  await Normalizer.update(req.body, {});'],
+      ["const { Dbx } = require('./dbx');", '  await Dbx.create(req.body);'],
+    ]) {
+      expect(mass(await analyze(handler(imports!, body!), 'src/app.js', 'javascript'))).toEqual([]);
+    }
+    for (const imports of [
+      "const { User } = require('./models');",
+      "const User = require('../models/user');",
+      "const { User } = require('../entities/user.entity');",
+      "const { User } = require('../db/schema.js');",
+      "const { User } = require('@/database/user');",
+    ]) {
+      expect(mass(await analyze(handler(imports, '  await User.create(req.body);'), 'src/app.js', 'javascript'))).toEqual([[5, 5]]);
+    }
+  });
+
+  it('a project module that defines the model decides, whatever its path', async () => {
+    const route = (imports: string, body: string): { code: string; filePath: string; language: 'javascript' } =>
+      ({ filePath: 'src/routes/reports.js', language: 'javascript', code: handler(imports, body) });
+    const file = (filePath: string, code: string) => ({ filePath, code, language: 'javascript' as const });
+    const run = async (files: Array<{ code: string; filePath: string; language: 'javascript' }>): Promise<Array<[number, number]>> => {
+      const r = await analyzeProject(files);
+      return mass(r.files.find((f) => f.file === 'src/routes/reports.js')!.analysis);
+    };
+    const sequelizeModel = (name: string): string =>
+      `const { Model, DataTypes } = require('sequelize');\nclass ${name} extends Model {}\n${name}.init({ title: DataTypes.STRING }, { sequelize: null });\nmodule.exports = ${name};\n`;
+    // A model at a path with no models segment.
+    expect(await run([
+      route("const Report = require('../services/platform/report');", '  await Report.create(req.body);'),
+      file('src/services/platform/report.js', sequelizeModel('Report')),
+    ])).toEqual([[5, 5]]);
+    // A plain class at a `db/` path is not a model.
+    expect(await run([
+      route("const { Job } = require('../db/queue');", '  await Job.create(req.body);'),
+      file('src/db/queue.js', 'class Job {\n  static create(spec) { return spec; }\n}\nmodule.exports = { Job };\n'),
+    ])).toEqual([]);
+    // Through a barrel that re-exports the model, and a Mongoose model exported by default.
+    expect(await run([
+      route("const { Post } = require('../store');", '  await Post.create(req.body);'),
+      file('src/store/index.js', "const { Post } = require('./post');\nmodule.exports = { Post };\n"),
+      file('src/store/post.js', "const mongoose = require('mongoose');\nconst Post = mongoose.model('Post', new mongoose.Schema({ title: String }));\nmodule.exports = { Post };\n"),
+    ])).toEqual([[5, 5]]);
+    // A models index that loads its models at run time: the path decides.
+    expect(await run([
+      route("const { User } = require('../models');", '  await User.create(req.body);'),
+      file('src/models/index.js', "const fs = require('fs');\nconst db = {};\nfor (const f of fs.readdirSync(__dirname)) db[f] = f;\nmodule.exports = db;\n"),
+    ])).toEqual([[5, 5]]);
+  });
+
+  it('TypeORM repositories by type or value: reported', async () => {
+    const code = [
+      "import { Router, Request, Response } from 'express';",                      // 1
+      "import { DataSource, Repository, EntityManager } from 'typeorm';",          // 2
+      "import { InjectRepository } from '@nestjs/typeorm';",                       // 3
+      "import { User } from './entities/user.entity';",                            // 4
+      'const AppDataSource = new DataSource({ type: "sqlite", database: "app.db" });', // 5
+      'const userRepository = AppDataSource.getRepository(User);',                 // 6
+      'export class UsersService {',                                               // 7
+      '  constructor(@InjectRepository(User) private readonly users: Repository<User>, private em: EntityManager) {}', // 8
+      '  async create(req: Request, res: Response) {',                             // 9
+      '    await this.users.save(req.body);',                                      // 10
+      '    await this.em.save(User, req.body);',                                   // 11
+      '  }',                                                                       // 12
+      '}',                                                                         // 13
+      'const router = Router();',                                                  // 14
+      "router.post('/a', async (req, res) => {",                                   // 15
+      '  await userRepository.insert(req.body);',                                  // 16
+      '  await AppDataSource.manager.save(User, req.body);',                       // 17
+      '  await AppDataSource.transaction(async (tx) => {',                         // 18
+      '    await tx.save(User, req.body);',                                        // 19
+      '  });',                                                                     // 20
+      '});',                                                                       // 21
+    ].join('\n');
+    expect(mass(await analyze(code, 'src/users.ts', 'typescript'))).toEqual([[10, 10], [11, 11], [16, 16], [17, 17], [19, 19]]);
+  });
+
+  it('a receiver named like a repository or manager with no TypeORM evidence: not reported', async () => {
+    const code = [
+      "import express from 'express';",                       // 1
+      "import { JobManager } from './jobs';",                 // 2
+      "import { ReportStore } from './reports';",             // 3
+      'const manager = new JobManager();',                    // 4
+      'const app = express();',                               // 5
+      'class Handlers {',                                     // 6
+      '  private reportRepository = new ReportStore();',      // 7
+      '  async add(req, res) {',                              // 8
+      '    await this.reportRepository.save(req.body);',      // 9
+      '  }',                                                  // 10
+      '}',                                                    // 11
+      "app.post('/jobs', async (req, res) => {",              // 12
+      '  await manager.create(req.body);',                    // 13
+      '  await queue.manager.create(req.body);',              // 14
+      '});',                                                  // 15
+    ].join('\n');
+    expect(mass(await analyze(code, 'src/jobs-route.ts', 'typescript'))).toEqual([]);
+  });
+
+  it('a repository or data source a project module binds', async () => {
+    const r = await analyzeProject([
+      { filePath: 'src/data-source.ts', language: 'typescript', code: "import { DataSource } from 'typeorm';\nexport const AppDataSource = new DataSource({ type: 'sqlite', database: 'app.db' });\n" },
+      { filePath: 'src/repositories/user.ts', language: 'typescript', code: "import { AppDataSource } from '../data-source';\nimport { User } from '../entity/User';\nexport const userRepository = AppDataSource.getRepository(User);\n" },
+      { filePath: 'src/routes.ts', language: 'typescript', code: [
+        "import { Router } from 'express';",                     // 1
+        "import { AppDataSource } from './data-source';",       // 2
+        "import { userRepository } from './repositories/user';", // 3
+        "import { User } from './entity/User';",                // 4
+        'const router = Router();',                             // 5
+        "router.post('/u', async (req, res) => {",              // 6
+        '  await userRepository.save(req.body);',               // 7
+        '  await AppDataSource.manager.save(User, req.body);',  // 8
+        '});',                                                  // 9
+        'export default router;',                               // 10
+      ].join('\n') },
+    ]);
+    expect(mass(r.files.find((f) => f.file === 'src/routes.ts')!.analysis)).toEqual([[7, 7], [8, 8]]);
+  });
+
+  it("Sequelize's fields allow-list is not a whole-body write", async () => {
+    const code = [
+      "const { User } = require('./models');",                                       // 1
+      "app.post('/a', async (req, res) => {",                                        // 2
+      "  await User.create(req.body, { fields: ['name', 'email'] });",               // 3
+      '});',                                                                         // 4
+      "app.put('/b/:id', async (req, res) => {",                                     // 5
+      '  const user = await User.findByPk(req.params.id);',                          // 6
+      "  await user.update(req.body, { fields: ['name'] });",                        // 7
+      "  await User.update(req.body, { where: { id: req.params.id }, fields: ['name'] });", // 8
+      '});',                                                                         // 9
+      "app.post('/c', async (req, res) => {",                                        // 10
+      '  const draft = User.build(req.body);',                                       // 11
+      "  await draft.save({ fields: ['name'] });",                                   // 12
+      '});',                                                                         // 13
+      "app.post('/d', async (req, res) => {",                                        // 14
+      '  const draft = User.build(req.body);',                                       // 15
+      '  await draft.save();',                                                       // 16
+      '  await User.create(req.body);',                                              // 17
+      '});',                                                                         // 18
+    ].join('\n');
+    expect(mass(await analyze(code, 'src/users.js', 'javascript'))).toEqual([[15, 15], [17, 17]]);
+  });
+
+  it('the body spread into an object literal is the whole body', async () => {
+    const code = [
+      "import { Hono } from 'hono';",                                                // 1
+      "import { User } from './models';",                                            // 2
+      "import { prisma } from './prisma';",                                          // 3
+      'const app = new Hono();',                                                     // 4
+      "app.post('/a', async (c) => {",                                               // 5
+      '  const ownerId = c.get("userId");',                                          // 6
+      '  await User.create({ ...(await c.req.json()), ownerId });',                  // 7
+      '  return c.json({ ok: true });',                                              // 8
+      '});',                                                                         // 9
+      "export const add = async (req, res) => {",                                    // 10
+      '  await User.create({ ...req.body, ownerId: req.user.id });',                 // 11
+      '  const data = { ownerId: req.user.id, ...req.body };',                       // 12
+      '  await prisma.post.create({ data });',                                       // 13
+      '  await prisma.post.create({ data: { ...data, published: false } });',        // 14
+      '};',                                                                          // 15
+    ].join('\n');
+    expect(mass(await analyze(code, 'src/a.ts', 'typescript'))).toEqual([[7, 7], [11, 11], [12, 13], [12, 14]]);
   });
 });

@@ -33,11 +33,14 @@ import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js'
 import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
-import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, type JsHtmlEscape } from '../js-html-escape-helper.js';
+import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
-import { findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource } from '../js-stored-content.js';
+import {
+  findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
+} from '../js-stored-content.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
+import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 
@@ -258,6 +261,9 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
   readonly name = 'language-sources';
   readonly category = 'security' as const;
 
+  /** `jsStoredContent`: the file's syntax-tree index for the JS/TS database-read and remote-response sources. */
+  constructor(private readonly jsStoredContent?: JsStoredContentIndex) {}
+
   run(ctx: PassContext): LanguageSourcesResult {
     const { graph, code, language } = ctx;
     const { types } = graph.ir;
@@ -296,7 +302,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     additionalSources.push(...findJavaHeapFieldDerivedSources(code, language));
 
     // -- JavaScript/TypeScript: assignment sources and DOM XSS sinks ---------
-    additionalSources.push(...findJavaScriptAssignmentSources(code, language, types));
+    additionalSources.push(...findJavaScriptAssignmentSources(code, language, types, this.jsStoredContent));
 
     // -- C#: explicit ASP.NET request sources --------------------------------
     additionalSources.push(...findCSharpRequestSources(code, language));
@@ -2828,7 +2834,12 @@ function destructuredRequestPatterns(sourceCode: string): Array<{ pattern: RegEx
   return out;
 }
 
-function findJavaScriptAssignmentSources(sourceCode: string, language: string, types: readonly TypeInfo[] = []): TaintSource[] {
+function findJavaScriptAssignmentSources(
+  sourceCode: string,
+  language: string,
+  types: readonly TypeInfo[] = [],
+  storedContent?: JsStoredContentIndex,
+): TaintSource[] {
   if (!['javascript', 'typescript'].includes(language)) return [];
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
@@ -2929,8 +2940,8 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string, t
   if (language === 'javascript' || language === 'typescript') {
     sources.push(...findGraphqlResolverArgSources(sourceCode));
     sources.push(...findH3EventHandlerSources(sourceCode, language));
-    sources.push(...findJsDatabaseReadSources(sourceCode, language, types));
-    sources.push(...findJsRemoteResponseSources(sourceCode, language, types));
+    sources.push(...findJsDatabaseReadSources(storedContent, language, types));
+    sources.push(...findJsRemoteResponseSources(storedContent, language, types));
   }
 
   return sources;
@@ -8242,7 +8253,7 @@ function findJsWrapperFunctionSanitizers(code: string): TaintSanitizer[] {
       const call = callRe.exec(lines[i]);
       if (!call) continue;
       const escape = escapes.get(name);
-      const cleansHtml = escape === undefined || jsHelperCleansHtmlAt(escape, lines[i].slice(0, call.index));
+      const cleansHtml = escape === undefined || jsHelperCleansHtmlAt(escape, jsTextBeforeCall(lines, i + 1, call.index));
       const sanitizes = cleansHtml ? [...kinds] : [...kinds].filter(k => k !== 'xss');
       if (sanitizes.length === 0 || (sanitizes.length === 1 && sanitizes[0] === 'external_taint_escape' && !kinds.has('log_injection'))) continue;
       sanitizers.push({
@@ -15949,8 +15960,6 @@ export function findJsTemplateInjectionSstiFindings(
 
 const SPRING_MAPPING_ANN = /^(?:Get|Post|Put|Delete|Patch|Request)Mapping\b/;
 const SPRING_WEB_PARAM_ANN = /^(?:RequestParam|PathVariable|RequestHeader|CookieValue|MatrixVariable)\b/;
-const SPRING_NON_TEXT_PARAM_TYPE =
-  /^(?:int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|Character|BigDecimal|BigInteger|UUID|LocalDate|LocalDateTime|LocalTime|Instant|OffsetDateTime|ZonedDateTime|Date)$/;
 
 /**
  * Value of `produces = …` on a `@*Mapping` annotation, or null when absent.
@@ -16049,7 +16058,7 @@ export function findJavaSpringReturnXSSSinks(
       for (const p of m.parameters) {
         // Spring converts to the declared type first: a number, boolean,
         // UUID or date cannot carry markup.
-        if (SPRING_NON_TEXT_PARAM_TYPE.test((p.type ?? '').replace(/^(?:[\w]+\.)+/, ''))) continue;
+        if (isJavaNonTextParamType(p.type)) continue;
         const bound = p.annotations.some(a => SPRING_WEB_PARAM_ANN.test(a))
           || (p.annotations.some(a => /^RequestBody\b/.test(a)) && p.type === 'String');
         if (bound) seeds.set(p.name, p.line ?? m.start_line);

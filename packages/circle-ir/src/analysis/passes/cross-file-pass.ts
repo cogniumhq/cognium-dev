@@ -21,7 +21,7 @@ import type {
   CircleIR,
 } from '../../types/index.js';
 import type { ProjectGraph } from '../../graph/project-graph.js';
-import type { InterproceduralTaintPath } from '../../resolution/cross-file.js';
+import type { CrossFileTaintFlow, InterproceduralTaintPath } from '../../resolution/cross-file.js';
 import { logger } from '../../utils/logger.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { CSharpCredit } from './csharp-sanitizer-credit.js';
@@ -123,6 +123,8 @@ export class CrossFilePass {
             line:     flow.sourceLine,
             code:     srcLines[flow.sourceLine - 1] ?? '',
             variable: '',
+            // The call on the source's own line hands the value on from here.
+            ...(flow.callLine === flow.sourceLine ? handoff(flow) : {}),
           },
           // The call that hands the value to the other file, when it is not on
           // the source line: the path reads source → call → sink.
@@ -133,6 +135,7 @@ export class CrossFilePass {
                 line:     flow.callLine,
                 code:     srcLines[flow.callLine - 1] ?? '',
                 variable: '',
+                ...handoff(flow),
               }]
             : []),
           {
@@ -273,6 +276,8 @@ export class CrossFilePass {
           line:     h.line,
           code:     (sourceLines.get(h.file) ?? [])[h.line - 1] ?? '',
           variable: '',
+          ...(h.callee !== undefined ? { callee: h.callee } : {}),
+          ...(h.column !== undefined ? { column: h.column } : {}),
         })),
         sanitizers_in_path: [],
         path_exists: true,
@@ -374,6 +379,14 @@ export class CrossFilePass {
     if (exceeded) result.budgetExceeded = true;
     return result;
   }
+}
+
+/** The hop fields naming the call a cross-file flow hands its value on through. */
+function handoff(flow: CrossFileTaintFlow): { callee?: string; column?: number } {
+  return {
+    ...(flow.callee !== undefined ? { callee: flow.callee } : {}),
+    ...(flow.callColumn !== undefined ? { column: flow.callColumn } : {}),
+  };
 }
 
 const csharpFileCache = new WeakMap<CircleIR, { code: string; credit: CSharpCredit }>();

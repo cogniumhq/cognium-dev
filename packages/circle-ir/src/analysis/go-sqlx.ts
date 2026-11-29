@@ -15,8 +15,9 @@
  * in that slot (`rdb.Get(ctx, key)`) marks another library's method.
  */
 
-import type { CallInfo, ImportInfo } from '../types/index.js';
+import type { CallInfo, ImportInfo, MethodInfo, TypeInfo } from '../types/index.js';
 import type { SinkPattern } from '../types/config.js';
+import { goDeclarationsOf, goMethodReceiver, goNamedType, goPackageVars, type GoBinding } from '../resolution/go-receivers.js';
 
 export const GO_SQLX_MODULE = 'github.com/jmoiron/sqlx';
 
@@ -65,6 +66,135 @@ export const GO_SQLX_SINKS: SinkPattern[] = [
     })),
 ];
 
+/** What the file around a call declares: its types (parameters, struct fields) and source lines. */
+export interface GoSqlxContext {
+  types: ReadonlyArray<TypeInfo>;
+  lines?: readonly string[];
+}
+
+/** sqlx functions that return a `*sqlx.DB` (documented constructors). */
+const SQLX_DB_CONSTRUCTORS: ReadonlySet<string> = new Set([
+  'Connect', 'ConnectContext', 'MustConnect', 'Open', 'MustOpen', 'NewDb',
+]);
+
+/** The names the file binds the sqlx package to: `sqlx`, or its import alias. */
+function sqlxBindings(imports: ReadonlyArray<ImportInfo>): Set<string> {
+  const out = new Set<string>();
+  for (const i of imports) {
+    if (i.from_package === GO_SQLX_MODULE) out.add(i.alias ?? i.imported_name);
+  }
+  return out;
+}
+
+/** `readDB` → `read`, `DB`; `user_tx` → `user`, `tx`; `DBConn` → `DB`, `Conn`. */
+function identifierWords(name: string): string[] {
+  const words: string[] = [];
+  let cur = '';
+  for (let i = 0; i < name.length; i++) {
+    const c = name[i]!;
+    if (c === '_' || c === '$') { if (cur) words.push(cur); cur = ''; continue; }
+    const upper = c >= 'A' && c <= 'Z';
+    const prev = name[i - 1] ?? '';
+    const next = name[i + 1] ?? '';
+    const prevLower = (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9');
+    const prevUpper = prev >= 'A' && prev <= 'Z';
+    const nextLower = next >= 'a' && next <= 'z';
+    if (cur && upper && (prevLower || (prevUpper && nextLower))) { words.push(cur); cur = ''; }
+    cur += c;
+  }
+  if (cur) words.push(cur);
+  return words;
+}
+
+/** The innermost function or method around `line`. */
+function enclosingMethod(types: ReadonlyArray<TypeInfo>, line: number): { type: TypeInfo; method: MethodInfo } | undefined {
+  let best: { type: TypeInfo; method: MethodInfo } | undefined;
+  for (const type of types) {
+    for (const method of type.methods) {
+      if (line < method.start_line || line > method.end_line) continue;
+      if (!best || method.end_line - method.start_line < best.method.end_line - best.method.start_line) best = { type, method };
+    }
+  }
+  return best;
+}
+
+/**
+ * The declared type of the value `name` in the method around `line`: its
+ * receiver, a parameter (also the type name the call extractor writes for one,
+ * `DB` for `db *sqlx.DB`), a local declared with a type or from a sqlx
+ * constructor, or a package-level variable. Undefined when not declared in a
+ * way the file shows.
+ */
+function declaredType(name: string, line: number, ctx: GoSqlxContext, sqlx: ReadonlySet<string>): string | undefined {
+  const at = enclosingMethod(ctx.types, line);
+  const lines = ctx.lines ?? [];
+  const typeOf = (bindings: GoBinding[]): string | undefined => {
+    const texts = new Set<string>();
+    for (const b of bindings) {
+      if (b.kind === 'type') texts.add(b.text);
+      else if (b.kind === 'call') {
+        const dot = b.callee.indexOf('.');
+        const fn = b.callee.slice(dot + 1);
+        if (dot > 0 && sqlx.has(b.callee.slice(0, dot)) && SQLX_DB_CONSTRUCTORS.has(fn) && b.index === 0) texts.add('*sqlx.DB');
+        else return undefined;
+      } else return undefined;
+    }
+    return texts.size === 1 ? [...texts][0] : undefined;
+  };
+  if (at) {
+    const own: GoBinding[] = [];
+    const recv = goMethodReceiver(lines[at.method.start_line - 1] ?? '');
+    if (recv?.name === name) own.push({ kind: 'type', text: recv.type });
+    for (const p of at.method.parameters) if (p.name === name && p.type) own.push({ kind: 'type', text: p.type });
+    for (let l = at.method.start_line + 1; l <= Math.min(line, at.method.end_line); l++) own.push(...goDeclarationsOf(lines[l - 1] ?? '', name));
+    if (own.length === 0) {
+      for (const t of [recv?.type, ...at.method.parameters.map(p => p.type)]) {
+        if (t && goNamedType(t)?.name === name) own.push({ kind: 'type', text: t });
+      }
+    }
+    if (own.length > 0) return typeOf(own);
+  }
+  const pkg = goPackageVars(lines).get(name);
+  return pkg ? typeOf(pkg) : undefined;
+}
+
+/** The declared type of field `field` of the struct the value `head` holds. */
+function fieldType(head: string, field: string, line: number, ctx: GoSqlxContext, sqlx: ReadonlySet<string>): string | undefined {
+  const owner = goNamedType(declaredType(head, line, ctx, sqlx));
+  if (!owner || owner.qualifier) return undefined;
+  const struct = ctx.types.find(t => t.name === owner.name && t.kind === 'class');
+  return struct?.fields.find(f => f.name === field)?.type ?? undefined;
+}
+
+/**
+ * Is the receiver of `call` a sqlx `DB`, `Tx` or `Conn`?
+ *   - When the file declares the receiver's type (a parameter, the method's
+ *     receiver, a struct field reached through one, a typed local or one from
+ *     `sqlx.Connect` / `sqlx.Open`, a package-level variable), that type
+ *     decides: `*sqlx.DB` is one, `*redis.Client` is not.
+ *   - Otherwise its name does: the last selector holds the word `db`, `tx` or
+ *     `conn` (`db`, `s.db`, `readDB`, `userTx`, `dbConn`), not a name that
+ *     only contains those letters (`ctx`, `pdb`).
+ */
+export function isSqlxHandle(call: CallInfo, imports: ReadonlyArray<ImportInfo>, ctx?: GoSqlxContext): boolean {
+  const receiver = (call.receiver ?? '').trim();
+  const path = receiver.split('.').map(p => p.trim());
+  if (path.some(p => !/^[A-Za-z_]\w*$/.test(p))) return false;
+  if (ctx) {
+    const sqlx = sqlxBindings(imports);
+    const line = call.location.line;
+    const text = path.length === 1 ? declaredType(path[0]!, line, ctx, sqlx)
+      : path.length === 2 ? fieldType(path[0]!, path[1]!, line, ctx, sqlx)
+      : undefined;
+    const named = goNamedType(text);
+    if (text !== undefined) {
+      return !!named && !!named.qualifier && sqlx.has(named.qualifier) && (RECEIVER_CLASSES as readonly string[]).includes(named.name);
+    }
+  }
+  const words = identifierWords(path[path.length - 1] ?? '').map(w => w.toLowerCase());
+  return words.some(w => w === 'db' || w === 'tx' || w === 'conn');
+}
+
 /**
  * True when `call` is a sqlx query call (in a file that imports sqlx) and every
  * tainted argument sits after the query string, i.e. is a bound parameter.
@@ -75,6 +205,7 @@ export function isGoSqlxBoundArgsCall(
   call: CallInfo,
   taintedPositions: readonly number[],
   imports: ReadonlyArray<ImportInfo>,
+  ctx?: GoSqlxContext,
 ): boolean {
   if (taintedPositions.length === 0) return false;
   const receiverPos = RECEIVER_QUERY_POSITION.get(call.method_name);
@@ -82,13 +213,12 @@ export function isGoSqlxBoundArgsCall(
   if (!imports.some(i => i.from_package === GO_SQLX_MODULE || i.from_package?.startsWith(`${GO_SQLX_MODULE}/`))) return false;
   const receiver = call.receiver ?? '';
   let queryPos: number;
-  if (receiver === 'sqlx') {
+  if (sqlxBindings(imports).has(receiver)) {
     if (!PACKAGE_FUNCS.has(call.method_name)) return false;
     queryPos = receiverPos + 1;
   } else {
     // A DB / Tx / Conn handle: `db`, `s.db`, `tx`, `h.DB`, a parameter typed `*sqlx.DB` (`DB`).
-    const last = (receiver.split('.').pop() ?? '').toLowerCase();
-    if (!/db|tx|conn/.test(last)) return false;
+    if (!isSqlxHandle(call, imports, ctx)) return false;
     queryPos = receiverPos;
   }
   return taintedPositions.every(p => p > queryPos);

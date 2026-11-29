@@ -2,7 +2,9 @@
  * JS/TS: the text a remote chat-completion or messages API call returns is
  * third-party content. Built into SQL, a command, a path or an HTML response
  * it is an injection; bound as a query parameter it is not. A finding's source
- * is the call that returned the response; the read of its text is a step.
+ * is the call that returned the response; the read of its text is a step. A
+ * read of the text counts only in the function that bound the response, after
+ * the binding.
  *
  * SAST regression fixtures — the handlers are deliberately vulnerable.
  */
@@ -146,6 +148,47 @@ describe('JS/TS remote API response text as a source', () => {
       expect(await flows(route(`  const text = r.choices[0].message.content;\n  const sql = "DELETE FROM notes WHERE body = '" + text + "'";\n  await ${call};`, "import { db, getDb } from './db';\n")))
         .toEqual(['sql_injection:9->12']);
     }
+  });
+
+  it('a read in a callback nested in the function that bound the response', async () => {
+    expect(await flows(route("  const items = [1, 2];\n  items.forEach(() => {\n    exec('echo ' + r.choices[0].message.content);\n  });", "import { exec } from 'child_process';\n")))
+      .toEqual(['command_injection:9->12']);
+  });
+
+  describe('scoped to the function that bound the response', () => {
+    it('a same-named parameter of another function is not a response', async () => {
+      const code = `import { exec } from 'child_process';
+import { ChatClient } from '@acme/chat-sdk';
+const client = new ChatClient();
+export async function a() {
+  const r = await client.chat.completions.create({ model: 'm', messages: [] });
+  return r.id;
+}
+export function b(r) {
+  exec('echo ' + r.choices[0].text);
+}
+export function c(r) {
+  const text = r.output_text;
+  exec('echo ' + text);
+}
+`;
+      expect(await flows(code)).toEqual([]);
+    });
+
+    it('a nested function whose parameter shadows the response, and a read before the call', async () => {
+      const code = `import { exec } from 'child_process';
+import { ChatClient } from '@acme/chat-sdk';
+const client = new ChatClient();
+export async function a(prev) {
+  exec('echo ' + prev.choices[0].text);
+  const r = await client.completions.create({ model: 'm', prompt: 'x' });
+  const run = (r) => exec('echo ' + r.choices[0].text);
+  run({ choices: [{ text: 'fixed' }] });
+  return r.id;
+}
+`;
+      expect(await flows(code)).toEqual([]);
+    });
   });
 
   describe('negatives', () => {

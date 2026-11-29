@@ -12,39 +12,69 @@
  *   const row = await knex('t').where({ id }).first();
  *   db.get('SELECT …', [id], (err, row) => …);                    // sqlite3 callback
  *
- * The bound names are `db_input` sources. A flow from one is kept only into
- * an XSS sink of an HTML response (stored XSS, CWE-79): the value is built
- * into a string with markup tags, or the function sets an HTML content type.
- * A query that selects only aggregates (`SELECT COUNT(*) AS n`) reads
- * numbers and is no source.
+ * The bound names are `db_input` sources; the bindings are read from the
+ * syntax tree (declarators and assignments). A flow from one is kept only
+ * into an XSS sink of an HTML response (stored XSS, CWE-79), and only when
+ * the response carries text of the row: taint is followed per field through
+ * the function that read the row (`fieldTaint`), and these are no text of it:
  *
- * Remote API responses. The text a chat-completion or messages API call
- * returns is written by a third party:
+ *   - `.length`, a value used only as a condition (`row ? '<p>a</p>' : …`,
+ *     `if`, a comparison, `!row`, the left side of `&&`), `typeof`;
+ *   - a number or date made of it: `Number(…)`, `parseInt(…)`, `Math.*`,
+ *     arithmetic, `.toFixed(…)`, `new Date(…)`, a `Date` getter or formatter;
+ *   - an `id` / `*_id` column the file's schema declares numeric (a `CREATE
+ *     TABLE` statement, a drizzle table) and an aggregate, `CAST(… AS INT)`
+ *     or `LENGTH(…)` item of the SELECT list.
  *
- *   const r = await client.chat.completions.create({ … });
- *   const text = r.choices[0].message.content;
+ * The response is HTML when the sink is a DOM HTML sink, the function sets an
+ * HTML content type, the value is built into markup, or, in a file that
+ * imports Express, the sink is `res.send(string)`: Express sends a string as
+ * `text/html` unless a content type is set. `res.send(row)` (an object or an
+ * array) is JSON. A query that selects only aggregates (`SELECT COUNT(*) AS
+ * n`) reads numbers and is no source.
  *
- * (also `r.choices[0].text`, `r.output_text`, `r.content[0].text`). The name
- * bound to that text is a `network_input` source, kept only into SQL,
- * command, path and HTML sinks.
+ * Remote API responses. The text these SDK calls return is written by a
+ * third party:
+ *
+ *   - chat-completion: `const r = await X.chat.completions.create(…)`, text at
+ *     `r.choices[i].message.content`;
+ *   - completion: `X.completions.create(…)`, text at `r.choices[i].text`;
+ *   - responses: `X.responses.create(…)`, text at `r.output_text`;
+ *   - messages: `X.messages.create(…)`, text at `r.content[i].text`.
+ *
+ * A read of the text counts only in the function that bound the response
+ * (or a function nested in it that does not rebind the name), after the
+ * binding. The name bound to that text, or the read itself when used inline,
+ * is a `network_input` source, kept only into SQL, command, path and HTML
+ * sinks.
  *
  * Flows from both kinds are reported with a lower confidence than request
  * input.
  */
 
+import type { Node as SyntaxNode } from 'web-tree-sitter';
 import type { CircleIR, DFGDef, MethodInfo, SinkType, TaintFlowInfo, TaintPath, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
-import { closing, functionSpans, lineOf, lineStarts } from './js-source-text.js';
+import { functionSpans, lineStarts } from './js-source-text.js';
+import { importsExpress } from './js-express-handlers.js';
 
 /** Confidence ceiling for a flow from stored or remote content. */
 const STORED_CONTENT_CONFIDENCE = 0.6;
-
-const IDENT = String.raw`[A-Za-z_$][\w$]*`;
 
 /** Methods that run a query and return its rows when called with SQL text. */
 const SQL_READ_METHODS = new Set(['get', 'all', 'each', 'query', 'execute', 'first', 'one', 'oneOrNone', 'any', 'many', 'manyOrNone']);
 /** better-sqlite3 / sqlite3 statement readers after `.prepare(sql)`. */
 const STATEMENT_READ_METHODS = new Set(['get', 'all', 'iterate']);
+/** sqlite3 / mysql reads that hand the rows to a callback. */
+const CALLBACK_READ_METHODS = new Set(['get', 'all', 'each', 'query', 'execute']);
+const KNEX_READS = new Set(['first', 'select', 'where', 'pluck']);
+const KNEX_WRITES = new Set(['insert', 'update', 'del', 'delete', 'count', 'sum', 'avg', 'increment', 'decrement']);
+
+const FUNCTION_TYPES = new Set([
+  'arrow_function', 'function_expression', 'function', 'function_declaration', 'method_definition',
+  'generator_function', 'generator_function_declaration',
+]);
+
 /**
  * The select list of a `SELECT … FROM` statement's text (after an optional
  * `(` and `WITH …` prefix), or undefined when the text is not one.
@@ -78,8 +108,10 @@ function isAggregateOnly(sql: string): boolean {
 /** Sink types a remote API response is followed into. */
 const REMOTE_RESPONSE_SINKS: ReadonlySet<SinkType> = new Set<SinkType>(['sql_injection', 'command_injection', 'path_traversal', 'xss']);
 
-/** `X.chat.completions.create(` and the other response-producing SDK calls. */
-const REMOTE_API_CALL = /(?:\.chat\.completions|\.completions|\.responses|\.messages)\s*\.\s*create\s*\(/;
+/** `X.chat.completions.create`, `X.completions.create`, `X.responses.create`, `X.messages.create` (callee text, `?.` as `.`). */
+const REMOTE_API_CALLEE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:chat\.completions|completions|responses|messages)\.create$/;
+/** A read of the response text, in normalised text: `r.choices[0].message.content`, `r.choices[0].text`, `r.output_text`, `r.content[0].text`. */
+const REMOTE_TEXT_READ = /^([A-Za-z_$][\w$]*)(?:\.choices\[\d+\]\.(?:message\.content|text)|\.output_text|\.content\[\d+\]\.text)$/;
 
 /** DOM sinks: their content is HTML whatever the response type. */
 const DOM_HTML_SINKS = new Set(['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'write', 'writeln']);
@@ -94,330 +126,408 @@ interface Found {
   detail: string;
 }
 
-/** The names a declaration target binds: `x`, `{ rows }`, `{ rows: r }`, `[rows]`, `[[row]]`. */
-function boundNames(target: string): string[] {
-  const t = target.trim();
-  if (new RegExp(`^${IDENT}$`).test(t)) return [t];
-  if (!t.startsWith('{') && !t.startsWith('[')) return [];
-  const out: string[] = [];
-  const inner = t.slice(1, -1);
-  let depth = 0;
-  let start = 0;
-  const parts: string[] = [];
-  for (let i = 0; i < inner.length; i++) {
-    const c = inner[i];
-    if (c === '{' || c === '[') depth++;
-    else if (c === '}' || c === ']') depth--;
-    else if (c === ',' && depth === 0) { parts.push(inner.slice(start, i)); start = i + 1; }
+// ---------------------------------------------------------------------------
+// The per-file index
+// ---------------------------------------------------------------------------
+
+/** A `const` / `let` / `var` bound to one string or template literal. */
+interface StringConst {
+  /** End offset of the declarator: the text holds after it. */
+  at: number;
+  scope: SyntaxNode;
+  text: string;
+  /** `const`, and a literal without `${…}`. */
+  fixed: boolean;
+}
+
+/** How a name bound to a database read holds the rows: a row or rows (`'record'`), or one column's value. */
+type Held = 'record' | 'value';
+
+/** A database read and the names bound to its rows. */
+interface DbRead {
+  line: number;
+  names: BoundName[];
+  detail: string;
+  /** The SQL text, when the read has one. */
+  sql?: string;
+  /** The SQL text is one literal (or a `const` bound to one) with no `${…}`. */
+  fixed: boolean;
+  /** knex: the table the chain starts from. */
+  table?: string;
+  /** The function the names are bound in (the root at module level). */
+  scope: SyntaxNode;
+}
+
+/** A read of a remote response's text. */
+interface RemoteRead extends Found {
+  /** The name the response is bound to. */
+  response: string;
+  /** The line of the binding of the response the read uses. */
+  callLine: number;
+  scope: SyntaxNode;
+}
+
+/**
+ * Syntax-tree facts of one JS/TS file that the database-read and remote
+ * response rules share; built once per file by `jsStoredContentIndex` and
+ * valid while its tree is.
+ */
+export interface JsStoredContentIndex {
+  readonly root: SyntaxNode;
+  readonly code: string;
+  readonly lines: readonly string[];
+  /** Declarators, assignments and `for … of` statements, in source order. */
+  readonly bindings: readonly SyntaxNode[];
+  readonly calls: readonly SyntaxNode[];
+  readonly members: readonly SyntaxNode[];
+  /** `const`/`let`/`var` names bound to a string or template literal. */
+  readonly strings: ReadonlyMap<string, readonly StringConst[]>;
+  /** Some string literal holds a SELECT (a JSX `<select>` is not one). */
+  readonly hasSelect: boolean;
+  readonly knex: boolean;
+  /** Numeric `id` / `*_id` columns by lower-case table name, from the file's schema. */
+  readonly numericIds: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Memoised results. */
+  dbReads?: DbRead[];
+  remoteReads?: RemoteRead[];
+  fieldTaint?: Map<number, FieldTaint | undefined>;
+  scopeSites?: Map<number, ScopeSites>;
+  callsByRow?: Map<number, SyntaxNode[]>;
+}
+
+function unwrap(n: SyntaxNode | null | undefined): SyntaxNode | null {
+  let cur = n ?? null;
+  while (cur && ['parenthesized_expression', 'non_null_expression', 'as_expression', 'satisfies_expression', 'type_assertion', 'await_expression'].includes(cur.type)) {
+    cur = cur.namedChild(0);
   }
-  parts.push(inner.slice(start));
-  for (const raw of parts) {
-    let p = raw.trim().replace(/^\.\.\./, '');
-    if (!p) continue;
-    if (t.startsWith('{')) {
-      const colon = p.indexOf(':');
-      if (colon >= 0) p = p.slice(colon + 1).trim();
-    }
-    const eq = p.indexOf('=');
-    if (eq >= 0) p = p.slice(0, eq).trim();
-    out.push(...boundNames(p));
+  return cur;
+}
+
+const norm = (t: string): string => t.replace(/\s+/g, '').replace(/\?\./g, '.');
+
+function enclosingFunction(n: SyntaxNode): SyntaxNode | null {
+  for (let p = n.parent; p; p = p.parent) if (FUNCTION_TYPES.has(p.type)) return p;
+  return null;
+}
+
+function isAncestor(a: SyntaxNode, b: SyntaxNode): boolean {
+  for (let n: SyntaxNode | null = b; n; n = n.parent) if (n.id === a.id) return true;
+  return false;
+}
+
+/** Parameter names of a function node (identifiers, destructured names left out). */
+function paramNames(fn: SyntaxNode): string[] {
+  const single = fn.childForFieldName('parameter');
+  if (single?.type === 'identifier') return [single.text];
+  const out: string[] = [];
+  const params = fn.childForFieldName('parameters');
+  for (const raw of params?.namedChildren ?? []) {
+    let p: SyntaxNode | null = raw;
+    if (p && (p.type === 'required_parameter' || p.type === 'optional_parameter')) p = p.childForFieldName('pattern');
+    if (p?.type === 'assignment_pattern') p = p.childForFieldName('left');
+    out.push(p?.type === 'identifier' ? p.text : '');
   }
   return out;
 }
 
-/** The SQL text of a call's first argument: a literal, or a same-function `const` bound to one. */
-function sqlTextOf(firstArg: string, code: string, before: number): string | undefined {
-  const a = firstArg.trim();
-  const lit = /^(['"`])([\s\S]*)\1$/.exec(a);
-  if (lit) return lit[2];
-  if (!new RegExp(`^${IDENT}$`).test(a)) return undefined;
-  const decl = new RegExp(`(?<![\\w$.])(?:const|let|var)\\s+${a.replace(/\$/g, '\\$')}\\s*(?::[^=]+)?=\\s*(['"\`])([\\s\\S]*?)\\1\\s*[;\\n]`, 'g');
-  let text: string | undefined;
-  for (const m of code.slice(0, before).matchAll(decl)) text = m[2];
-  return text;
+/** The text of a string or template literal node (without its quotes), with whether it has `${…}`. */
+function literalText(n: SyntaxNode | null): { text: string; fixed: boolean } | undefined {
+  if (n?.type === 'string') return { text: n.text.slice(1, -1), fixed: true };
+  if (n?.type === 'template_string') {
+    return { text: n.text.slice(1, -1), fixed: !n.namedChildren.some(c => c?.type === 'template_substitution') };
+  }
+  return undefined;
 }
 
-/** Top-level arguments of the call whose `(` is at `open` (literal text kept from `code`). */
-function callArgs(code: string, masked: string, open: number, close: number): string[] {
-  const args: string[] = [];
-  let depth = 0;
-  let start = open + 1;
-  for (let i = open + 1; i < close; i++) {
-    const c = masked[i];
-    if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') depth--;
-    else if (c === ',' && depth === 0) { args.push(code.slice(start, i)); start = i + 1; }
+const NUMERIC_SQL_TYPE = /^(?:int|integer|bigint|smallint|tinyint|mediumint|int2|int4|int8|serial|bigserial|smallserial|real|float|double|numeric|decimal)\b/i;
+const DRIZZLE_NUMERIC = /^(?:integer|int|serial|bigserial|smallserial|bigint|smallint|tinyint|mediumint|real|doublePrecision|double|numeric|decimal)$/;
+/** A key column by its conventional name: `id`, `author_id`, `authorId`. */
+const ID_COLUMN = /^(?:id|[a-z][\w]*_id|[a-z][\w]*Id)$/;
+
+/** Numeric `id` / `*_id` columns of the `CREATE TABLE` statements in a SQL text. */
+function createTableIds(sql: string, out: Map<string, Set<string>>): void {
+  for (const m of sql.matchAll(/create\s+(?:temp(?:orary)?\s+)?table\s+(?:if\s+not\s+exists\s+)?[`"[]?([\w.]+)[`"\]]?\s*\(/gi)) {
+    const open = m.index! + m[0].length - 1;
+    let depth = 0;
+    let end = -1;
+    for (let i = open; i < sql.length; i++) {
+      if (sql[i] === '(') depth++;
+      else if (sql[i] === ')' && --depth === 0) { end = i; break; }
+    }
+    if (end < 0) continue;
+    const table = m[1]!.toLowerCase().split('.').pop()!;
+    const set = out.get(table) ?? new Set<string>();
+    let d = 0;
+    let start = open + 1;
+    const defs: string[] = [];
+    for (let i = open + 1; i < end; i++) {
+      if (sql[i] === '(') d++;
+      else if (sql[i] === ')') d--;
+      else if (sql[i] === ',' && d === 0) { defs.push(sql.slice(start, i)); start = i + 1; }
+    }
+    defs.push(sql.slice(start, end));
+    for (const def of defs) {
+      const col = /^\s*[`"[]?([A-Za-z_][\w]*)[`"\]]?\s+([A-Za-z]+)/.exec(def);
+      if (col && ID_COLUMN.test(col[1]!) && NUMERIC_SQL_TYPE.test(col[2]!)) set.add(col[1]!.toLowerCase());
+    }
+    if (set.size > 0) out.set(table, set);
   }
-  if (code.slice(start, close).trim() !== '') args.push(code.slice(start, close));
-  return args;
 }
 
-/** The parameter list of a function expression `text` starts with (`(err, row) => …`, `function (err, row) {…}`). */
-function callbackParams(text: string): string | undefined {
-  let t = text;
-  if (t.startsWith('async')) t = t.slice(5).trimStart();
-  if (t.startsWith('function')) {
-    t = t.slice(8).trimStart();
-    let k = 0;
-    while (k < t.length && /[\w$]/.test(t[k]!)) k++;
-    t = t.slice(k).trimStart();
+/** Build the index of a JS/TS file's tree (see `JsStoredContentIndex`). */
+export function jsStoredContentIndex(root: SyntaxNode, code: string): JsStoredContentIndex {
+  const bindings: SyntaxNode[] = [];
+  const calls: SyntaxNode[] = [];
+  const members: SyntaxNode[] = [];
+  const strings = new Map<string, StringConst[]>();
+  const numericIds = new Map<string, Set<string>>();
+  const mayHaveSelect = /\bselect\s/i.test(code);
+  const mayHaveSchema = /create\s+(?:temp(?:orary)?\s+)?table/i.test(code) || /\b(?:pg|mysql|sqlite|singlestore)Table\s*\(/.test(code);
+  let hasSelect = false;
+  const tables: SyntaxNode[] = [];
+  const stack: SyntaxNode[] = [root];
+  while (stack.length > 0) {
+    const n = stack.pop()!;
+    switch (n.type) {
+      case 'variable_declarator': {
+        bindings.push(n);
+        const name = n.childForFieldName('name');
+        const lit = literalText(n.childForFieldName('value'));
+        if (name?.type === 'identifier' && lit) {
+          const kind = n.parent?.type === 'lexical_declaration' ? n.parent.child(0)?.type : 'var';
+          const list = strings.get(name.text) ?? [];
+          list.push({ at: n.endIndex, scope: enclosingFunction(n) ?? root, text: lit.text, fixed: kind === 'const' && lit.fixed });
+          strings.set(name.text, list);
+        }
+        break;
+      }
+      case 'assignment_expression':
+      case 'augmented_assignment_expression':
+      case 'for_in_statement':
+        bindings.push(n);
+        break;
+      case 'call_expression':
+        calls.push(n);
+        if (mayHaveSchema && /^(?:[\w$]+\.)?(?:pg|mysql|sqlite|singlestore)Table$/.test(norm(n.childForFieldName('function')?.text ?? ''))) tables.push(n);
+        break;
+      case 'member_expression':
+        members.push(n);
+        break;
+      case 'string':
+      case 'template_string':
+        if (mayHaveSelect && !hasSelect && /\bselect\s/i.test(n.text)) hasSelect = true;
+        if (mayHaveSchema && /create\s+(?:temp(?:orary)?\s+)?table/i.test(n.text)) createTableIds(n.text.slice(1, -1), numericIds);
+        break;
+    }
+    for (let i = n.namedChildCount - 1; i >= 0; i--) {
+      const c = n.namedChild(i);
+      if (c) stack.push(c);
+    }
   }
-  if (!t.startsWith('(')) return undefined;
-  const close = t.indexOf(')');
-  const inner = close < 0 ? '' : t.slice(1, close);
-  return close < 0 || inner.includes('(') ? undefined : inner;
+  // drizzle: `pgTable('posts', { id: serial('id'), authorId: integer('author_id') })`.
+  for (const t of tables) {
+    const args = t.childForFieldName('arguments');
+    const name = literalText(args?.namedChild(0) ?? null)?.text.toLowerCase();
+    const cols = args?.namedChild(1);
+    if (!name || cols?.type !== 'object') continue;
+    const set = numericIds.get(name) ?? new Set<string>();
+    for (const pair of cols.namedChildren) {
+      if (pair?.type !== 'pair') continue;
+      const key = pair.childForFieldName('key')?.text.replace(/^['"]|['"]$/g, '') ?? '';
+      let v = pair.childForFieldName('value');
+      while (v?.type === 'call_expression' && v.childForFieldName('function')?.type === 'member_expression') v = v.childForFieldName('function')!.childForFieldName('object');
+      if (v?.type !== 'call_expression' || !DRIZZLE_NUMERIC.test(v.childForFieldName('function')?.text ?? '')) continue;
+      const column = literalText(v.childForFieldName('arguments')?.namedChild(0) ?? null)?.text ?? key;
+      for (const c of [key, column]) if (ID_COLUMN.test(c)) set.add(c.toLowerCase());
+    }
+    if (set.size > 0) numericIds.set(name, set);
+  }
+  bindings.sort((a, b) => a.startIndex - b.startIndex);
+  return {
+    root, code, lines: code.split('\n'), bindings, calls, members, strings, hasSelect, numericIds,
+    knex: /(?:from\s+|require\s*\(\s*)['"]knex['"]/.test(code),
+  };
 }
+
+// ---------------------------------------------------------------------------
+// Database reads
+// ---------------------------------------------------------------------------
 
 /**
- * Does the right-hand side at `at` (after `=`) read rows from a database?
- * Returns a short description of the read, or undefined.
+ * The SQL text of a query argument: a literal, a `+` concatenation that
+ * starts with one, or a `const` / `let` / `var` of the enclosing functions
+ * bound to a literal before `at`. `fixed` when it is one literal (or a
+ * `const` bound to one) with no `${…}`.
  */
-function databaseRead(code: string, masked: string, at: number, knexBound: boolean): string | undefined {
-  const segs = readChain(masked, at);
-  if (segs.length === 0) return undefined;
-  const text = (upTo: number): string => segs.slice(0, upTo + 1).map(x => x.name + (x.open >= 0 ? '(…)' : '')).join('.');
-  const selects = (s: ChainSegment): boolean => {
-    const sql = sqlTextOf(callArgs(code, masked, s.open, s.close)[0] ?? '', code, at);
-    return sql !== undefined && isSelectText(sql) && !isAggregateOnly(sql);
+function sqlTextOf(index: JsStoredContentIndex, arg: SyntaxNode | null, at: SyntaxNode): { text: string; fixed: boolean } | undefined {
+  const a = unwrap(arg);
+  if (!a) return undefined;
+  const lit = literalText(a);
+  if (lit) return lit;
+  if (a.type === 'binary_expression' && a.child(1)?.type === '+') {
+    const left = sqlTextOf(index, a.childForFieldName('left'), at);
+    return left ? { text: `${left.text} ? `, fixed: false } : undefined;
+  }
+  if (a.type !== 'identifier') return undefined;
+  let best: StringConst | undefined;
+  for (const s of index.strings.get(a.text) ?? []) {
+    if (s.at <= at.startIndex && isAncestor(s.scope, at) && (!best || s.at > best.at)) best = s;
+  }
+  return best ? { text: best.text, fixed: best.fixed } : undefined;
+}
+
+/** The calls of a member / call chain, innermost first, and its head: `db().prepare(sql).get(id)` → `db()`, `prepare`, `get`. */
+function callChain(value: SyntaxNode): { calls: SyntaxNode[] } {
+  const calls: SyntaxNode[] = [];
+  let cur: SyntaxNode | null = unwrap(value);
+  while (cur) {
+    if (cur.type === 'call_expression') { calls.push(cur); cur = unwrap(cur.childForFieldName('function')); }
+    else if (cur.type === 'member_expression') cur = unwrap(cur.childForFieldName('object'));
+    else break;
+  }
+  calls.reverse();
+  return { calls };
+}
+
+/** The method a call calls on a receiver (`db.get(…)` → `get`), or undefined for a plain function call. */
+function methodOf(call: SyntaxNode): string | undefined {
+  const f = call.childForFieldName('function');
+  return f?.type === 'member_expression' ? f.childForFieldName('property')?.text : undefined;
+}
+
+const firstArg = (call: SyntaxNode): SyntaxNode | null => call.childForFieldName('arguments')?.namedChild(0) ?? null;
+
+/** Does the value read rows from a database? A short description, the SQL and the knex table. */
+function databaseRead(index: JsStoredContentIndex, value: SyntaxNode): Omit<DbRead, 'line' | 'names' | 'scope'> | undefined {
+  const { calls } = callChain(value);
+  if (calls.length === 0) return undefined;
+  /** `db.prepare(…).get(…)`, `this.pool.query(…)`, `db(…).all(…)`. */
+  const describe = (upTo: number): string => {
+    const first = calls[0]!;
+    const f = first.childForFieldName('function');
+    const m0 = methodOf(first);
+    let out = m0 ? `${norm(f?.childForFieldName('object')?.text ?? '').slice(0, 40)}.${m0}(…)` : `${norm(f?.text ?? '').slice(0, 40)}(…)`;
+    for (const c of calls.slice(1, upTo + 1)) out += `.${methodOf(c) ?? ''}(…)`;
+    return out;
   };
-  // A method of a receiver (`db.get(…)`, `db().all(…)`, `this.pool.query(…)`).
-  for (let k = 1; k < segs.length; k++) {
-    const seg = segs[k]!;
-    if (seg.open < 0) continue;
+  const select = (c: SyntaxNode): { text: string; fixed: boolean } | undefined => {
+    const sql = sqlTextOf(index, firstArg(c), c);
+    return sql && isSelectText(sql.text) && !isAggregateOnly(sql.text) ? sql : undefined;
+  };
+  for (let k = 0; k < calls.length; k++) {
+    const c = calls[k]!;
+    const m = methodOf(c);
+    if (!m) continue;
     // `db.prepare('SELECT …').get(…)`
-    if (seg.name === 'prepare') {
-      const next = segs[k + 1];
-      return next && next.open >= 0 && STATEMENT_READ_METHODS.has(next.name) && selects(seg) ? text(k + 1) : undefined;
+    if (m === 'prepare') {
+      const next = calls[k + 1];
+      const sql = next && STATEMENT_READ_METHODS.has(methodOf(next) ?? '') ? select(c) : undefined;
+      return sql ? { detail: describe(k + 1), sql: sql.text, fixed: sql.fixed } : undefined;
     }
     // `db.get('SELECT …', …)`, `pool.query('SELECT …')`, `conn.execute(sql)`.
-    // (`first()` without SQL text is a knex chain, decided below.)
-    if (SQL_READ_METHODS.has(seg.name) && selects(seg)) return text(k);
+    if (SQL_READ_METHODS.has(m)) {
+      const sql = select(c);
+      if (sql) return { detail: describe(k), sql: sql.text, fixed: sql.fixed };
+    }
   }
   // knex: `knex('t').where(…).first()` / `db('t').select('name')`.
-  const head = segs[0]!;
-  if (knexBound && head.open >= 0 && /^\s*['"`][\w.]+['"`]\s*$/.test(callArgs(code, masked, head.open, head.close)[0] ?? '')) {
-    const calls = segs.slice(1).filter(x => x.open >= 0).map(x => x.name);
-    if (calls.some(n => KNEX_READS.has(n)) && !calls.some(n => KNEX_WRITES.has(n))) {
-      return `${head.name}(…)${calls.includes('first') ? '.first()' : ''}`;
+  const first = calls[0]!;
+  const table = !methodOf(first) ? literalText(firstArg(first)) : undefined;
+  if (index.knex && table?.fixed && /^[\w.]+$/.test(table.text) && (first.childForFieldName('arguments')?.namedChildCount ?? 0) === 1) {
+    const names = calls.slice(1).map(c => methodOf(c) ?? '');
+    if (names.some(n => KNEX_READS.has(n)) && !names.some(n => KNEX_WRITES.has(n))) {
+      return { detail: `${norm(first.childForFieldName('function')?.text ?? '')}(…)${names.includes('first') ? '.first()' : ''}`, fixed: false, table: table.text.toLowerCase() };
     }
   }
   return undefined;
 }
 
-const KNEX_READS = new Set(['first', 'select', 'where', 'pluck']);
-const KNEX_WRITES = new Set(['insert', 'update', 'del', 'delete', 'count', 'sum', 'avg', 'increment', 'decrement']);
-
-/** One link of a member / call chain; `open` / `close` are the call's parentheses, -1 when not called. */
-interface ChainSegment {
+/** A name a binding pattern binds; `key` is the property it is read from (`{ id }`, `{ id: postId }`). */
+interface BoundName {
   name: string;
-  open: number;
-  close: number;
+  held: Held;
+  node: SyntaxNode;
+  key?: string;
 }
 
-/**
- * The member / call chain starting at `at` in literal-masked text, after an
- * optional `await`: `await db().prepare(sql).get(id)` → `db()`, `prepare(…)`,
- * `get(…)`.
- */
-function readChain(masked: string, at: number): ChainSegment[] {
-  let i = at;
-  const skipSpace = (): void => { while (i < masked.length && /\s/.test(masked[i]!)) i++; };
-  const ident = (): string | undefined => {
-    const from = i;
-    while (i < masked.length && /[\w$]/.test(masked[i]!)) i++;
-    const id = masked.slice(from, i);
-    return id !== '' && !/^\d/.test(id) ? id : undefined;
-  };
-  skipSpace();
-  if (masked.startsWith('await', i) && /\s/.test(masked[i + 5] ?? '')) { i += 5; skipSpace(); }
-  const segs: ChainSegment[] = [];
-  const first = ident();
-  if (!first) return segs;
-  segs.push({ name: first, open: -1, close: -1 });
-  for (;;) {
-    const save = i;
-    skipSpace();
-    const last = segs[segs.length - 1]!;
-    if (masked[i] === '(' && last.open < 0) {
-      const end = closing(masked, i);
-      if (end < 0) { i = save; break; }
-      last.open = i;
-      last.close = end;
-      i = end + 1;
-      continue;
-    }
-    if (masked[i] === '?' && masked[i + 1] === '.') i += 2;
-    else if (masked[i] === '.') i += 1;
-    else { i = save; break; }
-    skipSpace();
-    const id = ident();
-    if (!id) { i = save; break; }
-    segs.push({ name: id, open: -1, close: -1 });
+/** The names a binding pattern binds, with how each holds a database read's rows. */
+function patternNames(p: SyntaxNode | null, held: Held, out: BoundName[], key?: string): void {
+  if (!p) return;
+  switch (p.type) {
+    case 'identifier':
+      out.push({ name: p.text, held, node: p, ...(key !== undefined ? { key } : {}) });
+      return;
+    case 'object_pattern':
+      for (const c of p.namedChildren) {
+        if (!c) continue;
+        // pg's result object: `{ rows }` holds the rows; any other key is one column.
+        if (c.type === 'shorthand_property_identifier_pattern') out.push({ name: c.text, held: held === 'record' && c.text === 'rows' ? 'record' : 'value', node: c, key: c.text });
+        else if (c.type === 'pair_pattern') {
+          const k = c.childForFieldName('key')?.text.replace(/^['"]|['"]$/g, '') ?? '';
+          patternNames(c.childForFieldName('value'), held === 'record' && k === 'rows' ? 'record' : 'value', out, k);
+        } else if (c.type === 'rest_pattern') patternNames(c.namedChild(0), held, out);
+        else if (c.type === 'object_assignment_pattern') {
+          const left = c.childForFieldName('left');
+          patternNames(left, 'value', out, left?.text);
+        }
+      }
+      return;
+    case 'array_pattern':
+      for (const c of p.namedChildren) patternNames(c, held, out);
+      return;
+    case 'assignment_pattern':
+      patternNames(p.childForFieldName('left'), held, out);
+      return;
+    case 'rest_pattern':
+      patternNames(p.namedChild(0), held, out);
+      return;
   }
-  return segs;
 }
 
-/** Does the file import knex (ES or CommonJS)? Its default binding builds queries. */
-function importsKnex(code: string): boolean {
-  return /(?:from\s+|require\s*\(\s*)['"]knex['"]/.test(code);
+/** The database reads of a file, with the names bound to their rows (memoised on the index). */
+function databaseReads(index: JsStoredContentIndex): DbRead[] {
+  if (index.dbReads) return index.dbReads;
+  const out: DbRead[] = [];
+  index.dbReads = out;
+  if (!index.hasSelect && !index.knex) return out;
+  // `const <target> = <read>` and `<target> = <read>`.
+  for (const b of index.bindings) {
+    const target = b.type === 'variable_declarator' ? b.childForFieldName('name') : b.type === 'assignment_expression' ? b.childForFieldName('left') : null;
+    const value = b.type === 'variable_declarator' ? b.childForFieldName('value') : b.type === 'assignment_expression' ? b.childForFieldName('right') : null;
+    if (!target || !value) continue;
+    const read = databaseRead(index, value);
+    if (!read) continue;
+    const names: DbRead['names'] = [];
+    patternNames(target, 'record', names);
+    if (names.length === 0) continue;
+    out.push({ ...read, line: target.startPosition.row + 1, names, scope: enclosingFunction(b) ?? index.root });
+  }
+  // sqlite3 / mysql callbacks: `db.get('SELECT …', [id], (err, row) => …)`, also on `db().get(…)`.
+  for (const c of index.calls) {
+    if (!CALLBACK_READ_METHODS.has(methodOf(c) ?? '')) continue;
+    const sql = sqlTextOf(index, firstArg(c), c);
+    if (!sql || !isSelectText(sql.text) || isAggregateOnly(sql.text)) continue;
+    const args = c.childForFieldName('arguments')?.namedChildren ?? [];
+    const cb = args[args.length - 1];
+    if (!cb || !FUNCTION_TYPES.has(cb.type)) continue;
+    const params = cb.childForFieldName('parameters')?.namedChildren ?? [];
+    let p: SyntaxNode | null = params[1] ?? null;
+    if (p && (p.type === 'required_parameter' || p.type === 'optional_parameter')) p = p.childForFieldName('pattern');
+    if (p?.type !== 'identifier') continue;
+    out.push({ line: cb.startPosition.row + 1, names: [{ name: p.text, held: 'record', node: p }], detail: `${methodOf(c)}(…) callback`, sql: sql.text, fixed: false, scope: cb });
+  }
+  return out;
 }
 
 /**
  * Names bound to rows a database query reads back, with their lines. See the
  * module comment for the shapes.
  */
-export function findJsDatabaseReadSources(code: string, language: string, types: readonly TypeInfo[]): TaintSource[] {
-  if (language !== 'javascript' && language !== 'typescript') return [];
-  if (!/\bselect\s/i.test(code) && !importsKnex(code)) return [];
-  const masked = maskLiterals(code);
-  const starts = lineStarts(code);
-  const knex = importsKnex(code);
+export function findJsDatabaseReadSources(index: JsStoredContentIndex | undefined, language: string, types: readonly TypeInfo[]): TaintSource[] {
+  if (!index || (language !== 'javascript' && language !== 'typescript')) return [];
   const found: Found[] = [];
-
-  // `const <target> = <read>` and `<name> = <read>`.
-  const declRe = new RegExp(String.raw`(?<![\w$.])(?:(?:const|let|var)\s+(${IDENT}|\{[^{}=]*\}|\[[^\[\]=]*(?:\[[^\[\]=]*\][^\[\]=]*)?\])|(${IDENT}))\s*(?::[^=;]+?)?=(?![=>])`, 'g');
-  for (const m of masked.matchAll(declRe)) {
-    const at = m.index! + m[0].length;
-    const target = m[1] ?? m[2]!;
-    const read = databaseRead(code, masked, at, knex);
-    if (!read) continue;
-    const line = lineOf(starts, m.index!);
-    for (const name of boundNames(target)) found.push({ name, line, detail: read });
-  }
-
-  // sqlite3 / mysql callbacks: `db.get('SELECT …', [id], (err, row) => …)`, also on `db().get(…)`.
-  for (const m of masked.matchAll(/\.\s*(get|all|each|query|execute)\s*\(/g)) {
-    const method = m[1]!;
-    const open = m.index! + m[0].length - 1;
-    const close = closing(masked, open);
-    if (close < 0) continue;
-    const args = callArgs(code, masked, open, close);
-    const sql = sqlTextOf(args[0] ?? '', code, m.index!);
-    if (sql === undefined || !isSelectText(sql) || isAggregateOnly(sql)) continue;
-    const last = (args[args.length - 1] ?? '').trim();
-    const params = callbackParams(last);
-    const rawSecond = params?.split(',')[1];
-    const cut = rawSecond === undefined ? -1 : rawSecond.search(/[:=]/);
-    const second = (cut >= 0 ? rawSecond!.slice(0, cut) : rawSecond)?.trim();
-    if (!second || !new RegExp(`^${IDENT}$`).test(second)) continue;
-    const lastAt = code.lastIndexOf(last, close);
-    found.push({ name: second, line: lineOf(starts, lastAt >= 0 ? lastAt : m.index!), detail: `${method}(…) callback` });
-  }
-
+  for (const r of databaseReads(index)) for (const n of r.names) found.push({ name: n.name, line: r.line, detail: r.detail });
   return toSources(found, types, 'db_input', LOCATION_DB);
-}
-
-/** A read of a remote API response's text, and the line of the call that returned the response. */
-interface RemoteRead extends Found {
-  /** The line of `const <response> = await X.create(…)`; undefined when the binding is not above the read. */
-  callLine?: number;
-  /** The name the response is bound to. */
-  response: string;
-}
-
-/**
- * Reads of the text a remote chat-completion or messages API call returns:
- * the names bound to it (or '' for a read used inline on its line), with
- * their lines and the line of the call that returned the response.
- */
-function remoteResponseReads(code: string): RemoteRead[] {
-  if (!REMOTE_API_CALL.test(code)) return [];
-  const masked = maskLiterals(code);
-  const starts = lineStarts(code);
-  // Names bound to a response: `const r = await client.chat.completions.create(…)`.
-  const bindings: Array<{ name: string; line: number }> = [];
-  const respRe = new RegExp(String.raw`(?<![\w$.])(?:const|let|var)\s+(${IDENT})\s*(?::[^=;]+?)?=\s*(?:await\s+)?${IDENT}(?:\s*\.\s*${IDENT})*?(?:\.chat\.completions|\.completions|\.responses|\.messages)\s*\.\s*create\s*\(`, 'g');
-  for (const m of masked.matchAll(respRe)) bindings.push({ name: m[1]!, line: lineOf(starts, m.index!) });
-  if (bindings.length === 0) return [];
-  const names = [...new Set(bindings.map(b => b.name))].map(n => n.replace(/\$/g, '\\$')).join('|');
-  const opt = String.raw`\s*(?:\?\.|\.)\s*`;
-  const index = String.raw`\s*(?:\?\.)?\s*\[\s*\d+\s*\]`;
-  const text = new RegExp(String.raw`(?<![\w$.])(${names})(?:${opt}choices${index}${opt}(?:message${opt}content|text)|${opt}output_text|${opt}content${index}${opt}text)(?![\w$])`);
-  /** The nearest binding of `response` above the read on `line`. */
-  const callLineOf = (response: string, line: number): number | undefined => {
-    let best: number | undefined;
-    for (const b of bindings) if (b.name === response && b.line < line && (best === undefined || b.line > best)) best = b.line;
-    return best;
-  };
-  const found: RemoteRead[] = [];
-  const add = (name: string, line: number, detail: string, response: string): void => {
-    const callLine = callLineOf(response, line);
-    found.push({ name, line, detail, response, ...(callLine !== undefined ? { callLine } : {}) });
-  };
-  const declRe = new RegExp(String.raw`(?<![\w$.])(?:(?:const|let|var)\s+)?(${IDENT})\s*(?::[^=;]+?)?=(?![=>])`, 'g');
-  for (const m of masked.matchAll(declRe)) {
-    const at = m.index! + m[0].length;
-    const end = code.indexOf('\n', at);
-    let rhs = code.slice(at, end < 0 ? code.length : end);
-    // A statement continued on the next lines (`+` / template / open bracket).
-    let k = end;
-    while (k > 0 && /[+(`,[{]\s*$/.test(rhs) && k < code.length) {
-      const next = code.indexOf('\n', k + 1);
-      rhs += '\n' + code.slice(k + 1, next < 0 ? code.length : next);
-      k = next < 0 ? code.length : next;
-    }
-    const read = text.exec(rhs);
-    if (!read) continue;
-    add(m[1]!, lineOf(starts, m.index!), rhs.trim().slice(0, 60), read[1]!);
-  }
-  // Read inline, as a call argument (`exec('echo ' + out.output_text)`): a
-  // source on that line only.
-  const lines = code.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? '';
-    const read = text.exec(line);
-    if (!read || found.some(f => f.line === i + 1)) continue;
-    add('', i + 1, line.trim().slice(0, 60), read[1]!);
-  }
-  return found;
-}
-
-/**
- * Names bound to the text a remote chat-completion or messages API call
- * returns, with their lines.
- */
-export function findJsRemoteResponseSources(code: string, language: string, types: readonly TypeInfo[]): TaintSource[] {
-  if (language !== 'javascript' && language !== 'typescript') return [];
-  return toSources(remoteResponseReads(code), types, 'network_input', LOCATION_REMOTE);
-}
-
-/**
- * For each line that reads a remote API response's text below the call that
- * returned the response: that call's line, and the name the read binds
- * ('' inline). A finding from the read names the call as its source and the
- * read as a step.
- */
-function remoteResponseCallLines(code: string): Map<number, { callLine: number; name: string }> {
-  const out = new Map<number, { callLine: number; name: string }>();
-  for (const r of remoteResponseReads(code)) {
-    if (r.callLine !== undefined && !out.has(r.line)) out.set(r.line, { callLine: r.callLine, name: r.name });
-  }
-  return out;
-}
-
-/** The step a finding from a remote API response lists for the read of its text. */
-function responseReadNote(name: string): string {
-  return name ? `\`${name}\` holds the response text` : 'The response text is read';
-}
-
-/** One string literal, or a template literal without `${…}`: its text. */
-function singleLiteralText(text: string): string | undefined {
-  const t = text.trim();
-  if (/^'(?:[^'\\\n]|\\.)*'$/.test(t) || /^"(?:[^"\\\n]|\\.)*"$/.test(t)) return t.slice(1, -1);
-  if (/^`(?:[^`\\$]|\\.|\$(?!\{))*`$/.test(t)) return t.slice(1, -1);
-  return undefined;
-}
-
-/** The SQL text of a first argument that is one literal, or a `const` bound to one before `before`. */
-function fixedSqlText(firstArg: string, code: string, before: number): string | undefined {
-  const a = firstArg.trim();
-  const lit = singleLiteralText(a);
-  if (lit !== undefined) return lit;
-  if (!new RegExp(`^${IDENT}$`).test(a)) return undefined;
-  const decl = new RegExp(String.raw`(?<![\w$.])const\s+${a.replace(/\$/g, '\\$')}\s*(?::[^=;]+)?=\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|\`(?:[^\`\\$]|\\.|\$(?!\{))*\`)\s*;?\s*$`, 'gm');
-  let text: string | undefined;
-  for (const m of code.slice(0, before).matchAll(decl)) text = m[1]!.slice(1, -1);
-  return text;
 }
 
 /**
@@ -431,41 +541,136 @@ function fixedSqlText(firstArg: string, code: string, before: number): string | 
  * stored data, not that value, and request taint does not flow into them. A
  * row read is still a `db_input` source of its own (`findJsDatabaseReadSources`).
  */
-export function jsParameterisedReadDefIds(defs: readonly DFGDef[], code: string, language: string): Set<number> {
+export function jsParameterisedReadDefIds(defs: readonly DFGDef[], index: JsStoredContentIndex | undefined, language: string): Set<number> {
   const out = new Set<number>();
-  if (language !== 'javascript' && language !== 'typescript') return out;
-  if (!/\bselect\s/i.test(code)) return out;
-  const masked = maskLiterals(code);
-  const starts = lineStarts(code);
+  if (!index || (language !== 'javascript' && language !== 'typescript') || !index.hasSelect) return out;
   const bound = new Set<string>();
-  const declRe = new RegExp(String.raw`(?<![\w$.])(?:(?:const|let|var)\s+(${IDENT}|\{[^{}=]*\}|\[[^\[\]=]*\])|(${IDENT}))\s*(?::[^=;]+?)?=(?![=>])`, 'g');
-  for (const m of masked.matchAll(declRe)) {
-    const at = m.index! + m[0].length;
-    const segs = readChain(masked, at);
-    const fixedSelect = (sg: ChainSegment): boolean => {
-      const sql = fixedSqlText(callArgs(code, masked, sg.open, sg.close)[0] ?? '', code, at);
-      return sql !== undefined && isSelectText(sql);
+  for (const b of index.bindings) {
+    const target = b.type === 'variable_declarator' ? b.childForFieldName('name') : b.type === 'assignment_expression' ? b.childForFieldName('left') : null;
+    const value = b.type === 'variable_declarator' ? b.childForFieldName('value') : b.type === 'assignment_expression' ? b.childForFieldName('right') : null;
+    if (!target || !value) continue;
+    const { calls } = callChain(value);
+    const fixedSelect = (c: SyntaxNode): boolean => {
+      const sql = sqlTextOf(index, firstArg(c), c);
+      return !!sql?.fixed && isSelectText(sql.text);
     };
     let read = false;
-    for (let k = 1; k < segs.length && !read; k++) {
-      const sg = segs[k]!;
-      if (sg.open < 0) continue;
-      if (sg.name === 'prepare') {
-        const next = segs[k + 1];
-        read = !!next && next.open >= 0 && STATEMENT_READ_METHODS.has(next.name) && fixedSelect(sg);
+    for (let k = 0; k < calls.length && !read; k++) {
+      const c = calls[k]!;
+      const m = methodOf(c);
+      if (!m) continue;
+      if (m === 'prepare') {
+        const next = calls[k + 1];
+        read = !!next && STATEMENT_READ_METHODS.has(methodOf(next) ?? '') && fixedSelect(c);
         break;
       }
-      read = SQL_READ_METHODS.has(sg.name) && fixedSelect(sg);
+      read = SQL_READ_METHODS.has(m) && fixedSelect(c);
     }
     if (!read) continue;
-    const line = lineOf(starts, m.index!);
-    for (const name of boundNames(m[1] ?? m[2]!)) bound.add(`${line}:${name}`);
+    const names: DbRead['names'] = [];
+    patternNames(target, 'record', names);
+    const line = target.startPosition.row + 1;
+    for (const n of names) bound.add(`${line}:${n.name}`);
   }
   if (bound.size === 0) return out;
   for (const def of defs) {
     if (def.kind === 'local' && bound.has(`${def.line}:${def.variable}`)) out.add(def.id);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Remote API responses
+// ---------------------------------------------------------------------------
+
+/** The reads of remote response text in a file, each in the scope of the binding of its response (memoised). */
+function remoteResponseReads(index: JsStoredContentIndex): RemoteRead[] {
+  if (index.remoteReads) return index.remoteReads;
+  const out: RemoteRead[] = [];
+  index.remoteReads = out;
+  if (!/\.\s*create\s*\(/.test(index.code) || !/(?:completions|responses|messages)/.test(index.code)) return out;
+  // `const r = await client.chat.completions.create(…)`, `r = await …`.
+  const responses: Array<{ name: string; at: number; line: number; scope: SyntaxNode }> = [];
+  for (const b of index.bindings) {
+    const target = b.type === 'variable_declarator' ? b.childForFieldName('name') : b.type === 'assignment_expression' ? b.childForFieldName('left') : null;
+    const value = unwrap(b.type === 'variable_declarator' ? b.childForFieldName('value') : b.type === 'assignment_expression' ? b.childForFieldName('right') : null);
+    if (target?.type !== 'identifier' || value?.type !== 'call_expression') continue;
+    if (!REMOTE_API_CALLEE.test(norm(value.childForFieldName('function')?.text ?? ''))) continue;
+    responses.push({ name: target.text, at: b.endIndex, line: target.startPosition.row + 1, scope: enclosingFunction(b) ?? index.root });
+  }
+  if (responses.length === 0) return out;
+  const names = new Set(responses.map(r => r.name));
+  /** The binding of `name` a read at `node` sees: in an enclosing scope, before it, not shadowed by a parameter between. */
+  const bindingFor = (name: string, node: SyntaxNode): (typeof responses)[number] | undefined => {
+    let best: (typeof responses)[number] | undefined;
+    for (const r of responses) {
+      if (r.name !== name || r.at > node.startIndex || !isAncestor(r.scope, node)) continue;
+      if (!best || r.at > best.at) best = r;
+    }
+    if (!best) return undefined;
+    for (let f = enclosingFunction(node); f && f.id !== best.scope.id && isAncestor(best.scope, f); f = enclosingFunction(f)) {
+      if (paramNames(f).includes(name)) return undefined;
+    }
+    return best;
+  };
+  for (const m of index.members) {
+    const prop = m.childForFieldName('property')?.text;
+    if (prop !== 'content' && prop !== 'text' && prop !== 'output_text') continue;
+    // The outermost member of a read (`r.choices[0].message.content`, not `….message`).
+    const t = norm(m.text).replace(/\.\[/g, '[');
+    const read = REMOTE_TEXT_READ.exec(t);
+    if (!read || !names.has(read[1]!)) continue;
+    const binding = bindingFor(read[1]!, m);
+    if (!binding) continue;
+    // Bound to a name (`const text = r.choices[0].message.content ?? ''`), or used inline.
+    let target: SyntaxNode | null = null;
+    for (let p: SyntaxNode | null = m.parent, c: SyntaxNode = m; p && !FUNCTION_TYPES.has(p.type); c = p, p = p.parent) {
+      if (p.type === 'variable_declarator' && p.childForFieldName('value')?.id === c.id) { target = p.childForFieldName('name'); break; }
+      if (p.type === 'assignment_expression' && p.childForFieldName('right')?.id === c.id) { target = p.childForFieldName('left'); break; }
+      if (/statement$|^statement_block$/.test(p.type)) break;
+    }
+    const scope = enclosingFunction(m) ?? index.root;
+    if (target?.type === 'identifier') {
+      const line = target.startPosition.row + 1;
+      const detail = (index.lines[line - 1] ?? '').slice(target.startPosition.column).replace(/^[\w$]+\s*(?::[^=]+)?=\s*/, '').trim().slice(0, 60);
+      out.push({ name: target.text, line, detail, response: read[1]!, callLine: binding.line, scope });
+    } else {
+      const line = m.startPosition.row + 1;
+      out.push({ name: '', line, detail: (index.lines[line - 1] ?? '').trim().slice(0, 60), response: read[1]!, callLine: binding.line, scope });
+    }
+  }
+  // An inline read on a line that also binds one is that binding.
+  const named = new Set(out.filter(r => r.name).map(r => r.line));
+  index.remoteReads = out.filter(r => r.name || !named.has(r.line)).sort((a, b) => a.line - b.line);
+  return index.remoteReads;
+}
+
+/**
+ * Names bound to the text a remote API call returns (the shapes in the
+ * module comment), with their lines.
+ */
+export function findJsRemoteResponseSources(index: JsStoredContentIndex | undefined, language: string, types: readonly TypeInfo[]): TaintSource[] {
+  if (!index || (language !== 'javascript' && language !== 'typescript')) return [];
+  return toSources(remoteResponseReads(index), types, 'network_input', LOCATION_REMOTE);
+}
+
+/**
+ * For each line that reads a remote API response's text below the call that
+ * returned the response: that call's line, and the name the read binds
+ * ('' inline). A finding from the read names the call as its source and the
+ * read as a step.
+ */
+export function remoteResponseCallLines(index: JsStoredContentIndex): Map<number, { callLine: number; name: string }> {
+  const out = new Map<number, { callLine: number; name: string }>();
+  for (const r of remoteResponseReads(index)) {
+    if (r.callLine < r.line && !out.has(r.line)) out.set(r.line, { callLine: r.callLine, name: r.name });
+  }
+  return out;
+}
+
+/** The step a finding from a remote API response lists for the read of its text. */
+function responseReadNote(name: string): string {
+  return name ? `\`${name}\` holds the response text` : 'The response text is read';
 }
 
 /** Is `s` a database-read or remote-response source found here? */
@@ -482,7 +687,7 @@ function enclosing(methods: readonly MethodInfo[], line: number): MethodInfo | u
   return best;
 }
 
-function toSources(found: Found[], types: readonly TypeInfo[], type: 'db_input' | 'network_input', what: string): TaintSource[] {
+function toSources(found: readonly Found[], types: readonly TypeInfo[], type: 'db_input' | 'network_input', what: string): TaintSource[] {
   const methods = types.flatMap(t => t.methods);
   const out: TaintSource[] = [];
   for (const f of found) {
@@ -501,47 +706,426 @@ function toSources(found: Found[], types: readonly TypeInfo[], type: 'db_input' 
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Per-field taint in the function that read the rows
+// ---------------------------------------------------------------------------
+
+/** Methods whose result is a number, a boolean, a date string or nothing: no text of the receiver. */
+const CLEAN_RESULT_METHODS = new Set([
+  'some', 'every', 'includes', 'indexOf', 'lastIndexOf', 'findIndex', 'findLastIndex', 'forEach', 'has',
+  'toFixed', 'toPrecision', 'toExponential', 'localeCompare', 'startsWith', 'endsWith', 'test', 'hasOwnProperty',
+  'getTime', 'getDate', 'getDay', 'getFullYear', 'getMonth', 'getHours', 'getMinutes', 'getSeconds', 'getMilliseconds',
+  'getUTCDate', 'getUTCDay', 'getUTCFullYear', 'getUTCMonth', 'getUTCHours', 'getUTCMinutes', 'getUTCSeconds',
+  'getTimezoneOffset', 'toISOString', 'toUTCString', 'toDateString', 'toTimeString', 'toLocaleDateString', 'toLocaleTimeString',
+]);
+/** Array methods whose result is (part of) the receiver. */
+const SAME_AS_RECEIVER = new Set(['filter', 'find', 'findLast', 'slice', 'sort', 'reverse', 'at', 'flat', 'toSorted', 'toReversed', 'splice', 'values']);
+/** Methods whose callback receives the receiver's elements. */
+const ITERATION_METHODS = new Set(['map', 'flatMap', 'forEach', 'filter', 'find', 'findLast', 'findIndex', 'some', 'every', 'reduce', 'reduceRight', 'sort', 'then']);
+/** Functions whose result is a number or a boolean. */
+const NUMERIC_FUNCTIONS = new Set(['Number', 'parseInt', 'parseFloat', 'Boolean', 'isNaN', 'isFinite', 'BigInt']);
+/** Objects whose methods return numbers (`Math.round`, `Number.parseInt`, `Date.parse`). */
+const NUMERIC_NAMESPACES = new Set(['Math', 'Number', 'Date']);
+const CLEAN_OPERATORS = new Set(['==', '===', '!=', '!==', '<', '>', '<=', '>=', '-', '*', '/', '%', '**', '&', '|', '^', '<<', '>>', '>>>', 'in', 'instanceof']);
+
 /**
- * `seeds` and the names assigned from an expression that mentions one of them
- * (`const t = rows[0].title`), to a fixed point.
+ * Taint of the names a function binds from a database read or a remote
+ * response, by field: a worklist over the function's bindings, keyed by
+ * the identifiers they read.
  */
-function derivedNames(code: string, seeds: Iterable<string>): Set<string> {
-  const names = new Set(seeds);
-  const masked = maskLiterals(code);
-  const assigns = [...masked.matchAll(new RegExp(String.raw`(?<![\w$.])(?:(?:const|let|var)\s+)?(${IDENT})\s*(?::[^=;]+?)?=(?![=>])([^;\n]*)`, 'g'))]
-    .map(m => ({ lhs: m[1]!, rhs: code.slice(m.index! + m[0].length - m[2]!.length, m.index! + m[0].length) }));
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const a of assigns) {
-      if (names.has(a.lhs)) continue;
-      if ([...names].some(n => mentions(a.rhs, n))) { names.add(a.lhs); grew = true; }
-    }
-  }
-  return names;
+/** The binding sites of one function and the identifiers each reads (built once per function). */
+interface ScopeSites {
+  /** Declarators, assignments, `for … of` statements, and calls that hand elements to a callback (`rows.map(r => …)`). */
+  all: SyntaxNode[];
+  /** Identifier → indexes into `all` of the sites whose value (or receiver) reads it. */
+  reads: Map<string, number[]>;
 }
 
-function mentions(text: string, name: string): boolean {
-  return new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(text);
+function siteValue(site: SyntaxNode): SyntaxNode | null {
+  if (site.type === 'variable_declarator') return site.childForFieldName('value');
+  if (site.type === 'call_expression') return site.childForFieldName('function');
+  return site.childForFieldName('right');
 }
 
-/** `text` with the arguments of numeric coercions (`Number(…)`, `parseInt(…)`, `.toFixed(…)` receivers) blanked. */
-function withoutNumericCoercions(text: string): string {
-  let out = text;
-  for (const m of [...text.matchAll(/(?<![\w$.])(?:Number|parseInt|parseFloat|Math\.\w+)\s*\(/g)].reverse()) {
-    const open = m.index! + m[0].length - 1;
-    // Raw text: the call may sit inside a template literal's `${…}`.
-    const end = closing(out, open);
-    if (end > open) out = out.slice(0, open + 1) + ' '.repeat(end - open - 1) + out.slice(end);
+/** The nodes of `sorted` (ascending `startIndex`) that lie inside `scope`. */
+function within(sorted: readonly SyntaxNode[], scope: SyntaxNode): SyntaxNode[] {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid]!.startIndex < scope.startIndex) lo = mid + 1; else hi = mid;
   }
-  // `row.views.toFixed(1)`: blank the receiver chain before `.toFixed(`.
-  for (let at = out.indexOf('.toFixed('); at >= 0; at = out.indexOf('.toFixed(', at + 1)) {
-    let k = at;
-    while (k > 0 && /[\w$.[\]]/.test(out[k - 1]!)) k--;
-    out = out.slice(0, k) + ' '.repeat(at - k) + out.slice(at);
+  const out: SyntaxNode[] = [];
+  for (let i = lo; i < sorted.length && sorted[i]!.startIndex < scope.endIndex; i++) {
+    if (sorted[i]!.endIndex <= scope.endIndex) out.push(sorted[i]!);
   }
   return out;
 }
+
+function scopeSites(index: JsStoredContentIndex, scope: SyntaxNode): ScopeSites {
+  const cache = index.scopeSites ??= new Map();
+  const hit = cache.get(scope.id);
+  if (hit) return hit;
+  const all: SyntaxNode[] = within(index.bindings, scope);
+  for (const c of within(index.calls, scope)) if (ITERATION_METHODS.has(methodOf(c) ?? '')) all.push(c);
+  const reads = new Map<string, number[]>();
+  all.forEach((site, i) => {
+    for (const id of identifiersIn(siteValue(site))) {
+      const list = reads.get(id) ?? [];
+      list.push(i);
+      reads.set(id, list);
+    }
+  });
+  const out = { all, reads };
+  cache.set(scope.id, out);
+  return out;
+}
+
+class FieldTaint {
+  readonly held = new Map<string, Held>();
+
+  constructor(
+    sites: ScopeSites,
+    seeds: ReadonlyArray<{ name: string; held: Held }>,
+    /** Numeric columns of the read, lower-case. */
+    private readonly numeric: ReadonlySet<string>,
+  ) {
+    const { all, reads } = sites;
+    const work: string[] = [];
+    const mark = (name: string, held: Held): void => {
+      const had = this.held.get(name);
+      if (had === 'value' || had === held) return;
+      this.held.set(name, held);
+      work.push(name);
+    };
+    for (const s of seeds) mark(s.name, s.held);
+    while (work.length > 0) {
+      const name = work.pop()!;
+      for (const i of reads.get(name) ?? []) {
+        const site = all[i]!;
+        if (site.type === 'call_expression') {
+          const recv = this.kind(site.childForFieldName('function')?.childForFieldName('object') ?? null);
+          if (!recv) continue;
+          const cb = (site.childForFieldName('arguments')?.namedChildren ?? []).find(a => a && FUNCTION_TYPES.has(a.type));
+          if (!cb) continue;
+          const params = paramNames(cb);
+          const m = methodOf(site);
+          if (m === 'reduce' || m === 'reduceRight') {
+            // The accumulator holds what the callback returns, or the initial value.
+            if (params[1]) mark(params[1], recv);
+            const init = site.childForFieldName('arguments')?.namedChild(1) ?? null;
+            if (params[0] && (this.kind(init) || this.returns(cb).some(r => this.kind(r) !== undefined))) mark(params[0], 'value');
+          } else if (params[0]) mark(params[0], recv);
+          continue;
+        }
+        const k = this.kind(siteValue(site));
+        if (!k) continue;
+        if (site.type === 'for_in_statement') {
+          if (site.childForFieldName('operator')?.text !== 'of' && !/^\s*for\s*(?:await\s*)?\([^)]*\bof\b/.test(site.text)) continue;
+          const names: DbRead['names'] = [];
+          patternNames(site.childForFieldName('left'), k, names);
+          for (const n of names) mark(n.name, n.held);
+          continue;
+        }
+        const target = site.type === 'variable_declarator' ? site.childForFieldName('name') : site.childForFieldName('left');
+        const names: DbRead['names'] = [];
+        if (target?.type === 'object_pattern' && k === 'record') {
+          // Destructured columns: a numeric one is no text.
+          for (const c of target.namedChildren) {
+            const key = c?.type === 'shorthand_property_identifier_pattern' ? c.text : c?.type === 'pair_pattern' ? c.childForFieldName('key')?.text : undefined;
+            if (key && (key === 'length' || this.numeric.has(key.toLowerCase()))) continue;
+            const one: DbRead['names'] = [];
+            patternNames(c?.type === 'pair_pattern' ? c.childForFieldName('value') : c, 'value', one);
+            names.push(...one.map(n => ({ ...n, held: key === 'rows' ? 'record' as const : n.held })));
+          }
+        } else {
+          patternNames(target, k, names);
+        }
+        for (const n of names) mark(n.name, n.held);
+      }
+    }
+  }
+
+  /** Function return expressions: an arrow's body expression, or the `return` arguments of its body. */
+  private returns(fn: SyntaxNode): SyntaxNode[] {
+    const body = fn.childForFieldName('body');
+    if (!body) return [];
+    if (body.type !== 'statement_block') return [body];
+    const out: SyntaxNode[] = [];
+    const stack: SyntaxNode[] = [body];
+    while (stack.length > 0) {
+      const n = stack.pop()!;
+      if (n.type === 'return_statement' && n.namedChild(0)) out.push(n.namedChild(0)!);
+      for (const c of n.namedChildren) if (c && !FUNCTION_TYPES.has(c.type)) stack.push(c);
+    }
+    return out;
+  }
+
+  /** What the expression holds of the read: a row or rows, text of it, or nothing (undefined). */
+  kind(node: SyntaxNode | null): Held | undefined {
+    const n = node;
+    if (!n) return undefined;
+    switch (n.type) {
+      case 'identifier':
+      case 'shorthand_property_identifier':
+        return this.held.get(n.text);
+      case 'parenthesized_expression':
+      case 'await_expression':
+      case 'as_expression':
+      case 'non_null_expression':
+      case 'satisfies_expression':
+      case 'type_assertion':
+      case 'spread_element':
+        return this.kind(n.namedChild(0));
+      case 'member_expression': {
+        const prop = n.childForFieldName('property')?.text ?? '';
+        if (prop === 'length') return undefined;
+        const k = this.kind(n.childForFieldName('object'));
+        if (!k) return undefined;
+        if (k === 'record' && this.numeric.has(prop.toLowerCase())) return undefined;
+        // pg's `result.rows`.
+        return k === 'record' && prop === 'rows' ? 'record' : 'value';
+      }
+      case 'subscript_expression':
+        return this.kind(n.childForFieldName('object'));
+      case 'call_expression':
+        return this.callKind(n);
+      case 'new_expression': {
+        const ctor = n.childForFieldName('constructor')?.text;
+        if (ctor === 'Date' || ctor === 'Number' || ctor === 'Boolean') return undefined;
+        return this.anyArgument(n) ? 'record' : undefined;
+      }
+      case 'template_string':
+        return n.namedChildren.some(c => c?.type === 'template_substitution' && this.kind(c.namedChild(0)) !== undefined) ? 'value' : undefined;
+      case 'binary_expression': {
+        const op = n.childForFieldName('operator')?.text ?? n.child(1)?.text ?? '';
+        const left = (): Held | undefined => this.kind(n.childForFieldName('left'));
+        const right = (): Held | undefined => this.kind(n.childForFieldName('right'));
+        if (op === '+') return left() || right() ? 'value' : undefined;
+        // A falsy left side (`''`, `0`, `null`) carries no markup: the result is the right side.
+        if (op === '&&') return right();
+        if (op === '||' || op === '??') return strongest(left(), right());
+        if (CLEAN_OPERATORS.has(op)) return undefined;
+        return left() || right() ? 'value' : undefined;
+      }
+      case 'ternary_expression':
+        return strongest(this.kind(n.childForFieldName('consequence')), this.kind(n.childForFieldName('alternative')));
+      case 'unary_expression':
+      case 'update_expression':
+        return undefined;
+      case 'assignment_expression':
+      case 'augmented_assignment_expression':
+        return this.kind(n.childForFieldName('right'));
+      case 'sequence_expression':
+        return this.kind(n.namedChild(n.namedChildCount - 1));
+      case 'array':
+      case 'object':
+        return n.namedChildren.some(c => c && this.kind(c.type === 'pair' ? c.childForFieldName('value') : c) !== undefined) ? 'record' : undefined;
+      case 'pair':
+        return this.kind(n.childForFieldName('value'));
+      case 'string':
+      case 'number':
+      case 'true':
+      case 'false':
+      case 'null':
+      case 'undefined':
+      case 'regex':
+      case 'this':
+      case 'super':
+      case 'arrow_function':
+      case 'function_expression':
+      case 'function':
+        return undefined;
+      default:
+        return n.namedChildren.some(c => c && this.kind(c) !== undefined) ? 'value' : undefined;
+    }
+  }
+
+  private anyArgument(call: SyntaxNode): boolean {
+    for (const a of call.childForFieldName('arguments')?.namedChildren ?? []) {
+      if (!a) continue;
+      if (FUNCTION_TYPES.has(a.type) ? this.returns(a).some(r => this.kind(r) !== undefined) : this.kind(a) !== undefined) return true;
+    }
+    return false;
+  }
+
+  private callKind(call: SyntaxNode): Held | undefined {
+    const f = call.childForFieldName('function');
+    if (f?.type === 'identifier') {
+      if (NUMERIC_FUNCTIONS.has(f.text)) return undefined;
+      return this.anyArgument(call) ? 'value' : undefined;
+    }
+    if (f?.type !== 'member_expression') return this.anyArgument(call) || this.kind(f) ? 'value' : undefined;
+    const method = f.childForFieldName('property')?.text ?? '';
+    const recvNode = f.childForFieldName('object');
+    if (recvNode?.type === 'identifier' && NUMERIC_NAMESPACES.has(recvNode.text)) return undefined;
+    if (CLEAN_RESULT_METHODS.has(method)) return undefined;
+    const recv = this.kind(recvNode);
+    if (method === 'map' || method === 'flatMap' || method === 'then') {
+      const cb = (call.childForFieldName('arguments')?.namedChildren ?? []).find(a => a && FUNCTION_TYPES.has(a.type));
+      if (!cb) return recv;
+      // The callback's parameter holds the elements: bound by the worklist (`ITERATION_METHODS`).
+      const returned = this.returns(cb).map(r => this.kind(r)).reduce<Held | undefined>((a, b) => strongest(a, b), undefined);
+      return method === 'then' ? returned : returned ? 'record' : undefined;
+    }
+    if (method === 'reduce' || method === 'reduceRight') {
+      const cb = (call.childForFieldName('arguments')?.namedChildren ?? []).find(a => a && FUNCTION_TYPES.has(a.type));
+      const init = call.childForFieldName('arguments')?.namedChild(1) ?? null;
+      const returned = cb ? this.returns(cb).some(r => this.kind(r) !== undefined) : !!recv;
+      return returned || this.kind(init) ? 'value' : undefined;
+    }
+    if (SAME_AS_RECEIVER.has(method)) return recv;
+    return recv || this.anyArgument(call) ? 'value' : undefined;
+  }
+}
+
+function strongest(a: Held | undefined, b: Held | undefined): Held | undefined {
+  if (a === 'value' || b === 'value') return 'value';
+  return a ?? b;
+}
+
+/** The identifier names an expression mentions (shorthand properties included). */
+function identifiersIn(n: SyntaxNode | null): Set<string> {
+  const out = new Set<string>();
+  if (!n) return out;
+  const stack: SyntaxNode[] = [n];
+  while (stack.length > 0) {
+    const c = stack.pop()!;
+    if (c.type === 'identifier' || c.type === 'shorthand_property_identifier') out.add(c.text);
+    for (let i = c.namedChildCount - 1; i >= 0; i--) {
+      const x = c.namedChild(i);
+      if (x) stack.push(x);
+    }
+  }
+  return out;
+}
+
+/** Numeric columns of a read: computed numeric items of its SELECT list, and `id` / `*_id` columns its tables declare numeric. */
+function numericColumns(index: JsStoredContentIndex, read: DbRead): Set<string> {
+  const out = new Set<string>();
+  const tables: string[] = read.table ? [read.table] : [];
+  if (read.sql) {
+    for (const m of read.sql.matchAll(/\b(?:from|join)\s+[`"[]?([\w.]+)/gi)) tables.push(m[1]!.toLowerCase().split('.').pop()!);
+  }
+  const ids = new Set<string>();
+  for (const t of tables) for (const c of index.numericIds.get(t) ?? []) ids.add(c);
+  const list = read.sql ? selectList(read.sql) : undefined;
+  if (list === undefined || /(?:^|,|\s|\.)\*\s*(?:,|$)/.test(list)) {
+    for (const c of ids) out.add(c);
+  }
+  if (list === undefined) return out;
+  let depth = 0;
+  let start = 0;
+  const items: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] === '(') depth++;
+    else if (list[i] === ')') depth--;
+    else if (list[i] === ',' && depth === 0) { items.push(list.slice(start, i)); start = i + 1; }
+  }
+  items.push(list.slice(start));
+  for (const raw of items) {
+    const item = raw.trim().replace(/^distinct\s+/i, '');
+    // `expr AS alias`, `expr alias`, or a bare column.
+    const words = item.split(/\s+/);
+    const last = (words[words.length - 1] ?? '').replace(/^[`"[]|[`"\]]$/g, '');
+    let expr = item;
+    let name = '';
+    if (words.length >= 2 && /^[A-Za-z_]\w*$/.test(last)) {
+      const head = words.slice(0, words[words.length - 2]!.toLowerCase() === 'as' ? -2 : -1).join(' ');
+      if ((head.match(/\(/g) ?? []).length === (head.match(/\)/g) ?? []).length) { expr = head; name = last.toLowerCase(); }
+    }
+    if (!name) name = expr.split('.').pop()!.replace(/[`"[\]]/g, '').toLowerCase();
+    const computed = /^(?:count|sum|avg|total|length|char_length|octet_length|abs|round|floor|ceil|ceiling)\s*\(/i.test(expr)
+      || /^cast\s*\([\s\S]*\bas\s+(?:int|integer|bigint|smallint|real|float|double|numeric|decimal)\b/i.test(expr)
+      || /::\s*(?:int|integer|bigint|smallint|numeric|float|real)\b/i.test(expr)
+      || /^\d+(?:\.\d+)?$/.test(expr);
+    if (computed) out.add(name);
+    else if (ids.has(expr.split('.').pop()!.replace(/[`"[\]]/g, '').toLowerCase())) out.add(name);
+  }
+  return out;
+}
+
+/** The field taint of the source on `line` (a database read or a remote response read), memoised. */
+function fieldTaintAt(index: JsStoredContentIndex, line: number, kind: 'db' | 'remote'): FieldTaint | undefined {
+  const cache = index.fieldTaint ??= new Map();
+  const key = kind === 'db' ? line : -line;
+  if (cache.has(key)) return cache.get(key);
+  let ft: FieldTaint | undefined;
+  if (kind === 'db') {
+    const reads = databaseReads(index).filter(r => r.line === line);
+    if (reads.length > 0) {
+      const numeric = new Set<string>();
+      for (const r of reads) for (const c of numericColumns(index, r)) numeric.add(c);
+      // A destructured numeric column (`const { id } = …`) is no text.
+      const seeds = reads.flatMap(r => r.names).filter(n => n.key === undefined || (n.key !== 'length' && !numeric.has(n.key.toLowerCase())));
+      ft = new FieldTaint(scopeSites(index, reads[0]!.scope), seeds, numeric);
+    }
+  } else {
+    const reads = remoteResponseReads(index).filter(r => r.line === line && r.name);
+    if (reads.length > 0) ft = new FieldTaint(scopeSites(index, reads[0]!.scope), reads.map(r => ({ name: r.name, held: 'value' as const })), new Set());
+  }
+  cache.set(key, ft);
+  return ft;
+}
+
+/**
+ * What the sink on `line` writes of the source: the innermost call of the
+ * sink's method spanning the line (its arguments), or an assignment to the
+ * DOM sink property there. Undefined when no such node is found.
+ */
+function sinkArguments(index: JsStoredContentIndex, line: number, method: string | undefined): SyntaxNode[] | undefined {
+  const row = line - 1;
+  let best: SyntaxNode | undefined;
+  for (const c of callsOnRow(index, row)) {
+    if (method && methodOf(c) !== method && c.childForFieldName('function')?.text !== method) continue;
+    if (!best || c.endIndex - c.startIndex < best.endIndex - best.startIndex) best = c;
+  }
+  if (best) return (best.childForFieldName('arguments')?.namedChildren ?? []).filter((a): a is SyntaxNode => !!a);
+  if (method) {
+    for (const b of index.bindings) {
+      if (b.startPosition.row > row) break;
+      if (b.type !== 'assignment_expression' && b.type !== 'augmented_assignment_expression') continue;
+      if (b.endPosition.row < row) continue;
+      const left = b.childForFieldName('left');
+      if (left?.type === 'member_expression' && left.childForFieldName('property')?.text === method) {
+        const right = b.childForFieldName('right');
+        return right ? [right] : [];
+      }
+    }
+  }
+  return undefined;
+}
+
+/** The calls whose span includes `row` (0-based), from an index of the file's calls by row built once. */
+function callsOnRow(index: JsStoredContentIndex, row: number): readonly SyntaxNode[] {
+  if (!index.callsByRow) {
+    const byRow = new Map<number, SyntaxNode[]>();
+    for (const c of index.calls) {
+      for (let r = c.startPosition.row; r <= c.endPosition.row; r++) {
+        const list = byRow.get(r);
+        if (list) list.push(c); else byRow.set(r, [c]);
+      }
+    }
+    index.callsByRow = byRow;
+  }
+  return index.callsByRow.get(row) ?? [];
+}
+
+/** A content type set in a function body: `'html'`, another type, or undefined. */
+function contentTypeIn(body: string): 'html' | 'other' | undefined {
+  const set = /\.\s*(?:type|contentType)\s*\(\s*['"`]([^'"`]+)['"`]|['"`]content-type['"`]\s*[,:]\s*['"`]([^'"`]+)['"`]/gi;
+  let found: 'html' | 'other' | undefined;
+  for (const m of body.matchAll(set)) {
+    const t = (m[1] ?? m[2]!).toLowerCase();
+    if (/^(?:text\/)?html\b|^\.?html?$/.test(t)) return 'html';
+    found = 'other';
+  }
+  return found;
+}
+
+// ---------------------------------------------------------------------------
+// Gates
+// ---------------------------------------------------------------------------
 
 /** A string or template literal holding a markup tag (`<h1>`, `</p>`, `<a href=…`). */
 const MARKUP_LITERAL = /(['"`])(?:(?!\1)[^\\]|\\.)*<\/?[A-Za-z][\w-]*(?:\s[^<>]*)?\/?>(?:(?!\1)[^\\]|\\.)*\1|`[^`]*<\/?[A-Za-z][\w-]*[\s>/]/;
@@ -550,8 +1134,9 @@ const HTML_CONTENT_TYPE = /\.\s*(?:type|contentType)\s*\(\s*['"`](?:text\/)?html
 
 /**
  * Is the XSS sink at `sinkLine` an HTML response: a DOM HTML sink, a function
- * that sets an HTML content type, or markup in a string between `fromLine`
- * and the sink?
+ * that sets an HTML content type, markup in a string between `fromLine` and
+ * the sink, or (with `expressSend`) an Express `res.send` of a string with no
+ * other content type set?
  */
 function isHtmlResponse(
   sinks: readonly TaintSink[],
@@ -560,6 +1145,7 @@ function isHtmlResponse(
   scopeOf: (line: number) => [number, number] | undefined,
   sinkLine: number,
   fromLine: number,
+  expressSend = false,
 ): boolean {
   const sink = sinks.find(s => s.line === sinkLine && s.type === 'xss');
   if (sink && DOM_HTML_SINKS.has(sink.method ?? '')) return true;
@@ -569,6 +1155,10 @@ function isHtmlResponse(
     ? lines.slice(scope[0] - 1, scope[1]).join('\n')
     : m ? lines.slice(m.start_line - 1, m.end_line).join('\n') : lines[sinkLine - 1] ?? '';
   if (HTML_CONTENT_TYPE.test(body)) return true;
+  const type = contentTypeIn(body);
+  // `res.type('text/plain')`, `res.set('Content-Type', 'application/json')`: not HTML, markup or not.
+  if (type === 'other') return false;
+  if (expressSend && sink?.method === 'send') return true;
   return MARKUP_LITERAL.test(lines.slice(fromLine - 1, sinkLine).join('\n'));
 }
 
@@ -588,16 +1178,18 @@ function scopeFinder(code: string): (line: number) => [number, number] | undefin
 /**
  * `analyzeProject`: the same rule for a cross-file path whose source is a
  * database read or a remote API response. An XSS sink in the other file
- * counts when that file's function around it builds an HTML response.
+ * counts when that file's function around it builds an HTML response. A
+ * path from a remote response's text starts at the call that returned the
+ * response, from `callLines` (by file, `remoteResponseCallLines`).
  */
 export function gateJsStoredContentPaths(
   paths: TaintPath[],
   files: ReadonlyArray<{ file: string; analysis: CircleIR }>,
   sourceLines: ReadonlyMap<string, string[]>,
+  callLines: ReadonlyMap<string, ReadonlyMap<number, { callLine: number; name: string }>> = new Map(),
 ): TaintPath[] {
   const irOf = new Map(files.map(f => [f.file, f.analysis]));
   const scopes = new Map<string, (line: number) => [number, number] | undefined>();
-  const callLines = new Map<string, Map<number, { callLine: number; name: string }>>();
   return paths.filter(p => {
     const src = irOf.get(p.source.file);
     const read = src?.taint.sources.find(s => s.line === p.source.line && s.type === p.source.type && isJsStoredContentSource(s));
@@ -615,12 +1207,8 @@ export function gateJsStoredContentPaths(
       if (!isHtmlResponse(sinkIR.taint.sinks, lines, sinkIR.types.flatMap(t => t.methods), scopeOf, p.sink.line, from)) return false;
     }
     p.confidence = Math.min(p.confidence, STORED_CONTENT_CONFIDENCE);
-    if (kind === 'remote') {
-      const srcLines = sourceLines.get(p.source.file) ?? [];
-      let calls = callLines.get(p.source.file);
-      if (!calls) callLines.set(p.source.file, calls = remoteResponseCallLines(srcLines.join('\n')));
-      anchorPathAtResponseCall(p, calls, srcLines);
-    }
+    const calls = kind === 'remote' ? callLines.get(p.source.file) : undefined;
+    if (calls) anchorPathAtResponseCall(p, calls, sourceLines.get(p.source.file) ?? []);
     return true;
   });
 }
@@ -653,7 +1241,8 @@ function anchorPathAtResponseCall(
 /**
  * Keep a flow from a database read or a remote API response only where the
  * module comment says, at the lower confidence. Other flows are untouched.
- * A kept flow from a remote API response's text names the call that returned
+ * `index` (the file's `jsStoredContentIndex`) gives the per-field check. A
+ * kept flow from a remote API response's text names the call that returned
  * the response as its source and the read of the text as a step (in `file`).
  */
 export function gateJsStoredContentFlows(
@@ -661,6 +1250,7 @@ export function gateJsStoredContentFlows(
   types: readonly TypeInfo[],
   code: string,
   file = '',
+  index?: JsStoredContentIndex,
 ): void {
   if (!taint.flows || taint.flows.length === 0) return;
   const kindAt = new Map<number, 'db' | 'remote'>();
@@ -671,8 +1261,9 @@ export function gateJsStoredContentFlows(
     if (s.variable) (varsAt.get(s.line) ?? varsAt.set(s.line, new Set()).get(s.line)!).add(s.variable);
   }
   if (kindAt.size === 0) return;
-  const lines = code.split('\n');
+  const lines = index?.lines ?? code.split('\n');
   const methods = types.flatMap(t => t.methods);
+  const express = importsExpress(code);
   /** The innermost multi-line function body around a line (a one-line `r => r.id` is not a scope). */
   const scopeOf = scopeFinder(code);
   /** The sink is in the innermost function body around the source (or both are at module level). */
@@ -680,8 +1271,6 @@ export function gateJsStoredContentFlows(
     const best = scopeOf(sourceLine);
     return !best || (best[0] <= sinkLine && sinkLine <= best[1]);
   };
-  const htmlResponse = (sourceLine: number, sinkLine: number): boolean =>
-    isHtmlResponse(taint.sinks, lines, methods, scopeOf, sinkLine, Math.min(sourceLine, sinkLine));
   /**
    * A flow whose source is a same-named read in another function (sibling
    * anonymous handlers share one method name): the read of that name in the
@@ -699,14 +1288,23 @@ export function gateJsStoredContentFlows(
     }
     return best;
   };
-  const derivedCache = new Map<number, Set<string>>();
-  const derivedOf = (line: number): Set<string> => {
-    let d = derivedCache.get(line);
-    if (!d) derivedCache.set(line, d = derivedNames(code, varsAt.get(line) ?? []));
-    return d;
+  /**
+   * What the sink writes of the source, by field: `'none'` (no text of it:
+   * a count, a condition, a number, a numeric id), `'record'` (a row or rows,
+   * not a string), `'text'`, or `'unknown'` when the sink was not found.
+   */
+  const written = (f: TaintFlowInfo, kind: 'db' | 'remote'): 'none' | 'record' | 'text' | 'unknown' => {
+    if (!index) return 'unknown';
+    const ft = fieldTaintAt(index, f.source_line, kind);
+    if (!ft) return 'unknown';
+    const sink = taint.sinks.find(s => s.line === f.sink_line && s.type === f.sink_type);
+    const args = sinkArguments(index, f.sink_line, sink?.method);
+    if (!args || args.length === 0) return 'unknown';
+    const held = args.map(a => ft.kind(a)).reduce<Held | undefined>((a, b) => strongest(a, b), undefined);
+    return held === undefined ? 'none' : held === 'record' ? 'record' : 'text';
   };
   const kept = new Set<string>();
-  const responseCalls = [...kindAt.values()].includes('remote') ? remoteResponseCallLines(code) : new Map<number, { callLine: number; name: string }>();
+  const responseCalls = index && [...kindAt.values()].includes('remote') ? remoteResponseCallLines(index) : new Map<number, { callLine: number; name: string }>();
   taint.flows = taint.flows.filter(f => {
     const kind = kindAt.get(f.source_line);
     if (!kind) return true;
@@ -721,17 +1319,19 @@ export function gateJsStoredContentFlows(
       f.source_line = line;
       for (const step of f.path) if (step.line === from && step.type === 'source') step.line = line;
     }
-    // A read only ever converted to a number on the sink line (`Number(row.views)`) carries no markup.
-    const sinkText = lines[f.sink_line - 1] ?? '';
-    const names = derivedOf(f.source_line);
-    if ([...names].some(n => mentions(sinkText, n))
-        && ![...names].some(n => mentions(withoutNumericCoercions(sinkText), n))) return false;
+    const what = written(f, kind);
+    if (what === 'none') return false;
     // Two reads of one response into one sink are one finding, from the call.
     const call = kind === 'remote' ? responseCalls.get(f.source_line) : undefined;
     const key = `${call?.callLine ?? f.source_line}:${f.sink_line}:${f.sink_type}`;
     if (kept.has(key)) return false;
+    if (f.sink_type === 'xss') {
+      const sink = taint.sinks.find(s => s.line === f.sink_line && s.type === 'xss');
+      // `res.send(row)`: an object or an array is sent as JSON.
+      if (what === 'record' && sink?.method === 'send') return false;
+      if (!isHtmlResponse(taint.sinks, lines, methods, scopeOf, f.sink_line, Math.min(f.source_line, f.sink_line), express && what === 'text')) return false;
+    }
     kept.add(key);
-    if (f.sink_type === 'xss' && !htmlResponse(f.source_line, f.sink_line)) return false;
     f.confidence = Math.min(f.confidence, STORED_CONTENT_CONFIDENCE);
     if (call) {
       const read = f.source_line;

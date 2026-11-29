@@ -114,6 +114,70 @@ describe('explained escapes (project scan)', () => {
     expect(flowsOf(r, 'main.go', ESCAPE).map(f => f.sink_line)).toEqual([7]);
   });
 
+  it('keeps the escape into an external package called on the same line as the explained helper', async () => {
+    const r = await analyzeProject([
+      {
+        filePath: 'main.go', language: 'go', code: [
+          'package main',
+          '',
+          'import (',
+          '\t"net/http"',
+          '',
+          '\t"example.com/vendor/metrics"',
+          ')',
+          '',
+          'func next(w http.ResponseWriter, r *http.Request) {',
+          '\ttarget := r.URL.Query().Get("next")',
+          '\tredirectTo(w, r, target); metrics.Count(target)',
+          '}',
+        ].join('\n'),
+      },
+      redirectHelper,
+    ]);
+    expect(r.taint_paths.map(p => p.sink.type)).toContain('open_redirect');
+    // The escape into `Count` is not the redirect the path explains.
+    expect(flowsOf(r, 'main.go', ESCAPE).map(f => f.sink_line)).toEqual([11]);
+    expect(sinksOf(r, 'main.go', ESCAPE).map(s => `${s.line}:${s.method}`)).toEqual(['11:Count']);
+  });
+
+  it('two calls of one name on a line: the column tells the project helper from the external one', async () => {
+    const r = await analyzeProject([
+      {
+        filePath: 'main.go', language: 'go', code: [
+          'package main',
+          '',
+          'import (',
+          '\t"net/http"',
+          '',
+          '\tnotify "example.com/vendor/notify"',
+          ')',
+          '',
+          'func next(w http.ResponseWriter, r *http.Request) {',
+          '\ttarget := r.URL.Query().Get("next")',
+          '\tSend(w, r, target); notify.Send(target)',
+          '}',
+        ].join('\n'),
+      },
+      {
+        filePath: 'send.go', language: 'go', code: [
+          'package main',
+          '',
+          'import "net/http"',
+          '',
+          'func Send(w http.ResponseWriter, r *http.Request, target string) {',
+          '\thttp.Redirect(w, r, target, http.StatusFound)',
+          '}',
+        ].join('\n'),
+      },
+    ]);
+    expect(r.taint_paths.map(p => p.sink.type)).toContain('open_redirect');
+    expect(flowsOf(r, 'main.go', ESCAPE).map(f => f.sink_line)).toEqual([11]);
+    const kept = sinksOf(r, 'main.go', ESCAPE);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({ line: 11, method: 'Send' });
+    expect(kept[0].callColumn).toBeGreaterThan(5);
+  });
+
   it('a single-file scan still reports the escape: it cannot see the helper', async () => {
     const h = handler(['\ttarget := r.URL.Query().Get("next")', '\tredirectTo(w, r, target)']);
     const ir = await analyze(h.code, h.filePath, h.language);

@@ -19,6 +19,7 @@ import {
   type AnalyzerOptions as CircleAnalyzerOptions,
   type CircleIR,
   javaProjectOpensResponseStream,
+  jsOrmEvidence,
   pythonProjectOwnedModels,
   TOOL_ARGUMENTS_TAG,
   parseNpmDependencies, parseNpmLockDependencies,
@@ -1131,6 +1132,8 @@ async function scanProject(
     // another file. `analyzeProject` decides this for its own per-file loop;
     // the worker pool below analyses each file without it, so pass it here.
     ...(javaProjectOpensResponseStream(filesWithCode) ? { javaOpensResponseStream: true } : {}),
+    // The same for what a JS/TS module defines as an ORM model or repository.
+    jsOrmEvidence: jsOrmEvidence(filesWithCode),
     // The speculative Flask IDOR rule needs the models the project gives an
     // owner, usually declared in another module; worked out here for the same reason.
     ...(analyzeOpts?.includeSpeculative

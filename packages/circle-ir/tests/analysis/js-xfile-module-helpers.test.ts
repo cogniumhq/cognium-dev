@@ -97,7 +97,7 @@ describe('JS/TS cross-file taint through module helpers', () => {
       ])).toEqual(['src/app.js:5->src/ping.js:3']);
       expect(await cmdPaths([
         ['src/app.js', cjsRoute("const ping = require('./ping');", 'ping(host);')],
-        ['src/ping.js', execHelper('module.exports = function doPing(a) {')],
+        ['src/ping.js', execHelper('module.exports = function runProbe(a) {')],
       ])).toEqual(['src/app.js:5->src/ping.js:3']);
     });
 
@@ -138,7 +138,7 @@ describe('JS/TS cross-file taint through module helpers', () => {
       ])).toEqual(['src/app.ts:5->src/ping.ts:3']);
       expect(await cmdPaths([
         ['src/app.ts', esRoute("import run from './ping.js';", 'run(host);')],
-        ['src/ping.ts', tsHelper('export default function doPing(a: string) {')],
+        ['src/ping.ts', tsHelper('export default function runProbe(a: string) {')],
       ])).toEqual(['src/app.ts:5->src/ping.ts:3']);
     });
 

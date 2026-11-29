@@ -102,6 +102,17 @@ describe('JS/TS cross-file taint through class instances', () => {
     ])).toEqual(['src/routes/statements.ts:8->src/services/statements.ts:11']);
   });
 
+  it('an exported instance whose name holds `$` (a RegExp metacharacter)', async () => {
+    const cls = STATEMENTS.replace('export default class', 'class');
+    const dollarRoute = route("import { $svc } from '../services/statements';", '').replace('svc.readStatement', '$svc.readStatement');
+    // A same-named method of another class: a name-only guess would pick it.
+    expect(await pathPaths([
+      ['src/routes/statements.ts', dollarRoute],
+      ['src/services/archive.ts', ARCHIVE],
+      ['src/services/statements.ts', `${cls}export const $svc = new Statements();\n`],
+    ])).toEqual(['src/routes/statements.ts:8->src/services/statements.ts:11']);
+  });
+
   it('CommonJS: a required class instantiated at module level, and a required instance', async () => {
     const cjsRoute = (setup: string): string => `const express = require('express');
 ${setup}

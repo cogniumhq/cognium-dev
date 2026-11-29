@@ -3,11 +3,16 @@
  * covers that place.
  *
  * An escape that replaces `& < >` is enough between tags but not inside a
- * double-quoted attribute, where `"` ends the value. No HTML escape stops a
- * `javascript:` URL in `href`/`src`: only a fixed leading path or scheme
- * does, or an encoding of `:` (`encodeURIComponent`).
+ * double-quoted attribute, where `"` ends the value. Escaping through the DOM
+ * (`d.textContent = s; return d.innerHTML`) is such an escape: serialising a
+ * text node escapes `& < >` and no quote. An unquoted attribute ends at
+ * whitespace, so entity-escaping `< > & " '` does not keep a value in it
+ * either. No HTML escape stops a `javascript:` URL in `href`/`src`: only a
+ * fixed leading path or scheme does, or an encoding of `:`
+ * (`encodeURIComponent`); a fixed path does not stop a `"` breakout.
  */
 import { DYNAMIC } from './paths.js';
+import { htmlEscapeCharsOfBody, UNQUOTED_BREAKERS } from '../html-escape-chars.js';
 
 export type HtmlContext =
   | { kind: 'text' }
@@ -162,7 +167,7 @@ export function safeIn(ctx: HtmlContext, esc: Escape | undefined, backendPrefix?
       if (esc.project && !['<', '>', '"', "'"].every(c => esc.chars.has(c))) return false;
       if (ctx.quote === '"' && !esc.chars.has('"')) return false;
       if (ctx.quote === "'" && !esc.chars.has("'")) return false;
-      if (ctx.quote === '' && !(esc.chars.has(' ') && esc.chars.has('>'))) return false;
+      if (ctx.quote === '' && !coversUnquoted(esc.chars)) return false;
       if (URL_ATTRS.has(ctx.name)) {
         return esc.urlSafe || pinsScheme(ctx.valuePrefix) || (ctx.valuePrefix === '' && pinsScheme(backendPrefix));
       }
@@ -171,6 +176,11 @@ export function safeIn(ctx: HtmlContext, esc: Escape | undefined, backendPrefix?
     default:
       return false;
   }
+}
+
+/** Whether an escape replacing `chars` keeps a value inside an unquoted attribute. */
+export function coversUnquoted(chars: ReadonlySet<string>): boolean {
+  return UNQUOTED_BREAKERS.every(c => chars.has(c));
 }
 
 /** A short description of `ctx` for a finding's path. */
@@ -196,59 +206,29 @@ export function knownEscape(callee: string): Escape | undefined {
     return { chars: ALL_HTML, urlSafe: false, name };
   }
   if (name === 'encodeURIComponent') {
-    return { chars: new Set(['<', '>', '"', '&', ' ', ':', '/', '?', '#', '=']), urlSafe: true, name };
+    return { chars: new Set(['<', '>', '"', '&', ' ', '\t', '\n', '\r', '\f', '`', ':', '/', '?', '#', '=']), urlSafe: true, name };
   }
   if (name === 'encodeURI') return { chars: new Set(['<', '>', '"', ' ']), urlSafe: false, name };
   return undefined;
 }
 
 /**
- * The characters an escape function written in the project replaces, read
- * from its `replace` calls and replacement maps. `body` is its source text.
+ * The escape a function written in the project is, from its body: the
+ * characters its `replace` calls (a global regex tested on each character, or
+ * `replaceAll` with one character) or a DOM text escape neutralise, judged by
+ * the same rules as the per-file check (`htmlEscapeCharsOfBody`,
+ * js-html-escape-helper.ts). Entity-encoding `:` does not keep a value from
+ * naming a scheme in an attribute (the parser decodes it first), so such a
+ * helper is never URL-safe; one that hands the value to
+ * `encodeURIComponent` is that library call.
  */
 export function escapeFromBody(name: string, body: string): Escape | undefined {
-  const chars = new Set<string>();
-  // `.replace(/&/g, ...)`, `.replace(/[&<>"']/g, ...)`, `.replaceAll('<', ...)`. A call
-  // covers a character only when it replaces every occurrence: a regex with the
-  // `g` flag, or `replaceAll` with that one character.
-  const callRe = /\.replace(All)?\(\s*(\/(?:\\.|[^/\\\n])+\/[a-z]*|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*")/g;
-  for (const m of body.matchAll(callRe)) {
-    const pat = m[2];
-    if (pat.startsWith('/')) {
-      const end = pat.lastIndexOf('/');
-      if (!pat.slice(end + 1).includes('g') && m[1] !== 'All') continue;
-      for (const ch of regexChars(pat.slice(1, end))) chars.add(ch);
-    } else {
-      const lit = pat.slice(1, -1).replace(/\\(.)/g, '$1');
-      if (lit.length === 1 && m[1] === 'All') chars.add(lit);
-    }
-  }
-  // Escaping through the DOM: `div.textContent = s; return div.innerHTML`.
-  if (/\.(?:textContent|innerText)\s*=/.test(body) && /\.innerHTML\b/.test(body)) {
-    chars.add('&'); chars.add('<'); chars.add('>');
-  }
+  const judged = htmlEscapeCharsOfBody(body);
   if (/\bencodeURIComponent\s*\(/.test(body)) {
-    // A helper that hands the value to `encodeURIComponent` is that library call.
-    for (const c of ['<', '>', '"', '&', ' ', ':', '/']) chars.add(c);
+    const chars = new Set(judged ?? []);
+    for (const c of ['<', '>', '"', '&', ' ', '\t', '\n', '\r', '\f', '`', '=', ':', '/']) chars.add(c);
     return { chars, urlSafe: true, name };
   }
-  if (chars.size === 0) return undefined;
-  return { chars, urlSafe: chars.has(':'), name, project: true };
-}
-
-/** The HTML-relevant characters a regex source (`[&<>"']`, `&`, `\x3c`) matches. */
-function regexChars(src: string): string[] {
-  const out: string[] = [];
-  const decode = (s: string): string => {
-    if (/^\\x[0-9a-fA-F]{2}$/.test(s)) return String.fromCharCode(parseInt(s.slice(2), 16));
-    if (/^\\u[0-9a-fA-F]{4}$/.test(s)) return String.fromCharCode(parseInt(s.slice(2), 16));
-    if (s.startsWith('\\')) return s.slice(1);
-    return s;
-  };
-  const tokens = src.match(/\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\.|[^\\]/g) ?? [];
-  for (const t of tokens) {
-    const c = decode(t);
-    if (c.length === 1 && /[&<>"'`=\/: ]/.test(c)) out.push(c);
-  }
-  return out;
+  if (!judged || judged.size === 0) return undefined;
+  return { chars: judged, urlSafe: false, name, project: true };
 }
