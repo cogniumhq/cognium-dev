@@ -54,7 +54,51 @@ describe('Vue SFC template HTML sinks', () => {
         'const msg = route.query.msg;',
         '</script>',
       ].join('\n');
-      expect(xssFlows(await analyze(code, 'A.vue', 'vue'))).toEqual([[6, 2]]);
+      // The source is the read of `route.query`, not the `useRoute()` binding.
+      expect(xssFlows(await analyze(code, 'A.vue', 'vue'))).toEqual([[7, 2]]);
+    });
+
+    it('route `hash`, destructured `query`, and `fullPath` into an HTML binding', async () => {
+      const code = [
+        '<template>',
+        '  <div v-html="anchor"></div>',
+        '  <div v-html="note"></div>',
+        '  <div v-html="where"></div>',
+        '</template>',
+        '<script setup>',
+        "import { computed } from 'vue';",
+        "import { useRoute } from 'vue-router';",
+        'const route = useRoute();',
+        'const { query } = useRoute();',
+        'const anchor = route.hash.slice(1);',
+        'const note = query.note;',
+        'const where = computed(() => route.fullPath);',
+        '</script>',
+      ].join('\n');
+      const flows = xssFlows(await analyze(code, 'Parts.vue', 'vue'));
+      expect(flows).toContainEqual([11, 2]);
+      expect(flows).toContainEqual([12, 3]);
+      expect(flows).toContainEqual([13, 4]);
+    });
+
+    it('no flow: the route record fields `meta` and `name`', async () => {
+      const code = [
+        '<template>',
+        '  <div v-html="heading"></div>',
+        '  <p v-html="title"></p>',
+        '  <p v-html="crumbs"></p>',
+        '</template>',
+        '<script setup>',
+        "import { computed } from 'vue';",
+        "import { useRoute } from 'vue-router';",
+        'const route = useRoute();',
+        'const heading = computed(() => route.meta.headingHtml);',
+        'const title = computed(() => route.name);',
+        'const { meta } = useRoute();',
+        'const crumbs = meta.crumbsHtml;',
+        '</script>',
+      ].join('\n');
+      expect(xssFlows(await analyze(code, 'Meta.vue', 'vue'))).toEqual([]);
     });
 
     it('`useRoute().query` read inline', async () => {

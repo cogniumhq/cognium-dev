@@ -5,7 +5,7 @@
 import { colors } from './utils/colors.js';
 import { termSafe } from './utils/term-safe.js';
 import { version } from './version.js';
-import { ruleTitle, TOOL_ARGUMENTS_NOTE, TOOL_ARGUMENTS_TAG, type TaintPath, type CrossFileCall, type SinkType, type SastFinding } from 'circle-ir';
+import { ruleTitle, REACT_BLOCKS_JAVASCRIPT_URL_NOTE, REACT_BLOCKS_JAVASCRIPT_URL_TAG, TOOL_ARGUMENTS_NOTE, TOOL_ARGUMENTS_TAG, type TaintPath, type CrossFileCall, type SinkType, type SastFinding } from 'circle-ir';
 
 // ─── Shared types (canonical definitions, imported by cli.ts) ────────────────
 
@@ -91,24 +91,31 @@ export const ARGV_NO_SHELL_TAG = 'argv-no-shell:argument-injection';
 
 /**
  * Apply policy-driven severity downgrade for taint flows tagged at a
- * library API surface or as argv-only. Returns a new severity string;
- * non-tagged inputs pass through unchanged. The circle-ir post-processing
- * pipeline also downgrades SastFinding-based emissions; this helper covers
- * the parallel TaintFlow → Vulnerability path that bypasses that pipeline.
+ * library API surface or as argv-only (to `medium`), or as a JSX `href` in a
+ * project on React 19 or later, which blocks `javascript:` URLs there (to
+ * `low`). Returns a new severity string; non-tagged inputs pass through
+ * unchanged. The circle-ir post-processing pipeline also downgrades
+ * SastFinding-based emissions; this helper covers the parallel TaintFlow →
+ * Vulnerability path that bypasses that pipeline.
  */
 export function applyTagSeverityDowngrade(severity: string, tags: string[] | undefined): string {
-  if (!tags || !(tags.includes(LIBRARY_API_SURFACE_TAG) || tags.includes(ARGV_NO_SHELL_TAG))) return severity;
+  if (!tags) return severity;
+  if (tags.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG)) return 'low';
+  if (!(tags.includes(LIBRARY_API_SURFACE_TAG) || tags.includes(ARGV_NO_SHELL_TAG))) return severity;
   if (severity === 'critical' || severity === 'high') return 'medium';
   return severity;
 }
 
 /**
  * The message of a finding built from a taint flow. A flow whose source is
- * the tool's own arguments (`tool-arguments:local-input`) says so.
+ * the tool's own arguments (`tool-arguments:local-input`), or into a JSX
+ * `href` that React 19 guards, says so.
  */
 export function taintFlowMessage(flow: { sink_type: string; source_line: number; sink_line: number; tags?: string[] }): string {
   const message = `${flow.sink_type} vulnerability: tainted data flows from line ${flow.source_line} to line ${flow.sink_line}`;
-  return flow.tags?.includes(TOOL_ARGUMENTS_TAG) ? `${message} — ${TOOL_ARGUMENTS_NOTE}` : message;
+  if (flow.tags?.includes(TOOL_ARGUMENTS_TAG)) return `${message} — ${TOOL_ARGUMENTS_NOTE}`;
+  if (flow.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG)) return `${message} — ${REACT_BLOCKS_JAVASCRIPT_URL_NOTE}`;
+  return message;
 }
 
 /** The finding for one taint flow reported in `file`. */
