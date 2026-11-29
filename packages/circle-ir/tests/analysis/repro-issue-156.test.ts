@@ -130,12 +130,11 @@ public class UnsafeVelocityEvaluate {
     expect(codeInj.length).toBeGreaterThan(0);
   });
 
-  it('recall guard — Configuration.getTemplate(tainted) compile step still fires', async () => {
-    // Freemarker's Configuration.getTemplate(name) is a real
-    // code_injection sink (config-loader.ts:1217). The 3.100.0 ship
-    // kept this shape and the new engine-level literal-first-arg
-    // gate does not affect it (we only gate `merge/process/render/
-    // renderTo/evaluate`, not `getTemplate`).
+  it('Configuration.getTemplate(tainted) selects a template file: path traversal, not template text', async () => {
+    // FreeMarker's Configuration.getTemplate(name) loads the template the
+    // name selects through the configured loader. The name is a path, not
+    // template source, so it is a path-traversal sink (CWE-22) and no
+    // code / template injection sink.
     const code = `
 package com.demo.libapi;
 
@@ -152,6 +151,7 @@ public class UnsafeFreemarkerGetTemplate {
     const codeInj = (ir.taint.sinks ?? []).filter(
       s => s.type === 'code_injection' || s.type === 'template_injection',
     );
-    expect(codeInj.length).toBeGreaterThan(0);
+    expect(codeInj).toEqual([]);
+    expect((ir.taint.sinks ?? []).filter(s => s.type === 'path_traversal').map(s => s.cwe)).toEqual(['CWE-22']);
   });
 });

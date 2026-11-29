@@ -31,10 +31,10 @@ describe('Sprint 16 — cognium-dev v3.66.0 Java CVE sinks + OOP r2 + Java cross
   });
 
   // ===========================================================================
-  // B — #52 FreeMarker SSTI filename variant
+  // B — #52 FreeMarker filename variant: the name selects a template file
   // ===========================================================================
 
-  it('B.1: FreeMarker Configuration.getTemplate(taintedFilename) FIRES template_injection', async () => {
+  it('B.1: FreeMarker Configuration.getTemplate(taintedFilename) is path traversal, not template injection', async () => {
     const code = `import javax.servlet.http.*;
 import freemarker.template.*;
 public class FmGetTemplate {
@@ -46,8 +46,10 @@ public class FmGetTemplate {
 }
 `;
     const r = await analyze(code, 'FmGetTemplate.java', 'java');
-    const ci = (r.taint.flows ?? []).filter((f) => f.sink_type === 'template_injection');
-    expect(ci.length, 'expected at least one template_injection flow').toBeGreaterThanOrEqual(1);
+    const ti = (r.taint.flows ?? []).filter((f) => f.sink_type === 'template_injection');
+    expect(ti).toEqual([]);
+    const pt = (r.taint.flows ?? []).filter((f) => f.sink_type === 'path_traversal');
+    expect(pt.map(f => f.sink_line)).toEqual([6]);
   });
 
   // ===========================================================================

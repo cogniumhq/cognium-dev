@@ -4203,11 +4203,13 @@ const JS_PATH_NON_SANITIZERS = new Set(['normalize', 'resolve']);
 function findSanitizers(
   calls: CallInfo[],
   types: TypeInfo[],
-  patterns: SanitizerPattern[],
+  allPatterns: SanitizerPattern[],
   sourceLines?: string[],
   language?: SupportedLanguage,
 ): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
+  // A pattern scoped to other languages (`languages: ['rust']`) does not apply.
+  const patterns = allPatterns.filter(p => !p.languages || !language || p.languages.includes(language));
   const javaReplace = (call: CallInfo): SinkType[] | null => {
     if (!sourceLines || (call.method_name !== 'replace' && call.method_name !== 'replaceAll')) return null;
     if (language === 'java') {
