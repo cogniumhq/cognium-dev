@@ -27,13 +27,16 @@
  * - **webargs, flask-apispec.** A function decorated with `@use_kwargs(...)`
  *   or `@use_args(...)` from a `webargs` parser (`webargs.flaskparser`,
  *   `aiohttpparser`, `djangoparser`, `tornadoparser`, …) or from
- *   `flask_apispec` receives the parsed request values as parameters. For
- *   `use_kwargs` with a literal field dictionary only the parameters named by
- *   its keys are sources; otherwise every parameter except `self`, `cls` and
- *   the framework request object. A `**kwargs` parameter of a `use_kwargs`
- *   view holds the parsed values (`use_kwargs(SomeSchema)` then
- *   `kwargs['x']`), so it is a source too. The `<name>` placeholders of a
- *   route decorator on the same view (`@bp.route('/docs/<slug>')`) are request
+ *   `flask_apispec` (thin wrappers over webargs, same `location=` and
+ *   default) receives the parsed request values as parameters. A bare
+ *   decorator name must be one the file imported from either package, under
+ *   its own name or an `as` alias. For `use_kwargs` with a literal field
+ *   dictionary only the parameters named by its keys are sources; otherwise
+ *   every parameter except `self`, `cls` and the framework request object.
+ *   A `**kwargs` parameter of a `use_kwargs` view holds the parsed values no
+ *   named parameter takes (`use_kwargs(SomeSchema)` then `kwargs['x']`), so
+ *   it is a source too. The `<name>` placeholders of a route
+ *   decorator on the same view (`@bp.route('/docs/<slug>')`) are request
  *   input as well.
  *
  * Every source names its parameter (`variable`) and enclosing function
@@ -58,7 +61,7 @@ interface PyParam {
   defaultValue: string;
   /** `*args` / `**kwargs` / bare `*` / `/`. */
   special: boolean;
-  /** `**kwargs`. */
+  /** `**kwargs`: the catch-all keyword parameter. */
   doubleStar?: boolean;
   /** 0-based offset of the entry inside the signature text. */
   offset: number;
@@ -515,9 +518,46 @@ function findFastApiFunctions(code: string, lines: string[], types: TypeInfo[]):
 // webargs
 // ---------------------------------------------------------------------------
 
-const WEBARGS_IMPORT_RE =
-  /^[ \t]*(?:from[ \t]+(?:webargs|flask_apispec)(?:\.[\w.]+)?[ \t]+import\b|import[ \t]+(?:webargs|flask_apispec)\b)/m;
-const WEBARGS_DECORATOR_RE = /^\s*(?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)*(use_kwargs|use_args)\s*\(/u;
+/**
+ * `from webargs[.x] import ...` / `from flask_apispec[.x] import ...` (also
+ * parenthesised, multi-line) and `import webargs` / `import flask_apispec`.
+ * flask-apispec's `use_kwargs` / `use_args` wrap the webargs ones with the
+ * same `location=` argument and default.
+ */
+const WEBARGS_FROM_IMPORT_RE =
+  /^[ \t]*from[ \t]+(?:webargs|flask_apispec)(?:\.[\w.]+)?[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)/gm;
+const WEBARGS_MODULE_IMPORT_RE = /^[ \t]*import[ \t]+(?:webargs|flask_apispec)\b/m;
+const WEBARGS_DECORATOR_NAMES = new Set(['use_kwargs', 'use_args']);
+/** `@<name>(...)` or `@<receiver>.<name>(...)`; group 1 = receiver chain, group 2 = name. */
+const WEBARGS_DECORATOR_RE = /^\s*((?:[\p{L}_][\p{L}\p{N}_]*\s*\.\s*)*)([\p{L}_][\p{L}\p{N}_]*)\s*\(/u;
+
+/**
+ * The webargs / flask-apispec decorators this file can name. `bare` maps a
+ * local name (the imported one or its `as` alias) to `use_kwargs` /
+ * `use_args`; `module` is true when either package is imported at all, which
+ * is what an attribute form (`@parser.use_args(...)`) needs.
+ */
+function webargsDecorators(code: string): { bare: Map<string, string>; module: boolean } {
+  const bare = new Map<string, string>();
+  let module = WEBARGS_MODULE_IMPORT_RE.test(code);
+  for (const m of code.matchAll(WEBARGS_FROM_IMPORT_RE)) {
+    module = true;
+    const list = m[1].replace(/^\(|\)$/g, '').replace(/#[^\n]*/g, '');
+    for (const item of list.split(',')) {
+      // `name` or `name as alias`.
+      const [name, alias] = nameAndAlias(item);
+      if (name === '*') {
+        for (const d of WEBARGS_DECORATOR_NAMES) bare.set(d, d);
+        continue;
+      }
+      if (!WEBARGS_DECORATOR_NAMES.has(name)) continue;
+      const local = alias ?? name;
+      if (/^[\p{L}_][\p{L}\p{N}_]*$/u.test(local)) bare.set(local, name);
+    }
+  }
+  return { bare, module };
+}
+
 /** The handler's own request / view objects, passed positionally ahead of the parsed values. */
 const WEBARGS_NON_INPUT = new Set(['self', 'cls', 'request', 'req']);
 
@@ -556,13 +596,20 @@ function routePlaceholders(annotations: string[]): Set<string> {
 }
 
 function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]): PythonWebFunction[] {
-  if (!WEBARGS_IMPORT_RE.test(code)) return [];
+  const known = webargsDecorators(code);
+  if (!known.module) return [];
   const out: PythonWebFunction[] = [];
   const views = pythonClassViewTypes(types, code);
   for (const method of allFunctions(types)) {
-    const decorators = method.annotations
-      .map(a => ({ text: a, m: WEBARGS_DECORATOR_RE.exec(a) }))
-      .filter((d): d is { text: string; m: RegExpExecArray } => d.m !== null);
+    const decorators: Array<{ text: string; open: number; kind: string }> = [];
+    for (const a of method.annotations) {
+      const m = WEBARGS_DECORATOR_RE.exec(a);
+      if (!m) continue;
+      // A bare name must be one this file imported from webargs / flask-apispec;
+      // an attribute form (`parser.use_args`) is the webargs parser method.
+      const kind = m[1] ? (WEBARGS_DECORATOR_NAMES.has(m[2]) ? m[2] : undefined) : known.bare.get(m[2]);
+      if (kind) decorators.push({ text: a, open: m[0].length - 1, kind });
+    }
     if (decorators.length === 0) continue;
     const sig = readSignature(lines, method.start_line);
     if (!sig) continue;
@@ -572,7 +619,7 @@ function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]):
     let type: SourceType = 'http_body';
     let bindsKwargs = false;
     for (const d of decorators) {
-      const open = d.m[0].length - 1;
+      const open = d.open;
       const close = closeBracket(d.text, open);
       const args = close > 0 ? splitTopLevel(d.text.slice(open + 1, close), ',').map(a => a.text.trim()) : [];
       // `location='query'`, or flask-apispec's older `locations=('query',)`.
@@ -580,9 +627,9 @@ function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]):
         .map(a => /^location\s*=\s*(['"])(\w+)\1$/.exec(a) ?? /^locations\s*=\s*[([]\s*(['"])(\w+)\1/.exec(a))
         .find(x => x);
       if (loc && Object.hasOwn(WEBARGS_LOCATIONS, loc[2])) type = WEBARGS_LOCATIONS[loc[2]];
-      if (d.m[1] === 'use_kwargs') bindsKwargs = true;
+      if (d.kind === 'use_kwargs') bindsKwargs = true;
       const first = args[0] ?? '';
-      if (d.m[1] === 'use_kwargs' && first.startsWith('{') && kwargNames) {
+      if (d.kind === 'use_kwargs' && first.startsWith('{') && kwargNames) {
         for (const entry of splitTopLevel(first.slice(1, -1), ',')) {
           const key = /^\s*(['"])([\p{L}_][\p{L}\p{N}_]*)\1\s*:/u.exec(entry.text);
           if (!key) continue;
@@ -629,6 +676,16 @@ function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]):
 
 const FASTAPI_LOCATION = 'FastAPI parameter';
 const WEBARGS_LOCATION = 'webargs parameter';
+
+/**
+ * Names of the catch-all `**kwargs` parameters of the function whose `def` is
+ * on 1-based `defLine`. Empty when there is none or the signature cannot be read.
+ */
+export function pythonCatchAllParams(lines: string[], defLine: number): string[] {
+  const sig = readSignature(lines, defLine);
+  if (!sig) return [];
+  return sig.params.filter(p => p.doubleStar && p.name).map(p => p.name);
+}
 
 /**
  * True for a source this module emitted. Such a source names exactly one

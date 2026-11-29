@@ -117,7 +117,9 @@ export function analyzeTaint(
   let sinkPatterns = config.sinks.filter((p) => sinkPatternImportApplies(p, imports));
   sinkPatterns = expandPromisifyAliases(sinkPatterns, sourceLines, language);
   sinkPatterns = expandIndirectEvalAliases(sinkPatterns, sourceLines, language);
-  const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types);
+  const jsBindings =
+    language === 'javascript' || language === 'typescript' ? jsModuleBindings(imports) : undefined;
+  const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types, jsBindings);
   const gatedSinks =
     language === 'csharp' ? dropCSharpObjectCarriedWaypoints(sinks, calls) : sinks;
   const sanitizers = findSanitizers(calls, types, config.sanitizers, sourceLines, language);
@@ -167,6 +169,64 @@ function importsOneOf(required: readonly string[] | undefined, imports: Readonly
     if (!from) return false;
     return required.some((m) => from === m || from.startsWith(m + '/'));
   });
+}
+
+/**
+ * JS/TS: the names a file binds to a module, from its imports.
+ *
+ * - `namespaces`: local name → module, for `import * as m from 'x'`,
+ *   `import m from 'x'` and `const m = require('x')`. `import { promises as p }
+ *   from 'fs'` (also `const { promises: p } = require('fs')`) binds `p` to
+ *   `fs/promises`, the module Node documents as the same object.
+ * - `named`: local name → module export, for `import { f as g } from 'x'`
+ *   and `const { f: g } = require('x')`.
+ *
+ * Module specifiers drop the `node:` scheme (`node:fs/promises` → `fs/promises`).
+ */
+interface JsModuleBindings {
+  namespaces: Map<string, string>;
+  named: Map<string, { module: string; name: string }>;
+}
+
+function jsModuleBindings(imports: ReadonlyArray<ImportInfo> | undefined): JsModuleBindings | undefined {
+  if (!imports || imports.length === 0) return undefined;
+  const namespaces = new Map<string, string>();
+  const named = new Map<string, { module: string; name: string }>();
+  for (const imp of imports) {
+    if (!imp.from_package) continue;
+    const module = imp.from_package.replace(/^node:/, '');
+    const local = imp.alias ?? (imp.is_wildcard ? null : imp.imported_name);
+    if (!local) continue;
+    if (imp.is_wildcard || imp.imported_name === 'default') namespaces.set(local, module);
+    else if (module === 'fs' && imp.imported_name === 'promises') namespaces.set(local, 'fs/promises');
+    else named.set(local, { module, name: imp.imported_name });
+  }
+  return namespaces.size > 0 || named.size > 0 ? { namespaces, named } : undefined;
+}
+
+/**
+ * A class-scoped sink whose `class` is a module path (`fs/promises`; a `/`
+ * cannot appear in a class name) matches a call made through a binding of
+ * that module: `m.readFile(p)` with
+ * `m` bound to the module, `m.promises.readFile(p)` with `m` bound to `fs`
+ * (or the conventional `fs.promises.readFile(p)`), and a bare `g(p)` where
+ * `g` is the module's `readFile` export under any local name.
+ */
+function jsModuleBindingMatches(call: CallInfo, pattern: SinkPattern, b: JsModuleBindings): boolean {
+  const cls = pattern.class;
+  // Module paths only: bare module names (`fs`, `child_process`) keep the
+  // receiver-name matching they have always had.
+  if (!cls || !cls.includes('/')) return false;
+  const receiver = call.receiver?.trim();
+  if (!receiver) {
+    const imported = b.named.get(call.method_name);
+    return !!imported && imported.module === cls && imported.name === pattern.method;
+  }
+  if (call.method_name !== pattern.method) return false;
+  if (b.namespaces.get(receiver) === cls) return true;
+  const viaPromises = /^([A-Za-z_$][\w$]*)\s*\.\s*promises$/.exec(receiver);
+  return !!viaPromises && cls === 'fs/promises' &&
+    (viaPromises[1] === 'fs' || b.namespaces.get(viaPromises[1]) === 'fs');
 }
 
 /**
@@ -2592,6 +2652,7 @@ function findSinks(
   language?: SupportedLanguage,
   sourceLines?: string[],
   types?: TypeInfo[],
+  jsBindings?: JsModuleBindings,
 ): TaintSink[] {
   // #254 T2#7: pre-filter patterns by language once at function entry.
   // Previously the same language check ran inside `matchesSinkPattern`
@@ -2610,6 +2671,7 @@ function findSinks(
     for (const pattern of patternsForLanguage) {
       const patternMatches =
         matchesSinkPattern(call, pattern, typeHierarchy, language) ||
+        (jsBindings !== undefined && jsModuleBindingMatches(call, pattern, jsBindings)) ||
         (pattern.type === 'cache_poisoning' &&
           pattern.class === 'Map' &&
           pattern.method === 'set' &&
