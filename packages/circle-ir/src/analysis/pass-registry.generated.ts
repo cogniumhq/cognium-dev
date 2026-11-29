@@ -72,6 +72,7 @@ export const GENERATED_PASS_REGISTRY: readonly PassRegistryEntry[] = [
   {"number":"116","rule_id":"mybatis-annotation-sql-sink","category":"security","cwe":["CWE-89"],"level":"error","status":"shipped","description":"Java-only sink-emission pass"},
   {"number":"117","rule_id":"insecure-deserialization-config","category":"security","cwe":["CWE-502"],"level":"error","status":"shipped","description":"Java-only pattern pass (call-shape match, not a taint flow — like weak-crypto)"},
   {"number":"118","rule_id":"param-source-flow-gate","category":"security","cwe":[],"level":"—","status":"shipped","description":"Flow-gating pass (emits no findings)"},
+  {"number":"126","rule_id":"value-shape-flow-gate","category":"security","cwe":[],"level":"—","status":"shipped","description":"Flow-gating pass (emits no findings)"},
   {"number":"20","rule_id":"null-deref","category":"reliability","cwe":["CWE-476"],"level":"error","status":"shipped","description":"Nullable source reaches dereference with no null guard on all CFG paths"},
   {"number":"21","rule_id":"resource-leak","category":"reliability","cwe":["CWE-772"],"level":"error","status":"shipped","description":"Resource opened, not closed on at least one exception exit path"},
   {"number":"22","rule_id":"dead-code","category":"reliability","cwe":["CWE-561"],"level":"warning","status":"shipped","description":"CFG block unreachable from any entry point"},

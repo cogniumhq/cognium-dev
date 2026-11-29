@@ -678,6 +678,16 @@ const FASTAPI_LOCATION = 'FastAPI parameter';
 const WEBARGS_LOCATION = 'webargs parameter';
 
 /**
+ * Names of the catch-all `**kwargs` parameters of the function whose `def` is
+ * on 1-based `defLine`. Empty when there is none or the signature cannot be read.
+ */
+export function pythonCatchAllParams(lines: string[], defLine: number): string[] {
+  const sig = readSignature(lines, defLine);
+  if (!sig) return [];
+  return sig.params.filter(p => p.doubleStar && p.name).map(p => p.name);
+}
+
+/**
  * True for a source this module emitted. Such a source names exactly one
  * parameter (`variable`); the other parameters on its signature line —
  * `request`, a `Depends(...)` value — must not share its seed.
