@@ -372,6 +372,8 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
           // (and with it the line range the sanitizer filter below reads),
           // which dropped live escapes (C5 F4, WebGoat `VerifyAccount`).
           const source = (language === 'java' ? sourceInSinkMethod(graph.ir.types, fallbackSources, sink.line) : null) ?? sources[0];
+          // Several escaping calls on one line are one flow.
+          if (additionalFlows.some(f => f.source_line === source.line && f.sink_line === sink.line && f.sink_type === sink.type)) continue;
           additionalFlows.push({
             source_line: source.line,
             sink_line:   sink.line,

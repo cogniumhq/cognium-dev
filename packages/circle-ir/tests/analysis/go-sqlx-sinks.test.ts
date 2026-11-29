@@ -150,6 +150,52 @@ describe('Go sqlx query methods are SQL injection sinks', () => {
     expect(r.taint.sinks.filter(s => s.type === 'sql_injection')).toHaveLength(0);
   });
 
+  it('bound values on a sqlx handle reached through a struct field of any name are not escapes', async () => {
+    const r = await analyze(source([
+      'type Repo struct {',
+      '\tstore *sqlx.DB',
+      '}',
+      '',
+      'func (s *Repo) Find(w http.ResponseWriter, r *http.Request) {',
+      '\tid := r.URL.Query().Get("id")',
+      '\tvar rows []User',
+      '\ts.store.Select(&rows, "SELECT * FROM users WHERE id = $1", id)',
+      '}',
+    ]), 'store.go', 'go');
+    expect(r.taint.flows ?? []).toHaveLength(0);
+  });
+
+  it('negative: a receiver whose name only contains db / tx / conn is not a sqlx handle', async () => {
+    // `ktx` and `pdb` hold other clients; their declared types say so, or
+    // (undeclared here) their names hold no `db` / `tx` / `conn` word.
+    const code = source([
+      'type Worker struct {',
+      '\tktx *queue.Client',
+      '}',
+      '',
+      'func (s *Worker) Refresh(w http.ResponseWriter, r *http.Request) {',
+      '\tv := r.URL.Query().Get("v")',
+      '\ts.ktx.NamedExec("refresh", v)',
+      '\tpdb.NamedExec("refresh", v)',
+      '}',
+    ], ['"example.com/app/queue"']);
+    const r = await analyze(code, 'store.go', 'go');
+    const escapes = (r.taint.flows ?? []).filter(f => f.sink_type === 'external_taint_escape').map(f => f.sink_line);
+    expect(escapes).toEqual([lineOf(code, 's.ktx.NamedExec'), lineOf(code, 'pdb.NamedExec')]);
+  });
+
+  it('a sqlx handle named by a db / tx / conn word, its type not declared in the file', async () => {
+    const r = await analyze(source([
+      'func Find(w http.ResponseWriter, r *http.Request) {',
+      '\tid := r.URL.Query().Get("id")',
+      '\tvar u User',
+      '\treadDB.Get(&u, "SELECT * FROM users WHERE id = ?", id)',
+      '\tuserTx.Get(&u, "SELECT * FROM users WHERE id = ?", id)',
+      '}',
+    ]), 'store.go', 'go');
+    expect(r.taint.flows ?? []).toHaveLength(0);
+  });
+
   it('negative: without the sqlx import, Get / Select are not SQL sinks', async () => {
     const r = await analyze([
       'package store',

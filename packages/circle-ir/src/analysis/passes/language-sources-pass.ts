@@ -40,6 +40,7 @@ import {
   findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
 } from '../js-stored-content.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
+import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 
@@ -15959,8 +15960,6 @@ export function findJsTemplateInjectionSstiFindings(
 
 const SPRING_MAPPING_ANN = /^(?:Get|Post|Put|Delete|Patch|Request)Mapping\b/;
 const SPRING_WEB_PARAM_ANN = /^(?:RequestParam|PathVariable|RequestHeader|CookieValue|MatrixVariable)\b/;
-const SPRING_NON_TEXT_PARAM_TYPE =
-  /^(?:int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|Character|BigDecimal|BigInteger|UUID|LocalDate|LocalDateTime|LocalTime|Instant|OffsetDateTime|ZonedDateTime|Date)$/;
 
 /**
  * Value of `produces = …` on a `@*Mapping` annotation, or null when absent.
@@ -16059,7 +16058,7 @@ export function findJavaSpringReturnXSSSinks(
       for (const p of m.parameters) {
         // Spring converts to the declared type first: a number, boolean,
         // UUID or date cannot carry markup.
-        if (SPRING_NON_TEXT_PARAM_TYPE.test((p.type ?? '').replace(/^(?:[\w]+\.)+/, ''))) continue;
+        if (isJavaNonTextParamType(p.type)) continue;
         const bound = p.annotations.some(a => SPRING_WEB_PARAM_ANN.test(a))
           || (p.annotations.some(a => /^RequestBody\b/.test(a)) && p.type === 'String');
         if (bound) seeds.set(p.name, p.line ?? m.start_line);

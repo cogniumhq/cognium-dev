@@ -267,6 +267,43 @@ type Foo struct {
       expect(fooType!.end_line).toBeGreaterThanOrEqual(fooType!.start_line);
     });
 
+    it('a method belongs to its receiver type only, not to a type whose name it contains', async () => {
+      const code = `package main
+
+type Pa struct{}
+
+type Pad struct{}
+
+func (p *Pad) Fill(v string) {}
+
+func (p Pa) Stop() {}
+
+type Set[T any] struct{}
+
+func (s *Set[T]) Add(v T) {}`;
+      const result = await analyze(code, 'pads.go', 'go');
+      const methodsOf = (name: string) => result.types.find(t => t.name === name)?.methods.map(m => m.name);
+      expect(methodsOf('Pa')).toEqual(['Stop']);
+      expect(methodsOf('Pad')).toEqual(['Fill']);
+      expect(methodsOf('Set')).toEqual(['Add']);
+    });
+
+    it('a declaration of several names keeps every name (parameters and fields)', async () => {
+      const code = `package main
+
+type Point struct {
+  X, Y int
+  Label string
+}
+
+func move(a, b string, n int) {}`;
+      const result = await analyze(code, 'point.go', 'go');
+      expect(result.types.find(t => t.name === 'Point')!.fields.map(f => `${f.name}:${f.type}`))
+        .toEqual(['X:int', 'Y:int', 'Label:string']);
+      const move = result.types.find(t => t.name === '<module>')!.methods.find(m => m.name === 'move')!;
+      expect(move.parameters.map(p => `${p.name}:${p.type}`)).toEqual(['a:string', 'b:string', 'n:int']);
+    });
+
     it('handles multiple struct declarations', async () => {
       const code = `package main
 

@@ -572,6 +572,11 @@ export function analyzeInterprocedural(
 
   // Analyze each call to propagate taint
   const propagatedSinks: TaintSink[] = [];
+  let goLines: string[] | undefined;
+  const goSourceLines = (): string[] | undefined => {
+    if (goLines === undefined && typeof options.sourceCode === 'string') goLines = options.sourceCode.split('\n');
+    return goLines;
+  };
 
   // Track which method names are collection methods (should not create external escape sinks)
   const collectionMethods = new Set([
@@ -752,7 +757,8 @@ export function analyzeInterprocedural(
             continue;
           }
           // Go sqlx: the value is a bound parameter after the query string.
-          if (graph.ir.meta.language === 'go' && isGoSqlxBoundArgsCall(call, taintedArgPositions, graph.ir.imports ?? [])) {
+          if (graph.ir.meta.language === 'go' && isGoSqlxBoundArgsCall(call, taintedArgPositions, graph.ir.imports ?? [],
+            { types: graph.ir.types, lines: goSourceLines() })) {
             continue;
           }
           // C# — same gate, same reason (#474, sibling of #455/#468).
@@ -849,13 +855,17 @@ export function analyzeInterprocedural(
                 cwe: 'CWE-668',  // Exposure of Resource to Wrong Sphere
                 location: `Tainted data (${taintedArgVars.join(', ')}) passed to external method ${call.receiver ? call.receiver + '.' : ''}${call.method_name}()`,
                 line: call.location.line,
+                callColumn: call.location.column,
                 confidence: 0.7,  // Lower confidence since we can't verify the external method is dangerous
                 method: call.method_name,
                 argPositions: taintedArgPositions,
               };
 
-          // Only add if not already present
-          if (!propagatedSinks.some(s => s.line === sink.line && s.type === sink.type)) {
+          // Only add if not already present. An escape is one per call: two
+          // calls on one line (`helper(v); metrics.Count(v)`) are two escapes,
+          // and a project scan may explain one and not the other.
+          if (!propagatedSinks.some(s => s.line === sink.line && s.type === sink.type
+              && (sink.type !== 'external_taint_escape' || (s.method === sink.method && s.callColumn === sink.callColumn)))) {
             propagatedSinks.push(sink);
           }
         }
