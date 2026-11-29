@@ -32,7 +32,7 @@ import type { CircleIR, SupportedLanguage, TaintHop, TaintPath } from '../../typ
 import { parse, disposeTree, isInitialized, type Tree } from '../../core/parser.js';
 import { logger } from '../../utils/logger.js';
 import { buildJavaIndex, analyzeJavaFile } from './java-backend.js';
-import { analyzeNestFile, analyzeExpressFile, expressRoutes, nestGlobalPrefixes, type ExpressFile } from './js-backend.js';
+import { analyzeNestFile, analyzeExpressFile, expressRoutes, nestApps, NEST_BOOTSTRAP, type ExpressFile, type NestApp } from './js-backend.js';
 import { analyzeGoFile, emptyGoIndex, indexGoFile } from './go-backend.js';
 import { analyzePythonFile, pythonPrefixes } from './py-backend.js';
 import { FrontendTracer, type ClientCall, type ScriptUnit, type SinkHit } from './frontend.js';
@@ -173,6 +173,9 @@ export function crossServiceTreeFiles(files: ReadonlyArray<InputFile>): Set<stri
     for (const f of files) if (f.language === 'go' && (BACKEND_GO.test(f.code) || GO_FACTS.test(f.code))) out.add(f.filePath);
   }
   if (sel.backend.length > 0) for (const f of sel.clients) if (f.language !== 'html') out.add(f.filePath);
+  if (sel.backend.some(f => isScript(f.language) && NEST_CONTROLLER.test(f.code))) {
+    for (const f of files) if (isScript(f.language) && NEST_BOOTSTRAP.test(f.code)) out.add(f.filePath);
+  }
   return out;
 }
 
@@ -271,9 +274,14 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
 
     const jsBackend = backend.filter(f => isScript(f.language));
     if (jsBackend.length > 0) {
-      const prefixes = input.files
-        .filter(f => f.language === 'typescript' || f.language === 'javascript')
-        .flatMap(f => nestGlobalPrefixes(f.code));
+      // How each NestJS app serves its routes: global prefix and URI versioning, from its bootstrap file.
+      const apps: NestApp[] = [];
+      if (jsBackend.some(f => NEST_CONTROLLER.test(f.code))) {
+        for (const f of input.files.filter(x => isScript(x.language) && NEST_BOOTSTRAP.test(x.code))) {
+          const tree = await treeOf(f);
+          if (tree) apps.push(...nestApps(tree.rootNode));
+        }
+      }
       const express = new Map<string, ExpressFile>();
       for (const f of jsBackend) {
         const nest = NEST_CONTROLLER.test(f.code) && /@nestjs\/common/.test(f.code);
@@ -281,7 +289,7 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
         if (!nest && !EXPRESS_FACTORY.test(f.code)) continue;
         const tree = await treeOf(f);
         if (!tree) continue;
-        if (nest) routes.push(...analyzeNestFile(f.filePath, tree.rootNode, linesOf(f.filePath), prefixes));
+        if (nest) routes.push(...analyzeNestFile(f.filePath, tree.rootNode, linesOf(f.filePath), apps));
         const ex = analyzeExpressFile(f.filePath, tree.rootNode, linesOf(f.filePath), projectFiles);
         if (ex) express.set(f.filePath, ex);
       }

@@ -3155,8 +3155,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
   /**
    * @param javaOpensResponseStream another Java file of the project calls
    *   `getOutputStream()` (Stage 15e); see `javaProjectOpensResponseStream`.
+   * @param jsResponseDataLines JS/TS lines that write HTTP client response
+   *   data into an HTML or URL sink (`jsResponseDataSinkLines`); Stage 7 keeps
+   *   their XSS sinks for the response-data rule to decide.
    */
-  constructor(private readonly javaOpensResponseStream = false) {}
+  constructor(
+    private readonly javaOpensResponseStream = false,
+    private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
+  ) {}
 
   run(ctx: PassContext): SinkFilterResult {
     const { graph, language } = ctx;
@@ -3418,6 +3424,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // built from one) keeps its sink; the flow gate decides on HTML.
         const storedVars = langSources.jsStoredContentVars;
         if (storedVars && [...storedVars.keys()].some(v => new RegExp(`(?<![\\w$.])${v.replace(/\$/g, '\\$')}(?![\\w$])`).test(sinkLineText))) return true;
+        // So does a line that writes HTTP client response data, which is no taint
+        // source of the file: the response-data rule decides it (js-response-data-flows.ts).
+        if (this.jsResponseDataLines.has(sink.line)) return true;
 
         // 6d. If known tainted vars exist, require one on this line to keep the sink
         if (jsTaintedVars.size > 0) {

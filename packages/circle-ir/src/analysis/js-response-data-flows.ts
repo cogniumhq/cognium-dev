@@ -131,10 +131,40 @@ function returnedValues(fn: SyntaxNode): SyntaxNode[] {
  * (see the module comment). `root` is the file's JS/TS syntax tree.
  */
 export function findJsResponseDataFlows(root: SyntaxNode, code: string, sinks: readonly TaintSink[]): TaintFlowInfo[] {
+  const sinkLines = new Set(sinks.filter((s) => s.type === 'xss' && HTML_SINK_METHODS.has(s.method ?? '')).map((s) => s.line));
+  if (sinkLines.size === 0) return [];
+  return responseDataFlows(root, code)
+    .filter((f) => sinkLines.has(f.sink_line))
+    .map((f) => ({ ...f, path: f.path.map((p) => ({ ...p })) }));
+}
+
+/**
+ * The lines of HTML and URL writes (`href={…}`, `__html`, `innerHTML = …`,
+ * `insertAdjacentHTML`) whose value carries HTTP client response data, read
+ * from the tree alone. Response data is not a taint source, so the sink
+ * filter's line test, which keeps an XSS sink only where a tainted variable
+ * of the file appears once the file has one, would drop these sinks before
+ * `findJsResponseDataFlows` decides them; it keeps the sinks on these lines.
+ */
+export function jsResponseDataSinkLines(root: SyntaxNode, code: string): Set<number> {
+  return new Set(responseDataFlows(root, code).map((f) => f.sink_line));
+}
+
+let flowsCode: string | null = null;
+let flowsCache: TaintFlowInfo[] = [];
+
+/** Flows from response data to every HTML and URL write of the file; read once per file text. */
+function responseDataFlows(root: SyntaxNode, code: string): TaintFlowInfo[] {
+  if (code !== flowsCode) {
+    flowsCache = computeResponseDataFlows(root, code);
+    flowsCode = code;
+  }
+  return flowsCache;
+}
+
+function computeResponseDataFlows(root: SyntaxNode, code: string): TaintFlowInfo[] {
   const empty: TaintFlowInfo[] = [];
   if (!/\baxios\b|\bfetch\s*\(/.test(code)) return empty;
-  const sinkLines = new Set(sinks.filter((s) => s.type === 'xss' && HTML_SINK_METHODS.has(s.method ?? '')).map((s) => s.line));
-  if (sinkLines.size === 0) return empty;
 
   const bindings = new Map<string, Binding[]>();
   const axiosClients = new Set<string>(['axios']);
@@ -398,7 +428,6 @@ export function findJsResponseDataFlows(root: SyntaxNode, code: string, sinks: r
   const flows: TaintFlowInfo[] = [];
   const seen = new Set<string>();
   for (const expr of sinkExprs) {
-    if (!sinkLines.has(expr.startPosition.row + 1)) continue;
     const c = carrier(expr);
     if (!c) continue;
     const { origin, originText } = dataFrom(c);

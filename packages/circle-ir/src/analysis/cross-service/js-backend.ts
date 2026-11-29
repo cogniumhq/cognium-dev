@@ -4,7 +4,7 @@
  */
 import type { SourceType, TaintHop } from '../../types/index.js';
 import { lineOf, literalString, nodesWithin, type SyntaxNode } from './syntax.js';
-import { joinSegments } from './paths.js';
+import { joinSegments, routeSegments } from './paths.js';
 import { resolveModule } from './modules.js';
 import { asText, isTainted, member, merge, mergeAll, withHop } from './value.js';
 import type { BackendRoute, Origin, TV } from './types.js';
@@ -267,15 +267,135 @@ class JsEval {
 // NestJS
 // ---------------------------------------------------------------------------
 
-/** `app.setGlobalPrefix('api')` anywhere in a file. */
-export function nestGlobalPrefixes(code: string): string[] {
-  const out: string[] = [];
-  for (const m of code.matchAll(/\.setGlobalPrefix\(\s*['"`]([^'"`]*)['"`]/g)) out.push(m[1]);
+/**
+ * How a NestJS app serves its controllers' routes, from its bootstrap file
+ * (`main.ts`): `app.setGlobalPrefix(prefix, { exclude })` and URI versioning,
+ * `app.enableVersioning({ type: VersioningType.URI, defaultVersion, prefix })`.
+ * A route is served at `/{prefix}/{versionPrefix}{version}/{controller}/{method}`
+ * (NestJS docs, "Global prefix" and "Versioning").
+ */
+export interface NestApp {
+  /** The global prefix, '' for none. */
+  prefix: string;
+  /** Routes the prefix leaves out: path segments (a prefix of them when `wildcard`) and method (null for any). */
+  exclude: Array<{ segments: string[]; wildcard: boolean; method: string | null }>;
+  /** URI versioning: the segment prefix (`v` by default) and the default version. */
+  versioning: { prefix: string; defaults: NestVersions } | null;
+}
+
+/** Versions a route is served under: given ones, `neutral` (`VERSION_NEUTRAL`: none), or not given. */
+type NestVersions = string[] | 'neutral' | undefined;
+
+/** A file that may configure how a NestJS app serves its routes. */
+export const NEST_BOOTSTRAP = /\.(?:setGlobalPrefix|enableVersioning)\s*\(/;
+
+const NO_APP: NestApp = { prefix: '', exclude: [], versioning: null };
+
+/** The value of a string, or of a name bound to one in the file (`const globalPrefix = 'api'`). */
+function stringIn(n: SyntaxNode | null | undefined, consts: ReadonlyMap<string, string>): string | null {
+  if (!n) return null;
+  const s = literalString(n);
+  if (s !== null) return s;
+  if (n.type === 'identifier') return consts.get(n.text) ?? null;
+  if (n.type === 'parenthesized_expression') return stringIn(n.namedChildren[0], consts);
+  // `process.env.API_PREFIX || 'api'`: the default the code gives.
+  if (n.type === 'binary_expression' && /^(?:\|\||\?\?)$/.test(n.childForFieldName('operator')?.text ?? '')) {
+    return stringIn(n.childForFieldName('right'), consts);
+  }
+  return null;
+}
+
+function objectValue(obj: SyntaxNode | null | undefined, key: string): SyntaxNode | null {
+  if (obj?.type !== 'object') return null;
+  for (const p of obj.namedChildren) {
+    if (p.type === 'pair' && (literalString(p.childForFieldName('key')) ?? p.childForFieldName('key')?.text) === key) return p.childForFieldName('value');
+  }
+  return null;
+}
+
+/** A version argument: `'1'`, `['1', '2']`, `VERSION_NEUTRAL`. */
+function versionsOf(n: SyntaxNode | null | undefined, consts: ReadonlyMap<string, string>): NestVersions {
+  if (!n) return undefined;
+  if (/(?:^|\.)VERSION_NEUTRAL$/.test(n.text)) return 'neutral';
+  if (n.type === 'array') {
+    if (n.namedChildren.some(c => /(?:^|\.)VERSION_NEUTRAL$/.test(c.text))) return 'neutral';
+    const all = n.namedChildren.map(c => stringIn(c, consts)).filter((v): v is string => v !== null);
+    return all.length > 0 ? all : undefined;
+  }
+  const v = stringIn(n, consts);
+  return v !== null ? [v] : undefined;
+}
+
+/** Top-level and local `const NAME = '<literal>'` of a file, first binding of each name. */
+function stringConsts(root: SyntaxNode): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const n of nodesWithin(root, () => false)) {
+    if (n.type !== 'variable_declarator') continue;
+    const name = n.childForFieldName('name');
+    const v = literalString(n.childForFieldName('value'));
+    if (name?.type === 'identifier' && v !== null && !out.has(name.text)) out.set(name.text, v);
+  }
   return out;
 }
 
-export function analyzeNestFile(file: string, root: SyntaxNode, lines: readonly string[], globalPrefixes: readonly string[]): BackendRoute[] {
+/** The NestJS apps a bootstrap file configures, one per receiver of `setGlobalPrefix` / `enableVersioning`. */
+export function nestApps(root: SyntaxNode): NestApp[] {
+  const consts = stringConsts(root);
+  const apps = new Map<string, NestApp>();
+  const appOf = (recv: string): NestApp => {
+    let a = apps.get(recv);
+    if (!a) apps.set(recv, a = { prefix: '', exclude: [], versioning: null });
+    return a;
+  };
+  for (const n of nodesWithin(root, () => false)) {
+    if (n.type !== 'call_expression') continue;
+    const fn = n.childForFieldName('function');
+    if (fn?.type !== 'member_expression') continue;
+    const prop = fn.childForFieldName('property')?.text;
+    const recv = fn.childForFieldName('object')?.text ?? '';
+    const args = n.childForFieldName('arguments')?.namedChildren ?? [];
+    if (prop === 'setGlobalPrefix') {
+      const prefix = stringIn(args[0], consts);
+      if (prefix === null) continue;
+      const app = appOf(recv);
+      app.prefix = prefix;
+      const exclude = objectValue(args[1], 'exclude');
+      for (const e of exclude?.type === 'array' ? exclude.namedChildren : []) {
+        const path = e.type === 'object' ? stringIn(objectValue(e, 'path'), consts) : stringIn(e, consts);
+        if (path === null) continue;
+        const method = e.type === 'object' ? /RequestMethod\.(\w+)$/.exec(objectValue(e, 'method')?.text ?? '')?.[1] ?? null : null;
+        const wild = /(?:\/\*|\(\.\*\)|\*)$/.exec(path);
+        app.exclude.push({
+          segments: routeSegments(wild ? path.slice(0, wild.index) : path),
+          wildcard: !!wild,
+          method: method && method !== 'ALL' ? method : null,
+        });
+      }
+    } else if (prop === 'enableVersioning') {
+      const opts = args[0];
+      // `enableVersioning()` versions by URI unless another type is named.
+      const type = objectValue(opts, 'type')?.text ?? 'URI';
+      if (!/(?:^|\.)URI$/.test(type)) continue;
+      const pre = objectValue(opts, 'prefix');
+      appOf(recv).versioning = {
+        prefix: pre?.type === 'false' ? '' : stringIn(pre, consts) ?? 'v',
+        defaults: versionsOf(objectValue(opts, 'defaultVersion'), consts),
+      };
+    }
+  }
+  return [...apps.values()];
+}
+
+function excluded(app: NestApp, segments: readonly string[], method: string | null): boolean {
+  return app.exclude.some(e =>
+    (e.method === null || method === null || e.method === method)
+    && (e.wildcard ? e.segments.every((s, i) => segments[i] === s) : e.segments.length === segments.length && e.segments.every((s, i) => segments[i] === s)));
+}
+
+export function analyzeNestFile(file: string, root: SyntaxNode, lines: readonly string[], apps: readonly NestApp[]): BackendRoute[] {
   const routes: BackendRoute[] = [];
+  const consts = stringConsts(root);
+  const configs = apps.length > 0 ? apps : [NO_APP];
   for (const cls of nodesWithin(root, () => false).filter(n => n.type === 'class_declaration' || n.type === 'class')) {
     const decorators = [
       ...cls.namedChildren.filter(c => c.type === 'decorator'),
@@ -284,6 +404,8 @@ export function analyzeNestFile(file: string, root: SyntaxNode, lines: readonly 
     const controller = decorators.find(d => d.name === 'Controller');
     if (!controller) continue;
     const prefixes = pathArgs(controller.args);
+    // `@Controller({ path: 'cats', version: '1' })`
+    const classVersions = versionsOf(objectValue(controller.args[0], 'version'), consts);
     const body = cls.childForFieldName('body');
     if (!body) continue;
     let pending: Array<{ name: string; args: SyntaxNode[] }> = [];
@@ -298,19 +420,27 @@ export function analyzeNestFile(file: string, root: SyntaxNode, lines: readonly 
       const ctx: Ctx = { file, lines, method: name };
       const { response, responseLine } = nestResponse(c, ctx);
       const method = HTTP_DECORATORS[http.name];
-      const roots = globalPrefixes.length > 0 ? globalPrefixes : [''];
-      for (const g of roots) {
+      const versionDecorator = own.find(d => d.name === 'Version');
+      const methodVersions = versionDecorator ? versionsOf(versionDecorator.args[0], consts) : undefined;
+      for (const app of configs) {
+        // A method's `@Version()` wins over its controller's, which wins over the app default.
+        const versions = app.versioning ? methodVersions ?? classVersions ?? app.versioning.defaults : undefined;
+        const versionSegments = Array.isArray(versions) ? versions.map(v => [`${app.versioning?.prefix ?? ''}${v}`]) : [[]];
         for (const pre of prefixes) {
           for (const p of pathArgs(http.args)) {
-            routes.push({
-              methods: method ? new Set([method]) : null,
-              segments: joinSegments(g, pre, p),
-              file,
-              line: lineOf(c.childForFieldName('name') ?? c),
-              handler: name,
-              response,
-              responseLine: responseLine || lineOf(c),
-            });
+            const local = joinSegments(pre, p);
+            const head = app.prefix && !excluded(app, local, method) ? routeSegments(app.prefix) : [];
+            for (const vs of versionSegments) {
+              routes.push({
+                methods: method ? new Set([method]) : null,
+                segments: [...head, ...vs, ...local],
+                file,
+                line: lineOf(c.childForFieldName('name') ?? c),
+                handler: name,
+                response,
+                responseLine: responseLine || lineOf(c),
+              });
+            }
           }
         }
       }

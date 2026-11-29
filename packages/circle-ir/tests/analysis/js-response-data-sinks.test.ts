@@ -9,6 +9,8 @@
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
 
 type Flow = { source_line: number; sink_line: number; source_type: string; sink_type: string; path: Array<{ line: number; type: string }> };
@@ -190,5 +192,55 @@ describe('HTTP response data into HTML / URL sinks', () => {
     const r = await analyze(code, 'sync.js', 'javascript');
     expect((r.taint.flows ?? []).filter((f) => f.source_type === 'http_response')).toEqual([]);
     expect(r.taint.sources.some((s) => s.type === 'http_response')).toBe(false);
+  });
+});
+
+describe('response-data sinks in a file that also has a taint source', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  // A DOM read is a taint source; once a file has one, the XSS line filter
+  // keeps a sink only where a tainted variable appears. Response data is no
+  // taint source, so its sinks must be kept for the response-data rule.
+  const page = (render: string): string => [
+    "import React, { useEffect, useState } from 'react';",
+    "import { Button } from 'reactstrap';",
+    "import axios from 'axios';",
+    "import DOMPurify from 'dompurify';",
+    'export default function Page() {',
+    '  useEffect(() => {',
+    "    const rows = document.querySelectorAll('.table-responsive');",
+    '    console.log(rows.length);',
+    '  }, []);',
+    "  const [link, setLink] = useState('');",
+    "  const [html, setHtml] = useState('');",
+    "  const home = '/home';",
+    '  useEffect(() => {',
+    "    axios.get('https://registry.example.com/pkg').then(res => { setLink(res.data.link); setHtml(res.data.html); });",
+    '  }, []);',
+    `  return ${render};`,
+    '}',
+  ].join('\n');
+
+  it('keeps an href and an __html sink that write response data', async () => {
+    const r = await analyze(page('<div><Button href={link}>Get</Button><p dangerouslySetInnerHTML={{ __html: html }} /></div>'), 'Page.js', 'javascript');
+    expect(xss(r)).toEqual([[14, 16]]);
+    expect(r.taint.sources.some(s => s.type === 'dom_input')).toBe(true);
+  });
+
+  it('still drops a constant href and a sanitised __html', async () => {
+    const r = await analyze(page('<div><Button href={home}>Home</Button><p dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(html) }} /></div>'), 'Page.js', 'javascript');
+    expect(xss(r)).toEqual([]);
+    expect(r.taint.sinks.filter(s => s.type === 'xss').map(s => s.line)).toEqual([]);
+  });
+
+  it('a long template page: a reactstrap Button href and an unquoted alt in __html', async () => {
+    const file = fileURLToPath(new URL('../fixtures/react-page/ProfilePage.js', import.meta.url));
+    const r = await analyze(readFileSync(file, 'utf8'), file, 'javascript');
+    // setLink(t) from res.data.link (98) → href={link} (373); setNote(response.data.note) (123) →
+    // alt=${clean(note)} in the __html template (657): clean() escapes < > & " ' but not a space.
+    expect(xss(r).sort((a, b) => a[1] - b[1])).toEqual([[98, 373], [123, 657]]);
+    expect(r.taint.sources.some(s => s.type === 'dom_input')).toBe(true);
   });
 });

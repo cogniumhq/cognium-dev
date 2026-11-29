@@ -116,7 +116,7 @@ import {
 } from './analysis/html/vue-template-xss-pass.js';
 import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows } from './analysis/jsx-url-attribute-gate.js';
-import { findJsResponseDataFlows } from './analysis/js-response-data-flows.js';
+import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { findFlaskAuthzFlows, pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
 import {
   dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
@@ -1369,7 +1369,10 @@ async function analyzeFile(
   // filter sees the added sinks. Java-only; no-op on other languages.
   if (!disabledPasses.has('mybatis-annotation-sql-sink'))
     pipeline.add(new MyBatisAnnotationSqlSinkPass());
-  pipeline.add(new SinkFilterPass(options.javaOpensResponseStream === true));
+  pipeline.add(new SinkFilterPass(
+    options.javaOpensResponseStream === true,
+    language === 'javascript' || language === 'typescript' ? jsResponseDataSinkLines(tree.rootNode, code) : undefined,
+  ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
   // with the curated <Class>#<method> registry (configs/sink-semantics.json).
   // Runs after SinkFilterPass so upstream FP suppressions have already fired,

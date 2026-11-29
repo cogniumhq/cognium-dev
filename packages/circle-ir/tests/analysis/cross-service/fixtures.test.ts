@@ -153,6 +153,21 @@ describe('cross-service taint on two-sided fixtures', () => {
     expect(at30?.source_file).toMatch(/auth\.controller\.ts$/);
   });
 
+  it('NestJS with a global prefix and URI versioning → Angular in an Nx app: an exact link', async () => {
+    const name = 'nest-versioned-angular';
+    const p = await scan(name);
+    const component = 'apps/portal/src/app/features/accounts/welcome/welcome.component.ts';
+    // `${environment.apiUrl}/accounts/welcome/text` with apiUrl `http://localhost:3000/api/v1`
+    // (src/app/environments/environment.ts) is GET /api/v1/accounts/welcome/text: the
+    // const prefix `api`, default version `1`, controller `accounts`.
+    expect(paths(name, p)).toEqual([`apps/api/src/app/accounts/accounts.controller.ts:6 -> ${component}:20`]);
+    expect(p.taint_paths.find(t => t.tags?.includes('cross-service'))?.confidence).toBe(0.8);
+    // The exact link decides both calls: the constant /notice route drops its per-file flow.
+    const flows = p.files.find(f => f.file.endsWith('welcome.component.ts'))?.analysis.taint.flows ?? [];
+    expect(flows.some(f => f.sink_line === 20 && f.source_file === undefined)).toBe(false);
+    expect(flows.some(f => f.source_line === 22 && f.sink_line === 23)).toBe(false);
+  });
+
   it('gorilla/mux + Mongo → React: a decoded, inserted struct reaches dangerouslySetInnerHTML', async () => {
     const p = await scan('mux-react');
     expect(paths('mux-react', p)).toEqual(['backend/main.go:37 -> frontend/src/Pages.jsx:22']);
