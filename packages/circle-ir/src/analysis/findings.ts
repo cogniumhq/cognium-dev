@@ -28,6 +28,7 @@ import {
 import { isNonExecutableSourceLine } from './non-executable-lines.js';
 import { isPythonWebParamSource } from './python-web-params.js';
 import { ARGV_NO_SHELL_TAG } from './js-spawn-argv.js';
+import { REACT_BLOCKS_JAVASCRIPT_URL_TAG } from './jsx-url-attribute-gate.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { walkBackwardDefs } from './dfg-walk.js';
 import { isProvablyLiteralExpression } from './literal-expression.js';
@@ -533,6 +534,19 @@ export function generateFindings(
     if (argvOnlyKeys.has(key) && !otherFlowKeys.has(key) && (f.severity === 'critical' || f.severity === 'high')) {
       f.severity = 'medium';
     }
+  }
+
+  // a JSX `href` sink whose every flow is tagged as guarded by React 19's
+  // `javascript:` URL blocking: report it at low.
+  const reactGuarded = new Set<string>();
+  const reactUnguarded = new Set<string>();
+  for (const fl of flows) {
+    const key = `${fl.sink_line}:${fl.sink_type}`;
+    (fl.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG) ? reactGuarded : reactUnguarded).add(key);
+  }
+  for (const f of deduped) {
+    const key = `${f.sink.line}:${f.type}`;
+    if (reactGuarded.has(key) && !reactUnguarded.has(key)) f.severity = 'low';
   }
 
   // Sort by severity and confidence
