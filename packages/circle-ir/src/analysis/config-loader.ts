@@ -2860,7 +2860,9 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // Rust XSS (actix-web, rocket, axum response body)
   { method: 'body', class: 'HttpResponseBuilder', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   { method: 'body', class: 'HttpResponse', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'Html', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  // axum::response::Html. Rust only: unscoped, it matched any Java/C#/JS
+  // `new Html(...)` by name (#1841: a config class fed only Booleans).
+  { method: 'Html', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['rust'] },
 
   // Rust SSRF (reqwest, hyper, ureq)
   { method: 'get', class: 'Client', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
