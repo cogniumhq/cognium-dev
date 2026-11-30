@@ -1,3 +1,6 @@
+// Moved here from packages/cli/src/graph-facts.ts (cognium-dev 3dd24d82) when the
+// cognium-dev CLI source was removed (one-CLI T-OC5.3). It now serves only
+// bench/graph-store/t6-parity.mts; the CLI's copy lives in cogniumhq/cognium-mcp.
 /**
  * Graph facts on the command line: `deadcode`, `reach`, `entries` and
  * `depcalls` (calls into one Maven artifact, `dependency-calls@0.1`, E02).
