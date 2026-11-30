@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed
+
+- **The old CLI source.** `packages/cli/src`, its build script, its tests and its standalone-binary build are gone (one-CLI plan, T-OC5.3): the CLI is `cognium`, built in cogniumhq/cognium-mcp. The package still ships `forward.mjs`, the Action, the README and the licence, unchanged.
+
 ## [4.26.0] - 2026-11-29
 
 ### Changes

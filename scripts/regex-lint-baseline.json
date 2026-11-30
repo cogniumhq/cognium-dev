@@ -60,7 +60,6 @@
   "packages/circle-ir/src/remedy-class/match.ts": 1,
   "packages/circle-ir/src/resolution/cross-file.ts": 1,
   "packages/circle-ir/src/stable-ids/go.ts": 1,
-  "packages/cli/src/graph-facts.ts": 1,
   "packages/html-index/src/label-in-name.ts": 6,
   "packages/project-profile-detect/src/gradle-parse.ts": 2
 }

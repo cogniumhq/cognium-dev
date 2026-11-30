@@ -2,9 +2,10 @@ import { describe, it, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 // @ts-expect-error — plain .mjs, no types
-import { mapArgs } from '../forward.mjs';
+import { findCogniumBin, mapArgs } from '../forward.mjs';
 
 const forward = join(import.meta.dir, '..', 'forward.mjs');
 
@@ -54,5 +55,14 @@ describe('cognium-dev forwarder', () => {
     const { bin } = fixture(true);
     const r = spawnSync('node', [bin, 'version'], { encoding: 'utf8', env: { ...process.env, COGNIUM_DEV_NO_NOTICE: '1' } });
     expect(r.stderr).toBe('');
+  });
+
+  it('finds the cognium bin from the package manifest, and null when it is not installed', () => {
+    const { bin } = fixture(true);
+    const pkgDir = join(bin, '..', '..', 'cognium-dev');
+    const found = findCogniumBin(createRequire(join(pkgDir, 'forward.mjs')));
+    expect(found).toBe(join(pkgDir, '..', 'cognium', 'cli.js'));
+    const empty = mkdtempSync(join(tmpdir(), 'cognium-dev-none-'));
+    expect(findCogniumBin(createRequire(join(empty, 'x.mjs')))).toBeNull();
   });
 });

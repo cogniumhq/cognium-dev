@@ -108,9 +108,14 @@ before submitting.
 
 ## Running the CLI locally
 
+The CLI is `cognium`, built in
+[cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp). In this
+workspace `npm ci` installs it as the forwarder's dependency, and it loads
+`circle-ir` from `packages/circle-ir`, so after `npm run build:all` it runs
+your local engine:
+
 ```bash
-cd packages/cli
-bun run dev scan ../../packages/circle-ir/tests/fixtures/java/simple
+npx cognium scan ../path/to/a/project
 ```
 
 ## Release process
