@@ -9,7 +9,7 @@ and commits to.
 - **Deterministic core.** `circle-ir` is Pillar I of the Cognium
   architecture — pure static analysis, zero LLM dependencies. No LLM /
   AI-named flags, options, comments, or identifiers may land in
-  `circle-ir` or the `cognium-dev` CLI. See
+  `circle-ir` or the `cognium` CLI. See
   [`packages/circle-ir/CLAUDE.md`](packages/circle-ir/CLAUDE.md) and
   [`packages/cli/CLAUDE.md`](packages/cli/CLAUDE.md) for the exact
   boundary. If a knob is genuinely needed for a downstream LLM

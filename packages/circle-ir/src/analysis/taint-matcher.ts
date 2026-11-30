@@ -2070,6 +2070,30 @@ function cacheKeyNamesViewer(call: CallInfo): boolean {
   return false;
 }
 
+/**
+ * cognium-dev#1509 — the cache sinks model the key/value store contract:
+ * `set(key, value[, ttl | options])` (Map, lru-cache, node-cache, keyv,
+ * cache-manager), Redis-style `set(key, value, 'EX', ttl)`, and
+ * `fetch(key, loader[, options])`. Argument 1 is the cached value only under
+ * that contract. A call with four or more arguments whose third argument is
+ * not a literal TTL, option token or options object is a project-defined port
+ * whose key has several parts (`cache.set(query, tenantId, mode, result, tier)`):
+ * argument 1 is another key component. A tainted key part only selects an entry;
+ * it does not choose what another caller is served, so it is not a CWE-524 sink.
+ */
+function cacheCallHasCompositeKey(call: CallInfo): boolean {
+  const args = call.arguments ?? [];
+  if (args.length < 4) return false;
+  const third = args.find((a) => a.position === 2)?.expression?.trim() ?? '';
+  if (third === '') return false;
+  const literalOption =
+    /^(?:'[^']*'|"[^"]*"|`[^`$]*`)$/.test(third) || // 'EX', 'PX', 'NX', …
+    /^-?\d[\d_]*(?:\.\d+)?(?:\s*[*+]\s*\d[\d_]*)*$/.test(third) || // 60, 60 * 5
+    third.startsWith('{') || // { ttl: … }
+    /^(?:undefined|null|true|false)$/.test(third);
+  return !literalOption;
+}
+
 /** cognium-dev#584 / #985 — local Map receiver never passed as a call argument. */
 function localMapReceiverDoesNotEscape(lines: string[], recv: string): boolean {
   const escapeRe = new RegExp(`\\w\\s*\\([^)]*(?<![\\w.])${recv}(?![\\w.])[^)]*\\)`);
@@ -2699,6 +2723,11 @@ function findSinks(
 
         // A cache entry keyed by the viewer is per viewer, not shared (#900 S2 key shape).
         if (pattern.type === 'cache_poisoning' && cacheKeyNamesViewer(call)) {
+          continue;
+        }
+
+        // Argument 1 of a composite-key cache port is a key part, not the cached value (#1509).
+        if (pattern.type === 'cache_poisoning' && cacheCallHasCompositeKey(call)) {
           continue;
         }
 
