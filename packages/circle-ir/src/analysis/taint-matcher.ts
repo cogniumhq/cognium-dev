@@ -3168,7 +3168,9 @@ function matchesSourcePattern(
         // `JSONObject result; result.getString("path")` matched `ResultSet`
         // by its name only and seeded JSON field reads as db_input. Only the
         // ResultSet rows: a `JedisCluster` is not a `Jedis` subtype by name.
-        // A `var` local has no written type and keeps the name match.
+        // `var result = new JSONObject()` now carries its initializer type
+        // (cognium-dev#1447, #1454). A `var` local whose initializer type is
+        // unknown keeps the name match.
         return false;
       } else if (!receiverMightBeClass(call.receiver, pattern.class)) {
         // The receiver might be a variable name, not the class name
