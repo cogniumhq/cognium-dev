@@ -54,3 +54,6 @@ bench/local/
 
 # Local comparison-run output; never committed
 .parity/
+
+# local worktrees
+wt/
