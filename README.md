@@ -65,8 +65,8 @@ Not yet re-measured on 4.12.0:
 ## Data handling: where your code goes
 
 - **`cognium` and `circle-ir` (the open-source engine)**: analysis runs entirely on the machine that runs the CLI or library. Source code is not sent to Cognium or to any third-party service, and the default `scan` path needs no network access.
-- **cognium-ai (separate package)**: its optional AI-assisted mode sends code snippets to the model endpoint you configure, and cloud/engine scans may clone a repository onto Cognium infrastructure. See the cognium-ai documentation for details.
-- **Air-gapped use**: run `cognium` without the optional AI module, or cognium-ai with AI-assisted mode off and no remote engine configured. Nothing leaves the machine.
+- **circle-ir-ai (the optional AI module, a separate package)**: `cognium` loads it when it is installed. Its AI-assisted mode is off by default; when you turn it on, it sends code snippets to the model endpoint you configure. Cloud scans run by the hosted Cognium service may clone a repository onto Cognium infrastructure. See the [circle-ir-ai documentation](https://www.npmjs.com/package/circle-ir-ai) for details. `cognium-ai` is deprecated and forwards to `cognium`.
+- **Air-gapped use**: run `cognium` without the AI module, or with the module installed and AI-assisted mode left off. Nothing leaves the machine.
 
 ## Installation
 
@@ -208,7 +208,7 @@ Create a `cognium.config.json` in your project root:
     sarif_file: results.sarif
 ```
 
-The action's SARIF upload is built in — set `upload-sarif: true` (default) and grant `security-events: write` permission to the workflow token. A standalone `cognium-dev/scan@v1` marketplace listing is on the roadmap; until then, pin to a tag of this repository.
+The action's SARIF upload is built in — set `upload-sarif: true` (default) and grant `security-events: write` permission to the workflow token. The action installs `cognium` (set `version` to pin it) and keeps this `uses:` path; pin it to a tag of this repository.
 
 ### Pre-commit Hook
 
