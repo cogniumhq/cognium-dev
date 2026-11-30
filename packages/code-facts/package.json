@@ -1,7 +1,7 @@
 {
   "name": "@cognium/code-facts",
   "version": "0.1.0",
-  "description": "Static facts about a code change between two versions of a tree: every source-to-sink path of one CWE at each version with its change (removed, sanitized, guarded, unchanged, added), unresolved edges counted, and which row of a caller-supplied safe-construct table each closed sink matches. Observations only; tables are inputs.",
+  "description": "Static facts about a code change between two versions of a tree, from the cognium-dev checking engine. Every source-to-sink path of one CWE at each version with its change (removed, sanitized, guarded, unchanged, added), unresolved edges counted, and which row of a caller-supplied safe-construct table each closed sink matches. Observations only; tables are inputs.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -43,7 +43,7 @@
     "url": "git+https://github.com/cogniumhq/cognium-dev.git",
     "directory": "packages/code-facts"
   },
-  "homepage": "https://github.com/cogniumhq/cognium-dev/tree/main/packages/code-facts#readme",
+  "homepage": "https://cognium.dev",
   "bugs": {
     "url": "https://github.com/cogniumhq/cognium-dev/issues"
   },

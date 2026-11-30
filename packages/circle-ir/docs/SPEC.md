@@ -216,7 +216,7 @@ interface CallInfo {
     line: number;
     column: number;
   };
-  in_method: string | null;
+  in_method: string | null;  // Java: `<clinit>` / `<init>` in a static / instance field initializer
 }
 
 interface ArgumentInfo {
@@ -854,9 +854,19 @@ interface TaintHop {
   method: string;
   line: number;
   code: string;
-  variable: string;
+  variable: string;  // names an assignment hop binds; '' otherwise
+  note?: string;     // what happens there ("`data` holds the tainted value")
+  callee?: string;   // Method called at this hop that hands the value on (when known)
+  column?: number;   // Start column of that call
 }
 ```
+
+After the source hop, a path whose value is handed to another file lists the
+assignments in the source's function that carry it to that call (Python,
+JavaScript / TypeScript, Go): one hop per line, at most eight, the nearest the
+call. A flow mirrored onto the sink file's `taint.flows` carries the hops
+between source and sink as `steps` (`{ file, line, note }[]`), and a per-file
+flow lists the assignments between its source and its sink the same way.
 
 ---
 

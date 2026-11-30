@@ -5,7 +5,7 @@
 import { colors } from './utils/colors.js';
 import { termSafe } from './utils/term-safe.js';
 import { version } from './version.js';
-import type { TaintPath, CrossFileCall, SinkType } from 'circle-ir';
+import { ruleTitle, REACT_BLOCKS_JAVASCRIPT_URL_NOTE, REACT_BLOCKS_JAVASCRIPT_URL_TAG, TOOL_ARGUMENTS_NOTE, TOOL_ARGUMENTS_TAG, type TaintPath, type CrossFileCall, type SinkType, type SastFinding } from 'circle-ir';
 
 // ─── Shared types (canonical definitions, imported by cli.ts) ────────────────
 
@@ -19,6 +19,20 @@ export interface Vulnerability {
   fix?: string;
   /** ISO 25010 category: security | reliability | performance | maintainability | architecture */
   category: string;
+  /**
+   * Where the tainted value comes from, for a finding built from a taint
+   * flow. `file` is the finding's own file unless the flow is a cross-file
+   * path reported at its sink.
+   */
+  source?: { file: string; line: number };
+  /**
+   * Places between `source` and the finding's line that the value passes
+   * through, in order: the assignments that carry a taint flow's value and the
+   * call that hands it to another file (`TaintFlowInfo.steps`), or what a pass
+   * that follows the value itself records (`SastFinding.steps`). SARIF
+   * `codeFlows` lists them between source and sink.
+   */
+  steps?: Array<{ file: string; line: number; note: string }>;
   /**
    * Optional metadata tags forwarded from `TaintFlowInfo.tags` /
    * `SastFinding.tags` (added in 3.105.0). Used to render a CLI badge
@@ -77,15 +91,76 @@ export const ARGV_NO_SHELL_TAG = 'argv-no-shell:argument-injection';
 
 /**
  * Apply policy-driven severity downgrade for taint flows tagged at a
- * library API surface or as argv-only. Returns a new severity string;
- * non-tagged inputs pass through unchanged. The circle-ir post-processing
- * pipeline also downgrades SastFinding-based emissions; this helper covers
- * the parallel TaintFlow → Vulnerability path that bypasses that pipeline.
+ * library API surface or as argv-only (to `medium`), or as a JSX `href` in a
+ * project on React 19 or later, which blocks `javascript:` URLs there (to
+ * `low`). Returns a new severity string; non-tagged inputs pass through
+ * unchanged. The circle-ir post-processing pipeline also downgrades
+ * SastFinding-based emissions; this helper covers the parallel TaintFlow →
+ * Vulnerability path that bypasses that pipeline.
  */
 export function applyTagSeverityDowngrade(severity: string, tags: string[] | undefined): string {
-  if (!tags || !(tags.includes(LIBRARY_API_SURFACE_TAG) || tags.includes(ARGV_NO_SHELL_TAG))) return severity;
+  if (!tags) return severity;
+  if (tags.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG)) return 'low';
+  if (!(tags.includes(LIBRARY_API_SURFACE_TAG) || tags.includes(ARGV_NO_SHELL_TAG))) return severity;
   if (severity === 'critical' || severity === 'high') return 'medium';
   return severity;
+}
+
+/**
+ * The message of a finding built from a taint flow. A flow whose source is
+ * the tool's own arguments (`tool-arguments:local-input`), or into a JSX
+ * `href` that React 19 guards, says so.
+ */
+export function taintFlowMessage(flow: { sink_type: string; source_line: number; sink_line: number; tags?: string[] }): string {
+  const message = `${flow.sink_type} vulnerability: tainted data flows from line ${flow.source_line} to line ${flow.sink_line}`;
+  if (flow.tags?.includes(TOOL_ARGUMENTS_TAG)) return `${message} — ${TOOL_ARGUMENTS_NOTE}`;
+  if (flow.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG)) return `${message} — ${REACT_BLOCKS_JAVASCRIPT_URL_NOTE}`;
+  return message;
+}
+
+/** The finding for one taint flow reported in `file`. */
+export function flowVulnerability(
+  flow: {
+    sink_type: SinkType;
+    source_line: number;
+    source_file?: string;
+    sink_line: number;
+    tags?: string[];
+    steps?: Array<{ file: string; line: number; note: string }>;
+  },
+  file: string,
+): Vulnerability {
+  return {
+    type: flow.sink_type,
+    severity: applyTagSeverityDowngrade(SINK_SEVERITY[flow.sink_type] ?? 'high', flow.tags),
+    message: taintFlowMessage(flow),
+    line: flow.sink_line,
+    cwe: SINK_CWE[flow.sink_type],
+    category: 'security',
+    source: { file: flow.source_file ?? file, line: flow.source_line },
+    ...(flow.steps && flow.steps.length > 0
+      ? { steps: flow.steps.map(st => ({ file: st.file, line: st.line, note: st.note })) }
+      : {}),
+    ...(flow.tags && flow.tags.length > 0 ? { tags: [...flow.tags] } : {}),
+  };
+}
+
+/** The finding for one `SastFinding` reported in its file, with the trace its pass recorded. */
+export function passFindingVulnerability(finding: SastFinding): Vulnerability {
+  return {
+    type: finding.rule_id,
+    severity: finding.severity,
+    message: finding.message,
+    line: finding.line,
+    cwe: finding.cwe,
+    fix: finding.fix,
+    category: finding.category ?? 'reliability',
+    ...(finding.source ? { source: { file: finding.source.file, line: finding.source.line } } : {}),
+    ...(finding.steps && finding.steps.length > 0
+      ? { steps: finding.steps.map(st => ({ file: st.file, line: st.line, note: st.note })) }
+      : {}),
+    ...(finding.tags && finding.tags.length > 0 ? { tags: [...finding.tags] } : {}),
+  };
 }
 
 export interface ScanResult {
@@ -112,10 +187,12 @@ export interface ScanResult {
 export interface ScanNotification {
   level: 'error' | 'warning' | 'note';
   /** Stable reason id, emitted as SARIF `properties.reason`. */
-  reason: 'analysis-error' | 'file-timeout' | 'parse-error' | 'cross-file-budget' | 'project-size-ceiling' | 'entry-path-gate' | 'no-files';
+  reason: 'analysis-error' | 'file-timeout' | 'parse-error' | 'cross-file-budget' | 'project-size-ceiling' | 'entry-path-gate' | 'no-files' | 'unsupported-files';
   message: string;
   file?: string;
   line?: number;
+  /** Extra SARIF `properties`, beside `reason`. */
+  properties?: Record<string, unknown>;
 }
 
 /**
@@ -140,12 +217,32 @@ export function entryPathDroppedText(n: number): string {
     + 'Rerun with --disable-pass require-entry-path to report them.';
 }
 
+/** `.md: 2, .svelte: 1` */
+export function unsupportedFilesText(byExtension: Readonly<Record<string, number>>): string {
+  return Object.entries(byExtension).map(([ext, n]) => `${ext}: ${n}`).join(', ');
+}
+
+/** Number of files counted in `CrossFileData.unsupportedFiles`. */
+export function unsupportedFileTotal(byExtension: Readonly<Record<string, number>> | undefined): number {
+  return Object.values(byExtension ?? {}).reduce((sum, n) => sum + n, 0);
+}
+
 /** Every notification for a scan, run-level conditions first, then per file in result order. */
 export function scanNotifications(results: ScanResult[], crossFileData?: CrossFileData): ScanNotification[] {
   const out: ScanNotification[] = [];
-  // An empty run says why it is empty (cross-file data exists only when files were read).
-  if (results.length === 0 && !crossFileData) {
+  // An empty run says why it is empty. Cross-file data exists only when files
+  // were read, or, with `filesTotal: 0`, to carry the files that were skipped.
+  if (results.length === 0 && (!crossFileData || crossFileData.filesTotal === 0)) {
     out.push({ level: 'warning', reason: 'no-files', message: 'No supported files found; nothing was analysed.' });
+  }
+  const unsupported = unsupportedFileTotal(crossFileData?.unsupportedFiles);
+  if (unsupported > 0) {
+    out.push({
+      level: 'note',
+      reason: 'unsupported-files',
+      message: `${unsupported} file(s) not analysed: no analyser for their type (${unsupportedFilesText(crossFileData?.unsupportedFiles ?? {})}).`,
+      properties: { unsupportedFilesByExtension: crossFileData?.unsupportedFiles },
+    });
   }
   if (crossFileData?.projectSizeBudgetExceeded) {
     out.push({
@@ -246,6 +343,12 @@ export interface CrossFileData {
    * gate removed (circle-ir `entry_path_dropped`). Reported, never silent.
    */
   entryPathDropped?: number;
+  /**
+   * Files the walk found and left out because no analyser handles their
+   * type, counted by extension (`{ ".svelte": 1 }`). JSON `summary` and a SARIF
+   * note report them, so a skipped file never reads as a clean one.
+   */
+  unsupportedFiles?: Record<string, number>;
 }
 
 export const SINK_SEVERITY: Record<SinkType, string> = {
@@ -261,6 +364,7 @@ export const SINK_SEVERITY: Record<SinkType, string> = {
   ssrf: 'high',
   open_redirect: 'medium',
   code_injection: 'critical',
+  template_injection: 'critical',
   log_injection: 'medium',
   weak_random: 'low',
   weak_hash: 'low',
@@ -274,11 +378,13 @@ export const SINK_SEVERITY: Record<SinkType, string> = {
   format_string: 'high',
   crlf: 'medium',
   mass_assignment: 'high',
+  idor: 'medium',
   prompt_injection: 'high',
   insecure_storage: 'medium',
   prototype_pollution: 'high',
   regex_dos: 'high',
   unsafe_memory: 'high',
+  improper_type_validation: 'low',
 };
 
 export const SINK_CWE: Record<SinkType, string> = {
@@ -294,6 +400,7 @@ export const SINK_CWE: Record<SinkType, string> = {
   ssrf: 'CWE-918',
   open_redirect: 'CWE-601',
   code_injection: 'CWE-94',
+  template_injection: 'CWE-1336',
   log_injection: 'CWE-117',
   weak_random: 'CWE-330',
   weak_hash: 'CWE-328',    // Use of Weak Hash (MD5, SHA-1, etc.)
@@ -307,11 +414,13 @@ export const SINK_CWE: Record<SinkType, string> = {
   format_string: 'CWE-134',
   crlf: 'CWE-113',
   mass_assignment: 'CWE-915',
+  idor: 'CWE-639',
   prompt_injection: 'CWE-1427',
   insecure_storage: 'CWE-922',
   prototype_pollution: 'CWE-1321',
   regex_dos: 'CWE-1333',
   unsafe_memory: 'CWE-119',
+  improper_type_validation: 'CWE-1287',
 };
 
 // Help text for each vulnerability type
@@ -364,6 +473,10 @@ const VULNERABILITY_HELP: Record<string, { description: string; fix: string }> =
     description: 'User input is evaluated as code (eval, script execution, etc.)',
     fix: 'Never execute user input as code. Use safe alternatives like JSON parsing'
   },
+  template_injection: {
+    description: 'User input is used as the source text of a server-side template, so template directives in it run in the template engine',
+    fix: 'Load templates from fixed files or constants and pass user input only as data to the rendering context'
+  },
   log_injection: {
     description: 'User input in logs can inject fake log entries or exploit log viewers',
     fix: 'Sanitize newlines and special characters from user input before logging'
@@ -388,6 +501,10 @@ const VULNERABILITY_HELP: Record<string, { description: string; fix: string }> =
     description: 'Data crosses trust boundary without validation',
     fix: 'Validate and sanitize data when crossing trust boundaries'
   },
+  idor: {
+    description: 'A record named by a URL parameter is deleted or changed without checking that the user may act on it',
+    fix: 'Scope the query to the current user or compare the record owner and return 403; or require a role or permission for the route'
+  },
   cache_poisoning: {
     description: 'Untrusted data is stored in a shared in-memory cache keyed by attacker-influenced input',
     fix: 'Do not use request-derived host or path as cache keys for security-sensitive entries; validate issuer URLs and isolate per-tenant caches'
@@ -403,6 +520,10 @@ const VULNERABILITY_HELP: Record<string, { description: string; fix: string }> =
   prompt_injection: {
     description: 'User input flows into a generative-model prompt-construction call — attacker text can override system instructions or induce unintended tool/agent actions downstream',
     fix: 'Keep untrusted text confined to user-role message content; do not concatenate it into system-role or template-controlled sections. Prefer schema-validated tool arguments (JSON-mode / structured outputs). Validate model output before it drives tool execution or code eval.'
+  },
+  improper_type_validation: {
+    description: 'A query value is used as a string without a type check — Express parses `?x[]=a` into an array and `?x[k]=v` into an object, so string checks such as `.includes()` answer for the wrong shape',
+    fix: 'Check `typeof x === "string"` before using the value, convert it with `String(x)`, or parse the query with a schema (zod, joi, yup) and use the parsed result'
   },
 
   // Reliability & performance findings from analysis passes
@@ -617,6 +738,7 @@ function formatCrossFilePaths(taintPaths: TaintPath[]): string {
     lines.push(`      Source: ${p.source.type} at ${termSafe(p.source.file)}:${p.source.line}`);
     lines.push(`      Sink:   ${p.sink.type} at ${termSafe(p.sink.file)}:${p.sink.line}`);
     lines.push(`      Confidence: ${p.confidence.toFixed(2)}`);
+    if (p.tags?.includes(TOOL_ARGUMENTS_TAG)) lines.push(`      Note: ${TOOL_ARGUMENTS_NOTE}`);
 
     const help = VULNERABILITY_HELP[p.sink.type];
     if (help?.fix) {
@@ -687,8 +809,13 @@ export function formatResults(
       const libraryApiTag = vuln.tags?.includes(LIBRARY_API_SURFACE_TAG)
         ? ` ${colors.cyan('[library-api-surface]')}`
         : '';
+      // A quality finding leads with its rule's title in plain words; the rule
+      // id stays beside it, as JSON and SARIF give it.
+      const label = vuln.category && vuln.category !== 'security'
+        ? `${ruleTitle(vuln.type)} [${ruleIdOf(vuln.type)}]`
+        : vuln.type;
       lines.push(
-        `  ${colorFn(`[${icon}]`)} ${colorFn(vuln.type)} (${severityUpper})${cweTag}${categoryTag}${libraryApiTag}`
+        `  ${colorFn(`[${icon}]`)} ${colorFn(label)} (${severityUpper})${cweTag}${categoryTag}${libraryApiTag}`
       );
 
       // Line number and taint flow message (escaped: it can quote a file name or scanned text)
@@ -754,6 +881,15 @@ export function formatResults(
   return lines.join('\n');
 }
 
+/**
+ * The rule id of a finding: its `type` as the SARIF `ruleId` writes it. For
+ * a taint flow that is the sink type (`sql_injection`), for a pass finding
+ * circle-ir's `rule_id` (`variable-shadowing`).
+ */
+function ruleIdOf(type: string): string {
+  return type.replace(/\s+/g, '-').toLowerCase();
+}
+
 export function formatJSON(
   results: ScanResult[],
   crossFileData?: CrossFileData,
@@ -764,11 +900,17 @@ export function formatJSON(
     timestamp: new Date().toISOString(),
     results: results.map(r => ({
       file: r.file,
-      vulnerabilities: r.vulnerabilities,
+      // Each finding names its rule (`rule_id`, the SARIF ruleId) and the
+      // rule's short title, so a consumer can group findings by rule.
+      vulnerabilities: r.vulnerabilities.map(v => ({ ...v, rule_id: ruleIdOf(v.type), rule_title: ruleTitle(v.type) })),
       error: r.error,
       ...(r.parseErrors ? { parse_errors: r.parseErrors } : {}),
     })),
-    cross_file_taint_paths: crossFileData?.taintPaths ?? [],
+    cross_file_taint_paths: (crossFileData?.taintPaths ?? []).map(p => ({
+      ...p,
+      rule_id: `cross-file-${p.sink.type}`,
+      rule_title: ruleTitle(`cross-file-${p.sink.type}`),
+    })),
     cross_file_calls: crossFileData?.crossFileCalls ?? [],
     // 3.89.0 (#141): partial-result marker for cross-file phase. `true` →
     // budget exceeded mid-phase, paths above may be incomplete.
@@ -789,6 +931,9 @@ export function formatJSON(
       errors: results.filter(r => r.error).length,
       filesWithParseErrors: results.filter(r => !r.error && r.parseErrors).length,
       entryPathDropped: crossFileData?.entryPathDropped ?? 0,
+      // Files left out because no analyser handles their type.
+      unsupportedFiles: unsupportedFileTotal(crossFileData?.unsupportedFiles),
+      unsupportedFilesByExtension: crossFileData?.unsupportedFiles ?? {},
       // Same rule as SARIF `invocations[0].executionSuccessful`.
       executionSuccessful: executionSuccessful(scanNotifications(results, crossFileData)),
     },
@@ -816,6 +961,36 @@ function physicalLocation(file: string, line: number | undefined) {
       ...(hasLine ? { region: { startLine: line } } : {}),
     },
   };
+}
+
+/** One step of a taint trace: where it is and what happens there. */
+interface TraceStep {
+  file: string;
+  line: number | undefined;
+  text: string;
+}
+
+/**
+ * SARIF `codeFlows` for a taint result: one thread flow whose locations run
+ * source → steps → sink, each with its artifact, line and a short message.
+ * A step at the same place as the one before it, or as the sink, is left out,
+ * so a path's own source and sink hops are not repeated.
+ */
+function taintCodeFlows(source: TraceStep, steps: readonly TraceStep[], sink: TraceStep) {
+  const same = (a: TraceStep, b: TraceStep): boolean => a.file === b.file && a.line === b.line;
+  const ordered: TraceStep[] = [source];
+  for (const step of steps) {
+    if (same(step, ordered[ordered.length - 1]) || same(step, sink)) continue;
+    ordered.push(step);
+  }
+  ordered.push(sink);
+  return [{
+    threadFlows: [{
+      locations: ordered.map(step => ({
+        location: { ...physicalLocation(step.file, step.line), message: { text: step.text } },
+      })),
+    }],
+  }];
 }
 
 export function formatSARIF(
@@ -857,7 +1032,7 @@ export function formatSARIF(
                       level: n.level,
                       message: { text: n.message },
                       ...(n.file ? { locations: [physicalLocation(n.file, n.line)] } : {}),
-                      properties: { reason: n.reason },
+                      properties: { reason: n.reason, ...n.properties },
                     })),
                     ...(crossFileData?.skippedPaths ?? []).map(p => ({
                       level: (p.reason === 'symlink inside the scan root' ? 'note' : 'warning') as 'note' | 'warning',
@@ -888,9 +1063,9 @@ function generateRules(results: ScanResult[], crossFileData?: CrossFileData): an
     for (const vuln of result.vulnerabilities) {
       if (!ruleSet.has(vuln.type)) {
         ruleSet.set(vuln.type, {
-          id: vuln.type.replace(/\s+/g, '-').toLowerCase(),
+          id: ruleIdOf(vuln.type),
           name: vuln.type,
-          shortDescription: { text: vuln.type },
+          shortDescription: { text: ruleTitle(vuln.type) },
           defaultConfiguration: {
             level: vuln.severity === 'critical' || vuln.severity === 'high' ? 'error' : 'warning',
           },
@@ -911,7 +1086,7 @@ function generateRules(results: ScanResult[], crossFileData?: CrossFileData): an
       ruleSet.set(ruleId, {
         id: ruleId,
         name: `cross-file-${p.sink.type}`,
-        shortDescription: { text: `Cross-file ${p.sink.type}` },
+        shortDescription: { text: ruleTitle(ruleId) },
         defaultConfiguration: {
           level: severity === 'critical' || severity === 'high' ? 'error' : 'warning',
         },
@@ -933,10 +1108,19 @@ function generateSarifResults(results: ScanResult[], crossFileData?: CrossFileDa
   for (const result of results) {
     for (const vuln of result.vulnerabilities) {
       sarifResults.push({
-        ruleId: vuln.type.replace(/\s+/g, '-').toLowerCase(),
+        ruleId: ruleIdOf(vuln.type),
         level: vuln.severity === 'critical' || vuln.severity === 'high' ? 'error' : 'warning',
         message: { text: vuln.message },
         locations: [physicalLocation(result.file, vuln.line)],
+        ...(vuln.source
+          ? {
+              codeFlows: taintCodeFlows(
+                { file: vuln.source.file, line: vuln.source.line, text: 'Source of the tainted value' },
+                (vuln.steps ?? []).map(st => ({ file: st.file, line: st.line, text: st.note })),
+                { file: result.file, line: vuln.line, text: `Sink: ${vuln.type}` },
+              ),
+            }
+          : {}),
         properties: {
           cwe: vuln.cwe,
           severity: vuln.severity,
@@ -957,7 +1141,8 @@ function generateSarifResults(results: ScanResult[], crossFileData?: CrossFileDa
       ruleId: `cross-file-${p.sink.type}`,
       level: severity === 'critical' || severity === 'high' ? 'error' : 'warning',
       message: {
-        text: `Cross-file taint flow from ${p.source.file}:${p.source.line} to ${p.sink.file}:${p.sink.line}`,
+        text: `Cross-file taint flow from ${p.source.file}:${p.source.line} to ${p.sink.file}:${p.sink.line}`
+          + (p.tags?.includes(TOOL_ARGUMENTS_TAG) ? ` — ${TOOL_ARGUMENTS_NOTE}` : ''),
       },
       locations: [physicalLocation(p.sink.file, p.sink.line)],
       relatedLocations: [
@@ -967,10 +1152,16 @@ function generateSarifResults(results: ScanResult[], crossFileData?: CrossFileDa
           ...physicalLocation(p.source.file, p.source.line),
         },
       ],
+      codeFlows: taintCodeFlows(
+        { file: p.source.file, line: p.source.line, text: `Source: ${p.source.type}` },
+        (p.hops ?? []).map(h => ({ file: h.file, line: h.line, text: h.note ?? (h.method ? `Step in ${h.method}` : 'Step') })),
+        { file: p.sink.file, line: p.sink.line, text: `Sink: ${p.sink.type}` },
+      ),
       properties: {
         cwe: p.sink.cwe,
         severity,
         confidence: p.confidence,
+        ...(p.tags && p.tags.length > 0 ? { tags: p.tags } : {}),
       },
     });
   }
