@@ -55,8 +55,8 @@ describe('Java ProcessBuilder payload provenance with an OS-name selector (cogni
 
   // --- Expected behaviour: known open bug, skipped with the issue reference ---
 
-  it.skip.each(SHAPES)(
-    '%sOsLookup.java: command flow keeps the request payload as a source — pending cognium-dev#1507',
+  it.each(SHAPES)(
+    '%sOsLookup.java: command flow keeps the request payload as a source (cognium-dev#1507)',
     async (shape) => {
       const name = `${shape}OsLookup.java`;
       const code = fixture(name);
