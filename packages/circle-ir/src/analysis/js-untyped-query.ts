@@ -21,6 +21,15 @@
  *      value is passed to a call or has a method called on it. The flow ends
  *      at that use. With the option, a function whose first parameter is typed
  *      as the `Request` of an `express` import also counts as a handler.
+ *   1b. On by default: the same cast in a handler an Express application or
+ *      router registers, when the value (or an object property carrying it,
+ *      `find({ filter })`) reaches a string check: `.includes`, `.indexOf`,
+ *      `.lastIndexOf`, `.startsWith`, `.endsWith`, `.match` called on it, a
+ *      regex `.test` of it, or `.startsWith` / `.endsWith` given it. The check
+ *      may be in the handler, in a same-file helper, or, through
+ *      `analyzeProject` (`castReach`), in another project file the value is
+ *      passed to, a few calls deep (controller → service → repository).
+ *      Reported at the cast, with the check as a trace step.
  *   2. On by default: the value is passed to a same-file helper that applies
  *      string checks to its parameter (`.includes`, `.indexOf`, `.startsWith`,
  *      `.endsWith`, `.match`, a regex `.test`), in an `if` / ternary condition,
@@ -40,7 +49,7 @@
  * optional whitespace.
  */
 
-import type { TaintFlowInfo, TaintSink, TaintSource } from '../types/index.js';
+import type { FindingStep, TaintFlowInfo, TaintFlowStep, TaintSink, TaintSource } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { functionBodies, lineStarts, openParen, trailingIdentifier, withoutReturnType, type FunctionBody } from './js-source-text.js';
 import { expressRegistrations, importsExpress } from './js-express-handlers.js';
@@ -56,7 +65,17 @@ export interface UntypedQueryOptions {
   includeSpeculative?: boolean;
   /** Names of this file's functions and methods another project file registers as Express handlers. */
   registeredHandlers?: ReadonlySet<string>;
+  /**
+   * Shape 1b across files (`analyzeProject`): the steps by which a value
+   * passed on at `line` of this file (by the name `value`) reaches a string
+   * check in another project file, from the call here to the check there;
+   * undefined when it does not.
+   */
+  castReach?: CastReach;
 }
+
+/** See `UntypedQueryOptions.castReach`. */
+export type CastReach = (line: number, value: string) => FindingStep[] | undefined;
 
 const IDENT = String.raw`[A-Za-z_$][\w$]*`;
 /** `<req>.query.x`, `<req>.query?.x`, `<req>.query['x']` in compacted text, for the request parameter `req`. */
@@ -65,6 +84,22 @@ function queryRead(req: string): string {
   return String.raw`${r}\.query(?:\?\.|\.)(${IDENT})|${r}\.query(?:\?\.)?\[['"](${IDENT})['"]\]`;
 }
 const STRING_CHECKS = ['includes', 'indexOf', 'lastIndexOf', 'startsWith', 'endsWith', 'match'];
+
+/**
+ * The string check compacted `line` applies to `name` (a local, a parameter,
+ * `opts.filter` or `req.query.filter`): a `STRING_CHECKS` method called on it,
+ * a regex `.test` of it, or a `.startsWith` / `.endsWith` given it (which
+ * turns an array into `"a,b"`). `.includes(name)` / `.indexOf(name)` are left
+ * out: on an allow-list array an array argument matches nothing.
+ */
+export function stringUse(line: string, name: string): string | undefined {
+  const n = name.split('.').map(esc).join(String.raw`\??\.`);
+  const recv = new RegExp(String.raw`(?<![\w$.])${n}(?:\?\.|\.)(${STRING_CHECKS.join('|')})\(`).exec(line);
+  if (recv) return recv[1];
+  const arg = new RegExp(String.raw`\.(startsWith|endsWith)\(${n}(?: as string)?[,)]`).exec(line);
+  if (arg) return arg[1];
+  return new RegExp(String.raw`\.test\(${n}(?: as string)?\)`).test(line) ? 'test' : undefined;
+}
 
 /** `text` with whitespace runs as one space and none beside punctuation. */
 export function compact(text: string): string {
@@ -78,6 +113,8 @@ interface Hit {
   what: string;
   /** Shape 1 (a cast to string): opt-in, at a lower confidence. */
   cast?: boolean;
+  /** Shape 1b: where the cast value is used as a string (this file), and the steps in other files. */
+  reach?: { line?: number; steps?: FindingStep[] };
 }
 
 /** Schema-parse calls that check a value's type (zod `parse` / `safeParse` / `parseAsync`, joi / yup `validate`). */
@@ -98,7 +135,7 @@ function schemaParsedAt(line: string, at: number): boolean {
  * the method names the console and the common logging libraries share.
  * Logging a value is not a use of it as a string.
  */
-function withoutLogCalls(text: string): string {
+export function withoutLogCalls(text: string): string {
   let out = text;
   const re = /(?<![\w$.])(?:console\.[A-Za-z]+|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:log|info|warn|error|debug|trace))\(/g;
   for (const m of [...text.matchAll(re)].reverse()) {
@@ -123,7 +160,7 @@ function mentions(text: string, name: string): boolean {
 }
 
 /** Top-level parameters of a parameter list (`a: Request<{}, {}>, b` → two). */
-function splitParams(list: string): string[] {
+export function splitParams(list: string): string[] {
   const out: string[] = [];
   let depth = 0;
   let start = 0;
@@ -138,7 +175,7 @@ function splitParams(list: string): string[] {
 }
 
 /** A parameter's name: `name`, `name: T`, `name = d`, `name?: T`, `...name`. */
-function paramName(param: string): string {
+export function paramName(param: string): string {
   let p = param.trim();
   if (p.startsWith('...')) p = p.slice(3);
   const cut = p.search(/[?:=]/);
@@ -146,7 +183,7 @@ function paramName(param: string): string {
 }
 
 /** A type check of `name` (`typeof name === 'string'`, `Array.isArray(name)`) in compacted `body`. */
-function typeChecked(body: string, name: string): boolean {
+export function typeChecked(body: string, name: string): boolean {
   const n = name.split('.').map(esc).join(String.raw`\??\.`);
   return new RegExp(String.raw`typeof ?\(?${n}\)?[!=]==?['"\`](?:string|object)['"\`]|['"\`](?:string|object)['"\`][!=]==?typeof ?\(?${n}(?![\w$])|Array\.isArray\(${n}\)`).test(body);
 }
@@ -284,7 +321,7 @@ function argsAt(text: string, masked: string, open: number): string[] {
 }
 
 /** `arg` without wrapping parentheses and a string cast: `(name as string)` → `name`. */
-function uncast(arg: string): string {
+export function uncast(arg: string): string {
   let a = arg.trim();
   for (let k = 0; k < 2; k++) {
     if (a.startsWith('(') && a.endsWith(')') && openParen(a) === 0) a = a.slice(1, -1).trim();
@@ -300,6 +337,14 @@ function uncast(arg: string): string {
  * `parseInt(name)`) counts only when `conversionsCount` is set; a logging
  * call does not count when `skipLogs` is set.
  */
+/** `name` is passed to a call, or has a method called on it, in compacted `line` (not in a log call, not converted). */
+export function passedOn(line: string, name: string): boolean {
+  if (usedLater([line], 1, 1, name, false, true) !== undefined) return true;
+  // A value in an object-literal argument: `find({ name })`, `find(a, { b, name })`, `find({ q: name as string })`.
+  const n = name.replace(/[.$]/g, '\\$&');
+  return new RegExp(String.raw`\((?:[^()]*,)?\{(?:[^{}]*[,:])?${n}(?: as string)?[,}]`).test(withoutLogCalls(line));
+}
+
 function usedLater(lines: readonly string[], from: number, end: number, name: string, conversionsCount = false, skipLogs = false): number | undefined {
   const n = esc(name);
   // An argument, a method receiver, or a value in an object literal passed to a call (`find({ filter: f })`).
@@ -432,6 +477,57 @@ export function findJsUntypedQueryFlows(
       }
     }
 
+    // Shape 1b (on by default): a cast of a registered handler that reaches a
+    // string check, here, in a same-file helper, or in another project file.
+    if (registered) {
+      helpers ??= stringCheckHelpers(code, masked, starts);
+      const reaches = (name: string, from: number, end: number): Hit['reach'] | undefined => {
+        for (let l = from; l <= end; l++) {
+          if (own(l) && stringUse(withoutLogCalls(compacted[l - 1] ?? ''), name)) return { line: l };
+        }
+        if (helpers!.size > 0) {
+          const callRe = new RegExp(String.raw`(?<![\w$.])(${[...helpers!.keys()].map(esc).join('|')})\(`, 'g');
+          for (let l = from; l <= end; l++) {
+            if (!own(l)) continue;
+            const t = withoutLogCalls(compacted[l - 1] ?? '');
+            const mt = maskLiterals(t);
+            for (const m of mt.matchAll(callRe)) {
+              const args = argsAt(t, mt, m.index! + m[0].length - 1);
+              for (const [i, checkLine] of helpers!.get(m[1]!) ?? []) {
+                if (uncast(args[i] ?? '') === name) return { line: checkLine };
+              }
+            }
+          }
+        }
+        if (options.castReach) {
+          for (let l = from; l <= end; l++) {
+            if (!own(l) || !passedOn(compacted[l - 1] ?? '', name)) continue;
+            const steps = options.castReach(l, name);
+            if (steps) return { steps };
+          }
+        }
+        return undefined;
+      };
+      for (const [name, b] of bound) {
+        if (!b.cast || typeChecked(body, name) || checkedField(b.field) || schemaParsed(body, name)) continue;
+        const reach = reaches(name, b.line + 1, fn.endLine);
+        if (reach) hits.push({ sourceLine: b.line, sinkLine: b.line, variable: name, what: `${req}.query.${b.field} cast to string and used as a string`, reach });
+      }
+      // Inline: `svc.find({ q: req.query.q as string })`.
+      const inlineCast = new RegExp(String.raw`[(,:]\(?(?:${QUERY_READ})\)? as string\b`);
+      for (let l = fn.startLine; l <= fn.endLine; l++) {
+        if (!own(l)) continue;
+        const t = withoutLogCalls(compacted[l - 1] ?? '');
+        const m = inlineCast.exec(t);
+        if (!m) continue;
+        const field = (m[1] ?? m[2])!;
+        if (queryBindings(t, req).length > 0 || checkedField(field) || schemaParsedAt(t, m.index)) continue;
+        const name = `${req}.query.${field}`;
+        const reach = reaches(name, l, l);
+        if (reach) hits.push({ sourceLine: l, sinkLine: l, variable: name, what: `${name} cast to string and used as a string`, reach });
+      }
+    }
+
     // Shape 2: a string-check helper decides whether the value is used. The
     // flow ends at the helper's string check. Registered handlers only.
     if (!registered) continue;
@@ -483,11 +579,13 @@ export function findJsUntypedQueryFlows(
   const sinks: TaintSink[] = [];
   const flows: TaintFlowInfo[] = [];
   const seen = new Set<string>();
-  // A read the string-check shape reports is not reported again as a cast.
-  const checked = new Set(hits.filter(h => !h.cast).map(h => h.sourceLine));
+  // A read the string-check helper shape reports is not reported again as a
+  // cast (1b or opt-in); a read 1b reports is not reported again as an opt-in cast.
+  const checked = new Set(hits.filter(h => !h.cast && !h.reach).map(h => h.sourceLine));
+  const reached = new Set(hits.filter(h => h.reach).map(h => h.sourceLine));
   for (const h of hits) {
     const key = `${h.sourceLine}:${h.sinkLine}`;
-    if (seen.has(key) || (h.cast && checked.has(h.sourceLine))) continue;
+    if (seen.has(key) || ((h.cast || h.reach) && checked.has(h.sourceLine)) || (h.cast && reached.has(h.sourceLine))) continue;
     seen.add(key);
     const confidence = h.cast ? CAST_CONFIDENCE : CONFIDENCE;
     // The opt-in shape carries the tag every speculative rule's findings carry.
@@ -517,10 +615,12 @@ export function findJsUntypedQueryFlows(
       sink_type: UNTYPED_QUERY_SINK,
       path: [
         { variable: h.variable, line: h.sourceLine, type: 'source' },
+        ...(h.reach?.line !== undefined ? [{ variable: h.variable, line: h.reach.line, type: 'use' } as TaintFlowStep] : []),
         { variable: h.variable, line: h.sinkLine, type: 'sink' },
       ],
       confidence,
       sanitized: false,
+      ...(h.reach?.steps ? { steps: h.reach.steps } : {}),
       ...tags,
     });
   }
