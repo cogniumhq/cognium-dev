@@ -128,6 +128,7 @@ import {
   remoteResponseCallLines,
 } from './analysis/js-stored-content.js';
 import { addUntypedQueryFlows, findJsUntypedQueryFlows } from './analysis/js-untyped-query.js';
+import { castReachIn } from './analysis/js-untyped-query-reach.js';
 import { projectExpressHandlers } from './analysis/js-express-handlers.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
@@ -2503,15 +2504,26 @@ async function analyzeProjectKeepingTrees(
   dropEscapesToProjectCallees(fileAnalyses, projectGraph);
 
   // 1.55 — JS/TS: an Express handler another project file registers
-  //     (`router.get('/u', users.list)`) is checked for untyped query values.
-  for (const [file, names] of projectExpressHandlers(fileAnalyses, sourceLinesByFile)) {
-    const fa = fileAnalyses.find(f => f.file === file);
-    const lines = sourceLinesByFile.get(file);
-    if (!fa || !lines) continue;
-    addUntypedQueryFlows(fa.analysis.taint, findJsUntypedQueryFlows(lines.join('\n'), fa.analysis.meta.language, {
-      includeSpeculative: options.includeSpeculative === true,
-      registeredHandlers: names,
-    }));
+  //     (`router.get('/u', users.list)`) is checked for untyped query values,
+  //     and a query value a handler casts to string is followed into the
+  //     project files it is passed to, to a string check there (shape 1b).
+  {
+    const projectHandlers = projectExpressHandlers(fileAnalyses, sourceLinesByFile);
+    const irs = new Map(fileAnalyses.map(f => [f.file, f.analysis] as const));
+    for (const fa of fileAnalyses) {
+      const language = fa.analysis.meta.language;
+      if (language !== 'javascript' && language !== 'typescript') continue;
+      const lines = sourceLinesByFile.get(fa.file);
+      if (!lines) continue;
+      const names = projectHandlers.get(fa.file);
+      const code = lines.join('\n');
+      if (!names && !(code.includes('.query') && code.includes('string'))) continue;
+      addUntypedQueryFlows(fa.analysis.taint, findJsUntypedQueryFlows(code, language, {
+        includeSpeculative: options.includeSpeculative === true,
+        ...(names ? { registeredHandlers: names } : {}),
+        castReach: castReachIn(fa.file, irs, sourceLinesByFile, projectGraph.resolver),
+      }));
+    }
   }
 
   // 2. Cross-file analysis
