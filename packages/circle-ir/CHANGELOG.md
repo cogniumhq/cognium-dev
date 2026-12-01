@@ -5,20 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.26.1] - 2026-12-01
+
+### Fixed
+
+- **A key part of a multi-part cache port is not the cached value (CWE-524, Fixes #1509).** `cache_poisoning` reads argument 1 of `cache.set` / `cache.fetch` as the cached value, which is the key/value contract (`set(key, value[, ttl | options])`, Redis-style `set(key, value, 'EX', ttl)`, `fetch(key, loader)`). A call with four or more arguments whose third argument is not a literal TTL, option token or options object is a project-defined port with a multi-part key, such as `cache.set(term, scope, mode, result, rank)`; argument 1 there is another key part, which only selects an entry, so it is no longer reported. A caller-controlled value under the key/value contract still is.
+- **JS/TS: logging a D1 / prepared-statement write metadata object is no longer `log_injection` (Fixes #1442).** `env.DB.prepare(…).bind(v).run()` (and peers) return driver metadata, not the bound parameter bytes; taint no longer flows through that assignment into a log sink.
+- **Java: a class named `Html` is not an XSS sink.** The axum `Html(...)` response sink is now scoped to Rust. Unscoped, it matched any `new Html(...)` by name, so a Java config class that reads Boolean switches from a YAML map and picks constant HTML snippets was reported as CWE-79. Rust `Html(format!(...))` is still a sink.
+- **Java: a `var` local initialised with `new` keeps its type for the `db_input` receiver guard (#1454).** `var o = new JSONObject(...)` followed by `o.getString(...)` no longer matches `ResultSet.getString` by method name. A JDBC `var rs` read still is `db_input` when the initializer type is unknown.
+- **Java: a `ProcessBuilder` command flow credits the HTTP payload (Fixes #1507).** When the argument list is tainted from the request body but an unrelated `os.name` environment read is the closest preceding source, the `command_injection` flow is attributed to the HTTP decoder source instead.
+
+### Pull requests
+
+Every pull request merged since `circle-ir-v4.26.0`, newest first.
+
+**circle-ir**
+
+- #1520: Java: a `ProcessBuilder` command flow credits the HTTP payload (#1507).
+- #1510: Tests: `ProcessBuilder` payload-source fixtures for the OS-name selector (#1507).
+- #1458: Java: `var` initializer type for the `db_input` receiver guard (#1454).
+- #1445: JS/TS: a D1 `prepare().bind().run()` write result is not tainted (#1442).
+- #1514: A key part of a multi-part cache port is not the cached value (#1509).
+- #1511: The axum `Html(...)` XSS sink is scoped to Rust.
+
+**Elsewhere in the repository (no change to circle-ir)**
+
+- #1519, #1518, #1517: Dependency bumps (postcss, typescript-eslint, dev tooling).
+- #1515: cognium-dev: the old CLI source is removed (one-CLI T-OC5.3).
+- #1516: Docs point at `cognium` and the circle-ir-ai module.
+- #1512: A stray worktree entry is removed from the index; `wt/` is ignored.
+
 ## [4.26.0] - 2026-11-29
 
 ### Changes
 
 - feat(cli): cognium-dev forwards to cognium 5 (DO NOT MERGE before cognium 5.0.0 is published) (#1492)
 - fix(circle-ir): keep raw values in the Python log value-shape gate (#1508)
-
-## [Unreleased]
-
-### Fixed
-
-- **JS/TS: logging a D1 / prepared-statement write metadata object is no longer `log_injection` (Fixes #1442).** `env.DB.prepare(…).bind(v).run()` (and peers) return driver metadata, not the bound parameter bytes; taint no longer flows through that assignment into a log sink.
-- **Python: the log value-shape gate reads the whole logging call and every name in it.** A flow is dropped only when the call, read to its matching closing parenthesis over up to 40 lines (a longer call keeps its flow), uses no name as a value outside `len(...)`, `json.dumps(...)`, the keys of a `**kwargs` dict and a loop variable over those keys. An alias of the flow's variable next to `len(...)` (`v = kwargs['q']; log.info('%d %s', len(kwargs), v)`), a key and its value in one call (`log.info('%s=%s', key, kwargs[key])`), a raw argument on a later line of the call, a triple-quoted f-string whose fields hold the value, an f-string field that holds a quoted literal (`f"{':' + q}"`) and a field nested in a format spec (`f"{len(q):{q}}"`) are reported again. A call whose parentheses cannot be matched, another statement on the same line, an f-string with a self-documenting field (`{q=!s}`) or a quote reused inside a field, and a key-loop variable that is rebound in a common form (`key += ...`, `key = ...`, `x = key = ...`, `[key] = ...`, tuple or annotated targets, a walrus `(key := ...)` anywhere on the line, `as key`, an inline loop body such as `for k in kwargs: key = kwargs[k]`) keep their flows, and so does a nearer `for` line that names the key in anything but the plain `for key in kwargs:` / `.keys()` / `for key, v in kwargs.items():` (an `async for`, a parenthesised or bracketed target, `.values()`, an iterable that continues on the next line, or a target split over lines whose `for (` header is open right above its tail). The rule is strict by design: a shape next to any other name (`len(q), user_id`) is reported rather than dropped. Triple-quoted strings and comments are read as such in the text of the logging call; the scan for the key loop above the call works line by line and does not track a triple-quoted string that spans lines. Known gaps, not handled by this rule (a raw value held in a loop-variable name can still be dropped there, as in the gate merged in #1505): a key name that is bound in one branch of an `if` / `else` while the other branch has the key loop, a nested `def` that contains a `for key in ...` loop, a `match` / `case key:` capture, an assignment split over lines with a backslash, a `for key in kwargs:` line that sits inside a triple-quoted string above the call, a tab (rather than spaces) before `:=` in a walrus, and a `**kwargs` dict that is reassigned from request data before the log call. Over-reports (the flow is kept although the name is only read): a key used as a keyword argument on a middle continuation line (`key=key,`, or `key, a=1,`), `with open(p) as f, open(key) as g:`, `lambda a, key=1: ...`, `print(1,` / `key); x = 1`, `d[(a,` / `key)] = 1`, and `for (a,` / `d[key]) in kwargs.items(): pass` (a split `for` target whose tail only reads the key).
-- **Java: a class named `Html` is not an XSS sink.** The axum `Html(...)` response sink is now scoped to Rust. Unscoped, it matched any `new Html(...)` by name, so a Java config class that reads Boolean switches from a YAML map and picks constant HTML snippets was reported as CWE-79. Rust `Html(format!(...))` is still a sink.
 
 ## [4.25.0] - 2026-11-28
 

@@ -5,11 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [4.26.1] - 2026-12-01
 
 ### Removed
 
 - **The old CLI source.** `packages/cli/src`, its build script, its tests and its standalone-binary build are gone (one-CLI plan, T-OC5.3): the CLI is `cognium`, built in cogniumhq/cognium-mcp. The package still ships `forward.mjs`, the Action, the README and the licence, unchanged.
+
+### Pull requests
+
+- #1515: The old cognium-dev CLI source is removed (one-CLI T-OC5.3).
+- #1520, #1510, #1458, #1445, #1514, #1511: circle-ir fixes, released in circle-ir 4.26.1.
+- #1519, #1518, #1517, #1516, #1512: dependency bumps, docs and repository housekeeping.
 
 ## [4.26.0] - 2026-11-29
 
