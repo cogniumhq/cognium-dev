@@ -1458,6 +1458,36 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       });
     }
 
+    // cognium-dev #1507 — ProcessBuilder.command(argList): when the HTTP payload
+    // is tainted but pickScopedSource credits unrelated `os.name` env_input
+    // (closest preceding source), prefer the request decode/header source.
+    if (ctx.language === 'java' && typeof ctx.code === 'string' && finalFlows.length > 0) {
+      const codeLines = ctx.code.split('\n');
+      finalFlows = finalFlows.map((f) => {
+        if (f.sink_type !== 'command_injection' || f.source_type !== 'env_input') return f;
+        const srcText = codeLines[f.source_line - 1] ?? '';
+        if (!/System\s*\.\s*getProperty\s*\(\s*["']os\.name["']\s*\)/.test(srcText)) return f;
+        const sinkText = codeLines[f.sink_line - 1] ?? '';
+        if (!/\.\s*command\s*\(/.test(sinkText)) return f;
+        const httpSources = sources.filter(
+          (s) =>
+            (s.type === 'http_header' || s.type === 'http_path') &&
+            s.line < f.sink_line,
+        );
+        if (httpSources.length === 0) return f;
+        const best = httpSources.reduce((a, b) => (b.line > a.line ? b : a));
+        const path0 = f.path?.[0];
+        return {
+          ...f,
+          source_line: best.line,
+          source_type: best.type,
+          path: path0
+            ? [{ ...path0, line: best.line }, ...(f.path?.slice(1) ?? [])]
+            : f.path,
+        };
+      });
+    }
+
     // cognium-dev #49 — final dedup on (source_line, sink_line, sink_type).
     // The DFG propagator and the four supplementary detectors each emit
     // independently; merge-time dedup at the supplement seams is partial
