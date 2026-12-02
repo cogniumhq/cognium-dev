@@ -87,8 +87,39 @@ describe('prototype-pollution: detector', () => {
     ['a null-prototype target', 'const t = Object.create(null);\nfunction h(req) { const { a, b } = req.body; t[a][b] = 1; }'],
     ['one request key', 'function h(req) { const { a } = req.body; t.x[a] = 1; }'],
     ['request keys compared, not written', 'function h(req) { const { a, b } = req.body; return t[a][b] === 1; }'],
+    ['the key compared after a call', "function m(t, s) { for (const k in s) { if (String(k).toLowerCase() === 'constructor' || k === '__proto__') continue; t[k] = m(t[k], s[k]); } return t; }"],
+    ['the literal on the left', "function m(t, s) { for (const k in s) { if ('__proto__' === k) continue; t[k] = m(t[k], s[k]); } return t; }"],
+    ['a switch on the key', "function m(t, s) { for (const k in s) { switch (k) { case '__proto__': case 'constructor': continue; } t[k] = m(t[k], s[k]); } return t; }"],
+    ['a pattern of the prototype keys', 'function m(t, s) { for (const k in s) { if (/^(?:__proto__|constructor|prototype)$/.test(k)) continue; t[k] = m(t[k], s[k]); } return t; }'],
+    ['a named pattern', 'const PROTO_KEY = /^(?:__proto__|constructor|prototype)$/;\nfunction m(t, s) { for (const k in s) { if (PROTO_KEY.test(k)) continue; t[k] = m(t[k], s[k]); } return t; }'],
+    ['`k in Object.prototype`', 'function m(t, s) { for (const k in s) { if (k in Object.prototype) continue; t[k] = m(t[k], s[k]); } return t; }'],
+    ['hasOwnProperty.call on the target', 'function m(t, s) { for (const k in s) { if (!Object.prototype.hasOwnProperty.call(t, k)) continue; t[k] = m(t[k], s[k]); } return t; }'],
+    ['hasOwnProperty on the target', 'function m(t, s) { for (const k in s) { if (!t.hasOwnProperty(k)) continue; t[k] = m(t[k], s[k]); } return t; }'],
   ])('abstains on %s', (_label, code) => {
     expect(detectPrototypePollution(code)).toEqual([]);
+  });
+
+  it.each([
+    // The plain-object test of the textbook vulnerable merge names `constructor`, but not as a key check.
+    ['`src[k].constructor === Object`', [
+      'function merge(target, src) {',
+      '  for (const k in src) {',
+      '    if (src[k] && typeof src[k] === "object" && src[k].constructor === Object) {',
+      '      if (!target[k]) target[k] = {};',
+      '      merge(target[k], src[k]);',
+      '    } else {',
+      '      target[k] = src[k];',
+      '    }',
+      '  }',
+      '  return target;',
+      '}',
+    ].join('\n'), 4],
+    // `JSON.parse` makes `__proto__` an own key of the source, so this lets it through.
+    ['`hasOwnProperty` on the source', 'function m(t, s) { for (const k in s) { if (!s.hasOwnProperty(k)) continue; t[k] = m(t[k] || {}, s[k]); } return t; }', 1],
+    ['`Object.hasOwn` on the source', 'function m(t, s) { for (const k in s) { if (Object.hasOwn(s, k)) t[k] = m(t[k] || {}, s[k]); } return t; }', 1],
+    ['the prototype words only in a comment', 'function m(t, s) {\n  // copies every key, __proto__ and constructor included\n  for (const k in s) { t[k] = m(t[k] || {}, s[k]); }\n  return t;\n}', 3],
+  ])('reports a merge whose only mention of the prototype keys is %s', (_label, code, line) => {
+    expect(detectPrototypePollution(code)).toMatchObject([{ line, shape: 'recursive-merge' }]);
   });
 });
 

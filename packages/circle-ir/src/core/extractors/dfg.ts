@@ -2434,7 +2434,7 @@ function processGoBlock(
     }
   };
 
-  walkTree(node, (child) => {
+  walkGoJoiningIfArms(node, scopeStack, (child) => {
     if (child.type === 'short_var_declaration') {
       // x, y := expr
       const left = child.childForFieldName('left');
@@ -2510,6 +2510,116 @@ function processGoBlock(
   });
 }
 
+/** The function scope of the Go walk: its reaching defs and the alternates parked on it. */
+interface GoScopeState {
+  defs: Map<string, number>;
+  alts: Map<string, number[]>;
+}
+
+function snapshotGoScope(scopeStack: Map<string, number>[]): GoScopeState {
+  const top = currentScope(scopeStack);
+  const alts = new Map<string, number[]>();
+  for (const [name, ids] of alternateDefs.get(top) ?? []) alts.set(name, [...ids]);
+  return { defs: new Map(top), alts };
+}
+
+function restoreGoScope(scopeStack: Map<string, number>[], state: GoScopeState): void {
+  const top = currentScope(scopeStack);
+  top.clear();
+  for (const [name, id] of state.defs) top.set(name, id);
+  const alts = new Map<string, number[]>();
+  for (const [name, ids] of state.alts) alts.set(name, [...ids]);
+  alternateDefs.set(top, alts);
+}
+
+/**
+ * Join the two arms of a Go `if`. `thenArm` is the scope after the
+ * consequence; the live scope is the one after the alternative, or the scope
+ * from before the `if` when there is none. A name the two leave bound to
+ * different defs is reached by both after the `if`: the live one stays the
+ * reaching def and the other becomes an alternate. A name both arms assign
+ * keeps only the arm defs, since every path writes it.
+ */
+function joinGoIfArms(scopeStack: Map<string, number>[], thenArm: GoScopeState): void {
+  const top = currentScope(scopeStack);
+  const alts = alternateDefs.get(top) ?? new Map<string, number[]>();
+  const names = new Set<string>([...thenArm.defs.keys(), ...top.keys(), ...thenArm.alts.keys()]);
+  for (const name of names) {
+    const a = thenArm.defs.get(name);
+    const b = top.get(name);
+    const ids = new Set<number>([...(thenArm.alts.get(name) ?? []), ...(alts.get(name) ?? [])]);
+    let primary = b;
+    if (a !== undefined && a !== b) {
+      if (b === undefined) primary = a;
+      else ids.add(a);
+    }
+    if (primary !== undefined) {
+      top.set(name, primary);
+      ids.delete(primary);
+    }
+    if (ids.size > 0) alts.set(name, [...ids]);
+    else alts.delete(name);
+  }
+  alternateDefs.set(top, alts);
+}
+
+/**
+ * Pre-order walk of a Go function body, as `walkTree`, except that the arms of
+ * an `if` may or may not run. A def made in one arm no longer replaces the def
+ * that reached the `if`: after it both reach, so
+ *
+ *     dest := r.URL.Query().Get("to")
+ *     if dest == "" { dest = "/home" }
+ *     http.Redirect(w, r, dest, http.StatusFound)
+ *
+ * gives the `dest` use on the last line both defs. The alternative arm starts
+ * from the scope before the `if`, not from what the consequence assigned.
+ */
+function walkGoJoiningIfArms(
+  root: Node,
+  scopeStack: Map<string, number>[],
+  visitor: (node: Node) => void,
+): void {
+  type Item = Node | (() => void);
+  const stack: Item[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (typeof current === 'function') {
+      current();
+      continue;
+    }
+    visitor(current);
+    const items: Item[] = [];
+    const consequence = current.type === 'if_statement' ? current.childForFieldName('consequence') : null;
+    if (consequence) {
+      const frame: { before?: GoScopeState; thenArm?: GoScopeState } = {};
+      for (let i = 0; i < current.childCount; i++) {
+        const child = current.child(i);
+        if (!child) continue;
+        if (child.id === consequence.id) {
+          items.push(
+            () => { frame.before = snapshotGoScope(scopeStack); },
+            child,
+            () => {
+              frame.thenArm = snapshotGoScope(scopeStack);
+              if (frame.before) restoreGoScope(scopeStack, frame.before);
+            },
+          );
+        } else {
+          items.push(child);
+        }
+      }
+      items.push(() => { if (frame.thenArm) joinGoIfArms(scopeStack, frame.thenArm); });
+    } else {
+      for (let i = 0; i < current.childCount; i++) {
+        const child = current.child(i);
+        if (child) items.push(child);
+      }
+    }
+    for (let i = items.length - 1; i >= 0; i--) stack.push(items[i]);
+  }
+}
+
 /**
  * Process a Go var declaration (var x = value or var x type = value).
  */
@@ -2539,6 +2649,7 @@ function processGoVarDecl(
       };
       defs.push(def);
       currentScope(scopeStack).set(varName, def.id);
+      alternateDefs.get(currentScope(scopeStack))?.delete(varName);
     }
   }
 }
@@ -2563,6 +2674,7 @@ function extractGoLhsDefs(
     };
     defs.push(def);
     currentScope(scopeStack).set(varName, def.id);
+    alternateDefs.get(currentScope(scopeStack))?.delete(varName);
   } else if (left.type === 'expression_list') {
     // Multiple return: x, err := ...
     for (let i = 0; i < left.childCount; i++) {
@@ -2578,6 +2690,7 @@ function extractGoLhsDefs(
         };
         defs.push(def);
         currentScope(scopeStack).set(varName, def.id);
+        alternateDefs.get(currentScope(scopeStack))?.delete(varName);
       }
     }
   }
@@ -2616,6 +2729,11 @@ function extractGoUses(
         line: child.startPosition.row + 1,
         def_id: defId,
       });
+      // A def made in one arm of an earlier `if` also reaches this use.
+      for (const alt of findAlternateDefs(varName, scopeStack)) {
+        if (alt === defId) continue;
+        uses.push({ id: uses.length + 1, variable: varName, line: child.startPosition.row + 1, def_id: alt });
+      }
     }
   });
 }

@@ -26,7 +26,9 @@
  *    are kept: route-style decorators / annotations (`@app.route(...)`,
  *    `@router.get(...)`, `@Get()`), Rust route attributes (`#[get("/<x>")]`)
  *    and Rust handlers returning a web response type (`HttpResponse`,
- *    `impl Responder`, `impl warp::Reply`, ...).
+ *    `impl Responder`, `impl warp::Reply`, ...). Rust taint-coverage
+ *    channel entries `pub fn grpc` / `pub fn serverless` with one string
+ *    parameter are entries too (cognium-dev #818 ch03 / ch04).
  *  - A parameter that a real source in the same file feeds is kept
  *    (cognium-dev #684): `function grep(t) {…}` called as
  *    `grep(req.query.t)`, a class method called as `svc.run(req.body.c)`,
@@ -45,6 +47,9 @@ import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { InterproceduralPassResult } from './interprocedural-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import type { MethodInfo, TaintFlowInfo, TaintSource } from '../../types/index.js';
+import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-params.js';
+import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
+import { isRustChannelEntry } from '../rust-channel-entry.js';
 
 export interface ParamSourceFlowGateResult {
   /** True when the gate ran (flag unset, language in scope). */
@@ -189,6 +194,7 @@ export function isFrameworkHandler(method: MethodInfo, language: string, lines: 
   if (language === 'rust') {
     if (rustAttributesAbove(lines, method.start_line).some(a => RUST_ROUTE_ATTR.test(a))) return true;
     if (method.return_type && RUST_HANDLER_RETURN.test(method.return_type)) return true;
+    if (isRustChannelEntry(method)) return true;
   }
   return false;
 }
@@ -410,22 +416,54 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
     const methods = ctx.graph.ir.types.flatMap(t => t.methods);
     const lines = ctx.code.split('\n');
     const handlerCache = new Map<MethodInfo, boolean>();
+    // Python class-based views (`MethodView`, flask-restful `Resource`, …):
+    // the HTTP-verb methods are handlers and their parameters after `self`
+    // are URL values.
+    let pyViews: ReturnType<typeof pythonClassViewTypes> | undefined;
     const isHandler = (m: MethodInfo): boolean => {
       let v = handlerCache.get(m);
-      if (v === undefined) { v = isFrameworkHandler(m, ctx.language, lines); handlerCache.set(m, v); }
+      if (v === undefined) {
+        v = isFrameworkHandler(m, ctx.language, lines);
+        if (!v && ctx.language === 'python') {
+          pyViews ??= pythonClassViewTypes(ctx.graph.ir.types, ctx.code);
+          v = isPythonClassViewMethod(m, pyViews);
+        }
+        handlerCache.set(m, v);
+      }
       return v;
     };
+    // The view object itself is not request input.
+    const fromSelf = (f: TaintFlowInfo): boolean =>
+      ctx.language === 'python' && /^(?:self|cls)$/.test(f.path[0]?.variable ?? '');
 
     // Lines that also carry a non-parameter source. Flows are deduplicated on
     // (source_line, sink_line, sink_type), so when a real source shares the
     // parameter's line (`function h(req) { const u = req.query.url; ... }`)
     // the surviving flow may cite the parameter while the evidence is the
     // real source. Those flows are kept.
+    // A Python FastAPI / webargs handler parameter source names its own
+    // parameter only, so it does not vouch for the other parameters on its
+    // line; those handlers are judged below by which parameters they bind.
     const realSourceLines = new Set<number>();
     const sources = ctx.hasResult('sink-filter') ? ctx.getResult<SinkFilterResult>('sink-filter').sources : [];
     for (const s of sources) {
-      if (s.type !== 'interprocedural_param') realSourceLines.add(s.line);
+      if (s.type !== 'interprocedural_param' && !isPythonWebParamSource(s)) realSourceLines.add(s.line);
     }
+
+    // Python FastAPI route handlers and webargs views: the request-bound
+    // parameters are known, so a flow from any other parameter (`request`,
+    // a `Depends(...)` value, `BackgroundTasks`) is not request input.
+    let pyWebHandlers: Map<MethodInfo, Set<string>> | undefined;
+    const pyWebHandlerParams = (m: MethodInfo): Set<string> | undefined => {
+      if (ctx.language !== 'python') return undefined;
+      if (!pyWebHandlers) {
+        pyWebHandlers = new Map();
+        for (const fn of findPythonWebFunctions(ctx.code, ctx.graph.ir.types)) {
+          if (fn.handler) pyWebHandlers.set(fn.method, new Set(fn.sources.map(src => src.variable!)));
+        }
+      }
+      return pyWebHandlers.get(m);
+    };
 
     // Computed on first need: most files have no parameter-only flow.
     let fed: RealFedParams | undefined;
@@ -477,8 +515,13 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       let keep = true;
       if (f.source_type === 'interprocedural_param' && !realSourceLines.has(f.source_line)) {
         const m = enclosingMethod(methods, f.source_line);
-        keep = m !== undefined && (
-          isHandler(m) ||
+        const bound = m !== undefined ? pyWebHandlerParams(m) : undefined;
+        if (bound) {
+          const head = f.path[0]?.variable;
+          keep = head !== undefined && bound.has(head);
+        } else {
+          keep = m !== undefined && (
+          (isHandler(m) && !fromSelf(f)) ||
           fedByRealSource(f, m) ||
           isReactHtmlComponent(m, f, lines) ||
           (ctx.language === 'python' && isPythonYamlLoadParamDeser(f, lines)) ||
@@ -489,7 +532,8 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
           // prompt/SSRF mirrors — keep the default path without speculativeParamSources.
           f.sink_type === 'cache_poisoning' ||
           (m !== undefined && isExportedShellIntakeHandler(m, f, ctx.language, lines))
-        );
+          );
+        }
       }
       if (keep) flows[w++] = f;
       else {

@@ -1,7 +1,7 @@
 {
   "name": "@cognium/html-index",
   "version": "0.3.0",
-  "description": "Static index of built HTML: elements with roles, accessible names, visible labels, inherited language and matching CSS declarations, the IDREF graph, parse errors, stylesheets, media, frames and shadow trees, plus a file index and a cross-page route index. Observations only; ARIA tables are inputs.",
+  "description": "Static index of built HTML, from the cognium-dev checking engine. Elements with roles, accessible names, visible labels, inherited language and matching CSS declarations, the IDREF graph, parse errors, stylesheets, media, frames and shadow trees, plus a file index and a cross-page route index. Observations only; ARIA tables are inputs.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -42,7 +42,7 @@
     "url": "git+https://github.com/cogniumhq/cognium-dev.git",
     "directory": "packages/html-index"
   },
-  "homepage": "https://github.com/cogniumhq/cognium-dev/tree/main/packages/html-index#readme",
+  "homepage": "https://cognium.dev",
   "bugs": {
     "url": "https://github.com/cogniumhq/cognium-dev/issues"
   },
@@ -55,11 +55,11 @@
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
-    "postcss": "^8.5.33"
+    "postcss": "^8.5.34"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
-    "@vitest/coverage-v8": "^5.1.1",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^5.1.2",
     "typescript": "^7.0.2",
     "vitest": "^5.0.1"
   }

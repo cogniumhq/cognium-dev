@@ -17,6 +17,9 @@ maintainer discretion.
 Current published versions: see
 [circle-ir on npm](https://www.npmjs.com/package/circle-ir) and
 [cognium-dev on npm](https://www.npmjs.com/package/cognium-dev).
+`cognium-dev` is deprecated and forwards to
+[`cognium`](https://www.npmjs.com/package/cognium), which carries the
+CLI's fixes.
 
 ## Reporting a vulnerability
 
@@ -47,9 +50,9 @@ Include:
 
 ## Data handling: where your code goes
 
-- **cognium-dev (this repo)**: analysis runs entirely on the machine that runs the CLI or library. Source code is not sent to Cognium or to any third-party service, and the default `scan` path needs no network access.
-- **cognium-ai (separate package)**: its optional AI-assisted mode sends code snippets to the model endpoint you configure, and cloud/engine scans may clone a repository onto Cognium infrastructure. See the cognium-ai documentation for details.
-- **Air-gapped use**: run `cognium-dev`, or cognium-ai with AI-assisted mode off and no remote engine configured. Nothing leaves the machine.
+- **`cognium` and `circle-ir` (the open-source engine; `cognium-dev` forwards to `cognium`)**: analysis runs entirely on the machine that runs the CLI or library. Source code is not sent to Cognium or to any third-party service, and the default `scan` path needs no network access.
+- **circle-ir-ai (the optional AI module, a separate package)**: `cognium` loads it when it is installed. Its AI-assisted mode is off by default; when you turn it on, it sends code snippets to the model endpoint you configure. Cloud scans run by the hosted Cognium service may clone a repository onto Cognium infrastructure. See the [circle-ir-ai documentation](https://www.npmjs.com/package/circle-ir-ai) for details. `cognium-ai` is deprecated and forwards to `cognium`.
+- **Air-gapped use**: run `cognium` without the AI module, or with the module installed and AI-assisted mode left off. Nothing leaves the machine.
 
 ## Scope
 
@@ -58,9 +61,11 @@ In scope:
 - Vulnerabilities in `circle-ir` (the analysis library) that allow
   code execution, denial of service, or data exposure when analysing
   attacker-controlled source code.
-- Vulnerabilities in the `cognium-dev` CLI (path traversal, arbitrary
-  file read/write, command injection) triggered by attacker-controlled
-  input paths, config files, or scan targets.
+- Vulnerabilities in the `cognium` CLI (built in
+  [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp)) or
+  the `cognium-dev` forwarder (path traversal, arbitrary file
+  read/write, command injection) triggered by attacker-controlled input
+  paths, config files, or scan targets. You can report either here.
 - Vulnerabilities in our npm-published tarballs (supply-chain,
   install-time hooks, etc.).
 
