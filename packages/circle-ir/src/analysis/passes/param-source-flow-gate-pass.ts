@@ -26,7 +26,9 @@
  *    are kept: route-style decorators / annotations (`@app.route(...)`,
  *    `@router.get(...)`, `@Get()`), Rust route attributes (`#[get("/<x>")]`)
  *    and Rust handlers returning a web response type (`HttpResponse`,
- *    `impl Responder`, `impl warp::Reply`, ...).
+ *    `impl Responder`, `impl warp::Reply`, ...). Rust taint-coverage
+ *    channel entries `pub fn grpc` / `pub fn serverless` with one string
+ *    parameter are entries too (cognium-dev #818 ch03 / ch04).
  *  - A parameter that a real source in the same file feeds is kept
  *    (cognium-dev #684): `function grep(t) {…}` called as
  *    `grep(req.query.t)`, a class method called as `svc.run(req.body.c)`,
@@ -47,6 +49,7 @@ import type { SinkFilterResult } from './sink-filter-pass.js';
 import type { MethodInfo, TaintFlowInfo, TaintSource } from '../../types/index.js';
 import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-params.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
+import { isRustChannelEntry } from '../rust-channel-entry.js';
 
 export interface ParamSourceFlowGateResult {
   /** True when the gate ran (flag unset, language in scope). */
@@ -191,6 +194,7 @@ export function isFrameworkHandler(method: MethodInfo, language: string, lines: 
   if (language === 'rust') {
     if (rustAttributesAbove(lines, method.start_line).some(a => RUST_ROUTE_ATTR.test(a))) return true;
     if (method.return_type && RUST_HANDLER_RETURN.test(method.return_type)) return true;
+    if (isRustChannelEntry(method)) return true;
   }
   return false;
 }
