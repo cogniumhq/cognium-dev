@@ -98,10 +98,11 @@ node -e "
   const fs = require('fs');
   const p = '$CLI_DIR/package.json';
   const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-  j.dependencies['circle-ir'] = '$NEW_VERSION';
+  // The forwarding release depends on cognium, not circle-ir (one-CLI plan §7).
+  if (j.dependencies['circle-ir']) j.dependencies['circle-ir'] = '$NEW_VERSION';
   fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
 "
-success "CLI dep pinned to $NEW_VERSION (exact)"
+success "CLI dep pinned to $NEW_VERSION (exact, when the CLI still depends on circle-ir)"
 
 # ── Update companion packages' circle-ir dep ────────────────────────────────────
 # project-profile-detect keeps its own independent version stream, but its circle-ir
@@ -185,9 +186,12 @@ info "Running tests..."
 npm test
 success "Tests pass"
 
-# Confirm CLI built binary reports the right version
-node "$CLI_DIR/dist/cli.js" version | grep -q "$NEW_VERSION" \
-  || die "Built CLI reports wrong version (expected $NEW_VERSION)"
+# cognium-dev is the forwarder to `cognium` 5 (one-CLI plan, T-OC5.3): there is
+# no built CLI here any more, so check the forwarder parses and carries the
+# new version.
+node --check "$CLI_DIR/forward.mjs" || die "cognium-dev forward.mjs does not parse"
+[[ "$(node -p "require('./$CLI_DIR/package.json').version")" == "$NEW_VERSION" ]] \
+  || die "cognium-dev package.json is not at $NEW_VERSION"
 
 # ── Dry-run publishes ───────────────────────────────────────────────────────────
 info "npm publish --dry-run for circle-ir..."

@@ -61,6 +61,10 @@ export const TAINT_PATTERNS = [
   '.getString(',
   '.getObject(',
 
+  // Upload file names the client chooses (Spring `MultipartFile`, Servlet `Part`)
+  '.getOriginalFilename(',
+  '.getSubmittedFileName(',
+
   // File Sources
   'Files.readAllLines(',
   'Files.readString(',

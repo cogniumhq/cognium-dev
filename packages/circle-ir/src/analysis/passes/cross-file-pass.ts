@@ -21,11 +21,12 @@ import type {
   CircleIR,
 } from '../../types/index.js';
 import type { ProjectGraph } from '../../graph/project-graph.js';
-import type { InterproceduralTaintPath } from '../../resolution/cross-file.js';
+import type { CrossFileTaintFlow, InterproceduralTaintPath } from '../../resolution/cross-file.js';
 import { logger } from '../../utils/logger.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { CSharpCredit } from './csharp-sanitizer-credit.js';
 import { calleeReturnMayCarryParam, csharpParamReachesSink } from './interprocedural-pass.js';
+import { addCallerCarrierHops } from '../carrier-steps.js';
 
 export interface CrossFilePassResult {
   /** Inter-file method calls (source file → target file). */
@@ -122,7 +123,21 @@ export class CrossFilePass {
             line:     flow.sourceLine,
             code:     srcLines[flow.sourceLine - 1] ?? '',
             variable: '',
+            // The call on the source's own line hands the value on from here.
+            ...(flow.callLine === flow.sourceLine ? handoff(flow) : {}),
           },
+          // The call that hands the value to the other file, when it is not on
+          // the source line: the path reads source → call → sink.
+          ...(flow.callLine !== undefined && flow.callLine !== flow.sourceLine
+            ? [{
+                file:     flow.sourceFile,
+                method:   flow.callMethod ?? '',
+                line:     flow.callLine,
+                code:     srcLines[flow.callLine - 1] ?? '',
+                variable: '',
+                ...handoff(flow),
+              }]
+            : []),
           {
             file:     flow.targetFile,
             method:   flow.targetMethod,
@@ -164,6 +179,8 @@ export class CrossFilePass {
       logger.debug('cross-file: phase 2/4 starting (findInterproceduralTaintPaths)');
       const phase2 = resolver.findInterproceduralTaintPaths(budgetExceeded);
       ipPaths.push(...phase2);
+      // JS/TS: values a module function hands back through a callback.
+      ipPaths.push(...(resolver.findJsCallbackTaintPaths?.(budgetExceeded) ?? []));
       logger.info('cross-file: phase 2/4 done', {
         paths: phase2.length, elapsedMs: Date.now() - phase2Start,
       });
@@ -259,6 +276,8 @@ export class CrossFilePass {
           line:     h.line,
           code:     (sourceLines.get(h.file) ?? [])[h.line - 1] ?? '',
           variable: '',
+          ...(h.callee !== undefined ? { callee: h.callee } : {}),
+          ...(h.column !== undefined ? { column: h.column } : {}),
         })),
         sanitizers_in_path: [],
         path_exists: true,
@@ -341,6 +360,11 @@ export class CrossFilePass {
       return true;
     });
 
+    // --- 2c. Caller-side steps --------------------------------------------
+    // The assignments between the source and the call that carry the value
+    // (`data = schema.load(payload)`, `url = data.pop('u')`) become hops.
+    addCallerCarrierHops(filteredTaintPaths, file => projectGraph.getIR(file), sourceLines);
+
     // --- 3. Type hierarchy --------------------------------------------------
     const typeHierarchy: TypeHierarchy = projectGraph.typeHierarchy.toTypeHierarchyData();
 
@@ -355,6 +379,14 @@ export class CrossFilePass {
     if (exceeded) result.budgetExceeded = true;
     return result;
   }
+}
+
+/** The hop fields naming the call a cross-file flow hands its value on through. */
+function handoff(flow: CrossFileTaintFlow): { callee?: string; column?: number } {
+  return {
+    ...(flow.callee !== undefined ? { callee: flow.callee } : {}),
+    ...(flow.callColumn !== undefined ? { column: flow.callColumn } : {}),
+  };
 }
 
 const csharpFileCache = new WeakMap<CircleIR, { code: string; credit: CSharpCredit }>();

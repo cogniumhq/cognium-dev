@@ -21,11 +21,15 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
+import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 
 
 /** cognium-dev#626 — in-place Java argv container passed as a call argument. */
 const ARGV_CONTAINER_ARG_RE =
   /^\s*(?:Arrays\s*\.\s*asList|List\s*\.\s*of|Collections\s*\.\s*singletonList)\s*\(|^\s*new\s+String\s*\[\s*\]\s*\{/;
+
+/** JS/TS globals that parse or decode a URL string and return the result. */
+const JS_PURE_URL_HELPERS: ReadonlySet<string> = new Set(['URLSearchParams', 'URL', 'decodeURIComponent', 'decodeURI']);
 
 /**
  * Represents a method in the call graph.
@@ -568,6 +572,11 @@ export function analyzeInterprocedural(
 
   // Analyze each call to propagate taint
   const propagatedSinks: TaintSink[] = [];
+  let goLines: string[] | undefined;
+  const goSourceLines = (): string[] | undefined => {
+    if (goLines === undefined && typeof options.sourceCode === 'string') goLines = options.sourceCode.split('\n');
+    return goLines;
+  };
 
   // Track which method names are collection methods (should not create external escape sinks)
   const collectionMethods = new Set([
@@ -747,7 +756,20 @@ export function analyzeInterprocedural(
           if (graph.ir.meta.language === 'go' && isGoConstRegexMatchCall(call, graph, calls)) {
             continue;
           }
+          // Go sqlx: the value is a bound parameter after the query string.
+          if (graph.ir.meta.language === 'go' && isGoSqlxBoundArgsCall(call, taintedArgPositions, graph.ir.imports ?? [],
+            { types: graph.ir.types, lines: goSourceLines() })) {
+            continue;
+          }
           // C# — same gate, same reason (#474, sibling of #455/#468).
+          // JS/TS: `new URLSearchParams(x)` / `new URL(x)` parse a string and
+          // `decodeURI[Component](x)` decodes one; each hands the result back,
+          // the taint walk follows it from there, and the value has not left
+          // the program.
+          if ((graph.ir.meta.language === 'javascript' || graph.ir.meta.language === 'typescript') &&
+              JS_PURE_URL_HELPERS.has(call.method_name) && !call.receiver) {
+            continue;
+          }
           if (graph.ir.meta.language === 'csharp' && isCSharpNonEscapeCall(call)) {
             continue;
           }
@@ -833,13 +855,17 @@ export function analyzeInterprocedural(
                 cwe: 'CWE-668',  // Exposure of Resource to Wrong Sphere
                 location: `Tainted data (${taintedArgVars.join(', ')}) passed to external method ${call.receiver ? call.receiver + '.' : ''}${call.method_name}()`,
                 line: call.location.line,
+                callColumn: call.location.column,
                 confidence: 0.7,  // Lower confidence since we can't verify the external method is dangerous
                 method: call.method_name,
                 argPositions: taintedArgPositions,
               };
 
-          // Only add if not already present
-          if (!propagatedSinks.some(s => s.line === sink.line && s.type === sink.type)) {
+          // Only add if not already present. An escape is one per call: two
+          // calls on one line (`helper(v); metrics.Count(v)`) are two escapes,
+          // and a project scan may explain one and not the other.
+          if (!propagatedSinks.some(s => s.line === sink.line && s.type === sink.type
+              && (sink.type !== 'external_taint_escape' || (s.method === sink.method && s.callColumn === sink.callColumn)))) {
             propagatedSinks.push(sink);
           }
         }

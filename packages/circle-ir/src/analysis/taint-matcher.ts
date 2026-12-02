@@ -16,6 +16,7 @@ import { getDefaultConfig } from './config-loader.js';
 import { javaReplaceCrLfCoverage } from './java-crlf-strip.js';
 import { jsChainTextAt, jsReplaceChainVerdict } from './js-crlf-strip.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from './constant-propagation/patterns.js';
+import { jsHelperCallCleansHtml } from './js-html-escape-helper.js';
 import {
   resolveIdentifierType,
   resolveCallReturnType,
@@ -116,7 +117,9 @@ export function analyzeTaint(
   let sinkPatterns = config.sinks.filter((p) => sinkPatternImportApplies(p, imports));
   sinkPatterns = expandPromisifyAliases(sinkPatterns, sourceLines, language);
   sinkPatterns = expandIndirectEvalAliases(sinkPatterns, sourceLines, language);
-  const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types);
+  const jsBindings =
+    language === 'javascript' || language === 'typescript' ? jsModuleBindings(imports) : undefined;
+  const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types, jsBindings);
   const gatedSinks =
     language === 'csharp' ? dropCSharpObjectCarriedWaypoints(sinks, calls) : sinks;
   const sanitizers = findSanitizers(calls, types, config.sanitizers, sourceLines, language);
@@ -151,7 +154,14 @@ export function sinkPatternImportApplies(
   pattern: SinkPattern,
   imports: ReadonlyArray<ImportInfo> | undefined,
 ): boolean {
-  const required = pattern.requires_import;
+  return importsOneOf(pattern.requires_import, imports);
+}
+
+/**
+ * The file imports one of `required` (exact name, or a subpath of it); true
+ * when nothing is required. Shared by sink and source `requires_import`.
+ */
+function importsOneOf(required: readonly string[] | undefined, imports: ReadonlyArray<ImportInfo> | undefined): boolean {
   if (!required || required.length === 0) return true;
   if (!imports || imports.length === 0) return false;
   return imports.some((imp) => {
@@ -159,6 +169,64 @@ export function sinkPatternImportApplies(
     if (!from) return false;
     return required.some((m) => from === m || from.startsWith(m + '/'));
   });
+}
+
+/**
+ * JS/TS: the names a file binds to a module, from its imports.
+ *
+ * - `namespaces`: local name → module, for `import * as m from 'x'`,
+ *   `import m from 'x'` and `const m = require('x')`. `import { promises as p }
+ *   from 'fs'` (also `const { promises: p } = require('fs')`) binds `p` to
+ *   `fs/promises`, the module Node documents as the same object.
+ * - `named`: local name → module export, for `import { f as g } from 'x'`
+ *   and `const { f: g } = require('x')`.
+ *
+ * Module specifiers drop the `node:` scheme (`node:fs/promises` → `fs/promises`).
+ */
+interface JsModuleBindings {
+  namespaces: Map<string, string>;
+  named: Map<string, { module: string; name: string }>;
+}
+
+function jsModuleBindings(imports: ReadonlyArray<ImportInfo> | undefined): JsModuleBindings | undefined {
+  if (!imports || imports.length === 0) return undefined;
+  const namespaces = new Map<string, string>();
+  const named = new Map<string, { module: string; name: string }>();
+  for (const imp of imports) {
+    if (!imp.from_package) continue;
+    const module = imp.from_package.replace(/^node:/, '');
+    const local = imp.alias ?? (imp.is_wildcard ? null : imp.imported_name);
+    if (!local) continue;
+    if (imp.is_wildcard || imp.imported_name === 'default') namespaces.set(local, module);
+    else if (module === 'fs' && imp.imported_name === 'promises') namespaces.set(local, 'fs/promises');
+    else named.set(local, { module, name: imp.imported_name });
+  }
+  return namespaces.size > 0 || named.size > 0 ? { namespaces, named } : undefined;
+}
+
+/**
+ * A class-scoped sink whose `class` is a module path (`fs/promises`; a `/`
+ * cannot appear in a class name) matches a call made through a binding of
+ * that module: `m.readFile(p)` with
+ * `m` bound to the module, `m.promises.readFile(p)` with `m` bound to `fs`
+ * (or the conventional `fs.promises.readFile(p)`), and a bare `g(p)` where
+ * `g` is the module's `readFile` export under any local name.
+ */
+function jsModuleBindingMatches(call: CallInfo, pattern: SinkPattern, b: JsModuleBindings): boolean {
+  const cls = pattern.class;
+  // Module paths only: bare module names (`fs`, `child_process`) keep the
+  // receiver-name matching they have always had.
+  if (!cls || !cls.includes('/')) return false;
+  const receiver = call.receiver?.trim();
+  if (!receiver) {
+    const imported = b.named.get(call.method_name);
+    return !!imported && imported.module === cls && imported.name === pattern.method;
+  }
+  if (call.method_name !== pattern.method) return false;
+  if (b.namespaces.get(receiver) === cls) return true;
+  const viaPromises = /^([A-Za-z_$][\w$]*)\s*\.\s*promises$/.exec(receiver);
+  return !!viaPromises && cls === 'fs/promises' &&
+    (viaPromises[1] === 'fs' || b.namespaces.get(viaPromises[1]) === 'fs');
 }
 
 /**
@@ -358,12 +426,13 @@ function findSources(
   // JS/TS `@Query` must not fire on Spring Data Java `@Query`. Filtering
   // once and reusing the filtered set keeps the same semantics with fewer
   // per-iteration comparisons.
-  const patternsForLanguage =
+  const patternsForLanguage = (
     language === undefined
       ? patterns
       : patterns.filter(
           (p) => !p.languages || p.languages.length === 0 || p.languages.includes(language),
-        );
+        )
+  ).filter((p) => importsOneOf(p.requires_import, imports));
 
   // Check method calls
   for (const call of calls) {
@@ -1781,6 +1850,26 @@ function argIsStreamExpression(call: CallInfo, position: number): boolean {
   );
 }
 
+/**
+ * Returns true when the call's argument at `position` is recognisably a Go
+ * `context.Context` value: a local named `ctx` (or ending in `Ctx`),
+ * `context.Background()` / `context.TODO()` / `context.WithX(...)`, or a
+ * `.Context()` accessor (`r.Context()`, `c.Request.Context()`).
+ *
+ * Used by `SinkPattern.safe_if_context_arg_at`. Positive evidence only.
+ */
+function argIsContextExpression(call: CallInfo, position: number): boolean {
+  const arg = call.arguments.find(a => a.position === position);
+  if (!arg) return false;
+  const expr = (arg.expression ?? '').trim();
+  if (!expr) return false;
+  return (
+    /^(?:ctx|[A-Za-z_]\w*Ctx)$/.test(expr) ||
+    /^context\.\w+\(/.test(expr) ||
+    /\.Context\(\)$/.test(expr)
+  );
+}
+
 function argIsStringLiteral(call: CallInfo, position: number): boolean {
   const arg = call.arguments.find(a => a.position === position);
   if (!arg) return false;
@@ -1979,6 +2068,30 @@ function cacheKeyNamesViewer(call: CallInfo): boolean {
     }
   }
   return false;
+}
+
+/**
+ * cognium-dev#1509 — the cache sinks model the key/value store contract:
+ * `set(key, value[, ttl | options])` (Map, lru-cache, node-cache, keyv,
+ * cache-manager), Redis-style `set(key, value, 'EX', ttl)`, and
+ * `fetch(key, loader[, options])`. Argument 1 is the cached value only under
+ * that contract. A call with four or more arguments whose third argument is
+ * not a literal TTL, option token or options object is a project-defined port
+ * whose key has several parts (`cache.set(query, tenantId, mode, result, tier)`):
+ * argument 1 is another key component. A tainted key part only selects an entry;
+ * it does not choose what another caller is served, so it is not a CWE-524 sink.
+ */
+function cacheCallHasCompositeKey(call: CallInfo): boolean {
+  const args = call.arguments ?? [];
+  if (args.length < 4) return false;
+  const third = args.find((a) => a.position === 2)?.expression?.trim() ?? '';
+  if (third === '') return false;
+  const literalOption =
+    /^(?:'[^']*'|"[^"]*"|`[^`$]*`)$/.test(third) || // 'EX', 'PX', 'NX', …
+    /^-?\d[\d_]*(?:\.\d+)?(?:\s*[*+]\s*\d[\d_]*)*$/.test(third) || // 60, 60 * 5
+    third.startsWith('{') || // { ttl: … }
+    /^(?:undefined|null|true|false)$/.test(third);
+  return !literalOption;
 }
 
 /** cognium-dev#584 / #985 — local Map receiver never passed as a call argument. */
@@ -2563,6 +2676,7 @@ function findSinks(
   language?: SupportedLanguage,
   sourceLines?: string[],
   types?: TypeInfo[],
+  jsBindings?: JsModuleBindings,
 ): TaintSink[] {
   // #254 T2#7: pre-filter patterns by language once at function entry.
   // Previously the same language check ran inside `matchesSinkPattern`
@@ -2581,6 +2695,7 @@ function findSinks(
     for (const pattern of patternsForLanguage) {
       const patternMatches =
         matchesSinkPattern(call, pattern, typeHierarchy, language) ||
+        (jsBindings !== undefined && jsModuleBindingMatches(call, pattern, jsBindings)) ||
         (pattern.type === 'cache_poisoning' &&
           pattern.class === 'Map' &&
           pattern.method === 'set' &&
@@ -2608,6 +2723,11 @@ function findSinks(
 
         // A cache entry keyed by the viewer is per viewer, not shared (#900 S2 key shape).
         if (pattern.type === 'cache_poisoning' && cacheKeyNamesViewer(call)) {
+          continue;
+        }
+
+        // Argument 1 of a composite-key cache port is a key part, not the cached value (#1509).
+        if (pattern.type === 'cache_poisoning' && cacheCallHasCompositeKey(call)) {
           continue;
         }
 
@@ -2723,6 +2843,14 @@ function findSinks(
         if (
           pattern.safe_if_stream_arg_at !== undefined &&
           argIsStreamExpression(call, pattern.safe_if_stream_arg_at)
+        ) {
+          continue;
+        }
+
+        // A context in a sqlx destination slot: another library's `Get`.
+        if (
+          pattern.safe_if_context_arg_at !== undefined &&
+          argIsContextExpression(call, pattern.safe_if_context_arg_at)
         ) {
           continue;
         }
@@ -3006,7 +3134,11 @@ function matchesSourcePattern(
         // where `call.resolution.target === 'urllib.request.urlopen'`.
         const target = call.resolution?.target;
         const expectedTail = `${pattern.class}.${pattern.method}`;
-        if (target && (target === expectedTail || target.endsWith('.' + expectedTail))) {
+        if (pattern.class === 'fs' && (language === 'javascript' || language === 'typescript')) {
+          // A function imported from the Node `fs` modules resolves to `fs.*`
+          // so its path argument is a sink; what it reads is not a new source.
+          return false;
+        } else if (target && (target === expectedTail || target.endsWith('.' + expectedTail))) {
           // Resolved bare-import alias matches the class-qualified pattern.
         } else {
           // A bare function call with no receiver can never match a class-qualified method.
@@ -3036,7 +3168,9 @@ function matchesSourcePattern(
         // `JSONObject result; result.getString("path")` matched `ResultSet`
         // by its name only and seeded JSON field reads as db_input. Only the
         // ResultSet rows: a `JedisCluster` is not a `Jedis` subtype by name.
-        // A `var` local has no written type and keeps the name match.
+        // `var result = new JSONObject()` now carries its initializer type
+        // (cognium-dev#1447, #1454). A `var` local whose initializer type is
+        // unknown keeps the name match.
         return false;
       } else if (!receiverMightBeClass(call.receiver, pattern.class)) {
         // The receiver might be a variable name, not the class name
@@ -3128,14 +3262,18 @@ function compileJsSourcePatterns(sourcePatterns: SourcePattern[]): CompiledJsSou
 
   const exact: CompiledJsSourcePatterns['exact'] = [];
   const contained: CompiledJsSourcePatterns['contained'] = [];
+  // Names are matched literally, and `(?<![\w$])` stands in for `\b` so an object
+  // that starts with `$` (Vue's `$route`) still matches after `this.`.
+  const escape = (name: string): string => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   for (const sp of sourcePatterns) {
     if (sp.property && sp.object && sp.property_tainted) {
+      const member = `${escape(sp.object)}\\.${escape(sp.property)}\\b`;
       exact.push({
-        pattern: new RegExp(`^${sp.object}\\.${sp.property}\\b`),
+        pattern: new RegExp(`^${member}`),
         sourceType: sp.type,
       });
       contained.push({
-        pattern: new RegExp(`\\b${sp.object}\\.${sp.property}\\b`),
+        pattern: new RegExp(`(?<![\\w$])${member}`),
         sourceType: sp.type,
       });
     }
@@ -3522,6 +3660,10 @@ function matchesSinkPattern(
       // extend ClassLoader): the receiver-name heuristic below must not turn
       // it into the sink class. Unresolved types still use the heuristic.
       return false;
+    } else if (jsAccessorReceiver(call.receiver, language) !== undefined
+      && receiverMightBeClass(jsAccessorReceiver(call.receiver, language)!, pattern.class)) {
+      // JS/TS: `db().exec(sql)` / `getPool().query(sql)` — a zero-argument
+      // accessor returns the handle its name says (`db`, `pool`, `connection`).
     } else if (call.receiver && !receiverMightBeClass(call.receiver, pattern.class)) {
       // Heuristic match failed; fall back to TypeHierarchyResolver if available
       if (typeHierarchy && typeHierarchy.couldBeType(call.receiver, pattern.class)) {
@@ -3604,10 +3746,28 @@ function matchesSinkPattern(
     if (isKnownSafeReceiverForMethod(call.receiver, call.method_name, pattern.type)) {
       return false;
     }
+    // `getDb().exec(sql)` is the handle's method, like `db.exec(sql)`.
+    const accessor = jsAccessorReceiver(call.receiver, language);
+    if (accessor !== undefined && isKnownSafeReceiverForMethod(accessor, call.method_name, pattern.type)) {
+      return false;
+    }
   }
 
   // If no class specified, match any receiver (or no receiver)
   return true;
+}
+
+/**
+ * JS/TS: the handle name a zero-argument accessor call receiver stands for:
+ * `db()` → `db`, `getPool()` → `pool`, `getConnection()` → `connection`.
+ * Undefined for any other receiver or language.
+ */
+function jsAccessorReceiver(receiver: string | null | undefined, language: SupportedLanguage | undefined): string | undefined {
+  if (!receiver || (language !== 'javascript' && language !== 'typescript' && language !== 'tsx')) return undefined;
+  if (!receiver.endsWith('()')) return undefined;
+  const name = receiver.slice(0, -2);
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return undefined;
+  return /^get[A-Z]/.test(name) ? name.charAt(3).toLowerCase() + name.slice(4) : name;
 }
 
 /**
@@ -4131,14 +4291,19 @@ export function isInDangerousPosition(
 /**
  * Find sanitizers in method calls and annotated parameters.
  */
+/** Node `path` calls that build or tidy a path without confining it. */
+const JS_PATH_NON_SANITIZERS = new Set(['normalize', 'resolve']);
+
 function findSanitizers(
   calls: CallInfo[],
   types: TypeInfo[],
-  patterns: SanitizerPattern[],
+  allPatterns: SanitizerPattern[],
   sourceLines?: string[],
   language?: SupportedLanguage,
 ): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
+  // A pattern scoped to other languages (`languages: ['rust']`) does not apply.
+  const patterns = allPatterns.filter(p => !p.languages || !language || p.languages.includes(language));
   const javaReplace = (call: CallInfo): SinkType[] | null => {
     if (!sourceLines || (call.method_name !== 'replace' && call.method_name !== 'replaceAll')) return null;
     if (language === 'java') {
@@ -4402,11 +4567,29 @@ function findSanitizers(
         if (!pattern.class && noopLocalHelpers.has(call.method_name) && (!call.receiver || call.receiver === 'this' || call.receiver === 'self')) {
           continue; // same-file helper that does no escaping: not credited by name (#581)
         }
+        // Node's `path.normalize(p)` and `path.resolve(base, p)` keep a leading
+        // `..` (or resolve it out of `base`), so on their own they do not stop a
+        // traversal; a containment check after them is credited separately.
+        if (JS_PATH_NON_SANITIZERS.has(call.method_name) && pattern.class?.toLowerCase() === 'path'
+            && (language === 'javascript' || language === 'typescript' || language === 'tsx')) {
+          continue;
+        }
+        let removes = pattern.removes;
+        // A same-file helper named like an HTML escape (`escapeHtml`) is credited
+        // for XSS only where what it escapes covers the place its result is
+        // written: a DOM-text escape (`& < >`) inside `alt="…"` is not
+        // (js-html-escape-helper.ts).
+        if (!pattern.class && !call.receiver && removes.includes('xss') && sourceLines
+            && (language === 'javascript' || language === 'typescript' || language === 'tsx')
+            && !jsHelperCallCleansHtml(jsCodeOf(sourceLines), sourceLines, call.method_name, call.location.line, call.location.column)) {
+          removes = removes.filter(r => r !== 'xss');
+          if (removes.length === 0) continue;
+        }
         sanitizers.push({
           type: determineSanitizerType(pattern),
           method: formatSanitizerMethod(call),
           line: call.location.line,
-          sanitizes: pattern.removes,
+          sanitizes: removes,
         });
       }
     }
@@ -4585,6 +4768,15 @@ function isGoNoopBody(
  * `trim` / `toLowerCase` / `toUpperCase` / `toString` / `String()`. Any other
  * body keeps the by-name credit, and so does a name with a non-no-op overload.
  */
+const JS_CODE_OF = new WeakMap<string[], string>();
+
+/** The file text of `sourceLines`, joined once per array. */
+function jsCodeOf(sourceLines: string[]): string {
+  let code = JS_CODE_OF.get(sourceLines);
+  if (code === undefined) JS_CODE_OF.set(sourceLines, code = sourceLines.join('\n'));
+  return code;
+}
+
 function findJsNoopHelpers(types: TypeInfo[], sourceLines: string[]): Set<string> {
   const fromDecl = new Set<string>();
   const otherDecl = new Set<string>();
