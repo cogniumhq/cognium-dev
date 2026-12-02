@@ -32,6 +32,7 @@ import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { isPythonWebParamSource } from '../python-web-params.js';
 import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPythonTrailingComment } from '../branch-arms.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
+import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
@@ -2671,7 +2672,11 @@ function detectParameterSinkFlows(
     const callsAtSink = callsByLine.get(sink.line) ?? [];
 
     for (const call of callsAtSink) {
-      const methodName = call.in_method;
+      // Rust call extraction leaves `in_method` unset. Only the #818 channel
+      // entries (`pub fn grpc` / `pub fn serverless`) need a name here; every
+      // other rust call stays on the previous path.
+      const methodName = call.in_method
+        ?? (language === 'rust' ? rustChannelEntryNameAt(types, sink.line) : null);
       if (!methodName) continue;
       const enclosing = language === 'python' ? methodAt(sink.line, methodName) : undefined;
       const methodParamSources = enclosing ? pyParamSources.get(enclosing) : paramSourcesByMethod.get(methodName);
