@@ -3,6 +3,10 @@
 ![Trust Score](https://raw.githubusercontent.com/cogniumhq/cognium-dev/badges/trust-badge.svg)
 ![Quality Score](https://raw.githubusercontent.com/cogniumhq/cognium-dev/badges/quality-badge.svg)
 
+The core library of the open-source checking engine behind [Cognium Autonomous Loop](https://cognium.net).
+
+**To run the engine, use [`cognium`](https://www.npmjs.com/package/cognium)** (`npm install -g cognium`, then `cognium scan ./src`) **or the MCP server [`@cognium/mcp-server`](https://www.npmjs.com/package/@cognium/mcp-server)** (`npx -y @cognium/mcp-server`), both from [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp). Install `circle-ir` directly only to build on the engine as a library.
+
 A high-performance Static Application Security Testing (SAST) library for detecting security vulnerabilities through taint analysis, and code quality findings through an extensible 36-pass analysis pipeline. Works in Node.js and browsers.
 
 ## Features

@@ -1,7 +1,7 @@
 {
   "name": "@cognium/project-profile-detect",
   "version": "1.1.2",
-  "description": "Detect project shape (library/application/cli/server/plugin) × environment (production/dev/sample/benchmark/test) from Maven/Gradle build files. Companion to circle-ir.",
+  "description": "Detect project shape and environment from Maven/Gradle build files, for the cognium-dev checking engine. Shape: library, application, cli, server or plugin; environment: production, dev, sample, benchmark or test.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
@@ -43,7 +43,7 @@
     "url": "git+https://github.com/cogniumhq/cognium-dev.git",
     "directory": "packages/project-profile-detect"
   },
-  "homepage": "https://github.com/cogniumhq/cognium-dev/tree/main/packages/project-profile-detect#readme",
+  "homepage": "https://cognium.dev",
   "bugs": {
     "url": "https://github.com/cogniumhq/cognium-dev/issues"
   },
@@ -59,9 +59,9 @@
     "circle-ir": ">=4.0.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "bun-types": "^1.4.5",
-    "circle-ir": "^4.23.0",
+    "circle-ir": "^4.26.2",
     "typescript": "^7.0.2"
   }
 }
