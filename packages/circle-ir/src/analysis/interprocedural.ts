@@ -21,11 +21,15 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
+import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 
 
 /** cognium-dev#626 — in-place Java argv container passed as a call argument. */
 const ARGV_CONTAINER_ARG_RE =
   /^\s*(?:Arrays\s*\.\s*asList|List\s*\.\s*of|Collections\s*\.\s*singletonList)\s*\(|^\s*new\s+String\s*\[\s*\]\s*\{/;
+
+/** JS/TS globals that parse or decode a URL string and return the result. */
+const JS_PURE_URL_HELPERS: ReadonlySet<string> = new Set(['URLSearchParams', 'URL', 'decodeURIComponent', 'decodeURI']);
 
 /**
  * Represents a method in the call graph.
@@ -568,6 +572,11 @@ export function analyzeInterprocedural(
 
   // Analyze each call to propagate taint
   const propagatedSinks: TaintSink[] = [];
+  let goLines: string[] | undefined;
+  const goSourceLines = (): string[] | undefined => {
+    if (goLines === undefined && typeof options.sourceCode === 'string') goLines = options.sourceCode.split('\n');
+    return goLines;
+  };
 
   // Track which method names are collection methods (should not create external escape sinks)
   const collectionMethods = new Set([
@@ -747,7 +756,20 @@ export function analyzeInterprocedural(
           if (graph.ir.meta.language === 'go' && isGoConstRegexMatchCall(call, graph, calls)) {
             continue;
           }
+          // Go sqlx: the value is a bound parameter after the query string.
+          if (graph.ir.meta.language === 'go' && isGoSqlxBoundArgsCall(call, taintedArgPositions, graph.ir.imports ?? [],
+            { types: graph.ir.types, lines: goSourceLines() })) {
+            continue;
+          }
           // C# — same gate, same reason (#474, sibling of #455/#468).
+          // JS/TS: `new URLSearchParams(x)` / `new URL(x)` parse a string and
+          // `decodeURI[Component](x)` decodes one; each hands the result back,
+          // the taint walk follows it from there, and the value has not left
+          // the program.
+          if ((graph.ir.meta.language === 'javascript' || graph.ir.meta.language === 'typescript') &&
+              JS_PURE_URL_HELPERS.has(call.method_name) && !call.receiver) {
+            continue;
+          }
           if (graph.ir.meta.language === 'csharp' && isCSharpNonEscapeCall(call)) {
             continue;
           }
@@ -833,13 +855,17 @@ export function analyzeInterprocedural(
                 cwe: 'CWE-668',  // Exposure of Resource to Wrong Sphere
                 location: `Tainted data (${taintedArgVars.join(', ')}) passed to external method ${call.receiver ? call.receiver + '.' : ''}${call.method_name}()`,
                 line: call.location.line,
+                callColumn: call.location.column,
                 confidence: 0.7,  // Lower confidence since we can't verify the external method is dangerous
                 method: call.method_name,
                 argPositions: taintedArgPositions,
               };
 
-          // Only add if not already present
-          if (!propagatedSinks.some(s => s.line === sink.line && s.type === sink.type)) {
+          // Only add if not already present. An escape is one per call: two
+          // calls on one line (`helper(v); metrics.Count(v)`) are two escapes,
+          // and a project scan may explain one and not the other.
+          if (!propagatedSinks.some(s => s.line === sink.line && s.type === sink.type
+              && (sink.type !== 'external_taint_escape' || (s.method === sink.method && s.callColumn === sink.callColumn)))) {
             propagatedSinks.push(sink);
           }
         }
@@ -1060,9 +1086,25 @@ function resolveJavaCallTargets(
   const name = call.method_name;
   const declares = (t: TypeInfo): boolean => t.methods.some(m => m.name === name);
   let owners: TypeInfo[] = [];
-  if (call.receiver_type) {
-    const rt = call.receiver_type;
+  // `receiver_type` is the declared type text as written, so it is not always
+  // a type: `var`, or a type variable (`R runner`). `var` says nothing, and a
+  // type variable stands for its bound when the bound is known.
+  const declared = call.receiver_type === 'var' ? null : call.receiver_type;
+  const bound = declared ? javaTypeVariableBound(declared, call.location.line, types) : undefined;
+  const rt = bound === undefined ? declared : bound && javaErasure(bound).base;
+  if (rt) {
     owners = types.filter(t => declares(t) && (t.name === rt || (t.package !== null && `${t.package}.${t.name}` === rt)));
+    // A receiver declared as a type that no type of this file is, extends or
+    // implements (`DocumentBuilder docBuilder; docBuilder.parse(is)`) cannot
+    // dispatch to a method of this file, whatever its name. Here a dropped
+    // edge is preferred over a wrong one, but only for a type resolved through
+    // an import or `java.lang` (`receiver_type_fqn`): a same-package type of
+    // another file, or a type variable whose bound is unknown, may still be a
+    // supertype of a class here, so it binds by name as before. Supertypes are
+    // read one level deep, from the `extends` / `implements` of this file's
+    // own classes.
+    if (owners.length === 0 && bound === undefined && call.receiver_type_fqn
+      && !types.some(t => javaTypeIsOrInherits(t, rt))) return [];
   }
   if (owners.length === 0 && call.receiver) {
     const first = types.find(declares);
@@ -1084,6 +1126,32 @@ function resolveJavaCallTargets(
     if (node && !out.includes(node)) out.push(node);
   }
   return out;
+}
+
+/**
+ * The bound of `name` when it is a type variable of a method or type around
+ * `line` (innermost first): its leftmost bound as written, `null` when it has
+ * none, `undefined` when `name` is not a type variable there. Type variables
+ * are known only under `navigationTypes`.
+ */
+function javaTypeVariableBound(name: string, line: number, types: TypeInfo[]): string | null | undefined {
+  const within = (x: { start_line: number; end_line: number }) => line >= x.start_line && line <= x.end_line;
+  const scopes: Array<{ start_line: number; end_line: number; type_parameters?: string[]; type_parameter_bounds?: Record<string, string> }> = [];
+  for (const t of types) {
+    if (!within(t)) continue;
+    scopes.push(t);
+    for (const m of t.methods) if (within(m)) scopes.push(m);
+  }
+  scopes.sort((a, b) => (a.end_line - a.start_line) - (b.end_line - b.start_line));
+  const scope = scopes.find(x => x.type_parameters?.includes(name));
+  return scope ? scope.type_parameter_bounds?.[name] ?? null : undefined;
+}
+
+/** Is `t` the type named `typeName`, or does it name it in `extends` / `implements`? Generic arguments and package qualifiers are ignored. */
+function javaTypeIsOrInherits(t: TypeInfo, typeName: string): boolean {
+  const want = javaErasure(typeName).base;
+  if (t.name === want) return true;
+  return [t.extends, ...t.implements].some(n => !!n && javaErasure(n).base === want);
 }
 
 function selectJavaOverloads(candidates: MethodInfo[], call: CallInfo, types: TypeInfo[]): MethodInfo[] {

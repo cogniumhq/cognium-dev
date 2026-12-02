@@ -20,6 +20,8 @@ import { CodeGraph } from '../graph/index.js';
 import { walkBackwardDefs } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
+import { isPythonWebParamSource } from './python-web-params.js';
+import { jsTemplateContinuation } from './js-source-text.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -217,6 +219,7 @@ export function propagateTaint(
     sanitizersByLine,
     graph.taintBarrierDefIds,
     lineText,
+    jsLike && sourceLines.length > 0 ? jsTemplateSpanFinder(sourceLines) : undefined,
   );
   // #589: variables that survived only an HTML-encoder hop (`survivesOnlyFor`)
   // are not general taint, so they stay out of the reported `taintedVars`; they
@@ -517,6 +520,18 @@ function lineDefinitionLacksUse(lineCode: string, variable: string, via: string)
   return !new RegExp(String.raw`(?<![.\w$])${via.replace(/\$/g, '\\$')}(?![\w$])`).test(rhs);
 }
 
+/**
+ * #1305 E2: the names a JavaScript / TypeScript `catch (…)` clause at the start
+ * of `code` (one trimmed source line) binds: `e` in `} catch (e: unknown) {`,
+ * `message` in `catch ({ message })`. Empty when the line opens no catch clause.
+ */
+function catchBindingNames(code: string | undefined): Set<string> {
+  const m = code ? /^(?:\}\s*)?catch\s*\(([^)]*)\)/.exec(code) : null;
+  if (!m) return new Set();
+  const binding = /^\s*[{[]/.test(m[1]!) ? m[1]! : m[1]!.split(':')[0]!;
+  return new Set(binding.match(/[A-Za-z_$][\w$]*/g) ?? []);
+}
+
 function findInitialTaint(
   sources: TaintSource[],
   callsByLine: Map<number, CallInfo[]>,
@@ -574,7 +589,9 @@ function findInitialTaint(
       // `args`, Express destructured request keys) also name exactly one
       // binding; `parent` / `context` / `res` share the signature line.
       if (
-        (source.type === 'interprocedural_param' || PARAM_SCOPED_SOURCE_RE.test(source.location ?? '')) &&
+        (source.type === 'interprocedural_param' ||
+          PARAM_SCOPED_SOURCE_RE.test(source.location ?? '') ||
+          isPythonWebParamSource(source)) &&
         source.variable &&
         def.kind === 'param' &&
         def.variable !== source.variable
@@ -634,7 +651,12 @@ function findInitialTaint(
     const nextCode = lineText && !source.variable ? lineText(source.line + 1)?.trim() : undefined;
     const nextMulti = !!nextCode && hasSecondStatement(nextCode);
     const sourceLineNames = [...new Set(defsOnLine.map(d => d.variable))];
+    // #1305 E2: a source that ends a `try` body is followed by `} catch (e) {`.
+    // The caught error is the program's own value (an `Error` it threw, with its
+    // own message), not a continuation of the source's expression.
+    const nextCatchNames = jsLike ? catchBindingNames(lineText?.(source.line + 1)?.trim()) : null;
     for (const def of defsNextLine) {
+      if (nextCatchNames?.has(def.variable)) continue;
       // Only include if there's a call on the source line
       const callsOnSourceLine = callsByLine.get(source.line) ?? [];
       if (callsOnSourceLine.length > 0) {
@@ -714,6 +736,42 @@ function yieldsToRealSource(existing: TaintedVariable | undefined, next: Tainted
     existing.sourceType !== 'interprocedural_param';
 }
 
+/** The template literal a JS/TS def is initialised with, when it runs past the def's line. */
+interface TemplateSpan {
+  /** Line of the closing backtick. */
+  endLine: number;
+  /** The initialiser text, all its lines. */
+  text: string;
+}
+
+/**
+ * `def` → the multi-line template literal it is initialised with
+ * (`const html = \`` then markup lines with `${row.name}`), or undefined.
+ */
+function jsTemplateSpanFinder(lines: readonly string[]): (def: DFGDef) => TemplateSpan | undefined {
+  const cache = new Map<number, TemplateSpan | undefined>();
+  return (def) => {
+    if (cache.has(def.id)) return cache.get(def.id);
+    let span: TemplateSpan | undefined;
+    const text = lines[def.line - 1];
+    if (def.kind === 'local' && text !== undefined && def.column !== undefined) {
+      const esc = def.variable.replace(/\$/g, '\\$');
+      const m = new RegExp(`^${esc}\\s*(?::[^=;]+?)?=(?![=>])\\s*`).exec(text.slice(def.column));
+      const rhs = m ? jsTemplateContinuation(lines, def.line - 1, def.column + m[0].length) : undefined;
+      if (rhs !== undefined) span = { endLine: def.line + (rhs.match(/\n/g)?.length ?? 0), text: rhs };
+    }
+    cache.set(def.id, span);
+    return span;
+  };
+}
+
+/** The sanitizers on lines `from`..`to`. */
+function sanitizersInSpan(byLine: Map<number, TaintSanitizer[]>, from: number, to: number): TaintSanitizer[] {
+  const out: TaintSanitizer[] = [];
+  for (let l = from; l <= to; l++) out.push(...(byLine.get(l) ?? []));
+  return out;
+}
+
 /**
  * Propagate taint through def-use chains.
  * Accepts a pre-computed chainsByFromDef index (from CodeGraph) — no internal
@@ -726,6 +784,7 @@ function propagateThroughChains(
   sanitizersByLine: Map<number, TaintSanitizer[]>,
   taintBarrierDefIds: ReadonlySet<number>,
   lineText?: (line: number) => string | undefined,
+  templateSpan?: (def: DFGDef) => TemplateSpan | undefined,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
   const taintedDefIds = new Set<number>(initialTaint.map(t => t.defId));
@@ -761,21 +820,26 @@ function propagateThroughChains(
         if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, targetDef.variable, chain.via)) continue;
       }
 
+      // A def initialised by a template literal over several lines: the
+      // sanitizers anywhere in the template count as on its line.
+      const span = templateSpan?.(targetDef);
+      const spanSans = span ? sanitizersInSpan(sanitizersByLine, targetDef.line, span.endLine) : undefined;
+
       // Check if there's a sanitizer between source and this def
       const sanitizeCheck = checkSanitized(
         currentTaint.sourceLine,
         targetDef.line,
         currentTaint.sourceType,
-        sanitizersByLine
+        spanSans ? new Map([[targetDef.line, spanSans]]) : sanitizersByLine,
       );
 
-      const sansAtTarget = sanitizersByLine.get(targetDef.line);
+      const sansAtTarget = spanSans ?? sanitizersByLine.get(targetDef.line);
       // #589: decide encoder-only per operand, not per line. A raw sibling on
       // `escapeHtml(a) + b` is unrestricted even though the line has an encoder.
       const viaName = chain.via || currentTaint.variable;
       const rawOperand = identifierOutsideHtmlEncoderCalls(
         viaName,
-        targetDef.expression ?? lineText?.(targetDef.line),
+        span?.text ?? targetDef.expression ?? lineText?.(targetDef.line),
         sansAtTarget,
       );
       const effectivelySanitized = sanitizeCheck.sanitized && !rawOperand;
@@ -829,7 +893,7 @@ function propagateThroughChains(
 const KNOWN_SINK_TYPES = new Set<string>([
   'sql_injection', 'xss', 'path_traversal', 'command_injection',
   'ssrf', 'ldap_injection', 'xpath_injection', 'log_injection',
-  'xxe', 'deserialization', 'code_injection', 'mybatis_mapper_call',
+  'xxe', 'deserialization', 'code_injection', 'template_injection', 'mybatis_mapper_call',
   'redos', 'format_string', 'crlf', 'mass_assignment',
 ]);
 
