@@ -102,9 +102,9 @@ describe('XML comments in pom.xml (controldeck#727, #728)', () => {
     </project>`;
     expect(keys(parseMavenDependencies(pom))).toEqual([
       'd:dep-active@1.2/required',
-      'd:dep-commented@unknown/required',
+      'd:dep-commented@${lib.version} (unresolved)/required',
       'g:uses-active@1.2/required',
-      'g:uses-commented@unknown/required',
+      'g:uses-commented@${lib.version} (unresolved)/required',
     ]);
   });
 
