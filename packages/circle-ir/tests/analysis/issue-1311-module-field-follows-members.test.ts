@@ -30,12 +30,12 @@ const pkg = JSON.stringify({
 });
 const file = (path: string, code: string[]) => ({ path: `${root}/${path}`, code: code.join('\n'), ids: { packageName: 'app' } });
 
-// One dynamic property call (the issue's `(obj as any)[key]()`) makes every function may-be-live.
+// A computed call on an unknown receiver (`obj[key]()`) can name any function.
+// A call on a module namespace does not: it names only that module (cognium-ai#952).
 const files = [
   file('app/_layout.tsx', ['export default function Layout() { return null; }']),
   file('app/settings/index.tsx', [
-    "import * as handlers from '../../src/lib/handlers';",
-    'export default function Settings(p: { k: string }) { return (handlers as any)[p.k](); }',
+    'export default function Settings(p: { k: string }) { const obj: any = null; return (obj as any)[p.k](); }',
   ]),
   // Unimported: its functions are may-be-live through the dynamic call; its fields were dead.
   file('src/lib/pricing.ts', [

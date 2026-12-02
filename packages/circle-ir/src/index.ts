@@ -320,6 +320,7 @@ export type {
   UnresolvedRegistration,
   ReferenceEdge,
   FieldUseEdge,
+  OpenField,
   ImportEdge,
   LoadEdge,
   EntryKind,

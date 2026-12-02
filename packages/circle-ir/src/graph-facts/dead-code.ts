@@ -89,9 +89,10 @@ function descendantIds(root: string, children: Map<string, string[]>): string[] 
 }
 
 /**
- * A module or type cannot be `dead` when a member is `may-be-live` or `live` (#1288).
- * Fields on a type with a `may-be-live` method follow the type when dynamic `this` may touch them.
- * A module-level field follows its module: `may-be-live` when the module is (#1311).
+ * A module or type cannot be `dead` when a member is `may-be-live` or `live` (#1288 / cognium-ai#952).
+ * A field a reached body can read through `this[k]` or an escaping `this` is already
+ * `may-be-live` (it is named by that site). A field of a type with a `may-be-live`
+ * method follows the type too. A module-level field follows its module (#1311).
  */
 function promoteMemberConsistentVerdicts(facts: DeadCodeFact[], input: ReachInput): void {
   const byId = new Map(facts.map(f => [f.id, f]));
