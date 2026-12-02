@@ -81,13 +81,6 @@ jobs:
           node-version: '22'
           cache: npm
 
-      # packages/cli's build shells out to `bun build` (scripts/build.mjs), so
-      # every job that runs `build:all` needs the bun runtime, not just the
-      # ones that run `bun test`.
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.3.11'
-
       - run: npm ci
 
       # `build:all`, not `build`. Plain `build` is `tsc` only, which leaves
@@ -122,18 +115,18 @@ jobs:
           node-version: '22'
           cache: npm
 
-      # packages/cli and packages/project-profile-detect run their suites
-      # under `bun test`, so both runtimes are required.
+      # packages/cli (the forwarder) and packages/project-profile-detect run
+      # their suites under `bun test`, so both runtimes are required.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.11'
 
       - run: npm ci
 
-      # The build is what makes the downstream suite work at all:
-      # packages/cli resolves `@cognium/project-profile-detect` through its
-      # `main`/`dist` entry. Without this step that suite fails with
-      # module-resolution errors that look like 47 unrelated test failures
+      # The build is what makes the downstream suites work at all: the
+      # workspaces resolve `circle-ir` and each other through their
+      # `main`/`dist` entries. Without this step a suite fails with
+      # module-resolution errors that look like unrelated test failures
       # (see #290).
       - run: npm run build:all
 
@@ -167,39 +160,27 @@ jobs:
           node-version: '22'
           cache: npm
 
-      # packages/cli's build shells out to `bun build` (scripts/build.mjs), so
-      # every job that runs `build:all` needs the bun runtime, not just the
-      # ones that run `bun test`.
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.3.11'
-
       - run: npm ci
 
       - run: npm run build:all
 
-      # Dogfooding: the scanner runs against its own source. A SAST vendor
-      # whose CI never runs its own product has no early warning when a
-      # regression makes the CLI stop finding things.
+      # Dogfooding. The CLI moved to cogniumhq/cognium-mcp as `cognium` 5
+      # (one-CLI plan); packages/cli is now only the cognium-dev forwarder, and
+      # `cognium` is its one dependency. In this workspace `cognium` resolves
+      # `circle-ir` to packages/circle-ir, so this runs the PR's engine through
+      # the published CLI against the code this repository still publishes as
+      # a command: forward.mjs.
       #
-      # `scan .` from the package root, not `scan src/`: cognium.config.json
-      # matches its `include` globs (`src/**/*.ts`) against paths relative to
-      # the scan target, so `scan src/` sees `cli.ts` rather than `src/cli.ts`,
-      # matches nothing, and prints "No supported files found" — with exit 0.
-      # A gate invoked that way is green because it scanned nothing.
-      #
-      # --severity high gates on high+critical only. The package is clean at
-      # that level today; the one standing finding is a medium (log_injection,
-      # CWE-117) reported by the advisory step below but not gated.
+      # --severity high gates on high+critical only.
       - name: Gate on high/critical
         working-directory: packages/cli
-        run: node dist/cli.js scan . --severity high
+        run: ../../node_modules/.bin/cognium scan forward.mjs --severity high
 
       - name: Full report (advisory)
         if: ${{ !cancelled() }}
         continue-on-error: true
         working-directory: packages/cli
-        run: node dist/cli.js scan .
+        run: ../../node_modules/.bin/cognium scan forward.mjs
 
   dependency-audit:
     name: dependency audit
@@ -235,13 +216,6 @@ jobs:
           node-version: '22'
           cache: npm
 
-      # packages/cli's build shells out to `bun build` (scripts/build.mjs), so
-      # every job that runs `build:all` needs the bun runtime, not just the
-      # ones that run `bun test`.
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.3.11'
-
       - run: npm ci
 
       - run: npm run build:all
@@ -264,48 +238,3 @@ jobs:
             node scripts/verify-entrypoints.mjs "packages/$pkg"
             echo "::endgroup::"
           done
-
-  standalone-smoke:
-    name: standalone binary smoke
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-          cache: npm
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.3.11'
-
-      - run: npm ci
-
-      - run: npm run build:all
-
-      # The compiled binary loads tree-sitter from a `wasm/` directory next to
-      # it and refused to start when `web-tree-sitter.wasm` was not shipped
-      # there. Build it, move binary + wasm/ out of the repo so nothing
-      # in the checkout can stand in for them, then run it.
-      - run: npm run build:standalone -w packages/cli
-
-      - name: Run the binary on its own
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/standalone"
-          mkdir -p "$out/fixture"
-          cp packages/cli/cognium-dev "$out/"
-          cp -r packages/cli/wasm "$out/"
-          cd "$out/fixture"
-          ../cognium-dev --version
-          printf 'import { exec } from "child_process";\nexport function run(req: any) { exec(req.query.cmd); }\n' > app.ts
-          # A finding exits 1; anything else (crash, missing wasm) is a failure.
-          set +e
-          ../cognium-dev scan app.ts -f json -q > scan.json
-          code=$?
-          set -e
-          if [ "$code" -ne 1 ]; then echo "expected exit 1 (one finding), got $code"; cat scan.json; exit 1; fi
-          node -e 'const j=JSON.parse(require("fs").readFileSync("scan.json","utf8")); if (!j.results[0].vulnerabilities.some(v=>v.type==="command_injection")) { console.error(JSON.stringify(j)); process.exit(1); } console.log("standalone scan ok:", j.summary.totalVulnerabilities, "finding(s)")'

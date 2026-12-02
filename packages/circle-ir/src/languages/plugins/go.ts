@@ -644,38 +644,35 @@ export class GoPlugin extends BaseLanguagePlugin {
       // Server-Side Template Injection — `text/template` and `html/template`
       // template parse-time injection. When the *template source itself*
       // is tainted (not the data), the rendered output can execute
-      // arbitrary template directives. CWE-94. (cognium-dev #108)
+      // arbitrary template directives. (cognium-dev #108) CWE-1336, reported
+      // as `template_injection` (template-injection.ts).
       {
         method: 'Parse',
         class: 'Template',
         type: 'code_injection',
-        cwe: 'CWE-94',
+        cwe: 'CWE-1336',
         severity: 'high',
         argPositions: [0],
       },
+      // `ParseFiles(names...)` / `ParseGlob(pattern)` read template files by
+      // name or glob: the argument selects files (path traversal), it is not
+      // template text. `ParseFS(fsys, patterns...)` reads inside an `fs.FS`,
+      // whose paths cannot climb out of it (`io/fs.ValidPath`): no sink.
       {
         method: 'ParseFiles',
         class: 'template',
-        type: 'code_injection',
-        cwe: 'CWE-94',
+        type: 'path_traversal',
+        cwe: 'CWE-22',
         severity: 'high',
         argPositions: [],
       },
       {
         method: 'ParseGlob',
         class: 'template',
-        type: 'code_injection',
-        cwe: 'CWE-94',
+        type: 'path_traversal',
+        cwe: 'CWE-22',
         severity: 'high',
         argPositions: [0],
-      },
-      {
-        method: 'ParseFS',
-        class: 'template',
-        type: 'code_injection',
-        cwe: 'CWE-94',
-        severity: 'high',
-        argPositions: [],
       },
     ];
   }

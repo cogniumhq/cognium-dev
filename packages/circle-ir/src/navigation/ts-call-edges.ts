@@ -203,6 +203,20 @@ export interface UnresolvedCall {
   evidence: string;
   /** Java `external` sites: the library type the call lands on (`java-graph@0.1`). */
   receiver?: string;
+  /**
+   * Set when a computed property call names only these declarations: the
+   * exports of a module namespace, or the members of the class of `this`.
+   * Absent on a computed callee whose receiver is unknown, which can name
+   * any declaration.
+   */
+  binds?: readonly string[];
+}
+
+/** A `this[k]` read or an escaping `this`: the body may read `to` without naming it. */
+export interface OpenField {
+  from: string;
+  to: string;
+  site: CallEdgeSite;
 }
 
 export interface TsCallGraph {
@@ -221,6 +235,8 @@ export interface TsCallGraph {
   heritage: ClassHeritage[];
   /** `this.x` reads and writes of the enclosing class's fields and accessors. */
   fieldUses: FieldUseEdge[];
+  /** `this[k]` reads and escaping `this`: any field of the class may be read. */
+  openFields: OpenField[];
   imports: ImportEdge[];
   /** Module loads inside bodies (`import()` / `require()` with a literal specifier). */
   loads: LoadEdge[];
@@ -449,6 +465,7 @@ class Graph {
   private readonly maxInferred: number;
   readonly references: ReferenceEdge[] = [];
   readonly fieldUses: FieldUseEdge[] = [];
+  readonly openFields: OpenField[] = [];
   readonly loadEdges: LoadEdge[] = [];
   /** Fields and accessors by name (class members only). */
   private readonly fieldsByName = new Map<string, StableDecl[]>();
@@ -1209,11 +1226,130 @@ class Graph {
     return [...out.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
   }
 
+  // -- computed property and escaping this ------------------------------------
+
+  /** `x as T`, `(x)`, `x!`, `x satisfies T` — the value underneath. */
+  private unwrapExpr(node: Node): Node {
+    let n: Node | null = node;
+    while (n && (n.type === 'parenthesized_expression' || n.type === 'as_expression' || n.type === 'non_null_expression' || n.type === 'satisfies_expression')) {
+      n = named(n)[0] ?? null;
+    }
+    return n ?? node;
+  }
+
+  /** The class, its supertypes and its subtypes: a dynamic `this` can land on any of them. */
+  private typeClosure(cls: StableDecl): Set<string> {
+    const ids = new Set<string>();
+    const walkSup = (t: StableDecl | 'external' | null | undefined, seen: Set<string>): void => {
+      if (!t || t === 'external' || seen.has(t.id)) return;
+      seen.add(t.id);
+      ids.add(t.id);
+      walkSup(this.supers.get(t.id)?.extends, seen);
+    };
+    walkSup(cls, new Set());
+    const walkSub = (t: StableDecl, seen: Set<string>): void => {
+      for (const s of this.subs.get(t.id) ?? []) {
+        if (seen.has(s.id)) continue;
+        seen.add(s.id);
+        ids.add(s.id);
+        walkSub(s, seen);
+      }
+    };
+    walkSub(cls, new Set([cls.id]));
+    return ids;
+  }
+
+  private membersIn(ids: ReadonlySet<string>, map: ReadonlyMap<string, StableDecl[]>): StableDecl[] {
+    const out: StableDecl[] = [];
+    for (const list of map.values()) for (const d of list) if (d.parent && ids.has(d.parent)) out.push(d);
+    return out;
+  }
+
+  private bindIds(decls: readonly StableDecl[]): string[] {
+    return [...new Set(decls.map(d => d.id))].sort();
+  }
+
+  /**
+   * `this` handed to a caller (`return this`, `f(this)`, `x = this`). A
+   * property read (`this.x`, `this[k]`) is not an escape; the subscript is
+   * recorded on its own.
+   */
+  private thisEscapes(node: Node): boolean {
+    let cur: Node | null = node;
+    let parent: Node | null = node.parent;
+    while (parent) {
+      if ((parent.type === 'member_expression' || parent.type === 'subscript_expression') && parent.childForFieldName('object') === cur) return false;
+      if (parent.type === 'parenthesized_expression' || parent.type === 'as_expression' || parent.type === 'non_null_expression' || parent.type === 'satisfies_expression') {
+        cur = parent;
+        parent = parent.parent;
+        continue;
+      }
+      if (parent.type === 'return_statement' || parent.type === 'arguments' || parent.type === 'array' || parent.type === 'jsx_expression') return true;
+      if (parent.type === 'pair' && parent.childForFieldName('value') === cur) return true;
+      if (parent.type === 'assignment_expression' && parent.childForFieldName('right') === cur) return true;
+      if (parent.type === 'variable_declarator' && parent.childForFieldName('value') === cur) return true;
+      if (parent.type === 'export_statement' && parent.childForFieldName('value') === cur) return true;
+      if ((parent.type === 'public_field_definition' || parent.type === 'field_definition') && parent.childForFieldName('value') === cur) return true;
+      if (parent.type === 'arrow_function' && parent.childForFieldName('body') === cur) return true;
+      return false;
+    }
+    return false;
+  }
+
+  /** `this` leaves the enclosing method: every field of the class may be read. */
+  private noteEscapingThis(ctx: FileCtx, node: Node): void {
+    const cls = this.enclosingClass(ctx, node);
+    if (!cls) return;
+    const fields = this.membersIn(this.typeClosure(cls), this.fieldsByName);
+    if (fields.length === 0) return;
+    const site: CallEdgeSite = { file: ctx.path, line: node.startPosition.row + 1, col: node.startPosition.column };
+    const from = (ctx.locate(site.line, site.col) ?? ctx.module).id;
+    for (const d of fields) if (d.id !== from) this.openFields.push({ from, to: d.id, site });
+  }
+
+  /**
+   * `this[k]` or `(this as any)[k]`. A call can name a method or a function
+   * held in a field; a read can name a field. Recorded as one unresolved
+   * call when it is the callee, otherwise as open field reads.
+   */
+  private dynamicThis(ctx: FileCtx, node: Node, kind: 'call' | 'read'): boolean {
+    const object = node.childForFieldName('object');
+    if (!object) return false;
+    const recv = this.unwrapExpr(object);
+    if (recv.type !== 'this') return false;
+    const cls = this.enclosingClass(ctx, recv);
+    if (!cls) return false;
+    const ids = this.typeClosure(cls);
+    const fields = this.membersIn(ids, this.fieldsByName);
+    const site: CallEdgeSite = { file: ctx.path, line: node.startPosition.row + 1, col: node.startPosition.column };
+    const from = (ctx.locate(site.line, site.col) ?? ctx.module).id;
+    if (kind === 'read') {
+      for (const d of fields) if (d.id !== from) this.openFields.push({ from, to: d.id, site });
+      return true;
+    }
+    const methods = this.membersIn(ids, this.methodsByName).filter(d => !this.bodiless.has(d.id));
+    this.unresolved.push({
+      from,
+      methodName: '<member>',
+      site,
+      reason: 'dynamic',
+      evidence: 'computed property call on this',
+      binds: this.bindIds([...methods, ...fields]),
+    });
+    return true;
+  }
+
   // -- sites -----------------------------------------------------------------
 
   walk(ctx: FileCtx, node: Node): void {
     const t = node.type;
     if (t === 'member_expression' && node.childForFieldName('object')?.type === 'this') this.fieldUse(ctx, node);
+    if (t === 'this' && this.thisEscapes(node)) this.noteEscapingThis(ctx, node);
+    if (t === 'subscript_expression') {
+      const parent = node.parent;
+      const callee = parent?.type === 'call_expression' && parent.childForFieldName('function') === node;
+      if (!callee) this.dynamicThis(ctx, node, 'read');
+    }
     if (t === 'call_expression' || t === 'new_expression') {
       this.site(ctx, node);
       if (t === 'call_expression') {
@@ -1713,6 +1849,31 @@ class Graph {
     }
   }
 
+  /**
+   * Jest `roots` / `testMatch` from the package.json `jest` key. The default
+   * patterns are already tool-file rows; this covers a project that sets its own.
+   */
+  private jestPatternEntries(root: string, jest: Record<string, unknown>): void {
+    const rawMatch = jest.testMatch;
+    const patterns = (Array.isArray(rawMatch) ? rawMatch : typeof rawMatch === 'string' ? [rawMatch] : [])
+      .filter((p): p is string => typeof p === 'string' && p !== '');
+    if (patterns.length === 0) return;
+    const regs = patterns.map(jestGlob);
+    const rawRoots = jest.roots;
+    const roots = (Array.isArray(rawRoots) ? rawRoots : typeof rawRoots === 'string' ? [rawRoots] : ['<rootDir>'])
+      .filter((r): r is string => typeof r === 'string')
+      .map(r => r.replace(/<rootDir>\/?/g, '').replace(/^\.\//, '').replace(/\/$/, ''));
+    const prefix = normalizePath(root);
+    for (const ctx of this.sortedFiles()) {
+      if (prefix !== '' && !ctx.path.startsWith(prefix + '/')) continue;
+      const rel = prefix === '' ? ctx.path : ctx.path.slice(prefix.length + 1);
+      if (rel.split('/').includes('node_modules')) continue;
+      const under = roots.some(r => r === '' || rel === r || rel.startsWith(r + '/'));
+      if (!under || !regs.some(re => re.test(rel))) continue;
+      this.toolFile(ctx, 'test', 'jest', `Jest testMatch (${rel})`);
+    }
+  }
+
   /** The module and what it exports: the tool runs the file and uses its exports. */
   private toolFile(ctx: FileCtx, kind: EntryKind, tool: string, evidence: string): void {
     this.entry(ctx.module, kind, 'conventional', ctx.path, 1, evidence, { framework: tool });
@@ -1967,6 +2128,8 @@ class Graph {
         if (names.some(n => Object.prototype.hasOwnProperty.call(deps, n))) return true;
         if (names.includes('jest')) {
           if (Object.prototype.hasOwnProperty.call(deps, 'jest-expo')) return true;
+          // A `jest` key in package.json is Jest configured, even with no direct dependency.
+          if (m.jest !== null && typeof m.jest === 'object') return true;
           const jestEcosystem = Object.keys(deps).some(
             k => k === 'jest' || k === 'jest-expo' || k.startsWith('@jest/'),
           );
@@ -1975,6 +2138,9 @@ class Graph {
         return false;
       };
       this.toolFileEntries(pkg.root, has);
+      if (has(['jest']) && m.jest !== null && typeof m.jest === 'object') {
+        this.jestPatternEntries(pkg.root, m.jest as Record<string, unknown>);
+      }
       if (this.tables.expo && has(this.tables.expo.dependencies)) {
         this.expoFileRoutes(pkg.root);
         this.expoPlugins(pkg, where);
@@ -2101,6 +2267,47 @@ class Graph {
     if (fn.type === 'member_expression') {
       this.callMember(ctx, fn, site, edge, unresolved);
       return;
+    }
+    if (fn.type === 'subscript_expression') {
+      this.callComputed(ctx, fn, from, site, unresolved);
+      return;
+    }
+    unresolved('<expr>', 'dynamic', `callee is a ${fn.type}`);
+  }
+
+  /**
+   * `obj[name]()`, `(ns as any)[key]()`, `(this as any)[n]()`. A module
+   * namespace reaches only that module's exported functions. `this` reaches
+   * only the class's members. An unknown receiver stays a computed callee,
+   * which can name any declaration.
+   */
+  private callComputed(
+    ctx: FileCtx,
+    fn: Node,
+    from: string,
+    site: CallEdgeSite,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+  ): void {
+    const object = fn.childForFieldName('object');
+    const recv = object ? this.unwrapExpr(object) : null;
+    if (recv?.type === 'this') {
+      if (!this.dynamicThis(ctx, fn, 'call')) unresolved('<member>', 'dynamic', 'computed property call on this outside a class');
+      return;
+    }
+    if (recv?.type === 'identifier' && !this.localBinding(recv, recv.text)) {
+      const target = this.resolveLocal(ctx, recv.text);
+      if (target.kind === 'namespace') {
+        const fns = this.exportedDecls(target.ctx).filter(d => (d.kind === 'function' || d.kind === 'method') && !this.bodiless.has(d.id));
+        this.unresolved.push({
+          from,
+          methodName: '<member>',
+          site,
+          reason: 'dynamic',
+          evidence: 'computed property call on a module namespace',
+          binds: this.bindIds(fns),
+        });
+        return;
+      }
     }
     unresolved('<expr>', 'dynamic', `callee is a ${fn.type}`);
   }
@@ -2441,6 +2648,7 @@ export async function buildTsCallGraph(files: readonly TsSourceFile[], options: 
     references: dedupe([...graph.references].sort((a, b) => bySite(a, b) || cmp(a.to, b.to)), r => `${r.from}>${r.to}@${r.site.file}:${r.site.line}:${r.site.col}`),
     heritage: [...graph.heritage],
     fieldUses: dedupe([...graph.fieldUses].sort((a, b) => bySite(a, b) || cmp(a.to, b.to)), r => `${r.from}>${r.to}@${r.site.file}:${r.site.line}:${r.site.col}`),
+    openFields: dedupe([...graph.openFields].sort((a, b) => bySite(a, b) || cmp(a.to, b.to)), r => `${r.from}>${r.to}@${r.site.file}:${r.site.line}:${r.site.col}`),
     imports: graph.importEdges(),
     loads: dedupe([...graph.loadEdges].sort((a, b) => bySite(a, b) || cmp(a.to, b.to)), l => `${l.from}>${l.to}`),
     typeOnly: [...graph.typeOnly].sort(),
@@ -2455,6 +2663,25 @@ export async function buildTsCallGraph(files: readonly TsSourceFile[], options: 
 
 function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** A Jest glob (`**`, `*`, `?`) against a path relative to the package root. `<rootDir>/` is the root. */
+function jestGlob(pattern: string): RegExp {
+  const rel = pattern.replace(/<rootDir>\/?/g, '').replace(/^\.\//, '');
+  let out = '';
+  for (let i = 0; i < rel.length; i++) {
+    const c = rel[i];
+    if (c === '*') {
+      if (rel[i + 1] === '*') {
+        out += '.*';
+        i++;
+        if (rel[i + 1] === '/') i++;
+      } else out += '[^/]*';
+    } else if (c === '?') out += '[^/]';
+    else if ('.+^${}()|[]\\'.includes(c)) out += `\\${c}`;
+    else out += c;
+  }
+  return new RegExp(`^(?:${out})$`);
 }
 
 function dedupe<T>(items: T[], key: (t: T) => string): T[] {

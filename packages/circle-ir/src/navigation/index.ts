@@ -36,6 +36,7 @@ export {
   type ClassHeritage,
   type ClassExtendsTarget,
   type FieldUseEdge,
+  type OpenField,
   type ImportEdge,
   type LoadEdge,
   COMPUTED_MODULE_LOAD,

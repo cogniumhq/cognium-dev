@@ -78,8 +78,9 @@ function detectLanguage(tree: Tree): 'javascript' | 'java' | 'python' | 'rust' {
 export interface TypeExtractionOptions {
   /**
    * Emit `record_declaration` types, set `enclosing_type` and
-   * `type_parameters`, emit an enum's methods and fields, and type a varargs
-   * parameter. Every one is additive to what the default path emits.
+   * `type_parameters`, and type a varargs parameter. Every one is additive to
+   * what the default path emits. (An enum's methods and fields are emitted
+   * on the default path since #1308.)
    */
   navigationTypes?: boolean;
 }
@@ -336,25 +337,6 @@ function extractJavaTypes(
 
   if (!options?.navigationTypes) return types;
 
-  // An enum's members, which the default path misses: after the constants,
-  // methods, constructors and fields sit inside `enum_body_declarations`, one
-  // level below the `enum_body` that `extractMethods` walks. A static factory
-  // such as `Kind.fromInt(…)` is then declared nowhere, and every call to it
-  // is unanswerable.
-  for (const enumDecl of enums) {
-    const info = types.find(
-      t => t.kind === 'enum' && t.start_line === enumDecl.startPosition.row + 1 && t.name === getIdentifier(enumDecl, 'name'),
-    );
-    const body = enumDecl.childForFieldName('body');
-    if (!info || !body) continue;
-    for (let i = 0; i < body.childCount; i++) {
-      const decls = body.child(i);
-      if (decls?.type !== 'enum_body_declarations') continue;
-      info.methods.push(...extractMethods(decls));
-      info.fields.push(...extractFields(decls));
-    }
-  }
-
   // A varargs parameter, which the default path reports with no type and a
   // placeholder name: `spread_parameter` carries neither a `type` nor a
   // `name` field. Overload selection needs both the element type and the
@@ -595,8 +577,18 @@ function extractJavaScriptTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
     }
   }
 
-  // Extract arrow functions assigned to const/let
+  // Extract arrow functions assigned to const/let, then the functions a
+  // module exports under a key rather than a declared name.
   const arrowFuncs = extractNamedArrowFunctions(tree, cache);
+  const declared = new Set([
+    ...(types.find(t => t.name === '<module>')?.methods ?? []).map(m => m.name),
+    ...arrowFuncs.map(m => m.name),
+  ]);
+  for (const m of extractModuleExportFunctions(tree.rootNode)) {
+    if (declared.has(m.name)) continue;
+    declared.add(m.name);
+    arrowFuncs.push(m);
+  }
   if (arrowFuncs.length > 0) {
     // Add to existing module or create one
     const moduleType = types.find(t => t.name === '<module>');
@@ -1448,50 +1440,140 @@ function extractNamedArrowFunctions(tree: Tree, cache?: NodeCache): MethodInfo[]
       const nameNode = declarator.childForFieldName('name');
       const valueNode = declarator.childForFieldName('value');
 
-      if (nameNode && nameNode.type === 'identifier' &&
-          valueNode && valueNode.type === 'arrow_function') {
-        const name = getNodeText(nameNode);
-
-        // Extract parameters from arrow function
-        const params = valueNode.childForFieldName('parameters');
-        const parameters = params ? extractJSParameters(params) : [];
-
-        // Check for single parameter without parentheses
-        if (!params) {
-          const paramNode = valueNode.childForFieldName('parameter');
-          if (paramNode && paramNode.type === 'identifier') {
-            parameters.push({
-              name: getNodeText(paramNode),
-              type: null,
-              annotations: [],
-              line: paramNode.startPosition.row + 1,
-            });
-          }
-        }
-
-        const modifiers: string[] = [];
-        for (let i = 0; i < valueNode.childCount; i++) {
-          const child = valueNode.child(i);
-          if (child && child.type === 'async') {
-            modifiers.push('async');
-            break;
-          }
-        }
-
-        functions.push({
-          name,
-          return_type: null,
-          parameters,
-          annotations: [],
-          modifiers,
-          start_line: declarator.startPosition.row + 1,
-          end_line: declarator.endPosition.row + 1,
-        });
+      if (nameNode && nameNode.type === 'identifier' && valueNode && isJSFunctionValue(valueNode)) {
+        functions.push(jsFunctionValueInfo(getNodeText(nameNode), valueNode, declarator));
       }
     }
   }
 
   return functions;
+}
+
+/** An arrow function or a function expression. */
+function isJSFunctionValue(node: Node): boolean {
+  return node.type === 'arrow_function' || node.type === 'function_expression' || node.type === 'function';
+}
+
+/**
+ * A `<module>` method for the function value `fn` bound under `name`,
+ * spanning `range` (the declarator, assignment or property that binds it).
+ */
+function jsFunctionValueInfo(name: string, fn: Node, range: Node): MethodInfo {
+  const params = fn.childForFieldName('parameters');
+  const parameters = params ? extractJSParameters(params) : [];
+  // A single arrow parameter without parentheses: `x => …`.
+  if (!params) {
+    const paramNode = fn.childForFieldName('parameter');
+    if (paramNode && paramNode.type === 'identifier') {
+      parameters.push({
+        name: getNodeText(paramNode),
+        type: null,
+        annotations: [],
+        line: paramNode.startPosition.row + 1,
+      });
+    }
+  }
+
+  const modifiers: string[] = [];
+  for (let i = 0; i < fn.childCount; i++) {
+    const child = fn.child(i);
+    if (child && child.type === 'async') {
+      modifiers.push('async');
+      break;
+    }
+  }
+
+  return {
+    name,
+    return_type: null,
+    parameters,
+    annotations: [],
+    modifiers,
+    start_line: range.startPosition.row + 1,
+    end_line: range.endPosition.row + 1,
+  };
+}
+
+/** `exports` or `module.exports`. */
+function isCommonJsExportsObject(node: Node | null): boolean {
+  if (!node) return false;
+  if (node.type === 'identifier') return getNodeText(node) === 'exports';
+  if (node.type !== 'member_expression') return false;
+  const obj = node.childForFieldName('object');
+  const prop = node.childForFieldName('property');
+  return obj?.type === 'identifier' && getNodeText(obj) === 'module'
+    && !!prop && getNodeText(prop) === 'exports';
+}
+
+/** The property name of an object key node (`fn`, `'fn'`, `"fn"`), or null when computed. */
+function jsPropertyKeyName(key: Node | null): string | null {
+  if (!key) return null;
+  if (key.type === 'property_identifier' || key.type === 'identifier') return getNodeText(key);
+  if (key.type === 'string') {
+    const m = /^(['"])([A-Za-z_$][\w$]*)\1$/.exec(getNodeText(key));
+    return m ? m[2] : null;
+  }
+  return null;
+}
+
+/**
+ * Functions a module exports without declaring them under that name, as
+ * `<module>` methods named by the exported key, so a call from another file
+ * can be resolved to them:
+ *   - CommonJS `exports.fn = …` and `module.exports.fn = …`;
+ *   - the function-valued properties and methods of `module.exports = { … }`
+ *     and of `export default { … }`;
+ *   - `module.exports = function …` / `module.exports = (…) => …` and an
+ *     anonymous `export default function …` / `export default (…) => …`,
+ *     named by the function's own name when it has one, else `default`.
+ * Only top-level statements count.
+ */
+function extractModuleExportFunctions(root: Node): MethodInfo[] {
+  const out: MethodInfo[] = [];
+  const fromObject = (obj: Node): void => {
+    for (let i = 0; i < obj.namedChildCount; i++) {
+      const member = obj.namedChild(i);
+      if (!member) continue;
+      if (member.type === 'pair') {
+        const name = jsPropertyKeyName(member.childForFieldName('key'));
+        const value = member.childForFieldName('value');
+        if (name && value && isJSFunctionValue(value)) out.push(jsFunctionValueInfo(name, value, member));
+      } else if (member.type === 'method_definition') {
+        const name = jsPropertyKeyName(member.childForFieldName('name'));
+        if (name) out.push(jsFunctionValueInfo(name, member, member));
+      }
+    }
+  };
+  const ownName = (fn: Node): string => {
+    const n = fn.childForFieldName('name');
+    return n ? getNodeText(n) : 'default';
+  };
+
+  for (let i = 0; i < root.namedChildCount; i++) {
+    const stmt = root.namedChild(i);
+    if (!stmt) continue;
+    if (stmt.type === 'expression_statement') {
+      const asn = stmt.namedChild(0);
+      if (asn?.type !== 'assignment_expression') continue;
+      const left = asn.childForFieldName('left');
+      const right = asn.childForFieldName('right');
+      if (!left || !right || left.type !== 'member_expression') continue;
+      if (isCommonJsExportsObject(left)) {
+        if (getNodeText(left) !== 'module.exports') continue;
+        if (isJSFunctionValue(right)) out.push(jsFunctionValueInfo(ownName(right), right, stmt));
+        else if (right.type === 'object') fromObject(right);
+      } else if (isCommonJsExportsObject(left.childForFieldName('object'))) {
+        const name = jsPropertyKeyName(left.childForFieldName('property'));
+        if (name && isJSFunctionValue(right)) out.push(jsFunctionValueInfo(name, right, stmt));
+      }
+    } else if (stmt.type === 'export_statement') {
+      const value = stmt.childForFieldName('value');
+      if (!value) continue;
+      if (isJSFunctionValue(value)) out.push(jsFunctionValueInfo(ownName(value), value, stmt));
+      else if (value.type === 'object') fromObject(value);
+    }
+  }
+  return out;
 }
 
 /**
@@ -1704,10 +1786,18 @@ function extractEnumInfo(node: Node): TypeInfo {
   // Extract interfaces
   const implementsList = extractImplementsList(node);
 
-  // Extract body
+  // Extract body. After the constants, an enum's methods, constructors and
+  // fields sit inside `enum_body_declarations`, one level below `enum_body`;
+  // without walking it a static factory such as `Kind.fromInt(…)` is
+  // declared nowhere (#1308).
   const body = node.childForFieldName('body');
   const methods = body ? extractMethods(body) : [];
   const fields = body ? extractFields(body) : [];
+  for (const decls of body?.children ?? []) {
+    if (decls?.type !== 'enum_body_declarations') continue;
+    methods.push(...extractMethods(decls));
+    fields.push(...extractFields(decls));
+  }
 
   const pkg = extractPackageFromAncestors(node);
 
@@ -1745,6 +1835,15 @@ function extractMethods(body: Node): MethodInfo[] {
     if (child.type === 'method_declaration' || child.type === 'constructor_declaration') {
       methods.push(extractMethodInfo(child, precedingComment));
       precedingComment = null; // Reset after using
+    } else if (child.type === 'compact_constructor_declaration') {
+      // A record's `Name { … }` constructor: its parameters are the record
+      // header's components, which the declaration does not repeat (#1308).
+      const info = extractMethodInfo(child, precedingComment);
+      const rec = body.parent?.type === 'record_declaration' ? body.parent : null;
+      const params = rec?.childForFieldName('parameters');
+      if (params) info.parameters = extractParameters(params);
+      methods.push(info);
+      precedingComment = null;
     } else {
       // Non-method, non-comment node - reset preceding comment
       precedingComment = null;
@@ -1758,7 +1857,7 @@ function extractMethods(body: Node): MethodInfo[] {
  * Extract method information.
  */
 function extractMethodInfo(node: Node, precedingComment: Node | null = null): MethodInfo {
-  const isConstructor = node.type === 'constructor_declaration';
+  const isConstructor = node.type === 'constructor_declaration' || node.type === 'compact_constructor_declaration';
   const name = getIdentifier(node, 'name') ?? (isConstructor ? '<init>' : 'unknown');
 
   // Extract return type
@@ -1889,7 +1988,9 @@ function extractModifiers(node: Node): string[] {
   const modifiers: string[] = [];
   const modifierKeywords = new Set([
     'public', 'private', 'protected', 'static', 'final',
-    'abstract', 'synchronized', 'native', 'transient', 'volatile'
+    'abstract', 'synchronized', 'native', 'transient', 'volatile',
+    // Java interface method with a body (`default void f() { … }`).
+    'default',
   ]);
 
   for (let i = 0; i < node.childCount; i++) {
@@ -2439,9 +2540,11 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
           for (let j = 0; j < fieldList.childCount; j++) {
             const field = fieldList.child(j);
             if (!field || field.type !== 'field_declaration') continue;
-            const fieldName = field.childForFieldName('name');
             const fieldType = field.childForFieldName('type');
-            if (fieldName) {
+            // `x, y int` declares two fields of one type.
+            for (let k = 0; k < field.childCount; k++) {
+              const fieldName = field.child(k);
+              if (!fieldName || fieldName.type !== 'field_identifier') continue;
               fields.push({
                 name: getNodeText(fieldName),
                 type: fieldType ? getNodeText(fieldType) : null,
@@ -2458,8 +2561,9 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
       for (const md of methodDecls) {
         const receiver = md.childForFieldName('receiver');
         if (!receiver) continue;
-        const receiverText = getNodeText(receiver);
-        if (receiverText.includes(name)) {
+        // The receiver's base type is this type: `(s *Service)`, `(Service)`,
+        // `(s *Set[T])` — not a type whose name merely contains this one.
+        if (goReceiverTypeName(receiver) === name) {
           const methodNameNode = md.childForFieldName('name');
           const params = md.childForFieldName('parameters');
           const result = md.childForFieldName('result');
@@ -2546,7 +2650,28 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
 }
 
 /**
- * Extract parameters from a Go parameter_list node.
+ * The base type a Go method receiver (`parameter_list` node) names:
+ * `(s *Service)` → `Service`, `(Service)` → `Service`, `(s *Set[T])` → `Set`.
+ */
+function goReceiverTypeName(receiver: Node): string | undefined {
+  let decl: Node | null = null;
+  for (let i = 0; i < receiver.namedChildCount; i++) {
+    const c = receiver.namedChild(i);
+    if (c?.type === 'parameter_declaration') { decl = c; break; }
+  }
+  let t: Node | null = decl?.childForFieldName('type') ?? null;
+  for (let guard = 0; t && guard < 4; guard++) {
+    if (t.type === 'type_identifier') return getNodeText(t);
+    if (t.type === 'generic_type') t = t.childForFieldName('type');
+    else if (t.type === 'pointer_type' || t.type === 'parenthesized_type') t = t.namedChild(0);
+    else return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Extract parameters from a Go parameter_list node. `a, b string` declares
+ * two parameters of one type, at positions 0 and 1.
  */
 function extractGoParameters(params: Node): ParameterInfo[] {
   const parameters: ParameterInfo[] = [];
@@ -2555,10 +2680,10 @@ function extractGoParameters(params: Node): ParameterInfo[] {
     const child = params.child(i);
     if (!child || child.type !== 'parameter_declaration') continue;
 
-    const nameNode = child.childForFieldName('name');
     const typeNode = child.childForFieldName('type');
-
-    if (nameNode) {
+    for (let j = 0; j < child.childCount; j++) {
+      const nameNode = child.child(j);
+      if (!nameNode || nameNode.type !== 'identifier' || nameNode === typeNode) continue;
       parameters.push({
         name: getNodeText(nameNode),
         type: typeNode ? getNodeText(typeNode) : null,
