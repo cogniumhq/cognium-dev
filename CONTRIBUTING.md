@@ -9,7 +9,7 @@ and commits to.
 - **Deterministic core.** `circle-ir` is Pillar I of the Cognium
   architecture — pure static analysis, zero LLM dependencies. No LLM /
   AI-named flags, options, comments, or identifiers may land in
-  `circle-ir` or the `cognium-dev` CLI. See
+  `circle-ir` or the `cognium` CLI. See
   [`packages/circle-ir/CLAUDE.md`](packages/circle-ir/CLAUDE.md) and
   [`packages/cli/CLAUDE.md`](packages/cli/CLAUDE.md) for the exact
   boundary. If a knob is genuinely needed for a downstream LLM
@@ -108,9 +108,14 @@ before submitting.
 
 ## Running the CLI locally
 
+The CLI is `cognium`, built in
+[cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp). In this
+workspace `npm ci` installs it as the forwarder's dependency, and it loads
+`circle-ir` from `packages/circle-ir`, so after `npm run build:all` it runs
+your local engine:
+
 ```bash
-cd packages/cli
-bun run dev scan ../../packages/circle-ir/tests/fixtures/java/simple
+npx cognium scan ../path/to/a/project
 ```
 
 ## Release process

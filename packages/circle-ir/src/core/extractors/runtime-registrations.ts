@@ -1,5 +1,5 @@
 /**
- * Runtime-registration extractor (issue #15 — Phases 1, 2, 3).
+ * Runtime-registration extractor (issue #15 — Phases 1, 2, 3; Java servlets in phase 4).
  *
  * Recognises framework registration patterns where a handler is wired into a
  * dispatch table at module-load time. Static call extraction sees the
@@ -32,6 +32,14 @@
  *     rocket, tokio, serde) are tagged accordingly.
  *   - `inventory::submit! { … }` and `#[linkme::distributed_slice]` emit
  *     `trait_impl` registrations with framework `'inventory'` / `'linkme'`.
+ *
+ * Phase 4 — Java `@WebServlet` (javax and jakarta):
+ *   - A class annotated with `javax.servlet.annotation.WebServlet` or
+ *     `jakarta.servlet.annotation.WebServlet` emits one `http_route` per
+ *     declared HTTP handler (`doGet`, `doPost`, …) and URL pattern.
+ *   - `list_entry_points` and `attack_surface_summary` count
+ *     `runtime_registrations`. Without this phase every annotated servlet
+ *     is reported as zero entry points.
  *
  * Out of scope:
  *   - Subapp mounting (`app.use('/api', subApp)`) handler resolution.
@@ -75,7 +83,8 @@ const FRAMEWORK_MODULE_PATTERNS = [
  *
  * Phase 1 covers JavaScript/TypeScript. Phase 2 adds Python decorators.
  * Phase 3 adds Rust trait dispatch (`impl Trait for Type`, `inventory::submit!`,
- * `#[linkme::distributed_slice]`). Returns `[]` for any other language.
+ * `#[linkme::distributed_slice]`). Phase 4 adds Java `@WebServlet` handlers.
+ * Returns `[]` for any other language.
  */
 export function extractRuntimeRegistrations(
   tree: Tree,
@@ -91,6 +100,9 @@ export function extractRuntimeRegistrations(
   }
   if (language === 'rust') {
     return extractRustRuntimeRegistrations(tree, cache);
+  }
+  if (language === 'java') {
+    return extractJavaRuntimeRegistrations(tree, cache, imports);
   }
   return [];
 }
@@ -926,4 +938,175 @@ function parseDistributedSliceAttribute(attrItem: Node): RuntimeRegistration | n
       column: handlerNode.startPosition.column,
     },
   };
+}
+
+/**
+ * Servlet HTTP methods the container dispatches to. Lifecycle methods
+ * (`init`, `destroy`) are not request handlers.
+ */
+const JAVA_SERVLET_VERBS: Readonly<Record<string, string>> = {
+  doGet: 'get',
+  doPost: 'post',
+  doPut: 'put',
+  doDelete: 'delete',
+  doHead: 'head',
+  doOptions: 'options',
+  doTrace: 'trace',
+  service: 'service',
+};
+
+const JAVA_SERVLET_ANNOTATION_PACKAGES = new Set([
+  'javax.servlet.annotation',
+  'jakarta.servlet.annotation',
+]);
+
+/**
+ * `@WebServlet` classes (javax and jakarta). One registration per declared
+ * HTTP handler and URL pattern. A class with no such annotation contributes
+ * nothing, including one that merely extends `HttpServlet`.
+ */
+function extractJavaRuntimeRegistrations(
+  tree: Tree,
+  cache: NodeCache | undefined,
+  imports: ImportInfo[] | undefined,
+): RuntimeRegistration[] {
+  const out: RuntimeRegistration[] = [];
+  for (const cls of getNodesFromCache(tree.rootNode, 'class_declaration', cache)) {
+    const annotation = javaWebServletAnnotation(cls, imports);
+    if (!annotation) continue;
+    const className = cls.childForFieldName('name');
+    const receiver = className ? getNodeText(className) : '';
+    const paths = javaServletPaths(annotation);
+    const body = cls.childForFieldName('body');
+    if (!body) continue;
+    for (let i = 0; i < body.namedChildCount; i++) {
+      const member = body.namedChild(i);
+      if (!member || member.type !== 'method_declaration') continue;
+      if (!member.childForFieldName('body')) continue;
+      if (javaMethodIsPrivate(member)) continue;
+      const nameNode = member.childForFieldName('name');
+      const methodName = nameNode ? getNodeText(nameNode) : '';
+      const verb = JAVA_SERVLET_VERBS[methodName];
+      if (!verb) continue;
+      const routes = paths.length > 0 ? paths : [undefined];
+      for (const path of routes) {
+        const reg: RuntimeRegistration = {
+          kind: 'http_route',
+          framework: 'servlet',
+          registrar: {
+            method: verb,
+            receiver,
+            line: annotation.startPosition.row + 1,
+            column: annotation.startPosition.column,
+          },
+          handler: {
+            name: methodName,
+            line: member.startPosition.row + 1,
+            column: member.startPosition.column,
+          },
+        };
+        if (path !== undefined) reg.path = path;
+        out.push(reg);
+      }
+    }
+  }
+  return out;
+}
+
+/** The class's `@WebServlet` node when the name resolves to the Servlet API. */
+function javaWebServletAnnotation(cls: Node, imports: ImportInfo[] | undefined): Node | null {
+  let modifiers: Node | null = null;
+  for (let i = 0; i < cls.namedChildCount; i++) {
+    const child = cls.namedChild(i);
+    if (child?.type === 'modifiers') {
+      modifiers = child;
+      break;
+    }
+  }
+  if (!modifiers) return null;
+  for (let i = 0; i < modifiers.namedChildCount; i++) {
+    const ann = modifiers.namedChild(i);
+    if (!ann || (ann.type !== 'annotation' && ann.type !== 'marker_annotation')) continue;
+    const nameNode = ann.childForFieldName('name');
+    if (!nameNode || !javaNameIsWebServlet(nameNode, imports)) continue;
+    return ann;
+  }
+  return null;
+}
+
+function javaNameIsWebServlet(nameNode: Node, imports: ImportInfo[] | undefined): boolean {
+  const written = getNodeText(nameNode);
+  const dot = written.lastIndexOf('.');
+  const simple = dot >= 0 ? written.slice(dot + 1) : written;
+  if (simple !== 'WebServlet') return false;
+  if (dot >= 0) return JAVA_SERVLET_ANNOTATION_PACKAGES.has(written.slice(0, dot));
+  if (!imports) return false;
+  for (const imp of imports) {
+    if (imp.is_wildcard || imp.imported_name !== 'WebServlet') continue;
+    return imp.from_package !== null && JAVA_SERVLET_ANNOTATION_PACKAGES.has(imp.from_package);
+  }
+  for (const imp of imports) {
+    if (!imp.is_wildcard || imp.from_package === null) continue;
+    if (JAVA_SERVLET_ANNOTATION_PACKAGES.has(imp.from_package)) return true;
+  }
+  return false;
+}
+
+/** URL patterns from `value`, a positional string, or `urlPatterns`. */
+function javaServletPaths(annotation: Node): string[] {
+  const args = annotation.childForFieldName('arguments');
+  if (!args) return [];
+  const byKey = new Map<string, string[]>();
+  const positional: string[] = [];
+  for (let i = 0; i < args.namedChildCount; i++) {
+    const arg = args.namedChild(i);
+    if (!arg) continue;
+    if (arg.type === 'element_value_pair') {
+      const key = arg.childForFieldName('key');
+      if (!key) continue;
+      byKey.set(getNodeText(key), javaStringLiterals(arg.childForFieldName('value')));
+    } else {
+      positional.push(...javaStringLiterals(arg));
+    }
+  }
+  const value = byKey.get('value');
+  if (value && value.length > 0) return value;
+  if (positional.length > 0) return positional;
+  return byKey.get('urlPatterns') ?? [];
+}
+
+function javaStringLiterals(node: Node | null | undefined): string[] {
+  if (!node) return [];
+  if (node.type === 'string_literal') {
+    const parts: string[] = [];
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const child = node.namedChild(i);
+      if (!child || child.type === 'string_interpolation') return [];
+      parts.push(child.text);
+    }
+    if (parts.length > 0) return [parts.join('')];
+    const raw = node.text;
+    if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) return [raw.slice(1, -1)];
+    return [];
+  }
+  if (node.type === 'element_value_array_initializer') {
+    const out: string[] = [];
+    for (let i = 0; i < node.namedChildCount; i++) {
+      out.push(...javaStringLiterals(node.namedChild(i)));
+    }
+    return out;
+  }
+  if (node.namedChildCount === 1) return javaStringLiterals(node.namedChild(0));
+  return [];
+}
+
+function javaMethodIsPrivate(method: Node): boolean {
+  for (let i = 0; i < method.namedChildCount; i++) {
+    const child = method.namedChild(i);
+    if (child?.type !== 'modifiers') continue;
+    for (let j = 0; j < child.childCount; j++) {
+      if (child.child(j)?.type === 'private') return true;
+    }
+  }
+  return false;
 }

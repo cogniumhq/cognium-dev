@@ -30,8 +30,19 @@ import { javaCallArgument, javaCanonicalBaseLacksSeparator } from '../java-canon
 import { findGoStringsReplacerSanitizers } from '../go-strings-replacer.js';
 import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js';
 import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js';
+import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
+import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
+import { findH3EventHandlerSources } from '../js-h3-sources.js';
+import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
+import {
+  findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
+} from '../js-stored-content.js';
+import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
+import { isJavaNonTextParamType } from '../java-param-types.js';
+import { findPythonWebParamSources } from '../python-web-params.js';
+import { findDjangoRegexLookups } from '../python-django-regex.js';
 
 // ---------------------------------------------------------------------------
 // Pattern tables (moved from analyzer.ts)
@@ -71,6 +82,8 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\blocation\.search\b/, type: 'http_param' as const },
   { pattern: /\blocation\.hash\b/, type: 'http_param' as const },
   { pattern: /\blocation\.href\b/, type: 'http_path' as const },
+  // `location.toString()` returns the same string as `location.href`.
+  { pattern: /\blocation\s*\.\s*toString\s*\(\s*\)/, type: 'http_path' as const },
   { pattern: /\bdocument\.getElementById\b/, type: 'dom_input' as const },
   { pattern: /\bdocument\.querySelector\b/, type: 'dom_input' as const },
   // Remaining DOM element-accessor siblings — a `.value` read off any of these
@@ -92,6 +105,16 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\bdocument\.URL\b/, type: 'http_path' as const },
   { pattern: /\bdocument\.documentURI\b/, type: 'http_path' as const },
   { pattern: /\blocation\.pathname\b/, type: 'http_path' as const },
+  // Vue Router: the current route's query string, hash, path parameters and
+  // path, read as `this.$route.query` / `$route.params` (Options API and
+  // templates) or `useRoute().query` (Composition API; a `route = useRoute()`
+  // binding is followed in vue-route-sources.ts). `path` / `fullPath` reach
+  // HTML sinks only (`gateVueRoutePathFlows`); `name` and `meta` are the
+  // app's own route records.
+  { pattern: /\$route\s*\.\s*(?:query|hash)\b/, type: 'http_param' as const },
+  { pattern: /\$route\s*\.\s*(?:params|path|fullPath)\b/, type: 'http_path' as const },
+  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*(?:query|hash)\b/, type: 'http_param' as const },
+  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*(?:params|path|fullPath)\b/, type: 'http_path' as const },
   // DOM propagation globals - deprecated/obscure but still exploitable as taint conduits.
   // Writing attacker-controlled data here and reading it back preserves taint (DOMPropagation pattern).
   { pattern: /\bwindow\.status\b/, type: 'dom_input' as const },
@@ -133,6 +156,10 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\broute\.snapshot\.queryParams\b/, type: 'http_param' as const },
   { pattern: /\broute\.paramMap\b/, type: 'http_path' as const },
   { pattern: /\broute\.queryParamMap\b/, type: 'http_param' as const },
+  // Angular snapshot maps: `route.snapshot.queryParamMap.get('q')`,
+  // `route.snapshot.paramMap.get('id')`, `route.snapshot.fragment`.
+  { pattern: /\broute\.snapshot\.(?:queryParamMap|fragment)\b/, type: 'http_param' as const },
+  { pattern: /\broute\.snapshot\.paramMap\b/, type: 'http_path' as const },
 ];
 
 const PYTHON_TAINTED_PATTERNS = [
@@ -218,6 +245,12 @@ export interface LanguageSourcesResult {
    * for InterproceduralPass only — not the full jsTaintedVars map (#1381).
    */
   jsSubscribeInterproceduralVars: Set<string>;
+  /**
+   * JS/TS: names bound to a database read or a remote API response, and the
+   * locals derived from them (name → line). SinkFilterPass keeps an XSS sink
+   * whose line reads one; it does not join `jsTaintedVars`.
+   */
+  jsStoredContentVars?: Map<string, number>;
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +260,9 @@ export interface LanguageSourcesResult {
 export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> {
   readonly name = 'language-sources';
   readonly category = 'security' as const;
+
+  /** `jsStoredContent`: the file's syntax-tree index for the JS/TS database-read and remote-response sources. */
+  constructor(private readonly jsStoredContent?: JsStoredContentIndex) {}
 
   run(ctx: PassContext): LanguageSourcesResult {
     const { graph, code, language } = ctx;
@@ -266,7 +302,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     additionalSources.push(...findJavaHeapFieldDerivedSources(code, language));
 
     // -- JavaScript/TypeScript: assignment sources and DOM XSS sinks ---------
-    additionalSources.push(...findJavaScriptAssignmentSources(code, language));
+    additionalSources.push(...findJavaScriptAssignmentSources(code, language, types, this.jsStoredContent));
 
     // -- C#: explicit ASP.NET request sources --------------------------------
     additionalSources.push(...findCSharpRequestSources(code, language));
@@ -312,6 +348,23 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 
     // -- Python: assignment sources, trust-boundary sinks, return-XSS sinks --
     additionalSources.push(...findPythonAssignmentSources(code, language));
+    // -- Python: FastAPI route / webargs parameters bound from the request --
+    if (language === 'python') additionalSources.push(...findPythonWebParamSources(code, types));
+
+    // -- Python: Django `__regex` / `__iregex` lookups with a pattern from the request --
+    if (language === 'python') {
+      for (const r of findDjangoRegexLookups(code)) {
+        if (additionalSinks.some(s => s.line === r.sinkLine && s.type === 'redos')) continue;
+        additionalSinks.push({
+          type: 'redos',
+          cwe: 'CWE-1333',
+          line: r.sinkLine,
+          location: `Django regex lookup ${r.lookup} at line ${r.sinkLine}`,
+          confidence: 0.9,
+          method: r.method,
+        });
+      }
+    }
 
     const pyTaintedVars = language === 'python' ? buildPythonTaintedVars(code) : new Map<string, number>();
     const pySanitizedVars = language === 'python' ? buildPythonSanitizedVars(code, pyTaintedVars) : new Set<string>();
@@ -367,6 +420,36 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     }
 
     const jsTaintedVars = buildJavaScriptTaintedVars(code, language);
+    const storedSeeds = new Map<string, number>();
+    for (const s of additionalSources) {
+      if (s.variable && (s.type === 'db_input' || s.type === 'network_input') && isJsStoredContentSource(s)) {
+        if (!storedSeeds.has(s.variable)) storedSeeds.set(s.variable, s.line);
+      }
+    }
+    const jsStoredContentVars = storedSeeds.size > 0
+      ? buildJavaScriptTaintedVars(code, language, storedSeeds)
+      : undefined;
+
+    // -- JS/TS: a NestJS controller handler's returned string is the response
+    // body (text/html); a `@Redirect()` handler's returned `url` is followed.
+    // TaintPropagationPass links each synthesised sink to its source. The
+    // carriers join the forward-taint map so the XSS line filter keeps them.
+    if (language === 'javascript' || language === 'typescript') {
+      const tm = ctx.getResult<TaintMatcherResult>('taint-matcher');
+      for (const r of findJsNestReturnSinks(code, language, types, [...tm.sources, ...additionalSources])) {
+        additionalSinks.push({
+          type: r.type,
+          cwe: r.type === 'xss' ? 'CWE-79' : 'CWE-601',
+          line: r.sinkLine,
+          location: r.type === 'xss'
+            ? `NestJS handler returns a string with request input at line ${r.sinkLine}`
+            : `NestJS @Redirect handler returns a url with request input at line ${r.sinkLine}`,
+          confidence: 0.9,
+        });
+        for (const c of r.carriers) if (!jsTaintedVars.has(c)) jsTaintedVars.set(c, r.sourceLine);
+      }
+    }
+
     const jsSubscribeInterproceduralVars = javascriptSubscribeInterproceduralTaintVars(
       code,
       language,
@@ -875,6 +958,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       pySanitizedVars,
       jsTaintedVars,
       jsSubscribeInterproceduralVars,
+      ...(jsStoredContentVars ? { jsStoredContentVars } : {}),
     };
   }
 }
@@ -1492,7 +1576,7 @@ function findSetterChainSources(
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
 
-  const javaHttpPattern = /\b(?:req|request|httpRequest|servletRequest|httpServletRequest)\.(?:getParameter|getParameterValues|getParameterMap|getHeader|getHeaders|getCookies|getQueryString|getPathInfo|getRequestURI|getRequestURL|getInputStream|getReader)\b/;
+  const javaHttpPattern = /\b(?:req|request|r|httpRequest|servletRequest|httpServletRequest)\.(?:getParameter|getParameterValues|getParameterMap|getHeader|getHeaders|getCookies|getQueryString|getPathInfo|getRequestURI|getRequestURL|getInputStream|getReader)\b/;
   const setterArgFromHttp = (arg: string): boolean => {
     const trimmed = arg.trim();
     if (javaHttpPattern.test(trimmed)) return true;
@@ -1503,7 +1587,7 @@ function findSetterChainSources(
     // after `String s = req.getParameter(...)`; the setter-chain emitter only
     // matched literal HTTP call expressions in the argument position.
     return new RegExp(
-      `\\b(?:[\\w.<>,\\s]+\\s+)?${v}\\s*=\\s*[^;\\n]*\\b(?:req|request|httpRequest|servletRequest|httpServletRequest)\\.(?:getParameter|getParameterValues|getHeader|getCookies|getQueryString|getInputStream|getReader)\\s*\\(`,
+      `\\b(?:[\\w.<>,\\s]+\\s+)?${v}\\s*=\\s*[^;\\n]*\\b(?:req|request|r|httpRequest|servletRequest|httpServletRequest)\\.(?:getParameter|getParameterValues|getHeader|getCookies|getQueryString|getInputStream|getReader)\\s*\\(`,
     ).test(sourceCode);
   };
 
@@ -1514,6 +1598,7 @@ function findSetterChainSources(
     // Build setter/getter pairs by inspecting per-method bodies.
     const pairs = new Map<string, { setter?: string; getter?: string }>();
     const setterRe = /this\.([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;?/;
+    const staticSetterRe = /^([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;?\s*$/;
     const getterRe = /return\s+(?:this\.)?([A-Za-z_]\w*)\s*;?/;
 
     for (const m of type.methods) {
@@ -1547,6 +1632,20 @@ function findSetterChainSources(
           continue;
         }
       }
+      // Static setter (`last = v` in `static void remember(String v)`).
+      if (
+        m.modifiers.includes('static') &&
+        m.parameters.length === 1 &&
+        staticSetterRe.test(inner.trim())
+      ) {
+        const stm = staticSetterRe.exec(inner.trim());
+        if (stm && stm[2] === m.parameters[0].name) {
+          const entry = pairs.get(stm[1]) ?? {};
+          entry.setter = m.name;
+          pairs.set(stm[1], entry);
+          continue;
+        }
+      }
       // Getter?
       const gm = inner.match(getterRe);
       if (gm && m.parameters.length === 0) {
@@ -1566,14 +1665,17 @@ function findSetterChainSources(
       const setterCallRe = new RegExp(
         `\\b([A-Za-z_]\\w*)\\.${setter}\\s*\\(\\s*([^)]+?)\\s*\\)\\s*;?`,
       );
+      const staticSetterCallRe = new RegExp(
+        `\\b${setter}\\s*\\(\\s*([^)]+?)\\s*\\)\\s*;?`,
+      );
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i] ?? '';
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('//')) continue;
         const cm = trimmed.match(setterCallRe);
-        if (!cm) continue;
-        const arg = cm[2];
-        if (!setterArgFromHttp(arg)) continue;
+        const scm = !cm ? trimmed.match(staticSetterCallRe) : null;
+        const arg = cm ? cm[2] : scm?.[1];
+        if (!arg || !setterArgFromHttp(arg)) continue;
         sources.push({
           type: 'http_param',
           location: `${type.name}.${setter}(tainted) → ${type.name}.${getter}() chain — #78 round 2`,
@@ -2732,7 +2834,12 @@ function destructuredRequestPatterns(sourceCode: string): Array<{ pattern: RegEx
   return out;
 }
 
-function findJavaScriptAssignmentSources(sourceCode: string, language: string): TaintSource[] {
+function findJavaScriptAssignmentSources(
+  sourceCode: string,
+  language: string,
+  types: readonly TypeInfo[] = [],
+  storedContent?: JsStoredContentIndex,
+): TaintSource[] {
   if (!['javascript', 'typescript'].includes(language)) return [];
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
@@ -2750,6 +2857,7 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string): 
     ? [...JS_TAINTED_PATTERNS, { pattern: /\bparams\s*[.[]/, type: 'http_path' as const }]
     : [...JS_TAINTED_PATTERNS];
   patterns.push(...destructuredRequestPatterns(sourceCode));
+  patterns.push(...vueRouteFieldPatterns(sourceCode));
 
   // #667: `REGISTRY[req.query.mod]` on a constant table yields a value the
   // program wrote, not request data.
@@ -2819,13 +2927,108 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string): 
   // payload for the 'message' / 'text' / 'binary' events. Scoped by
   // event-name allowlist to avoid firing on unrelated `.on('drain', cb)`
   // / `.on('close', cb)` etc. that carry non-user-input.
+  for (const s of findJsDestructuredDeclarationSources(sourceCode, patterns, types)) {
+    if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
+  }
+
   sources.push(...findJavaScriptCallbackParamSources(sourceCode));
   sources.push(...findJavaScriptSubscribeCallbackParamSources(sourceCode));
   sources.push(...findExpressDestructuredRequestSources(sourceCode));
+  for (const s of findVueRouteSources(sourceCode)) {
+    if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
+  }
   if (language === 'javascript' || language === 'typescript') {
     sources.push(...findGraphqlResolverArgSources(sourceCode));
+    sources.push(...findH3EventHandlerSources(sourceCode, language));
+    sources.push(...findJsDatabaseReadSources(storedContent, language, types));
+    sources.push(...findJsRemoteResponseSources(storedContent, language, types));
   }
 
+  return sources;
+}
+
+/**
+ * The object a destructuring declaration's right-hand side reads, without
+ * `await`, a TypeScript `as` cast, a `|| {}` / `?? {}` fallback and wrapping
+ * parentheses: `await (req.query as Q) ?? {}` → `req.query`.
+ */
+function destructuredObjectExpression(rhs: string): string {
+  let t = rhs.trim();
+  if (t.startsWith('await') && /\s/.test(t[5] ?? '')) t = t.slice(5).trim();
+  const fallback = Math.max(t.lastIndexOf('||'), t.lastIndexOf('??'));
+  if (fallback > 0 && t.slice(fallback + 2).replace(/\s/g, '') === '{}') t = t.slice(0, fallback).trim();
+  if (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim();
+  const cast = t.search(/\sas\s/);
+  if (cast > 0) t = t.slice(0, cast).trim();
+  return t;
+}
+
+/**
+ * A declaration that destructures a request input object:
+ *
+ *   const { dest } = req.query;
+ *   const { id, name: n = '' } = req.body;
+ *   let {
+ *     a,
+ *     b,
+ *   } = await req.params;
+ *
+ * Each name the object pattern binds (nested patterns, renames, defaults and
+ * a `...rest` included) holds a field of that input. The right-hand side must
+ * be the input object itself (`await`, parentheses, a TypeScript `as` cast or
+ * a `|| {}` / `?? {}` fallback around it are allowed), not a call that
+ * receives it. The source sits on the line of the bound name.
+ */
+function findJsDestructuredDeclarationSources(
+  sourceCode: string,
+  patterns: ReadonlyArray<{ pattern: RegExp; type: TaintSource['type'] }>,
+  types: readonly TypeInfo[],
+): TaintSource[] {
+  const sources: TaintSource[] = [];
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < sourceCode.length; i++) if (sourceCode[i] === '\n') lineStarts.push(i + 1);
+  const lineAt = (offset: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= offset) lo = mid; else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  for (const m of sourceCode.matchAll(/(?<![\w$.])(?:const|let|var)\s*\{/g)) {
+    const open = m.index! + m[0].length - 1;
+    const close = matchBrace(sourceCode, open);
+    if (close < 0) continue;
+    const eq = /^\s*(?::[^=;]*?)?=(?![>=])\s*/.exec(sourceCode.slice(close));
+    if (!eq) continue;
+    const rhs = (/^[^;\n]*/.exec(sourceCode.slice(close + eq[0].length))?.[0] ?? '').trim();
+    const object = destructuredObjectExpression(rhs);
+    if (!/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(object)) continue;
+    const hit = patterns.find(p => p.pattern.test(object));
+    if (!hit) continue;
+    for (const b of objectPatternBindings(sourceCode, open + 1, close - 1)) {
+      const line = lineAt(b.offset);
+      if (sources.some(s => s.line === line && s.variable === b.name)) continue;
+      // The innermost function around the declaration, so the name is matched
+      // only to sinks in that function.
+      let owner: { name: string; span: number } | undefined;
+      for (const t of types) for (const m of t.methods) {
+        if (m.start_line > line || m.end_line < line) continue;
+        const span = m.end_line - m.start_line;
+        if (!owner || span < owner.span) owner = { name: m.name, span };
+      }
+      sources.push({
+        type: hit.type,
+        location: `{ ${b.name} } = ${object}`,
+        severity: 'high',
+        line,
+        confidence: 1.0,
+        variable: b.name,
+        ...(owner ? { in_method: owner.name } : {}),
+      });
+    }
+  }
   return sources;
 }
 
@@ -3703,8 +3906,18 @@ export function computeDeadJavaBranchLines(lines: string[]): Set<number> {
   return dead;
 }
 
-export function buildPythonTaintedVars(sourceCode: string): Map<string, number> {
-  const tainted = new Map<string, number>();
+/**
+ * Python forward-taint map: variable name → line it became tainted.
+ *
+ * `seeds` are names tainted before the first line (a handler's request-bound
+ * parameters); a caller that passes them scans one function body at a time,
+ * so the names stay local to that function.
+ */
+export function buildPythonTaintedVars(
+  sourceCode: string,
+  seeds?: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const tainted = new Map<string, number>(seeds ?? []);
   const containerTainted = new Map<string, number>();
   const lines = sourceCode.split('\n');
   const deadBranchLines = computeDeadPythonBranchLines(lines);
@@ -4651,9 +4864,13 @@ function findJavaScriptDOMSinks(sourceCode: string, language: string): Array<{
   return sinks;
 }
 
-export function buildJavaScriptTaintedVars(sourceCode: string, language: string): Map<string, number> {
+export function buildJavaScriptTaintedVars(
+  sourceCode: string,
+  language: string,
+  seeds?: ReadonlyMap<string, number>,
+): Map<string, number> {
   if (!['javascript', 'typescript'].includes(language)) return new Map();
-  const tainted = new Map<string, number>();
+  const tainted = new Map<string, number>(seeds ?? []);
   const lines = sourceCode.split('\n');
   const lookupTables = constLookupTables(sourceCode, language);
 
@@ -4715,8 +4932,14 @@ export function buildJavaScriptTaintedVars(sourceCode: string, language: string)
         continue;
       }
       let rhs = line.slice(matchIndex + assignmentMatch[0].length).trim();
-      const semi = rhs.indexOf(';');
-      if (semi >= 0) rhs = rhs.slice(0, semi).trim();
+      // A template literal that opens here and closes on a later line
+      // (`const html = \`` then `<p>${row.name}</p>` lines): read it whole.
+      const continued = jsTemplateContinuation(lines, i, matchIndex + assignmentMatch[0].length);
+      if (continued !== undefined) rhs = continued.trim();
+      else {
+        const semi = rhs.indexOf(';');
+        if (semi >= 0) rhs = rhs.slice(0, semi).trim();
+      }
       if (isConstTableLookup(rhs, lookupTables)) continue; // #667
       const isDirectSource = JS_TAINTED_PATTERNS.some((p) => p.pattern.test(rhs));
       const isTaintedPropagation =
@@ -8013,18 +8236,31 @@ function findJsWrapperFunctionSanitizers(code: string): TaintSanitizer[] {
   }
   if (wrappers.size === 0) return sanitizers;
 
+  // A `<` in the replace pattern is not enough: the helper must escape the
+  // characters that matter where its result is written (`<` and `>` in element
+  // content, also `"` and `'` in an attribute value).
+  const escapes = new Map<string, JsHtmlEscape>();
+  for (const [name, kinds] of wrappers) {
+    if (kinds.has('xss')) escapes.set(name, jsHelperHtmlEscape(code, name));
+  }
+
   for (let i = 0; i < lines.length; i++) {
     for (const [name, kinds] of wrappers) {
       // Skip the declaration line itself.
       const declSelf = new RegExp(`\\b(?:function|const|let|var)\\s+${name}\\b`);
       if (declSelf.test(lines[i])) continue;
       const callRe = new RegExp(`\\b${name}\\s*\\(`);
-      if (!callRe.test(lines[i])) continue;
+      const call = callRe.exec(lines[i]);
+      if (!call) continue;
+      const escape = escapes.get(name);
+      const cleansHtml = escape === undefined || jsHelperCleansHtmlAt(escape, jsTextBeforeCall(lines, i + 1, call.index));
+      const sanitizes = cleansHtml ? [...kinds] : [...kinds].filter(k => k !== 'xss');
+      if (sanitizes.length === 0 || (sanitizes.length === 1 && sanitizes[0] === 'external_taint_escape' && !kinds.has('log_injection'))) continue;
       sanitizers.push({
         type: 'js_wrapper_function',
         method: name,
         line: i + 1,
-        sanitizes: [...kinds],
+        sanitizes,
       });
     }
   }
@@ -8643,7 +8879,8 @@ const JS_BLOCK_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'with', 'retu
 /**
  * The file text the declaration scan reads (#1416 re-review 5): comments and the contents of
  * quoted strings and template literals blanked to spaces, newlines kept, and a `\x` escape
- * outside a string (in a regex literal) blanked, so no bracket or quote in them is counted.
+ * outside a string blanked, so no bracket or quote in them is counted. The contents of a regex
+ * literal that starts where a regex may (`regexMayStart`) and ends on its line are blanked too.
  * A `'` or `"` string ends at the end of its line, and a quote left open (`/'/`) is blanked.
  */
 function jsDeclarationText(code: string): string {
@@ -8671,9 +8908,49 @@ function jsDeclarationText(code: string): string {
       const e = code.indexOf('*/', k + 2);
       blank(k, e < 0 ? c.length : e + 2);
       k = e < 0 ? c.length : e + 1;
+    } else if (ch === '/' && regexMayStart(c, k)) {
+      // a regex literal on one line: its contents are blanked, so a `/*`, `//` or quote in it
+      // (`/[/*]/`) opens nothing
+      let e = k + 1;
+      let inClass = false;
+      for (; e < c.length && c[e] !== '\n'; e++) {
+        if (c[e] === '\\' && c[e + 1] !== '\n') e++;
+        else if (c[e] === '[') inClass = true;
+        else if (c[e] === ']') inClass = false;
+        else if (c[e] === '/' && !inClass) break;
+      }
+      if (c[e] === '/') {
+        blank(k + 1, e);
+        k = e;
+      }
     }
   }
   return c.join('');
+}
+
+/** Words after which a `/` starts a regex literal, not a division (`return /re/`). */
+const JS_REGEX_PREFIX_WORDS = new Set([
+  'return', 'typeof', 'case', 'void', 'delete', 'throw', 'new', 'in', 'of', 'yield', 'await', 'else', 'do',
+]);
+
+/**
+ * Whether a `/` at `k` (not followed by `/` or `*`) can start a regex literal rather than divide:
+ * the previous non-blank character is one of `( , = : [ ! & | ? { } ; < > + - * % ~ ^` (so after
+ * `=>` too), the previous word is a whole `return`, `typeof`, `case`, `void`, `delete`, `throw`,
+ * `new`, `in`, `of`, `yield`, `await`, `else` or `do`, or there is nothing before it on its line
+ * (#1416 re-review 6). Accepted misreads, of division: after a postfix `++` / `--`, after a `}`
+ * that ends an expression, and on a continued line that starts with `/` (`total⏎  / 2 / n`).
+ * The text between the two slashes is then blanked, which could hide a declaration only in
+ * contrived code.
+ */
+function regexMayStart(c: string[], k: number): boolean {
+  let p = k - 1;
+  while (p >= 0 && (c[p] === ' ' || c[p] === '\t')) p--;
+  if (p < 0 || '(,=:[!&|?{};<>+-*%~^\n'.includes(c[p])) return true;
+  let w = p;
+  while (w >= 0 && /[a-z]/.test(c[w])) w--;
+  if (w === p || (w >= 0 && /[\w$.]/.test(c[w]))) return false;
+  return JS_REGEX_PREFIX_WORDS.has(c.slice(w + 1, p + 1).join(''));
 }
 
 /** The index of the first non-blank character at or after `k` (`text.length` if none). */
@@ -8836,9 +9113,25 @@ function jsDeclaredNames(code: string): string[] {
   return out;
 }
 
+/** `line` trimmed, without a trailing line comment or any block comment that closes on it. */
+function withoutLineComments(line: string): string {
+  let out = '';
+  for (let k = 0; k < line.length; k++) {
+    if (line.startsWith('//', k)) break;
+    if (line.startsWith('/*', k)) {
+      const e = line.indexOf('*/', k + 2);
+      if (e < 0) break;
+      out += ' ';
+      k = e + 1;
+    } else out += line[k];
+  }
+  return out.trim();
+}
+
 /**
  * The `path` bindings of a file, by a plain scan of its lines: `import path from 'path'`,
- * `import * as p from 'node:path'`, `import { join as j, posix } from 'path'`,
+ * `import * as p from 'node:path'`, `import { join as j, posix } from 'path'` (on one line or
+ * over several),
  * `const path = require('path')`, `const { join, resolve: r } = require('node:path')`.
  * A name the file declares more than once (re-declared or shadowed in any scope, as a
  * variable, function or parameter) is dropped from all three sets (#1416 re-review 4).
@@ -8847,8 +9140,15 @@ function jsPathBindings(lines: string[]): JsPathBindings {
   const b: JsPathBindings = { modules: new Set(), builders: new Set(), constants: new Map() };
   const declared = new Map<string, number>();
   for (const n of jsDeclaredNames(lines.join('\n'))) declared.set(n, (declared.get(n) ?? 0) + 1);
-  for (const raw of lines) {
-    const line = raw.trim().replace(/;$/, '').trimEnd();
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+    // an import list over several lines (`import {` … `} from 'path';`) is read as one line
+    if (line.startsWith('import ') && line.includes('{') && !line.includes('}')) {
+      // a line or block comment in the list is dropped, so it hides no name after it
+      line = withoutLineComments(line);
+      while (i + 1 < lines.length && !line.includes('}')) line += ' ' + withoutLineComments(lines[++i]);
+    }
+    line = line.replace(/;$/, '').trimEnd();
     if (line.startsWith('import ')) {
       const from = line.lastIndexOf(' from ');
       if (from < 0) continue;
@@ -15660,8 +15960,6 @@ export function findJsTemplateInjectionSstiFindings(
 
 const SPRING_MAPPING_ANN = /^(?:Get|Post|Put|Delete|Patch|Request)Mapping\b/;
 const SPRING_WEB_PARAM_ANN = /^(?:RequestParam|PathVariable|RequestHeader|CookieValue|MatrixVariable)\b/;
-const SPRING_NON_TEXT_PARAM_TYPE =
-  /^(?:int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|Character|BigDecimal|BigInteger|UUID|LocalDate|LocalDateTime|LocalTime|Instant|OffsetDateTime|ZonedDateTime|Date)$/;
 
 /**
  * Value of `produces = …` on a `@*Mapping` annotation, or null when absent.
@@ -15760,7 +16058,7 @@ export function findJavaSpringReturnXSSSinks(
       for (const p of m.parameters) {
         // Spring converts to the declared type first: a number, boolean,
         // UUID or date cannot carry markup.
-        if (SPRING_NON_TEXT_PARAM_TYPE.test((p.type ?? '').replace(/^(?:[\w]+\.)+/, ''))) continue;
+        if (isJavaNonTextParamType(p.type)) continue;
         const bound = p.annotations.some(a => SPRING_WEB_PARAM_ANN.test(a))
           || (p.annotations.some(a => /^RequestBody\b/.test(a)) && p.type === 'String');
         if (bound) seeds.set(p.name, p.line ?? m.start_line);
