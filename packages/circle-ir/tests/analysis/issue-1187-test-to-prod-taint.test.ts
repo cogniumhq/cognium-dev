@@ -82,7 +82,10 @@ test('writes', () => {
     const sources = prod!.analysis.taint.sources ?? [];
     const sinks = prod!.analysis.taint.sinks ?? [];
     const findings = generateFindings(sources, sinks, prod!.analysis.dfg, 'src/lib/export.ts', flows);
-    const pt = findings.filter(f => f.type === 'path_traversal');
+    // A named `node:fs` import is a sink, as the namespace form
+    // (`fs.writeFileSync`) already was, so the exported function's own
+    // parameter pairs with it here; no finding carries the test's input.
+    const pt = findings.filter(f => f.type === 'path_traversal' && f.source.type !== 'interprocedural_param');
     expect(pt).toHaveLength(0);
   });
 });

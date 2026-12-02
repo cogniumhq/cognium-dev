@@ -26,10 +26,16 @@ import {
   getSinkDescription,
 } from './rules.js';
 import { isNonExecutableSourceLine } from './non-executable-lines.js';
+import { isPythonWebParamSource } from './python-web-params.js';
 import { ARGV_NO_SHELL_TAG } from './js-spawn-argv.js';
+import { REACT_BLOCKS_JAVASCRIPT_URL_TAG } from './jsx-url-attribute-gate.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { walkBackwardDefs } from './dfg-walk.js';
 import { isProvablyLiteralExpression } from './literal-expression.js';
+import { ruleSinkType } from './template-injection.js';
+import { declAt } from '../path-set/path-set.js';
+import { digest128 } from '../stable-ids/hash.js';
+import type { StableIdFile } from '../stable-ids/types.js';
 
 /**
  * Generate vulnerability findings from taint analysis results.
@@ -41,6 +47,12 @@ import { isProvablyLiteralExpression } from './literal-expression.js';
  * flows introduced upstream (LLM enrichment hallucinations or
  * detector regressions). Both parameters are optional to preserve
  * backward compatibility with pre-3.165 callers.
+ *
+ * cognium-dev#1443 — each finding's id is derived from
+ * `CWE|file|declaration|rule` ({@link Finding.key}). Pass the file's
+ * `deriveStableIds` result as `stableIds` to key on the `ids@0.1` declaration
+ * (the same key `cognium-dev recheck` writes); without it the declaration is
+ * the `qualified@0.1` name read from `types`.
  */
 export function generateFindings(
   sources: TaintSource[],
@@ -52,6 +64,7 @@ export function generateFindings(
   sanitizers: TaintSanitizer[] = [],
   types: TypeInfo[] = [],
   flowsArg?: TaintFlowInfo[],
+  stableIds?: StableIdFile,
 ): Finding[] {
   const flows = flowsArg ?? [];
   const findings: Finding[] = [];
@@ -83,7 +96,6 @@ export function generateFindings(
 
   const methodRanges = buildMethodRanges(types);
   const fieldNames = buildFieldNames(types);
-  let findingId = 1;
 
   const defByIdForProximity = new Map<number, DFGDef>();
   const chainsByToDefForProximity = new Map<number, DFGChain[]>();
@@ -298,7 +310,23 @@ export function generateFindings(
         continue;
       }
 
-      if (pathResult.pathExists || isProximityVulnerability(source, sink, methodRanges, fieldNames)) {
+      const proximityHit =
+        !pathResult.pathExists &&
+        isProximityVulnerability(source, sink, methodRanges, fieldNames);
+
+      // cognium-dev#1434 / #292 — bare `interprocedural_param` sources must not
+      // become findings via the proximity window on JS/TS when the taint layer
+      // already refused to emit a flow for that pair.
+      if (
+        flowsKnown &&
+        (language === 'javascript' || language === 'typescript') &&
+        proximityHit &&
+        (source.type === 'interprocedural_param' || source.type === 'constructor_field')
+      ) {
+        continue;
+      }
+
+      if (pathResult.pathExists || proximityHit) {
         // cognium-dev#387 — proximity-only pairings whose sink arguments are
         // locals with no tainted reaching defs (literals, UUID, etc.) are not
         // backed by flows and are dropped.
@@ -346,7 +374,7 @@ export function generateFindings(
         });
 
         findings.push({
-          id: `vuln${findingId++}`,
+          id: '', // assigned by assignStableIds once deduplicated
           type: sink.type,
           cwe: sink.cwe,
           severity,
@@ -428,7 +456,7 @@ export function generateFindings(
       variables: (fl.path ?? []).map(st => st.variable).filter(Boolean),
     };
     findings.push({
-      id: `vuln${findingId++}`,
+      id: '', // assigned by assignStableIds once deduplicated
       type: sink.type,
       cwe: sink.cwe,
       severity: calcSeverity({
@@ -508,6 +536,19 @@ export function generateFindings(
     }
   }
 
+  // a JSX `href` sink whose every flow is tagged as guarded by React 19's
+  // `javascript:` URL blocking: report it at low.
+  const reactGuarded = new Set<string>();
+  const reactUnguarded = new Set<string>();
+  for (const fl of flows) {
+    const key = `${fl.sink_line}:${fl.sink_type}`;
+    (fl.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG) ? reactGuarded : reactUnguarded).add(key);
+  }
+  for (const f of deduped) {
+    const key = `${f.sink.line}:${f.type}`;
+    if (reactGuarded.has(key) && !reactUnguarded.has(key)) f.severity = 'low';
+  }
+
   // Sort by severity and confidence
   deduped.sort((a, b) => {
     const severityOrder = { critical: 0, high: 1, medium: 2, low: 3 };
@@ -516,7 +557,39 @@ export function generateFindings(
     return b.confidence - a.confidence;
   });
 
+  assignStableIds(deduped, fileName, types, stableIds);
   return deduped;
+}
+
+/**
+ * cognium-dev#1443 — set `key` (`CWE|file|declaration|rule`) and `id` (its
+ * digest) on each finding. No line goes into either, so an edit above the
+ * sink, or another finding coming or going, leaves them alone. Findings that
+ * share a key (one rule twice in one declaration) are numbered in sink line
+ * order and the number goes into the digest; the first keeps the bare one.
+ */
+function assignStableIds(
+  findings: Finding[],
+  fileName: string,
+  types: TypeInfo[],
+  stableIds: StableIdFile | undefined,
+): void {
+  const ir = { types, calls: [] };
+  const byKey = new Map<string, Finding[]>();
+  for (const f of findings) {
+    const decl = declAt(fileName, ir, f.sink.line, stableIds);
+    const key = `${f.cwe}|${fileName}|${decl.id}|${f.type}`;
+    f.key = key;
+    const group = byKey.get(key) ?? [];
+    group.push(f);
+    byKey.set(key, group);
+  }
+  for (const [key, group] of byKey) {
+    group.sort((a, b) => a.sink.line - b.sink.line);
+    group.forEach((f, i) => {
+      f.id = digest128(i === 0 ? ['finding', key] : ['finding', key, String(i + 1)]);
+    });
+  }
 }
 
 /**
@@ -619,7 +692,7 @@ export function canSourceReachSink(sourceType: string, sinkType: SinkType): bool
     // `serialize.unserialize(req.cookies.profile)` was dropped while the req.body form fired.
     // cache_poisoning added (cognium-dev #900): request-derived strings written
     // into a shared in-memory cache (Map.set value arg, OIDC/mr-title-frag shapes).
-    http_param: ['sql_injection', 'command_injection', 'path_traversal', 'xss', 'xpath_injection', 'ldap_injection', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'deserialization', 'xxe', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
+    http_param: ['sql_injection', 'command_injection', 'path_traversal', 'xss', 'xpath_injection', 'ldap_injection', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'deserialization', 'xxe', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos', 'improper_type_validation'],
     http_body: ['sql_injection', 'command_injection', 'deserialization', 'xxe', 'xss', 'code_injection', 'mybatis_mapper_call', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
     http_header: ['sql_injection', 'xss', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'open_redirect', 'trust_boundary', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
     http_cookie: ['sql_injection', 'xss', 'mybatis_mapper_call', 'code_injection', 'crlf', 'open_redirect', 'trust_boundary', 'deserialization', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'redos'],
@@ -647,7 +720,7 @@ export function canSourceReachSink(sourceType: string, sinkType: SinkType): bool
   };
 
   const validSinks = sourceToSinkMapping[sourceType];
-  return validSinks ? validSinks.includes(sinkType) : false;
+  return validSinks ? validSinks.includes(ruleSinkType(sinkType)) : false;
 }
 
 /**
@@ -691,7 +764,7 @@ export function sourceSemanticsAllowed(
     // attacker-controlled input. `code_injection` is preserved so
     // Stage 9f's library-API-surface downgrade remains the single
     // decision point for reflection-based RCE.
-    return sinkType === 'code_injection';
+    return ruleSinkType(sinkType) === 'code_injection';
   }
   return true;
 }
@@ -736,9 +809,13 @@ function findTaintPath(source: TaintSource, sink: TaintSink, dfg: DFG): PathResu
   const hops: TaintHop[] = [];
   const variables: string[] = [];
 
-  // Find definitions near the source line
+  // Find definitions near the source line. A Python handler-parameter source
+  // stands for its own parameter only: `request` or a `Depends(...)` value on
+  // the same signature line is not request input.
+  const ownBindingOnly = isPythonWebParamSource(source) && source.variable !== undefined;
   const sourceDefs = dfg.defs.filter(d =>
-    d.line >= source.line - 1 && d.line <= source.line + 1
+    d.line >= source.line - 1 && d.line <= source.line + 1 &&
+    (!ownBindingOnly || d.variable === source.variable)
   );
 
   // Find uses near the sink line
