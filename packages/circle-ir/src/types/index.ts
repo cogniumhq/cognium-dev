@@ -1417,6 +1417,7 @@ export interface RuntimeRegistration {
     | 'express' | 'fastify' | 'koa' | 'nestjs'
     | 'flask' | 'fastapi' | 'django' | 'click' | 'pytest' | 'celery' | 'numba'
     | 'actix' | 'axum' | 'rocket' | 'tokio' | 'serde' | 'inventory' | 'linkme'
+    | 'servlet'
     | 'stdlib' | 'unknown';
   /**
    * The registration call site itself.
@@ -1430,6 +1431,8 @@ export interface RuntimeRegistration {
    *    For `inventory::submit!` / `#[linkme::distributed_slice]`, receiver is
    *    the collector module (`'inventory'` / `'linkme'`) and method is the
    *    registration verb (`'submit'` / `'distributed_slice'`).
+   *  - Java `@WebServlet`: receiver is the servlet class, method is the HTTP
+   *    verb (`'get'`, `'post'`, …), and `path` is one URL pattern.
    */
   registrar: {
     method: string;     // 'get' | 'post' | 'use' | 'on' | 'route' | 'fixture' | 'handle' | 'submit' | ...
