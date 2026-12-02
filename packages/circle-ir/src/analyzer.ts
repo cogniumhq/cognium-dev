@@ -1137,6 +1137,7 @@ async function analyzeFile(
   }
 
   const fileTimeoutMs = options.fileTimeoutMs ?? 0;
+  // Wall-clock via Date.now(): --file-timeout-ms and --cross-file-budget-ms are wall-clock, so a scan with either one set can change between identical runs when the host is busy. Reproducible or CI-gated scans should leave both at 0 (cognium CLI flag help).
   const fileDeadline = fileTimeoutMs > 0 ? Date.now() + fileTimeoutMs : 0;
 
   // Markup preprocessor path (HTML + Vue SFC) — extract scripts and
