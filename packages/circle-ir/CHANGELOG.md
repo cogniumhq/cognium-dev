@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Dead code: a dynamic property call on a module namespace or on `this` no longer marks every function may-be-live (cognium-ai#952).** `(ns as any)[key]()` names the exported functions of that module; `(this as any)[n]()` and a `this[k]` read name that class's members; an escaping `this` may read the class's fields. A module is dead only when every member is dead. An unknown receiver (`obj[key]()`, `obj` not a namespace or `this`) is unchanged and can still name any function. `src/lib/orphan.ts` with no importer and no such use stays dead. A `jest` key in `package.json` counts as Jest configured, and `jest.roots` / `jest.testMatch` there are test entries.
+
 ## [4.26.2] - 2026-12-01
 
 ### Changes
