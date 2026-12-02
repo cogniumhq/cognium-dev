@@ -12,7 +12,8 @@
 
 import type { CallInfo, CircleIR, FindingStep, MethodInfo } from '../types/index.js';
 import type { CrossFileResolver } from '../resolution/cross-file.js';
-import { compact, passedOn, paramName, splitParams, stringUse, typeChecked, uncast, withoutLogCalls, type CastReach } from './js-untyped-query.js';
+import { compact, paramName, splitParams, typeChecked, uncast, type CastReach } from './js-untyped-query.js';
+import { passedOn, stringUse, withoutLogCalls } from './js-untyped-query-cast.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { functionBodies, lineStarts, type FunctionBody } from './js-source-text.js';
 

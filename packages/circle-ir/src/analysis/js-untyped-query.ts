@@ -54,6 +54,9 @@ import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { functionBodies, lineStarts, openParen, trailingIdentifier, withoutReturnType, type FunctionBody } from './js-source-text.js';
 import { expressRegistrations, importsExpress } from './js-express-handlers.js';
 import { SPECULATIVE_TAG } from './python-flask-authz.js';
+import { collectShape1bHits, withoutLogCalls } from './js-untyped-query-cast.js';
+
+export { passedOn, stringUse, withoutLogCalls } from './js-untyped-query-cast.js';
 
 export const UNTYPED_QUERY_SINK = 'improper_type_validation' as const;
 const CONFIDENCE = 0.6;
@@ -85,22 +88,6 @@ function queryRead(req: string): string {
 }
 const STRING_CHECKS = ['includes', 'indexOf', 'lastIndexOf', 'startsWith', 'endsWith', 'match'];
 
-/**
- * The string check compacted `line` applies to `name` (a local, a parameter,
- * `opts.filter` or `req.query.filter`): a `STRING_CHECKS` method called on it,
- * a regex `.test` of it, or a `.startsWith` / `.endsWith` given it (which
- * turns an array into `"a,b"`). `.includes(name)` / `.indexOf(name)` are left
- * out: on an allow-list array an array argument matches nothing.
- */
-export function stringUse(line: string, name: string): string | undefined {
-  const n = name.split('.').map(esc).join(String.raw`\??\.`);
-  const recv = new RegExp(String.raw`(?<![\w$.])${n}(?:\?\.|\.)(${STRING_CHECKS.join('|')})\(`).exec(line);
-  if (recv) return recv[1];
-  const arg = new RegExp(String.raw`\.(startsWith|endsWith)\(${n}(?: as string)?[,)]`).exec(line);
-  if (arg) return arg[1];
-  return new RegExp(String.raw`\.test\(${n}(?: as string)?\)`).test(line) ? 'test' : undefined;
-}
-
 /** `text` with whitespace runs as one space and none beside punctuation. */
 export function compact(text: string): string {
   return text.replace(/\s+/g, ' ').replace(/ ?([.,;:()[\]{}=<>?!&|+*/%-]) ?/g, '$1').trim();
@@ -128,27 +115,6 @@ function schemaParsed(body: string, name: string): boolean {
 /** The cast at `at` in compacted `line` is an argument of a schema parse (`z.string().parse(req.query.q as string)`). */
 function schemaParsedAt(line: string, at: number): boolean {
   return new RegExp(`${SCHEMA_PARSE}$`).test(line.slice(0, at + 1));
-}
-
-/**
- * `text` with logging calls blanked: `console.<m>(…)` and `<x>.log|info|warn|error|debug|trace(…)`,
- * the method names the console and the common logging libraries share.
- * Logging a value is not a use of it as a string.
- */
-export function withoutLogCalls(text: string): string {
-  let out = text;
-  const re = /(?<![\w$.])(?:console\.[A-Za-z]+|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:log|info|warn|error|debug|trace))\(/g;
-  for (const m of [...text.matchAll(re)].reverse()) {
-    const open = m.index! + m[0].length - 1;
-    let depth = 0;
-    let end = -1;
-    for (let i = open; i < out.length; i++) {
-      if (out[i] === '(') depth++;
-      else if (out[i] === ')' && --depth === 0) { end = i; break; }
-    }
-    if (end > open) out = out.slice(0, m.index!) + ' '.repeat(end + 1 - m.index!) + out.slice(end + 1);
-  }
-  return out;
 }
 
 function esc(name: string): string {
@@ -331,20 +297,6 @@ export function uncast(arg: string): string {
   return a;
 }
 
-/**
- * The first line in `from..end` where `name` is passed to a call or has a
- * method called on it (lines compacted). A conversion (`String(name)`,
- * `parseInt(name)`) counts only when `conversionsCount` is set; a logging
- * call does not count when `skipLogs` is set.
- */
-/** `name` is passed to a call, or has a method called on it, in compacted `line` (not in a log call, not converted). */
-export function passedOn(line: string, name: string): boolean {
-  if (usedLater([line], 1, 1, name, false, true) !== undefined) return true;
-  // A value in an object-literal argument: `find({ name })`, `find(a, { b, name })`, `find({ q: name as string })`.
-  const n = name.replace(/[.$]/g, '\\$&');
-  return new RegExp(String.raw`\((?:[^()]*,)?\{(?:[^{}]*[,:])?${n}(?: as string)?[,}]`).test(withoutLogCalls(line));
-}
-
 function usedLater(lines: readonly string[], from: number, end: number, name: string, conversionsCount = false, skipLogs = false): number | undefined {
   const n = esc(name);
   // An argument, a method receiver, or a value in an object literal passed to a call (`find({ filter: f })`).
@@ -481,51 +433,24 @@ export function findJsUntypedQueryFlows(
     // string check, here, in a same-file helper, or in another project file.
     if (registered) {
       helpers ??= stringCheckHelpers(code, masked, starts);
-      const reaches = (name: string, from: number, end: number): Hit['reach'] | undefined => {
-        for (let l = from; l <= end; l++) {
-          if (own(l) && stringUse(withoutLogCalls(compacted[l - 1] ?? ''), name)) return { line: l };
-        }
-        if (helpers!.size > 0) {
-          const callRe = new RegExp(String.raw`(?<![\w$.])(${[...helpers!.keys()].map(esc).join('|')})\(`, 'g');
-          for (let l = from; l <= end; l++) {
-            if (!own(l)) continue;
-            const t = withoutLogCalls(compacted[l - 1] ?? '');
-            const mt = maskLiterals(t);
-            for (const m of mt.matchAll(callRe)) {
-              const args = argsAt(t, mt, m.index! + m[0].length - 1);
-              for (const [i, checkLine] of helpers!.get(m[1]!) ?? []) {
-                if (uncast(args[i] ?? '') === name) return { line: checkLine };
-              }
-            }
-          }
-        }
-        if (options.castReach) {
-          for (let l = from; l <= end; l++) {
-            if (!own(l) || !passedOn(compacted[l - 1] ?? '', name)) continue;
-            const steps = options.castReach(l, name);
-            if (steps) return { steps };
-          }
-        }
-        return undefined;
-      };
-      for (const [name, b] of bound) {
-        if (!b.cast || typeChecked(body, name) || checkedField(b.field) || schemaParsed(body, name)) continue;
-        const reach = reaches(name, b.line + 1, fn.endLine);
-        if (reach) hits.push({ sourceLine: b.line, sinkLine: b.line, variable: name, what: `${req}.query.${b.field} cast to string and used as a string`, reach });
-      }
-      // Inline: `svc.find({ q: req.query.q as string })`.
-      const inlineCast = new RegExp(String.raw`[(,:]\(?(?:${QUERY_READ})\)? as string\b`);
-      for (let l = fn.startLine; l <= fn.endLine; l++) {
-        if (!own(l)) continue;
-        const t = withoutLogCalls(compacted[l - 1] ?? '');
-        const m = inlineCast.exec(t);
-        if (!m) continue;
-        const field = (m[1] ?? m[2])!;
-        if (queryBindings(t, req).length > 0 || checkedField(field) || schemaParsedAt(t, m.index)) continue;
-        const name = `${req}.query.${field}`;
-        const reach = reaches(name, l, l);
-        if (reach) hits.push({ sourceLine: l, sinkLine: l, variable: name, what: `${name} cast to string and used as a string`, reach });
-      }
+      hits.push(...collectShape1bHits({
+        compacted,
+        helpers,
+        own,
+        checkedField,
+        typeCheckedBody: name => typeChecked(body, name),
+        schemaParsed: name => schemaParsed(body, name),
+        schemaParsedAt,
+        queryBindings: line => queryBindings(line, req),
+        uncast,
+        argsAt,
+        maskLiterals,
+        castReach: options.castReach,
+        fnStart: fn.startLine,
+        fnEnd: fn.endLine,
+        req,
+        bound,
+      }));
     }
 
     // Shape 2: a string-check helper decides whether the value is used. The
