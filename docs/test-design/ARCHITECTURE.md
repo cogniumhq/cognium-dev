@@ -1,5 +1,7 @@
 # cognium-dev Test Architecture & SAST Pyramid
 
+> **2026-11-30:** the `cognium-dev` CLI source and its suites were removed from `packages/cli` (one-CLI plan, T-OC5.3); the CLI is `cognium`, in [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp). The `packages/cli` rows and paths below describe those removed suites; the CLI's tests now live in that repository.
+
 ## 1. System Surfaces & Entry Points
 
 | Surface | Entry | Downstream consumers |

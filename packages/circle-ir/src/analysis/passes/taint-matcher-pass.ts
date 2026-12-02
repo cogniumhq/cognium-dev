@@ -51,6 +51,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
               type: s.type,
               severity: s.severity,
               return_tainted: s.returnTainted ?? false,
+              ...(s.requiresImport ? { requires_import: s.requiresImport } : {}),
             })),
           ],
           sinks: [
