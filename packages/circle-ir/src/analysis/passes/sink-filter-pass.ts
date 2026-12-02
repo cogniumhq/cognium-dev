@@ -38,6 +38,8 @@ import { LIBRARY_API_SURFACE_TAG } from '../library-api-surface-downgrade.js';
 import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
+import { jsHelperCallCleansHtml } from '../js-html-escape-helper.js';
+import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
 import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
@@ -285,6 +287,39 @@ const OS_EXEC_RECEIVER_RE =
 // a ranking failure caused by FP volume, not a detection gap.
 const JAVA_STDOUT_PRINT_RE =
   /\bSystem\s*\.\s*(?:out|err)\s*\.\s*(?:println|print|printf|write|append)\s*\(/;
+
+// Stage 15e, second shape — the same print through a variable. A CLI tool
+// prints via a `PrintStream ps` parameter, a `PrintStream` field (a small file
+// logger) or its own `Logger out`. The receiver type resolves, so `sink.class`
+// names it. `java.io.PrintStream` writes to a console or a file, and a logger
+// to a log; neither is an HTML document. The set is matched by simple type
+// name only: a project's own class named `Logger` or `Log` is trusted to be a
+// logger whatever it writes to.
+//
+// A `PrintStream` can wrap the servlet response's output stream, and a servlet
+// can hand that stream to a helper in another file. So the sinks are kept when
+// the file itself calls `getOutputStream()`, or when any Java file of the
+// project does (`javaOpensResponseStream`, passed in by `analyzeProject`).
+const JAVA_NON_HTML_PRINT_RECEIVERS: ReadonlySet<string> = new Set([
+  'PrintStream', 'Logger', 'Log',
+]);
+const JAVA_RESPONSE_OUTPUT_STREAM_RE = /\bgetOutputStream\s*\(/;
+
+/**
+ * True when any Java file in `files` calls `getOutputStream()`, so a
+ * `PrintStream` anywhere in the project may write to a servlet response.
+ * `analyzeProject` computes this before its per-file loop and passes it to
+ * each file as `AnalyzerOptions.javaOpensResponseStream`; a caller that
+ * analyses files itself (`AnalyzerOptions.analyzeFile`) sets it the same way.
+ */
+export function javaProjectOpensResponseStream(
+  files: Iterable<{ code: string; language: string }>,
+): boolean {
+  for (const f of files) {
+    if (f.language === 'java' && JAVA_RESPONSE_OUTPUT_STREAM_RE.test(f.code)) return true;
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------------------
 // Stage 11 — Java command_injection (CWE-78) FP reduction.
@@ -3106,6 +3141,112 @@ export function jsSinkArgumentValues(lineText: string, method?: string): string[
   return [...out];
 }
 
+/**
+ * The object literal an options argument is: the argument itself, or the
+ * literal the nearest preceding `const` / `let` / `var` declaration of that
+ * name binds (`const options = { root: … }`), with the lines it spans.
+ * Undefined for anything else, and for a binding assigned or mutated again
+ * before the call (`options = …`, `options.root = …`).
+ */
+function jsOptionsObject(
+  lines: readonly string[],
+  expr: string,
+  callLine: number,
+): { text: string; startLine: number; endLine: number } | undefined {
+  if (expr.startsWith('{')) return { text: expr, startLine: callLine, endLine: callLine };
+  if (!/^[A-Za-z_$][\w$]*$/.test(expr)) return undefined;
+  const decl = new RegExp(`(?:^\\s*|[;{]\\s*)(?:const|let|var)\\s+${expr.replace(/\$/g, '\\$')}\\s*(?::[^=]*)?=\\s*\\{`);
+  const reassigned = new RegExp(`(?<![\\w$.])${expr.replace(/\$/g, '\\$')}\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*\\s*|\\[[^\\]]*\\]\\s*)?=(?![=>])|Object\\.assign\\s*\\(\\s*${expr.replace(/\$/g, '\\$')}\\b`);
+  for (let l = callLine - 1; l >= 1 && l >= callLine - 200; l--) {
+    const text = lines[l - 1] ?? '';
+    const m = decl.exec(text);
+    if (!m) {
+      if (reassigned.test(text)) return undefined;
+      continue;
+    }
+    // Collect the literal from its `{` until its braces balance.
+    let body = text.slice(m.index + m[0].length - 1);
+    let end = l;
+    let depth = 0;
+    let closed = -1;
+    for (let k = l; k <= Math.min(lines.length, l + 40); k++) {
+      const chunk = k === l ? body : (lines[k - 1] ?? '');
+      if (k !== l) body += '\n' + chunk;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (ch === '"' || ch === "'" || ch === '`') {
+          for (i++; i < chunk.length && chunk[i] !== ch; i++) if (chunk[i] === '\\') i++;
+        } else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) { closed = body.length - chunk.length + i; break; }
+      }
+      end = k;
+      if (closed >= 0) break;
+    }
+    if (closed < 0) return undefined;
+    for (let k = end + 1; k < callLine; k++) if (reassigned.test(lines[k - 1] ?? '')) return undefined;
+    return { text: body.slice(0, closed + 1), startLine: l, endLine: end };
+  }
+  return undefined;
+}
+
+/**
+ * The value text of the top-level property `key` of the object literal `text`.
+ * Undefined when a spread (`...other`) may set it instead.
+ */
+function jsObjectProperty(text: string, key: string): string | undefined {
+  const t = text.trim();
+  if (!t.startsWith('{') || !t.endsWith('}')) return undefined;
+  let depth = 0;
+  let start = 1;
+  const entries: string[] = [];
+  for (let i = 1; i < t.length - 1; i++) {
+    const ch = t[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      for (i++; i < t.length && t[i] !== ch; i++) if (t[i] === '\\') i++;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) { entries.push(t.slice(start, i)); start = i + 1; }
+  }
+  entries.push(t.slice(start, t.length - 1));
+  if (entries.some(e => e.trim().startsWith('...'))) return undefined;
+  for (const raw of entries) {
+    const entry = raw.trim();
+    if (entry === key) return key;
+    const colon = entry.indexOf(':');
+    if (colon > 0 && entry.slice(0, colon).trim().replace(/^(['"])(.*)\1$/, '$2') === key) return entry.slice(colon + 1).trim();
+  }
+  return undefined;
+}
+
+/**
+ * Does `expr`, a property value of the object literal `object` (written on
+ * lines `from`..`to`), read a tainted value: a variable the propagation marked
+ * tainted, a source's variable, or a source read inside that literal that
+ * holds the value or sits in it?
+ */
+function jsExpressionReadsTaint(
+  expr: string,
+  object: string,
+  from: number,
+  to: number,
+  tainted: ReadonlySet<string>,
+  sources: ReadonlyArray<TaintSource>,
+): boolean {
+  const names = new Set(expr.match(/[A-Za-z_$][\w$]*/g) ?? []);
+  if ([...names].some(n => tainted.has(n))) return true;
+  if (sources.some(s => s.variable !== undefined && names.has(s.variable))) return true;
+  const compact = expr.replace(/\s+/g, '');
+  const literal = object.replace(/\s+/g, '');
+  return sources.some(s => {
+    if (s.line < from || s.line > to || s.type === 'interprocedural_param') return false;
+    const at = (s.location ?? '').lastIndexOf(' in ');
+    const read = (at >= 0 ? (s.location ?? '').slice(0, at) : (s.location ?? '')).replace(/\s+/g, '');
+    // A source whose text is a whole enclosing function (a one-line handler)
+    // is not a read inside the literal.
+    return read !== '' && literal.includes(read) && (read.includes(compact) || compact.includes(read));
+  });
+}
+
 /** True if a guard line mentions one of the sink's values as a whole name. */
 function guardTestsValue(line: string, values: string[]): boolean {
   return values.some(v => new RegExp(
@@ -3116,6 +3257,18 @@ function guardTestsValue(line: string, values: string[]): boolean {
 export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
   readonly name = 'sink-filter';
   readonly category = 'security' as const;
+
+  /**
+   * @param javaOpensResponseStream another Java file of the project calls
+   *   `getOutputStream()` (Stage 15e); see `javaProjectOpensResponseStream`.
+   * @param jsResponseDataLines JS/TS lines that write HTTP client response
+   *   data into an HTML or URL sink (`jsResponseDataSinkLines`); Stage 7 keeps
+   *   their XSS sinks for the response-data rule to decide.
+   */
+  constructor(
+    private readonly javaOpensResponseStream = false,
+    private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
+  ) {}
 
   run(ctx: PassContext): SinkFilterResult {
     const { graph, language } = ctx;
@@ -3323,7 +3476,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // 6a. If a sanitizer is used on this line, suppress the finding.
         // The sanitizer covers its own operand. A source operand that is
         // still outside that call keeps the sink (#641).
-        if (JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
+        // A same-file helper named like one (`escapeHtml`) that does not cover
+        // where its result is written (a DOM-text escape inside `alt="…"`) is
+        // not a sanitizer here: the flow decides.
+        const uncovering = (callsByLine.get(sink.line) ?? []).some(c =>
+          !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
+          && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
+        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
@@ -3354,16 +3513,26 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // 6c. Validation-guard heuristic: suppress .href / location sinks inside validated blocks.
         // If nearby lines (within 5 lines above) contain a conditional validation pattern
         // (if + includes/startsWith/indexOf/test/match/endsWith), suppress the sink.
+        // A `javascript:` blocklist (`if (u.indexOf('javascript:') !== 0)`) is not
+        // such a validation: leading spaces or a tab in the scheme get past it.
         if (/\.href\s*=|location\s*=/.test(sinkLineText)) {
           const guardPatterns = /\b(?:includes|startsWith|endsWith|indexOf|test|match)\s*\(/;
           const startLine = Math.max(0, sink.line - 6);
           for (let i = startLine; i < sink.line - 1; i++) {
             const line = sourceLines[i] ?? '';
-            if (/\bif\s*\(/.test(line) && guardPatterns.test(line)) {
+            if (/\bif\s*\(/.test(line) && guardPatterns.test(line) && !isJavascriptSchemeBlocklist(line)) {
               return false;
             }
           }
         }
+
+        // A line reading a database row or a remote API response (or a local
+        // built from one) keeps its sink; the flow gate decides on HTML.
+        const storedVars = langSources.jsStoredContentVars;
+        if (storedVars && [...storedVars.keys()].some(v => new RegExp(`(?<![\\w$.])${v.replace(/\$/g, '\\$')}(?![\\w$])`).test(sinkLineText))) return true;
+        // So does a line that writes HTTP client response data, which is no taint
+        // source of the file: the response-data rule decides it (js-response-data-flows.ts).
+        if (this.jsResponseDataLines.has(sink.line)) return true;
 
         // 6d. If known tainted vars exist, require one on this line to keep the sink
         if (jsTaintedVars.size > 0) {
@@ -4111,10 +4280,20 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // and an unresolved real writer print would lose the latter. The sink
     // carries no column, and every other stage here judges on line text, so
     // this follows the existing convention rather than inventing a new one.
+    //
+    // A sink WITH a resolved class carries the receiver's type. It is dropped
+    // only when that type is a PrintStream or a logger and neither the file
+    // nor any other Java file of the project opens the response's output
+    // stream (JAVA_NON_HTML_PRINT_RECEIVERS).
     if (language === 'java') {
       const sourceLines = ctx.code.split('\n');
+      const writesResponseStream = this.javaOpensResponseStream
+        || JAVA_RESPONSE_OUTPUT_STREAM_RE.test(ctx.code);
       filtered = filtered.filter(sink => {
-        if (sink.type !== 'xss' || sink.class !== undefined) return true;
+        if (sink.type !== 'xss') return true;
+        if (sink.class !== undefined) {
+          return writesResponseStream || !JAVA_NON_HTML_PRINT_RECEIVERS.has(sink.class);
+        }
         return !JAVA_STDOUT_PRINT_RE.test(sourceLines[sink.line - 1] ?? '');
       });
     }
@@ -4183,6 +4362,32 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         const recv = new RegExp(`(?:\\bthis\\s*\\.\\s*)?([A-Za-z_$][\\w$]*)\\s*\\.\\s*${method}\\s*\\(`).exec(stmt);
         if (recv && isStatementVar(recv[1]!)) return false;
         return true;
+      });
+    }
+
+    // Stage 15f4 — JS/TS: Express `res.sendFile(p, { root })` /
+    // `res.download(p, name, { root })` resolve `p` under `root` and refuse a
+    // path that climbs out of it with `..`, so the file read stays inside that
+    // directory. The options are an object literal with a `root` key, inline
+    // in the call or bound to a name the call passes (`const options = { root:
+    // path.join(__dirname, 'public') }`, as in Express's documentation). The
+    // root itself must not come from the request: `{ root: req.query.base }`
+    // confines nothing.
+    if (['javascript', 'typescript'].includes(language)) {
+      const lines = ctx.code.split('\n');
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'path_traversal' || (sink.method !== 'sendFile' && sink.method !== 'download')) return true;
+        const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        if (!call) return true;
+        return !call.arguments.some(a => {
+          if (a.position === 0) return false;
+          const options = jsOptionsObject(lines, (a.expression ?? '').trim(), call.location.line);
+          if (!options) return false;
+          const root = jsObjectProperty(options.text, 'root');
+          return root !== undefined
+            && !jsExpressionReadsTaint(root, options.text, options.startLine, options.endLine, constProp.tainted, executableSources);
+        });
       });
     }
 
