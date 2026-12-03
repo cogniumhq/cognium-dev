@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`Dependency.version` and SBOM version format for an unresolved Maven property.** A `${property}` version that the pom cannot resolve is now the expression followed by ` (unresolved)` (for example `${revision} (unresolved)`) instead of `unknown`. This value appears in `Dependency.version`, CycloneDX `components[].version` and SPDX `versionInfo`. A consumer that tests `version === 'unknown'` to skip unpinned entries should also skip values ending in ` (unresolved)`. A dependency with no `<version>` is still `unknown`, and the purl stays unversioned.
+
 ### Fixed
 
+- **Maven: a `${property}` version this pom cannot resolve keeps the expression and says it is unresolved (controldeck#727, controldeck#728, controldeck#729).** `parseMavenDependencies` still omits a `<dependency>` that exists only inside an XML comment, including a sample closed as `</dependency -->`, and still lists the active dependency immediately after that comment. A `${name}` declared in the same pom's `<properties>` still resolves to that literal (`jackson.version` 2.21.2, `eclipselink.version` 2.7.15, `junit.version` 6.0.3, `fluido.version` 2.1.0). A property this pom does not declare, one defined only by another property, or a version that embeds a property in other text, was recorded as `unknown`, which dropped the expression. It is now the original expression plus `(unresolved)` (for example `${not.declared} (unresolved)`), and the purl stays unversioned. A literal version is unchanged. This reader does not walk parent POMs, so it does not invent a version from one.
 - **Dead code: a dynamic property call on a module namespace or on `this` no longer marks every function may-be-live (cognium-ai#952).** `(ns as any)[key]()` names the exported functions of that module; `(this as any)[n]()` and a `this[k]` read name that class's members; an escaping `this` may read the class's fields. A module is dead only when every member is dead. An unknown receiver (`obj[key]()`, `obj` not a namespace or `this`) is unchanged and can still name any function. `src/lib/orphan.ts` with no importer and no such use stays dead. A `jest` key in `package.json` counts as Jest configured, and `jest.roots` / `jest.testMatch` there are test entries.
 
 ## [4.26.2] - 2026-12-01

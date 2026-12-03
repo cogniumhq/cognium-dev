@@ -45,11 +45,11 @@ describe('#1077 artifactItems in poms', () => {
     const ds = keys(parseMavenDependencies(pom));
     expect(ds).toContain('com.nimbusds:nimbus-jose-jwt@9.37.3/required');
     expect(ds).toContain('org.zkoss.theme:breeze@10.3.0.1/required');
-    // a property from a parent pom, or one defined by another property, is not resolved here
-    expect(ds).toContain('org.x:from-parent@unknown/required');
-    expect(ds).toContain('org.x:chained@unknown/required');
-    // the ordinary <dependency> row is unchanged
-    expect(ds).toContain('org.idempiere:org.adempiere.base@unknown/required');
+    // a property from a parent pom, or one defined by another property, stays the expression
+    expect(ds).toContain('org.x:from-parent@${parent.only} (unresolved)/required');
+    expect(ds).toContain('org.x:chained@${derived} (unresolved)/required');
+    // the ordinary <dependency> row has no version in this pom either
+    expect(ds).toContain('org.idempiere:org.adempiere.base@${revision} (unresolved)/required');
   });
 });
 

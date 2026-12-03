@@ -34,7 +34,12 @@ export type DependencyScope = 'required' | 'optional' | 'dev';
 export interface Dependency {
   /** Package name. For Maven this is `groupId:artifactId`. */
   name: string;
-  /** Declared version spec verbatim (e.g. `^3.1.0`, `>=1.2`), or `'unknown'`. */
+  /**
+   * Declared version spec verbatim (e.g. `^3.1.0`, `>=1.2`), or `'unknown'` when
+   * none is declared. A Maven `${property}` version that the pom cannot resolve
+   * is the original expression followed by ` (unresolved)` (e.g.
+   * `${revision} (unresolved)`); it is not a concrete version.
+   */
   version: string;
   ecosystem: Ecosystem;
   scope: DependencyScope;
@@ -958,8 +963,10 @@ export function stripXmlComments(xml: string, cdata: 'keep' | 'drop', warn?: Man
  * Parse a Maven `pom.xml` `<dependency>` blocks. Name is `groupId:artifactId`.
  * `<scope>test|provided</scope>` → dev, `<optional>true</optional>` → optional.
  * A `${property}` version is resolved from this pom's own `<properties>`
- * (controldeck#729); one defined in a parent pom, by another property, or not at
- * all is not visible here and is recorded as `unknown`, never guessed.
+ * (controldeck#729). This reader does not walk parent POMs. A property it cannot
+ * resolve — absent here, defined only by another property, or embedded in other
+ * text — keeps the original expression and is marked `(unresolved)`. A number is
+ * never guessed. A dependency with no `<version>` stays `unknown`.
  * Comments are removed first: a declaration inside `<!-- … -->` is not a
  * dependency, and a comment that holds a `<dependency>` with no real closing tag
  * must not swallow the active one after it. A `<!--` inside a CDATA section is
@@ -1000,13 +1007,25 @@ export function parseMavenDependencies(rawPomXml: string, warn?: ManifestWarning
   return out;
 }
 
-/** A block's `<version>`: literal, a whole `${property}` found in `props`, else `unknown`. */
+/**
+ * A `${…}` version this pom cannot resolve. The expression is kept and marked
+ * unresolved, so a caller can show it instead of a blank version. The purl
+ * stays unversioned (`purlVersion` rejects `$`). Never a guessed number.
+ */
+function unresolvedPropertyVersion(expression: string): string {
+  return `${expression} (unresolved)`;
+}
+
+/** A block's `<version>`: literal, a whole `${property}` found in `props`, else the unresolved expression. No `<version>` is `unknown`. */
 function pomVersion(block: string, props: Map<string, string>): string {
   const version = block.match(/<version>\s*([^<\s]+)\s*<\/version>/)?.[1];
   if (!version) return 'unknown';
   const ref = /^\$\{([^}]+)\}$/.exec(version);
-  if (ref) return props.get(ref[1]) ?? 'unknown';
-  return version.includes('${') ? 'unknown' : version;
+  if (ref) {
+    const resolved = props.get(ref[1]);
+    return resolved !== undefined ? resolved : unresolvedPropertyVersion(version);
+  }
+  return version.includes('${') ? unresolvedPropertyVersion(version) : version;
 }
 
 /** A pom's own `<properties>` (name → literal value); values that reference another property are left out. */
