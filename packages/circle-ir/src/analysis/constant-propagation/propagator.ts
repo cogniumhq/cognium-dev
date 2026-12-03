@@ -226,6 +226,12 @@ export class ConstantPropagator {
     // `String data = dataBad;` in badSink()), so it is seeded unscoped for
     // every method, as the result below already reports it.
     const javaFieldCarry = new Set<string>();
+    // A parameter or local that shadows a field is stored under the same
+    // `method:x` key as a bare write to the field, so only a key whose name is
+    // not declared in that method counts as a write to the field.
+    const javaMethodLocals = omitJavaUnscopedTaintAliases && this.classFields.size > 0
+      ? this.collectJavaMethodLocals(tree.rootNode)
+      : new Map<string, Set<string>>();
 
     if (omitJavaUnscopedTaintAliases && (javaMethodParamIndex.arityKeyToParams.size > 0 || this.classFields.size > 0)) {
       // Fixpoint: same-file calls pass taint into callees; const-prop order
@@ -246,12 +252,8 @@ export class ConstantPropagator {
         for (const [m, ps] of [...discovered.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
           sig += `${m}:[${[...ps].sort().join(',')}];`;
         }
-        for (const name of this.tainted) {
-          if (!name.includes(':') || /^[^:]+:b\d+:/.test(name)) continue;
-          const field = name.substring(name.indexOf(':') + 1);
-          if (this.classFields.has(field)) javaFieldCarry.add(field);
-        }
-        sig += `fields:[${[...javaFieldCarry].sort().join(',')}]`;
+        for (const field of this.javaFieldsWrittenWithTaint(javaMethodLocals)) javaFieldCarry.add(field);
+        sig +=`fields:[${[...javaFieldCarry].sort().join(',')}]`;
         if (sig === prevSig) {
           break;
         }
@@ -292,12 +294,8 @@ export class ConstantPropagator {
       }
     }
     if (omitJavaUnscopedTaintAliases) {
-      for (const name of this.tainted) {
-        if (!name.includes(':') || /^[^:]+:b\d+:/.test(name)) continue;
-        const local = name.substring(name.indexOf(':') + 1);
-        if (this.classFields.has(local)) {
-          resultTainted.add(local);
-        }
+      for (const field of this.javaFieldsWrittenWithTaint(javaMethodLocals)) {
+        resultTainted.add(field);
       }
     }
     // #589 review: do NOT copy sanitizedVarUncovered onto the bare name.
@@ -345,6 +343,86 @@ export class ConstantPropagator {
       instanceFieldTaint: new Map(this.instanceFieldTaint),
       constantReturningMethods: new Set(this.methodReturnsConstant),
     };
+  }
+
+  /**
+   * cognium-dev#1320: class fields the current state shows taint written to:
+   * `this.x = …` (key `this.x`), or a bare `x = …` in a method (key
+   * `method:x`) where `x` is not a parameter or local of that method.
+   */
+  private javaFieldsWrittenWithTaint(methodLocals: ReadonlyMap<string, ReadonlySet<string>>): Set<string> {
+    const out = new Set<string>();
+    for (const name of this.tainted) {
+      if (name.startsWith('this.')) {
+        const field = name.substring(5);
+        if (this.classFields.has(field)) out.add(field);
+        continue;
+      }
+      if (!name.includes(':') || /^[^:]+:b\d+:/.test(name)) continue;
+      const method = name.substring(0, name.indexOf(':'));
+      const field = name.substring(name.indexOf(':') + 1);
+      if (!this.classFields.has(field)) continue;
+      if (methodLocals.get(method)?.has(field)) continue;
+      out.add(field);
+    }
+    return out;
+  }
+
+  /**
+   * Java: parameter and local names declared in each method or constructor,
+   * keyed by simple name (overloads are merged). Bodies of nested and
+   * anonymous classes belong to their own methods and are not included.
+   */
+  private collectJavaMethodLocals(root: Node): Map<string, Set<string>> {
+    const out = new Map<string, Set<string>>();
+    const addName = (set: Set<string>, n: Node | null | undefined): void => {
+      if (n && n.type === 'identifier') set.add(getNodeText(n, this.source));
+    };
+    const stack: Node[] = [root];
+    while (stack.length > 0) {
+      const n = stack.pop();
+      if (!n) continue;
+      for (const child of n.children) if (child) stack.push(child);
+      if (n.type !== 'method_declaration' && n.type !== 'constructor_declaration') continue;
+      const nameNode = n.childForFieldName('name');
+      if (!nameNode) continue;
+      const methodName = getNodeText(nameNode, this.source);
+      let names = out.get(methodName);
+      if (!names) {
+        names = new Set();
+        out.set(methodName, names);
+      }
+      for (const p of this.getMethodParameters(n)) names.add(p);
+      const body = n.childForFieldName('body');
+      const inner: Node[] = body ? [body] : [];
+      while (inner.length > 0) {
+        const b = inner.pop();
+        if (!b) continue;
+        switch (b.type) {
+          case 'class_body':
+          case 'method_declaration':
+          case 'constructor_declaration':
+            continue;
+          case 'variable_declarator':
+          case 'formal_parameter':
+          case 'catch_formal_parameter':
+          case 'enhanced_for_statement':
+          case 'resource':
+            addName(names, b.childForFieldName('name'));
+            break;
+          case 'lambda_expression': {
+            const params = b.childForFieldName('parameters');
+            addName(names, params);
+            break;
+          }
+          case 'inferred_parameters':
+            for (const id of b.children) addName(names, id);
+            break;
+        }
+        for (const child of b.children) if (child) inner.push(child);
+      }
+    }
+    return out;
   }
 
   /**

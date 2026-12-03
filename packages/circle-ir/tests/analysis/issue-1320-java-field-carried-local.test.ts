@@ -86,4 +86,120 @@ public class OrderLookup {
 `;
     expect(await sqlSinkLines(code)).toContain(lineOf(code, 'executeQuery'));
   });
+
+  it('a tainted local named like the field does not taint the field for other methods', async () => {
+    const code = `import java.sql.*;
+
+public class OrderLookup {
+    private String name;
+
+    public void read() throws Throwable {
+        String name = System.getenv("OWNER");
+        System.out.println(name);
+    }
+
+    public void byLocal() throws Throwable {
+        String name = "alice";
+        String q = name;
+        Statement st = Db.open().createStatement();
+        st.executeQuery("select * from orders where owner='" + q + "'");
+    }
+
+    private void byParam(String name) throws Throwable {
+        String q = name;
+        Statement st = Db.open().createStatement();
+        st.executeQuery("select * from orders where owner='" + q + "'");
+    }
+
+    public void caller() throws Throwable {
+        byParam("bob");
+    }
+}
+`;
+    expect(await sqlSinkLines(code)).toEqual([]);
+  });
+
+  it('a tainted parameter named like the field does not taint the field', async () => {
+    const code = `import java.sql.*;
+
+public class OrderLookup {
+    private String name;
+
+    public void take(String name) throws Throwable {
+        System.out.println(name);
+    }
+
+    public void caller() throws Throwable {
+        take(System.getenv("OWNER"));
+    }
+
+    public void sink() throws Throwable {
+        String q = name;
+        Statement st = Db.open().createStatement();
+        st.executeQuery("select * from orders where owner='" + q + "'");
+    }
+}
+`;
+    expect(await sqlSinkLines(code)).toEqual([]);
+  });
+
+  it('the copy is credited to the source written to the field, not the earliest source in the file', async () => {
+    const code = `import java.sql.*;
+
+public class OrderLookup {
+    private String nameBad;
+
+    public void unrelated() throws Throwable {
+        String region = System.getenv("REGION");
+        System.out.println(region);
+    }
+
+    public void bad() throws Throwable {
+        String name;
+        name = System.getProperty("owner");
+        nameBad = name;
+        badSink();
+    }
+
+    private void badSink() throws Throwable {
+        String name = nameBad;
+        Statement st = Db.open().createStatement();
+        st.executeQuery("select * from orders where owner='" + name + "'");
+    }
+}
+`;
+    const ir = await analyze(code, 'T.java', 'java');
+    const sinkLine = lineOf(code, 'executeQuery');
+    const flows = (ir.taint.flows ?? []).filter(f => f.sink_type === 'sql_injection' && f.sink_line === sinkLine);
+    expect(flows.length).toBeGreaterThan(0);
+    expect(flows.map(f => f.source_line)).not.toContain(lineOf(code, 'getenv("REGION")'));
+  });
+
+  it('a field read inside an anonymous class method is not a copy in the enclosing method', async () => {
+    const code = `import java.sql.*;
+
+public class OrderLookup {
+    private String name;
+
+    public void read() throws Throwable {
+        String name = System.getenv("OWNER");
+        System.out.println(name);
+    }
+
+    public void outer() throws Throwable {
+        Runnable r = new Runnable() {
+            public void run() {
+                String name = "alice";
+                String q = name;
+                try {
+                    Db.open().createStatement().executeQuery("select * from orders where owner='" + q + "'");
+                } catch (Exception e) { }
+            }
+        };
+        r.run();
+    }
+}
+`;
+    expect(await sqlSinkLines(code)).toEqual([]);
+  });
 });
