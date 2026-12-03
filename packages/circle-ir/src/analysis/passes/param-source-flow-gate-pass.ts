@@ -156,16 +156,12 @@ function hasChannelHandlerParamSignature(method: MethodInfo): boolean {
   return method.parameters.some(p => CHANNEL_HANDLER_PARAM.test(p.name));
 }
 
-/** cognium-dev #1348 — snake_case spellings of the channel-axis handler names for Python. */
-const PY_CHANNEL_HANDLER_NAMES: ReadonlySet<string> = new Set([
-  'handle',
-  'get_user',
-  'on_login',
-  'on_message',
-  'on_webhook',
-  'resolve_user',
-  'sse',
-]);
+/**
+ * cognium-dev #1348 — Python event-callback handler names (`on_login`,
+ * `on_message`, ...). Only the `on_*` channel-axis names: `handle`,
+ * `get_user`, `resolve_user` and `sse` are ordinary helper names in Python.
+ */
+const PY_CHANNEL_HANDLER_NAME = /^on_[a-z][a-z0-9_]*$/;
 
 /**
  * Python has no export statement: a module-level function without a leading
@@ -178,13 +174,25 @@ function pyModuleExports(name: string, lines: string[]): boolean {
   return all[1].split(',').some(item => item.trim().replace(/^['"]|['"]$/g, '') === name);
 }
 
+/**
+ * cognium-dev #1348 — a public module-level Python `on_*(user)` callback that
+ * logs its parameter keeps its `log_injection` flow, matching the JS `onLogin`
+ * export (#1151). Only `log_injection` is kept: every other sink type from
+ * the same parameter stays behind the #292 gate.
+ */
+function isPyChannelHandlerLogFlow(
+  method: MethodInfo,
+  f: TaintFlowInfo,
+  lines: string[],
+): boolean {
+  return f.sink_type === 'log_injection' &&
+    isModuleLevelFunction(method, lines) &&
+    PY_CHANNEL_HANDLER_NAME.test(method.name) &&
+    hasChannelHandlerParamSignature(method) &&
+    pyModuleExports(method.name, lines);
+}
+
 function isChannelExportedHandler(method: MethodInfo, language: string, lines: string[]): boolean {
-  if (language === 'python') {
-    return isModuleLevelFunction(method, lines) &&
-      PY_CHANNEL_HANDLER_NAMES.has(method.name) &&
-      hasChannelHandlerParamSignature(method) &&
-      pyModuleExports(method.name, lines);
-  }
   if (language !== 'javascript' && language !== 'typescript') return false;
   if (!isModuleLevelFunction(method, lines)) return false;
   if (!CHANNEL_EXPORT_HANDLER_NAMES.has(method.name)) return false;
@@ -553,6 +561,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
           fedByRealSource(f, m) ||
           isReactHtmlComponent(m, f, lines) ||
           (ctx.language === 'python' && isPythonYamlLoadParamDeser(f, lines)) ||
+          (ctx.language === 'python' && isPyChannelHandlerLogFlow(m, f, lines)) ||
           (ctx.language === 'rust' && isRustDieselSqlParamFlow(f, lines)) ||
           (ctx.language === 'rust' && isRustJsonYamlInteropDeserParam(f, lines, m)) ||
           // cognium-dev #900: library entry points that write caller-controlled
