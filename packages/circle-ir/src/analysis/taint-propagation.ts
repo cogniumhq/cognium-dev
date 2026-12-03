@@ -57,6 +57,13 @@ export interface TaintedVariable {
    * those sinks may report it.
    */
   survivesOnlyFor?: ReadonlySet<string>;
+  /**
+   * #1372: the `JSON.stringify` / `JSON.parse` calls the value passed through
+   * on its way to this definition. A hop through one keeps the taint, so the
+   * sink check credits these for the sink types their rows name, even when
+   * the value was assigned again after the JSON call.
+   */
+  jsonTransforms?: readonly TaintSanitizer[];
 }
 
 /**
@@ -207,7 +214,7 @@ export function propagateTaint(
   const initialTaint = [
     ...filteredInitialTaint.filter(tv => tv.sourceType !== 'interprocedural_param'),
     ...filteredInitialTaint.filter(tv => tv.sourceType === 'interprocedural_param'),
-  ];
+  ].map(tv => withJsonTransforms(tv, jsonTransformsAt(sanitizersByLine.get(tv.line))));
   taintedVars.push(...initialTaint);
 
   // Step 2: Propagate taint through def-use chains
@@ -328,7 +335,10 @@ export function propagateTaint(
                       defById,
                     }
                   );
-                  if (!isSanitized.sanitized) {
+                  // #1372: a JSON call earlier on this value's path, before a
+                  // later assignment the walk above starts from.
+                  const jsonCredit = taintInfo.jsonTransforms?.some(s => sanitizerCoversSink(s, sink.type)) ?? false;
+                  if (!isSanitized.sanitized && !jsonCredit) {
                     // Find the source
                     const source = sources.find(s => s.line === taintInfo.sourceLine);
                     if (source) {
@@ -773,6 +783,68 @@ function sanitizersInSpan(byLine: Map<number, TaintSanitizer[]>, from: number, t
 }
 
 /**
+ * #1372: `JSON.stringify` / `JSON.parse` return the same strings they were
+ * given, cleaned only for the sink types their rows name. A definition hop
+ * through one keeps the taint; the sink check credits them per sink type.
+ */
+function isJsonValueTransform(san: TaintSanitizer): boolean {
+  return /^JSON\.(?:parse|stringify)\b/.test(san.method ?? '');
+}
+
+function jsonTransformsAt(sans: TaintSanitizer[] | undefined): TaintSanitizer[] {
+  return sans ? sans.filter(isJsonValueTransform) : [];
+}
+
+/** `tv` with `added` appended to the JSON calls its value passed through. */
+function withJsonTransforms(tv: TaintedVariable, added: readonly TaintSanitizer[]): TaintedVariable {
+  if (added.length === 0) return tv;
+  return { ...tv, jsonTransforms: [...(tv.jsonTransforms ?? []), ...added] };
+}
+
+/**
+ * #1372: true when `variable` appears in the right-hand side of `def` outside
+ * every `JSON.*` call in `jsonSans`. `JSON.stringify(raw) + raw` keeps `raw`
+ * raw, so that hop does not record the JSON call. Without the text, or when
+ * no JSON call is found in it, the line-level credit is kept.
+ */
+function identifierOutsideJsonCalls(
+  variable: string,
+  def: DFGDef,
+  text: string | undefined,
+  jsonSans: TaintSanitizer[],
+): boolean {
+  if (!text || !/^[A-Za-z_$][\w$]*$/.test(variable)) return false;
+  const v = def.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const lhs = new RegExp(`(?:^|[^\\w$.])${v}\\s*(?::[^=;]+?)?=(?![=>])`).exec(text);
+  const rhs = lhs ? text.slice(lhs.index + lhs[0].length) : text;
+  const refs: SanitizerCallRef[] = [];
+  for (const san of jsonSans) {
+    const m = /^JSON\.(\w+)/.exec(san.method ?? '');
+    // Whole `JSON.<m>` as the needle, so `qs.stringify(raw)` is not masked.
+    if (m?.[1]) refs.push({ methodName: `JSON.${m[1]}` });
+  }
+  const masked = maskSanitizerCalls(rhs, refs);
+  if (masked === rhs) return false;
+  const re = new RegExp(
+    `(?:^|[^A-Za-z0-9_$])${variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
+  );
+  return re.test(blankStringLiterals(masked));
+}
+
+function withoutJsonValueTransforms(
+  sanitizersByLine: Map<number, TaintSanitizer[]>,
+): Map<number, TaintSanitizer[]> {
+  const hasJson = [...sanitizersByLine.values()].some(sans => sans.some(isJsonValueTransform));
+  if (!hasJson) return sanitizersByLine;
+  const out = new Map<number, TaintSanitizer[]>();
+  for (const [line, sans] of sanitizersByLine) {
+    const kept = sans.filter(s => !isJsonValueTransform(s));
+    if (kept.length > 0) out.set(line, kept);
+  }
+  return out;
+}
+
+/**
  * Propagate taint through def-use chains.
  * Accepts a pre-computed chainsByFromDef index (from CodeGraph) — no internal
  * adjacency list building needed.
@@ -787,6 +859,7 @@ function propagateThroughChains(
   templateSpan?: (def: DFGDef) => TemplateSpan | undefined,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
+  const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine);
   const taintedDefIds = new Set<number>(initialTaint.map(t => t.defId));
   const taintInfoByDefId = new Map<number, TaintedVariable>();
 
@@ -823,17 +896,17 @@ function propagateThroughChains(
       // A def initialised by a template literal over several lines: the
       // sanitizers anywhere in the template count as on its line.
       const span = templateSpan?.(targetDef);
-      const spanSans = span ? sanitizersInSpan(sanitizersByLine, targetDef.line, span.endLine) : undefined;
+      const spanSans = span ? sanitizersInSpan(hopSanitizersByLine, targetDef.line, span.endLine) : undefined;
 
       // Check if there's a sanitizer between source and this def
       const sanitizeCheck = checkSanitized(
         currentTaint.sourceLine,
         targetDef.line,
         currentTaint.sourceType,
-        spanSans ? new Map([[targetDef.line, spanSans]]) : sanitizersByLine,
+        spanSans ? new Map([[targetDef.line, spanSans]]) : hopSanitizersByLine,
       );
 
-      const sansAtTarget = spanSans ?? sanitizersByLine.get(targetDef.line);
+      const sansAtTarget = spanSans ?? hopSanitizersByLine.get(targetDef.line);
       // #589: decide encoder-only per operand, not per line. A raw sibling on
       // `escapeHtml(a) + b` is unrestricted even though the line has an encoder.
       const viaName = chain.via || currentTaint.variable;
@@ -848,6 +921,15 @@ function propagateThroughChains(
       const encoderOnly = effectivelySanitized && sanitizersAreHtmlContextEncoders(sansAtTarget);
 
       if (!effectivelySanitized || encoderOnly) {
+        // #1372: the hop keeps the taint through a JSON call; remember the call
+        // so the sink check can credit it for its own sink types.
+        const jsonAtTarget = jsonTransformsAt(
+          span ? sanitizersInSpan(sanitizersByLine, targetDef.line, span.endLine) : sanitizersByLine.get(targetDef.line),
+        );
+        const jsonHop = jsonAtTarget.length > 0 &&
+          !identifierOutsideJsonCalls(viaName, targetDef, span?.text ?? targetDef.expression ?? lineText?.(targetDef.line), jsonAtTarget)
+          ? jsonAtTarget : [];
+        const jsonTransforms = [...(currentTaint.jsonTransforms ?? []), ...jsonHop];
         const newTaint: TaintedVariable = {
           variable: targetDef.variable,
           defId: targetDef.id,
@@ -858,14 +940,19 @@ function propagateThroughChains(
           ...(encoderOnly
             ? { survivesOnlyFor: HTML_CONTEXT_ENCODER_UNCOVERED_SINKS }
             : currentTaint.survivesOnlyFor ? { survivesOnlyFor: currentTaint.survivesOnlyFor } : {}),
+          ...(jsonTransforms.length > 0 ? { jsonTransforms } : {}),
         };
 
         const existing = taintInfoByDefId.get(targetDef.id);
         if (visited.has(chain.to_def)) {
           // #589: first-wins `visited` kept an encoder-only predecessor; a later
           // unrestricted chain must replace it and keep propagating.
-          if (!existing?.survivesOnlyFor) continue;
-          if (newTaint.survivesOnlyFor) continue;
+          // #1372: likewise a predecessor that went through a JSON call must
+          // not hide a later chain that reaches this def without one.
+          const widensEncoder = !!existing?.survivesOnlyFor && !newTaint.survivesOnlyFor;
+          const widensJson = !!existing?.jsonTransforms && !newTaint.jsonTransforms &&
+            (!newTaint.survivesOnlyFor || !!existing.survivesOnlyFor);
+          if (!widensEncoder && !widensJson) continue;
           const idx = propagated.findIndex(t => t.defId === targetDef.id);
           if (idx >= 0) propagated[idx] = newTaint;
           else propagated.push(newTaint);
