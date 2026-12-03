@@ -34,7 +34,12 @@ export type DependencyScope = 'required' | 'optional' | 'dev';
 export interface Dependency {
   /** Package name. For Maven this is `groupId:artifactId`. */
   name: string;
-  /** Declared version spec verbatim (e.g. `^3.1.0`, `>=1.2`), or `'unknown'`. */
+  /**
+   * Declared version spec verbatim (e.g. `^3.1.0`, `>=1.2`), or `'unknown'` when
+   * none is declared. A Maven `${property}` version that the pom cannot resolve
+   * is the original expression followed by ` (unresolved)` (e.g.
+   * `${revision} (unresolved)`); it is not a concrete version.
+   */
   version: string;
   ecosystem: Ecosystem;
   scope: DependencyScope;

@@ -166,7 +166,7 @@ describe('SBOM manifest parsing', () => {
     const byName = Object.fromEntries(deps.map((d) => [d.name, d]));
     expect(byName['com.google.guava:guava'].purl).toBe('pkg:maven/com.google.guava/guava@32.1.0');
     expect(byName['junit:junit'].scope).toBe('dev');
-    expect(byName['x.y:z'].version).toBe('unknown'); // unresolved ${...}
+    expect(byName['x.y:z'].version).toBe('${z.version} (unresolved)'); // unresolved ${...} keeps the expression
     expect(byName['x.y:z'].purl).toBe('pkg:maven/x.y/z');
   });
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`Dependency.version` and SBOM version format for an unresolved Maven property.** A `${property}` version that the pom cannot resolve is now the expression followed by ` (unresolved)` (for example `${revision} (unresolved)`) instead of `unknown`. This value appears in `Dependency.version`, CycloneDX `components[].version` and SPDX `versionInfo`. A consumer that tests `version === 'unknown'` to skip unpinned entries should also skip values ending in ` (unresolved)`. A dependency with no `<version>` is still `unknown`, and the purl stays unversioned.
+
 ### Fixed
 
 - **Maven: a `${property}` version this pom cannot resolve keeps the expression and says it is unresolved (controldeck#727, controldeck#728, controldeck#729).** `parseMavenDependencies` still omits a `<dependency>` that exists only inside an XML comment, including a sample closed as `</dependency -->`, and still lists the active dependency immediately after that comment. A `${name}` declared in the same pom's `<properties>` still resolves to that literal (`jackson.version` 2.21.2, `eclipselink.version` 2.7.15, `junit.version` 6.0.3, `fluido.version` 2.1.0). A property this pom does not declare, one defined only by another property, or a version that embeds a property in other text, was recorded as `unknown`, which dropped the expression. It is now the original expression plus `(unresolved)` (for example `${not.declared} (unresolved)`), and the purl stays unversioned. A literal version is unchanged. This reader does not walk parent POMs, so it does not invent a version from one.
