@@ -79,7 +79,7 @@ describe('pom ${property} versions from the parent pom', () => {
     expect(versions(parseMavenDependencies(child('<minor>22</minor>'), undefined, mavenPomProperties(parent)))['g:databind']).toBe('2.22.2');
   });
 
-  it('mavenParentRef: a relativePath padded with whitespace is trimmed; whitespace only means the default', () => {
+  it('mavenParentRef: a relativePath padded with whitespace is trimmed; whitespace only is empty: null, do not look on disk', () => {
     expect(mavenParentRef(mod.replace('</parent>', '<relativePath>\n  ../build/parent  \n</relativePath></parent>')))
       .toEqual({ artifactId: 'shop-parent', relativePath: '../build/parent' });
     expect(mavenParentRef(mod.replace('</parent>', '<relativePath>   </relativePath></parent>')))
@@ -120,5 +120,19 @@ describe('pom ${property} versions from the parent pom', () => {
     const v = versions(parseMavenDependencies(pom));
     expect(v['org.a:cyc']).toBe('unknown');
     expect(v['org.a:ok']).toBe('1.0-x');
+  });
+
+  it('a chain of 5000 properties, each defined by the next, resolves without overflowing the stack (review)', () => {
+    // Listed deepest-first, so resolving the first name walks the whole chain before any is resolved.
+    const chain = (end: string) => [
+      ...Array.from({ length: 5000 }, (_, n) => `<p${5000 - n}>\${p${4999 - n}}</p${5000 - n}>`),
+      end,
+    ].join('');
+    const pom = (end: string) => `<project><artifactId>deep</artifactId><properties>${chain(end)}</properties>
+  <dependencies><dependency><groupId>org.a</groupId><artifactId>deep</artifactId><version>\${p5000}</version></dependency></dependencies></project>`;
+    expect(versions(parseMavenDependencies(pom('<p0>1.2.3</p0>')))['org.a:deep']).toBe('1.2.3');
+    // the same chain ending in a name defined nowhere, or looping back to its start, stays unknown
+    expect(versions(parseMavenDependencies(pom('')))['org.a:deep']).toBe('unknown');
+    expect(versions(parseMavenDependencies(pom('<p0>${p5000}</p0>')))['org.a:deep']).toBe('unknown');
   });
 });

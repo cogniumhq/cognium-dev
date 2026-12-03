@@ -1076,30 +1076,40 @@ const MAX_PROPERTY_VALUE = 256;
  * more than `MAX_PROPERTY_VALUE` characters, is left out.
  */
 function resolvePomProperties(raw: ReadonlyMap<string, string>): Map<string, string> {
-  // A name is set to null before its value is expanded, so a name met again on its own path reads as
-  // null: the cycle's result. Every stored value is at most MAX_PROPERTY_VALUE long, so one expansion
-  // is bounded by the raw value's length times that.
+  // Depth-first over the references with an explicit stack, not recursion, so a long chain
+  // (`<p1>${p0}</p1>`, `<p2>${p1}</p2>`, …) cannot overflow the call stack. A name is set to null
+  // when it is entered, before its references are resolved, so a name met again on its own path
+  // reads as null: the cycle's result. Every stored value is at most MAX_PROPERTY_VALUE long, so one
+  // expansion is bounded by the raw value's length times that.
+  const ref = /\$\{([^}]*)\}/g;
   const done = new Map<string, string | null>();
-  const resolveName = (name: string): string | null => {
-    const known = done.get(name);
-    if (known !== undefined) return known;
-    const value = raw.get(name);
-    if (value === undefined) return null;
+  const stack: Array<{ name: string; value: string; refs: string[]; next: number }> = [];
+  const enter = (name: string, value: string): void => {
     done.set(name, null);
-    let ok = true;
-    const out = value.replace(/\$\{([^}]*)\}/g, (_, ref: string) => {
-      const v = resolveName(ref);
-      if (v === null) ok = false;
-      return v ?? '';
-    });
-    const result = ok && out.length <= MAX_PROPERTY_VALUE && !out.includes('${') ? out : null;
-    done.set(name, result);
-    return result;
+    stack.push({ name, value, refs: [...value.matchAll(ref)].map(m => m[1]), next: 0 });
   };
   const props = new Map<string, string>();
-  for (const name of raw.keys()) {
-    const v = resolveName(name);
-    if (v !== null) props.set(name, v);
+  for (const [start, startValue] of raw) {
+    if (!done.has(start)) enter(start, startValue);
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      if (frame.next < frame.refs.length) {
+        const name = frame.refs[frame.next++];
+        const value = raw.get(name);
+        if (value !== undefined && !done.has(name)) enter(name, value);
+        continue;
+      }
+      stack.pop();
+      let ok = true;
+      const out = frame.value.replace(ref, (_, name: string) => {
+        const v = done.get(name) ?? null;
+        if (v === null) ok = false;
+        return v ?? '';
+      });
+      done.set(frame.name, ok && out.length <= MAX_PROPERTY_VALUE && !out.includes('${') ? out : null);
+    }
+    const v = done.get(start) ?? null;
+    if (v !== null) props.set(start, v);
   }
   return props;
 }
