@@ -45,6 +45,14 @@ export interface SourcePattern {
    */
   languages?: SupportedLanguage[];
 
+  /**
+   * Apply the pattern only to files that import one of these modules, as
+   * `SinkPattern.requires_import`: for a hook or function whose name several
+   * libraries export with different meanings (`useRoute` in React
+   * Navigation and in Vue Router).
+   */
+  requires_import?: string[];
+
   note?: string;
 }
 
@@ -122,6 +130,15 @@ export interface SinkPattern {
    */
   safe_if_stream_arg_at?: number;
   /**
+   * Suppress the sink when the argument at the given 0-indexed position is a
+   * Go `context.Context` value (`ctx`, `context.Background()`, `r.Context()`).
+   * Used by the sqlx `Get` / `Select` sinks, whose argument 0 is a
+   * destination: a context there means another library's method of the same
+   * name (`rdb.Get(ctx, key)`). Positive evidence only, like
+   * `safe_if_stream_arg_at`.
+   */
+  safe_if_context_arg_at?: number;
+  /**
    * When true, the sink matches even if `receiver_type` is unresolved at the
    * call site, provided the receiver expression is a dotted property chain
    * (e.g. `req.db.query`, `ctx.app.db.execute`). This handles Express-style
@@ -148,6 +165,8 @@ export interface SanitizerPattern {
   annotation?: string;
   removes: SinkType[];  // Which sink types this sanitizes
   note?: string;
+  /** Languages the pattern applies to (all when absent), as for sources and sinks. */
+  languages?: SupportedLanguage[];
 }
 
 // =============================================================================

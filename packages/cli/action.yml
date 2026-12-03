@@ -1,5 +1,5 @@
-name: 'cognium-dev SAST scan'
-description: 'Deterministic static analysis for security vulnerabilities via taint tracking. Supports Java, JavaScript, TypeScript, Python, Go, Rust, Bash, and HTML.'
+name: 'cognium scan'
+description: 'Runs cognium, the open-source checking engine behind Cognium Autonomous Loop: deterministic static analysis (SAST) with taint tracking, SARIF upload to code scanning.'
 author: 'Cognium Labs'
 
 branding:
@@ -40,7 +40,7 @@ inputs:
     required: false
     default: 'true'
   version:
-    description: 'cognium-dev npm version to install (e.g. "3.23.3" or "latest")'
+    description: 'cognium npm version to install (e.g. "5.0.0" or "latest")'
     required: false
     default: 'latest'
 
@@ -55,15 +55,15 @@ outputs:
 runs:
   using: 'composite'
   steps:
-    - name: Install cognium-dev
+    - name: Install cognium
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
       run: |
         if [ "$INPUT_VERSION" = "latest" ]; then
-          npm install -g cognium-dev
+          npm install -g cognium
         else
-          npm install -g "cognium-dev@$INPUT_VERSION"
+          npm install -g "cognium@$INPUT_VERSION"
         fi
 
     - name: Run security scan
@@ -84,7 +84,7 @@ runs:
         [ -n "$INPUT_EXCLUDE_CWE" ] && args+=(--exclude-cwe "$INPUT_EXCLUDE_CWE")
         [ "$INPUT_EXCLUDE_TESTS" = "true" ] && args+=(--exclude-tests)
 
-        cognium-dev scan "$INPUT_PATH" "${args[@]}" || EXIT_CODE=$?
+        cognium scan "$INPUT_PATH" "${args[@]}" || EXIT_CODE=$?
 
         if [ "$INPUT_FORMAT" = "sarif" ] && [ -n "$INPUT_OUTPUT" ]; then
           echo "sarif-file=$INPUT_OUTPUT" >> "$GITHUB_OUTPUT"
@@ -108,4 +108,4 @@ runs:
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: ${{ inputs.output }}
-        category: cognium-dev
+        category: cognium

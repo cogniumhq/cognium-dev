@@ -251,6 +251,17 @@ function buildJavaDFGBody(tree: Tree, cache?: NodeCache): DFG {
     scopeStack.pop();
   }
 
+  // Static and instance initializer blocks run like method bodies
+  for (const block of javaInitializerBlocks(tree, cache)) {
+    scopeStack.push(new Map());
+    const result = processBlock(block, defIdCounter, useIdCounter, scopeStack, false);
+    defs.push(...result.defs);
+    uses.push(...result.uses);
+    defIdCounter = result.nextDefId;
+    useIdCounter = result.nextUseId;
+    scopeStack.pop();
+  }
+
   // Also extract field definitions
   const classes = getNodesFromCache(tree.rootNode, 'class_declaration', cache);
   for (const cls of classes) {
@@ -270,6 +281,45 @@ function buildJavaDFGBody(tree: Tree, cache?: NodeCache): DFG {
   linkMultiLineValues(chains, uses);
 
   return { defs, uses, chains };
+}
+
+/**
+ * The bodies of `static { … }` blocks and of instance initializers (a block
+ * directly in a class or enum body), in source order. A block of an anonymous
+ * or local class inside a method, constructor, lambda or another initializer
+ * is left out: it is already processed as part of that enclosing body.
+ */
+function javaInitializerBlocks(tree: Tree, cache?: NodeCache): Node[] {
+  const blocks: Node[] = [];
+  for (const init of getNodesFromCache(tree.rootNode, 'static_initializer', cache)) {
+    const block = init.namedChildren.find(c => c?.type === 'block');
+    if (block && !insideJavaBody(init)) blocks.push(block);
+  }
+  for (const type of ['class_body', 'enum_body_declarations']) {
+    for (const body of getNodesFromCache(tree.rootNode, type, cache)) {
+      if (insideJavaBody(body)) continue;
+      for (const child of body.namedChildren) {
+        if (child?.type === 'block') blocks.push(child);
+      }
+    }
+  }
+  return blocks.sort((a, b) => a.startIndex - b.startIndex);
+}
+
+/** Whether `node` sits inside a method, constructor, lambda or initializer block. */
+function insideJavaBody(node: Node): boolean {
+  for (let cur = node.parent; cur; cur = cur.parent) {
+    switch (cur.type) {
+      case 'method_declaration':
+      case 'constructor_declaration':
+      case 'lambda_expression':
+      case 'static_initializer':
+        return true;
+      case 'block':
+        if (cur.parent?.type === 'class_body' || cur.parent?.type === 'enum_body_declarations') return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -2434,7 +2484,7 @@ function processGoBlock(
     }
   };
 
-  walkTree(node, (child) => {
+  walkGoJoiningIfArms(node, scopeStack, (child) => {
     if (child.type === 'short_var_declaration') {
       // x, y := expr
       const left = child.childForFieldName('left');
@@ -2510,6 +2560,116 @@ function processGoBlock(
   });
 }
 
+/** The function scope of the Go walk: its reaching defs and the alternates parked on it. */
+interface GoScopeState {
+  defs: Map<string, number>;
+  alts: Map<string, number[]>;
+}
+
+function snapshotGoScope(scopeStack: Map<string, number>[]): GoScopeState {
+  const top = currentScope(scopeStack);
+  const alts = new Map<string, number[]>();
+  for (const [name, ids] of alternateDefs.get(top) ?? []) alts.set(name, [...ids]);
+  return { defs: new Map(top), alts };
+}
+
+function restoreGoScope(scopeStack: Map<string, number>[], state: GoScopeState): void {
+  const top = currentScope(scopeStack);
+  top.clear();
+  for (const [name, id] of state.defs) top.set(name, id);
+  const alts = new Map<string, number[]>();
+  for (const [name, ids] of state.alts) alts.set(name, [...ids]);
+  alternateDefs.set(top, alts);
+}
+
+/**
+ * Join the two arms of a Go `if`. `thenArm` is the scope after the
+ * consequence; the live scope is the one after the alternative, or the scope
+ * from before the `if` when there is none. A name the two leave bound to
+ * different defs is reached by both after the `if`: the live one stays the
+ * reaching def and the other becomes an alternate. A name both arms assign
+ * keeps only the arm defs, since every path writes it.
+ */
+function joinGoIfArms(scopeStack: Map<string, number>[], thenArm: GoScopeState): void {
+  const top = currentScope(scopeStack);
+  const alts = alternateDefs.get(top) ?? new Map<string, number[]>();
+  const names = new Set<string>([...thenArm.defs.keys(), ...top.keys(), ...thenArm.alts.keys()]);
+  for (const name of names) {
+    const a = thenArm.defs.get(name);
+    const b = top.get(name);
+    const ids = new Set<number>([...(thenArm.alts.get(name) ?? []), ...(alts.get(name) ?? [])]);
+    let primary = b;
+    if (a !== undefined && a !== b) {
+      if (b === undefined) primary = a;
+      else ids.add(a);
+    }
+    if (primary !== undefined) {
+      top.set(name, primary);
+      ids.delete(primary);
+    }
+    if (ids.size > 0) alts.set(name, [...ids]);
+    else alts.delete(name);
+  }
+  alternateDefs.set(top, alts);
+}
+
+/**
+ * Pre-order walk of a Go function body, as `walkTree`, except that the arms of
+ * an `if` may or may not run. A def made in one arm no longer replaces the def
+ * that reached the `if`: after it both reach, so
+ *
+ *     dest := r.URL.Query().Get("to")
+ *     if dest == "" { dest = "/home" }
+ *     http.Redirect(w, r, dest, http.StatusFound)
+ *
+ * gives the `dest` use on the last line both defs. The alternative arm starts
+ * from the scope before the `if`, not from what the consequence assigned.
+ */
+function walkGoJoiningIfArms(
+  root: Node,
+  scopeStack: Map<string, number>[],
+  visitor: (node: Node) => void,
+): void {
+  type Item = Node | (() => void);
+  const stack: Item[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (typeof current === 'function') {
+      current();
+      continue;
+    }
+    visitor(current);
+    const items: Item[] = [];
+    const consequence = current.type === 'if_statement' ? current.childForFieldName('consequence') : null;
+    if (consequence) {
+      const frame: { before?: GoScopeState; thenArm?: GoScopeState } = {};
+      for (let i = 0; i < current.childCount; i++) {
+        const child = current.child(i);
+        if (!child) continue;
+        if (child.id === consequence.id) {
+          items.push(
+            () => { frame.before = snapshotGoScope(scopeStack); },
+            child,
+            () => {
+              frame.thenArm = snapshotGoScope(scopeStack);
+              if (frame.before) restoreGoScope(scopeStack, frame.before);
+            },
+          );
+        } else {
+          items.push(child);
+        }
+      }
+      items.push(() => { if (frame.thenArm) joinGoIfArms(scopeStack, frame.thenArm); });
+    } else {
+      for (let i = 0; i < current.childCount; i++) {
+        const child = current.child(i);
+        if (child) items.push(child);
+      }
+    }
+    for (let i = items.length - 1; i >= 0; i--) stack.push(items[i]);
+  }
+}
+
 /**
  * Process a Go var declaration (var x = value or var x type = value).
  */
@@ -2539,6 +2699,7 @@ function processGoVarDecl(
       };
       defs.push(def);
       currentScope(scopeStack).set(varName, def.id);
+      alternateDefs.get(currentScope(scopeStack))?.delete(varName);
     }
   }
 }
@@ -2563,6 +2724,7 @@ function extractGoLhsDefs(
     };
     defs.push(def);
     currentScope(scopeStack).set(varName, def.id);
+    alternateDefs.get(currentScope(scopeStack))?.delete(varName);
   } else if (left.type === 'expression_list') {
     // Multiple return: x, err := ...
     for (let i = 0; i < left.childCount; i++) {
@@ -2578,6 +2740,7 @@ function extractGoLhsDefs(
         };
         defs.push(def);
         currentScope(scopeStack).set(varName, def.id);
+        alternateDefs.get(currentScope(scopeStack))?.delete(varName);
       }
     }
   }
@@ -2616,6 +2779,11 @@ function extractGoUses(
         line: child.startPosition.row + 1,
         def_id: defId,
       });
+      // A def made in one arm of an earlier `if` also reaches this use.
+      for (const alt of findAlternateDefs(varName, scopeStack)) {
+        if (alt === defId) continue;
+        uses.push({ id: uses.length + 1, variable: varName, line: child.startPosition.row + 1, def_id: alt });
+      }
     }
   });
 }

@@ -36,6 +36,7 @@ export {
   type ClassHeritage,
   type ClassExtendsTarget,
   type FieldUseEdge,
+  type OpenField,
   type ImportEdge,
   type LoadEdge,
   COMPUTED_MODULE_LOAD,
@@ -51,6 +52,7 @@ export {
   type TestRunnerTable,
   type ToolFileRow,
   type ExpoTable,
+  type PlatformFilesTable,
 } from './ts-entry-tables.js';
 export {
   buildJavaGraph,

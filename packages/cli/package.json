@@ -1,21 +1,16 @@
 {
   "name": "cognium-dev",
-  "version": "4.23.0",
-  "description": "Static Application Security Testing CLI for detecting security vulnerabilities via taint tracking",
+  "version": "4.26.2",
+  "description": "Deprecated: cognium-dev is now cognium. This release runs cognium with the same arguments; install it with npm i -g cognium",
   "bin": {
-    "cognium-dev": "dist/cli.js"
+    "cognium-dev": "forward.mjs"
   },
   "scripts": {
-    "build": "node scripts/build.mjs",
-    "build:standalone": "node scripts/build.mjs --standalone",
-    "dev": "bun run src/cli.ts",
     "test": "bun test",
-    "clean": "rm -rf dist cognium-dev cognium-dev-* *.bun-build wasm",
-    "typecheck": "tsc --noEmit",
-    "version": "node -e \"const v = require('./package.json').version; require('fs').writeFileSync('src/version.ts', '/**\\n * Version information\\n *\\n * Kept in sync with package.json via the \\`version\\` npm lifecycle script.\\n * Do not edit manually — use \\`npm version patch|minor|major\\` instead.\\n */\\nexport const version = \\x27' + v + '\\x27;\\n')\" && git add src/version.ts",
-    "dogfood": "bun run src/cli.ts scan src/ -q",
-    "prepublishOnly": "bun run build",
-    "test:coverage": "bun test --coverage"
+    "test:coverage": "bun test --coverage",
+    "typecheck": "node --check forward.mjs",
+    "clean": "rm -f *.tgz",
+    "prepublishOnly": "node --check forward.mjs"
   },
   "keywords": [
     "security",
@@ -30,7 +25,9 @@
     "devops",
     "devsecops",
     "cwe",
-    "owasp"
+    "owasp",
+    "cognium",
+    "sarif"
   ],
   "author": {
     "name": "Cognium Labs",
@@ -55,7 +52,8 @@
   },
   "type": "module",
   "files": [
-    "dist",
+    "forward.mjs",
+    "action.yml",
     "README.md",
     "LICENSE"
   ],
@@ -64,14 +62,6 @@
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
-    "@cognium/project-profile-detect": "1.1.2",
-    "circle-ir": "4.23.0"
-  },
-  "devDependencies": {
-    "@types/node": "^26.6.6",
-    "ajv": "^8.17.1",
-    "ajv-draft-04": "^1.0.0",
-    "bun-types": "^1.4.5",
-    "typescript": "^7.0.2"
+    "cognium": "^5.0.0"
   }
 }

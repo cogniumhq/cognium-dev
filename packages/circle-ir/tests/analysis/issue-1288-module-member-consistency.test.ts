@@ -1,5 +1,6 @@
 /**
- * #1288 S2: module / field verdicts must not contradict member may-be-live (#952 repro).
+ * #1288 S2 / cognium-ai#952: a module follows its members, and a dynamic
+ * call on one namespace does not make an unimported module may-be-live.
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
@@ -68,14 +69,16 @@ describe('issue #1288 module/field verdict consistency', () => {
     expect(v['app/expo-app/src/lib/handlers:onB']).toBe('may-be-live');
     expect(v['app/expo-app/src/lib/handlers']).not.toBe('dead');
 
-    expect(v['app/expo-app/src/lib/plugins:Registry.run']).toBe('may-be-live');
-    expect(v['app/expo-app/src/lib/plugins']).toBe('may-be-live');
-    expect(v['app/expo-app/src/lib/plugins:Registry.count']).toBe('may-be-live');
+    // Nothing imports plugins.ts, so its dynamic `this` never runs. The class and its field stay dead together.
+    expect(v['app/expo-app/src/lib/plugins:Registry.run']).toBe('dead');
+    expect(v['app/expo-app/src/lib/plugins']).toBe('dead');
+    expect(v['app/expo-app/src/lib/plugins:Registry.count']).toBe('dead');
+    expect(v['app/expo-app/src/lib/plugins:Registry.helper']).toBe('dead');
 
-    expect(v['app/expo-app/src/lib/orphan:neverCalled']).toBe('may-be-live');
-    expect(v['app/expo-app/src/lib/orphan']).toBe('may-be-live');
+    // No importer and not the namespace the dynamic call names.
+    expect(v['app/expo-app/src/lib/orphan:neverCalled']).toBe('dead');
+    expect(v['app/expo-app/src/lib/orphan']).toBe('dead');
 
     expect(deadCodeConsistencyViolations(r.facts, g)).toEqual([]);
-    expect(v['app/expo-app/src/lib/plugins:Registry.helper']).toBe('may-be-live');
   });
 });

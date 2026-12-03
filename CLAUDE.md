@@ -8,7 +8,7 @@ This file provides guidance to Claude Code when working with this repository.
 
 This is a monorepo containing:
 - **`packages/circle-ir`** — Core SAST library (npm: `circle-ir`)
-- **`packages/cli`** — Command-line interface (npm: `cognium-dev`)
+- **`packages/cli`** — the deprecated `cognium-dev` forwarder (npm: `cognium-dev`): `forward.mjs` runs `cognium` 5, and `action.yml` keeps the GitHub Action's `uses:` path. The CLI itself is `cognium`, built in [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp)
 
 ## Architecture
 
@@ -21,8 +21,7 @@ cognium-dev/
 │   │   ├── docs/           # SPEC.md, PASSES.md, ARCHITECTURE.md
 │   │   └── wasm/           # Tree-sitter grammars
 │   │
-│   └── cli/                # CLI wrapper
-│       └── src/            # 2.1K LOC TypeScript
+│   └── cli/                # cognium-dev forwarder (forward.mjs) + GitHub Action (action.yml)
 │
 ├── package.json            # Workspace root
 └── tsconfig.base.json      # Shared TypeScript config
@@ -34,7 +33,7 @@ cognium-dev/
 - **Browser + Node.js compatible (CRITICAL)** — circle-ir MUST run in both environments. No Node.js-specific APIs (`process`, `fs`, `path`, `child_process`, `os`) in library code.
 - **TypeScript strict mode** — All code must use strict TypeScript. No `any` types without justification.
 - **Unit test coverage ≥75%** — Run `npm run test:coverage` in packages/circle-ir to verify.
-- **Minimal dependencies** — circle-ir only depends on `web-tree-sitter` and `yaml`. CLI only depends on `circle-ir`.
+- **Minimal dependencies** — circle-ir only depends on `web-tree-sitter` and `yaml`. The `cognium-dev` forwarder only depends on `cognium`.
 - **No cross-repo modifications (CRITICAL)** — Claude tooling operating in the cognium-dev workspace **must not** create, edit, delete, `npm install`, `bun install`, `git`-touch, or otherwise modify any file outside `/Users/eyal/work/cogniumhq/cognium-dev/` (i.e. outside `packages/circle-ir/` and `packages/cli/`). Sibling repositories (`cognium-ai`, `circle-ir-ai`, `testharness`, `techspec`, etc.) are owned by their own teams and their own Claude sessions. When cognium-dev work has cross-repo implications (dep bumps, breaking API changes, harness reruns, npm publishing), **do not touch the other repo**: surface a handoff spec here in chat (versions, exact commands, expected diffs, comparison baselines) so the human can hand it off to the owning team. Read-only inspection of sibling repos (e.g. `Read`, `Grep`) is allowed for context gathering; any mutating operation is not.
 - **Public repository** — Do not copy text, code, or notes from any other checkout into this repo. Do not add scan output, customer findings, tokens, private keys, or unpublished internal design. See `.cursor/rules/public-repo.mdc`.
 
@@ -47,7 +46,7 @@ If you run a Cognium track here, start from your track's START.md and follow its
 ```bash
 # From repository root
 npm install                 # Install all workspace dependencies
-npm run build               # Build both packages
+npm run build               # Build the workspace packages
 npm run test                # Run all tests
 npm run typecheck           # Type check all packages
 
@@ -57,10 +56,8 @@ npm run build:all           # Full build (tsc + browser + core bundles)
 npm run test                # Run tests
 npm run test:coverage       # Run with coverage report
 
-# From packages/cli
-bun run build               # Build CLI for npm
-bun run build:standalone    # Build standalone binary
-bun run dev scan <path>     # Run CLI in development mode
+# From packages/cli (the forwarder; no build step)
+bun test                    # Forwarder tests
 ```
 
 ## Key Components
@@ -81,11 +78,7 @@ Measured on published cognium-dev 4.12.0 with the scripts in `bench/sast/` (meth
 
 ### CLI
 
-Thin wrapper providing:
-- Command-line interface (`cognium-dev scan`, `cognium-dev metrics`)
-- Output formats: Text (colored), JSON, SARIF 2.1.0
-- Zero-dependency utilities (colors, spinner, arg parsing)
-- Cross-file taint path rendering
+The CLI is `cognium` 5, in [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp) `packages/cli`; CLI changes go there. `packages/cli` here holds only the deprecated `cognium-dev` forwarder (`forward.mjs`, which runs the installed `cognium` with the same arguments) and the GitHub Action (`action.yml`, which installs `cognium`).
 
 ## Testing
 
@@ -93,7 +86,7 @@ Thin wrapper providing:
 # circle-ir (1799 tests, vitest)
 cd packages/circle-ir && npm test
 
-# CLI (bun test)
+# cognium-dev forwarder (bun test)
 cd packages/cli && bun test
 ```
 
@@ -127,7 +120,7 @@ cd packages/cli && bun test
 - `packages/circle-ir/docs/PASSES.md` — Pass + metric registry with CWEs
 - `packages/circle-ir/docs/ARCHITECTURE.md` — System design and ADRs
 - `packages/circle-ir/TODO.md` — Phase-based action plan
-- `packages/cli/README.md` — User-facing CLI documentation
+- `packages/cli/README.md` — the `cognium-dev` forwarder and the GitHub Action
 
 ## Relationship to Cognium Platform
 
