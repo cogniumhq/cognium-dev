@@ -13,6 +13,8 @@
  */
 import { describe, it, beforeAll, expect } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/index.js';
+import { propagateTaint } from '../../src/analysis/taint-propagation.js';
+import { CodeGraph } from '../../src/graph/index.js';
 
 type R = Awaited<ReturnType<typeof analyze>>;
 const sinkTypes = (r: R) => new Set((r.taint.flows ?? []).map(f => f.sink_type));
@@ -72,6 +74,86 @@ app.get('/audit', audit);
 `;
     const r = await analyze(code, 'json_log.ts', 'typescript');
     expect(sinkTypes(r).has('log_injection')).toBe(false);
+  });
+
+  const logHandler = (body: string) => `import express from 'express';
+const app = express();
+export function audit(req, res) {
+${body}
+  res.send('ok');
+}
+app.get('/audit', audit);
+`;
+
+  it.each([
+    ['source on the JSON line', `  const who = JSON.stringify(req.query.user);
+  const msg = 'audit ' + who;
+  console.log(msg);`],
+    ['JSON hop from a tainted variable', `  const raw = req.query.user;
+  const who = JSON.stringify(raw);
+  const msg = 'audit ' + who;
+  console.log(msg);`],
+    ['two reassignments after the JSON call', `  const who = JSON.stringify(req.query.user);
+  const line = who;
+  const msg = 'audit ' + line;
+  console.log(msg);`],
+  ])('a JSON.stringify value reassigned before a log call is still credited (%s)', async (_label, body) => {
+    const r = await analyze(logHandler(body), 'json_log2.ts', 'typescript');
+    expect(sinkTypes(r).has('log_injection')).toBe(false);
+  });
+
+  it('control: a non-JSON reassignment before a log call still reports', async () => {
+    const body = `  const who = String(req.query.user);
+  const msg = 'audit ' + who;
+  console.log(msg);`;
+    const r = await analyze(logHandler(body), 'plain_log.ts', 'typescript');
+    expect(sinkTypes(r).has('log_injection')).toBe(true);
+  });
+
+  // The engine's sink check on its own (`propagateTaint`), without the pass's
+  // later filters: a JSON call before a reassignment is credited there too.
+  describe('propagateTaint sink check', () => {
+    const engineFlows = async (body: string) => {
+      const r = await analyze(logHandler(body), 'engine_log.ts', 'typescript');
+      const graph = new CodeGraph(r);
+      const { flows } = propagateTaint(graph, r.taint.sources, r.taint.sinks, r.taint.sanitizers ?? [], undefined, logHandler(body));
+      return new Set(flows.map(f => f.sink.type));
+    };
+
+    it.each([
+      ['source on the JSON line', `  const who = JSON.stringify(req.query.user);
+  const msg = 'audit ' + who;
+  console.log(msg);`],
+      ['JSON hop from a tainted variable', `  const raw = req.query.user;
+  const who = JSON.stringify(raw);
+  const msg = 'audit ' + who;
+  console.log(msg);`],
+    ])('JSON.stringify -> reassign -> log: no log_injection (%s)', async (_label, body) => {
+      expect((await engineFlows(body)).has('log_injection')).toBe(false);
+    });
+
+    it('control: a non-JSON reassignment before a log call still reports', async () => {
+      const body = `  const raw = req.query.user;
+  const who = String(raw);
+  const msg = 'audit ' + who;
+  console.log(msg);`;
+      expect((await engineFlows(body)).has('log_injection')).toBe(true);
+    });
+
+    it('control: a raw operand next to the JSON call still reports', async () => {
+      const body = `  const raw = req.query.user;
+  const who = JSON.stringify(raw) + raw;
+  const msg = 'audit ' + who;
+  console.log(msg);`;
+      expect((await engineFlows(body)).has('log_injection')).toBe(true);
+    });
+  });
+
+  it('a reassigned JSON.stringify value is still credited only for log_injection, not SQL', async () => {
+    const code = handler('JSON.stringify(raw)', `const q = "SELECT * FROM t WHERE n='" + value + "'";
+  db.query(q)`);
+    const r = await analyze(code, 'json_sql2.js', 'javascript');
+    expect(sinkTypes(r).has('sql_injection')).toBe(true);
   });
 
   it('Rust str.parse coercion still cleans a command', async () => {
