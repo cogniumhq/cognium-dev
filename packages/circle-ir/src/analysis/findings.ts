@@ -26,6 +26,7 @@ import {
   getSinkDescription,
 } from './rules.js';
 import { isNonExecutableSourceLine } from './non-executable-lines.js';
+import { pythonImportAliases, xxeRemediation } from './xxe-remediation.js';
 import { isPythonWebParamSource } from './python-web-params.js';
 import { ARGV_NO_SHELL_TAG } from './js-spawn-argv.js';
 import { REACT_BLOCKS_JAVASCRIPT_URL_TAG } from './jsx-url-attribute-gate.js';
@@ -36,6 +37,17 @@ import { ruleSinkType } from './template-injection.js';
 import { declAt } from '../path-set/path-set.js';
 import { digest128 } from '../stable-ids/hash.js';
 import type { StableIdFile } from '../stable-ids/types.js';
+
+/**
+ * Remediation for a sink. XXE names the parser kind and its one-line
+ * hardening when the sink identifies the parser; every other type keeps the
+ * rule's generic text. `pyAliases` resolves Python `etree` receivers to lxml
+ * or the stdlib ElementTree.
+ */
+function remediationFor(sink: TaintSink, pyAliases: () => ReadonlyMap<string, string> | undefined): string {
+  const generic = getRemediation(sink.type);
+  return sink.type === 'xxe' ? xxeRemediation(sink, generic, pyAliases()) : generic;
+}
 
 /**
  * Generate vulnerability findings from taint analysis results.
@@ -68,6 +80,13 @@ export function generateFindings(
 ): Finding[] {
   const flows = flowsArg ?? [];
   const findings: Finding[] = [];
+  // Python import bindings, read once and only when an xxe finding needs them.
+  let pyAliasMap: ReadonlyMap<string, string> | undefined;
+  const pyAliases = (): ReadonlyMap<string, string> | undefined => {
+    if (language !== 'python' || sourceCode === undefined) return undefined;
+    pyAliasMap ??= pythonImportAliases(sourceCode);
+    return pyAliasMap;
+  };
   // cognium-dev#361 — method ranges for the proximity gate below. Optional and
   // trailing: a caller that does not pass `types` keeps the pre-existing
   // line-window behaviour exactly.
@@ -259,7 +278,8 @@ export function generateFindings(
       // Measured on Juliet C#, 1,658 such pairings — 1,338 of them
       // path_traversal, and every one findings-only with no flow behind it.
       //
-      // Scoped to C# and, for Java, to request-derived sources (#387).
+      // Scoped to C# and, for Java, to request-derived and line-read sources
+      // (#387).
       //
       // Java's broader form was measured and rejected: on OWASP BenchmarkJava
       // it also removed pairings whose "source" is a `file_input` / `db_input`
@@ -272,9 +292,13 @@ export function generateFindings(
       // through a loop or a field, and both of those are flow-backed or
       // exempted below, so that direction is safe to drop. Java
       // `pref.setPath(request.getRequestURI())` after `new Cookie(n, v)` is the
-      // shape this removes.
+      // shape this removes. Java `io_input` (`readLine`, `Scanner.next*`) read
+      // after the sink is the C# stream case above: on Juliet Java every such
+      // pairing reads from the stream the sink just opened, and OWASP
+      // BenchmarkJava has none.
       if (
-        (language === 'csharp' || (language === 'java' && source.type.startsWith('http_'))) &&
+        (language === 'csharp' ||
+          (language === 'java' && (source.type.startsWith('http_') || source.type === 'io_input'))) &&
         flowsKnown &&
         source.line > sink.line &&
         !isFlowBacked(sink.type, sink.line) &&
@@ -397,7 +421,7 @@ export function generateFindings(
           path: pathResult.hops.length > 0 ? pathResult.hops : undefined,
           exploitable: pathResult.pathExists && confidence > 0.7,
           explanation: generateExplanation(source, sink, pathResult),
-          remediation: getRemediation(sink.type),
+          remediation: remediationFor(sink, pyAliases),
           verification: {
             graph_path_exists: pathResult.pathExists,
             flow_backed: isFlowBacked(sink.type, sink.line),
@@ -472,7 +496,7 @@ export function generateFindings(
       path: hops.length > 0 ? (hops as never[]) : undefined,
       exploitable: fl.confidence > 0.7,
       explanation: generateExplanation(src as TaintSource, sink, pathResult),
-      remediation: getRemediation(sink.type),
+      remediation: remediationFor(sink, pyAliases),
       verification: {
         graph_path_exists: true,
         // #387 — derived FROM a flow by construction, so backed by definition.
