@@ -216,7 +216,7 @@ interface CallInfo {
     line: number;
     column: number;
   };
-  in_method: string | null;  // Java: `<clinit>` / `<init>` in a static / instance field initializer
+  in_method: string | null;  // Java: `<clinit>` / `<init>` in a static / instance initializer block or field initializer
 }
 
 interface ArgumentInfo {
