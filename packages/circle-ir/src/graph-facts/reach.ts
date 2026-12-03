@@ -17,8 +17,12 @@
  * - **unresolved**: call sites in reached bodies that the call graph could
  *   not bind and that could bind to the declaration — same method name, or a
  *   computed callee — plus registrations whose handler was not resolved.
- *   A module is reached this way only by a module load with a computed
- *   specifier (`import(name)`, methodName `<module>`).
+ *   A computed property call on a module namespace or on `this` carries
+ *   `binds` (the members it could name) and does not reach any other
+ *   declaration. A module is reached this way only by a module load with a
+ *   computed specifier (`import(name)`, methodName `<module>`).
+ *   `openFields` is a `this[k]` read or an escaping `this` in a reached body:
+ *   it can read the listed fields and is not a call site.
  *
  * Each path is the shortest of its class (breadth-first, deterministic:
  * adjacency in id order). `partial[]` lists files that did not parse; their
@@ -51,7 +55,23 @@ export interface ReachInput {
    * `import()` / `require()`).
    */
   loads?: readonly { from: string; to: string; site?: ReachSite }[];
-  unresolved: readonly { from: string; methodName: string; site: ReachSite; reason: UnresolvedReason }[];
+  unresolved: readonly {
+    from: string;
+    methodName: string;
+    site: ReachSite;
+    reason: UnresolvedReason;
+    /**
+     * When set, the site can name only these declarations (a computed
+     * property on a known module namespace or on `this`). Absent, a computed
+     * callee can name any declaration.
+     */
+    binds?: readonly string[];
+  }[];
+  /**
+   * A body that runs may read these fields without naming them: `this[k]`,
+   * or `this` leaving the body. Not call sites.
+   */
+  openFields?: readonly { from: string; to: string; site: ReachSite }[];
   /** `constructors`: run with the entry's type when its runtime instantiates it (Java); rooted with it. */
   entries: readonly { id: string; kind: EntryKind; certainty: EntryCertainty; method?: string; path?: string; file: string; line: number; constructors?: readonly string[] }[];
   /**
@@ -299,6 +319,8 @@ export const COMPUTED_LOAD = '<module>';
 /**
  * Unresolved sites in reached bodies that could bind to `d`: a non-external
  * site with `d`'s name, a computed callee, or an unresolved registration.
+ * A site with `binds` names only those declarations. A field is named only
+ * that way, or by `openFields` (`this[k]`, an escaping `this`).
  * For a module: a module load with a computed specifier.
  */
 /** Whether `d` is, or is declared in, one of `types` (a bound registration's types, #1092). */
@@ -326,15 +348,32 @@ function declIndex(input: ReachInput): Map<string, StableDecl> {
 }
 
 export function couldReach(input: ReachInput, reached: ReadonlySet<string>, d: StableDecl, boundRegistrations = false): CouldReachSite[] {
-  if (d.kind === 'field') return [];
-  const isModule = d.kind === 'module';
   const out: CouldReachSite[] = [];
+  const pushCall = (u: { from: string; methodName: string; reason: string; site: ReachSite }): void => {
+    out.push({ kind: 'call', from: u.from, methodName: u.methodName, reason: u.reason, site: u.site });
+  };
+  if (d.kind === 'field') {
+    for (const u of input.unresolved) {
+      if (u.reason === 'external' || !reached.has(u.from) || !u.binds?.includes(d.id)) continue;
+      pushCall(u);
+    }
+    for (const o of input.openFields ?? []) {
+      if (o.to !== d.id || !reached.has(o.from)) continue;
+      out.push({ kind: 'call', from: o.from, methodName: '<field>', reason: 'dynamic', site: o.site });
+    }
+    return out.sort(bySite);
+  }
+  const isModule = d.kind === 'module';
   for (const u of input.unresolved) {
     if (u.reason === 'external' || !reached.has(u.from)) continue;
+    if (u.binds) {
+      if (!isModule && u.binds.includes(d.id)) pushCall(u);
+      continue;
+    }
     const load = u.methodName === COMPUTED_LOAD;
     if (isModule !== load) continue;
     const computed = u.methodName.startsWith('<') || u.methodName.startsWith('(');
-    if (computed || u.methodName === d.name) out.push({ kind: 'call', from: u.from, methodName: u.methodName, reason: u.reason, site: u.site });
+    if (computed || u.methodName === d.name) pushCall(u);
   }
   if (isModule) return out.sort(bySite);
   for (const r of input.unresolvedRegistrations ?? []) {

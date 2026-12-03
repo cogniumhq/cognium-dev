@@ -26,13 +26,28 @@ import {
   getSinkDescription,
 } from './rules.js';
 import { isNonExecutableSourceLine } from './non-executable-lines.js';
+import { pythonImportAliases, xxeRemediation } from './xxe-remediation.js';
+import { isPythonWebParamSource } from './python-web-params.js';
 import { ARGV_NO_SHELL_TAG } from './js-spawn-argv.js';
+import { REACT_BLOCKS_JAVASCRIPT_URL_TAG } from './jsx-url-attribute-gate.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { walkBackwardDefs } from './dfg-walk.js';
 import { isProvablyLiteralExpression } from './literal-expression.js';
+import { ruleSinkType } from './template-injection.js';
 import { declAt } from '../path-set/path-set.js';
 import { digest128 } from '../stable-ids/hash.js';
 import type { StableIdFile } from '../stable-ids/types.js';
+
+/**
+ * Remediation for a sink. XXE names the parser kind and its one-line
+ * hardening when the sink identifies the parser; every other type keeps the
+ * rule's generic text. `pyAliases` resolves Python `etree` receivers to lxml
+ * or the stdlib ElementTree.
+ */
+function remediationFor(sink: TaintSink, pyAliases: () => ReadonlyMap<string, string> | undefined): string {
+  const generic = getRemediation(sink.type);
+  return sink.type === 'xxe' ? xxeRemediation(sink, generic, pyAliases()) : generic;
+}
 
 /**
  * Generate vulnerability findings from taint analysis results.
@@ -65,6 +80,13 @@ export function generateFindings(
 ): Finding[] {
   const flows = flowsArg ?? [];
   const findings: Finding[] = [];
+  // Python import bindings, read once and only when an xxe finding needs them.
+  let pyAliasMap: ReadonlyMap<string, string> | undefined;
+  const pyAliases = (): ReadonlyMap<string, string> | undefined => {
+    if (language !== 'python' || sourceCode === undefined) return undefined;
+    pyAliasMap ??= pythonImportAliases(sourceCode);
+    return pyAliasMap;
+  };
   // cognium-dev#361 — method ranges for the proximity gate below. Optional and
   // trailing: a caller that does not pass `types` keeps the pre-existing
   // line-window behaviour exactly.
@@ -256,7 +278,8 @@ export function generateFindings(
       // Measured on Juliet C#, 1,658 such pairings — 1,338 of them
       // path_traversal, and every one findings-only with no flow behind it.
       //
-      // Scoped to C# and, for Java, to request-derived sources (#387).
+      // Scoped to C# and, for Java, to request-derived and line-read sources
+      // (#387).
       //
       // Java's broader form was measured and rejected: on OWASP BenchmarkJava
       // it also removed pairings whose "source" is a `file_input` / `db_input`
@@ -269,9 +292,13 @@ export function generateFindings(
       // through a loop or a field, and both of those are flow-backed or
       // exempted below, so that direction is safe to drop. Java
       // `pref.setPath(request.getRequestURI())` after `new Cookie(n, v)` is the
-      // shape this removes.
+      // shape this removes. Java `io_input` (`readLine`, `Scanner.next*`) read
+      // after the sink is the C# stream case above: on Juliet Java every such
+      // pairing reads from the stream the sink just opened, and OWASP
+      // BenchmarkJava has none.
       if (
-        (language === 'csharp' || (language === 'java' && source.type.startsWith('http_'))) &&
+        (language === 'csharp' ||
+          (language === 'java' && (source.type.startsWith('http_') || source.type === 'io_input'))) &&
         flowsKnown &&
         source.line > sink.line &&
         !isFlowBacked(sink.type, sink.line) &&
@@ -394,7 +421,7 @@ export function generateFindings(
           path: pathResult.hops.length > 0 ? pathResult.hops : undefined,
           exploitable: pathResult.pathExists && confidence > 0.7,
           explanation: generateExplanation(source, sink, pathResult),
-          remediation: getRemediation(sink.type),
+          remediation: remediationFor(sink, pyAliases),
           verification: {
             graph_path_exists: pathResult.pathExists,
             flow_backed: isFlowBacked(sink.type, sink.line),
@@ -469,7 +496,7 @@ export function generateFindings(
       path: hops.length > 0 ? (hops as never[]) : undefined,
       exploitable: fl.confidence > 0.7,
       explanation: generateExplanation(src as TaintSource, sink, pathResult),
-      remediation: getRemediation(sink.type),
+      remediation: remediationFor(sink, pyAliases),
       verification: {
         graph_path_exists: true,
         // #387 — derived FROM a flow by construction, so backed by definition.
@@ -531,6 +558,19 @@ export function generateFindings(
     if (argvOnlyKeys.has(key) && !otherFlowKeys.has(key) && (f.severity === 'critical' || f.severity === 'high')) {
       f.severity = 'medium';
     }
+  }
+
+  // a JSX `href` sink whose every flow is tagged as guarded by React 19's
+  // `javascript:` URL blocking: report it at low.
+  const reactGuarded = new Set<string>();
+  const reactUnguarded = new Set<string>();
+  for (const fl of flows) {
+    const key = `${fl.sink_line}:${fl.sink_type}`;
+    (fl.tags?.includes(REACT_BLOCKS_JAVASCRIPT_URL_TAG) ? reactGuarded : reactUnguarded).add(key);
+  }
+  for (const f of deduped) {
+    const key = `${f.sink.line}:${f.type}`;
+    if (reactGuarded.has(key) && !reactUnguarded.has(key)) f.severity = 'low';
   }
 
   // Sort by severity and confidence
@@ -676,7 +716,7 @@ export function canSourceReachSink(sourceType: string, sinkType: SinkType): bool
     // `serialize.unserialize(req.cookies.profile)` was dropped while the req.body form fired.
     // cache_poisoning added (cognium-dev #900): request-derived strings written
     // into a shared in-memory cache (Map.set value arg, OIDC/mr-title-frag shapes).
-    http_param: ['sql_injection', 'command_injection', 'path_traversal', 'xss', 'xpath_injection', 'ldap_injection', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'deserialization', 'xxe', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
+    http_param: ['sql_injection', 'command_injection', 'path_traversal', 'xss', 'xpath_injection', 'ldap_injection', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'deserialization', 'xxe', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos', 'improper_type_validation'],
     http_body: ['sql_injection', 'command_injection', 'deserialization', 'xxe', 'xss', 'code_injection', 'mybatis_mapper_call', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
     http_header: ['sql_injection', 'xss', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'open_redirect', 'trust_boundary', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
     http_cookie: ['sql_injection', 'xss', 'mybatis_mapper_call', 'code_injection', 'crlf', 'open_redirect', 'trust_boundary', 'deserialization', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'redos'],
@@ -704,7 +744,7 @@ export function canSourceReachSink(sourceType: string, sinkType: SinkType): bool
   };
 
   const validSinks = sourceToSinkMapping[sourceType];
-  return validSinks ? validSinks.includes(sinkType) : false;
+  return validSinks ? validSinks.includes(ruleSinkType(sinkType)) : false;
 }
 
 /**
@@ -748,7 +788,7 @@ export function sourceSemanticsAllowed(
     // attacker-controlled input. `code_injection` is preserved so
     // Stage 9f's library-API-surface downgrade remains the single
     // decision point for reflection-based RCE.
-    return sinkType === 'code_injection';
+    return ruleSinkType(sinkType) === 'code_injection';
   }
   return true;
 }
@@ -793,9 +833,13 @@ function findTaintPath(source: TaintSource, sink: TaintSink, dfg: DFG): PathResu
   const hops: TaintHop[] = [];
   const variables: string[] = [];
 
-  // Find definitions near the source line
+  // Find definitions near the source line. A Python handler-parameter source
+  // stands for its own parameter only: `request` or a `Depends(...)` value on
+  // the same signature line is not request input.
+  const ownBindingOnly = isPythonWebParamSource(source) && source.variable !== undefined;
   const sourceDefs = dfg.defs.filter(d =>
-    d.line >= source.line - 1 && d.line <= source.line + 1
+    d.line >= source.line - 1 && d.line <= source.line + 1 &&
+    (!ownBindingOnly || d.variable === source.variable)
   );
 
   // Find uses near the sink line

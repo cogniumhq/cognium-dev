@@ -16,6 +16,10 @@ export {
   type AnalyzerOptions,
 } from './analyzer.js';
 export { javaProjectOpensResponseStream } from './analysis/passes/sink-filter-pass.js';
+export { jsOrmEvidence, type JsOrmEvidence, type JsOrmModuleFacts } from './analysis/js-mass-assignment.js';
+export { pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
+export { TOOL_ARGUMENTS_TAG, TOOL_ARGUMENTS_NOTE } from './analysis/tool-arguments.js';
+export { REACT_BLOCKS_JAVASCRIPT_URL_TAG, REACT_BLOCKS_JAVASCRIPT_URL_NOTE } from './analysis/jsx-url-attribute-gate.js';
 
 // SBOM generation (deterministic — CycloneDX 1.5 / SPDX 2.3 from manifests)
 export {
@@ -146,6 +150,7 @@ export type {
   PassCategory,
   SarifLevel,
   SastFinding,
+  FindingStep,
   MetricCategory,
   MetricValue,
   FileMetrics,
@@ -171,6 +176,9 @@ export type {
 // an unmatched value fails a test on their side rather than falling through
 // to a default branch. Locked by tests/public-entry-exports.test.ts.
 export { SOURCE_TYPES, SINK_TYPES } from './types/index.js';
+
+// Pass registry (docs/PASSES.md as code; one-CLI plan OD5)
+export { PASS_REGISTRY, shippedPasses, getPassInfo, type PassRegistryEntry } from './analysis/pass-registry.js';
 
 // Modelled-CWE export (#393) — which weakness classes the taint engine covers,
 // derived from the live sink registries.
@@ -312,6 +320,7 @@ export type {
   UnresolvedRegistration,
   ReferenceEdge,
   FieldUseEdge,
+  OpenField,
   ImportEdge,
   LoadEdge,
   EntryKind,
@@ -320,6 +329,7 @@ export type {
   ScriptTable,
   ToolFileRow,
   ExpoTable,
+  PlatformFilesTable,
   JavaSourceFile,
   JavaGraphOptions,
   JavaGraph,

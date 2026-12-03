@@ -38,6 +38,8 @@ import { LIBRARY_API_SURFACE_TAG } from '../library-api-surface-downgrade.js';
 import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
+import { jsHelperCallCleansHtml } from '../js-html-escape-helper.js';
+import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
 import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
@@ -3139,6 +3141,241 @@ export function jsSinkArgumentValues(lineText: string, method?: string): string[
   return [...out];
 }
 
+/**
+ * `const host = new URL(nxt, base).hostname;` → `{ name: 'host', of: 'nxt' }`.
+ * Also `.host` and `.origin`, with `let` / `var` and a TS type annotation.
+ */
+export function jsUrlHostOf(lineText: string): { name: string; of: string } | undefined {
+  const m = /^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*string\s*)?=\s*new\s+URL\s*\(\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(?:,[^()]*)?\)\s*\.\s*(?:hostname|host|origin)\s*(?:;\s*)?$/
+    .exec(lineText);
+  return m ? { name: m[1], of: m[2] } : undefined;
+}
+
+/**
+ * The condition of an `if (…)` that opens the line and leads straight into the
+ * `method(` call (`if (c) res.redirect(x)`, `if (c) { return res.redirect(x); }`),
+ * trimmed. Undefined for any other shape.
+ */
+export function jsSameLineIfCondition(lineText: string, method?: string): string | undefined {
+  if (!method) return undefined;
+  const open = /^\s*(?:\}\s*else\s+)?if\s*\(/.exec(lineText);
+  if (!open) return undefined;
+  let depth = 1, i = open[0].length;
+  for (; i < lineText.length && depth > 0; i++) {
+    const ch = lineText[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+  }
+  if (depth !== 0) return undefined;
+  const rest = lineText.slice(i);
+  const call = new RegExp(`^\\s*\\{?\\s*(?:return\\s+)?(?:[A-Za-z_$][\\w$]*\\s*\\.\\s*)*${method.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`)
+    .test(rest);
+  return call ? lineText.slice(open[0].length, i - 1).trim() : undefined;
+}
+
+/** A name or property chain (`nxt`, `req.query.next`, `cfg?.allowed`), whole. */
+const JS_NAME_CHAIN = /^[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*$/;
+
+/** `cfg ?. allowed` → `cfg.allowed`, for comparing chains. */
+function jsChainKey(chain: string): string {
+  return chain.replace(/\s+/g, '').replace(/\?\./g, '.');
+}
+
+/**
+ * True if an `if` condition is one positive allow-list membership test and
+ * nothing else, in any outer parentheses:
+ * `A.includes(v)`, `A.has(v)`, `A.indexOf(v) !== -1` / `>= 0` / `> -1`, and
+ * `A.some(p => …)` whose callback is exactly `v.startsWith(p)`, `v === p`,
+ * `p === v` or `new URL(v[, base]).origin|host|hostname === p`.
+ * The argument of `includes` / `has` / `indexOf` must be a bare name chain.
+ * Anything else is not credited: a negation (`!`, `=== -1`, `=== false`,
+ * `< 0`), a comparison, a ternary, or `||` / `&&` / `??` anywhere, inside the
+ * callback included, and a prefix, substring or regex test on the value itself
+ * (`v.startsWith("/")` passes `//evil.example`).
+ * With `values`, the tested name must be one of them and the receiver must not
+ * be one of them.
+ */
+export function jsPositiveMembershipTest(condition: string, values?: string[]): boolean {
+  let s = condition.trim();
+  while (s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0, closes = -1;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') depth++;
+      else if (s[i] === ')' && --depth === 0) { closes = i; break; }
+    }
+    if (closes !== s.length - 1) break;
+    s = s.slice(1, -1).trim();
+  }
+  // The receiver is a name chain; the last name in it is the method.
+  const chain = /^[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*/.exec(s)?.[0];
+  if (!chain) return false;
+  const lastDot = chain.lastIndexOf('.');
+  if (lastDot < 0) return false;
+  let receiver = chain.slice(0, lastDot).trim();
+  if (receiver.endsWith('?')) receiver = receiver.slice(0, -1).trim();
+  const rest = chain.slice(lastDot) + s.slice(chain.length);
+  const call = /^\.\s*(includes|has|some|indexOf)\s*\(/.exec(rest);
+  if (!call) return false;
+  const keys = values?.map(jsChainKey);
+  const isValue = (c: string): boolean => {
+    const k = jsChainKey(c);
+    return keys?.some(v => k === v || k.startsWith(v + '.')) ?? false;
+  };
+  if (isValue(receiver)) return false;
+  // Strings cannot hide an operator; blank them before reading the arguments.
+  const tail = rest.slice(call[0].length).replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, '""');
+  let depth = 1, i = 0;
+  for (; i < tail.length && depth > 0; i++) {
+    if (tail[i] === '(') depth++;
+    else if (tail[i] === ')') depth--;
+  }
+  if (depth !== 0) return false;
+  const args = tail.slice(0, i - 1).trim();
+  const suffix = tail.slice(i).trim();
+  const tested = (c: string): boolean => JS_NAME_CHAIN.test(c) && (keys === undefined || isValue(c));
+  if (call[1] === 'some') {
+    const arrow = args.indexOf('=>');
+    if (arrow < 0 || suffix !== '') return false;
+    const p = args.slice(0, arrow).trim().replace(/^\(([^()]*)\)$/, '$1').trim();
+    if (!/^[A-Za-z_$][\w$]*$/.test(p)) return false;
+    // Spaces around punctuation go, so the shapes below can be read exactly.
+    const body = args.slice(arrow + 2).replace(/\s+/g, ' ').replace(/ ?([().,=]) ?/g, '$1').trim();
+    const sw = body.lastIndexOf('.startsWith(');
+    if (sw > 0 && body.endsWith(')')) {
+      return body.slice(sw + '.startsWith('.length, -1) === p && tested(body.slice(0, sw));
+    }
+    const sides = body.split('===');
+    if (sides.length !== 2) return false;
+    const other = sides[0] === p ? sides[1] : sides[1] === p ? sides[0] : undefined;
+    if (other === undefined) return false;
+    if (tested(other)) return true;
+    const url = /^new URL\(([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)(?:,(?:""|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*))?\)\.(?:origin|host|hostname)$/.exec(other);
+    return url !== null && tested(url[1]);
+  }
+  if (!tested(args)) return false;
+  if (call[1] === 'indexOf') return /^(?:!==?\s*-\s*1|>=\s*0|>\s*-\s*1)$/.test(suffix);
+  return suffix === '';
+}
+
+/**
+ * True if a line assigns to `name` as a whole name: `name = …`, `name += …`,
+ * `name++`, `--name`, or a destructuring target (`[name] = …`, `({ name } = o)`).
+ * Not `name === …`, `obj.name = …`, `name => …` or `{ name: 1 }`.
+ */
+export function jsReassigns(line: string, name: string): boolean {
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const whole = `(?<![\\w$.])${n}(?![\\w$])`;
+  return new RegExp(`${whole}\\s*(?:\\*\\*|<<|>>>?|\\?\\?|&&|\\|\\||[-+*/%&|^])?=(?![=>])`).test(line)
+    || new RegExp(`${whole}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${whole}`).test(line)
+    || new RegExp(`[[{][^=;]*${whole}[^=;]*[\\]}]\\s*=(?![=>])`).test(line);
+}
+
+/**
+ * The object literal an options argument is: the argument itself, or the
+ * literal the nearest preceding `const` / `let` / `var` declaration of that
+ * name binds (`const options = { root: … }`), with the lines it spans.
+ * Undefined for anything else, and for a binding assigned or mutated again
+ * before the call (`options = …`, `options.root = …`).
+ */
+function jsOptionsObject(
+  lines: readonly string[],
+  expr: string,
+  callLine: number,
+): { text: string; startLine: number; endLine: number } | undefined {
+  if (expr.startsWith('{')) return { text: expr, startLine: callLine, endLine: callLine };
+  if (!/^[A-Za-z_$][\w$]*$/.test(expr)) return undefined;
+  const decl = new RegExp(`(?:^\\s*|[;{]\\s*)(?:const|let|var)\\s+${expr.replace(/\$/g, '\\$')}\\s*(?::[^=]*)?=\\s*\\{`);
+  const reassigned = new RegExp(`(?<![\\w$.])${expr.replace(/\$/g, '\\$')}\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*\\s*|\\[[^\\]]*\\]\\s*)?=(?![=>])|Object\\.assign\\s*\\(\\s*${expr.replace(/\$/g, '\\$')}\\b`);
+  for (let l = callLine - 1; l >= 1 && l >= callLine - 200; l--) {
+    const text = lines[l - 1] ?? '';
+    const m = decl.exec(text);
+    if (!m) {
+      if (reassigned.test(text)) return undefined;
+      continue;
+    }
+    // Collect the literal from its `{` until its braces balance.
+    let body = text.slice(m.index + m[0].length - 1);
+    let end = l;
+    let depth = 0;
+    let closed = -1;
+    for (let k = l; k <= Math.min(lines.length, l + 40); k++) {
+      const chunk = k === l ? body : (lines[k - 1] ?? '');
+      if (k !== l) body += '\n' + chunk;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (ch === '"' || ch === "'" || ch === '`') {
+          for (i++; i < chunk.length && chunk[i] !== ch; i++) if (chunk[i] === '\\') i++;
+        } else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) { closed = body.length - chunk.length + i; break; }
+      }
+      end = k;
+      if (closed >= 0) break;
+    }
+    if (closed < 0) return undefined;
+    for (let k = end + 1; k < callLine; k++) if (reassigned.test(lines[k - 1] ?? '')) return undefined;
+    return { text: body.slice(0, closed + 1), startLine: l, endLine: end };
+  }
+  return undefined;
+}
+
+/**
+ * The value text of the top-level property `key` of the object literal `text`.
+ * Undefined when a spread (`...other`) may set it instead.
+ */
+function jsObjectProperty(text: string, key: string): string | undefined {
+  const t = text.trim();
+  if (!t.startsWith('{') || !t.endsWith('}')) return undefined;
+  let depth = 0;
+  let start = 1;
+  const entries: string[] = [];
+  for (let i = 1; i < t.length - 1; i++) {
+    const ch = t[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      for (i++; i < t.length && t[i] !== ch; i++) if (t[i] === '\\') i++;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) { entries.push(t.slice(start, i)); start = i + 1; }
+  }
+  entries.push(t.slice(start, t.length - 1));
+  if (entries.some(e => e.trim().startsWith('...'))) return undefined;
+  for (const raw of entries) {
+    const entry = raw.trim();
+    if (entry === key) return key;
+    const colon = entry.indexOf(':');
+    if (colon > 0 && entry.slice(0, colon).trim().replace(/^(['"])(.*)\1$/, '$2') === key) return entry.slice(colon + 1).trim();
+  }
+  return undefined;
+}
+
+/**
+ * Does `expr`, a property value of the object literal `object` (written on
+ * lines `from`..`to`), read a tainted value: a variable the propagation marked
+ * tainted, a source's variable, or a source read inside that literal that
+ * holds the value or sits in it?
+ */
+function jsExpressionReadsTaint(
+  expr: string,
+  object: string,
+  from: number,
+  to: number,
+  tainted: ReadonlySet<string>,
+  sources: ReadonlyArray<TaintSource>,
+): boolean {
+  const names = new Set(expr.match(/[A-Za-z_$][\w$]*/g) ?? []);
+  if ([...names].some(n => tainted.has(n))) return true;
+  if (sources.some(s => s.variable !== undefined && names.has(s.variable))) return true;
+  const compact = expr.replace(/\s+/g, '');
+  const literal = object.replace(/\s+/g, '');
+  return sources.some(s => {
+    if (s.line < from || s.line > to || s.type === 'interprocedural_param') return false;
+    const at = (s.location ?? '').lastIndexOf(' in ');
+    const read = (at >= 0 ? (s.location ?? '').slice(0, at) : (s.location ?? '')).replace(/\s+/g, '');
+    // A source whose text is a whole enclosing function (a one-line handler)
+    // is not a read inside the literal.
+    return read !== '' && literal.includes(read) && (read.includes(compact) || compact.includes(read));
+  });
+}
+
 /** True if a guard line mentions one of the sink's values as a whole name. */
 function guardTestsValue(line: string, values: string[]): boolean {
   return values.some(v => new RegExp(
@@ -3153,8 +3390,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
   /**
    * @param javaOpensResponseStream another Java file of the project calls
    *   `getOutputStream()` (Stage 15e); see `javaProjectOpensResponseStream`.
+   * @param jsResponseDataLines JS/TS lines that write HTTP client response
+   *   data into an HTML or URL sink (`jsResponseDataSinkLines`); Stage 7 keeps
+   *   their XSS sinks for the response-data rule to decide.
    */
-  constructor(private readonly javaOpensResponseStream = false) {}
+  constructor(
+    private readonly javaOpensResponseStream = false,
+    private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
+  ) {}
 
   run(ctx: PassContext): SinkFilterResult {
     const { graph, language } = ctx;
@@ -3362,7 +3605,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // 6a. If a sanitizer is used on this line, suppress the finding.
         // The sanitizer covers its own operand. A source operand that is
         // still outside that call keeps the sink (#641).
-        if (JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
+        // A same-file helper named like one (`escapeHtml`) that does not cover
+        // where its result is written (a DOM-text escape inside `alt="…"`) is
+        // not a sanitizer here: the flow decides.
+        const uncovering = (callsByLine.get(sink.line) ?? []).some(c =>
+          !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
+          && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
+        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
@@ -3393,16 +3642,26 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // 6c. Validation-guard heuristic: suppress .href / location sinks inside validated blocks.
         // If nearby lines (within 5 lines above) contain a conditional validation pattern
         // (if + includes/startsWith/indexOf/test/match/endsWith), suppress the sink.
+        // A `javascript:` blocklist (`if (u.indexOf('javascript:') !== 0)`) is not
+        // such a validation: leading spaces or a tab in the scheme get past it.
         if (/\.href\s*=|location\s*=/.test(sinkLineText)) {
           const guardPatterns = /\b(?:includes|startsWith|endsWith|indexOf|test|match)\s*\(/;
           const startLine = Math.max(0, sink.line - 6);
           for (let i = startLine; i < sink.line - 1; i++) {
             const line = sourceLines[i] ?? '';
-            if (/\bif\s*\(/.test(line) && guardPatterns.test(line)) {
+            if (/\bif\s*\(/.test(line) && guardPatterns.test(line) && !isJavascriptSchemeBlocklist(line)) {
               return false;
             }
           }
         }
+
+        // A line reading a database row or a remote API response (or a local
+        // built from one) keeps its sink; the flow gate decides on HTML.
+        const storedVars = langSources.jsStoredContentVars;
+        if (storedVars && [...storedVars.keys()].some(v => new RegExp(`(?<![\\w$.])${v.replace(/\$/g, '\\$')}(?![\\w$])`).test(sinkLineText))) return true;
+        // So does a line that writes HTTP client response data, which is no taint
+        // source of the file: the response-data rule decides it (js-response-data-flows.ts).
+        if (this.jsResponseDataLines.has(sink.line)) return true;
 
         // 6d. If known tainted vars exist, require one on this line to keep the sink
         if (jsTaintedVars.size > 0) {
@@ -3467,12 +3726,33 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // any guard in the window still drops it, as before.
         const sinkValues = jsSinkArgumentValues(sinkLineText, sink.method);
         const startLine = Math.max(0, sink.line - 7);
+        // A host read from a sink value (`const host = new URL(nxt, base).hostname`)
+        // is tested in its place: an allow-list on it checks where `nxt` goes.
+        const guardValues = [...sinkValues];
+        // A later assignment to the alias (`host = "app.example.com";`) drops it.
+        for (let i = startLine; i < sink.line - 1 && sinkValues.length > 0; i++) {
+          const host = jsUrlHostOf(sourceLines[i] ?? '');
+          if (!host || !sinkValues.includes(host.of)) continue;
+          let reassigned = false;
+          for (let j = i + 1; j < sink.line && !reassigned; j++) {
+            reassigned = jsReassigns(sourceLines[j] ?? '', host.name);
+          }
+          if (!reassigned) guardValues.push(host.name);
+        }
         for (let i = startLine; i < sink.line - 1; i++) {
           const line = sourceLines[i] ?? '';
           if (/\bif\s*\(/.test(line) && guardPatterns.test(line)
-              && (sinkValues.length === 0 || guardTestsValue(line, sinkValues))) {
+              && (sinkValues.length === 0 || guardTestsValue(line, guardValues))) {
             return false;
           }
+        }
+        // The one-line form, `if (ALLOWED.some(p => nxt.startsWith(p))) res.redirect(nxt);`:
+        // the condition must open the line's statement, lead straight into the
+        // sink call, and be one positive allow-list membership test on the value.
+        const sameLineGuard = jsSameLineIfCondition(sinkLineText, sink.method);
+        if (sameLineGuard !== undefined && sinkValues.length > 0
+            && jsPositiveMembershipTest(sameLineGuard, guardValues)) {
+          return false;
         }
         // 8b. Sanitized via encodeURIComponent/encodeURI on the sink line.
         if (/\bencodeURIComponent\s*\(|\bencodeURI\s*\(/.test(sinkLineText)) {
@@ -4232,6 +4512,32 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         const recv = new RegExp(`(?:\\bthis\\s*\\.\\s*)?([A-Za-z_$][\\w$]*)\\s*\\.\\s*${method}\\s*\\(`).exec(stmt);
         if (recv && isStatementVar(recv[1]!)) return false;
         return true;
+      });
+    }
+
+    // Stage 15f4 — JS/TS: Express `res.sendFile(p, { root })` /
+    // `res.download(p, name, { root })` resolve `p` under `root` and refuse a
+    // path that climbs out of it with `..`, so the file read stays inside that
+    // directory. The options are an object literal with a `root` key, inline
+    // in the call or bound to a name the call passes (`const options = { root:
+    // path.join(__dirname, 'public') }`, as in Express's documentation). The
+    // root itself must not come from the request: `{ root: req.query.base }`
+    // confines nothing.
+    if (['javascript', 'typescript'].includes(language)) {
+      const lines = ctx.code.split('\n');
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'path_traversal' || (sink.method !== 'sendFile' && sink.method !== 'download')) return true;
+        const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        if (!call) return true;
+        return !call.arguments.some(a => {
+          if (a.position === 0) return false;
+          const options = jsOptionsObject(lines, (a.expression ?? '').trim(), call.location.line);
+          if (!options) return false;
+          const root = jsObjectProperty(options.text, 'root');
+          return root !== undefined
+            && !jsExpressionReadsTaint(root, options.text, options.startLine, options.endLine, constProp.tainted, executableSources);
+        });
       });
     }
 
