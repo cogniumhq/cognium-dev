@@ -6,17 +6,23 @@
 //   2. an independent reviewer (REVIEW_GATE_REVIEWERS, default "elarasu") has
 //      posted a verdict whose first line is `REVIEW GREEN @ <sha>` for this
 //      head, and no later `REVIEW CHANGES @ <sha>` for it;
-//   3. no reviewer's latest formal review is CHANGES_REQUESTED, and someone
-//      other than the author has APPROVED this head;
+//   3. no reviewer's latest formal review is CHANGES_REQUESTED, and an
+//      allowlisted approver (REVIEW_GATE_APPROVERS, default APPROVERS below)
+//      other than the author has APPROVED this head. Bots and accounts not on
+//      the list never count;
 //   4. every check run and commit status on this head has finished and none
 //      failed (neutral/skipped are fine);
 //   5. the PR does not change the gate itself (that needs a human merge).
-// Anything missing, pending or erroring is a block: exit code 1.
+// Anything missing or pending is a block: exit code 1. An error (API failure,
+// bad arguments) also fails closed, with exit code 2.
 //
 // Usage:
-//   node scripts/review-gate.mjs <pr-number> [--repo owner/name] [--status]
+//   node scripts/review-gate.mjs <pr-number> [--repo owner/name] [--status] [--head <sha>]
 //   --status  also writes the `review-gate` commit status on the head SHA
 //             (used by .github/workflows/review-gate.yml).
+//   --head    the head SHA the caller resolved; if the PR head is now another
+//             SHA, exit 0 without writing a status (the run for the new head
+//             owns it).
 // Token: GH_TOKEN or GITHUB_TOKEN, else `gh auth token`.
 //
 // Merging after a pass: always pin the head you checked, so a push in between
@@ -26,16 +32,22 @@
 import { execFileSync } from 'node:child_process';
 
 const CONTEXT = 'review-gate';
-const GATE_FILES = ['scripts/review-gate.mjs', '.github/workflows/review-gate.yml'];
+const GATE_FILES = ['scripts/review-gate.mjs', '.github/workflows/review-gate.yml', '.github/workflows/review-gate-trigger.yml'];
+// Accounts whose APPROVED review counts toward the gate (REVIEW_GATE_APPROVERS overrides).
+export const APPROVERS = ['ahmedcognium', 'coggiyadmin', 'elarasu', 'gowri-saravanan'];
 const VERDICT = /^\s*\**\s*REVIEW (GREEN|CHANGES)\s*@\s*`?([0-9a-f]{7,40})`?/i;
 const BAD_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
 
 function parseArgs(argv) {
-  const out = { pr: null, repo: process.env.GITHUB_REPOSITORY || 'cogniumhq/cognium-dev', status: false };
+  const out = { pr: null, repo: process.env.GITHUB_REPOSITORY || 'cogniumhq/cognium-dev', status: false, head: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--repo') out.repo = argv[++i];
     else if (a === '--status') out.status = true;
+    else if (a === '--head') {
+      out.head = argv[++i];
+      if (!/^[0-9a-f]{40}$/i.test(out.head || '')) throw new Error(`--head needs a 40-character SHA, got: ${out.head}`);
+    }
     else if (/^\d+$/.test(a)) out.pr = Number(a);
     else throw new Error(`unknown argument: ${a}`);
   }
@@ -49,10 +61,11 @@ function token() {
   return execFileSync('gh', ['auth', 'token'], { encoding: 'utf8' }).trim();
 }
 
-const TOKEN = token();
+let TOKEN = null; // read on first use, so a missing token goes through the error path (exit 2)
 const API = process.env.GITHUB_API_URL || 'https://api.github.com';
 
 async function gh(path, init = {}) {
+  TOKEN ??= token();
   const res = await fetch(`${API}${path}`, {
     ...init,
     headers: {
@@ -79,8 +92,9 @@ async function all(path) {
 }
 
 const shaMatches = (short, head) => head.toLowerCase().startsWith(short.toLowerCase());
+const isBot = (user) => user?.type === 'Bot' || /\[bot\]$/i.test(user?.login || '');
 
-export function evaluate({ pr, comments, reviews, files, checkRuns, statuses, reviewers }) {
+export function evaluate({ pr, comments, reviews, files, checkRuns, statuses, reviewers, approvers = APPROVERS }) {
   const head = pr.head.sha;
   const author = pr.user.login.toLowerCase();
   const blocks = [];
@@ -120,8 +134,12 @@ export function evaluate({ pr, comments, reviews, files, checkRuns, statuses, re
     if (!prev || new Date(r.submitted_at) >= new Date(prev.submitted_at)) latest.set(r.user.login, r);
   }
   for (const [who, r] of latest) if (r.state === 'CHANGES_REQUESTED') blocks.push(`${who} requested changes (${r.submitted_at})`);
-  const approvedHead = reviews.some((r) => r.state === 'APPROVED' && r.commit_id === head && r.user.login.toLowerCase() !== author);
-  if (!approvedHead) pending.push(`no APPROVED review on head ${head.slice(0, 8)} from someone other than the author`);
+  const allowed = approvers.map((a) => a.toLowerCase());
+  const approvedHead = reviews.some((r) => {
+    const who = (r.user?.login || '').toLowerCase();
+    return r.state === 'APPROVED' && r.commit_id === head && who !== author && !isBot(r.user) && allowed.includes(who);
+  });
+  if (!approvedHead) pending.push(`no APPROVED review on head ${head.slice(0, 8)} from an approver other than the author (${allowed.join('/')})`);
 
   // 4. Checks on this head
   const runs = new Map();
@@ -153,9 +171,15 @@ async function main() {
   const base = `/repos/${owner}/${name}`;
   const reviewers = (process.env.REVIEW_GATE_REVIEWERS || 'elarasu')
     .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const approvers = (process.env.REVIEW_GATE_APPROVERS || APPROVERS.join(','))
+    .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
 
   const pr = await gh(`${base}/pulls/${args.pr}`);
   const head = pr.head.sha;
+  if (args.head && head.toLowerCase() !== args.head.toLowerCase()) {
+    console.log(`review-gate #${args.pr}: head is ${head.slice(0, 8)}, not ${args.head.slice(0, 8)}; the run for the current head sets the status`);
+    process.exit(0);
+  }
   if (args.status) {
     statusTarget = { base, head };
     await gh(`${base}/statuses/${head}`, {
@@ -170,7 +194,7 @@ async function main() {
     all(`${base}/commits/${head}/check-runs?filter=latest`),
     all(`${base}/commits/${head}/statuses`),
   ]);
-  const result = evaluate({ pr, comments, reviews, files, checkRuns, statuses, reviewers });
+  const result = evaluate({ pr, comments, reviews, files, checkRuns, statuses, reviewers, approvers });
 
   // Re-read the head: if it moved while we looked, the answer is stale.
   const again = await gh(`${base}/pulls/${args.pr}`);
@@ -209,6 +233,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         });
       } catch { /* the status stays non-green either way */ }
     }
-    process.exit(1);
+    process.exit(2);
   });
 }
