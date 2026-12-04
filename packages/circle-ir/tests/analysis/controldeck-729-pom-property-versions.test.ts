@@ -1,7 +1,8 @@
 /**
  * controldeck#729 — a `<dependency>` whose version is a `${property}` declared in
  * the same pom's `<properties>` was recorded as `unknown`, so the BOM had no version
- * for it. It now takes the declared value; anything not resolvable here stays `unknown`.
+ * for it. It now takes the declared value. A property this pom cannot resolve keeps
+ * the expression and is marked unresolved; a missing `<version>` stays `unknown`.
  */
 import { describe, it, expect } from 'vitest';
 import { parseMavenDependencies } from '../../src/analysis/sbom.js';
@@ -40,12 +41,17 @@ describe('controldeck#729 pom property versions', () => {
     expect(ds).toContain('org.x:literal@3.4.5/required');
   });
 
-  it('leaves what it cannot resolve as unknown, never guessed', () => {
+  it('keeps an unresolved property expression and says it is unresolved, never guessed', () => {
     const ds = keys(parseMavenDependencies(pom));
-    // defined in a parent pom, defined by another property, embedded in other text, absent
-    expect(ds).toContain('org.x:from-parent@unknown/required');
-    expect(ds).toContain('org.x:chained@unknown/required');
-    expect(ds).toContain('org.x:partial@unknown/required');
+    // defined in a parent pom, defined by another property, embedded in other text
+    expect(ds).toContain('org.x:from-parent@${parent.only} (unresolved)/required');
+    expect(ds).toContain('org.x:chained@${derived} (unresolved)/required');
+    expect(ds).toContain('org.x:partial@1.0-${jackson.version} (unresolved)/required');
+    // no <version> at all: there is no expression to show
     expect(ds).toContain('org.x:none@unknown/required');
+    const fromParent = parseMavenDependencies(pom).find(d => d.name === 'org.x:from-parent');
+    expect(fromParent?.version).toContain('${parent.only}');
+    expect(fromParent?.version).toContain('unresolved');
+    expect(fromParent?.purl).toBe('pkg:maven/org.x/from-parent');
   });
 });

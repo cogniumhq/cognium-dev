@@ -204,6 +204,12 @@ export interface UnresolvedCall {
   /** Java `external` sites: the library type the call lands on (`java-graph@0.1`). */
   receiver?: string;
   /**
+   * npm package of an `external` site (`semver`, `@scope/name`), the bare
+   * package of the import specifier. Absent on a Java site, a global, and a
+   * built-in type's method.
+   */
+  package?: string;
+  /**
    * Set when a computed property call names only these declarations: the
    * exports of a module namespace, or the members of the class of `this`.
    * Absent on a computed callee whose receiver is unknown, which can name
@@ -297,7 +303,7 @@ interface FileCtx {
   /** Exported name → local name. */
   exports: Map<string, string>;
   defaultLocal: string | null;
-  reexports: Map<string, { module: string | null; name: string }>;
+  reexports: Map<string, { module: string | null; name: string; specifier?: string }>;
   stars: (string | null)[];
   /** Modules this file loads (imports, re-exports, `require`), resolved paths. */
   loads: string[];
@@ -311,8 +317,34 @@ interface FileCtx {
 type Target =
   | { kind: 'decls'; decls: StableDecl[]; ctx: FileCtx }
   | { kind: 'namespace'; ctx: FileCtx }
-  | { kind: 'external' }
+  | { kind: 'external'; pkg?: string }
   | { kind: 'none' };
+
+/** Names a script may call without importing. Anything else unbound may be the package. */
+const JS_GLOBALS = new Set([
+  'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'setImmediate', 'clearImmediate',
+  'queueMicrotask', 'fetch', 'process', 'Buffer', 'require', 'module', 'exports', 'global', 'globalThis',
+  'window', 'document', 'navigator', 'performance', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder',
+  'structuredClone', 'atob', 'btoa', 'queueMicrotask',
+  'test', 'it', 'describe', 'expect', 'suite', 'before', 'after', 'beforeEach', 'afterEach', 'beforeAll', 'afterAll',
+  'jest', 'vi',
+]);
+
+/**
+ * The bare npm package a specifier names. Relative, absolute and runtime
+ * specifiers (`node:`, `bun:`, `deno:`, `file:`, `data:`) are not packages.
+ * A subpath is stripped: `semver/functions` is `semver`, `@scope/name/path` is `@scope/name`.
+ */
+function bareNpmPackage(spec: string | undefined): string | undefined {
+  if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('node:') || spec.startsWith('bun:') || spec.startsWith('deno:') || spec.startsWith('file:') || spec.startsWith('data:')) return undefined;
+  if (spec.startsWith('@')) {
+    const [scope, name] = spec.split('/');
+    if (!scope || !name) return undefined;
+    return `${scope}/${name}`;
+  }
+  const name = spec.split('/')[0];
+  return name || undefined;
+}
 
 const BUILTIN_TYPE_SHAPES = new Set([
   'array_type', 'tuple_type', 'literal_type', 'template_literal_type', 'function_type', 'object_type',
@@ -786,7 +818,7 @@ class Graph {
         for (const s of named(clause)) {
           const name = s.childForFieldName('name')?.text;
           const alias = s.childForFieldName('alias')?.text ?? name;
-          if (name && alias) ctx.reexports.set(alias, { module, name });
+          if (name && alias) ctx.reexports.set(alias, { module, name, specifier: source });
         }
         return;
       }
@@ -956,7 +988,7 @@ class Graph {
     const re = ctx.reexports.get(name);
     if (re) {
       const target = re.module === null ? undefined : this.files.get(re.module);
-      return target ? this.resolveExport(target, re.name, depth + 1) : { kind: 'external' };
+      return target ? this.resolveExport(target, re.name, depth + 1) : { kind: 'external', pkg: bareNpmPackage(re.specifier) };
     }
     if (ctx.top.has(name)) return this.resolveLocal(ctx, name, depth + 1);
     for (const m of ctx.stars) {
@@ -982,7 +1014,7 @@ class Graph {
   /** What an import binding denotes: a namespace, or the export it names. */
   private resolveBinding(imp: ImportBinding, depth = 0): Target {
     const target = imp.module === null ? undefined : this.files.get(imp.module);
-    if (!target) return { kind: 'external' };
+    if (!target) return { kind: 'external', pkg: bareNpmPackage(imp.specifier) };
     if (imp.kind === 'namespace') return { kind: 'namespace', ctx: target };
     return this.resolveExport(target, imp.kind === 'default' ? 'default' : imp.name, depth + 1);
   }
@@ -2237,8 +2269,8 @@ class Graph {
       if (via) e.via = via.id;
       this.edges.push(e);
     };
-    const unresolved = (methodName: string, reason: UnresolvedReason, evidence: string): void => {
-      this.unresolved.push({ from, methodName, site, reason, evidence });
+    const unresolved = (methodName: string, reason: UnresolvedReason, evidence: string, pkg?: string): void => {
+      this.unresolved.push({ from, methodName, site, reason, evidence, ...(pkg ? { package: pkg } : {}) });
     };
 
     if (node.type === 'new_expression') {
@@ -2286,7 +2318,7 @@ class Graph {
     fn: Node,
     from: string,
     site: CallEdgeSite,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const object = fn.childForFieldName('object');
     const recv = object ? this.unwrapExpr(object) : null;
@@ -2316,7 +2348,7 @@ class Graph {
     ctx: FileCtx,
     fn: Node,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string, via?: StableDecl) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const name = fn.text;
     if (fn.type !== 'identifier' && fn.type !== 'member_expression') {
@@ -2328,7 +2360,15 @@ class Graph {
       return;
     }
     const t = this.resolveTypeRef(ctx, fn);
-    if (t === 'external' || t === null) unresolved(name, 'external', 'class outside the tree');
+    if (t === 'external' || t === null) {
+      let pkg: string | undefined;
+      if (fn.type === 'identifier' && !this.localBinding(fn, fn.text)) {
+        const r = this.resolveLocal(ctx, fn.text);
+        if (r.kind === 'external') pkg = r.pkg;
+      }
+      unresolved(name, 'external', 'class outside the tree', pkg);
+      return;
+    }
     else this.constructType(t, name, edge);
   }
 
@@ -2341,7 +2381,7 @@ class Graph {
     ctx: FileCtx,
     fn: Node,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const name = fn.text;
     const local = this.localBinding(fn, name);
@@ -2364,15 +2404,15 @@ class Graph {
     target: Target,
     name: string,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
     how: string,
   ): void {
     if (target.kind === 'external') {
-      unresolved(name, 'external', 'imported from outside the tree');
+      unresolved(name, 'external', 'imported from outside the tree', target.pkg);
       return;
     }
     if (target.kind === 'none') {
-      unresolved(name, 'external', 'not declared in the tree (global or ambient)');
+      unresolved(name, 'external', JS_GLOBALS.has(name) ? 'not declared in the tree (global or ambient)' : 'receiver declared outside the tree');
       return;
     }
     if (target.kind === 'namespace') {
@@ -2393,7 +2433,7 @@ class Graph {
   }
 
   /** The namespace a module load gives: a local bound to one, or the load expression itself. */
-  private loadedNamespace(ctx: FileCtx, object: Node): Target | null {
+  private loadedNamespace(ctx: FileCtx, object: Node): Extract<Target, { kind: 'namespace' | 'external' }> | null {
     let binding: ImportBinding | null = null;
     if (object.type === 'identifier') {
       const local = this.localBinding(object, object.text);
@@ -2438,7 +2478,7 @@ class Graph {
     fn: Node,
     site: CallEdgeSite,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string, via?: StableDecl) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const object = fn.childForFieldName('object');
     const property = fn.childForFieldName('property');
@@ -2471,12 +2511,37 @@ class Graph {
     this.resolveMemberCall(ctx, object, name, edge, unresolved);
   }
 
+  /** `const c = axios.create()` / `const c = axios()`: the package `c` came from, one hop. */
+  private packageOfInitializer(ctx: FileCtx, declarator: Node): string | undefined {
+    const raw = declarator.childForFieldName('value');
+    if (!raw) return undefined;
+    const value = this.unwrapExpr(raw);
+    const callee = value.type === 'call_expression' ? value.childForFieldName('function') : value;
+    if (!callee) return undefined;
+    const recv = callee.type === 'member_expression' ? callee.childForFieldName('object') : callee;
+    if (!recv || recv.type !== 'identifier' || this.localBinding(recv, recv.text)) return undefined;
+    const t = this.resolveLocal(ctx, recv.text);
+    return t.kind === 'external' ? t.pkg : undefined;
+  }
+
+  /** A receiver whose type is a language built-in (`string`, an array), not an imported class. */
+  private builtinReceiver(ctx: FileCtx, object: Node): boolean {
+    const n = this.unwrapExpr(object);
+    if (BUILTIN_TYPE_SHAPES.has(n.type)) return true;
+    if (n.type !== 'identifier') return false;
+    const b = this.localBinding(n, n.text);
+    const typeNode = b?.kind === 'param' ? b.node.childForFieldName('type') : b?.kind === 'var' ? b.node.childForFieldName('type') : null;
+    if (!typeNode) return false;
+    const inner = typeNode.type === 'type_annotation' ? (named(typeNode)[0] ?? null) : typeNode;
+    return inner?.type === 'predefined_type' || (inner != null && BUILTIN_TYPE_SHAPES.has(inner.type));
+  }
+
   private resolveMemberCall(
     ctx: FileCtx,
     object: Node,
     name: string,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string, via?: StableDecl) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     // `super.m()`
     if (object.type === 'super') {
@@ -2498,7 +2563,7 @@ class Graph {
         const member = this.resolveExport(loadedNs.ctx, name, 0);
         if (member.kind === 'none') unresolved(name, 'unknown', 'not exported by a module in the tree');
         else this.bindTarget(member, name, edge, unresolved, 'module namespace from a module load');
-      } else unresolved(name, 'external', 'module loaded from outside the tree');
+      } else if (loadedNs.kind === 'external') unresolved(name, 'external', 'module loaded from outside the tree', loadedNs.pkg);
       return;
     }
     // `ns.f()` on a module namespace, `C.m()` on a class name
@@ -2510,8 +2575,12 @@ class Graph {
         else this.bindTarget(member, name, edge, unresolved, 'module namespace');
         return;
       }
-      if (target.kind === 'external' || (target.kind === 'none' && !ctx.topVars.has(object.text))) {
-        unresolved(name, 'external', 'receiver declared outside the tree');
+      if (target.kind === 'external') {
+        unresolved(name, 'external', 'receiver declared outside the tree', target.pkg);
+        return;
+      }
+      if (target.kind === 'none' && !ctx.topVars.has(object.text)) {
+        unresolved(name, 'external', JS_GLOBALS.has(object.text) ? 'not declared in the tree (global or ambient)' : 'receiver declared outside the tree');
         return;
       }
       if (target.kind === 'decls') {
@@ -2524,9 +2593,19 @@ class Graph {
         }
       }
     }
+    if (object.type === 'identifier') {
+      const local = this.localBinding(object, object.text);
+      if (local?.kind === 'var') {
+        const pkg = this.packageOfInitializer(ctx, local.node);
+        if (pkg) {
+          unresolved(name, 'external', 'receiver returned by a call on an import', pkg);
+          return;
+        }
+      }
+    }
     const type = this.typeOf(ctx, object);
     if (type === 'external') {
-      unresolved(name, 'external', 'receiver type declared outside the tree');
+      unresolved(name, 'external', this.builtinReceiver(ctx, object) ? 'builtin type' : 'receiver type declared outside the tree');
       return;
     }
     if (type) {
@@ -2540,7 +2619,7 @@ class Graph {
     type: StableDecl,
     name: string,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string, via?: StableDecl) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const found = this.findMember(type, name);
     if (found === 'external') {
@@ -2575,7 +2654,7 @@ class Graph {
     name: string,
     tier: Tier,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
     evidence: string,
   ): void {
     const bodied = decls.filter(d => !this.bodiless.has(d.id));
@@ -2587,7 +2666,7 @@ class Graph {
   private infer(
     name: string,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const all = (this.methodsByName.get(name) ?? []).filter(d => !this.bodiless.has(d.id));
     if (all.length === 0) {

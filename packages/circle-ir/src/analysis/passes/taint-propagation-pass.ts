@@ -2937,6 +2937,120 @@ function csharpMethodScopedAliases(
   return out;
 }
 
+/**
+ * cognium-dev#1320 — Java locals copied from a tainted field of their own class
+ * (`String data = dataBad;`, `data = this.dataBad;`), one per method.
+ *
+ * `buildJavaTaintedVars` keys aliases by name across the file, so the copy in
+ * a sink method either lost to a same-named local in the writing method or
+ * took that method's source line. Each copy here starts at its own line in
+ * its own method. `tainted` is const-prop's set: a bare field name is in it
+ * when some method of the file writes taint to that field.
+ */
+function javaFieldCarriedLocals(
+  code: string,
+  types: CircleIR['types'],
+  tainted: ReadonlySet<string>,
+): Array<{ variable: string; field: string; line: number; method: string }> {
+  const out: Array<{ variable: string; field: string; line: number; method: string }> = [];
+  const lines = splitLinesCached(code);
+  const copyRe = /^\s*(?:final\s+)?(?:[A-Za-z_][\w.]*(?:\s*<[^>]*>)?(?:\s*\[\s*\])*\s+)?([A-Za-z_]\w*)\s*=\s*(this\s*\.\s*)?([A-Za-z_]\w*)\s*;/;
+  for (const t of types) {
+    const fields = new Set((t.fields ?? []).map(f => f.name).filter(n => tainted.has(n)));
+    if (fields.size === 0) continue;
+    for (const m of t.methods) {
+      for (const i of javaOwnMethodLines(types, m, lines.length)) {
+        const c = copyRe.exec(lines[i - 1] ?? '');
+        if (!c || c[1] === c[3] || !fields.has(c[3]) || fields.has(c[1])) continue;
+        // A bare `x` that is a parameter or local of this method is not the field.
+        if (!c[2] && javaMethodShadowsField(code, m, c[3], i)) continue;
+        out.push({ variable: c[1], field: c[3], line: i, method: m.name });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Lines of `m` that are not inside another method declared within it (a
+ * method of a nested, local or anonymous class listed in `types`).
+ */
+function javaOwnMethodLines(
+  types: CircleIR['types'],
+  m: CircleIR['types'][number]['methods'][number],
+  lineCount: number,
+): number[] {
+  const nested: Array<[number, number]> = [];
+  for (const t of types) {
+    for (const o of t.methods) {
+      if (o === m) continue;
+      if (o.start_line >= m.start_line && o.end_line <= m.end_line
+        && (o.start_line > m.start_line || o.end_line < m.end_line)) {
+        nested.push([o.start_line, o.end_line]);
+      }
+    }
+  }
+  const out: number[] = [];
+  for (let i = m.start_line; i <= m.end_line && i <= lineCount; i++) {
+    if (!nested.some(([s, e]) => i >= s && i <= e)) out.push(i);
+  }
+  return out;
+}
+
+/** True when `name` is a parameter or a local declared in method `m`. */
+function javaMethodShadowsField(
+  code: string,
+  m: CircleIR['types'][number]['methods'][number],
+  name: string,
+  atLine: number,
+): boolean {
+  if (m.parameters.some(p => p.name === name)) return true;
+  return methodHasLocalDecl(code, m.name, name, atLine);
+}
+
+/**
+ * cognium-dev#1320 — the source whose value a method of the file writes to
+ * class field `field` (`field = …;` or `this.field = …;`): a source on the
+ * write line, or a source in the writing method whose variable the
+ * right-hand side reads. `undefined` when no such write is found.
+ */
+function javaFieldWriterSource<S extends { line: number; variable?: string }>(
+  code: string,
+  types: CircleIR['types'],
+  field: string,
+  sources: readonly S[],
+  tainted: ReadonlySet<string>,
+): S | undefined {
+  const lines = splitLinesCached(code);
+  const esc = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const writeRe = new RegExp('^\\s*(this\\s*\\.\\s*)?' + esc + '\\s*=(?!=)\\s*(.+?);?\\s*$');
+  let best: S | undefined;
+  for (const t of types) {
+    if (!(t.fields ?? []).some(f => f.name === field)) continue;
+    for (const m of t.methods) {
+      for (const i of javaOwnMethodLines(types, m, lines.length)) {
+        const w = writeRe.exec(lines[i - 1] ?? '');
+        if (!w) continue;
+        if (!w[1] && javaMethodShadowsField(code, m, field, i)) continue;
+        const rhs = w[2];
+        const reads = (v: string): boolean =>
+          new RegExp('\\b' + v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b').test(rhs);
+        const before = sources.filter(s => s.line >= m.start_line && s.line < i);
+        const latest = (xs: S[]): S | undefined =>
+          xs.reduce<S | undefined>((a, s) => (!a || s.line > a.line ? s : a), undefined);
+        // A source on the write line; else one whose variable the right-hand
+        // side reads; else, when it reads a local const-prop holds tainted in
+        // this method (`t = name.trim(); field = t;`), this method's source.
+        const hit = sources.find(s => s.line === i)
+          ?? latest(before.filter(s => s.variable !== undefined && reads(s.variable)))
+          ?? ((rhs.match(/[A-Za-z_]\w*/g) ?? []).some(v => tainted.has(`${m.name}:${v}`)) ? latest(before) : undefined);
+        if (hit && (!best || hit.line < best.line)) best = hit;
+      }
+    }
+  }
+  return best;
+}
+
 let _reassignSplitCode: string | undefined;
 let _reassignSplitLines: string[] | undefined;
 function splitLinesCached(code: string): string[] {
@@ -4439,6 +4553,21 @@ function detectExpressionScanFlows(
       sourcesWithVar.push(aliasEntry);
     }
   } else if ((language === 'java' || language === 'csharp') && typeof code === 'string' && sourcesWithVar.length > 0) {
+    if (language === 'java') {
+      for (const alias of javaFieldCarriedLocals(code, types ?? [], tainted)) {
+        if (sourcesWithVar.some(s => s.variable === alias.variable && s.in_method === alias.method)) continue;
+        // Credit only the source written to the field; no write found, no flow.
+        const from = javaFieldWriterSource(code, types ?? [], alias.field, sourcesWithVar, tainted);
+        if (!from) continue;
+        sourcesWithVar.push({
+          ...from,
+          variable: alias.variable,
+          line: alias.line,
+          in_method: alias.method,
+          literal_kill_line: alias.line,
+        });
+      }
+    }
     const seedVars = new Set(sourcesWithVar.map(s => s.variable));
     const derived = buildJavaTaintedVars(code, seedVars);
     if (derived.size > 0) {

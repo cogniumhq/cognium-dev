@@ -109,6 +109,9 @@ describe('functions and modules', () => {
     }));
     expect(edges(g)).toEqual(['p/a:go -> p/a:f [exact]']);
     expect(unresolved(g)).toEqual(['log: external', 'express: external', 'setTimeout: external', 'amb: external']);
+    expect(g.unresolved.find(u => u.methodName === 'express')?.package).toBe('express');
+    expect(g.unresolved.find(u => u.methodName === 'log')?.package).toBeUndefined();
+    expect(g.unresolved.find(u => u.methodName === 'setTimeout')?.package).toBeUndefined();
   });
 
   it('aliases resolve non-relative imports', async () => {
