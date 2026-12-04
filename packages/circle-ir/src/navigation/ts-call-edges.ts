@@ -2321,7 +2321,7 @@ class Graph {
   }
 
   /** The namespace a module load gives: a local bound to one, or the load expression itself. */
-  private loadedNamespace(ctx: FileCtx, object: Node): Target | null {
+  private loadedNamespace(ctx: FileCtx, object: Node): Extract<Target, { kind: 'namespace' | 'external' }> | null {
     let binding: ImportBinding | null = null;
     if (object.type === 'identifier') {
       const local = this.localBinding(object, object.text);
@@ -2451,7 +2451,7 @@ class Graph {
         const member = this.resolveExport(loadedNs.ctx, name, 0);
         if (member.kind === 'none') unresolved(name, 'unknown', 'not exported by a module in the tree');
         else this.bindTarget(member, name, edge, unresolved, 'module namespace from a module load');
-      } else unresolved(name, 'external', 'module loaded from outside the tree', loadedNs.pkg);
+      } else if (loadedNs.kind === 'external') unresolved(name, 'external', 'module loaded from outside the tree', loadedNs.pkg);
       return;
     }
     // `ns.f()` on a module namespace, `C.m()` on a class name
