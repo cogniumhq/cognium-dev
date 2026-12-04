@@ -99,6 +99,8 @@ function resolve(chain: string[], scope: Scope, aliases: Map<string, string[]>, 
 export function analyzeTemplates(
   templates: ReadonlyArray<{ file: string; code: string }>,
   views: readonly ViewModel[],
+  /** Filled with how many (template, model) scopes were built, for the caller's debug log. */
+  trace?: { scopes: number },
 ): TemplateHit[] {
   const byView = new Map<string, { file: string; code: string }>();
   for (const t of templates) {
@@ -158,6 +160,8 @@ export function analyzeTemplates(
       }
     });
   }
+
+  if (trace) trace.scopes = [...scopes.values()].reduce((n, l) => n + l.length, 0);
 
   const hits: TemplateHit[] = [];
   const seen = new Set<string>();

@@ -97,6 +97,8 @@ const GO_FACTS = /\bstruct\s*\{|http\.ResponseWriter|\*http\.Request|\*gin\.Cont
 const BACKEND_PY = /@\w+\.(?:route|get|post|put|delete|patch|api_route)\(/;
 const CLIENT_JS = /\bfetch\s*\(|\baxios\b|\bHttpClient\b|(?:\$|\bjQuery)\.(?:getJSON|get|post)\s*\(/;
 const TEMPLATE = /\bth:utext\b|\[\(/;
+/** A page that only pulls in a fragment holds no unescaped output itself, but the fragment sees its model. */
+const TEMPLATE_INCLUDE = /\bth:(?:replace|insert|include)\b/;
 
 const DEFAULT_MAX_FILE_CHARS = 512 * 1024;
 const DEFAULT_MAX_TOTAL_CHARS = 24 * 1024 * 1024;
@@ -138,7 +140,8 @@ function selectFiles(files: ReadonlyArray<InputFile>): Selection | null {
   const clients = files.filter(f =>
     (isScript(f.language) && CLIENT_JS.test(f.code))
     || (f.language === 'html' && /<script\b/i.test(f.code) && CLIENT_JS.test(f.code)));
-  const templates = files.filter(f => f.language === 'html' && TEMPLATE.test(f.code) && /\/templates\//.test(f.filePath));
+  const templates = files.filter(f => f.language === 'html' && /\/templates\//.test(f.filePath)
+    && (TEMPLATE.test(f.code) || TEMPLATE_INCLUDE.test(f.code)));
   if (clients.length === 0 && templates.length === 0) return null;
   // A module that imports a client module (an axios instance, an API helper) can call it.
   const projectFiles = new Set(files.map(f => f.filePath));
@@ -453,7 +456,9 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
       for (const v of views) {
         for (const [k, a] of v.attrs) v.attrs.set(k, { ...a, value: resolveReads(a.value, stores) });
       }
-      const hits = analyzeTemplates(templates.map(t => ({ file: t.filePath, code: t.code })), views);
+      const trace = { scopes: 0 };
+      const hits = analyzeTemplates(templates.map(t => ({ file: t.filePath, code: t.code })), views, trace);
+      logger.debug('analyzeCrossService: thymeleaf', { templates: templates.length, views: views.length, scopes: trace.scopes, hits: hits.length });
       for (const h of hits) {
         const hops: TaintHop[] = dedupeHops([
           originHop(h.origin),
@@ -472,6 +477,9 @@ export async function analyzeCrossService(input: CrossServiceInput): Promise<Cro
           tags: [CROSS_SERVICE_TAG],
         });
       }
+    } else if (templates.length > 0 || views.length > 0) {
+      // Views without a template (or templates without a view) cannot meet: say so, so a drop is visible.
+      logger.debug('analyzeCrossService: thymeleaf', { templates: templates.length, views: views.length, scopes: 0, hits: 0 });
     }
 
     if (skipped.length > 0) {
