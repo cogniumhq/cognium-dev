@@ -1,0 +1,110 @@
+name: Conformis packs
+
+# Dogfood (conformis#85): run Conformis conformance packs against this repository on the
+# merge path — code-security/ts today — with the witness attached for the ledger.
+#
+# This is NOT the conformis.yml aggregator (which watches this repo's own checks) and not
+# #68-style in-repo gates: it checks out Conformis itself at the pinned SHA below and runs
+# its packs with this PR's tree as the subject.
+#
+# POLICY (env.policy): `warn` reports deviations as a notice and passes; `fail` fails the
+# check. It lands on `warn` so the first red is a conversation, not a blocked merge; flip to
+# `fail` when the team agrees the signal is worth gating on. Either way the witness and the
+# proofgraph upload, so the run is always reviewable.
+#
+# PIN (env.conformis_sha): the Conformis commit the packs come from. Bump by moving the SHA
+# and watching one run go green; never float it — a floating pin would let a Conformis-side
+# change paint this repo red with no line in this repo to blame.
+#
+# COST (measured 2026-12-06, ubuntu-latest): npm ci with cache ~1 min cold, seconds warm;
+# the pack run itself ~25 s. No Docker, no browser, no network past the checkouts: the
+# code-security/ts pack reads the tree statically. Heavier packs (a rendered subject) stay
+# off this path until one exists to point them at.
+#
+# COVERAGE HONESTY: six code-security/ts rows are held on reader guards and abstain (their
+# §7 readmissions are conformis#1205); the gate strengthens as they readmit, with no change
+# here. A green run today means "nothing counted deviated", not "nothing to find".
+#
+# a11y/html is deliberately not in PACKS: it needs a served subject and this repository has
+# none (docs/ is markdown). tech/mcp is the next candidate (packages/mcp-server exists).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformis-packs-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  policy: warn
+  conformis_sha: 4c6305bad344894694a65534a7cefa3ed0d3bc78
+  node_version: '22'
+
+jobs:
+  packs:
+    name: Conformis packs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check out Conformis at the pinned SHA
+        uses: actions/checkout@v7
+        with:
+          repository: cogniumhq/conformis
+          ref: ${{ env.conformis_sha }}
+          path: conformis
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.node_version }}
+          cache: npm
+          cache-dependency-path: conformis/package-lock.json
+
+      - name: Install Conformis dependencies
+        working-directory: conformis
+        run: npm ci --no-audit --no-fund
+
+      - name: Build the kernel bundle the pack CLI loads
+        working-directory: conformis
+        run: npm run build -w kernel
+
+      - name: Run code-security/ts against this tree
+        id: run
+        run: |
+          set -euo pipefail
+          node --conditions=source --import tsx conformis/cli/pack/src/cli.ts run \
+            --repo . --commit "${{ github.event.pull_request.head.sha }}" \
+            --packs code-security/ts \
+            --out conformis-witness.json --graph conformis-proofgraph.json
+
+      - name: Gate on deviations and errors
+        if: always()
+        run: |
+          node -e "
+            const w = require('./conformis-witness.json');
+            const dev = w.summary.reduce((n, s) => n + s.deviations, 0);
+            const err = w.summary.reduce((n, s) => n + (s.errors?.length ?? 0), 0);
+            console.log(\`deviations: \${dev}, errors: \${err}\`);
+            if (dev + err === 0) process.exit(0);
+            const msg = \`\${dev} deviation(s), \${err} error(s) — see the witness artifact\`;
+            if ('${{ env.policy }}' === 'fail') { console.error('::error::' + msg); process.exit(1); }
+            console.log('::notice::' + msg + ' (policy=warn: reported, not failed)');
+          "
+
+      - name: Upload witness and proofgraph
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: conformis-witness-${{ github.event.pull_request.head.sha }}
+          path: |
+            conformis-witness.json
+            conformis-proofgraph.json
+          retention-days: 30
