@@ -172,12 +172,12 @@ Create a `cognium.config.json` in your project root:
 
 ```json
 {
-  "severity": ["critical", "high"],
+  "severity": "high",
   "categories": ["security", "reliability"],
   "passes": {
-    "dependency-fan-out": { "threshold": 30 }
+    "dependency-fan-out": { "threshold": 30 },
+    "todo-in-prod": false
   },
-  "disabledPasses": ["todo-in-prod"],
   "exclude": ["**/test/**", "**/vendor/**"]
 }
 ```
