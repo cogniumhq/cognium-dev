@@ -122,8 +122,14 @@ npx cognium scan ../path/to/a/project
 
 Releases are cut by maintainers through a release PR that bumps
 `circle-ir` and `cognium-dev` together. After it merges, each package is
-published to npm from a clean build and tagged `<package>-v<version>` (for
-example `circle-ir-v4.9.25`, `cognium-dev-v4.9.25`). `@cognium/mcp-server`
+tagged `<package>-v<version>` (for example `circle-ir-v4.9.25`,
+`cognium-dev-v4.9.25`), and the tag starts the
+[Release workflow](.github/workflows/release.yml): it builds and tests the
+tagged commit and, once a maintainer approves, publishes it to npm with
+provenance. `@cognium/code-facts`, `@cognium/html-index` and
+`@cognium/project-profile-detect` keep their own versions: merge the version
+bump, then push `code-facts-v<version>`, `html-index-v<version>` or
+`project-profile-detect-v<version>` on that commit. `@cognium/mcp-server`
 is released from [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp)
 on its own schedule. Every release appears at
 [GitHub Releases](https://github.com/cogniumhq/cognium-dev/releases).

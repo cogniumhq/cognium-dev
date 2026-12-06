@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Reports one npm publish to Cursor Rollouts. A skipped or failed report never
-# fails the caller. Sourced by release.sh.
+# fails the caller. Run by the publish job in .github/workflows/release.yml,
+# which sets ROLLOUTS_ACTOR=release.yml.
 #
 # Direct invocation is for tests:
 #   REPO_ROOT=... CURSOR_API_KEY=... scripts/report-rollouts.sh <service> <action> [outcome] [message]
@@ -23,7 +24,7 @@ report_rollouts() {
   CHANGE_MONITOR_ENV="npm" \
   CHANGE_MONITOR_SERVICE="$service" \
   DEPLOY_VERSION="$(git rev-parse HEAD 2>/dev/null || true)" \
-  DEPLOY_ACTOR="release.sh:$service:npm" \
+  DEPLOY_ACTOR="${ROLLOUTS_ACTOR:-release.sh}:$service:npm" \
   DEPLOY_OUTCOME="$outcome" \
   DEPLOY_FAILURE_MESSAGE="$failure_message" \
     bash "$reporter" "$action" || status=$?
