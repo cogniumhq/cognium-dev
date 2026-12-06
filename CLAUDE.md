@@ -108,9 +108,11 @@ cd packages/cli && bun test
 **Per-project config** via `cognium.config.json`:
 ```json
 {
-  "passes": { "dependencyFanOut": { "threshold": 50 } },
-  "disabledPasses": ["naming-convention"],
-  "severity": ["critical", "high"]
+  "passes": {
+    "dependency-fan-out": { "threshold": 50 },
+    "naming-convention": false
+  },
+  "severity": "high"
 }
 ```
 
