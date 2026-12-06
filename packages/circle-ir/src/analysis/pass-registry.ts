@@ -1,8 +1,7 @@
 /**
  * The pass registry: every analysis pass with its canonical number, rule_id,
  * category, CWE, SARIF level and status. One home for the registry, read by
- * the CLI's `passes` command and the MCP server's `cognium://passes` resource
- * (the one-CLI plan, OD5).
+ * the CLI's `passes` command and the MCP server's `cognium://passes` resource.
  *
  * The rows are generated from `docs/PASSES.md` by
  * `scripts/gen-pass-registry.mjs`; `npm run passes:check` and

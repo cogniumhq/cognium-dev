@@ -86,7 +86,7 @@ export interface JavaGraphOptions {
   emitFacts?: 'arrow';
   /**
    * The fact schema `emitFacts` writes: `facts@2` (the default since
-   * graph-store T5a.1b: stable file keys, site lines relative to their
+   * stable file keys, site lines relative to their
    * declaration, `decl_pos`, `ref`, `registration`, `parse_error`; see
    * `schemas/facts@2.json`) or `facts@1`. Only read with `emitFacts`.
    */

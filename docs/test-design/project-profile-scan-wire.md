@@ -1,6 +1,6 @@
 # Flow: project-profile-scan-wire
 
-> **2026-11-30:** the `cognium-dev` CLI source and its suites were removed from `packages/cli` (one-CLI plan, T-OC5.3); the CLI is `cognium`, in [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp). The `packages/cli` rows and paths below describe those removed suites; the CLI's tests now live in that repository.
+> **2026-11-30:** the `cognium-dev` CLI source and its suites were removed from `packages/cli`; the CLI is `cognium`, in [cogniumhq/cognium-mcp](https://github.com/cogniumhq/cognium-mcp). The `packages/cli` rows and paths below describe those removed suites; the CLI's tests now live in that repository.
 
 ## Diagram
 
@@ -16,7 +16,7 @@ CLI scan <dir>
 ## Cross-Repo & Trust Boundaries
 
 - **Producer**: `packages/cli` + `packages/project-profile-detect` (same monorepo workspace).
-- **Consumer**: SARIF upload (GitHub), `cognium-ai` severity policy (sibling), conformis static packs (indirect via SARIF rule IDs).
+- **Consumer**: SARIF upload (GitHub), `cognium-ai` severity policy (sibling), downstream static checks (indirect via SARIF rule IDs).
 - **Trust risk**: Mis-labeling `src/test` as `production` inflates or hides findings; omitting `project_profile` on directory scans looks like a complete production scan.
 
 ## E2E Harness Design
