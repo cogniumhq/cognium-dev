@@ -195,11 +195,6 @@ Create a `cognium.config.json` in your project root:
     path: ./src
     format: sarif
     output: results.sarif
-
-- name: Upload SARIF
-  uses: github/codeql-action/upload-sarif@v3
-  with:
-    sarif_file: results.sarif
 ```
 
 The action's SARIF upload is built in — set `upload-sarif: true` (default) and grant `security-events: write` permission to the workflow token. The action installs `cognium` (set `version` to pin it) and keeps this `uses:` path; pin it to a tag of this repository.
