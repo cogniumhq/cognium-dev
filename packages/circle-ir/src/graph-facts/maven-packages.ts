@@ -1,5 +1,5 @@
 /**
- * Maven coordinates → Java packages, for `dependencyCalls` (E02).
+ * Maven coordinates → Java packages, for `dependencyCalls`.
  *
  * - **From the jar**: the package directories of the resolved artifact's
  *   `.class` entries, read from the zip's central directory only (no entry

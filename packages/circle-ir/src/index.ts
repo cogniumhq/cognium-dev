@@ -423,7 +423,7 @@ export type {
   MoveDetection,
 } from './stable-ids/index.js';
 
-// `facts@1` (graph-store plan T1/T2): the fact relations as columns in
+// `facts@1`: the fact relations as columns in
 // canonical order (sets, no nulls) keyed by `ids@0.1`, and their Arrow IPC wire form.
 // Opt-in through `buildJavaGraph(files, { emitFacts: 'arrow' })`; needs the
 // optional dependency `apache-arrow`, loaded on first use.

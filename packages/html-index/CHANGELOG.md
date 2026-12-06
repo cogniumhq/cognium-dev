@@ -20,7 +20,7 @@ Additive: results carry `schemaVersion` `"0.3"`, and every input digest is uncha
 - `&nbsp;` in visible text is decoded to U+00A0 (it was a plain space); `visibleLabelText` and the `labelInName` keys are unchanged by it.
 
 ### Parity with 0.2.0
-On the conformis `a11y-html` and `tech-html-aria` pack fixtures (13 roots, 306 pages, 5,963 elements), every 0.2 field other than a name is unchanged, and 2 names change, both an `aria-label` whose runs of spaces now collapse to one (`nameSource` unchanged). On the pack's govuk-ata-2019 bench sources (142 pages), 8 heading names change, each from a literal `&#39;` to `'`.
+On our accessibility test fixtures (13 roots, 306 pages, 5,963 elements), every 0.2 field other than a name is unchanged, and 2 names change, both an `aria-label` whose runs of spaces now collapse to one (`nameSource` unchanged). On the govuk-ata-2019 bench sources (142 pages), 8 heading names change, each from a literal `&#39;` to `'`.
 
 ### Consumer Impact
 A consumer that pins `schemaVersion` `"0.2"` refuses these results, which is loud. One that does not pin it gets no error, but some names are different:

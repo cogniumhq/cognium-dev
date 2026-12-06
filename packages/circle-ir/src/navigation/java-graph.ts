@@ -74,7 +74,7 @@ export interface JavaGraphOptions {
   exportedPackages?: boolean;
   entryTables?: JavaEntryTables;
   /**
-   * `'arrow'`: also emit the `facts@2` relations (graph-store plan T2/T5a;
+   * `'arrow'`: also emit the `facts@2` relations (or
    * `facts@1` under `factsScheme: 'facts@1'`) as
    * Arrow IPC file bytes in `JavaGraph.facts`, derived from the finished
    * graph as a post-pass (relations are sets: exact duplicates of the graph's

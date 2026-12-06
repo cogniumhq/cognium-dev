@@ -1,5 +1,5 @@
 /**
- * Dogfood 2026-11-01 (circle-pack findings store): `.get` / `.all` / `.run` /
+ * Dogfood 2026-11-01 (a findings store): `.get` / `.all` / `.run` /
  * `.each` / `.iterate` / `.pluck` on a prepared statement take bound
  * parameters, so a request value passed as a `?` binding is not SQL
  * injection. The `Connection` rows for sqlite3's `db.get(sql)` matched

@@ -1,5 +1,5 @@
 /**
- * SR-G2 `removal-reach`: per removed declaration, the base's strong and weak
+ * `removal-reach`: per removed declaration, the base's strong and weak
  * paths and the unresolved sites that could reach it; moves are not removals.
  */
 

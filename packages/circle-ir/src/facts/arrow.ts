@@ -1,7 +1,7 @@
 /**
  * `facts@1` and `facts@2` tables → Arrow IPC file bytes, one file per
- * relation, plus the manifest. The wire form the graph store reads
- * (graph-store design §3). The two schemes share the writer; only the
+ * relation, plus the manifest. The wire form the graph store reads.
+ * The two schemes share the writer; only the
  * relation table and the `facts` metadata value differ.
  *
  * `apache-arrow` is an optional dependency loaded on first use, so the library

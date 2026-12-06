@@ -1,6 +1,6 @@
 /**
  * `facts@1` — the fact relations circle-ir owes a graph store, as columns in
- * canonical order keyed by `ids@0.1` (graph-store plan 0.1, T1; contract per
+ * canonical order keyed by `ids@0.1` (contract per
  * the 2026-11-01 reconciliation record, decisions 1–11, and the stable-ids
  * decision 1a: `flow` endpoints are node ids in their fixed-width form).
  *

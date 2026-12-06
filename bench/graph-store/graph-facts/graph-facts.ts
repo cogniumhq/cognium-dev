@@ -135,7 +135,7 @@ export interface EntriesCliOptions {
   output?: string;
   exportedPackages: boolean;
   /**
-   * Directory for the `facts@2` relations (graph-store plan T2/T5a) as
+   * Directory for the `facts@2` relations as
    * Arrow IPC files plus `manifest.json`, written after the graph is built.
    * Java only. The report is the same with or without it.
    */
