@@ -28,7 +28,8 @@
     "configs",
     "examples",
     "schemas",
-    "docs/SPEC.md"
+    "docs/SPEC.md",
+    "THIRD_PARTY_NOTICES"
   ],
   "scripts": {
     "test": "vitest run",

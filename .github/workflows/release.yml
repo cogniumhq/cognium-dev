@@ -91,6 +91,9 @@ jobs:
 
       - run: npm run build:all
 
+      - name: Third-party notices match the build
+        run: npm run notices:check
+
       - run: npm run typecheck
 
       - run: npm run lint
@@ -124,6 +127,11 @@ jobs:
           npm pack --workspace "$DIR" --pack-destination "$out" --ignore-scripts >/dev/null
           node scripts/verify-entrypoints.mjs "$DIR"
           tarball="$(cd "$out" && ls -- *.tgz)"
+          listing="$(tar -tzf "$out/$tarball")"
+          if [ -f "$DIR/THIRD_PARTY_NOTICES" ] && ! grep -qx 'package/THIRD_PARTY_NOTICES' <<< "$listing"; then
+            echo "::error::$tarball does not contain THIRD_PARTY_NOTICES; add it to \"files\" in $DIR/package.json"
+            exit 1
+          fi
           echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
           (cd "$out" && sha512sum -- "$tarball")
 

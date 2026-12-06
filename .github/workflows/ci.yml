@@ -220,6 +220,12 @@ jobs:
 
       - run: npm run build:all
 
+      # circle-ir's bundles and wasm carry third-party code whose licences
+      # ship only in THIRD_PARTY_NOTICES. Fails when a bundled
+      # dependency or a grammar changed and the file was not regenerated.
+      - name: Third-party notices match the build
+        run: npm run notices:check
+
       # A broken `main`/`types`/`bin` entry otherwise surfaces only at publish
       # time, and this repo ships two packages from one release script. Pack
       # both and assert every declared entrypoint exists in the built tree.
