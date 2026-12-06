@@ -105,7 +105,7 @@ runs:
       # A repo without GitHub Advanced Security answers the upload with 403.
       # That is a reporting failure, not a scan result, so it must not fail the job (#412).
       continue-on-error: true
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3.39.5
       with:
         sarif_file: ${{ inputs.output }}
         category: cognium
