@@ -54,12 +54,6 @@ Measured with the published CLI (`cognium-dev scan <dir> --format json --categor
 
 **Not the same as the figure on cognium.net.** cognium.net shows 107 of 120 on CWE-Bench-Java. That is **research mode**: the run is given the fixed file and the weakness class for each CVE, so it measures locating a known weakness, not finding one. It is not what this CLI does, and it is not comparable with the 39 of 120 above. How research mode works: [cognium.net/proof](https://cognium.net/proof/#evidence).
 
-Not yet re-measured on 4.12.0:
-
-| Benchmark | Language | Score |
-|-----------|----------|-------|
-| OWASP BenchmarkPython | Python | 81.2% TPR, 14.8% FPR (3.23.3 — over-flagging on safe sinks, [#4](https://github.com/cogniumhq/cognium-dev/issues/4)) |
-
 ---
 
 ## Data handling: where your code goes
