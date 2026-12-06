@@ -59,5 +59,5 @@ MCP server and editor plugin live in **cogniumhq/cognium-mcp** (out of tree); th
 |---|---|---|---|
 | P0 | `project-profile-scan-wire` | L2 hermetic CLI | Covered |
 | P1 | `recheck-envelope-conformis` | L2 + cross-repo | **Covered** (this PR) |
-| P2 | `code-facts-cli-parity` | L2 | `depcalls` covered; remedy-class CLI surface thin |
+| P2 | `remedy-verdicts` | L2 hermetic verdict framing + cross-repo contract | **Covered** (2026-12-06: `packages/code-facts/tests/remedy-verdicts.test.ts`, 5 scenarios: multiple/abstained framing, digest binding, scope-all gate, stale-input refusals) |
 | P3 | `sarif-github-code-scanning` | L2+L3 doc | `sarif-conformance.test.ts`; upload action wiring needs maintainer CI doc |
