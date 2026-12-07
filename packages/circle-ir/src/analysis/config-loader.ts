@@ -151,7 +151,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   // it reaches `sendRedirect`. Registering as a source ensures the
   // reaching-def walk does not credit an upstream URLEncoder.encode
   // sanitizer for taint that has since been re-expanded.
-  { method: 'decode', class: 'URLDecoder', type: 'http_path', severity: 'high', return_tainted: true },
+  // Java only: a `TextDecoder` in JavaScript or TypeScript turns bytes into a string and reads no request.
+  { method: 'decode', class: 'URLDecoder', type: 'http_path', severity: 'high', return_tainted: true, languages: ['java'] },
   // Additional HTTP request methods that can be attacker-controlled
   { method: 'getProtocol', class: 'HttpServletRequest', type: 'http_header', severity: 'medium', return_tainted: true },
   { method: 'getScheme', class: 'HttpServletRequest', type: 'http_header', severity: 'medium', return_tainted: true },
