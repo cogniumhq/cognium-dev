@@ -217,6 +217,23 @@ describe('classes and dispatch', () => {
     const capped = await buildTsCallGraph(src({ 'src/a.ts': code }), { maxInferred: 3 });
     expect(unresolved(capped)).toEqual(['go: unknown']);
   });
+
+  it('resolves workspace package imports by package.json name (#1559)', async () => {
+    const files = src({
+      'packages/core/src/refund.ts': 'export function refundInvoice(n: number): number { return n * 2; }\n',
+      'packages/core/src/index.ts': "export * from './refund';\n",
+      'packages/api/test/refund.test.ts': "import { refundInvoice } from '@acme/core';\nrefundInvoice(1);\n",
+    });
+    const g = await buildTsCallGraph(files, {
+      packages: [
+        { root: 'packages/core', packageJson: JSON.stringify({ name: '@acme/core', main: 'src/index.ts' }) },
+        { root: 'packages/api', packageJson: JSON.stringify({ name: '@acme/api' }) },
+      ],
+    });
+    accounted(g);
+    expect(unresolved(g).filter(u => u.includes('refundInvoice'))).toEqual([]);
+    expect(edges(g).some(e => e.includes('refundInvoice') && !e.includes('external'))).toBe(true);
+  });
 });
 
 describe('more shapes', () => {
