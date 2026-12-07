@@ -9,9 +9,10 @@ dist/
 coverage/
 *.tsbuildinfo
 
-# Standalone binaries (repo-root only)
+# Standalone binaries (the repo root, and the CLI package folder)
 /cognium-dev
 /cognium-dev-*
+/packages/cli/cognium-dev
 *.bun-build
 
 # Package files

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# branch-check — the git-branching skill's check (techspec skills/git-branching/SKILL.md).
+# branch-check — the git-branching skill's check (the team's branching rules).
 #
 # No network, no state; safe to re-run. Exit 0 = pass (warnings go to stderr), 1 = fail, 2 = usage.
 #
@@ -26,7 +26,7 @@
 # pre-push), it runs in --pre-push mode by itself.
 #
 # Environment:
-#   RELEASE_ACTOR_ALLOWED=1   the pusher is the control tower track; only then is a release tag
+#   RELEASE_ACTOR_ALLOWED=1   the pusher is a release actor; only then is a release tag
 #                             <track>-v<ver> (no -rc.N) allowed. CI sets it from the repo variable
 #                             RELEASE_ACTORS (ci/branch-check.yml); nobody else sets it.
 #   BRANCH_CHECK_ROLES        extra role names, space-separated, accepted as <track> (e.g. "a11y").
@@ -36,7 +36,7 @@
 
 set -euo pipefail
 
-# Track folder names in techspec tracks/ (kept by the control tower).
+# Track names accepted as <track> (kept in step with the team's branching rules).
 TRACKS="business conformis control-tower cortex engine execution k8s-pack operations surfaces"
 # Role names accepted alone as <track> (the part after the dot in <track>.<role>).
 ROLES="a11y agent aonx architecture canon change cognium controldeck coordinator deps doors evidence
@@ -135,7 +135,7 @@ check_tag() {
   if [[ $t =~ ^($ID)-v($VER)$ ]]; then
     known_track "${BASH_REMATCH[1]}" || warn "tag '$t': '${BASH_REMATCH[1]}' is not a track or role name"
     if [[ ${RELEASE_ACTOR_ALLOWED:-0} != 1 ]]; then
-      fail "tag '$t' is a release tag; only the control tower track cuts it (cut '$t-rc.N' for a candidate)"
+      fail "tag '$t' is a release tag; only a release actor cuts it (cut '$t-rc.N' for a candidate)"
     fi
     return
   fi
@@ -318,7 +318,7 @@ main() {
     fail "$warns warning(s) with BRANCH_CHECK_STRICT=1"
   fi
   if ((fails > 0)); then
-    echo "branch-check: $fails failure(s); see techspec skills/git-branching/SKILL.md" >&2
+    echo "branch-check: $fails failure(s); see the team's branching rules" >&2
     exit 1
   fi
   if ((warns > 0)); then echo "branch-check: OK ($warns warning(s))" >&2
