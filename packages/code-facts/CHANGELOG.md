@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
+### Changed
+- No behavior change. Published through the tag-based release workflow with npm provenance (`publishConfig.provenance`), and internal references were removed from comments and docs (#1548, #1554).
+
 ## [0.1.0] - 2026-10-30
 
 ### Added

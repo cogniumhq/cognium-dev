@@ -1,6 +1,6 @@
 {
   "name": "@cognium/code-facts",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Static facts about a code change between two versions of a tree, from the cognium-dev checking engine. Every source-to-sink path of one CWE at each version with its change (removed, sanitized, guarded, unchanged, added), unresolved edges counted, and which row of a caller-supplied safe-construct table each closed sink matches. Observations only; tables are inputs.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
