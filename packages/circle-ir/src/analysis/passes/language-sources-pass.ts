@@ -48,16 +48,17 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 // Pattern tables (moved from analyzer.ts)
 // ---------------------------------------------------------------------------
 
+// An assignment only: `\s*=(?!=)` leaves out `===` (and `==`), so `a.href === b.href` is a read.
 const JS_DOM_XSS_SINKS = [
-  { pattern: /\.innerHTML\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
-  { pattern: /\.outerHTML\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
+  { pattern: /\.innerHTML\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
+  { pattern: /\.outerHTML\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
   { pattern: /document\.write\s*\(/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
   { pattern: /document\.writeln\s*\(/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
   { pattern: /\.insertAdjacentHTML\s*\(/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
-  { pattern: /\.src\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
-  { pattern: /\.href\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
-  { pattern: /\.cssText\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'medium' as const },
-  { pattern: /style\.textContent\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
+  { pattern: /\.src\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
+  { pattern: /\.href\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
+  { pattern: /\.cssText\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'medium' as const },
+  { pattern: /style\.textContent\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
 ];
 
 export const JS_TAINTED_PATTERNS = [
