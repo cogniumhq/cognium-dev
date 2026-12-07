@@ -28,7 +28,7 @@
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
-import type { CallInfo } from '../../types/index.js';
+import type { CallInfo, ImportInfo } from '../../types/index.js';
 
 // `verify_signature: False` inside an `options=` dict literal.
 const PY_VERIFY_SIGNATURE_FALSE_RE =
@@ -36,10 +36,43 @@ const PY_VERIFY_SIGNATURE_FALSE_RE =
 // `verify=False` kwarg (pre-2.0 PyJWT).
 const PY_VERIFY_KW_FALSE_RE = /\bverify\s*=\s*False\b/;
 // `algorithms=['none', ...]` or `algorithms=("none",)` — case-insensitive.
-const PY_ALG_NONE_RE = /\balgorithms\s*=\s*[\[\(]\s*["']none["']/i;
+const PY_ALG_NONE_RE = /\balgorithms\s*=\s*[\[\(][^\]\)]*["']none["']/i;
 
-// JS `algorithms: ['none']` inside an options literal.
-const JS_ALG_NONE_RE = /\balgorithms\s*:\s*\[\s*["']none["']/i;
+// JS `algorithms: [..., 'none', ...]` inside an options literal (any position).
+const JS_ALG_NONE_RE = /\balgorithms\s*:\s*\[[^\]]*["']none["']/i;
+
+const JSONWEBTOKEN_PACKAGES = new Set(['jsonwebtoken']);
+
+function jwtImportBindings(imports: readonly ImportInfo[]): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const imp of imports) {
+    if (!imp.from_package || !JSONWEBTOKEN_PACKAGES.has(imp.from_package)) continue;
+    const local = imp.alias ?? (imp.imported_name !== 'default' && imp.imported_name !== '*' ? imp.imported_name : null);
+    if (local) m.set(local, imp.from_package);
+  }
+  return m;
+}
+
+/** True when `call` is a jsonwebtoken `.verify` (any import shape). */
+function isJsonWebTokenVerify(call: CallInfo, imports: readonly ImportInfo[]): boolean {
+  if (call.method_name !== 'verify') return false;
+  const receiver = (call.receiver ?? '').trim();
+  if (receiver === 'jwt') return true;
+  const binds = jwtImportBindings(imports);
+  if (receiver) {
+    const root = receiver.split('.')[0];
+    if (binds.has(root)) return true;
+    return false;
+  }
+  const imp = imports.find(
+    (i) =>
+      i.from_package &&
+      JSONWEBTOKEN_PACKAGES.has(i.from_package) &&
+      (i.alias ?? i.imported_name) === 'verify' &&
+      (i.imported_name === 'verify' || i.alias === 'verify'),
+  );
+  return imp !== undefined;
+}
 
 // C# (Microsoft.IdentityModel TokenValidationParameters) — signature-bypass
 // shapes only. `RequireSignedTokens = false` accepts unsigned (alg=none)
@@ -98,8 +131,9 @@ export class JwtVerifyDisabledPass
       });
     };
 
+    const imports = graph.ir.imports ?? [];
     for (const call of graph.ir.calls) {
-      for (const det of this.detect(call, language)) emit(call.location.line, det);
+      for (const det of this.detect(call, language, imports)) emit(call.location.line, det);
     }
 
     // C# TokenValidationParameters signature-bypass is an object-initializer
@@ -118,7 +152,7 @@ export class JwtVerifyDisabledPass
     return { findings };
   }
 
-  private detect(call: CallInfo, language: string): Detection[] {
+  private detect(call: CallInfo, language: string, imports: readonly ImportInfo[]): Detection[] {
     const method = call.method_name;
     const receiver = call.receiver ?? '';
     const out: Detection[] = [];
@@ -145,7 +179,7 @@ export class JwtVerifyDisabledPass
 
     if (language === 'javascript' || language === 'typescript') {
       // jsonwebtoken: jwt.verify(token, secret, options)
-      if (receiver === 'jwt' && method === 'verify') {
+      if (isJsonWebTokenVerify(call, imports)) {
         // Inspect option literal for algorithms:['none'] or verify:false.
         for (const arg of call.arguments) {
           const expr = (arg.expression ?? '').trim();
