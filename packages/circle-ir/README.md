@@ -440,4 +440,6 @@ Measured through cognium-dev **4.12.0** (circle-ir 4.12.0), static analysis only
 
 ## License
 
-MIT
+MIT. The bundled tree-sitter runtime and the prebuilt grammar `.wasm` files are
+third-party code; [THIRD_PARTY_NOTICES](./THIRD_PARTY_NOTICES) lists each with its
+source, SHA-256 and licence.

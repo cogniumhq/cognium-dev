@@ -51,8 +51,13 @@ updates:
 
   # Pinned action SHAs/tags go stale silently and are a supply-chain surface
   # in their own right — this repo runs actions on a self-hosted box.
+  # Every action is pinned to a commit SHA with its tag in a comment
+  # (scripts/action-pins.test.mjs); Dependabot moves both together.
+  # /packages/cli holds the published composite action (action.yml).
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /packages/cli
     schedule:
       interval: weekly
       day: monday

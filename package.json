@@ -16,7 +16,9 @@
     "release": "bash release.sh",
     "lint": "eslint .",
     "lint:regex": "node scripts/regex-lint.mjs",
-    "test:scripts": "node --test 'scripts/*.test.mjs' 'bench/stable-ids/*.test.mjs'"
+    "test:scripts": "node --test 'scripts/*.test.mjs' 'bench/stable-ids/*.test.mjs'",
+    "notices": "node scripts/third-party-notices.mjs",
+    "notices:check": "node scripts/third-party-notices.mjs --check"
   },
   "author": {
     "name": "Cognium Labs",

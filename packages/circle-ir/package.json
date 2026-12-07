@@ -28,7 +28,8 @@
     "configs",
     "examples",
     "schemas",
-    "docs/SPEC.md"
+    "docs/SPEC.md",
+    "THIRD_PARTY_NOTICES"
   ],
   "scripts": {
     "test": "vitest run",
@@ -96,6 +97,7 @@
   "type": "module",
   "publishConfig": {
     "access": "public",
+    "provenance": true,
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
