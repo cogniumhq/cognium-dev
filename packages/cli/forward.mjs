@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // cognium-dev is now cognium. This last cognium-dev release runs the installed
 // `cognium` 5 with the same arguments, prints one notice on stderr and exits
-// with cognium's exit code. (One-CLI plan, design §7.)
+// with cognium's exit code.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';

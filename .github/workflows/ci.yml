@@ -164,8 +164,8 @@ jobs:
 
       - run: npm run build:all
 
-      # Dogfooding. The CLI moved to cogniumhq/cognium-mcp as `cognium` 5
-      # (one-CLI plan); packages/cli is now only the cognium-dev forwarder, and
+      # Dogfooding. The CLI moved to cogniumhq/cognium-mcp as `cognium` 5;
+      # packages/cli is now only the cognium-dev forwarder, and
       # `cognium` is its one dependency. In this workspace `cognium` resolves
       # `circle-ir` to packages/circle-ir, so this runs the PR's engine through
       # the published CLI against the code this repository still publishes as
