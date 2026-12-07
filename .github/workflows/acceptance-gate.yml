@@ -1,6 +1,6 @@
-name: Conformis
+name: Acceptance gate
 
-# The reviewer adds the label conformis-ready. This job then waits for the
+# The reviewer adds the label gate-ready. This job then waits for the
 # static and dynamic checks already running in CI and fails if either one
 # did not succeed on this commit.
 
@@ -13,13 +13,13 @@ permissions:
   checks: read
 
 concurrency:
-  group: conformis-${{ github.event.pull_request.number }}
+  group: acceptance-gate-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   verify:
-    name: Conformis
-    if: contains(github.event.pull_request.labels.*.name, 'conformis-ready')
+    name: Acceptance gate
+    if: contains(github.event.pull_request.labels.*.name, 'gate-ready')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -36,4 +36,4 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha }}
           STATIC: self-scan (SAST)
           DYNAMIC: test — circle-ir,test — cli,test — project-profile-detect
-        run: bash .github/workflows/conformis-gate.sh
+        run: bash .github/workflows/acceptance-gate.sh
