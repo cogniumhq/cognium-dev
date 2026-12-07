@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.26.3] - 2026-12-07
+
+### Changes
+
+- Lockstep release with circle-ir 4.26.3; the forwarder is unchanged apart from `forward.mjs` being committed as executable (#1537), a comment edit and the first release through the tag-based workflow with npm provenance (#1548).
+- chore: remove the committed CLI binary and internal references (#1554, #1555).
+
 ## [4.26.2] - 2026-12-01
 
 ### Changes
