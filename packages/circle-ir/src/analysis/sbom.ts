@@ -962,8 +962,8 @@ export function stripXmlComments(xml: string, cdata: 'keep' | 'drop', warn?: Man
 /**
  * Parse a Maven `pom.xml` `<dependency>` blocks. Name is `groupId:artifactId`.
  * `<scope>test|provided</scope>` → dev, `<optional>true</optional>` → optional.
- * A `${property}` version is resolved from this pom's own `<properties>`
- * (controldeck#729). This reader does not walk parent POMs. A property it cannot
+ * A `${property}` version is resolved from this pom's own `<properties>`.
+ * This reader does not walk parent POMs. A property it cannot
  * resolve — absent here, defined only by another property, or embedded in other
  * text — keeps the original expression and is marked `(unresolved)`. A number is
  * never guessed. A dependency with no `<version>` stays `unknown`.

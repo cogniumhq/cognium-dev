@@ -34,7 +34,7 @@ cognium-dev/
 - **TypeScript strict mode** — All code must use strict TypeScript. No `any` types without justification.
 - **Unit test coverage ≥75%** — Run `npm run test:coverage` in packages/circle-ir to verify.
 - **Minimal dependencies** — circle-ir only depends on `web-tree-sitter` and `yaml`. The `cognium-dev` forwarder only depends on `cognium`.
-- **No cross-repo modifications (CRITICAL)** — Claude tooling operating in the cognium-dev workspace **must not** create, edit, delete, `npm install`, `bun install`, `git`-touch, or otherwise modify any file outside `/Users/eyal/work/cogniumhq/cognium-dev/` (i.e. outside `packages/circle-ir/` and `packages/cli/`). Sibling repositories (`cognium-ai`, `circle-ir-ai`, `testharness`, `techspec`, etc.) are owned by their own teams and their own Claude sessions. When cognium-dev work has cross-repo implications (dep bumps, breaking API changes, harness reruns, npm publishing), **do not touch the other repo**: surface a handoff spec here in chat (versions, exact commands, expected diffs, comparison baselines) so the human can hand it off to the owning team. Read-only inspection of sibling repos (e.g. `Read`, `Grep`) is allowed for context gathering; any mutating operation is not.
+- **No cross-repo modifications (CRITICAL)** — Claude tooling operating in the cognium-dev workspace **must not** create, edit, delete, `npm install`, `bun install`, `git`-touch, or otherwise modify any file outside this repository's checkout (i.e. outside `packages/circle-ir/` and `packages/cli/`). Sibling repositories (`cognium-ai`, `circle-ir-ai`, etc.) are owned by their own teams and their own Claude sessions. When cognium-dev work has cross-repo implications (dep bumps, breaking API changes, harness reruns, npm publishing), **do not touch the other repo**: surface a handoff spec here in chat (versions, exact commands, expected diffs, comparison baselines) so the human can hand it off to the owning team. Read-only inspection of sibling repos (e.g. `Read`, `Grep`) is allowed for context gathering; any mutating operation is not.
 - **Public repository** — Do not copy text, code, or notes from any other checkout into this repo. Do not add scan output, customer findings, tokens, private keys, or unpublished internal design. See `.cursor/rules/public-repo.mdc`.
 
 ## Running a Cognium track here
@@ -126,7 +126,7 @@ cd packages/cli && bun test
 
 ## Relationship to Cognium Platform
 
-This repo implements the deterministic layer of **cognium-dev** (the AppSec product). Per the techspec:
+This repo implements the deterministic layer of **cognium-dev** (the AppSec product). In short:
 
 - **cognium-dev** = pure SAST, Pillar I only, AppSec buyer
 - **cognium-ai** = semantic engine with all 3 pillars (shares same engine, exposes more MCPs)

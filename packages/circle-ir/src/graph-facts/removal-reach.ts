@@ -1,5 +1,5 @@
 /**
- * SR-G2 `removal-reach` (`removal-reach@0.1`): for each declaration removed
+ * `removal-reach` (`removal-reach@0.1`): for each declaration removed
  * between a base and a head, whether the base could reach it.
  *
  * Removed = `diffStableIds(base, head)` minus settled moves and renames

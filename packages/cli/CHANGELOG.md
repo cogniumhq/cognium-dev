@@ -15,11 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- **The old CLI source.** `packages/cli/src`, its build script, its tests and its standalone-binary build are gone (one-CLI plan, T-OC5.3): the CLI is `cognium`, built in cogniumhq/cognium-mcp. The package still ships `forward.mjs`, the Action, the README and the licence, unchanged.
+- **The old CLI source.** `packages/cli/src`, its build script, its tests and its standalone-binary build are gone: the CLI is `cognium`, built in cogniumhq/cognium-mcp. The package still ships `forward.mjs`, the Action, the README and the licence, unchanged.
 
 ### Pull requests
 
-- #1515: The old cognium-dev CLI source is removed (one-CLI T-OC5.3).
+- #1515: The old cognium-dev CLI source is removed.
 - #1520, #1510, #1458, #1445, #1514, #1511: circle-ir fixes, released in circle-ir 4.26.1.
 - #1519, #1518, #1517, #1516, #1512: dependency bumps, docs and repository housekeeping.
 
@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **cognium-dev is now cognium (forwarding release).** This last `cognium-dev` release depends on `cognium@^5`, runs it with the same arguments (`list-passes` becomes `passes`), prints one stderr line naming `npm i -g cognium` (`COGNIUM_DEV_NO_NOTICE=1` silences it) and exits with its exit code. The package ships only `forward.mjs`, the Action, the README and the licence; the programmatic API is gone (use `circle-ir`). The Action (`packages/cli/action.yml`) keeps its path and inputs and installs and runs `cognium`; its `version` input is now the `cognium` version. After this release every `cognium-dev` version is deprecated, and the CLI source in `packages/cli/src` is removed one release later (one-CLI plan, design §7).
+- **cognium-dev is now cognium (forwarding release).** This last `cognium-dev` release depends on `cognium@^5`, runs it with the same arguments (`list-passes` becomes `passes`), prints one stderr line naming `npm i -g cognium` (`COGNIUM_DEV_NO_NOTICE=1` silences it) and exits with its exit code. The package ships only `forward.mjs`, the Action, the README and the licence; the programmatic API is gone (use `circle-ir`). The Action (`packages/cli/action.yml`) keeps its path and inputs and installs and runs `cognium`; its `version` input is now the `cognium` version. After this release every `cognium-dev` version is deprecated, and the CLI source in `packages/cli/src` is removed one release later.
 
 ## [4.25.0] - 2026-11-28
 
@@ -282,7 +282,7 @@ Note: #1283 (CI: cognium-ai regression scan, advisory) and #1284 (CI: engine ben
 - fix(cli): S4 — never follow symlinks in the file walk; a bad link is reported, not fatal
 - fix(circle-ir,cli): S3 — exponential regexes, a hard bound behind --file-timeout-ms, regex lint in CI
 - fix(java): field-carried Commandline argv at execute (#1199)
-- feat(circle-ir,cli): facts@2 is the default fact schema (graph-store T5a.1b)
+- feat(circle-ir,cli): facts@2 is the default fact schema
 - feat(cli): recheck verifies a fix — --expect-gone, parse guard, evidence, --changed-from (R1–R4)
 - fix(java-graph): review — linear XML read, narrower constructor rooting
 - fix(facts@2): names in registering files are not registration rows
@@ -295,7 +295,7 @@ Note: #1283 (CI: cognium-ai regression scan, advisory) and #1284 (CI: engine ben
 ### Changes
 
 - feat(cli): `entries --facts-arrow <dir> --facts-scheme facts@2` (Java only); default stays facts@1, so `--facts-arrow` alone writes what it wrote before (#1139)
-- feat(circle-ir): facts@2 schema file, ids@0.1 file kind and opt-in Java emission (graph-store T5a.1) (#1111)
+- feat(circle-ir): facts@2 schema file, ids@0.1 file kind and opt-in Java emission (#1111)
 - fix(graph-facts): Class.forName registrations: scope by from, resolve local constants, bound by use (#1092) (#1096)
 - fix(cli): write graph-fact JSON reports in pieces, not one string (#1079) (#1091)
 - fix(cli): same scan on every run under Bun (#1032) (#1033)
@@ -320,7 +320,7 @@ Note: #1283 (CI: cognium-ai regression scan, advisory) and #1284 (CI: engine ben
 - **`npm run lint:regex`** (repository CI, not the package): lints `packages/*/src` with `eslint-plugin-regexp` and fails on a regex certain to backtrack exponentially, or on a file with more super-linear regexes than `scripts/regex-lint-baseline.json` (686 reports in 64 files when it landed; the baseline may only go down).
 
 ### Changed
-- **`entries --facts-arrow` writes `facts@2` by default** (graph-store T5a.1b): the twelve `facts@2` relations plus `manifest.json`. `--facts-scheme facts@1` still writes the eight `facts@1` relations. The report on stdout and `-o` is unchanged.
+- **`entries --facts-arrow` writes `facts@2` by default**: the twelve `facts@2` relations plus `manifest.json`. `--facts-scheme facts@1` still writes the eight `facts@1` relations. The report on stdout and `-o` is unchanged.
 
 ### Added
 - **`recheck` verifies a fix, not only a key diff** (report `cognium-recheck@0.2`; `@0.1` baselines are still read):
@@ -349,7 +349,7 @@ Note: #1283 (CI: cognium-ai regression scan, advisory) and #1284 (CI: engine ben
 ## [4.19.0] - 2026-11-01
 
 ### Added
-- **`recheck`** (E20/engine): the deterministic re-check of a code-fix change. `cognium-dev recheck <path> --changed <file[,file…]|@list.txt> [--baseline <before.json>] [-o file]` analyses only the changed files and keys every security finding by CWE × enclosing declaration × rule. The declaration is the method's stable id (`ids@0.1`) where the language has one (Java, TypeScript, JavaScript, Python, Go), so the key survives edits that only move lines.
+- **`recheck`**: the deterministic re-check of a code-fix change. `cognium-dev recheck <path> --changed <file[,file…]|@list.txt> [--baseline <before.json>] [-o file]` analyses only the changed files and keys every security finding by CWE × enclosing declaration × rule. The declaration is the method's stable id (`ids@0.1`) where the language has one (Java, TypeScript, JavaScript, Python, Go), so the key survives edits that only move lines.
   - With `--baseline` (the report from the same files before the change), each key gets a verdict: `gone`, `still-present`, `new-high` (high or critical) or `new-other`, plus a summary.
   - The no-new-high rule (`noNewHigh: pass|fail`) passes when there's no `new-high`. Exit code 0 on pass, 1 on fail, 2 on a usage error.
   - Always JSON (`cognium-recheck@0.1`). No model, no network: the same files give the same report.
@@ -367,7 +367,7 @@ Note: #1283 (CI: cognium-ai regression scan, advisory) and #1284 (CI: engine ben
 ## [4.18.0] - 2026-10-30
 
 ### Added
-- **`depcalls`** (E02): `cognium-dev depcalls --artifact <groupId:artifactId[:version]> [path]` lists every call in a Java tree into one Maven artifact, covered or not by a test (circle-ir `dependency-calls@0.1`), and the external sites that can't be attributed. Packages come from `--jar`, the local Maven repository (`--maven-repo`, `$MAVEN_REPO_LOCAL`, else `~/.m2/repository`) for a versioned coordinate, else circle-ir's table for the demo dependencies; an artifact nothing resolves exits 1. `-f text|json`, `-o`.
+- **`depcalls`**: `cognium-dev depcalls --artifact <groupId:artifactId[:version]> [path]` lists every call in a Java tree into one Maven artifact, covered or not by a test (circle-ir `dependency-calls@0.1`), and the external sites that can't be attributed. Packages come from `--jar`, the local Maven repository (`--maven-repo`, `$MAVEN_REPO_LOCAL`, else `~/.m2/repository`) for a versioned coordinate, else circle-ir's table for the demo dependencies; an artifact nothing resolves exits 1. `-f text|json`, `-o`.
 
 ### Changes
 

@@ -475,7 +475,7 @@ function walkBack(g: ReachGraph, changed: ReadonlySet<string>): Set<string> {
 }
 
 /**
- * Blast radius (graph-store T6): the declarations that reach a changed one,
+ * Blast radius: the declarations that reach a changed one,
  * `strong` when an all-strong path does, else `weak`. The changed declarations
  * are not in their own radius. Pass `graph` (built from `input`) to reuse it
  * and its reverse index across many changes.
@@ -494,7 +494,7 @@ export function blastRadius(input: ReachInput, changed: Iterable<string>, graph:
 }
 
 /**
- * Impacted tests (graph-store T6): the `test` entries that are changed or reach
+ * Impacted tests: the `test` entries that are changed or reach
  * a changed declaration. `strong` when the entry is not `inferred` and an
  * all-strong path joins them, else `weak`.
  */

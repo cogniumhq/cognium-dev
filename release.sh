@@ -98,7 +98,7 @@ node -e "
   const fs = require('fs');
   const p = '$CLI_DIR/package.json';
   const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-  // The forwarding release depends on cognium, not circle-ir (one-CLI plan §7).
+  // The forwarding release depends on cognium, not circle-ir.
   if (j.dependencies['circle-ir']) j.dependencies['circle-ir'] = '$NEW_VERSION';
   fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
 "
@@ -186,7 +186,7 @@ info "Running tests..."
 npm test
 success "Tests pass"
 
-# cognium-dev is the forwarder to `cognium` 5 (one-CLI plan, T-OC5.3): there is
+# cognium-dev is the forwarder to `cognium` 5: there is
 # no built CLI here any more, so check the forwarder parses and carries the
 # new version.
 node --check "$CLI_DIR/forward.mjs" || die "cognium-dev forward.mjs does not parse"

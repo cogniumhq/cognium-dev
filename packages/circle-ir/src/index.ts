@@ -177,7 +177,7 @@ export type {
 // to a default branch. Locked by tests/public-entry-exports.test.ts.
 export { SOURCE_TYPES, SINK_TYPES } from './types/index.js';
 
-// Pass registry (docs/PASSES.md as code; one-CLI plan OD5)
+// Pass registry (docs/PASSES.md as code)
 export { PASS_REGISTRY, shippedPasses, getPassInfo, type PassRegistryEntry } from './analysis/pass-registry.js';
 
 // Modelled-CWE export (#393) — which weakness classes the taint engine covers,
@@ -423,7 +423,7 @@ export type {
   MoveDetection,
 } from './stable-ids/index.js';
 
-// `facts@1` (graph-store plan T1/T2): the fact relations as columns in
+// `facts@1`: the fact relations as columns in
 // canonical order (sets, no nulls) keyed by `ids@0.1`, and their Arrow IPC wire form.
 // Opt-in through `buildJavaGraph(files, { emitFacts: 'arrow' })`; needs the
 // optional dependency `apache-arrow`, loaded on first use.
@@ -450,7 +450,7 @@ export {
 
 // `facts@2`: the successor schema (stable file keys, site lines relative to
 // their declaration, decl_pos, ref, registration, parse_error). The default of
-// `buildJavaGraph(files, { emitFacts: 'arrow' })` since graph-store T5a.1b;
+// `buildJavaGraph(files, { emitFacts: 'arrow' })`;
 // `factsScheme: 'facts@1'` still writes facts@1. Also `javaGraphFact2Set` /
 // `tsGraphFact2Set` and `facts2ToArrow`.
 export {

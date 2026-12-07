@@ -1,5 +1,5 @@
 /**
- * Capability `dependency-calls`: for a dependency bump (E02), every call
+ * Capability `dependency-calls`: for a dependency bump, every call
  * site in the subject that lands on the bumped Maven artifact, the tests
  * that reach each one, and the external sites that cannot be ruled in or
  * out (circle-ir `dependency-calls@0.1`).

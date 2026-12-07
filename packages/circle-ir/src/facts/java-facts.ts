@@ -1,6 +1,6 @@
 /**
  * `facts@1` rows from a `java-graph@0.1` graph: a post-pass over today's
- * structures (graph-store plan T2, first half). The graph is a view of the
+ * structures. The graph is a view of the
  * same facts, so every count here equals one of the graph's *before* the set
  * dedupe: `decl` rows = declarations over `files`, `call` = `edges`,
  * `unresolved` = `unresolved`, `entries` = `entries`, `files` = `files`,

@@ -1,5 +1,5 @@
 /**
- * Deserialization gate E — js-yaml (conformis' SAST gate on 4.18.1:
+ * Deserialization gate E — js-yaml (an internal SAST gate on 4.18.1:
  * `yaml.load(readFileSync(...))` was a critical CWE-502). js-yaml 4 removed
  * the code-building `!!js/*` types, so `load` on js-yaml ≥ 4, or with an
  * explicit schema that builds no code, is not a deserialization sink.

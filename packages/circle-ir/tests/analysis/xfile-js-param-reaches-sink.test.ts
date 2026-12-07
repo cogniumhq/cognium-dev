@@ -1,7 +1,7 @@
 /**
  * JS/TS cross-file flows: a tainted value carried into a method in another file
  * is credited to a sink in that method only when it reaches the sink's own
- * arguments (dogfood 2026-11-01, circle-pack: a route value bound as a `?`
+ * arguments (dogfood 2026-11-01: a route value bound as a `?`
  * parameter was credited to `db.prepare(<constant SQL>)` in the callee).
  * A value derived through a literal-only assignment (`x = cond ? 'a' : 'b'`)
  * carries no taint into the sink.

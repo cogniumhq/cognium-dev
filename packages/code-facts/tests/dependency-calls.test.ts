@@ -8,7 +8,7 @@ import {
   type DependencyCallRow, type DependencyCallsSite,
 } from '../src/index.js';
 
-/* capability `dependency-calls` (E02): calls into one Maven artifact, covered or not. */
+/* capability `dependency-calls`: calls into one Maven artifact, covered or not. */
 
 let tmp: string;
 let subject: string;

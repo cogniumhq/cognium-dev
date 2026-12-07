@@ -74,7 +74,7 @@ export interface JavaGraphOptions {
   exportedPackages?: boolean;
   entryTables?: JavaEntryTables;
   /**
-   * `'arrow'`: also emit the `facts@2` relations (graph-store plan T2/T5a;
+   * `'arrow'`: also emit the `facts@2` relations (or
    * `facts@1` under `factsScheme: 'facts@1'`) as
    * Arrow IPC file bytes in `JavaGraph.facts`, derived from the finished
    * graph as a post-pass (relations are sets: exact duplicates of the graph's
@@ -86,7 +86,7 @@ export interface JavaGraphOptions {
   emitFacts?: 'arrow';
   /**
    * The fact schema `emitFacts` writes: `facts@2` (the default since
-   * graph-store T5a.1b: stable file keys, site lines relative to their
+   * stable file keys, site lines relative to their
    * declaration, `decl_pos`, `ref`, `registration`, `parse_error`; see
    * `schemas/facts@2.json`) or `facts@1`. Only read with `emitFacts`.
    */

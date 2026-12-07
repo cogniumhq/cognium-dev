@@ -1,5 +1,5 @@
 /**
- * S-C7 `finding-diff` (conformis.security, techspec #210): changed lines, and
+ * `finding-diff`: changed lines, and
  * the findings at the new version with a source or sink on a changed line and
  * no match at the old version.
  */
