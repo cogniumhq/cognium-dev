@@ -66,23 +66,23 @@ while true; do
   done
 
   if ((${#failed[@]} > 0)); then
-    echo "Conformis failed:"
+    echo "Acceptance gate failed:"
     printf '  %s\n' "${failed[@]}"
     exit 1
   fi
   if ((${#missing[@]} > 0 && SECONDS >= missing_grace)); then
-    echo "Conformis failed: check name never reported:"
+    echo "Acceptance gate failed: check name never reported:"
     printf '  %s\n' "${missing[@]}"
     exit 1
   fi
   if ((${#pending[@]} == 0 && ${#missing[@]} == 0)); then
-    echo "Conformis passed."
+    echo "Acceptance gate passed."
     printf '  static: %s\n' "${static_checks[@]}"
     printf '  dynamic: %s\n' "${dynamic_checks[@]}"
     exit 0
   fi
   if ((SECONDS >= deadline)); then
-    echo "Conformis timed out waiting for:"
+    echo "Acceptance gate timed out waiting for:"
     printf '  %s\n' "${pending[@]}"
     exit 1
   fi
