@@ -29,6 +29,8 @@
 #   RELEASE_ACTOR_ALLOWED=1   the pusher is a release actor; only then is a release tag
 #                             <track>-v<ver> (no -rc.N) allowed. CI sets it from the repo variable
 #                             RELEASE_ACTORS (ci/branch-check.yml); nobody else sets it.
+#   BRANCH_CHECK_TRACKS       extra track names, space-separated, accepted as <track> (and as the
+#                             <track> in <track>.<role>); this repository lists only its own track.
 #   BRANCH_CHECK_ROLES        extra role names, space-separated, accepted as <track> (e.g. "a11y").
 #   BRANCH_CHECK_STRICT=1     treat warnings as failures (for after the roll-out).
 #   BRANCH_CHECK_BASE         the base branch (default main; master on a fork that keeps upstream's
@@ -36,8 +38,9 @@
 
 set -euo pipefail
 
-# Track names accepted as <track> (kept in step with the team's branching rules).
-TRACKS="business conformis control-tower cortex engine execution k8s-pack operations surfaces"
+# Track names accepted as <track>: this repository's own track (rc-tag.yml RC_TRACKS), plus any
+# set in BRANCH_CHECK_TRACKS. Other names still pass, with a warning (an error only when strict).
+TRACKS="engine ${BRANCH_CHECK_TRACKS:-}"
 # Role names accepted alone as <track> (the part after the dot in <track>.<role>).
 ROLES="a11y agent aonx architecture canon change cognium controldeck coordinator deps doors evidence
 fleet flow gateway github graph kernel launch mac platform registry sandbox security spec specifica
@@ -61,7 +64,7 @@ fail() { echo "branch-check: FAIL: $*" >&2; fails=$((fails + 1)); }
 warn() { echo "branch-check: WARN: $*" >&2; warns=$((warns + 1)); }
 
 usage() {
-  sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
