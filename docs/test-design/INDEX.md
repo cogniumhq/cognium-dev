@@ -5,3 +5,4 @@
 | Date | Flow | Layer | Total cases | Automated |
 |---|---|---|---|---|
 | 2026-11-22 | [project-profile-scan-wire](./project-profile-scan-wire.md) | L2 hermetic CLI | 5 | 5 @ `packages/cli/tests/e2e/project-profile-scan-wire.test.ts` |
+| 2026-12-08 | [dependency-calls-trust](./dependency-calls-trust.md) ([ARCHITECTURE](./ARCHITECTURE.md)) | L2 hermetic code-facts | 5 | 5 @ `packages/code-facts/tests/dependency-calls-trust.test.ts` |

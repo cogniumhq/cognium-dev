@@ -56,5 +56,6 @@ MCP server and editor plugin live in **cogniumhq/cognium-mcp** (out of tree); th
 | Priority | Flow | Layer | Status |
 |---|---|---|---|
 | P0 | `project-profile-scan-wire` | L2 hermetic CLI | Covered |
+| P1 | `dependency-calls-trust` | L2 hermetic code-facts | Covered 2026-12-08: vacuous-`covered`, unattributed quarantine, refusal names, partial fail-closed, digest binding |
 | P2 | `code-facts-cli-parity` | L2 | `depcalls` covered; remedy-class CLI surface thin |
 | P3 | `sarif-github-code-scanning` | L2+L3 doc | `sarif-conformance.test.ts`; upload action wiring needs maintainer CI doc |
