@@ -1,5 +1,5 @@
 /**
- * Dogfood 2026-10-31 (controldeck auth.ts): a Drizzle
+ * Dogfood 2026-10-31 (an auth module): a Drizzle
  * `db.delete(Db.session).where(eq(...))` matched the Python ldap3
  * `Connection.delete` LDAP sink through the receiver-name heuristic. The
  * python-ldap / ldap3 sinks are Python-only.

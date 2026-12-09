@@ -1,5 +1,5 @@
 /**
- * Graph-store T6 on `facts@2`, walked by the producer (`T6Graph`), against
+ * The `facts@2` walk by the producer (`T6Graph`), against
  * circle-ir's own graph walk (`reach`, `blastRadius`, `impactedTests` over the
  * same `JavaGraph`). The rules a store runs must give the `T6Graph` answers;
  * this pins those answers to the reach core's.

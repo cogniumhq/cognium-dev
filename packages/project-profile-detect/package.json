@@ -1,6 +1,6 @@
 {
   "name": "@cognium/project-profile-detect",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "Detect project shape and environment from Maven/Gradle build files, for the cognium-dev checking engine. Shape: library, application, cli, server or plugin; environment: production, dev, sample, benchmark or test.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -62,7 +62,7 @@
   "devDependencies": {
     "@types/node": "^26.6.11",
     "bun-types": "^1.4.5",
-    "circle-ir": "^4.26.2",
+    "circle-ir": "^4.26.3",
     "typescript": "^7.0.2"
   }
 }

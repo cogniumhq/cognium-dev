@@ -4485,7 +4485,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // `Connection` rows (sqlite3's `db.get(sql, …)`) also matched
     // `db.prepare(sql).get(...params)` (better-sqlite3, sqlite3's Statement),
     // so a request value passed as a `?` binding was a critical sql_injection
-    // (dogfood 2026-11-01: circle-pack findings store). The receiver is a
+    // (dogfood 2026-11-01: a findings store). The receiver is a
     // statement when the call chains off `.prepare(…)` or is a variable
     // assigned from `.prepare(…)` in the file. The SQL text itself is the
     // argument of `prepare`, which this stage does not touch.

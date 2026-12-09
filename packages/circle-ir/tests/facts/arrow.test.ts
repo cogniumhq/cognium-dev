@@ -1,6 +1,6 @@
 /**
- * `facts@1` Arrow emission as a post-pass over `buildJavaGraph` (graph-store
- * plan T2, first half): off by default and invisible when off; on, two runs
+ * `facts@1` Arrow emission as a post-pass over `buildJavaGraph`:
+ * off by default and invisible when off; on, two runs
  * give byte-identical IPC files whose row counts are the JSON view's counts
  * less the exact duplicates a set collapses (reported in the manifest).
  */

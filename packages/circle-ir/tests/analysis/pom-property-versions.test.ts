@@ -1,5 +1,5 @@
 /**
- * controldeck#729 — a `<dependency>` whose version is a `${property}` declared in
+ * A `<dependency>` whose version is a `${property}` declared in
  * the same pom's `<properties>` was recorded as `unknown`, so the BOM had no version
  * for it. It now takes the declared value. A property this pom cannot resolve keeps
  * the expression and is marked unresolved; a missing `<version>` stays `unknown`.
@@ -29,7 +29,7 @@ const pom = `<project>
 
 const keys = (ds: { name: string; version: string; scope: string }[]) => ds.map(d => `${d.name}@${d.version}/${d.scope}`).sort();
 
-describe('controldeck#729 pom property versions', () => {
+describe('pom property versions', () => {
   it('resolves a dependency ${property} version from the pom\'s own <properties>', () => {
     const deps = parseMavenDependencies(pom);
     const databind = deps.find(d => d.name === 'com.fasterxml.jackson.core:jackson-databind');

@@ -1,6 +1,6 @@
 {
   "name": "cognium-dev",
-  "version": "4.26.2",
+  "version": "4.26.3",
   "description": "Deprecated: cognium-dev is now cognium. This release runs cognium with the same arguments; install it with npm i -g cognium",
   "bin": {
     "cognium-dev": "forward.mjs"
@@ -63,6 +63,6 @@
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
-    "cognium": "^5.0.0"
+    "cognium": "^5.1.1"
   }
 }

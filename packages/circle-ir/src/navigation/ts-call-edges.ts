@@ -511,6 +511,8 @@ class Graph {
 
   /** Package root → whether its files have platform variants; built on first use. */
   private platformRoots: Map<string, boolean> | null = null;
+  /** package.json `name` → workspace package; ambiguous names omitted. */
+  private workspaceByName: Map<string, { root: string; json: Record<string, unknown> }> | null = null;
 
   constructor(private readonly options: TsCallGraphOptions) {
     this.maxInferred = options.maxInferred ?? 16;
@@ -623,6 +625,11 @@ class Graph {
           break;
         }
       }
+      if (base === null) {
+        const ws = this.resolveWorkspacePackage(specifier);
+        if (ws) return ws;
+        return null;
+      }
     }
     if (base === null) return null;
     const stems = [base];
@@ -638,6 +645,61 @@ class Graph {
     for (const stem of stems) {
       for (const p of platforms) for (const ext of EXTENSIONS) if (this.files.has(`${stem}.${p}${ext}`)) return `${stem}.${p}${ext}`;
       for (const p of platforms) for (const ext of EXTENSIONS) if (this.files.has(`${stem}/index.${p}${ext}`)) return `${stem}/index.${p}${ext}`;
+    }
+    return null;
+  }
+
+  private workspacePackages(): Map<string, { root: string; json: Record<string, unknown> }> {
+    if (this.workspaceByName !== null) return this.workspaceByName;
+    const out = new Map<string, { root: string; json: Record<string, unknown> }>();
+    const rootByName = new Map<string, string>();
+    for (const pkg of this.options.packages ?? []) {
+      let json: Record<string, unknown>;
+      try {
+        json = (JSON.parse(pkg.packageJson) ?? {}) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const name = json.name;
+      if (typeof name !== 'string' || !name) continue;
+      const root = normalizePath(pkg.root);
+      const prev = rootByName.get(name);
+      if (prev !== undefined && prev !== root) {
+        out.delete(name);
+        rootByName.set(name, '');
+      } else if (prev === undefined) {
+        rootByName.set(name, root);
+        out.set(name, { root, json });
+      }
+    }
+    for (const [name, r] of rootByName) {
+      if (r === '') out.delete(name);
+    }
+    this.workspaceByName = out;
+    return out;
+  }
+
+  private collectManifestPaths(v: unknown, out: string[] = []): string[] {
+    if (typeof v === 'string') out.push(v);
+    else if (Array.isArray(v)) for (const x of v) this.collectManifestPaths(x, out);
+    else if (v && typeof v === 'object') {
+      for (const k of Object.keys(v).sort()) this.collectManifestPaths((v as Record<string, unknown>)[k], out);
+    }
+    return out;
+  }
+
+  /** Resolve `import … from '@scope/pkg'` when `options.packages` includes that package name. */
+  private resolveWorkspacePackage(specifier: string): string | null {
+    const entry = this.workspacePackages().get(specifier);
+    if (!entry) return null;
+    const paths = [
+      ...this.collectManifestPaths(entry.json.main),
+      ...this.collectManifestPaths(entry.json.module),
+      ...this.collectManifestPaths(entry.json.exports),
+    ].filter(p => !p.endsWith('.json') && !p.endsWith('.d.ts') && !p.includes('*'));
+    for (const p of [...new Set(paths)]) {
+      const file = this.sourceFor(entry.root, p);
+      if (file) return file;
     }
     return null;
   }
