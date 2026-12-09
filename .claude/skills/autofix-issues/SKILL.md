@@ -88,7 +88,7 @@ admitted only because of a label.
    workspace accumulates remote-tracking refs for branches that no longer exist. If the pull is
    **not** a fast-forward, do not merge or reset — exit and report, that needs a human.
    Housekeeping, safe to skip if empty:
-   `git branch --merged main | grep -E '^\s+(agent/fix-|autofix/)' | xargs -r git branch -d`
+   `git branch --merged main | grep -E '^\s+(engine/autofix-|agent/fix-|autofix/)' | xargs -r git branch -d`
 4. `gh auth status` must be logged in.
 5. Ensure the lane + run-state labels exist (idempotent). The `agent-*` set comes from
    the team autofix spec (2026-09-10) and is
@@ -128,11 +128,11 @@ and blocks new work (seen on #652 and #654). Clear review debt first. This step 
 batch: when it finishes, continue with §0b and discovery as normal.
 
 1. List candidates — PRs labelled `agent-pr` **and** open PRs whose head branch starts with
-   `agent/fix-` — with review state and unresolved threads:
+   `engine/autofix-`, `agent/fix-` or `autofix/` — with review state and unresolved threads:
    ```
    R=cogniumhq/cognium-dev
    gh pr list --repo $R --state open --json number,headRefName,labels,reviewDecision,updatedAt \
-     --jq '.[] | select((.labels|map(.name)|index("agent-pr")) or (.headRefName|startswith("agent/fix-")))'
+     --jq '.[] | select((.labels|map(.name)|index("agent-pr")) or (.headRefName|startswith("engine/autofix-")) or (.headRefName|startswith("agent/fix-")) or (.headRefName|startswith("autofix/")))'
    gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){
      pullRequest(number:$n){reviewThreads(first:100){nodes{id isResolved
      comments(first:20){nodes{databaseId author{login} authorAssociation body path line}}}}}}}' \
@@ -455,10 +455,12 @@ intended failure direction (stop rather than double-fix), self-healing rather th
 ## 4. Branch
 
 Name the branch after the issues it fixes, not the clock — a reviewer can then tell what a
-branch is for without opening it (team autofix spec):
+branch is for without opening it (team autofix spec). Agent branches use
+`engine/autofix-<issues>` (the issue numbers, joined by `-`):
 ```
-git checkout -b agent/fix-12-15-18     # the issue numbers, joined by -
+git checkout -b engine/autofix-12-15-18
 ```
+Pull requests opened earlier on `agent/fix-…` or `autofix/…` keep their branches.
 
 ## 5. Baseline the tests (regression guard)
 
