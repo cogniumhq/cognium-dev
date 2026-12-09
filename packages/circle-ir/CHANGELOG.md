@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Java tier-1 ldap/xpath safe mirrors (#1246).** Credit RFC 4515 parenthesis escaping on ldap `search` filter arguments, same-file `xpathLiteral`-style helpers at `evaluate` calls, and early-return `matches("[charset]")` guards so `java-vuln-demo` tier-1 safe shapes do not report spurious `ldap_injection` / `xpath_injection` flows.
+
 ## [4.26.3] - 2026-12-07
 
 ### Changed
