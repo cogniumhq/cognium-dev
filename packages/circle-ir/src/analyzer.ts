@@ -196,6 +196,8 @@ import { SecurityHeadersPass, type SecurityHeadersOptions, checkInheritedCorsHea
 import { ScanSecretsPass, scanPlistSecrets } from './analysis/passes/scan-secrets-pass.js';
 import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver-taint-format-pass.js';
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
+import { isScannableConfigResource, scanConfigResource } from './analysis/config-secrets.js';
+import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
 import { WeakCryptoPass } from './analysis/passes/weak-crypto-pass.js';
@@ -2598,6 +2600,16 @@ async function analyzeProjectKeepingTrees(
     }
   }
 
+  // 2.6 (RealVuln study fix 3) — project-level precision gates: framing
+  //     headers are a project fact (one finding, or none when a global
+  //     defence exists), and Spring4Shell needs a vulnerable Spring version.
+  if (!disabledPasses.includes('security-headers')) {
+    gateProjectFramingFindings(fileAnalyses, sourceLinesByFile, options.resources);
+  }
+  if (!disabledPasses.includes('spring4shell')) {
+    gateSpring4ShellByVersion(fileAnalyses, options.resources);
+  }
+
   // 3. Import-graph analysis (circular deps + orphan modules)
   const importGraph = new ImportGraph(projectGraph, scriptSrcsByPage);
   const circularFindings = disabledPasses.includes('circular-dependency')
@@ -2688,10 +2700,14 @@ async function analyzeProjectKeepingTrees(
     projectAnalysis.entry_path_dropped = entryPathDropped;
   }
   // #1311: property lists are not source files; scan them for credentials here.
+  // RealVuln study fix 2: application config files (`*.properties`, `*.yml`,
+  // compose files, `.env`) are scanned for hardcoded credentials / keys and
+  // insecure session, cookie, actuator and debug settings (config-secrets.ts).
   if (options.resources !== undefined && !disabledPasses.includes('scan-secrets')) {
     const resourceFindings: SastFinding[] = [];
     for (const [path, text] of options.resources) {
       if (/\.plist$/i.test(path)) resourceFindings.push(...scanPlistSecrets(path, text));
+      else if (isScannableConfigResource(path)) resourceFindings.push(...scanConfigResource(path, text));
     }
     if (resourceFindings.length > 0) projectAnalysis.resource_findings = resourceFindings;
   }
