@@ -1,0 +1,101 @@
+/**
+ * Project resources and project-level gates for callers that run their own
+ * per-file analysis (circle-ir-ai's `--llm` scanner) instead of
+ * `analyzeProject()` (RealVuln study fixes 2 and 3).
+ *
+ * `analyzeProject()` gets the project's non-source files in
+ * `AnalyzerOptions.resources`, scans them (`resource_findings`) and applies
+ * the project noise gates to the per-file findings. A caller that analyses
+ * files one by one can reach the same result with:
+ *
+ *  - `isProjectResourceFile(path)`: which files to collect as resources (the
+ *    same list the cognium CLI passes);
+ *  - `scanProjectResources(resources)`: the resource findings;
+ *  - `applyProjectNoiseGates(findings, ...)`: the framing-header and
+ *    Spring4Shell gates over findings of any shape;
+ *  - `INTERNAL_MARKER_TYPES`: sink types that are analysis markers, not
+ *    findings (`external_taint_escape`), to leave out of a report.
+ */
+
+import type { CircleIR, SastFinding } from '../types/index.js';
+import { isScannableConfigResource, scanConfigResource } from './config-secrets.js';
+import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './project-noise-gates.js';
+import { scanPlistSecrets } from './passes/scan-secrets-pass.js';
+
+const RESOURCE_FILE_RE = /(?:\.(?:properties|plist|ya?ml)|(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|[^\\/]+\.env|pom\.xml|build\.gradle(?:\.kts)?))$/i;
+/** Lockfiles and other generated YAML: large, and never application config. */
+const RESOURCE_SKIP_RE = /(?:^|[\\/])(?:pnpm-lock\.ya?ml|yarn\.lock|[^\\/]*-lock\.ya?ml)$/i;
+const DOT_RESOURCE_RE = /^\.env(?:\.[\w.-]+)?$/i;
+
+/** Largest resource file worth reading (bytes); the CLI uses the same cap. */
+export const MAX_RESOURCE_BYTES = 1_000_000;
+
+/** True when `path` is a project resource (config, plist, build manifest). */
+export function isProjectResourceFile(path: string): boolean {
+  return RESOURCE_FILE_RE.test(path) && !RESOURCE_SKIP_RE.test(path);
+}
+
+/** True for a dot-file name that is still a resource (`.env`, `.env.local`, ...). */
+export function isDotResourceName(name: string): boolean {
+  return DOT_RESOURCE_RE.test(name);
+}
+
+/** Sink types that mark an analysis boundary rather than a defect. */
+export const INTERNAL_MARKER_TYPES: ReadonlySet<string> = new Set(['external_taint_escape']);
+
+/** The findings `analyzeProject()` reports in `resource_findings` for these resources. */
+export function scanProjectResources(resources: ReadonlyMap<string, string>): SastFinding[] {
+  const out: SastFinding[] = [];
+  for (const [path, text] of resources) {
+    if (/\.plist$/i.test(path)) out.push(...scanPlistSecrets(path, text));
+    else if (isScannableConfigResource(path)) out.push(...scanConfigResource(path, text));
+  }
+  return out;
+}
+
+export interface ProjectNoiseGateOptions<T> {
+  /** Rule id of a finding (`missing-x-frame-options`, `spring4shell`, ...). */
+  ruleOf: (finding: T) => string;
+  /** File a finding belongs to. */
+  fileOf: (finding: T) => string;
+  /** Source lines of every analysed file (keyed like `fileOf`). */
+  sourceLinesByFile: ReadonlyMap<string, string[]>;
+  /** The project's resources (build manifests are read for Spring and Spring Security). */
+  resources?: ReadonlyMap<string, string>;
+  /** Pass names the caller disabled (`security-headers`, `spring4shell`). */
+  disabledPasses?: readonly string[];
+  /** Called on the one framing finding kept for a project, with the number of files it stands for. */
+  onCollapsed?: (finding: T, filesAffected: number) => void;
+}
+
+/**
+ * The project noise gates of `analyzeProject()` step 2.6 over findings of any
+ * shape: drops framing-header findings when the project has a framing
+ * defence (else keeps one per rule), and Spring4Shell findings when the build
+ * pins a fixed Spring. Returns the findings kept, in their original order.
+ */
+export function applyProjectNoiseGates<T>(findings: readonly T[], opts: ProjectNoiseGateOptions<T>): T[] {
+  type Wrapped = SastFinding & { __orig: T };
+  const byFile = new Map<string, Wrapped[]>();
+  const wrapped: Wrapped[] = findings.map(f => {
+    const w = { rule_id: opts.ruleOf(f), message: '', __orig: f } as unknown as Wrapped;
+    const file = opts.fileOf(f);
+    const list = byFile.get(file) ?? [];
+    list.push(w);
+    byFile.set(file, list);
+    return w;
+  });
+  const fileAnalyses = [...byFile].map(([file, fs]) => ({ file, analysis: { findings: fs } as unknown as CircleIR }));
+  const disabled = opts.disabledPasses ?? [];
+  if (!disabled.includes('security-headers')) gateProjectFramingFindings(fileAnalyses, opts.sourceLinesByFile, opts.resources);
+  if (!disabled.includes('spring4shell')) gateSpring4ShellByVersion(fileAnalyses, opts.resources);
+  const kept = new Set<SastFinding>();
+  for (const fa of fileAnalyses) for (const f of fa.analysis.findings ?? []) kept.add(f);
+  if (opts.onCollapsed) {
+    for (const w of kept) {
+      const m = /; (\d+) handler files affected\)$/.exec(w.message);
+      if (m) opts.onCollapsed((w as Wrapped).__orig, Number(m[1]));
+    }
+  }
+  return wrapped.filter(w => kept.has(w)).map(w => w.__orig);
+}

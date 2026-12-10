@@ -193,10 +193,10 @@ import { MissingStreamPass } from './analysis/passes/missing-stream-pass.js';
 import { GodClassPass } from './analysis/passes/god-class-pass.js';
 import { NamingConventionPass, type NamingConventionOptions } from './analysis/passes/naming-convention-pass.js';
 import { SecurityHeadersPass, type SecurityHeadersOptions, checkInheritedCorsHeaders } from './analysis/passes/security-headers-pass.js';
-import { ScanSecretsPass, scanPlistSecrets } from './analysis/passes/scan-secrets-pass.js';
+import { ScanSecretsPass } from './analysis/passes/scan-secrets-pass.js';
 import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver-taint-format-pass.js';
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
-import { isScannableConfigResource, scanConfigResource } from './analysis/config-secrets.js';
+import { scanProjectResources } from './analysis/project-resources.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
@@ -2704,11 +2704,7 @@ async function analyzeProjectKeepingTrees(
   // compose files, `.env`) are scanned for hardcoded credentials / keys and
   // insecure session, cookie, actuator and debug settings (config-secrets.ts).
   if (options.resources !== undefined && !disabledPasses.includes('scan-secrets')) {
-    const resourceFindings: SastFinding[] = [];
-    for (const [path, text] of options.resources) {
-      if (/\.plist$/i.test(path)) resourceFindings.push(...scanPlistSecrets(path, text));
-      else if (isScannableConfigResource(path)) resourceFindings.push(...scanConfigResource(path, text));
-    }
+    const resourceFindings = scanProjectResources(options.resources);
     if (resourceFindings.length > 0) projectAnalysis.resource_findings = resourceFindings;
   }
   return projectAnalysis;
