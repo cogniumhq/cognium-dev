@@ -27,6 +27,18 @@ export {
   MAX_RESOURCE_BYTES,
   type ProjectNoiseGateOptions,
 } from './analysis/project-resources.js';
+export {
+  findRouteHandlers,
+  findAuthConfigLines,
+  buildRouteAuditBatches,
+  isRouteSourceFile,
+  isRouteConfigFile,
+  isRouteAuditSkippedPath,
+  MAX_ROUTE_FILE_LINES,
+  type RouteHandlerFact,
+  type RouteFileFacts,
+  type RouteAuditBatch,
+} from './analysis/route-handlers.js';
 export { TOOL_ARGUMENTS_TAG, TOOL_ARGUMENTS_NOTE } from './analysis/tool-arguments.js';
 export { REACT_BLOCKS_JAVASCRIPT_URL_TAG, REACT_BLOCKS_JAVASCRIPT_URL_NOTE } from './analysis/jsx-url-attribute-gate.js';
 
