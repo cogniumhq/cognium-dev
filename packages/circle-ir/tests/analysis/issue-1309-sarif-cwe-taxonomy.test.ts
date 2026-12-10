@@ -4,7 +4,10 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  applyCweTaxaToSarifResult,
+  applyCweTaxonomyToSarifLog,
   applyCweTaxonomyToSarifRun,
+  applyCweTaxonomyToSarifRunResults,
   buildCweSarifTaxonomy,
   cweNumericId,
   cweResultTaxa,
@@ -45,5 +48,39 @@ describe('#1309 S2 — SARIF CWE taxonomy', () => {
     applyCweTaxonomyToSarifRun(run);
     expect(run.taxonomies?.length).toBe(1);
     expect(run.tool?.driver?.supportedTaxonomies?.length).toBe(1);
+  });
+
+  it('applyCweTaxonomyToSarifRunResults wires run taxonomies and per-result taxa (S3)', () => {
+    const run = {
+      tool: { driver: { name: 'circle-ir' } },
+      results: [
+        { ruleId: 'sql-injection', message: { text: 'sink' } },
+        { ruleId: 'dead-code', message: { text: 'unreachable' } },
+      ],
+    };
+    applyCweTaxonomyToSarifRunResults(run, ['CWE-89', undefined]);
+    expect(run.taxonomies?.length).toBe(1);
+    expect(run.tool.driver?.supportedTaxonomies?.length).toBe(1);
+    expect(run.results[0]!.taxa).toEqual(cweResultTaxa('CWE-89'));
+    expect(run.results[1]!.taxa).toBeUndefined();
+  });
+
+  it('applyCweTaxaToSarifResult clears taxa when CWE is absent', () => {
+    const result = { taxa: cweResultTaxa('CWE-22') };
+    applyCweTaxaToSarifResult(result, undefined);
+    expect(result.taxa).toBeUndefined();
+  });
+
+  it('applyCweTaxonomyToSarifLog applies to each run', () => {
+    const log = {
+      runs: [
+        { results: [{ ruleId: 'xss' }] },
+        { results: [{ ruleId: 'path-traversal' }] },
+      ],
+    };
+    applyCweTaxonomyToSarifLog(log, [['CWE-79'], ['CWE-22']]);
+    expect(log.runs[0]!.taxonomies?.length).toBe(1);
+    expect(log.runs[0]!.results[0]!.taxa?.[0]?.id).toBe('79');
+    expect(log.runs[1]!.results[0]!.taxa?.[0]?.id).toBe('22');
   });
 });

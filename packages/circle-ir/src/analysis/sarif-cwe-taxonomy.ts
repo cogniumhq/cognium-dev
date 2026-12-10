@@ -110,3 +110,57 @@ export function applyCweTaxonomyToSarifRun(run: {
   if (!run.tool.driver) run.tool.driver = {} as { supportedTaxonomies?: SarifSupportedTaxonomyRef[] };
   run.tool.driver.supportedTaxonomies = [cweSupportedTaxonomyRef()];
 }
+
+export interface SarifResultCweTaxaCarrier {
+  taxa?: SarifReportingDescriptorReference[];
+}
+
+/** Set per-result `taxa` from a CWE id (mutates in place). */
+export function applyCweTaxaToSarifResult<T extends SarifResultCweTaxaCarrier>(
+  result: T,
+  cwe: string | undefined,
+): T {
+  const taxa = cweResultTaxa(cwe);
+  if (taxa) result.taxa = taxa;
+  else delete result.taxa;
+  return result;
+}
+
+export interface SarifRunWithResults extends SarifResultCweTaxaCarrier {
+  results?: Array<SarifResultCweTaxaCarrier & { ruleId?: string }>;
+  taxonomies?: SarifCweTaxonomyComponent[];
+  tool?: { driver?: { supportedTaxonomies?: SarifSupportedTaxonomyRef[] } };
+}
+
+/**
+ * Wire run-level CWE taxonomies and per-result `taxa` for shipped findings.
+ * Call after building SARIF results from `SastFinding.cwe`.
+ */
+export function applyCweTaxonomyToSarifRunResults(
+  run: SarifRunWithResults,
+  cweByResult: ReadonlyArray<string | undefined>,
+): void {
+  applyCweTaxonomyToSarifRun(run);
+  const results = run.results ?? [];
+  const n = Math.min(results.length, cweByResult.length);
+  for (let i = 0; i < n; i++) {
+    applyCweTaxaToSarifResult(results[i]!, cweByResult[i]);
+  }
+}
+
+export interface SarifLogWithRuns {
+  runs?: SarifRunWithResults[];
+}
+
+/** Apply CWE taxonomy wiring to every run in a SARIF log (mutates in place). */
+export function applyCweTaxonomyToSarifLog(
+  log: SarifLogWithRuns,
+  cweByRunResult?: ReadonlyArray<ReadonlyArray<string | undefined>>,
+): void {
+  const runs = log.runs ?? [];
+  for (let r = 0; r < runs.length; r++) {
+    const cwes = cweByRunResult?.[r];
+    if (cwes) applyCweTaxonomyToSarifRunResults(runs[r]!, cwes);
+    else applyCweTaxonomyToSarifRun(runs[r]!);
+  }
+}
