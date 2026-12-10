@@ -197,6 +197,20 @@ export {
   type EmittedCwes,
 } from './analysis/emitted-cwes.js';
 
+export {
+  CWE_SARIF_TAXONOMY_GUID,
+  CWE_SARIF_TAXONOMY_VERSION,
+  buildCweSarifTaxonomy,
+  cweSupportedTaxonomyRef,
+  cweResultTaxa,
+  cweNumericId,
+  applyCweTaxonomyToSarifRun,
+  type SarifCweTaxonomyComponent,
+  type SarifReportingDescriptorReference,
+  type SarifSupportedTaxonomyRef,
+  type SarifTaxonomyTaxon,
+} from './analysis/sarif-cwe-taxonomy.js';
+
 // Config types
 export type {
   SourceConfig,
