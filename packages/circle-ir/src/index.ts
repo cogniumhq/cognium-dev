@@ -189,6 +189,14 @@ export {
   type ModelledCwes,
 } from './analysis/modelled-cwes.js';
 
+export {
+  getEmittedCwes,
+  assertEmittedCwesCwe5Policy,
+  CWE_5_QUALITY_EXEMPT,
+  CWE_5_DEPRECATED_EMIT_BAN,
+  type EmittedCwes,
+} from './analysis/emitted-cwes.js';
+
 // Config types
 export type {
   SourceConfig,
