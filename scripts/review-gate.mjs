@@ -4,8 +4,9 @@
 // A PR may be merged only when, for its CURRENT head SHA:
 //   1. the PR is open and not a draft;
 //   2. an independent reviewer (REVIEW_GATE_REVIEWERS, default "elarasu") has
-//      posted a verdict whose first line is `REVIEW GREEN @ <sha>` for this
-//      head, and no later `REVIEW CHANGES @ <sha>` for it;
+//      posted a verdict whose first line is `REVIEW GREEN @ <sha>` (or the Duo's
+//      `APPROVE @ <sha>`) for this head, and no later `REVIEW CHANGES @ <sha>`
+//      (or `CHANGES @ <sha>`) for it;
 //   3. no reviewer's latest formal review is CHANGES_REQUESTED, and an
 //      allowlisted approver (REVIEW_GATE_APPROVERS, default APPROVERS below)
 //      other than the author has APPROVED this head. Bots and accounts not on
@@ -35,7 +36,17 @@ const CONTEXT = 'review-gate';
 const GATE_FILES = ['scripts/review-gate.mjs', '.github/workflows/review-gate.yml', '.github/workflows/review-gate-trigger.yml'];
 // Accounts whose APPROVED review counts toward the gate (REVIEW_GATE_APPROVERS overrides).
 export const APPROVERS = ['ahmedcognium', 'coggiyadmin', 'elarasu', 'gowri-saravanan'];
-const VERDICT = /^\s*\**\s*REVIEW (GREEN|CHANGES)\s*@\s*`?([0-9a-f]{7,40})`?/i;
+// First line of a verdict: `REVIEW GREEN|CHANGES @ <sha>`, or the Duo reviewer's
+// `APPROVE|CHANGES @ <sha>` (cogniumhq-duo-reviewer 0.2.x answers in the Duo's
+// APPROVE / CHANGES format). APPROVE counts as GREEN. A verdict without a SHA
+// never counts, so the gate stays bound to the head.
+const VERDICT = /^\s*\**\s*(REVIEW GREEN|REVIEW CHANGES|APPROVE|CHANGES)\s*@\s*`?([0-9a-f]{7,40})`?/i;
+export function parseVerdict(body) {
+  const m = (body || '').match(VERDICT);
+  if (!m) return null;
+  const word = m[1].toUpperCase();
+  return { verdict: word === 'REVIEW GREEN' || word === 'APPROVE' ? 'GREEN' : 'CHANGES', sha: m[2] };
+}
 const BAD_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
 
 function parseArgs(argv) {
@@ -114,13 +125,13 @@ export function evaluate({ pr, comments, reviews, files, checkRuns, statuses, re
   for (const r of reviews) verdicts.push({ who: r.user.login, at: r.submitted_at, body: r.body || '' });
   const forHead = verdicts
     .filter((v) => reviewers.includes(v.who.toLowerCase()))
-    .map((v) => ({ ...v, m: v.body.match(VERDICT) }))
-    .filter((v) => v.m && shaMatches(v.m[2], head))
+    .map((v) => ({ ...v, m: parseVerdict(v.body) }))
+    .filter((v) => v.m && shaMatches(v.m.sha, head))
     .sort((a, b) => new Date(a.at) - new Date(b.at));
   const last = forHead.at(-1);
   if (!last) {
     pending.push(`no independent review verdict (REVIEW GREEN @ ${head.slice(0, 8)}) from ${reviewers.join('/')} for the current head`);
-  } else if (last.m[1].toUpperCase() !== 'GREEN') {
+  } else if (last.m.verdict !== 'GREEN') {
     blocks.push(`latest independent verdict on ${head.slice(0, 8)} is REVIEW CHANGES (${last.who}, ${last.at})`);
   } else {
     notes.push(`independent review GREEN on ${head.slice(0, 8)} by ${last.who} at ${last.at}`);
