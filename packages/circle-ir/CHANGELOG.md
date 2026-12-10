@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Emitted-CWE registry (#1309 S1).** `getEmittedCwes()` derives the CWE ids shipped passes may stamp on findings; `CWE_5_QUALITY_EXEMPT` documents the four quality CWE ids exempt from CWE 5.0 Prohibited status per decision 1309-1 A; tests pin the table and ban deprecated CWE-377.
+
 ### Fixed
 
 - **Java tier-1 ldap/xpath safe mirrors (#1246).** Credit RFC 4515 parenthesis escaping on ldap `search` filter arguments, same-file `xpathLiteral`-style helpers at `evaluate` calls, and early-return `matches("[charset]")` guards so `java-vuln-demo` tier-1 safe shapes do not report spurious `ldap_injection` / `xpath_injection` flows.
