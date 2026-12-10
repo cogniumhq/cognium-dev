@@ -3240,8 +3240,15 @@ function jsChainKey(chain: string): string {
  * (`v.startsWith("/")` passes `//evil.example`).
  * With `values`, the tested name must be one of them and the receiver must not
  * be one of them.
+ * When `sourceLines` / `beforeLine` are set, `A.some(p => v.startsWith(p))` is
+ * credited only if every string entry in the allow-list array literal ends
+ * with `/` or carries a path (weak `https://host` prefixes still fire).
  */
-export function jsPositiveMembershipTest(condition: string, values?: string[]): boolean {
+export function jsPositiveMembershipTest(
+  condition: string,
+  values?: string[],
+  opts?: { sourceLines?: readonly string[]; beforeLine?: number },
+): boolean {
   let s = condition.trim();
   while (s.startsWith('(') && s.endsWith(')')) {
     let depth = 0, closes = -1;
@@ -3288,7 +3295,13 @@ export function jsPositiveMembershipTest(condition: string, values?: string[]): 
     const body = args.slice(arrow + 2).replace(/\s+/g, ' ').replace(/ ?([().,=]) ?/g, '$1').trim();
     const sw = body.lastIndexOf('.startsWith(');
     if (sw > 0 && body.endsWith(')')) {
-      return body.slice(sw + '.startsWith('.length, -1) === p && tested(body.slice(0, sw));
+      if (body.slice(sw + '.startsWith('.length, -1) !== p || !tested(body.slice(0, sw))) return false;
+      const allowReceiver = receiver.replace(/\?\./g, '.');
+      if (/^[A-Za-z_$][\w$]*$/.test(allowReceiver) && opts?.sourceLines && opts.beforeLine) {
+        const entries = jsStringArrayLiteralEntries(opts.sourceLines, allowReceiver, opts.beforeLine);
+        if (entries !== undefined && !jsAllowListStartsWithEntriesStrong(entries)) return false;
+      }
+      return true;
     }
     const sides = body.split('===');
     if (sides.length !== 2) return false;
@@ -3420,6 +3433,53 @@ function jsExpressionReadsTaint(
     // is not a read inside the literal.
     return read !== '' && literal.includes(read) && (read.includes(compact) || compact.includes(read));
   });
+}
+
+/**
+ * String literals from `const name = [ ... ]` declared above `beforeLine`.
+ * Undefined when no matching single-line or balanced multi-line array literal.
+ */
+export function jsStringArrayLiteralEntries(
+  lines: readonly string[],
+  name: string,
+  beforeLine: number,
+): string[] | undefined {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const decl = new RegExp(`^\\s*(?:const|let|var)\\s+${esc}\\s*=\\s*\\[`);
+  for (let l = beforeLine - 1; l >= 1 && l >= beforeLine - 200; l--) {
+    const text = lines[l - 1] ?? '';
+    const m = decl.exec(text);
+    if (!m) continue;
+    let body = text.slice(m.index! + m[0].length - 1);
+    let depth = 0;
+    let closedAt = -1;
+    for (let k = l; k <= Math.min(lines.length, l + 40); k++) {
+      const chunk = k === l ? body : (lines[k - 1] ?? '');
+      if (k !== l) body += '\n' + chunk;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (ch === '"' || ch === "'" || ch === '`') {
+          for (i++; i < chunk.length && chunk[i] !== ch; i++) if (chunk[i] === '\\') i++;
+        } else if (ch === '[') depth++;
+        else if (ch === ']') {
+          depth--;
+          if (depth === 0) { closedAt = k; break; }
+        }
+      }
+      if (closedAt >= 0) break;
+    }
+    if (closedAt < 0) return undefined;
+    const literals: string[] = [];
+    const strRe = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+    for (const hit of body.matchAll(strRe)) literals.push(hit[2].replace(/\\(.)/g, '$1'));
+    return literals;
+  }
+  return undefined;
+}
+
+/** `startsWith` on `https://host` without a path suffix is bypassable (`host.evil`). */
+export function jsAllowListStartsWithEntriesStrong(literals: string[]): boolean {
+  return literals.every(lit => !/^https?:\/\/[^/?#]+$/i.test(lit));
 }
 
 /** True if a guard line mentions one of the sink's values as a whole name. */
@@ -3797,7 +3857,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // sink call, and be one positive allow-list membership test on the value.
         const sameLineGuard = jsSameLineIfCondition(sinkLineText, sink.method);
         if (sameLineGuard !== undefined && sinkValues.length > 0
-            && jsPositiveMembershipTest(sameLineGuard, guardValues)) {
+            && jsPositiveMembershipTest(sameLineGuard, guardValues, {
+              sourceLines,
+              beforeLine: sink.line,
+            })) {
           return false;
         }
         // 8b. Sanitized via encodeURIComponent/encodeURI on the sink line.
