@@ -48,7 +48,7 @@ jobs:
     name: engine bench (OWASP tp_loss + FP gain)
     # Same runner split as ci.yml: same-repo PRs on the self-hosted `grace`
     # node, fork PRs on ubuntu-latest, never on our persistent box.
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted", "grace"]') }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'cognium-ci-public' }}
     # Same container as ci.yml's heavy jobs, for the same reason: the runner
     # is persistent and must not share ~/.npm or node_modules across repos.
     container:
