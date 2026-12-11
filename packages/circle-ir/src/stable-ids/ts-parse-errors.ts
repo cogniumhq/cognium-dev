@@ -14,6 +14,8 @@
  *   `[] | undefined`;
  * - `infer` in `extends Box<infer U>` leaves an `ERROR` under `parenthesized_type`
  *   while the type alias and following declarations remain (cognium-dev#1585).
+ * - Unescaped `&` in JSX text (`<Trans>Verify & Complete</Trans>`) becomes an `ERROR`
+ *   sibling of `jsx_text` under `jsx_element`; declarations stay visible (#1585 S2).
  * - `importOriginal<typeof import('m')>()` as a declarator's value leaves an
  *   `ERROR` of `>()` after the declarator.
  * - `g<typeof import('m')>()` / `g<import('m').T>()` in a call position leaves the
@@ -174,13 +176,21 @@ function isSplitImportTypeGenericCall(n: Node): boolean {
   return false;
 }
 
+/** `jsx_text` + `ERROR` tail when tree-sitter splits on `&` in element text (#1585). */
+function isBenignJsxTextAmpersandError(n: Node): boolean {
+  if (n.type !== 'ERROR' || n.parent?.type !== 'jsx_element') return false;
+  const text = n.text ?? '';
+  return text.startsWith('&');
+}
+
 function isBenign(n: Node): boolean {
   if (n.type === 'ERROR') {
     return (
       insideTypeContext(n) ||
       isSplitTypeofImportCall(n) ||
       isSplitImportTypeGenericCall(n) ||
-      isBenignInterfaceMemberRecoveryError(n)
+      isBenignInterfaceMemberRecoveryError(n) ||
+      isBenignJsxTextAmpersandError(n)
     );
   }
   if (n.isMissing) return n.type === ';' && isSplitImportArrayDeclaration(n);
