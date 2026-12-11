@@ -12,6 +12,8 @@
  *   `[]` (plus any initializer) as the next expression statement; with a
  *   union or intersection (`import('m').T[] | undefined`) that statement is
  *   `[] | undefined`;
+ * - `infer` in `extends Box<infer U>` leaves an `ERROR` under `parenthesized_type`
+ *   while the type alias and following declarations remain (cognium-dev#1585).
  * - `importOriginal<typeof import('m')>()` as a declarator's value leaves an
  *   `ERROR` of `>()` after the declarator.
  * - `g<typeof import('m')>()` / `g<import('m').T>()` in a call position leaves the
@@ -24,7 +26,23 @@ import type { Node } from '../core/parser.js';
 import type { ParseErrorSite } from './types.js';
 import { firstParseError } from './parse-errors.js';
 
-const TYPE_CONTEXTS = new Set(['type_annotation', 'type_arguments']);
+const TYPE_CONTEXTS = new Set([
+  'type_annotation',
+  'type_arguments',
+  // Conditional / infer recoveries (cognium-dev#1585): tree-sitter can leave ERROR
+  // inside `I extends Box<infer U> ? U : never` while every declaration stays visible.
+  'conditional_type',
+  'extends_type',
+  'infer_type',
+  'parenthesized_type',
+  'union_type',
+  'intersection_type',
+  'mapped_type',
+  'tuple_type',
+  'array_type',
+  'type_query',
+  'object_type',
+]);
 const DECLARATIONS = new Set(['lexical_declaration', 'variable_declaration', 'type_alias_declaration']);
 
 /** `import('m').T` as the grammar reads it: a member expression on an `import(...)` call. */

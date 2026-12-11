@@ -334,6 +334,20 @@ exports.AppController = AppController;
   });
 });
 
+describe('issue #1585 conditional types with infer', () => {
+  it('parses a type alias with extends/infer without partial:true', async () => {
+    const code = `type Box<T> = { v: T };
+type V<I> = I extends Box<infer U> ? U : never;
+export function f() {}`;
+    const f = await ts(code);
+    expect(f.parseError, JSON.stringify(f.parseError)).toBeUndefined();
+    expect(f.partial).toBe(false);
+    expect(f.decls.map(d => d.qualified_name)).toEqual(
+      expect.arrayContaining(['pkg/a', 'pkg/a:Box', 'pkg/a:V', 'pkg/a:f']),
+    );
+  });
+});
+
 describe('entry point', () => {
   it('exports the stable-id functions as runtime values', () => {
     expect(publicApi.deriveStableIds).toBe(deriveStableIds);
