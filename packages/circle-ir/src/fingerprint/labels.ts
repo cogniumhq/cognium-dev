@@ -55,6 +55,12 @@ const LISTS = new Set(['List', 'ArrayList', 'LinkedList', 'Collection', 'Set', '
 const MAPS = new Set(['Map', 'HashMap', 'TreeMap', 'LinkedHashMap', 'Record', 'ConcurrentHashMap', 'WeakMap']);
 const ASYNC = new Set(['Promise', 'CompletableFuture', 'Future', 'Mono', 'Flux']);
 
+/** The text before the first `<` (drops type arguments), or all of it when there is none. */
+function beforeTypeArgs(text: string): string {
+  const i = text.indexOf('<');
+  return i < 0 ? text : text.slice(0, i);
+}
+
 /**
  * Erase a written type to the fixed vocabulary: `num`, `bool`, `str`,
  * `void`, `list`, `map`, `async`, `fn`, `any` (unwritten) or `obj`.
@@ -65,7 +71,7 @@ export function eraseType(text: string | null | undefined): string {
   if (t === '') return 'any';
   if (t.endsWith('[]') || t.startsWith('[')) return 'list';
   if (t.includes('=>')) return 'fn';
-  t = t.replace(/<.*$/s, '').replace(/\?$/, '').trim();
+  t = beforeTypeArgs(t).replace(/\?$/, '').trim();
   const last = t.split('.').pop() ?? t;
   if (NUMERIC.has(last)) return 'num';
   if (last === 'boolean' || last === 'Boolean') return 'bool';
@@ -280,7 +286,7 @@ export class LabelBuilder {
       case 'new_expression': {
         const ty = n.childForFieldName('type') ?? n.childForFieldName('constructor');
         const args = n.childForFieldName('arguments');
-        const name = ty ? ty.text.replace(/<.*$/s, '') : '?';
+        const name = ty ? beforeTypeArgs(ty.text) : '?';
         const label = this.scope.names.types.has(name) ? 'type' : eraseType(name) === 'obj' ? name : eraseType(name);
         return `new:${label}(${args ? this.args(args) : ''})`;
       }
