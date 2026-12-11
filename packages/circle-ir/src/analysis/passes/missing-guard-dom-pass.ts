@@ -56,13 +56,56 @@ const NON_PERSISTENCE_RECEIVER_TYPES: ReadonlySet<string> = new Set([
   'TreeCursor', 'Cursor',
 ]);
 
-const PERSISTENCE_RECEIVER_NAME = /(?:repo|repository|service|dao|entity|store|session|manager|client|database)\b/i;
+/** Longer tokens first so `repository` wins over `repo` when scanning names. */
+const PERSISTENCE_RECEIVER_KEYWORDS = [
+  'repository', 'database', 'service', 'session', 'manager', 'client',
+  'entity', 'store', 'repo', 'dao',
+] as const;
+
+function isIdentifierChar(code: number): boolean {
+  return (code >= 48 && code <= 57)
+    || (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || code === 95;
+}
+
+function looksLikePersistenceReceiver(receiver: string): boolean {
+  const lower = receiver.toLowerCase();
+  for (const kw of PERSISTENCE_RECEIVER_KEYWORDS) {
+    let from = 0;
+    while (from <= lower.length - kw.length) {
+      const idx = lower.indexOf(kw, from);
+      if (idx === -1) break;
+      const leftOk = idx === 0 || !isIdentifierChar(lower.charCodeAt(idx - 1));
+      const rightIdx = idx + kw.length;
+      const rightOk = rightIdx === lower.length || !isIdentifierChar(lower.charCodeAt(rightIdx));
+      if (leftOk && rightOk) return true;
+      from = idx + 1;
+    }
+  }
+  return false;
+}
+
+function stripTypeGenerics(type: string): string {
+  const lt = type.indexOf('<');
+  if (lt === -1) return type;
+  let depth = 0;
+  for (let i = lt; i < type.length; i++) {
+    const ch = type[i]!;
+    if (ch === '<') depth++;
+    else if (ch === '>') {
+      depth--;
+      if (depth === 0) return (type.slice(0, lt) + type.slice(i + 1)).trim();
+    }
+  }
+  return type.slice(0, lt).trim();
+}
 
 function receiverBaseType(receiverType: string | null | undefined): string | null {
   if (!receiverType) return null;
   let t = receiverType.trim();
   if (t.endsWith('[]')) return 'Array';
-  t = t.replace(/<[^>]*>/g, '').trim();
+  t = stripTypeGenerics(t);
   const segment = t.split('.').pop() ?? t;
   return segment || null;
 }
@@ -87,11 +130,11 @@ export function isSensitiveOperationCall(call: {
   if (base !== null && NON_PERSISTENCE_RECEIVER_TYPES.has(base)) return false;
 
   if (language === 'typescript' || language === 'javascript') {
-    if (call.receiver && PERSISTENCE_RECEIVER_NAME.test(call.receiver)) return true;
+    if (call.receiver && looksLikePersistenceReceiver(call.receiver)) return true;
     return false;
   }
 
-  if (call.receiver && PERSISTENCE_RECEIVER_NAME.test(call.receiver)) return true;
+  if (call.receiver && looksLikePersistenceReceiver(call.receiver)) return true;
   return true;
 }
 
