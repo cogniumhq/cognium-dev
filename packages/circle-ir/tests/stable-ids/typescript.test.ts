@@ -368,6 +368,27 @@ export function f() {}`;
   });
 });
 
+describe('issue #1585 tagged template with type argument', () => {
+  it('parses generic tagged template calls without partial:true', async () => {
+    const code = `export async function f(tx: { $queryRaw<T>(s: TemplateStringsArray): Promise<T[]> }) {
+  const rows = await tx.$queryRaw<Row[]>\`SELECT 1\`;
+  return rows;
+}`;
+    const f = await ts(code);
+    expect(f.parseError, JSON.stringify(f.parseError)).toBeUndefined();
+    expect(f.partial).toBe(false);
+    expect(f.decls.map(d => d.qualified_name)).toEqual(
+      expect.arrayContaining(['pkg/a', 'pkg/a:f']),
+    );
+  });
+
+  it('still marks real syntax errors partial', async () => {
+    const f = await ts('function ok() {}\nfunction broken( {');
+    expect(f.partial).toBe(true);
+    expect(f.decls.some(d => d.name === 'ok')).toBe(true);
+  });
+});
+
 describe('entry point', () => {
   it('exports the stable-id functions as runtime values', () => {
     expect(publicApi.deriveStableIds).toBe(deriveStableIds);
