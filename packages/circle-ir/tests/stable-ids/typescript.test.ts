@@ -334,6 +334,26 @@ exports.AppController = AppController;
   });
 });
 
+describe('issue #1585 JSX text with unescaped ampersand', () => {
+  it('parses TSX with & in element text without partial:true', async () => {
+    const code = `export function Page() {
+  return <Trans>Verify & Complete</Trans>;
+}`;
+    const f = await deriveStableIds(code, 'src/Page.tsx', 'tsx', { packageName: 'pkg' });
+    expect(f.parseError, JSON.stringify(f.parseError)).toBeUndefined();
+    expect(f.partial).toBe(false);
+    expect(f.decls.map(d => d.qualified_name)).toEqual(
+      expect.arrayContaining(['pkg/Page', 'pkg/Page:Page']),
+    );
+  });
+
+  it('still marks real syntax errors partial', async () => {
+    const f = await deriveStableIds('function ok() {}\nfunction broken( {', 'a.tsx', 'tsx');
+    expect(f.partial).toBe(true);
+    expect(f.decls.some(d => d.name === 'ok')).toBe(true);
+  });
+});
+
 describe('issue #1585 conditional types with infer', () => {
   it('parses a type alias with extends/infer without partial:true', async () => {
     const code = `type Box<T> = { v: T };
