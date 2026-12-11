@@ -55,6 +55,7 @@ describe('Java ids', () => {
       'function app:Repo.find/<lambda>@4.0.0.0.2.0 (_) unstable:anonymous',
       'method app:Repo.run ()',
       'type app:Repo.run/<anonymous Runnable>@3.0.0.0.1.0  unstable:anonymous',
+      'method app:Repo.run/<anonymous Runnable>@3.0.0.0.1.0.run () unstable:anonymous',
       'type app:Repo.Mode ',
       'field app:Repo.Mode.ON ',
       'field app:Repo.Mode.OFF ',
@@ -109,5 +110,29 @@ describe('Java ids', () => {
     expect(eraseJavaType('java.util.Map<String, List<Integer>>')).toBe('Map');
     expect(eraseJavaType('@NonNull final String[] []')).toBe('String[][]');
     expect(eraseJavaType('Outer.Inner<T>[]')).toBe('Inner[]');
+  });
+
+  it('declares methods inside anonymous classes and enum constant bodies (#1587)', async () => {
+    const code = `package p;
+class A {
+  Runnable r = new Runnable() {
+    public void run() {}
+  };
+  enum E { X { int f() { return 1; } }, Y }
+}`;
+    const f = await java(code, 'p/A.java');
+    const names = rows(f);
+    const anon = f.decls.find(d => d.qualified_name.includes('<anonymous Runnable>'));
+    const run = f.decls.find(d => d.name === 'run' && d.kind === 'method');
+    const enumX = f.decls.find(d => d.qualified_name === 'p:A.E.X');
+    const fin = f.decls.find(d => d.qualified_name === 'p:A.E.X.f');
+    expect(anon).toBeDefined();
+    expect(run).toBeDefined();
+    expect(run!.parent).toBe(anon!.id);
+    expect(run!.flags).toContain('unstable:anonymous');
+    expect(fin).toBeDefined();
+    expect(fin!.parent).toBe(enumX!.id);
+    expect(fin!.flags).toContain('unstable:anonymous');
+    expect(names.filter(n => n.startsWith('method ')).length).toBeGreaterThanOrEqual(2);
   });
 });
