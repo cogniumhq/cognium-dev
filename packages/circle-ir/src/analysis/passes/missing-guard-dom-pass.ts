@@ -48,6 +48,53 @@ const SENSITIVE_METHODS: ReadonlySet<string> = new Set([
   'setAdmin', 'elevatePrivilege',
 ]);
 
+const GUARD_DOM_LANGUAGES: ReadonlySet<string> = new Set(['java', 'typescript', 'javascript']);
+
+/** Receivers whose zero-arg delete/remove are resource/API cleanup, not data-layer auth risks. */
+const NON_PERSISTENCE_RECEIVER_TYPES: ReadonlySet<string> = new Set([
+  'Set', 'Map', 'WeakMap', 'WeakSet', 'Array',
+  'TreeCursor', 'Cursor',
+]);
+
+const PERSISTENCE_RECEIVER_NAME = /(?:repo|repository|service|dao|entity|store|session|manager|client|database)\b/i;
+
+function receiverBaseType(receiverType: string | null | undefined): string | null {
+  if (!receiverType) return null;
+  let t = receiverType.trim();
+  if (t.endsWith('[]')) return 'Array';
+  t = t.replace(/<[^>]*>/g, '').trim();
+  const segment = t.split('.').pop() ?? t;
+  return segment || null;
+}
+
+function isZeroArgDeleteOrRemove(call: { method_name: string; arguments?: readonly unknown[] }): boolean {
+  if (call.method_name !== 'delete' && call.method_name !== 'remove') return false;
+  return (call.arguments?.length ?? 0) === 0;
+}
+
+/** Whether a call site should count as a sensitive operation for dominator guard checks. */
+export function isSensitiveOperationCall(call: {
+  method_name: string;
+  receiver?: string | null;
+  receiver_type?: string | null;
+  arguments?: readonly unknown[];
+}, language: string): boolean {
+  if (!SENSITIVE_METHODS.has(call.method_name)) return false;
+
+  if (!isZeroArgDeleteOrRemove(call)) return true;
+
+  const base = receiverBaseType(call.receiver_type ?? null);
+  if (base !== null && NON_PERSISTENCE_RECEIVER_TYPES.has(base)) return false;
+
+  if (language === 'typescript' || language === 'javascript') {
+    if (call.receiver && PERSISTENCE_RECEIVER_NAME.test(call.receiver)) return true;
+    return false;
+  }
+
+  if (call.receiver && PERSISTENCE_RECEIVER_NAME.test(call.receiver)) return true;
+  return true;
+}
+
 export interface MissingGuardDomResult {
   findings: number;
 }
@@ -59,7 +106,7 @@ export class MissingGuardDomPass implements AnalysisPass<MissingGuardDomResult> 
   run(ctx: PassContext): MissingGuardDomResult {
     const { graph, language } = ctx;
 
-    if (language !== 'java') return { findings: 0 };
+    if (!GUARD_DOM_LANGUAGES.has(language)) return { findings: 0 };
 
     const { cfg, calls } = graph.ir;
     if (cfg.blocks.length === 0 || cfg.edges.length === 0) return { findings: 0 };
@@ -75,7 +122,7 @@ export class MissingGuardDomPass implements AnalysisPass<MissingGuardDomResult> 
       if (AUTH_METHODS.has(call.method_name)) {
         authCallLines.push(call.location.line);
       }
-      if (SENSITIVE_METHODS.has(call.method_name)) {
+      if (isSensitiveOperationCall(call, language)) {
         sensitiveOps.push({ line: call.location.line, method: call.method_name });
       }
     }
