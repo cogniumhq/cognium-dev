@@ -72,6 +72,22 @@ function hasToken(node: Node, text: string, before?: Node | null): boolean {
   return false;
 }
 
+function ambientDeclarationIsGlobal(node: Node): boolean {
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child?.type === 'global') return true;
+  }
+  return false;
+}
+
+function statementBlockOfAmbient(node: Node): Node | undefined {
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child?.type === 'statement_block') return child;
+  }
+  return undefined;
+}
+
 function nameText(node: Node | null): string | null {
   if (!node) return null;
   if (node.type === 'string') {
@@ -229,7 +245,24 @@ class Extractor {
       }
       return;
     }
-    if (t === 'ambient_declaration' || (t === 'expression_statement' && stmt.namedChildCount === 1 && NAMESPACES.has(stmt.namedChild(0)?.type ?? ''))) {
+    if (t === 'ambient_declaration') {
+      if (ambientDeclarationIsGlobal(stmt)) {
+        const body = statementBlockOfAmbient(stmt);
+        if (body) {
+          const name = 'global';
+          const decl = this.b.add('module', name, prefix + name, '', stmt, parent.id);
+          replace.set(stmt.id, placeholder('module', name, ''));
+          const inner = new Map<number, string>();
+          for (const s of namedChildren(body)) this.statement(s, decl.qualified_name + '.', decl, inner);
+          this.b.setBody(decl, bodyTokens([stmt], { skip: new Set(), replace: inner }));
+          this.nested(stmt, decl, new Set(inner.keys()));
+        }
+        return;
+      }
+      for (const c of namedChildren(stmt)) this.statement(c, prefix, parent, replace);
+      return;
+    }
+    if (t === 'expression_statement' && stmt.namedChildCount === 1 && NAMESPACES.has(stmt.namedChild(0)?.type ?? '')) {
       for (const c of namedChildren(stmt)) this.statement(c, prefix, parent, replace);
       return;
     }
@@ -304,7 +337,7 @@ class Extractor {
       replace.set(holder.id, placeholder('type', name, decl.signature));
       const ownName = v.childForFieldName('name');
       const skipName = new Set<number>([...(nameNode ? [nameNode.id] : []), ...(ownName ? [ownName.id] : [])]);
-      this.members(decl, holder, null, v.childForFieldName('body'), skipName);
+      this.members(decl, holder, null, v.childForFieldName('body'), skipName, v);
       return;
     }
     if (value && (FUNCTION_DECLS.has(v.type) || FUNCTION_VALUES.has(v.type))) {
@@ -318,7 +351,14 @@ class Extractor {
   }
 
   /** Members of a class or interface body; then the container's own body. */
-  private members(decl: StableDecl, node: Node, nameNode: Node | null, body: Node | null, extraSkip: ReadonlySet<number> = new Set()): void {
+  private members(
+    decl: StableDecl,
+    node: Node,
+    nameNode: Node | null,
+    body: Node | null,
+    extraSkip: ReadonlySet<number> = new Set(),
+    nestedSelf: Node | null = null,
+  ): void {
     const replace = new Map<number, string>();
     const prefix = decl.qualified_name + '.';
     let decorators: Node[] = [];
@@ -348,7 +388,7 @@ class Extractor {
     }
     const skip = new Set<number>([...extraSkip, ...(nameNode ? [nameNode.id] : [])]);
     this.b.setBody(decl, bodyTokens([node], { skip, replace }));
-    this.nested(node, decl, new Set([...skip, ...replace.keys()]));
+    this.nested(node, decl, new Set([...skip, ...replace.keys()]), '', nestedSelf);
   }
 
   module(root: Node, decl: StableDecl): void {

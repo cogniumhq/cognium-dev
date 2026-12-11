@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.27.0] - 2026-12-11
+
+### Added
+
+- **Project resources and noise gates for per-file callers.** `isProjectResourceFile`, `isDotResourceName`, `scanProjectResources`, `applyProjectNoiseGates`, `INTERNAL_MARKER_TYPES` and `MAX_RESOURCE_BYTES` are exported, so a caller that analyses files one by one gets what `analyzeProject()` does with config files: findings for secrets and unsafe settings in `.properties`, `.yml`, `.env`, `.plist`, `pom.xml` and `build.gradle`, the framing-header and Spring4Shell gates, and no internal analysis markers in the output.
+- **Config-file secret scan and noisy-rule gates.** Hard-coded credentials, seed passwords, crypto keys and unsafe settings in config files are reported (`hardcoded-credential`, `session-timeout-excessive`, `insecure-cookie-config`, `actuator-exposed` and others); missing-framing-header findings collapse to one per project when the project sets no defence; Spring4Shell follows the Spring version.
+- **HTTP route handler facts.** `findRouteHandlers()`, `findAuthConfigLines()` and `buildRouteAuditBatches()` list a file's HTTP handlers (Express/Fastify/Nest, Next.js, Spring/JAX-RS/servlets, Flask/FastAPI/Django) with the decorators and guards around each, and the project-wide auth configuration lines, for callers that audit access control. No verdicts; `analyze()` does not call them, so analysis output is unchanged.
+- **Function fingerprints `fp@0` (experimental, opt-in).** `deriveFunctionFingerprints()` (and `fingerprintTree()` on a parsed tree) turns each Java, TypeScript and JavaScript function body into a labelled program dependence graph: statement nodes labelled by operation, library callee, small literal and an erased type vocabulary, with data-dependence edges (reaching definitions) and control-dependence edges (post-dominator tree via `DominatorGraph`). Names declared in the file never enter a label. Each function gets `fp_exact`, an order-free hash that holds under renaming and under reordering of independent statements, and `fp_wl`, Weisfeiler-Lehman feature bags at depths 1–3 compared with `wlSimilarity()` (weighted Jaccard); `ids@0.1` decl and body ids are attached when they match. `analyze()` does not call it, so analysis output is unchanged.
+- **SARIF CWE taxonomies (#1309 S3).** `applyCweTaxonomyToSarifRunResults()`, `applyCweTaxonomyToSarifLog()`, and `applyCweTaxaToSarifResult()` attach run-level taxonomies and per-result `taxa` from finding CWE ids; S2 added `buildCweSarifTaxonomy()`, `cweResultTaxa()`, and `applyCweTaxonomyToSarifRun()` against `getEmittedCwes()` at CWE catalogue 5.0.
+- **Emitted-CWE registry (#1309 S1).** `getEmittedCwes()` derives the CWE ids shipped passes may stamp on findings; `CWE_5_QUALITY_EXEMPT` documents the four quality CWE ids exempt from CWE 5.0 Prohibited status per decision 1309-1 A; tests pin the table and ban deprecated CWE-377.
+
+### Fixed
+
+- **TypeScript `ids@0.1`: mapped type in a conditional type alias (Refs #1585 S4).** `stabilizeTypeScriptConditionalDefaults()` no longer parenthesizes `export type A<T> = T extends … ? { [K in keyof T]?: … } : T`, so `deriveStableIds` keeps `partial: false` and normal ids for `DeepPartial` and following exports.
+- **TypeScript `ids@0.1`: conditional types with `infer` (Refs #1585 S1).** Parse errors under `extends Box<infer U>` no longer mark the file `partial` when every declaration remains in the tree.
+- **TypeScript `ids@0.1`: `declare global { … }` blocks (Refs #1586).** Ambient global declarations now emit a `module` id named `global` plus interface, type and member ids inside the block, matching `namespace` / `declare module` handling.
+- **`missing-guard-dom`: zero-arg `delete()` on tree-sitter `TreeCursor` and other non-persistence receivers (Refs #1595).** `MissingGuardDomPass` and exported `isSensitiveOperationCall()` skip bare `delete`/`remove` on local collection and cursor receivers; persistence-style deletes with arguments are unchanged.
+- **JS/TS: weak `https://host` prefix allow-lists still report `open_redirect` (Refs cognium-dev#1580).** Stage 8a credited `ALLOW.some(p => nxt.startsWith(p))` whenever the callback shape matched, including bare `https://app.example.com` entries that bypass via `https://app.example.com.evil.com`. Same-line `startsWith` guards are now credited only when every allow-list literal is a strong prefix (path or trailing `/`).
+- **Java tier-1 ldap/xpath safe mirrors (#1246).** Credit RFC 4515 parenthesis escaping on ldap `search` filter arguments, same-file `xpathLiteral`-style helpers at `evaluate` calls, and early-return `matches("[charset]")` guards so `java-vuln-demo` tier-1 safe shapes do not report spurious `ldap_injection` / `xpath_injection` flows.
+- **Java: `sendRedirect` open_redirect guards (#1246 S7, #1572).** A same-site relative path check (`startsWith("/")` with `//` and `/\` rejected) and a parsed `new URI(v)` host equality check before `HttpServletResponse.sendRedirect(v)` are credited as sanitizers, matching the existing JS shapes.
+- **JS/TS: zod `safeParse` and literal `includes` reject guards (#1332, #1578).** `z.string().regex(/^…$/).safeParse(x)` followed by `if (!p.success) return`, and `if (!["a", "b"].includes(x)) return` over a literal string list, now count like the anchored `test()` reject guard. Unanchored regexes, a missing success check, a check without return/throw and non-literal lists still report.
+- **TypeScript `ids@0.1`: named class expressions in bindings (Refs #1590, #1594).** `let X = class X { … }` is no longer walked twice, so its methods no longer also appear as `unstable:anonymous` nested copies.
+- **Java `ids@0.1`: methods in anonymous class and enum constant bodies (Refs #1587, #1596).** `class_body` members of anonymous classes and enum constants (for example `run()`) now get declarations.
+- **TypeScript `ids@0.1`: unescaped `&` in JSX text (Refs #1585 S2, #1601).** The parse error after `<Trans>Verify & Complete</Trans>` no longer marks the file `partial` when every declaration remains in the tree.
+- **TypeScript `ids@0.1`: generic tagged templates (Refs #1585 S3, #1602).** The `MISSING !` the grammar inserts for ``tx.$queryRaw<Row[]>`…` `` no longer marks the file `partial`.
+
 ## [4.26.3] - 2026-12-07
 
 ### Changed

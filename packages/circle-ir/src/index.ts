@@ -18,6 +18,27 @@ export {
 export { javaProjectOpensResponseStream } from './analysis/passes/sink-filter-pass.js';
 export { jsOrmEvidence, type JsOrmEvidence, type JsOrmModuleFacts } from './analysis/js-mass-assignment.js';
 export { pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
+export {
+  isProjectResourceFile,
+  isDotResourceName,
+  scanProjectResources,
+  applyProjectNoiseGates,
+  INTERNAL_MARKER_TYPES,
+  MAX_RESOURCE_BYTES,
+  type ProjectNoiseGateOptions,
+} from './analysis/project-resources.js';
+export {
+  findRouteHandlers,
+  findAuthConfigLines,
+  buildRouteAuditBatches,
+  isRouteSourceFile,
+  isRouteConfigFile,
+  isRouteAuditSkippedPath,
+  MAX_ROUTE_FILE_LINES,
+  type RouteHandlerFact,
+  type RouteFileFacts,
+  type RouteAuditBatch,
+} from './analysis/route-handlers.js';
 export { TOOL_ARGUMENTS_TAG, TOOL_ARGUMENTS_NOTE } from './analysis/tool-arguments.js';
 export { REACT_BLOCKS_JAVASCRIPT_URL_TAG, REACT_BLOCKS_JAVASCRIPT_URL_NOTE } from './analysis/jsx-url-attribute-gate.js';
 
@@ -188,6 +209,34 @@ export {
   RELATED_CWE,
   type ModelledCwes,
 } from './analysis/modelled-cwes.js';
+
+export {
+  getEmittedCwes,
+  assertEmittedCwesCwe5Policy,
+  CWE_5_QUALITY_EXEMPT,
+  CWE_5_DEPRECATED_EMIT_BAN,
+  type EmittedCwes,
+} from './analysis/emitted-cwes.js';
+
+export {
+  CWE_SARIF_TAXONOMY_GUID,
+  CWE_SARIF_TAXONOMY_VERSION,
+  buildCweSarifTaxonomy,
+  cweSupportedTaxonomyRef,
+  cweResultTaxa,
+  cweNumericId,
+  applyCweTaxonomyToSarifRun,
+  applyCweTaxaToSarifResult,
+  applyCweTaxonomyToSarifRunResults,
+  applyCweTaxonomyToSarifLog,
+  type SarifCweTaxonomyComponent,
+  type SarifLogWithRuns,
+  type SarifReportingDescriptorReference,
+  type SarifResultCweTaxaCarrier,
+  type SarifRunWithResults,
+  type SarifSupportedTaxonomyRef,
+  type SarifTaxonomyTaxon,
+} from './analysis/sarif-cwe-taxonomy.js';
 
 // Config types
 export type {
@@ -422,6 +471,25 @@ export type {
   MoveOptions,
   MoveDetection,
 } from './stable-ids/index.js';
+
+// Function fingerprints (fp@0, experimental and opt-in): a name-free labelled
+// program dependence graph per function, an order-free exact hash and
+// Weisfeiler-Lehman feature bags for similarity. Java, TypeScript and
+// JavaScript; analyze() does not call it.
+export {
+  FINGERPRINT_SCHEME,
+  deriveFunctionFingerprints,
+  fingerprintTree,
+  fingerprintSupport,
+  wlSimilarity,
+} from './fingerprint/index.js';
+export type {
+  FingerprintScheme,
+  FingerprintFile,
+  FingerprintOptions,
+  FunctionFingerprint,
+  WlFeatures,
+} from './fingerprint/index.js';
 
 // `facts@1`: the fact relations as columns in
 // canonical order (sets, no nulls) keyed by `ids@0.1`, and their Arrow IPC wire form.

@@ -151,7 +151,7 @@ describe('MissingGuardDomPass', () => {
     expect(ctx.findings).toHaveLength(0);
   });
 
-  it('skips non-Java languages', () => {
+  it('skips non-supported languages', () => {
     const ir = makeIR({
       meta: { circle_ir: '3.0', file: 'app.py', language: 'python', loc: 10, hash: '' },
       calls: [
@@ -169,6 +169,65 @@ describe('MissingGuardDomPass', () => {
     new MissingGuardDomPass().run(ctx);
 
     expect(ctx.findings).toHaveLength(0);
+  });
+
+  it('TypeScript: zero-arg TreeCursor.delete() is not a sensitive op', () => {
+    const ir = makeIR({
+      meta: { circle_ir: '3.0', file: 'walk.ts', language: 'typescript', loc: 20, hash: '' },
+      cfg: {
+        blocks: [
+          { id: 0, type: 'entry', start_line: 1, end_line: 1 },
+          { id: 1, type: 'normal', start_line: 3, end_line: 15 },
+        ],
+        edges: [{ from: 0, to: 1, type: 'sequential' as const }],
+      },
+      calls: [
+        {
+          method_name: 'delete',
+          receiver: 'cur',
+          receiver_type: 'TreeCursor',
+          arguments: [],
+          location: { line: 10, column: 0 },
+          in_method: 'countNamed',
+        },
+      ],
+      types: [makeClass('countNamed', [makeMethod('countNamed', 3, 15)])],
+    });
+
+    const ctx = makeCtx(ir, 'typescript');
+    new MissingGuardDomPass().run(ctx);
+
+    expect(ctx.findings).toHaveLength(0);
+  });
+
+  it('TypeScript: delete with an argument on a service receiver stays sensitive', () => {
+    const ir = makeIR({
+      meta: { circle_ir: '3.0', file: 'api.ts', language: 'typescript', loc: 20, hash: '' },
+      cfg: {
+        blocks: [
+          { id: 0, type: 'entry', start_line: 1, end_line: 1 },
+          { id: 1, type: 'normal', start_line: 3, end_line: 12 },
+        ],
+        edges: [{ from: 0, to: 1, type: 'sequential' as const }],
+      },
+      calls: [
+        {
+          method_name: 'delete',
+          receiver: 'userService',
+          receiver_type: 'UserService',
+          arguments: [{ position: 0, expression: 'userId' }],
+          location: { line: 8, column: 0 },
+          in_method: 'removeUser',
+        },
+      ],
+      types: [makeClass('Api', [makeMethod('removeUser', 3, 12)])],
+    });
+
+    const ctx = makeCtx(ir, 'typescript');
+    new MissingGuardDomPass().run(ctx);
+
+    expect(ctx.findings).toHaveLength(1);
+    expect(ctx.findings[0].line).toBe(8);
   });
 
   it('returns 0 findings when CFG has no edges', () => {

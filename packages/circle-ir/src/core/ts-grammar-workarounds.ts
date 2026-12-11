@@ -1,16 +1,22 @@
 /**
  * Workarounds for tree-sitter-typescript 0.23.2 recoveries that hide
  * declarations when later exports appear in the same file (cognium-dev#1193).
+ * Parenthesization applies only to type-parameter defaults, not conditional
+ * type alias values such as `DeepPartial` (cognium-dev#1585 S4).
  */
 import type { Node, Tree } from './parser.js';
 import { parse, disposeTree } from './parser.js';
 
 /** Parenthesize unparenthesized conditional type defaults in type-parameter lists. */
 export function stabilizeTypeScriptConditionalDefaults(code: string): string {
-  return code.replace(
-    /(=\s*)([A-Za-z_$][\w$.]*)\s+extends\s+((?:[^{}]|\{[^{}]*\})*)\?\s*([^:]+):\s*([^,>\n]+)/g,
-    '$1($2 extends $3 ? $4 : $5)',
-  );
+  const re =
+    /(=\s*)([A-Za-z_$][\w$.]*)\s+extends\s+((?:[^{}]|\{[^{}]*\})*)\?\s*([^:]+):\s*([^,>\n]+)/g;
+  return code.replace(re, (full, eq, name, cond, a, b, offset) => {
+    // `export type A<T> = T extends …` — value conditional, not a type-param default (#1585).
+    const before = code.slice(Math.max(0, offset - 8), offset);
+    if (/>\s*$/.test(before)) return full;
+    return `${eq}(${name} extends ${cond} ? ${a} : ${b})`;
+  });
 }
 
 /** Split a module into top-level `export …` statement sources (order preserved). */

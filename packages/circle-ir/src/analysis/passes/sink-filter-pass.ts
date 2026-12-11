@@ -2257,9 +2257,15 @@ function isJsAnchoredFiniteAllowlistRegexBody(src: string): boolean {
 }
 
 /**
- * Returns 1-indexed lines whose sinks are covered by a reject-guard:
- * `if (!/^allowlist$/.test(var)) { … return|throw; … }` then uses `var`
- * (or one-hop assignment from it) below. Mirrors `jsSsrfHostGuardedLines`.
+ * Returns 1-indexed lines whose sinks are covered by a reject-guard that
+ * returns or throws, then uses `var` (or a one-hop assignment from it) below.
+ * Mirrors `jsSsrfHostGuardedLines`. Recognised guard shapes:
+ * - `if (!/^allowlist$/.test(var)) { … return|throw; … }`
+ * - `if (!["a", "b"].includes(var)) { … return|throw; … }` — a literal
+ *   string-array allowlist (exact membership).
+ * - `const p = z.string().regex(/^allowlist$/).safeParse(var);` followed by
+ *   `if (!p.success) { … return|throw; … }`; `p.data` then carries the
+ *   guarded value.
  */
 function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
   const covered = new Set<number>();
@@ -2269,15 +2275,55 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
   const terminatorRe = /\b(throw|return)\b/;
   const assignRe = /^\s*(?:const|let|var\s+)?\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*(.*)$/;
 
+  // `if (!["a", "b"].includes(var))` — literal string elements only.
+  const rejectArrayIncludes =
+    /\bif\s*\(\s*!\s*\[\s*(?:"[^"\\]*"|'[^'\\]*')(?:\s*,\s*(?:"[^"\\]*"|'[^'\\]*'))*\s*(?:,\s*)?\]\s*\.\s*includes\s*\(\s*(?:String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*\)\s*\)/;
+  // `const p = z.string().regex(/^…$/).safeParse(var)` — the zod chain may
+  // only add length / trim refinements around the anchored regex.
+  const zodRefine = String.raw`(?:\s*\.\s*(?:min|max|length|trim|nonempty)\s*\([^()]*\))*`;
+  const zodRegexSafeParse = new RegExp(
+    String.raw`^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\s*\.\s*)*z\s*\.\s*string\s*\(\s*\)` +
+      zodRefine +
+      String.raw`\s*\.\s*regex\s*\(\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\)` +
+      zodRefine +
+      String.raw`\s*\.\s*safeParse\s*\(\s*(?:String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*\)\s*(?:;\s*)?$`,
+  );
+
   for (let i = 0; i < lines.length; i++) {
-    const rm = rejectRegexTest.exec(lines[i] ?? '');
-    if (!rm || !isJsAnchoredFiniteAllowlistRegexBody(rm[1] ?? '')) continue;
-    const guardedVar = rm[2];
+    const line = lines[i] ?? '';
+    let guardedVar: string | undefined;
+    let guardLine = i;
+    const extraGuarded: string[] = [];
+    const rm = rejectRegexTest.exec(line);
+    if (rm && isJsAnchoredFiniteAllowlistRegexBody(rm[1] ?? '')) {
+      guardedVar = rm[2];
+    } else {
+      const am = rejectArrayIncludes.exec(line);
+      if (am) {
+        guardedVar = am[1];
+      } else {
+        const zm = zodRegexSafeParse.exec(line);
+        if (!zm || !isJsAnchoredFiniteAllowlistRegexBody(zm[2] ?? '')) continue;
+        const parsed = zm[1]!;
+        // The reject check on `parsed.success` must follow within a few lines.
+        const successCheck = new RegExp(
+          String.raw`\bif\s*\(\s*!\s*${escapeReSf(parsed)}\s*\.\s*success\s*\)`,
+        );
+        let found = -1;
+        for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+          if (successCheck.test(lines[j] ?? '')) { found = j; break; }
+        }
+        if (found < 0) continue;
+        guardedVar = zm[3];
+        guardLine = found;
+        extraGuarded.push(parsed);
+      }
+    }
     if (!guardedVar) continue;
 
-    let hasTerminator = terminatorRe.test(lines[i] ?? '');
+    let hasTerminator = terminatorRe.test(lines[guardLine] ?? '');
     if (!hasTerminator) {
-      for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
+      for (let j = guardLine + 1; j < Math.min(lines.length, guardLine + 6); j++) {
         const ln = lines[j] ?? '';
         if (terminatorRe.test(ln)) { hasTerminator = true; break; }
         // Closing brace of the guard `if` — not `});` inside the block body.
@@ -2286,16 +2332,16 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
     }
     if (!hasTerminator) continue;
 
-    const guarded = new Set<string>([guardedVar]);
+    const guarded = new Set<string>([guardedVar, ...extraGuarded]);
     const mentionsGuarded = (text: string): boolean => {
       for (const name of guarded) if (new RegExp(`\\b${name}\\b`).test(text)) return true;
       return false;
     };
-    for (let p = 0; p <= i; p++) {
+    for (let p = 0; p <= guardLine; p++) {
       const pre = assignRe.exec(lines[p] ?? '');
       if (pre && mentionsGuarded(pre[2]!)) guarded.add(pre[1]!);
     }
-    for (let l = i + 1; l < lines.length; l++) {
+    for (let l = guardLine + 1; l < lines.length; l++) {
       const lineText = lines[l] ?? '';
       const assign = assignRe.exec(lineText);
       if (assign) {
@@ -3194,8 +3240,15 @@ function jsChainKey(chain: string): string {
  * (`v.startsWith("/")` passes `//evil.example`).
  * With `values`, the tested name must be one of them and the receiver must not
  * be one of them.
+ * When `sourceLines` / `beforeLine` are set, `A.some(p => v.startsWith(p))` is
+ * credited only if every string entry in the allow-list array literal ends
+ * with `/` or carries a path (weak `https://host` prefixes still fire).
  */
-export function jsPositiveMembershipTest(condition: string, values?: string[]): boolean {
+export function jsPositiveMembershipTest(
+  condition: string,
+  values?: string[],
+  opts?: { sourceLines?: readonly string[]; beforeLine?: number },
+): boolean {
   let s = condition.trim();
   while (s.startsWith('(') && s.endsWith(')')) {
     let depth = 0, closes = -1;
@@ -3242,7 +3295,13 @@ export function jsPositiveMembershipTest(condition: string, values?: string[]): 
     const body = args.slice(arrow + 2).replace(/\s+/g, ' ').replace(/ ?([().,=]) ?/g, '$1').trim();
     const sw = body.lastIndexOf('.startsWith(');
     if (sw > 0 && body.endsWith(')')) {
-      return body.slice(sw + '.startsWith('.length, -1) === p && tested(body.slice(0, sw));
+      if (body.slice(sw + '.startsWith('.length, -1) !== p || !tested(body.slice(0, sw))) return false;
+      const allowReceiver = receiver.replace(/\?\./g, '.');
+      if (/^[A-Za-z_$][\w$]*$/.test(allowReceiver) && opts?.sourceLines && opts.beforeLine) {
+        const entries = jsStringArrayLiteralEntries(opts.sourceLines, allowReceiver, opts.beforeLine);
+        if (entries !== undefined && !jsAllowListStartsWithEntriesStrong(entries)) return false;
+      }
+      return true;
     }
     const sides = body.split('===');
     if (sides.length !== 2) return false;
@@ -3374,6 +3433,53 @@ function jsExpressionReadsTaint(
     // is not a read inside the literal.
     return read !== '' && literal.includes(read) && (read.includes(compact) || compact.includes(read));
   });
+}
+
+/**
+ * String literals from `const name = [ ... ]` declared above `beforeLine`.
+ * Undefined when no matching single-line or balanced multi-line array literal.
+ */
+export function jsStringArrayLiteralEntries(
+  lines: readonly string[],
+  name: string,
+  beforeLine: number,
+): string[] | undefined {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const decl = new RegExp(`^\\s*(?:const|let|var)\\s+${esc}\\s*=\\s*\\[`);
+  for (let l = beforeLine - 1; l >= 1 && l >= beforeLine - 200; l--) {
+    const text = lines[l - 1] ?? '';
+    const m = decl.exec(text);
+    if (!m) continue;
+    let body = text.slice(m.index! + m[0].length - 1);
+    let depth = 0;
+    let closedAt = -1;
+    for (let k = l; k <= Math.min(lines.length, l + 40); k++) {
+      const chunk = k === l ? body : (lines[k - 1] ?? '');
+      if (k !== l) body += '\n' + chunk;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (ch === '"' || ch === "'" || ch === '`') {
+          for (i++; i < chunk.length && chunk[i] !== ch; i++) if (chunk[i] === '\\') i++;
+        } else if (ch === '[') depth++;
+        else if (ch === ']') {
+          depth--;
+          if (depth === 0) { closedAt = k; break; }
+        }
+      }
+      if (closedAt >= 0) break;
+    }
+    if (closedAt < 0) return undefined;
+    const literals: string[] = [];
+    const strRe = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+    for (const hit of body.matchAll(strRe)) literals.push(hit[2].replace(/\\(.)/g, '$1'));
+    return literals;
+  }
+  return undefined;
+}
+
+/** `startsWith` on `https://host` without a path suffix is bypassable (`host.evil`). */
+export function jsAllowListStartsWithEntriesStrong(literals: string[]): boolean {
+  return literals.every(lit => !/^https?:\/\/[^/?#]+$/i.test(lit));
 }
 
 /** True if a guard line mentions one of the sink's values as a whole name. */
@@ -3751,7 +3857,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // sink call, and be one positive allow-list membership test on the value.
         const sameLineGuard = jsSameLineIfCondition(sinkLineText, sink.method);
         if (sameLineGuard !== undefined && sinkValues.length > 0
-            && jsPositiveMembershipTest(sameLineGuard, guardValues)) {
+            && jsPositiveMembershipTest(sameLineGuard, guardValues, {
+              sourceLines,
+              beforeLine: sink.line,
+            })) {
           return false;
         }
         // 8b. Sanitized via encodeURIComponent/encodeURI on the sink line.

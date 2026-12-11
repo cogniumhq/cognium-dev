@@ -886,6 +886,10 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       additionalSanitizers.push(...findJavaTemplateDelimiterWrapperSanitizers(code));
       // Sprint 77a (#216 Pattern X): argv-form exec sanitizer.
       additionalSanitizers.push(...findJavaArgvFormExecSanitizers(code));
+      additionalSanitizers.push(...findJavaOpenRedirectGuardSanitizers(code));
+      additionalSanitizers.push(...findJavaRegexCharsetEarlyReturnGuardSanitizers(code));
+      additionalSanitizers.push(...findJavaLdapRfc4515EscapeSanitizers(code));
+      additionalSanitizers.push(...findJavaXpathLiteralWrapperSanitizers(code));
       // Sprint 78 (#190): Java misconfig pattern findings —
       // jwt-verify-disabled (auth0 JWT.decode bare) +
       // tls-verify-disabled (empty-body X509TrustManager).
@@ -9588,6 +9592,244 @@ function findJsRelativeRedirectGuardSanitizers(code: string): TaintSanitizer[] {
         if (ref.test(k === 0 ? raw.slice(raw.indexOf(')', raw.indexOf('if')) + 1) : body[k])) {
           sanitizers.push({ type: 'js_relative_redirect_guard', method: 'startsWith', line: i + k + 1, sanitizes: ['open_redirect'] });
         }
+      }
+    }
+  }
+  return sanitizers;
+}
+
+/**
+ * Java `!v.matches("[charset]")` early-return guards (cognium-dev #1246 xpath tier-1).
+ * A rejecting `if` whose body returns/throws credits downstream uses of `v`.
+ */
+function findJavaRegexCharsetEarlyReturnGuardSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const lines = code.split('\n');
+  const charsetGuardRe =
+    /(?:^|[^\w$])!\s*([A-Za-z_]\w*)\s*\.\s*matches\s*\(\s*"[^"]+"\s*\)/;
+  const terminatorRe = /\b(throw|return)\b/;
+  for (let i = 0; i < lines.length; i++) {
+    if (!/\bif\s*\(/.test(lines[i]!)) continue;
+    const m = charsetGuardRe.exec(lines[i]!);
+    if (!m) continue;
+    if (!guardRejects(lines, i, terminatorRe, 6)) continue;
+    const name = m[1]!;
+    const mention = new RegExp(String.raw`(?<![\w.])${name}\b`);
+    const reassign = new RegExp(String.raw`^\s*(?:[\w.<>[\]]+\s+)?${name}\s*=(?!=)`);
+    let start = i + 1;
+    if (/\{\s*$/.test(lines[i]!)) {
+      for (let d = 0, j = i; j < lines.length; j++) {
+        for (const ch of lines[j]!) { if (ch === '{') d++; else if (ch === '}') d--; }
+        if (d <= 0) { start = j + 1; break; }
+      }
+    }
+    for (let j = start, d = 0; j < lines.length; j++) {
+      for (const ch of lines[j]!) { if (ch === '{') d++; else if (ch === '}') d--; }
+      if (d < 0) break;
+      if (reassign.test(lines[j]!)) break;
+      if (!mention.test(lines[j]!)) continue;
+      const line = lines[j]!;
+      // evaluate(..., new InputSource()) is not a second tainted operand beside `name`.
+      if (!/\.\s*evaluate\s*\(/.test(line) && otherLocalOperand(line, name)) continue;
+      sanitizers.push({
+        type: 'java_regex_charset_early_return_guard',
+        method: 'matches',
+        line: j + 1,
+        sanitizes: ['xpath_injection', 'ldap_injection', 'sql_injection', 'command_injection',
+          'path_traversal', 'xss', 'open_redirect', 'external_taint_escape'],
+      });
+    }
+  }
+  return sanitizers;
+}
+
+/** RFC 4515 parenthesis escaping on a Java filter builder (cognium-dev #1246 ldap tier-1). */
+function findJavaLdapRfc4515EscapeSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const lines = code.split('\n');
+  const escaped = new Set<string>();
+  const assignHead = /^\s*(?:[\w.<>[\]]+\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/;
+  for (let i = 0; i < lines.length; i++) {
+    let text = lines[i]!;
+    let j = i;
+    while (!/;\s*$/.test(text) && j + 1 < lines.length && j < i + 8) {
+      j++;
+      text += ' ' + lines[j]!.trim();
+    }
+    if (!/\.\s*replace\s*\(\s*"\("\s*,/.test(text) || !/\.\s*replace\s*\(\s*"\)"\s*,/.test(text)) {
+      continue;
+    }
+    const m = assignHead.exec(lines[i]!);
+    if (m) escaped.add(m[1]!);
+  }
+  if (escaped.size === 0) return sanitizers;
+  const filterSafe = new Set(escaped);
+  for (let pass = 0; pass < 8; pass++) {
+    let grew = false;
+    for (let i = 0; i < lines.length; i++) {
+      const m = assignHead.exec(lines[i]!);
+      if (!m) continue;
+      const lhs = m[1]!;
+      if (filterSafe.has(lhs)) continue;
+      const rhs = m[2] ?? '';
+      if (![...filterSafe].some((n) => new RegExp(String.raw`\b${n}\b`).test(rhs))) continue;
+      if (!/\(uid=|\+/.test(rhs)) continue;
+      filterSafe.add(lhs);
+      grew = true;
+    }
+    if (!grew) break;
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (!/\.\s*search\s*\(/.test(lines[i]!)) continue;
+    for (const name of filterSafe) {
+      const built = new RegExp(`"[^"]*"\\s*\\+\\s*\\b${name}\\b|\\+\\s*\\b${name}\\b`);
+      if (built.test(lines[i]!) || new RegExp(`\\(\\s*"[^"]*"\\s*,\\s*\\b${name}\\b`).test(lines[i]!)) {
+        sanitizers.push({
+          type: 'java_ldap_rfc4515_escape',
+          method: 'replace',
+          line: i + 1,
+          sanitizes: ['ldap_injection'],
+        });
+      }
+    }
+  }
+  return sanitizers;
+}
+
+/** Same-file XPath literal wrapper helpers (`xpathLiteral`, concat-based) (#1246). */
+function findJavaXpathLiteralWrapperSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const lines = code.split('\n');
+  const declRe = /^\s*(?:public|private|protected)?\s*(?:static\s+)?String\s+([A-Za-z_]\w*)\s*\(/;
+  const literalBody =
+    /\breturn\s+(?:"[^"]*"\s*\+|concat\s*\(|'[^']*'\s*\+)/;
+  const wrappers = new Set<string>();
+  for (let i = 0; i < lines.length; i++) {
+    const m = declRe.exec(lines[i]!);
+    if (!m) continue;
+    let end = Math.min(lines.length, i + 12);
+    for (let j = i + 1; j < end; j++) {
+      if (declRe.test(lines[j]!)) { end = j; break; }
+    }
+    if (literalBody.test(lines.slice(i, end).join('\n'))) wrappers.add(m[1]!);
+  }
+  if (wrappers.size === 0) return sanitizers;
+  for (let i = 0; i < lines.length; i++) {
+    for (const name of wrappers) {
+      if (declRe.test(lines[i]!) && new RegExp(`\\b${name}\\s*\\(`).test(lines[i]!)) continue;
+      if (!new RegExp(`\\b${name}\\s*\\(`).test(lines[i]!)) continue;
+      if (!/\.\s*evaluate\s*\(/.test(lines[i]!) && !/XPath/.test(lines[i]!)) continue;
+      sanitizers.push({
+        type: 'java_xpath_literal_wrapper',
+        method: name,
+        line: i + 1,
+        sanitizes: ['xpath_injection'],
+      });
+    }
+  }
+  return sanitizers;
+}
+
+/**
+ * Java HttpServletResponse.sendRedirect open_redirect guards (cognium-dev #1246).
+ *
+ * (1) Same-site relative path: `startsWith("/")` with `//` and `/\` rejected.
+ * (2) Parsed URI host equality: `new URI(v)` then `"host".equals(h)` / `h.equals("host")`
+ *     before `sendRedirect(v)`.
+ */
+function findJavaOpenRedirectGuardSanitizers(code: string): TaintSanitizer[] {
+  const lines = code.split('\n');
+  return [
+    ...findJavaRelativeRedirectGuardSanitizers(lines),
+    ...findJavaUriHostRedirectGuardSanitizers(lines),
+  ];
+}
+
+function findJavaRelativeRedirectGuardSanitizers(lines: string[]): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const sendRe = /\bsendRedirect\s*\(/;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const cond = raw.replace(/\s+/g, '');
+    if (!/\bif\s*\(/.test(raw)) continue;
+    let v: string | undefined;
+    const dblSuffix = '.startsWith("//")';
+    const at = cond.indexOf(dblSuffix);
+    if (at > 0) {
+      let k = at;
+      while (k > 0 && /[\w.]/.test(cond[k - 1])) k--;
+      v = cond.slice(k, at).replace(/^!+/, '');
+    }
+    if (!v || !/^[A-Za-z_]\w*$/.test(v)) continue;
+    const slash = `${v}.startsWith("/")`;
+    const dbl = `${v}.startsWith("//")`;
+    const back = `${v}.startsWith("/\\\\")`;
+    const accept =
+      cond.includes('&&') &&
+      !cond.includes('||') &&
+      cond.includes(slash) &&
+      !cond.includes(`!${slash}`) &&
+      cond.includes(dbl) &&
+      cond.includes(`!${dbl}`) &&
+      cond.includes(back) &&
+      cond.includes(`!${back}`);
+    if (!accept) continue;
+    const block = jsBracedBlockLines(lines, i);
+    if (!block) continue;
+    const ref = new RegExp(`\\b${v}\\b`);
+    for (let k = 0; k < block.length; k++) {
+      const ln = lines[i + k];
+      if (sendRe.test(ln) && ref.test(ln)) {
+        sanitizers.push({
+          type: 'java_relative_redirect_guard',
+          method: 'startsWith',
+          line: i + k + 1,
+          sanitizes: ['open_redirect'],
+        });
+      }
+    }
+  }
+  return sanitizers;
+}
+
+function findJavaUriHostRedirectGuardSanitizers(lines: string[]): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const sendRe = /\bsendRedirect\s*\(/;
+  const parsedFrom = new Map<string, string>();
+  for (const line of lines) {
+    const m = line.match(/\b([A-Za-z_]\w*)\s*=\s*new\s+URI\s*\(\s*([A-Za-z_]\w*)\s*\)/);
+    if (m) parsedFrom.set(m[1], m[2]);
+  }
+  const hostFromUri = new Map<string, string>();
+  for (const line of lines) {
+    const m = line.match(
+      /\b(?:String\s+)?([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*\.\s*getHost\s*\(\s*\)/,
+    );
+    if (m) hostFromUri.set(m[1], m[2]);
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const literalEqualsHost =
+      line.match(/\bif\s*\(\s*"(?:[^"\\]|\\.)*"\s*\.\s*equals\s*\(\s*([A-Za-z_]\w*)\s*\)/) ??
+      line.match(/\bif\s*\(\s*([A-Za-z_]\w*)\s*\.\s*equals\s*\(\s*"(?:[^"\\]|\\.)*"\s*\)/);
+    if (!literalEqualsHost) continue;
+    const hostVar = literalEqualsHost[1];
+    const uriVar = hostFromUri.get(hostVar);
+    if (!uriVar) continue;
+    const rawVar = parsedFrom.get(uriVar);
+    if (!rawVar) continue;
+    const block = jsBracedBlockLines(lines, i);
+    if (!block) continue;
+    const rawRe = new RegExp(`\\b${rawVar}\\b`);
+    for (let k = 0; k < block.length; k++) {
+      const ln = lines[i + k];
+      if (sendRe.test(ln) && rawRe.test(ln)) {
+        sanitizers.push({
+          type: 'java_uri_host_redirect_guard',
+          method: 'getHost',
+          line: i + k + 1,
+          sanitizes: ['open_redirect'],
+        });
       }
     }
   }

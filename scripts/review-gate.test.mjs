@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 
 // The module reads a token when it loads; a dummy one keeps it off `gh`.
 process.env.GH_TOKEN ||= 'test-token-not-used';
-const { evaluate } = await import('./review-gate.mjs');
+const { evaluate, parseVerdict } = await import('./review-gate.mjs');
 
 const HEAD = 'abcdef0123456789abcdef0123456789abcdef01';
 const OLD = '1111111111111111111111111111111111111111';
@@ -115,4 +115,26 @@ test('a PR that changes the gate is left for a human', () => {
 test('draft and closed PRs block', () => {
   assert.equal(evaluate(input({ pr: { ...input().pr, draft: true } })).state, 'failure');
   assert.equal(evaluate(input({ pr: { ...input().pr, state: 'closed' } })).state, 'failure');
+});
+
+test('parseVerdict reads the old and the Duo verdict formats', () => {
+  assert.deepEqual(parseVerdict(`REVIEW GREEN @ ${HEAD}`), { verdict: 'GREEN', sha: HEAD });
+  assert.deepEqual(parseVerdict(`**REVIEW CHANGES @ \`${HEAD.slice(0, 10)}\`**`), { verdict: 'CHANGES', sha: HEAD.slice(0, 10) });
+  assert.deepEqual(parseVerdict(`APPROVE @ ${HEAD.slice(0, 8)}\n- nothing to add`), { verdict: 'GREEN', sha: HEAD.slice(0, 8) });
+  assert.deepEqual(parseVerdict(`CHANGES @ ${HEAD}\n- src/a.ts:3 null not handled`), { verdict: 'CHANGES', sha: HEAD });
+  for (const body of ['APPROVE', 'CHANGES\n- x', `REVIEW: GREEN @ ${HEAD}`, `APPROVED @ ${HEAD}`, `note\nAPPROVE @ ${HEAD}`, `APPROVE @ head`]) {
+    assert.equal(parseVerdict(body), null, body);
+  }
+});
+
+test('a Duo APPROVE for the head passes and a later Duo CHANGES blocks', () => {
+  const approve = { user: { login: 'elarasu' }, created_at: '2026-11-27T10:00:00Z', body: `APPROVE @ ${HEAD.slice(0, 8)}` };
+  assert.equal(evaluate(input({ comments: [approve] })).state, 'success');
+  const changes = { user: { login: 'elarasu' }, created_at: '2026-11-27T11:00:00Z', body: `CHANGES @ ${HEAD}\n- a finding` };
+  assert.equal(evaluate(input({ comments: [approve, changes] })).state, 'failure');
+});
+
+test('a Duo verdict without a SHA, or for an older head, does not count', () => {
+  assert.equal(evaluate(input({ comments: [{ user: { login: 'elarasu' }, created_at: '2026-11-27T10:00:00Z', body: 'APPROVE' }] })).state, 'pending');
+  assert.equal(evaluate(input({ comments: [{ user: { login: 'elarasu' }, created_at: '2026-11-27T10:00:00Z', body: `APPROVE @ ${OLD.slice(0, 8)}` }] })).state, 'pending');
 });
