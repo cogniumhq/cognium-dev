@@ -33,8 +33,10 @@ concurrency:
 
 env:
   # Pin the scanner so a new cognium-ai release cannot turn PRs red on its own.
-  # Bump deliberately (Renovate/dependabot or by hand). 4.25.0 = npm latest on 2026-11-17.
-  COGNIUM_AI_VERSION: '4.25.0'
+  # Bump deliberately (Renovate/dependabot or by hand). 5.0.0 = last cognium-ai
+  # release that still ships its own CLI (circle-ir 4.24.0, circle-ir-ai 4.40.0);
+  # 5.2.0 only forwards to the `cognium` package. Was 4.25.0 (circle-ir 4.21.0).
+  COGNIUM_AI_VERSION: '5.0.0'
   # Fail on a new finding at or above this level: critical|high|medium|low|none.
   # Keep at high. Tested 2026-11-17 with 4.25.0: comparing two IDENTICAL trees
   # passes at high but FAILS at medium, because project-level findings (e.g.
