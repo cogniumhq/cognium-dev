@@ -197,6 +197,19 @@ export function outer(xs: number[]) {
     expect(f.decls.filter(d => d.name === 'outer').length).toBe(1);
   });
 
+  it('declares members inside declare global blocks (#1586)', async () => {
+    const f = await ts(`declare global {
+  interface A { x: number }
+}
+export function f() {}`, 'src/g.ts');
+    expect(f.decls.map(d => `${d.kind} ${d.qualified_name}`)).toEqual(expect.arrayContaining([
+      'module pkg/g:global',
+      'type pkg/g:global.A',
+      'field pkg/g:global.A.x',
+      'function pkg/g:f',
+    ]));
+  });
+
   it('covers interfaces, aliases, enums, namespaces, default and CommonJS exports', async () => {
     const f = await ts(`
 interface Opts { a: number; run(x: string): void }
