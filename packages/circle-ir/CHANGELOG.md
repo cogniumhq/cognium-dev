@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`missing-guard-dom`: zero-arg `delete()` on tree-sitter `TreeCursor` and other non-persistence receivers (Refs #1595).** `MissingGuardDomPass` and exported `isSensitiveOperationCall()` skip bare `delete`/`remove` on local collection and cursor receivers; persistence-style deletes with arguments are unchanged.
 - **JS/TS: weak `https://host` prefix allow-lists still report `open_redirect` (Refs cognium-dev#1580).** Stage 8a credited `ALLOW.some(p => nxt.startsWith(p))` whenever the callback shape matched, including bare `https://app.example.com` entries that bypass via `https://app.example.com.evil.com`. Same-line `startsWith` guards are now credited only when every allow-list literal is a strong prefix (path or trailing `/`).
 - **Java tier-1 ldap/xpath safe mirrors (#1246).** Credit RFC 4515 parenthesis escaping on ldap `search` filter arguments, same-file `xpathLiteral`-style helpers at `evaluate` calls, and early-return `matches("[charset]")` guards so `java-vuln-demo` tier-1 safe shapes do not report spurious `ldap_injection` / `xpath_injection` flows.
 
