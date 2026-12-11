@@ -43,6 +43,9 @@ import type { SastFinding, Severity, SarifLevel } from '../../types/index.js';
 import { pemHasInlineBody, isCliOptionKeyValue } from './_fp-allowlists.js';
 import { DEMO_PATH_RE } from './source-semantics-pass.js';
 
+/** Longest session lifetime not reported (kept equal to `config-secrets.ts`). */
+const MAX_SESSION_SECONDS = 8 * 3600;
+
 // ---------------------------------------------------------------------------
 // Demo-path severity downgrade (cognium-dev #138 Filter 3 consumption)
 //
@@ -694,7 +697,21 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
   readonly category = 'security' as const;
 
   run(ctx: PassContext): ScanSecretsPassResult {
-    return this.scanText(ctx.graph.ir.meta.file, ctx.code, ctx.getFindings?.() ?? [], (f) => ctx.addFinding(f));
+    const file = ctx.graph.ir.meta.file;
+    const credentialLines = new Set<number>();
+    const result = this.scanText(file, ctx.code, ctx.getFindings?.() ?? [], (f) => {
+      if (f.rule_id === 'hardcoded-credential') credentialLines.add(f.line);
+      ctx.addFinding(f);
+    });
+    // Django settings and seed / demo password literals (RealVuln study, fix 2).
+    if (!isGeneratedFile(file)) {
+      for (const f of scanSourceConfigIssues(file, ctx.code)) {
+        // The named-credential layer already reported this literal.
+        if (f.cwe === 'CWE-798' && credentialLines.has(f.line)) continue;
+        ctx.addFinding(f);
+      }
+    }
+    return result;
   }
 
   /**
@@ -1026,4 +1043,98 @@ export function scanPlistSecrets(file: string, text: string): SastFinding[] {
     }
   }
   return findings;
+}
+
+// ---------------------------------------------------------------------------
+// Source-file checks: Django settings and seed / demo password literals
+// (RealVuln study, fix 2). Run by `ScanSecretsPass.run` on every source file.
+// ---------------------------------------------------------------------------
+
+const DJANGO_SETTINGS_PATH_RE = /(?:^|[\\/])(?:settings(?:_\w+)?\.py|settings[\\/][\w-]+\.py|config[\\/]settings\.py)$/i;
+const SEED_PATH_RE = /(?:^|[\\/_.-])(?:seeds?|seeder|seeding|fixtures?|bootstrap|init[-_]?db|initdb|init[-_]?data|initial[-_]?data|demo[-_]?data|populate|sample[-_]?data|dev[-_]?data|data[-_]?(?:loader|initiali[sz]er|seeder))(?:[\\/_.-]|$)|(?:DataLoader|DataInitiali[sz]er|DataSeeder|DbSeeder|DatabaseSeeder|SeedData|Bootstrap\w*|InitData\w*)\.(?:java|kt|ts|js|py)$/i;
+/** A password hash / encode call fed a string literal: the plaintext ships in the code. */
+const HASH_LITERAL_RE =
+  /\b(?:hash_?[Pp]assword|hashPasswordSync|bcrypt(?:js)?\.hash(?:Sync)?|argon2\.hash|make_password|generate_password_hash|set_password|passwordEncoder\.encode|encoder\.encode|PasswordEncoder\(\)\.encode|hashpw|pbkdf2_sha256\.hash|pwd_context\.hash|get_password_hash|createHash\w*Password)\s*\(\s*(?:b)?(["'`])([^"'`\n$]{4,64})\1/;
+const SEED_PASSWORD_ASSIGN_RE =
+  /\b(?:password|passwd|pwd|pass|plain_?password|default_?password|admin_?password|demo_?password|DEFAULT_PASSWORD|ADMIN_PASSWORD|DEMO_PASSWORD|SEED_PASSWORD)\b["']?\s*(?:[:=]|=>)\s*(["'`])([^"'`\n$]{4,64})\1/i;
+
+/** `os.getenv(...)` / `os.environ.get(...)` / decouple `config(...)`. */
+const ENV_READ_RE = /\b(?:getenv|environ\.get|config)\(/;
+
+/** The text after the last comma of a call (`getenv("X", "d")` → `"d")`), trimmed. */
+function lastCallArg(rhs: string): string {
+  const i = rhs.lastIndexOf(',');
+  return i < 0 ? '' : rhs.slice(i + 1).trim();
+}
+
+/** Hardcoded demo / seed passwords and Django settings issues in one source file. */
+export function scanSourceConfigIssues(file: string, code: string): SastFinding[] {
+  if (isTestFile(file)) return [];
+  const out: SastFinding[] = [];
+  const lines = code.split('\n');
+  const mk = (line: number, rule_id: string, cwe: string, severity: SastFinding['severity'], message: string, fix: string, redact: boolean): SastFinding => ({
+    id: `${rule_id}-${file}-${line}`,
+    pass: 'scan-secrets',
+    category: 'security',
+    rule_id,
+    cwe,
+    severity,
+    level: severity === 'high' || severity === 'critical' ? 'error' : 'warning',
+    message,
+    file,
+    line,
+    snippet: redact ? '<redacted>' : lines[line - 1].trim().substring(0, 120),
+    fix,
+  });
+  const isPy = /\.py$/i.test(file);
+  if (isPy && DJANGO_SETTINGS_PATH_RE.test(file) && /\b(?:INSTALLED_APPS|MIDDLEWARE|ROOT_URLCONF|DATABASES)\b/.test(code)) {
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const debug = /^DEBUG\s*=(.*)$/.exec(l)?.[1].trim();
+      if (debug !== undefined && (/^True\b/.test(debug) || (ENV_READ_RE.test(debug)
+        && /^(?:default\s*=\s*)?(?:True|["'](?:1|true|True|yes)["'])/.test(lastCallArg(debug))))) {
+        out.push(mk(i + 1, 'django-debug-enabled', 'CWE-215', 'medium', 'Django DEBUG is on (or defaults to on): stack traces and settings are shown to visitors',
+          "Set DEBUG = False in production and read it from the environment with a False default.", false));
+      }
+      const skRhs = /^SECRET_KEY\s*=(.*)$/.exec(l)?.[1].trim();
+      if (skRhs !== undefined && (/^(["'])[^"'\n]{8,}\1/.test(skRhs) || (ENV_READ_RE.test(skRhs)
+        && /^(?:default\s*=\s*)?(["'])[^"'\n]{8,}\1/.test(lastCallArg(skRhs))))) {
+        out.push(mk(i + 1, 'hardcoded-crypto-key', 'CWE-321', 'high', 'Django SECRET_KEY is a literal in settings (or has a literal default)',
+          'Read SECRET_KEY from the environment with no default and rotate the committed key.', true));
+      }
+      if (/^(?:SESSION_COOKIE_SECURE|CSRF_COOKIE_SECURE)\s*=\s*False\b/.test(l)) {
+        out.push(mk(i + 1, 'insecure-cookie-config', 'CWE-614', 'medium', 'Django sends the session / CSRF cookie without the Secure flag',
+          'Set SESSION_COOKIE_SECURE = True and CSRF_COOKIE_SECURE = True.', false));
+      }
+      if (/^SESSION_COOKIE_HTTPONLY\s*=\s*False\b/.test(l)) {
+        out.push(mk(i + 1, 'cookie-httponly-disabled', 'CWE-1004', 'medium', 'Django session cookie is readable from JavaScript',
+          'Leave SESSION_COOKIE_HTTPONLY = True.', false));
+      }
+      const age = /^SESSION_COOKIE_AGE\s*=([\d\s*]+)$/.exec(l.trim());
+      if (age) {
+        const secs = age[1].split('*').map(s => parseInt(s.trim(), 10)).reduce((a, b) => a * b, 1);
+        if (Number.isFinite(secs) && secs > MAX_SESSION_SECONDS) {
+          out.push(mk(i + 1, 'session-timeout-excessive', 'CWE-613', 'medium', 'Django session lifetime is longer than 8 hours',
+            'Use a short SESSION_COOKIE_AGE and expire sessions on browser close where possible.', false));
+        }
+      }
+    }
+  }
+  const seedy = SEED_PATH_RE.test(file);
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (l.length > 1000) continue;
+    const t = l.trimStart();
+    if (t.startsWith('//') || t.startsWith('#') || t.startsWith('*')) continue;
+    let hit = HASH_LITERAL_RE.exec(l);
+    if (!hit && seedy) hit = SEED_PASSWORD_ASSIGN_RE.exec(l);
+    if (!hit) continue;
+    const value = hit[2];
+    if (/^\s|\s$/.test(value) || /^(?:\*+|x+|password|\{[^}]*\}|%s|<[^>]*>)$/i.test(value)) continue;
+    if (/^(?:your|replace|change|placeholder|todo|example)/i.test(value) && !/\d/.test(value)) continue;
+    out.push(mk(i + 1, 'hardcoded-seed-password', 'CWE-798', 'medium',
+      'Hardcoded password: a literal password is hashed or seeded in code, so every install ships the same known credential',
+      'Generate seed / demo passwords at install time or read them from the environment, and force a change on first login.', true));
+  }
+  return out;
 }

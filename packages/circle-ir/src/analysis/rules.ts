@@ -409,6 +409,16 @@ const RULE_TITLES: Record<string, string> = {
   'missing-x-frame-options': 'Missing X-Frame-Options',
   'x-frame-options-allow-from': 'X-Frame-Options ALLOW-FROM',
   'xfo-csp-mismatch': 'X-Frame-Options and CSP disagree',
+  // RealVuln study fixes 2 and 3 (config files, seed passwords, framing)
+  'security-headers-disabled': 'Clickjacking protection disabled',
+  'hardcoded-crypto-key': 'Hardcoded cryptographic key',
+  'hardcoded-seed-password': 'Hardcoded seed or demo password',
+  'session-timeout-excessive': 'Session lifetime too long',
+  'insecure-cookie-config': 'Session cookie without Secure flag',
+  'cookie-httponly-disabled': 'Session cookie without HttpOnly',
+  'actuator-exposed': 'All actuator endpoints exposed',
+  'debug-enabled-config': 'Debug mode enabled in config',
+  'django-debug-enabled': 'Django DEBUG enabled',
   'spring4shell': 'Spring4Shell',
   // quality rules: say what is wrong, not the pass's short name
   'missing-public-doc': 'Missing doc comment',
