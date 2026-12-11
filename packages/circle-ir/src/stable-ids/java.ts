@@ -24,7 +24,7 @@ import { partialOf } from './parse-errors.js';
 import type { Node, Tree } from '../core/parser.js';
 import { Builder, placeholder } from './builder.js';
 import { bodyTokens, namedChildren } from './normalize.js';
-import { STABLE_ID_SCHEME, type StableDecl, type StableDeclKind, type StableIdFile, type StableIdOptions } from './types.js';
+import { STABLE_ID_SCHEME, type StableDecl, type StableDeclKind, type StableIdFile, type StableIdFlag, type StableIdOptions } from './types.js';
 
 const TYPE_DECLS = new Set([
   'class_declaration', 'interface_declaration', 'enum_declaration', 'record_declaration', 'annotation_type_declaration',
@@ -113,7 +113,14 @@ class JavaExtractor {
     }
     const decl = this.b.add(kind, name, `${enclosing.qualified_name}/${name}@${path}`, signature, node, enclosing.id, ['unstable:anonymous']);
     const skip = new Set<number>(own ? [own.id] : []);
-    this.b.setBody(decl, bodyTokens([node], { skip }));
+    const inner = new Map<number, string>();
+    if (anonymousBody) {
+      const memberPrefix = decl.qualified_name + '.';
+      for (const m of namedChildren(anonymousBody)) this.member(m, memberPrefix, decl, inner, true);
+      skip.add(anonymousBody.id);
+      for (const id of inner.keys()) skip.add(id);
+    }
+    this.b.setBody(decl, bodyTokens([node], { skip, replace: inner }));
     this.nested(anonymousBody ?? node, decl, skip);
   }
 
@@ -143,38 +150,50 @@ class JavaExtractor {
     this.nested(node, decl, new Set([...skip, ...inner.keys()]));
   }
 
-  private leaf(kind: StableDeclKind, name: string, prefix: string, signature: string, node: Node, nameNode: Node | null, parent: StableDecl, replace: Map<number, string>): void {
-    const decl = this.b.add(kind, name, prefix + name, signature, node, parent.id);
+  private leaf(
+    kind: StableDeclKind,
+    name: string,
+    prefix: string,
+    signature: string,
+    node: Node,
+    nameNode: Node | null,
+    parent: StableDecl,
+    replace: Map<number, string>,
+    anonymousMember = false,
+  ): void {
+    const flags: StableIdFlag[] =
+      anonymousMember || parent.flags.includes('unstable:anonymous') ? ['unstable:anonymous'] : [];
+    const decl = this.b.add(kind, name, prefix + name, signature, node, parent.id, flags);
     replace.set(node.id, placeholder(kind, name, signature));
     const skip = new Set<number>(nameNode ? [nameNode.id] : []);
     this.b.setBody(decl, bodyTokens([node], { skip }));
     this.nested(node, decl, skip);
   }
 
-  private member(m: Node, prefix: string, parent: StableDecl, replace: Map<number, string>): void {
+  private member(m: Node, prefix: string, parent: StableDecl, replace: Map<number, string>, anonymousMember = false): void {
     const t = m.type;
     if (TYPE_DECLS.has(t)) {
       this.type(m, prefix, parent, replace);
       return;
     }
     if (t === 'enum_body_declarations') {
-      for (const c of namedChildren(m)) this.member(c, prefix, parent, replace);
+      for (const c of namedChildren(m)) this.member(c, prefix, parent, replace, anonymousMember);
       return;
     }
     if (t === 'method_declaration' || t === 'annotation_type_element_declaration') {
       const nameNode = m.childForFieldName('name');
       const sig = typeParams(m) + paramSignature(m.childForFieldName('parameters'));
-      this.leaf('method', nameNode?.text ?? '<unnamed>', prefix, sig, m, nameNode, parent, replace);
+      this.leaf('method', nameNode?.text ?? '<unnamed>', prefix, sig, m, nameNode, parent, replace, anonymousMember);
       return;
     }
     if (t === 'constructor_declaration' || t === 'compact_constructor_declaration') {
       const nameNode = m.childForFieldName('name');
       const sig = t === 'compact_constructor_declaration' ? '<compact>' : typeParams(m) + paramSignature(m.childForFieldName('parameters'));
-      this.leaf('method', 'constructor', prefix, sig, m, nameNode, parent, replace);
+      this.leaf('method', 'constructor', prefix, sig, m, nameNode, parent, replace, anonymousMember);
       return;
     }
     if (t === 'static_initializer') {
-      this.leaf('method', '<clinit>', prefix, '', m, null, parent, replace);
+      this.leaf('method', '<clinit>', prefix, '', m, null, parent, replace, anonymousMember);
       return;
     }
     if (t === 'field_declaration' || t === 'constant_declaration') {
@@ -195,7 +214,22 @@ class JavaExtractor {
     if (t === 'enum_constant') {
       const nameNode = m.childForFieldName('name');
       if (!nameNode) return;
-      this.leaf('field', nameNode.text, prefix, '', m, nameNode, parent, replace);
+      const body =
+        m.childForFieldName('body') ??
+        namedChildren(m).find(c => c.type === 'class_body' || c.type === 'enum_body_declarations');
+      if (body?.type === 'class_body') {
+        const sig = '';
+        const decl = this.b.add('field', nameNode.text, prefix + nameNode.text, sig, m, parent.id);
+        replace.set(m.id, placeholder('field', nameNode.text, sig));
+        const inner = new Map<number, string>();
+        const memberPrefix = decl.qualified_name + '.';
+        for (const c of namedChildren(body)) this.member(c, memberPrefix, decl, inner, true);
+        const skip = new Set<number>([nameNode.id, body.id, ...inner.keys()]);
+        this.b.setBody(decl, bodyTokens([m], { skip, replace: inner }));
+        this.nested(m, decl, skip);
+      } else {
+        this.leaf('field', nameNode.text, prefix, '', m, nameNode, parent, replace);
+      }
     }
   }
 }
