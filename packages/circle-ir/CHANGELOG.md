@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TypeScript `ids@0.1`: mapped type in a conditional type alias (Refs #1585 S4).** `stabilizeTypeScriptConditionalDefaults()` no longer parenthesizes `export type A<T> = T extends … ? { [K in keyof T]?: … } : T`, so `deriveStableIds` keeps `partial: false` and normal ids for `DeepPartial` and following exports.
 - **TypeScript `ids@0.1`: conditional types with `infer` (Refs #1585 S1).** Parse errors under `extends Box<infer U>` no longer mark the file `partial` when every declaration remains in the tree.
 - **TypeScript `ids@0.1`: `declare global { … }` blocks (Refs #1586).** Ambient global declarations now emit a `module` id named `global` plus interface, type and member ids inside the block, matching `namespace` / `declare module` handling.
 - **`missing-guard-dom`: zero-arg `delete()` on tree-sitter `TreeCursor` and other non-persistence receivers (Refs #1595).** `MissingGuardDomPass` and exported `isSensitiveOperationCall()` skip bare `delete`/`remove` on local collection and cursor receivers; persistence-style deletes with arguments are unchanged.

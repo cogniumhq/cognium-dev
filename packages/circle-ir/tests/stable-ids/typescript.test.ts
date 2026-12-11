@@ -368,6 +368,26 @@ export function f() {}`;
   });
 });
 
+describe('issue #1585 mapped type in conditional', () => {
+  it('parses DeepPartial without partial:true and keys f normally', async () => {
+    const code = `export type DeepPartial<T> = T extends object ? { [K in keyof T]?: DeepPartial<T[K]> } : T;
+export function f() {}`;
+    const f = await ts(code);
+    expect(f.parseError, JSON.stringify(f.parseError)).toBeUndefined();
+    expect(f.partial).toBe(false);
+    expect(f.decls.map(d => d.qualified_name)).toEqual(
+      expect.arrayContaining(['pkg/a', 'pkg/a:DeepPartial', 'pkg/a:f']),
+    );
+    expect(f.decls.some(d => d.qualified_name === 'pkg/a/f@0.3')).toBe(false);
+  });
+
+  it('still marks real syntax errors partial', async () => {
+    const f = await ts('function ok() {}\nfunction broken( {');
+    expect(f.partial).toBe(true);
+    expect(f.decls.some(d => d.name === 'ok')).toBe(true);
+  });
+});
+
 describe('issue #1585 tagged template with type argument', () => {
   it('parses generic tagged template calls without partial:true', async () => {
     const code = `export async function f(tx: { $queryRaw<T>(s: TemplateStringsArray): Promise<T[]> }) {
