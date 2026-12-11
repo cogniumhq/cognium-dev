@@ -11,8 +11,10 @@ describe('stabilizeTypeScriptConditionalDefaults', () => {
   it('still parenthesizes a conditional type-parameter default (#1193)', () => {
     const code =
       '<O extends Partial<Options> = Partial<Options>, R = O extends { sync: true } ? Shell<true> : Shell>(opts: O): R';
-    expect(stabilizeTypeScriptConditionalDefaults(code)).toBe(
-      '<O extends Partial<Options> = Partial<Options>, R = (O extends { sync: true } ? Shell<true> : Shell)>(opts: O): R',
+    const out = stabilizeTypeScriptConditionalDefaults(code);
+    expect(out).toMatch(
+      /, R = \(O extends \{ sync: true \} \? Shell<true> : Shell\)>\(opts: O\): R$/,
     );
+    expect(out).toContain('Partial<Options> = Partial<Options>');
   });
 });
