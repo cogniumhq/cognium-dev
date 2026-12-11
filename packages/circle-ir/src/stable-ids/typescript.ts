@@ -304,7 +304,7 @@ class Extractor {
       replace.set(holder.id, placeholder('type', name, decl.signature));
       const ownName = v.childForFieldName('name');
       const skipName = new Set<number>([...(nameNode ? [nameNode.id] : []), ...(ownName ? [ownName.id] : [])]);
-      this.members(decl, holder, null, v.childForFieldName('body'), skipName);
+      this.members(decl, holder, null, v.childForFieldName('body'), skipName, v);
       return;
     }
     if (value && (FUNCTION_DECLS.has(v.type) || FUNCTION_VALUES.has(v.type))) {
@@ -318,7 +318,14 @@ class Extractor {
   }
 
   /** Members of a class or interface body; then the container's own body. */
-  private members(decl: StableDecl, node: Node, nameNode: Node | null, body: Node | null, extraSkip: ReadonlySet<number> = new Set()): void {
+  private members(
+    decl: StableDecl,
+    node: Node,
+    nameNode: Node | null,
+    body: Node | null,
+    extraSkip: ReadonlySet<number> = new Set(),
+    nestedSelf: Node | null = null,
+  ): void {
     const replace = new Map<number, string>();
     const prefix = decl.qualified_name + '.';
     let decorators: Node[] = [];
@@ -348,7 +355,7 @@ class Extractor {
     }
     const skip = new Set<number>([...extraSkip, ...(nameNode ? [nameNode.id] : [])]);
     this.b.setBody(decl, bodyTokens([node], { skip, replace }));
-    this.nested(node, decl, new Set([...skip, ...replace.keys()]));
+    this.nested(node, decl, new Set([...skip, ...replace.keys()]), '', nestedSelf);
   }
 
   module(root: Node, decl: StableDecl): void {

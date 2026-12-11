@@ -291,6 +291,36 @@ describe('module names', () => {
   });
 });
 
+describe('issue #1590 named class expression bindings', () => {
+  const DECORATED = `
+"use strict";
+var __decorate = function () {};
+let AppController = class AppController {
+    root() {
+        return 'Hello';
+    }
+};
+AppController = __decorate([], AppController);
+exports.AppController = AppController;
+`;
+
+  it('does not duplicate members as unstable:anonymous on let Name = class Name', async () => {
+    const f = await deriveStableIds(DECORATED, 'c.js', 'javascript');
+    const methods = f.decls.filter(d => d.kind === 'method' || (d.kind === 'function' && d.name === 'root'));
+    const rootMethods = methods.filter(d => d.qualified_name.endsWith(':AppController.root') || d.name === 'root');
+    const anonymousRoots = f.decls.filter(
+      d => d.flags.includes('unstable:anonymous') && d.name === 'root' && d.start_line === 4,
+    );
+    const nestedClassCopies = f.decls.filter(
+      d => d.flags.includes('unstable:anonymous') && d.kind === 'type' && d.name === 'AppController',
+    );
+    expect(rootMethods).toHaveLength(1);
+    expect(rootMethods[0]!.flags).not.toContain('unstable:anonymous');
+    expect(anonymousRoots).toHaveLength(0);
+    expect(nestedClassCopies).toHaveLength(0);
+  });
+});
+
 describe('entry point', () => {
   it('exports the stable-id functions as runtime values', () => {
     expect(publicApi.deriveStableIds).toBe(deriveStableIds);
