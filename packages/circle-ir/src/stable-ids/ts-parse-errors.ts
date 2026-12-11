@@ -16,6 +16,9 @@
  *   while the type alias and following declarations remain (cognium-dev#1585).
  * - Unescaped `&` in JSX text (`<Trans>Verify & Complete</Trans>`) becomes an `ERROR`
  *   sibling of `jsx_text` under `jsx_element`; declarations stay visible (#1585 S2).
+ * - `expr<TypeArgs>\`tag\`` is read as a non-null assertion on an
+ *   `instantiation_expression` (`MISSING !`) with the template as the call's
+ *   next argument; declarations stay visible (#1585 S3).
  * - `importOriginal<typeof import('m')>()` as a declarator's value leaves an
  *   `ERROR` of `>()` after the declarator.
  * - `g<typeof import('m')>()` / `g<import('m').T>()` in a call position leaves the
@@ -183,6 +186,21 @@ function isBenignJsxTextAmpersandError(n: Node): boolean {
   return text.startsWith('&');
 }
 
+/**
+ * `await tx.$queryRaw<Row[]>\`…\``: grammar inserts `MISSING !` on a
+ * `non_null_expression` wrapping the generic callee; the template is the real
+ * tagged-template argument (#1585 S3).
+ */
+function isBenignTaggedTemplateTypeArgMissingBang(n: Node): boolean {
+  if (!n.isMissing || n.type !== '!') return false;
+  const nn = n.parent;
+  if (!nn || nn.type !== 'non_null_expression') return false;
+  const call = nn.parent;
+  if (call?.type !== 'call_expression' || nn.nextNamedSibling?.type !== 'template_string') return false;
+  const inst = nn.namedChild(0);
+  return inst?.type === 'instantiation_expression';
+}
+
 function isBenign(n: Node): boolean {
   if (n.type === 'ERROR') {
     return (
@@ -193,7 +211,12 @@ function isBenign(n: Node): boolean {
       isBenignJsxTextAmpersandError(n)
     );
   }
-  if (n.isMissing) return n.type === ';' && isSplitImportArrayDeclaration(n);
+  if (n.isMissing) {
+    return (
+      (n.type === ';' && isSplitImportArrayDeclaration(n)) ||
+      isBenignTaggedTemplateTypeArgMissingBang(n)
+    );
+  }
   return false;
 }
 
