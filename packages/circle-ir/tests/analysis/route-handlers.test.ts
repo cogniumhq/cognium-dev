@@ -27,6 +27,21 @@ describe('findRouteHandlers', () => {
     expect(f.header).toContain("1: const express = require('express');");
   });
 
+  it('keeps Blueprint( lines in the header, and stays fast on long whitespace lines', () => {
+    const src = [
+      "users_bp = Blueprint('users', __name__)",
+      "x = make(Blueprint('a'))",
+      "@users_bp.get('/u')",
+      'def u(): pass',
+      ' '.repeat(5000) + 'z',
+    ].join('\n');
+    const t = Date.now();
+    const f = findRouteHandlers('a.py', src)!;
+    expect(Date.now() - t).toBeLessThan(500);
+    expect(f.header).toContain("1: users_bp = Blueprint('users', __name__)");
+    expect(f.header).toContain("2: x = make(Blueprint('a'))");
+  });
+
   it('lists Spring and Nest method handlers but not a class-level mapping', () => {
     const java = [
       '@RestController',

@@ -31,7 +31,7 @@ const HANDLER_RES: RegExp[] = [
 const CLASS_LEVEL_RE = /^\s*@RequestMapping\b/;
 const SERVER_ACTION_RE = /^\s*export\s+(async\s+)?function\s+\w+/;
 const DECORATION_RE = /^\s*(@|#\[|\/\/|\*|\/\*)/;
-const HEADER_RE = /^\s*(import|from|@|const .*require|class |export class|public class|router =|app =|bp =|.*Blueprint\()/;
+const HEADER_RE = /^(?:\s*(?:import|from|@|const .*require|class |export class|public class|router =|app =|bp =)|.*Blueprint\()/;
 const MUTATING_RE = /post|put|delete|patch|Post|Put|Delete|Patch|\{\w*id\}|:\w*id\b|<\w*id>|PathVariable|params\./;
 const AUTH_CONFIG_RE = /authorizeHttpRequests|authorizeRequests|antMatchers|requestMatchers|permitAll|\.authenticated\(|hasRole|hasAuthority|SecurityFilterChain|@EnableWebSecurity|addInterceptors|HandlerInterceptor|SaInterceptor|filterChainDefinition|shiro|APP_GUARD|useGlobalGuards|app\.use\([^)]*(auth|jwt|passport|session|protect|login)|router\.use\([^)]*(auth|jwt|protect|login|require)|fastify\.addHook\(|onRequest|preHandler|DEFAULT_PERMISSION_CLASSES|DEFAULT_AUTHENTICATION_CLASSES|LoginRequiredMiddleware|before_request|@login_manager|middleware\.(ts|js)|matcher:|security-constraint|auth-constraint|<url-pattern>/i;
 
