@@ -1,6 +1,6 @@
 /**
  * Project resources and project-level gates for callers that run their own
- * per-file analysis (circle-ir-ai's `--llm` scanner) instead of
+ * per-file analysis instead of
  * `analyzeProject()` (RealVuln study fixes 2 and 3).
  *
  * `analyzeProject()` gets the project's non-source files in

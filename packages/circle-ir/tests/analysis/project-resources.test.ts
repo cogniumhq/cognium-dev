@@ -1,6 +1,6 @@
 /**
  * project-resources.ts: the resource list, resource scan and project noise
- * gates exported for callers that analyse files one by one (circle-ir-ai).
+ * gates exported for callers that analyse files one by one.
  * Every credential below is fabricated.
  */
 import { describe, it, expect } from 'vitest';

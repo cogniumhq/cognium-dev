@@ -8,9 +8,9 @@
  * (Spring Security, interceptors, `app.use(auth)`, Nest `APP_GUARD`, Django
  * permission classes, `before_request`, web.xml constraints).
  *
- * No verdict here: a caller (circle-ir-ai's route audit) gives the batches to
- * a model that judges missing authentication (CWE-862) and object access by a
- * caller-supplied id without an ownership check (CWE-639).
+ * No verdict here: a downstream caller judges missing authentication (CWE-862)
+ * and object access by a caller-supplied id without an ownership check
+ * (CWE-639) from the batches.
  */
 
 const ROUTE_EXT_RE = /\.(?:py|js|ts|tsx|jsx|mjs|java|kt)$/i;
