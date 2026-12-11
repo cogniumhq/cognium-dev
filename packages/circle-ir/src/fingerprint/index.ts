@@ -105,23 +105,61 @@ function patternNames(node: Node | null): string[] {
   return out;
 }
 
-function collectFileNames(root: Node, language: 'java' | 'typescript'): FileNames {
+/** A function with a body, with the locals it declares (a nested function has its own). */
+interface Frame {
+  node: Node;
+  parent: Frame | null;
+  parts: FunctionParts;
+  locals: Set<string>;
+}
+
+const BINDING_FUNCTIONS = new Set(['arrow_function', 'function_expression', 'function']);
+const METHOD_LIKE = new Set([
+  'method_declaration', 'constructor_declaration', 'function_declaration', 'generator_function_declaration',
+  'method_definition', 'method_signature', 'abstract_method_signature',
+]);
+/** The only node kinds the scan reads; any other node is stepped over without being materialised. */
+const INTEREST = new Set([
+  ...TYPE_DECLS, ...METHOD_LIKE, ...NESTED_FUNCTIONS,
+  'variable_declarator', 'field_declaration', 'public_field_definition', 'property_signature',
+  'field_definition', 'pair', 'enum_constant', 'import_statement',
+  'enhanced_for_statement', 'for_in_statement', 'catch_formal_parameter', 'catch_clause', 'resource',
+]);
+
+/**
+ * One pass over the tree with a cursor: the names the file declares, and one
+ * frame per function with a body (in source order, a parent before the
+ * functions nested in it) holding that function's own locals.
+ */
+function scan(tree: Tree, language: 'java' | 'typescript', kinds: Set<string>): { names: FileNames; frames: Frame[] } {
   const names: FileNames = { functions: new Set(), methods: new Set(), types: new Set(), members: new Set(), imports: new Map() };
-  walk(root, n => {
+  const frames: Frame[] = [];
+  const open: { depth: number; frame: Frame }[] = [];
+  const addLocals = (xs: string[]): void => {
+    if (open.length === 0) return;
+    const locals = open[open.length - 1].frame.locals;
+    for (const x of xs) locals.add(x);
+  };
+  const visit = (n: Node, depth: number): void => {
     const t = n.type;
     if (TYPE_DECLS.has(t)) {
       const nm = n.childForFieldName('name');
       if (nm) names.types.add(nm.text);
-    } else if (t === 'method_declaration' || t === 'constructor_declaration' || t === 'function_declaration' || t === 'generator_function_declaration' || t === 'method_definition' || t === 'method_signature' || t === 'abstract_method_signature') {
+    }
+    if (METHOD_LIKE.has(t)) {
       const nm = n.childForFieldName('name');
       if (nm) {
         names.functions.add(nm.text);
         if (t !== 'function_declaration' && t !== 'generator_function_declaration') names.methods.add(nm.text);
+        if (t === 'function_declaration' && open.length > 0) open[open.length - 1].frame.locals.add(nm.text);
       }
-    } else if (t === 'variable_declarator' && language === 'typescript') {
-      const v = n.childForFieldName('value');
-      const nm = n.childForFieldName('name');
-      if (v && nm && nm.type === 'identifier' && (v.type === 'arrow_function' || v.type === 'function_expression' || v.type === 'function')) names.functions.add(nm.text);
+    } else if (t === 'variable_declarator') {
+      const nameNode = n.childForFieldName('name');
+      if (language === 'typescript') {
+        const v = n.childForFieldName('value');
+        if (v && nameNode && nameNode.type === 'identifier' && BINDING_FUNCTIONS.has(v.type)) names.functions.add(nameNode.text);
+      }
+      addLocals(patternNames(nameNode));
     } else if (t === 'field_declaration') {
       for (const d of n.namedChildren) if (d.type === 'variable_declarator') {
         const nm = d.childForFieldName('name');
@@ -153,9 +191,39 @@ function collectFileNames(root: Node, language: 'java' | 'typescript'): FileName
           if (id) names.imports.set(id.text, relative ? 'local' : `lib:${mod}.default`);
         }
       });
+    } else if (t === 'enhanced_for_statement') {
+      const nm = n.childForFieldName('name');
+      if (nm) addLocals([nm.text]);
+    } else if (t === 'for_in_statement') {
+      addLocals(patternNames(n.childForFieldName('left')));
+    } else if (t === 'catch_formal_parameter' || t === 'resource') {
+      const nm = n.childForFieldName('name');
+      if (nm) addLocals([nm.text]);
+    } else if (t === 'catch_clause') {
+      addLocals(patternNames(n.childForFieldName('parameter')));
     }
-  });
-  return names;
+    if (kinds.has(t) && n.childForFieldName('body')) {
+      const parts = functionParts(n, language);
+      const frame: Frame = { node: n, parent: open.length > 0 ? open[open.length - 1].frame : null, parts, locals: new Set(parts.params) };
+      frames.push(frame);
+      open.push({ depth, frame });
+    }
+  };
+  const cur = tree.walk();
+  let depth = 0;
+  for (;;) {
+    if (cur.nodeIsNamed && INTEREST.has(cur.nodeType)) visit(cur.currentNode, depth);
+    if (cur.gotoFirstChild()) { depth++; continue; }
+    for (;;) {
+      if (cur.gotoNextSibling()) {
+        while (open.length > 0 && open[open.length - 1].depth >= depth) open.pop();
+        break;
+      }
+      if (!cur.gotoParent()) { cur.delete(); return { names, frames }; }
+      depth--;
+      while (open.length > 0 && open[open.length - 1].depth > depth) open.pop();
+    }
+  }
 }
 
 interface FunctionParts {
@@ -200,70 +268,68 @@ function functionParts(fn: Node, language: 'java' | 'typescript'): FunctionParts
   return { name, params, paramTypes, returnType: ret, body: fn.childForFieldName('body') };
 }
 
-function collectLocals(body: Node, params: string[]): Set<string> {
-  const locals = new Set(params);
-  const stack: Node[] = [body];
-  while (stack.length > 0) {
-    const n = stack.pop()!;
-    if (n !== body && NESTED_FUNCTIONS.has(n.type)) {
-      const nm = n.type === 'function_declaration' ? n.childForFieldName('name') : null;
-      if (nm) locals.add(nm.text);
-      continue;
-    }
-    const t = n.type;
-    if (t === 'variable_declarator') for (const x of patternNames(n.childForFieldName('name'))) locals.add(x);
-    else if (t === 'enhanced_for_statement') { const nm = n.childForFieldName('name'); if (nm) locals.add(nm.text); }
-    else if (t === 'for_in_statement') for (const x of patternNames(n.childForFieldName('left'))) locals.add(x);
-    else if (t === 'catch_formal_parameter') { const nm = n.childForFieldName('name'); if (nm) locals.add(nm.text); }
-    else if (t === 'catch_clause') for (const x of patternNames(n.childForFieldName('parameter'))) locals.add(x);
-    else if (t === 'resource') { const nm = n.childForFieldName('name'); if (nm) locals.add(nm.text); }
-    for (const c of n.namedChildren) stack.push(c);
-  }
-  return locals;
-}
-
 class FileFingerprinter {
   private readonly memo = new Map<number, { pdg: Pdg; exact: string; wl: WlFeatures[] }>();
+  private readonly frameOf = new Map<number, Frame>();
 
-  constructor(private readonly language: 'java' | 'typescript', private readonly names: FileNames) {}
+  constructor(private readonly language: 'java' | 'typescript', private readonly names: FileNames, frames: Frame[]) {
+    for (const f of frames) this.frameOf.set(f.node.id, f);
+  }
 
-  graph(fn: Node, captured: Set<string>): { pdg: Pdg; exact: string; wl: WlFeatures[] } {
-    const hit = this.memo.get(fn.id);
+  graph(frame: Frame): { pdg: Pdg; exact: string; wl: WlFeatures[] } {
+    const hit = this.memo.get(frame.node.id);
     if (hit) return hit;
-    const parts = functionParts(fn, this.language);
-    const locals = parts.body ? collectLocals(parts.body, parts.params) : new Set(parts.params);
-    const inner = new Set([...captured].filter(c => !locals.has(c)));
+    const { parts, locals } = frame;
+    const captured = new Set<string>();
+    for (let p = frame.parent; p !== null; p = p.parent) for (const x of p.locals) if (!locals.has(x)) captured.add(x);
     const scope: LabelScope = {
       language: this.language,
       names: this.names,
       selfName: parts.name,
       locals,
-      captured: inner,
-      closure: (node, cap) => this.graph(node, cap).exact,
+      captured,
+      closure: node => {
+        const f = this.frameOf.get(node.id);
+        return f ? this.graph(f).exact : '?';
+      },
     };
     const builder = new PdgBuilder(scope, erasedSignature(parts.paramTypes, parts.returnType), parts.params);
-    const pdg = parts.body ? builder.build(parts.body) : builder.build(fn);
+    const pdg = parts.body ? builder.build(parts.body) : builder.build(frame.node);
     const { exact, wl } = fingerprintGraph(pdg, 3);
     const out = { pdg, exact, wl };
-    this.memo.set(fn.id, out);
+    this.memo.set(frame.node.id, out);
     return out;
   }
 }
 
-function matchDecl(decls: StableDecl[], fn: Node): StableDecl | null {
-  const start = fn.startPosition.row + 1;
-  const end = fn.endPosition.row + 1;
-  let best: StableDecl | null = null;
+/** Declarations by end position, so a function finds its `ids@0.1` entry without a scan of the file. */
+function indexDecls(decls: StableDecl[]): Map<string, StableDecl[]> {
+  const byEnd = new Map<string, StableDecl[]>();
   for (const d of decls) {
     if (d.kind !== 'function' && d.kind !== 'method') continue;
-    if (d.start_line > start || d.end_line !== end) continue;
-    if (d.end_column !== fn.endPosition.column) continue;
+    const key = `${d.end_line}:${d.end_column}`;
+    const list = byEnd.get(key);
+    if (list) list.push(d); else byEnd.set(key, [d]);
+  }
+  return byEnd;
+}
+
+function matchDecl(byEnd: Map<string, StableDecl[]>, fn: Node): StableDecl | null {
+  const list = byEnd.get(`${fn.endPosition.row + 1}:${fn.endPosition.column}`);
+  if (!list) return null;
+  const start = fn.startPosition.row + 1;
+  let best: StableDecl | null = null;
+  for (const d of list) {
+    if (d.start_line > start) continue;
     if (best === null || d.start_line > best.start_line || (d.start_line === best.start_line && d.start_column > best.start_column)) best = d;
   }
   return best;
 }
 
-/** Fingerprint every function of an already-parsed tree. */
+/**
+ * Fingerprint every function of an already-parsed tree. Reuse the tree an
+ * analysis already holds: nothing here parses.
+ */
 export function fingerprintTree(
   tree: Tree,
   filePath: string,
@@ -271,32 +337,18 @@ export function fingerprintTree(
   options: FingerprintOptions & { ids?: StableIdFile } = {},
 ): FingerprintFile & { graphs?: Pdg[] } {
   const rules = language === 'java' ? 'java' : 'typescript';
-  const root = tree.rootNode;
-  const names = collectFileNames(root, rules);
-  const fp = new FileFingerprinter(rules, names);
-  const kinds = rules === 'java' ? JAVA_FUNCTIONS : TS_FUNCTIONS;
-  const decls = options.ids?.decls ?? [];
+  const { names, frames } = scan(tree, rules, rules === 'java' ? JAVA_FUNCTIONS : TS_FUNCTIONS);
+  const fp = new FileFingerprinter(rules, names, frames);
+  const byEnd = indexDecls(options.ids?.decls ?? []);
   const functions: FunctionFingerprint[] = [];
   const graphs: Pdg[] = [];
-  const fnNodes: { node: Node; captured: Set<string> }[] = [];
-  // Outer locals seen by nested functions: computed top-down.
-  const visit = (n: Node, captured: Set<string>): void => {
-    let cap = captured;
-    if (kinds.has(n.type) && n.childForFieldName('body')) {
-      fnNodes.push({ node: n, captured });
-      const parts = functionParts(n, rules);
-      cap = new Set([...captured, ...(parts.body ? collectLocals(parts.body, parts.params) : parts.params)]);
-    }
-    for (const c of n.namedChildren) visit(c, cap);
-  };
-  visit(root, new Set());
-  for (const { node, captured } of fnNodes) {
-    const { pdg, exact, wl } = fp.graph(node, captured);
-    const parts = functionParts(node, rules);
-    const decl = matchDecl(decls, node);
+  for (const frame of frames) {
+    const { pdg, exact, wl } = fp.graph(frame);
+    const node = frame.node;
+    const decl = matchDecl(byEnd, node);
     functions.push({
       scheme: FINGERPRINT_SCHEME,
-      name: parts.name,
+      name: frame.parts.name,
       kind: node.type,
       start_line: node.startPosition.row + 1,
       end_line: node.endPosition.row + 1,
@@ -314,7 +366,7 @@ export function fingerprintTree(
     file: filePath,
     language,
     functions,
-    partial: root.hasError,
+    partial: tree.rootNode.hasError,
     ...(options.keepGraph ? { graphs } : {}),
   };
 }

@@ -7,9 +7,10 @@
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
-import { initParser } from '../../src/core/parser.js';
+import { initParser, parse, disposeTree } from '../../src/core/parser.js';
 import {
   deriveFunctionFingerprints,
+  fingerprintTree,
   fingerprintSupport,
   wlSimilarity,
   eraseType,
@@ -313,5 +314,46 @@ describe('similarity and shapes', () => {
     const r = await deriveFunctionFingerprints('function f(a: number) { return a; }', 'a.ts', 'typescript', { keepGraph: true });
     expect(r.graphs).toHaveLength(1);
     expect(r.graphs![0].nodes[0].label).toBe('fn(1:num->any)');
+  });
+});
+
+describe('large bodies and a shared tree', () => {
+  const many = (prefix: string, n: number): string => {
+    const decls = Array.from({ length: n }, (_x, i) => `let ${prefix}${i} = ${i % 7} + p;`).join('\n');
+    const uses = Array.from({ length: n }, (_x, i) => `${prefix}${i}`).join(' + ');
+    return `function f(p: number) {\n${decls}\nif (p > 3) { ${prefix}0 = ${prefix}${n - 1} * 2; }\nreturn ${uses};\n}`;
+  };
+
+  it('a body with more than 64 definitions terminates and still holds under renaming', async () => {
+    const a = await one(many('a', 70), 'typescript', 'f');
+    const b = await one(many('zz', 70), 'typescript', 'f');
+    expect(a.nodes).toBeGreaterThan(70);
+    expect(b.fp_exact).toBe(a.fp_exact);
+    expect(wl(b)).toEqual(wl(a));
+  });
+
+  it('a body with more than 64 definitions changes when one constant changes', async () => {
+    const a = await one(many('a', 70), 'typescript', 'f');
+    const b = await one(many('a', 70).replace('let a3 = 3 + p', 'let a3 = 4 + p'), 'typescript', 'f');
+    expect(b.fp_exact).not.toBe(a.fp_exact);
+  });
+
+  it('fingerprintTree on a tree the caller already holds gives the same result as parsing again', async () => {
+    const code = 'class A { int f(int x) { int s = 0; for (int i = 0; i < x; i++) { s += i; } return s; } int g() { return f(2); } }';
+    const viaParse = await deriveFunctionFingerprints(code, 'src/A.java', 'java', { stableIds: false });
+    const tree = await parse(code, 'java');
+    try {
+      const shared = fingerprintTree(tree, 'src/A.java', 'java');
+      expect(shared.functions.map(f => [f.name, f.fp_exact, f.fp_wl.map(w => w.digest)]))
+        .toEqual(viaParse.functions.map(f => [f.name, f.fp_exact, f.fp_wl.map(w => w.digest)]));
+    } finally {
+      disposeTree(tree);
+    }
+  });
+
+  it('keeps each function on its own locals when functions nest', async () => {
+    const a = await fns('function outer(a: number) { const k = a + 1; return [1].map(x => x + k); }', 'typescript');
+    const b = await fns('function outer(q: number) { const z = q + 1; return [1].map(y => y + z); }', 'typescript');
+    expect(a.map(f => f.fp_exact)).toEqual(b.map(f => f.fp_exact));
   });
 });

@@ -1,9 +1,15 @@
 /**
  * Hashes over a labelled PDG: an exact, order-free hash and
  * Weisfeiler-Lehman feature bags for similarity.
+ *
+ * Colours are 64-bit values held as two 32-bit lanes and refined with
+ * integer mixing: a node's new colour is a function of its own colour and the
+ * sum (so independent of order) of its neighbours' mixed colours. Only the
+ * final fingerprints use a cryptographic digest (BLAKE3, 128 bits). Nothing
+ * here reads a string more than once per node label or edge label.
  */
 
-import { digest128 } from '../stable-ids/hash.js';
+import { blake3, base32 } from '../stable-ids/hash.js';
 import type { Pdg } from './graph.js';
 
 export const FINGERPRINT_SCHEME = 'fp@0' as const;
@@ -14,84 +20,191 @@ export interface WlFeatures {
   depth: number;
   /** Digest of the sorted feature bag; equal bags give equal digests. */
   digest: string;
-  /** `[colour, count]`, sorted by colour. */
-  features: [string, number][];
+  /** `[colour, count]`, sorted by colour; a colour is a 53-bit integer. */
+  features: [number, number][];
 }
 
-/**
- * A fast 64-bit string hash for intermediate colours (two independent 32-bit
- * FNV-1a style streams), printed as 16 hex characters. Only the final
- * fingerprints use the 128-bit BLAKE3 digest.
- */
-function colourHash(parts: readonly string[]): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193 ^ 0x5bd1e995;
-  for (const p of parts) {
-    for (let i = 0; i < p.length; i++) {
-      const c = p.charCodeAt(i);
-      h1 = Math.imul(h1 ^ c, 0x01000193);
-      h2 = Math.imul(h2 ^ c, 0x5bd1e995);
-      h2 ^= h2 >>> 15;
+function fmix(h: number): number {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  h ^= h >>> 16;
+  return h | 0;
+}
+
+function rotl(x: number, r: number): number {
+  return (x << r) | (x >>> (32 - r));
+}
+
+/** A string to two 32-bit lanes (FNV-1a and a multiplicative stream, then mixed). */
+function stringLanes(s: string, seed: number, out: Int32Array, at: number): void {
+  let h1 = (0x811c9dc5 ^ seed) | 0;
+  let h2 = (0x5bd1e995 + seed) | 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x5bd1e995);
+    h2 ^= h2 >>> 15;
+  }
+  out[at] = fmix(h1 ^ rotl(h2, 11) ^ s.length);
+  out[at + 1] = fmix(h2 + Math.imul(h1, 0x9e3779b1));
+}
+
+/** 53 bits of a colour as a number: sortable, usable as a map key. */
+function key(c1: number, c2: number): number {
+  return (c1 >>> 0) * 2097152 + (c2 >>> 11);
+}
+
+const lane = new Int32Array(2);
+
+interface Refiner {
+  c1: Int32Array;
+  c2: Int32Array;
+  step(): void;
+}
+
+function makeRefiner(pdg: Pdg): Refiner {
+  const n = pdg.nodes.length;
+  let c1 = new Int32Array(n);
+  let c2 = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    stringLanes(pdg.nodes[i].label, 1, lane, 0);
+    c1[i] = lane[0];
+    c2[i] = lane[1];
+  }
+  // One hash per distinct edge label, one per direction.
+  const labelLanes = new Map<string, [number, number, number, number]>();
+  const m = pdg.edges.length;
+  const efrom = new Int32Array(m);
+  const eto = new Int32Array(m);
+  const out1 = new Int32Array(m);
+  const out2 = new Int32Array(m);
+  const in1 = new Int32Array(m);
+  const in2 = new Int32Array(m);
+  for (let i = 0; i < m; i++) {
+    const e = pdg.edges[i];
+    let l = labelLanes.get(e.label);
+    if (!l) {
+      stringLanes(e.label, 2, lane, 0);
+      const a = lane[0];
+      const b = lane[1];
+      l = [fmix(a ^ 0x1234567), fmix(b ^ 0x2345678), fmix(a ^ 0x3456789), fmix(b ^ 0x456789a)];
+      labelLanes.set(e.label, l);
     }
-    h1 = Math.imul(h1 ^ 0, 0x01000193);
-    h2 = Math.imul(h2 ^ 0xff, 0x5bd1e995);
+    efrom[i] = e.from;
+    eto[i] = e.to;
+    out1[i] = l[0]; out2[i] = l[1]; in1[i] = l[2]; in2[i] = l[3];
   }
-  h1 ^= h1 >>> 16; h1 = Math.imul(h1, 0x85ebca6b); h1 ^= h1 >>> 13;
-  h2 ^= h2 >>> 16; h2 = Math.imul(h2, 0xc2b2ae35); h2 ^= h2 >>> 13;
-  return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+  let n1 = new Int32Array(n);
+  let n2 = new Int32Array(n);
+  const acc1 = new Int32Array(n);
+  const acc2 = new Int32Array(n);
+  return {
+    get c1() { return c1; },
+    get c2() { return c2; },
+    step(): void {
+      acc1.fill(0);
+      acc2.fill(0);
+      for (let i = 0; i < m; i++) {
+        const f = efrom[i];
+        const t = eto[i];
+        // `f` sees `t` through an outgoing edge; `t` sees `f` through an incoming one.
+        acc1[f] = (acc1[f] + fmix(Math.imul(c1[t] ^ out1[i], 0x9e3779b1) + c2[t])) | 0;
+        acc2[f] = (acc2[f] + fmix(Math.imul(c2[t] ^ out2[i], 0x85ebca77) + c1[t])) | 0;
+        acc1[t] = (acc1[t] + fmix(Math.imul(c1[f] ^ in1[i], 0x9e3779b1) + c2[f])) | 0;
+        acc2[t] = (acc2[t] + fmix(Math.imul(c2[f] ^ in2[i], 0x85ebca77) + c1[f])) | 0;
+      }
+      for (let i = 0; i < n; i++) {
+        n1[i] = fmix(Math.imul(c1[i], 0x27d4eb2f) ^ acc1[i] ^ rotl(acc2[i], 13));
+        n2[i] = fmix((Math.imul(c2[i], 0xc2b2ae35) + acc2[i]) ^ rotl(acc1[i], 7));
+      }
+      [c1, n1] = [n1, c1];
+      [c2, n2] = [n2, c2];
+    },
+  };
 }
 
-function refine(pdg: Pdg, colours: string[]): string[] {
-  const neigh: string[][] = colours.map(() => []);
-  for (const e of pdg.edges) {
-    neigh[e.from].push(`o${e.label}>${colours[e.to]}`);
-    neigh[e.to].push(`i${e.label}<${colours[e.from]}`);
+function distinct(c1: Int32Array, c2: Int32Array): number {
+  const s = new Set<number>();
+  for (let i = 0; i < c1.length; i++) s.add(key(c1[i], c2[i]));
+  return s.size;
+}
+
+const PREFIX = new TextEncoder().encode(FINGERPRINT_SCHEME);
+
+/** BLAKE3 of a tag and a list of 53-bit keys (little-endian, eight bytes each), 128 bits, base32. */
+function digestKeys(tag: string, keys: Float64Array, counts?: ArrayLike<number>): string {
+  const t = new TextEncoder().encode(tag);
+  const width = counts ? 12 : 8;
+  const buf = new Uint8Array(PREFIX.length + t.length + 2 + keys.length * width);
+  buf.set(PREFIX, 0);
+  buf.set(t, PREFIX.length);
+  const view = new DataView(buf.buffer);
+  let o = PREFIX.length + t.length + 2;
+  for (let i = 0; i < keys.length; i++) {
+    view.setFloat64(o, keys[i], true);
+    o += 8;
+    if (counts) { view.setUint32(o, counts[i], true); o += 4; }
   }
-  return colours.map((c, i) => colourHash(['w', c, ...neigh[i].sort()]));
-}
-
-function initial(pdg: Pdg): string[] {
-  return pdg.nodes.map(n => colourHash(['n', n.label]));
-}
-
-function distinct(c: string[]): number {
-  return new Set(c).size;
+  return base32(blake3(buf).subarray(0, 16));
 }
 
 /**
  * Both fingerprints from one colour refinement. `fp_exact`: refine until the
- * partition stops splitting, then hash the sorted colours and sorted coloured
- * edges; source order never enters, so reordering independent statements
- * keeps it. (Colour refinement cannot tell apart every pair of
+ * partition stops splitting, then digest the sorted colours and the sorted
+ * coloured edges; source order never enters, so reordering independent
+ * statements keeps it. (Colour refinement cannot tell apart every pair of
  * non-isomorphic graphs; such pairs collide.) `fp_wl`: the bag of colours of
  * iterations 0..d for d = 1..maxDepth.
  */
 export function fingerprintGraph(pdg: Pdg, maxDepth = 3): { exact: string; wl: WlFeatures[] } {
+  const r = makeRefiner(pdg);
   const wl: WlFeatures[] = [];
-  const bag = new Map<string, number>();
-  let colours = initial(pdg);
-  for (const c of colours) bag.set(c, (bag.get(c) ?? 0) + 1);
-  let classes = distinct(colours);
-  let stable: string[] | null = null;
+  const bag = new Map<number, number>();
+  const addBag = (): void => {
+    for (let i = 0; i < r.c1.length; i++) {
+      const k = key(r.c1[i], r.c2[i]);
+      bag.set(k, (bag.get(k) ?? 0) + 1);
+    }
+  };
+  addBag();
+  let classes = distinct(r.c1, r.c2);
+  let stable: { c1: Int32Array; c2: Int32Array } | null = null;
   const limit = Math.max(maxDepth, pdg.nodes.length);
   for (let d = 1; d <= limit && (stable === null || d <= maxDepth); d++) {
-    const next = refine(pdg, colours);
+    r.step();
     if (stable === null) {
-      const k = distinct(next);
-      if (k === classes) stable = next;
+      const k = distinct(r.c1, r.c2);
+      if (k === classes) stable = { c1: r.c1.slice(), c2: r.c2.slice() };
       classes = k;
     }
-    colours = next;
     if (d <= maxDepth) {
-      for (const c of colours) bag.set(c, (bag.get(c) ?? 0) + 1);
-      const features = [...bag.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-      wl.push({ depth: d, digest: digest128([FINGERPRINT_SCHEME, `wl${d}`, ...features.map(([c, k]) => `${c}*${k}`)]), features });
+      addBag();
+      const keys = Float64Array.from(bag.keys()).sort();
+      const counts = Array.from(keys, k => bag.get(k)!);
+      const features: [number, number][] = Array.from(keys, (k, i) => [k, counts[i]]);
+      wl.push({ depth: d, digest: digestKeys(`wl${d}`, keys, counts), features });
     }
   }
-  const final = stable ?? colours;
-  const edges = pdg.edges.map(e => `${final[e.from]}>${e.label}>${final[e.to]}`).sort();
-  const exact = digest128([FINGERPRINT_SCHEME, 'exact', ...[...final].sort(), '|', ...edges]);
-  return { exact, wl };
+  const fin = stable ?? { c1: r.c1, c2: r.c2 };
+  const nodeKeys = new Float64Array(fin.c1.length);
+  for (let i = 0; i < nodeKeys.length; i++) nodeKeys[i] = key(fin.c1[i], fin.c2[i]);
+  nodeKeys.sort();
+  const edgeKeys = new Float64Array(pdg.edges.length);
+  for (let i = 0; i < edgeKeys.length; i++) {
+    const e = pdg.edges[i];
+    stringLanes(e.label, 3, lane, 0);
+    const a = fmix(fin.c1[e.from] + Math.imul(lane[0], 0x9e3779b1) + rotl(fin.c1[e.to], 9));
+    const b = fmix(fin.c2[e.from] ^ Math.imul(lane[1], 0x85ebca77) ^ rotl(fin.c2[e.to], 21));
+    edgeKeys[i] = key(a, b);
+  }
+  edgeKeys.sort();
+  const both = new Float64Array(nodeKeys.length + 1 + edgeKeys.length);
+  both.set(nodeKeys, 0);
+  both[nodeKeys.length] = -1;
+  both.set(edgeKeys, nodeKeys.length + 1);
+  return { exact: digestKeys('exact', both), wl };
 }
 
 /** Weighted Jaccard similarity of two feature bags (1 = same bag, 0 = nothing shared). */

@@ -321,52 +321,77 @@ export class PdgBuilder {
     return [{ from: head, label: 'F' }, ...ctx.breaks];
   }
 
-  /** Reaching definitions over the statement CFG, one edge per (def, use slot). */
+  /**
+   * Reaching definitions over the statement CFG, one edge per (def, use slot).
+   * A definition is a (node, variable) pair; the sets are bitsets over those
+   * pairs and the transfer function is `gen | (in & ~kill)`.
+   */
   private dataEdges(): PdgEdge[] {
     const n = this.nodes.length;
     const succ: number[][] = Array.from({ length: n }, () => []);
     const pred: number[][] = Array.from({ length: n }, () => []);
     for (const e of this.cfg) { succ[e.from].push(e.to); pred[e.to].push(e.from); }
-    // A definition is (node, variable); represent as "node|var".
-    const inSets: Set<string>[] = Array.from({ length: n }, () => new Set());
-    const outSets: Set<string>[] = Array.from({ length: n }, () => new Set());
-    const work: number[] = [];
-    for (let i = 0; i < n; i++) work.push(i);
-    const queued = new Array<boolean>(n).fill(true);
-    while (work.length > 0) {
-      const v = work.shift()!;
-      queued[v] = false;
-      const inn = new Set<string>();
-      for (const p of pred[v]) for (const d of outSets[p]) inn.add(d);
-      inSets[v] = inn;
-      const out = new Set<string>();
-      const defs = this.nodes[v].defs;
-      for (const d of inn) {
-        const variable = d.slice(d.indexOf('|') + 1);
-        if (!defs.has(variable)) out.add(d);
-      }
-      for (const variable of defs) out.add(`${v}|${variable}`);
-      if (out.size !== outSets[v].size || [...out].some(d => !outSets[v].has(d))) {
-        outSets[v] = out;
-        for (const s of succ[v]) if (!queued[s]) { queued[s] = true; work.push(s); }
+    // Number the definitions; group them by variable.
+    const defNode: number[] = [];
+    const defsOfVar = new Map<string, number[]>();
+    const nodeDefs: number[][] = Array.from({ length: n }, () => []);
+    for (let v = 0; v < n; v++) {
+      for (const variable of this.nodes[v].defs) {
+        const id = defNode.length;
+        defNode.push(v);
+        nodeDefs[v].push(id);
+        const list = defsOfVar.get(variable);
+        if (list) list.push(id); else defsOfVar.set(variable, [id]);
       }
     }
-    const edges = new Map<string, PdgEdge>();
+    const D = defNode.length;
+    if (D === 0) return [];
+    const W = (D + 31) >>> 5;
+    const kill: Uint32Array[] = new Array(n);
+    const gen: Uint32Array[] = new Array(n);
     for (let v = 0; v < n; v++) {
-      const node = this.nodes[v];
-      for (const variable of node.uses) {
-        const useSlot = node.slots.indexOf(variable);
-        for (const d of inSets[v]) {
-          const bar = d.indexOf('|');
-          if (d.slice(bar + 1) !== variable) continue;
-          const from = Number(d.slice(0, bar));
-          const defSlot = from === 0 ? `p${this.params.indexOf(variable)}` : `v${this.nodes[from].slots.indexOf(variable)}`;
-          const e = { from, to: v, label: `d:${defSlot}>v${useSlot}` };
-          edges.set(`${e.from}>${e.to}>${e.label}`, e);
+      const k = new Uint32Array(W);
+      const g = new Uint32Array(W);
+      for (const variable of this.nodes[v].defs) for (const d of defsOfVar.get(variable)!) k[d >>> 5] |= 1 << (d & 31);
+      for (const d of nodeDefs[v]) g[d >>> 5] |= 1 << (d & 31);
+      kill[v] = k;
+      gen[v] = g;
+    }
+    const inSets: Uint32Array[] = Array.from({ length: n }, () => new Uint32Array(W));
+    const outSets: Uint32Array[] = Array.from({ length: n }, () => new Uint32Array(W));
+    for (let v = 0; v < n; v++) outSets[v].set(gen[v]);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (let v = 0; v < n; v++) {
+        const inn = inSets[v];
+        inn.fill(0);
+        for (const p of pred[v]) { const o = outSets[p]; for (let w = 0; w < W; w++) inn[w] |= o[w]; }
+        const out = outSets[v];
+        const k = kill[v];
+        const g = gen[v];
+        for (let w = 0; w < W; w++) {
+          const x = (g[w] | (inn[w] & ~k[w])) >>> 0;
+          if (x !== out[w]) { out[w] = x; changed = true; }
         }
       }
     }
-    return [...edges.values()];
+    const edges: PdgEdge[] = [];
+    for (let v = 0; v < n; v++) {
+      const node = this.nodes[v];
+      const inn = inSets[v];
+      for (const variable of node.uses) {
+        const list = defsOfVar.get(variable);
+        if (!list) continue;
+        const useSlot = node.slots.indexOf(variable);
+        for (const d of list) {
+          if ((inn[d >>> 5] & (1 << (d & 31))) === 0) continue;
+          const from = defNode[d];
+          const defSlot = from === 0 ? `p${this.params.indexOf(variable)}` : `v${this.nodes[from].slots.indexOf(variable)}`;
+          edges.push({ from, to: v, label: `d:${defSlot}>v${useSlot}` });
+        }
+      }
+    }
+    return edges;
   }
 
   /** Control dependences from the post-dominator tree (Ferrante, Ottenstein and Warren). */
