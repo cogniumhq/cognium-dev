@@ -451,6 +451,25 @@ export type {
   MoveDetection,
 } from './stable-ids/index.js';
 
+// Function fingerprints (fp@0, experimental and opt-in): a name-free labelled
+// program dependence graph per function, an order-free exact hash and
+// Weisfeiler-Lehman feature bags for similarity. Java, TypeScript and
+// JavaScript; analyze() does not call it.
+export {
+  FINGERPRINT_SCHEME,
+  deriveFunctionFingerprints,
+  fingerprintTree,
+  fingerprintSupport,
+  wlSimilarity,
+} from './fingerprint/index.js';
+export type {
+  FingerprintScheme,
+  FingerprintFile,
+  FingerprintOptions,
+  FunctionFingerprint,
+  WlFeatures,
+} from './fingerprint/index.js';
+
 // `facts@1`: the fact relations as columns in
 // canonical order (sets, no nulls) keyed by `ids@0.1`, and their Arrow IPC wire form.
 // Opt-in through `buildJavaGraph(files, { emitFacts: 'arrow' })`; needs the
