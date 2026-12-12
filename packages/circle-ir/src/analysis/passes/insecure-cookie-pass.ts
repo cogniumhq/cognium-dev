@@ -407,5 +407,30 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
         missing_http_only: det.missingHttpOnly,
       },
     });
+
+    // RealVuln Phase 1: a missing HttpOnly flag is its own weakness,
+    // CWE-1004 (the message above already names it). Emit it as a sibling
+    // finding with its own rule id so CWE-614 consumers are unchanged.
+    if (det.missingHttpOnly) {
+      ctx.addFinding({
+        id: `${this.name}-httponly-${file}-${det.line}`,
+        pass: this.name,
+        category: this.category,
+        rule_id: `${this.name}-httponly`,
+        cwe: 'CWE-1004',
+        severity: 'medium',
+        level: 'warning',
+        message: 'Cookie set without the HttpOnly flag: readable by client-side JavaScript (CWE-1004).',
+        file,
+        line: det.line,
+        fix,
+        evidence: {
+          receiver: det.receiver,
+          options_present: det.optionsPresent,
+          missing_secure: det.missingSecure,
+          missing_http_only: det.missingHttpOnly,
+        },
+      });
+    }
   }
 }
