@@ -1,0 +1,129 @@
+name: Conformis packs
+
+# Dogfood (conformis#85): run Conformis conformance packs against this repository on the
+# merge path — code-security/ts today — with the witness attached for the ledger.
+#
+# This is NOT the conformis.yml aggregator (which watches this repo's own checks) and not
+# #68-style in-repo gates: it checks out Conformis itself at the pinned SHA below and runs
+# its packs with this PR's tree as the subject.
+#
+# POLICY (env.policy): `warn` reports deviations as a notice and passes; `fail` fails the
+# check. It lands on `warn` so the first red is a conversation, not a blocked merge; flip to
+# `fail` when the team agrees the signal is worth gating on. Either way the witness and the
+# proofgraph upload, so the run is always reviewable.
+#
+# PIN (env.conformis_sha): the Conformis commit the packs come from. Bump by moving the SHA
+# and watching one run go green; never float it — a floating pin would let a Conformis-side
+# change paint this repo red with no line in this repo to blame.
+#
+# CREDENTIAL (secrets.CONFORMIS_READ_TOKEN): Conformis is private and this repo is public, so
+# the default GITHUB_TOKEN cannot check it out ("repository not found"). An owner must store
+# a read-only token (fine-grained PAT, contents: read on cogniumhq/conformis) under that name;
+# the job fails fast with that instruction when it is missing. Fork PRs get no secrets, so the
+# job skips itself there instead of going red (the `if:` on the job).
+#
+# COST (measured 2026-12-06, ubuntu-latest): npm ci with cache ~1 min cold, seconds warm;
+# the pack run itself ~25 s. No Docker, no browser, no network past the checkouts: the
+# code-security/ts pack reads the tree statically. Heavier packs (a rendered subject) stay
+# off this path until one exists to point them at.
+#
+# COVERAGE HONESTY: six code-security/ts rows are held on reader guards and abstain (their
+# §7 readmissions are conformis#1205); the gate strengthens as they readmit, with no change
+# here. A green run today means "nothing counted deviated", not "nothing to find".
+#
+# a11y/html is deliberately not in PACKS: it needs a served subject and this repository has
+# none (docs/ is markdown). tech/mcp is the next candidate (packages/mcp-server exists).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformis-packs-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  policy: warn
+  conformis_sha: 4c6305bad344894694a65534a7cefa3ed0d3bc78
+  node_version: '22'
+
+jobs:
+  packs:
+    name: Conformis packs
+    # Fork PRs carry no secrets, so the Conformis checkout below cannot authenticate there —
+    # skip the job rather than fail it.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Require the Conformis read credential
+        run: |
+          if [ -z "${{ secrets.CONFORMIS_READ_TOKEN }}" ]; then
+            echo "::error::CONFORMIS_READ_TOKEN is not set. An owner must store a read-only token (fine-grained PAT, contents: read on cogniumhq/conformis) as a repository secret; see the workflow header."
+            exit 1
+          fi
+
+      - name: Check out Conformis at the pinned SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cogniumhq/conformis
+          ref: ${{ env.conformis_sha }}
+          path: conformis
+          fetch-depth: 1
+          token: ${{ secrets.CONFORMIS_READ_TOKEN }}
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.node_version }}
+          cache: npm
+          cache-dependency-path: conformis/package-lock.json
+
+      - name: Install Conformis dependencies
+        working-directory: conformis
+        run: npm ci --no-audit --no-fund
+
+      - name: Build the kernel bundle the pack CLI loads
+        working-directory: conformis
+        run: npm run build -w kernel
+
+      - name: Run code-security/ts against this tree
+        id: run
+        run: |
+          set -euo pipefail
+          node --conditions=source --import tsx conformis/cli/pack/src/cli.ts run \
+            --repo . --commit "${{ github.event.pull_request.head.sha }}" \
+            --packs code-security/ts \
+            --out conformis-witness.json --graph conformis-proofgraph.json
+
+      - name: Gate on deviations and errors
+        if: always()
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            if (!fs.existsSync('./conformis-witness.json')) { console.error('::error::pack run did not complete: no conformis-witness.json'); process.exit(1); }
+            const w = require('./conformis-witness.json');
+            const dev = w.summary.reduce((n, s) => n + s.deviations, 0);
+            const err = w.summary.reduce((n, s) => n + (s.errors?.length ?? 0), 0);
+            console.log(\`deviations: \${dev}, errors: \${err}\`);
+            if (dev + err === 0) process.exit(0);
+            const msg = \`\${dev} deviation(s), \${err} error(s) — see the witness artifact\`;
+            if ('${{ env.policy }}' === 'fail') { console.error('::error::' + msg); process.exit(1); }
+            console.log('::notice::' + msg + ' (policy=warn: reported, not failed)');
+          "
+
+      - name: Upload witness and proofgraph
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformis-witness-${{ github.event.pull_request.head.sha }}
+          path: |
+            conformis-witness.json
+            conformis-proofgraph.json
+          retention-days: 30
