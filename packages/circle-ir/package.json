@@ -1,6 +1,6 @@
 {
   "name": "circle-ir",
-  "version": "4.26.2",
+  "version": "4.27.0",
   "description": "Core library of cognium, the open-source checking engine behind Cognium Autonomous Loop: deterministic taint analysis (SAST) and quality passes for 8 languages",
   "main": "dist/index.js",
   "module": "dist/index.js",
@@ -28,7 +28,8 @@
     "configs",
     "examples",
     "schemas",
-    "docs/SPEC.md"
+    "docs/SPEC.md",
+    "THIRD_PARTY_NOTICES"
   ],
   "scripts": {
     "test": "vitest run",
@@ -96,6 +97,7 @@
   "type": "module",
   "publishConfig": {
     "access": "public",
+    "provenance": true,
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {

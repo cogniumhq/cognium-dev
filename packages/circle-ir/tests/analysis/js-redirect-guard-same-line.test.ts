@@ -8,7 +8,14 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/analyzer.js';
-import { jsPositiveMembershipTest, jsReassigns, jsSameLineIfCondition, jsUrlHostOf } from '../../src/analysis/passes/sink-filter-pass.js';
+import {
+  jsAllowListStartsWithEntriesStrong,
+  jsPositiveMembershipTest,
+  jsReassigns,
+  jsSameLineIfCondition,
+  jsStringArrayLiteralEntries,
+  jsUrlHostOf,
+} from '../../src/analysis/passes/sink-filter-pass.js';
 
 const flows = (r: Awaited<ReturnType<typeof analyze>>, t: string) =>
   (r.taint.flows ?? []).filter(f => f.sink_type === t);
@@ -148,6 +155,11 @@ describe('stage 8a: a guard on the sink line, or on a host read from the value',
       'const host = new URL(nxt, "https://x").hostname;',
       'if (host.endsWith("example.com")) res.redirect(nxt);',
     ]],
+    ['variant-regression weak_prefix_allow (host-only https prefix)', [
+      'const ALLOW = ["https://app.example.com"];',
+      'if (ALLOW.some(p => nxt.startsWith(p))) res.redirect(nxt);',
+      'else res.redirect("/home");',
+    ]],
   ];
   for (const [label, body] of unsafe) {
     for (const [file, lang] of langs) {
@@ -184,6 +196,23 @@ describe('jsUrlHostOf', () => {
   it('is undefined for other reads', () => {
     expect(jsUrlHostOf('const p = new URL(u).pathname;')).toBeUndefined();
     expect(jsUrlHostOf('const h = new URL(String(u)).hostname;')).toBeUndefined();
+  });
+});
+
+describe('jsAllowListStartsWithEntriesStrong', () => {
+  it('rejects bare https host prefixes', () => {
+    expect(jsAllowListStartsWithEntriesStrong(['https://app.example.com'])).toBe(false);
+    expect(jsAllowListStartsWithEntriesStrong(['https://app.example.com/'])).toBe(true);
+  });
+});
+
+describe('jsStringArrayLiteralEntries', () => {
+  it('reads string literals from an array initializer', () => {
+    const lines = [
+      "const ALLOW = ['https://app.example.com'];",
+      'if (ALLOW.some(p => nxt.startsWith(p))) res.redirect(nxt);',
+    ];
+    expect(jsStringArrayLiteralEntries(lines, 'ALLOW', 2)).toEqual(['https://app.example.com']);
   });
 });
 
@@ -252,6 +281,26 @@ describe('jsPositiveMembershipTest', () => {
     expect(jsPositiveMembershipTest('A.includes(other)', ['nxt'])).toBe(false);
     expect(jsPositiveMembershipTest('A.includes(nxt)', ['nxt'])).toBe(true);
     expect(jsPositiveMembershipTest('A.some(p => host.startsWith(p))', ['nxt', 'host'])).toBe(true);
+  });
+  it('rejects weak https host-only allow-list prefixes when source is known', () => {
+    const weak = [
+      "const ALLOW = ['https://app.example.com'];",
+      'if (ALLOW.some(p => nxt.startsWith(p))) res.redirect(nxt);',
+    ];
+    expect(jsPositiveMembershipTest(
+      'ALLOW.some(p => nxt.startsWith(p))',
+      ['nxt'],
+      { sourceLines: weak, beforeLine: 2 },
+    )).toBe(false);
+    const strong = [
+      'const ALLOWED_PREFIXES = ["https://app.example.com/", "https://cdn.example.com/"];',
+      'if (ALLOWED_PREFIXES.some(p => nxt.startsWith(p))) res.redirect(nxt);',
+    ];
+    expect(jsPositiveMembershipTest(
+      'ALLOWED_PREFIXES.some(p => nxt.startsWith(p))',
+      ['nxt'],
+      { sourceLines: strong, beforeLine: 2 },
+    )).toBe(true);
   });
 });
 

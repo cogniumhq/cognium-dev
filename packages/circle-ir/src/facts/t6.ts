@@ -1,10 +1,10 @@
 /**
- * Graph-store T6 on `facts@2`, walked by the producer: blast radius, reach
+ * The `facts@2` walk by the producer: blast radius, reach
  * from declared entries and impacted tests, computed from the relations a
  * store loads (`decl`, `call`, `ref`, `entries`) and nothing else.
  *
- * The semantics are the consumer's rule program (`t6_facts2.dl`, the
- * graph-store plan's T6 record of 5 Nov 2026) one edge for one edge, so this
+ * The semantics are the consumer's rule program (`t6_facts2.dl`) one edge for one
+ * edge, so this
  * walk is the answer a store running that program must give, and the side
  * that is compared with circle-ir's own graph walk (`graph-facts/reach.ts`):
  *

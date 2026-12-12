@@ -1,5 +1,5 @@
 // Moved here from packages/cli/src/graph-facts.ts (cognium-dev 3dd24d82) when the
-// cognium-dev CLI source was removed (one-CLI T-OC5.3). It now serves only
+// cognium-dev CLI source was removed. It now serves only
 // bench/graph-store/t6-parity.mts; the CLI's copy lives in cogniumhq/cognium-mcp.
 /**
  * Graph facts on the command line: `deadcode`, `reach`, `entries` and
@@ -135,7 +135,7 @@ export interface EntriesCliOptions {
   output?: string;
   exportedPackages: boolean;
   /**
-   * Directory for the `facts@2` relations (graph-store plan T2/T5a) as
+   * Directory for the `facts@2` relations as
    * Arrow IPC files plus `manifest.json`, written after the graph is built.
    * Java only. The report is the same with or without it.
    */

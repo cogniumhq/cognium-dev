@@ -16,7 +16,9 @@
     "release": "bash release.sh",
     "lint": "eslint .",
     "lint:regex": "node scripts/regex-lint.mjs",
-    "test:scripts": "node --test 'scripts/*.test.mjs' 'bench/stable-ids/*.test.mjs'"
+    "test:scripts": "node --test 'scripts/*.test.mjs' 'bench/stable-ids/*.test.mjs'",
+    "notices": "node scripts/third-party-notices.mjs",
+    "notices:check": "node scripts/third-party-notices.mjs --check"
   },
   "author": {
     "name": "Cognium Labs",
@@ -35,7 +37,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "eslint-plugin-regexp": "3.3.3",
     "typescript": "6.0.3",
     "typescript-eslint": "^8.74.0"

@@ -1,5 +1,5 @@
 {
-  "$comment": "facts@1 (graph-store plan 0.1, T1). The fact relations circle-ir owes the store, as Arrow columns in canonical order keyed by ids@0.1 (stable-ids plan adopted 2026-11-01). The contract follows the 2026-11-01 reconciliation record (decisions 1-11) and the stable-ids decision 1a of the same evening (fixed-width node ids, so flow fills): 128-bit ids, sets with no nulls, the producer's metadata keys, hex digests. This file is the schema the store reads; the TypeScript mirror is src/facts/schema.ts and tests/facts/schema.test.ts locks the two together.",
+  "$comment": "facts@1. The fact relations circle-ir owes the store, as Arrow columns in canonical order keyed by ids@0.1 (stable-ids plan adopted 2026-11-01). The contract follows the 2026-11-01 reconciliation record (decisions 1-11) and the stable-ids decision 1a of the same evening (fixed-width node ids, so flow fills): 128-bit ids, sets with no nulls, the producer's metadata keys, hex digests. This file is the schema the store reads; the TypeScript mirror is src/facts/schema.ts and tests/facts/schema.test.ts locks the two together.",
   "scheme": "facts@1",
   "ids": "ids@0.1",
   "id_encoding": {

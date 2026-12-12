@@ -1,5 +1,5 @@
 /**
- * controldeck#727, controldeck#728 — `parseMavenDependencies` read `<dependency>` blocks
+ * `parseMavenDependencies` read `<dependency>` blocks
  * inside XML comments. A commented-out sample declaration whose comment closes as
  * `</dependency -->` (no real end tag) opened a block that ran on to the next real
  * `</dependency>`: the commented coordinate was listed (#727) and the active dependency
@@ -43,7 +43,7 @@ const issuePom = `<project>
   </dependencies>
 </project>`;
 
-describe('XML comments in pom.xml (controldeck#727, #728)', () => {
+describe('XML comments in pom.xml', () => {
   it('#727: a dependency declared only inside a comment is not listed; the active jaxb-api is kept', () => {
     const ds = keys(parseMavenDependencies(issuePom));
     expect(ds.some(d => d.startsWith('jakarta.xml.bind:'))).toBe(false);

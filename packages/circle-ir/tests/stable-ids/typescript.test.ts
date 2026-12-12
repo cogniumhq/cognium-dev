@@ -197,6 +197,19 @@ export function outer(xs: number[]) {
     expect(f.decls.filter(d => d.name === 'outer').length).toBe(1);
   });
 
+  it('declares members inside declare global blocks (#1586)', async () => {
+    const f = await ts(`declare global {
+  interface A { x: number }
+}
+export function f() {}`, 'src/g.ts');
+    expect(f.decls.map(d => `${d.kind} ${d.qualified_name}`)).toEqual(expect.arrayContaining([
+      'module pkg/g:global',
+      'type pkg/g:global.A',
+      'field pkg/g:global.A.x',
+      'function pkg/g:f',
+    ]));
+  });
+
   it('covers interfaces, aliases, enums, namespaces, default and CommonJS exports', async () => {
     const f = await ts(`
 interface Opts { a: number; run(x: string): void }
@@ -288,6 +301,111 @@ describe('module names', () => {
     expect(f.decls[1].body_tokens).toEqual(['function', '(', ')', '{', 'return', '1', '}']);
     expect(f.decls[1].token_count).toBe(7);
     expect((await ts('function f() {}')).decls[1].body_tokens).toBeUndefined();
+  });
+});
+
+describe('issue #1590 named class expression bindings', () => {
+  const DECORATED = `
+"use strict";
+var __decorate = function () {};
+let AppController = class AppController {
+    root() {
+        return 'Hello';
+    }
+};
+AppController = __decorate([], AppController);
+exports.AppController = AppController;
+`;
+
+  it('does not duplicate members as unstable:anonymous on let Name = class Name', async () => {
+    const f = await deriveStableIds(DECORATED, 'c.js', 'javascript');
+    const methods = f.decls.filter(d => d.kind === 'method' || (d.kind === 'function' && d.name === 'root'));
+    const rootMethods = methods.filter(d => d.qualified_name.endsWith(':AppController.root') || d.name === 'root');
+    const anonymousRoots = f.decls.filter(
+      d => d.flags.includes('unstable:anonymous') && d.name === 'root' && d.start_line === 4,
+    );
+    const nestedClassCopies = f.decls.filter(
+      d => d.flags.includes('unstable:anonymous') && d.kind === 'type' && d.name === 'AppController',
+    );
+    expect(rootMethods).toHaveLength(1);
+    expect(rootMethods[0]!.flags).not.toContain('unstable:anonymous');
+    expect(anonymousRoots).toHaveLength(0);
+    expect(nestedClassCopies).toHaveLength(0);
+  });
+});
+
+describe('issue #1585 JSX text with unescaped ampersand', () => {
+  it('parses TSX with & in element text without partial:true', async () => {
+    const code = `export function Page() {
+  return <Trans>Verify & Complete</Trans>;
+}`;
+    const f = await deriveStableIds(code, 'src/Page.tsx', 'tsx', { packageName: 'pkg' });
+    expect(f.parseError, JSON.stringify(f.parseError)).toBeUndefined();
+    expect(f.partial).toBe(false);
+    expect(f.decls.map(d => d.qualified_name)).toEqual(
+      expect.arrayContaining(['pkg/Page', 'pkg/Page:Page']),
+    );
+  });
+
+  it('still marks real syntax errors partial', async () => {
+    const f = await deriveStableIds('function ok() {}\nfunction broken( {', 'a.tsx', 'tsx');
+    expect(f.partial).toBe(true);
+    expect(f.decls.some(d => d.name === 'ok')).toBe(true);
+  });
+});
+
+describe('issue #1585 conditional types with infer', () => {
+  it('parses a type alias with extends/infer without partial:true', async () => {
+    const code = `type Box<T> = { v: T };
+type V<I> = I extends Box<infer U> ? U : never;
+export function f() {}`;
+    const f = await ts(code);
+    expect(f.parseError, JSON.stringify(f.parseError)).toBeUndefined();
+    expect(f.partial).toBe(false);
+    expect(f.decls.map(d => d.qualified_name)).toEqual(
+      expect.arrayContaining(['pkg/a', 'pkg/a:Box', 'pkg/a:V', 'pkg/a:f']),
+    );
+  });
+});
+
+describe('issue #1585 mapped type in conditional', () => {
+  it('parses DeepPartial without partial:true and keys f normally', async () => {
+    const code = `export type DeepPartial<T> = T extends object ? { [K in keyof T]?: DeepPartial<T[K]> } : T;
+export function f() {}`;
+    const f = await ts(code);
+    expect(f.parseError, JSON.stringify(f.parseError)).toBeUndefined();
+    expect(f.partial).toBe(false);
+    expect(f.decls.map(d => d.qualified_name)).toEqual(
+      expect.arrayContaining(['pkg/a', 'pkg/a:DeepPartial', 'pkg/a:f']),
+    );
+    expect(f.decls.some(d => d.qualified_name === 'pkg/a/f@0.3')).toBe(false);
+  });
+
+  it('still marks real syntax errors partial', async () => {
+    const f = await ts('function ok() {}\nfunction broken( {');
+    expect(f.partial).toBe(true);
+    expect(f.decls.some(d => d.name === 'ok')).toBe(true);
+  });
+});
+
+describe('issue #1585 tagged template with type argument', () => {
+  it('parses generic tagged template calls without partial:true', async () => {
+    const code = `export async function f(tx: { $queryRaw<T>(s: TemplateStringsArray): Promise<T[]> }) {
+  const rows = await tx.$queryRaw<Row[]>\`SELECT 1\`;
+  return rows;
+}`;
+    const f = await ts(code);
+    expect(f.parseError, JSON.stringify(f.parseError)).toBeUndefined();
+    expect(f.partial).toBe(false);
+    expect(f.decls.map(d => d.qualified_name)).toEqual(
+      expect.arrayContaining(['pkg/a', 'pkg/a:f']),
+    );
+  });
+
+  it('still marks real syntax errors partial', async () => {
+    const f = await ts('function ok() {}\nfunction broken( {');
+    expect(f.partial).toBe(true);
+    expect(f.decls.some(d => d.name === 'ok')).toBe(true);
   });
 });
 

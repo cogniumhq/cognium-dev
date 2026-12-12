@@ -54,19 +54,13 @@ Measured with the published CLI (`cognium-dev scan <dir> --format json --categor
 
 **Not the same as the figure on cognium.net.** cognium.net shows 107 of 120 on CWE-Bench-Java. That is **research mode**: the run is given the fixed file and the weakness class for each CVE, so it measures locating a known weakness, not finding one. It is not what this CLI does, and it is not comparable with the 39 of 120 above. How research mode works: [cognium.net/proof](https://cognium.net/proof/#evidence).
 
-Not yet re-measured on 4.12.0:
-
-| Benchmark | Language | Score |
-|-----------|----------|-------|
-| OWASP BenchmarkPython | Python | 81.2% TPR, 14.8% FPR (3.23.3 — over-flagging on safe sinks, [#4](https://github.com/cogniumhq/cognium-dev/issues/4)) |
-
 ---
 
 ## Data handling: where your code goes
 
 - **`cognium` and `circle-ir` (the open-source engine)**: analysis runs entirely on the machine that runs the CLI or library. Source code is not sent to Cognium or to any third-party service, and the default `scan` path needs no network access.
 - **circle-ir-ai (the optional AI module, a separate package)**: `cognium` loads it when it is installed. Its AI-assisted mode is off by default; when you turn it on, it sends code snippets to the model endpoint you configure. Cloud scans run by the hosted Cognium service may clone a repository onto Cognium infrastructure. See the [circle-ir-ai documentation](https://www.npmjs.com/package/circle-ir-ai) for details. `cognium-ai` is deprecated and forwards to `cognium`.
-- **Air-gapped use**: run `cognium` without the AI module, or with the module installed and AI-assisted mode left off. Nothing leaves the machine.
+- **Air-gapped use**: run `cognium` without the AI module installed. The built-in analysis then makes no network connection.
 
 ## Installation
 
@@ -178,12 +172,12 @@ Create a `cognium.config.json` in your project root:
 
 ```json
 {
-  "severity": ["critical", "high"],
+  "severity": "high",
   "categories": ["security", "reliability"],
   "passes": {
-    "dependency-fan-out": { "threshold": 30 }
+    "dependency-fan-out": { "threshold": 30 },
+    "todo-in-prod": false
   },
-  "disabledPasses": ["todo-in-prod"],
   "exclude": ["**/test/**", "**/vendor/**"]
 }
 ```
@@ -201,11 +195,6 @@ Create a `cognium.config.json` in your project root:
     path: ./src
     format: sarif
     output: results.sarif
-
-- name: Upload SARIF
-  uses: github/codeql-action/upload-sarif@v3
-  with:
-    sarif_file: results.sarif
 ```
 
 The action's SARIF upload is built in — set `upload-sarif: true` (default) and grant `security-events: write` permission to the workflow token. The action installs `cognium` (set `version` to pin it) and keeps this `uses:` path; pin it to a tag of this repository.

@@ -1,0 +1,228 @@
+name: Release
+
+# Publishes one package to npm from its release tag, with npm provenance.
+#
+# Tag format is `<short-name>-v<version>`, the format release.sh pushes
+# (scripts/release-tag.mjs maps it to a workspace and checks the version):
+#
+#   circle-ir-v4.21.0               packages/circle-ir
+#   cognium-dev-v4.21.0             packages/cli
+#   code-facts-v0.2.0               packages/code-facts
+#   html-index-v0.4.0               packages/html-index
+#   project-profile-detect-v1.1.3   packages/project-profile-detect
+#
+# Two jobs, so the job that can publish never runs dependency code:
+#
+#   verify   builds, tests and packs the tagged commit. It has read-only
+#            permissions and cannot mint an OIDC token, so an install script
+#            in the dependency tree cannot publish anything.
+#   publish  waits for a reviewer to approve the `release` environment, then
+#            publishes the exact tarball `verify` packed, through npm trusted
+#            publishing (OIDC). No npm token is stored in this repository.
+#
+# GitHub creates no tag events when more than three tags are pushed at once,
+# so push at most three release tags per `git push`.
+
+on:
+  push:
+    tags:
+      - 'circle-ir-v*'
+      - 'cognium-dev-v*'
+      - 'code-facts-v*'
+      - 'html-index-v*'
+      - 'project-profile-detect-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify — build, test, pack
+    # GitHub-hosted on purpose: npm provenance is only issued for hosted
+    # runners, and a release build must not share a persistent box.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      dir: ${{ steps.tag.outputs.dir }}
+      name: ${{ steps.tag.outputs.name }}
+      version: ${{ steps.tag.outputs.version }}
+      dist-tag: ${{ steps.tag.outputs.dist-tag }}
+      requires: ${{ steps.tag.outputs.requires }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No dependency cache here: a release build installs from the lockfile
+      # alone rather than restoring a cache another workflow wrote.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      # packages/cli builds with `bun build`, and two suites run under `bun test`.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.3.11'
+
+      - name: Resolve the tag and check it matches package.json
+        id: tag
+        run: node scripts/release-tag.mjs "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a version that is already on npm
+        env:
+          NAME: ${{ steps.tag.outputs.name }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          if [ -n "$(npm view "$NAME@$VERSION" version 2>/dev/null)" ]; then
+            echo "::error::$NAME@$VERSION is already on npm; bump the version and tag again"
+            exit 1
+          fi
+
+      - run: npm ci
+
+      - name: Production dependency audit (fail on high/critical)
+        run: npm audit --omit=dev --audit-level=high
+
+      - run: npm run build:all
+
+      - name: Third-party notices match the build
+        run: npm run notices:check
+
+      - run: npm run typecheck
+
+      - run: npm run lint
+
+      - run: npm run test:scripts
+
+      # Every workspace, with each package's coverage thresholds: circle-ir is
+      # bundled into the CLI, so a release of either one is tested as both.
+      - name: Test every workspace
+        run: npm run test:coverage
+
+      # cognium-dev is the forwarder to `cognium`: no build, so check that
+      # the forwarder parses. Its version was checked against the tag above.
+      - name: Forwarder parses
+        if: steps.tag.outputs.name == 'cognium-dev'
+        run: node --check packages/cli/forward.mjs
+
+      # --ignore-scripts: everything was built and tested above, and a second
+      # build inside `prepack` would be a different artifact from the tested one.
+      - name: Pack
+        id: pack
+        env:
+          DIR: ${{ steps.tag.outputs.dir }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/package"
+          mkdir -p "$out"
+          # npm records gitHead only when publishing a directory, not a
+          # tarball, so write the tagged commit into the packed manifest.
+          npm pkg set "gitHead=$GITHUB_SHA" --workspace "$DIR"
+          npm pack --workspace "$DIR" --pack-destination "$out" --ignore-scripts >/dev/null
+          node scripts/verify-entrypoints.mjs "$DIR"
+          tarball="$(cd "$out" && ls -- *.tgz)"
+          listing="$(tar -tzf "$out/$tarball")"
+          if [ -f "$DIR/THIRD_PARTY_NOTICES" ] && ! grep -qx 'package/THIRD_PARTY_NOTICES' <<< "$listing"; then
+            echo "::error::$tarball does not contain THIRD_PARTY_NOTICES; add it to \"files\" in $DIR/package.json"
+            exit 1
+          fi
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          (cd "$out" && sha512sum -- "$tarball")
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The `release` environment requires a reviewer's approval, and npm's
+    # trusted publisher for each package names this workflow and environment.
+    environment:
+      name: release
+      url: https://www.npmjs.com/package/${{ needs.verify.outputs.name }}/v/${{ needs.verify.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      NAME: ${{ needs.verify.outputs.name }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      DIST_TAG: ${{ needs.verify.outputs.dist-tag }}
+      REQUIRES: ${{ needs.verify.outputs.requires }}
+      TARBALL: ${{ needs.verify.outputs.tarball }}
+
+    steps:
+      # Checked out for the Rollouts reporter only; nothing here installs or
+      # builds the repository.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+
+      # Trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - name: Install an npm that supports trusted publishing
+        run: npm install --global npm@11.21.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      # A package that pins another package from this repository exactly waits
+      # until that version is installable, since tags pushed together race.
+      # None does today (cognium-dev forwards to `cognium`), so this is a no-op.
+      - name: Wait for first-party dependencies on npm
+        run: |
+          for spec in $REQUIRES; do
+            for attempt in $(seq 1 30); do
+              if [ -n "$(npm view "$spec" version 2>/dev/null)" ]; then
+                echo "$spec is on npm"
+                continue 2
+              fi
+              echo "waiting for $spec ($attempt/30)"
+              sleep 20
+            done
+            echo "::error::$spec is not on npm. Publish it first, then re-run this job."
+            exit 1
+          done
+
+      - name: Report the release to Rollouts
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          ROLLOUTS_ACTOR: release.yml
+        run: |
+          bash scripts/report-rollouts.sh "$NAME" bootstrap
+          bash scripts/report-rollouts.sh "$NAME" start
+
+      - name: Publish with provenance
+        id: publish
+        working-directory: ${{ runner.temp }}/package
+        run: npm publish "./$TARBALL" --provenance --access public --tag "$DIST_TAG"
+
+      - name: Report the outcome to Rollouts
+        if: ${{ !cancelled() && steps.publish.outcome != 'skipped' }}
+        env:
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          ROLLOUTS_ACTOR: release.yml
+          OUTCOME: ${{ steps.publish.outcome }}
+        run: |
+          if [ "$OUTCOME" = success ]; then
+            bash scripts/report-rollouts.sh "$NAME" finish succeeded
+          else
+            bash scripts/report-rollouts.sh "$NAME" finish failed "npm publish did not succeed"
+          fi

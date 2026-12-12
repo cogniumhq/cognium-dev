@@ -1,6 +1,5 @@
 /**
- * controldeck#727, controldeck#728, controldeck#729 — one Maven reader
- * (`parseMavenDependencies`).
+ * One Maven reader (`parseMavenDependencies`).
  *
  * #727: a dependency declared only inside an XML comment is not listed. The
  * commented jakarta.xml.bind:jakarta.xml.bind-api is excluded. The active
@@ -58,7 +57,7 @@ const propertyPom = `<project>
   </dependencies>
 </project>`;
 
-describe('Maven inventory comments and property versions (controldeck#727 #728 #729)', () => {
+describe('Maven inventory comments and property versions', () => {
   it('#727: the commented jakarta.xml.bind-api is excluded; the active jaxb-api stays', () => {
     const ds = keys(parseMavenDependencies(commentPom));
     expect(ds.some(d => d.startsWith('jakarta.xml.bind:'))).toBe(false);
