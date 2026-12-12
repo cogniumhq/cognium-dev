@@ -19,7 +19,7 @@ import { randomBytes } from 'node:crypto';
  */
 
 const ENDPOINT = process.env.MUSE_URL || 'https://api.meta.ai/v1/chat/completions';
-const MODEL = process.env.MUSE_MODEL || 'muse-spark-1.3-contributor';
+const MODEL = process.env.MUSE_MODEL || 'muse-ember-1.1';
 const KEY = process.env.META_KEY;
 const PR = process.env.PR;
 const REPO = process.env.REPO;
