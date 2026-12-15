@@ -39,13 +39,14 @@ describe('pom property versions', () => {
     expect(ds).toContain('com.fasterxml.jackson.core:jackson-core@2.21.2/dev');
     expect(ds).toContain('com.fasterxml.jackson:jackson-bom@2.21.2/required');
     expect(ds).toContain('org.x:literal@3.4.5/required');
+    // a property defined by another property resolves through it
+    expect(ds).toContain('org.x:chained@2.21.2/required');
   });
 
   it('keeps an unresolved property expression and says it is unresolved, never guessed', () => {
     const ds = keys(parseMavenDependencies(pom));
-    // defined in a parent pom, defined by another property, embedded in other text
+    // defined in a parent pom (not given here), embedded in other text
     expect(ds).toContain('org.x:from-parent@${parent.only} (unresolved)/required');
-    expect(ds).toContain('org.x:chained@${derived} (unresolved)/required');
     expect(ds).toContain('org.x:partial@1.0-${jackson.version} (unresolved)/required');
     // no <version> at all: there is no expression to show
     expect(ds).toContain('org.x:none@unknown/required');
