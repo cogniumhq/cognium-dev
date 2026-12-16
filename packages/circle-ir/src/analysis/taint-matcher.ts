@@ -1985,6 +1985,39 @@ function isRegexReceiver(receiver: string | null | undefined, sourceLines?: stri
 }
 
 /**
+ * JS/TS: is `receiver.eval(...)` a call to a class method named `eval` declared
+ * in this file, rather than the global `eval`? True when a type in the file
+ * declares an `eval` method and the receiver is `this` / `super`, or an
+ * identifier (or `this.<field>`) declared in the file with that class's type or
+ * built with `new <Class>(...)`. The global function is reached with no
+ * receiver or through `window` / `globalThis` / `global` / `self`, never through
+ * an instance of a user class. A receiver with no such evidence keeps the sink.
+ */
+function isUserClassEvalCall(
+  call: CallInfo,
+  types: TypeInfo[] | undefined,
+  sourceLines: string[] | undefined,
+): boolean {
+  if (call.method_name !== 'eval' || !types) return false;
+  const receiver = (call.receiver ?? '').trim();
+  if (!receiver) return false;
+  const owners = types.filter(t => t.methods.some(m => m.name === 'eval')).map(t => t.name);
+  if (owners.length === 0) return false;
+  if (receiver === 'this' || receiver === 'super') return true;
+  if (call.receiver_type && owners.includes(call.receiver_type.split('<')[0]!.trim())) return true;
+  const name = receiver.replace(/^this\./, '');
+  if (!/^[A-Za-z_$][\w$]*$/.test(name) || !sourceLines) return false;
+  const n = escapeRe(name);
+  return owners.some(owner => {
+    const o = escapeRe(owner);
+    const typed = new RegExp(`\\b${n}\\s*[?!]?\\s*:\\s*${o}\\b(?!\\s*[.<\\[])`);
+    // An annotated declaration (`ev: Evaluator = new Evaluator()`) is `typed`.
+    const built = new RegExp(`\\b${n}\\s*=\\s*new\\s+${o}\\s*[(<]`);
+    return sourceLines.some(l => typed.test(l) || built.test(l));
+  });
+}
+
+/**
  * cognium-dev#985 follow-up (dogfood 2026-10-31) — the receiver's last property
  * is declared in this file with an explicit type that names no database
  * (`private backend: CacheBackend` → `this.backend.get(key)`). That is positive
@@ -2896,6 +2929,16 @@ function findSinks(
           ) {
             continue;
           }
+        }
+
+        // A class method named `eval` (`this.eval(node)`, `evaluator.eval(x)`
+        // on a class declared in this file) is not the global `eval`.
+        if (
+          pattern.type === 'code_injection' &&
+          (language === 'javascript' || language === 'typescript') &&
+          isUserClassEvalCall(call, types, sourceLines)
+        ) {
+          continue;
         }
 
         // cognium-dev #310 (from cognium-ai#195) — the classless `exec`

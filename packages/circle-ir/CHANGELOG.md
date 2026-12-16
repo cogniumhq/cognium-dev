@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Maven: a `<dependency>` version `${property}` defined in a parent pom can be resolved.** `parseMavenDependencies(pom, warn, inherited)` takes the parent chain's properties as an optional third argument; the pom's own `<properties>` win, as in Maven. New exports for a caller that reads the chain: `mavenPomProperties` (a pom's properties as written, comments removed), `mavenParentRef` (the parent's `artifactId` and `<relativePath>`, default `../pom.xml`, `null` for an empty `<relativePath/>`) and `mavenArtifactId`. A property defined by other properties (`<a>${b}</a>`, `<v>${major}.${minor}</v>`) now resolves through them, with a cycle guard and a 256-character bound. A version that still cannot be resolved keeps its expression marked `(unresolved)`, as before. The library reads no files: the caller finds the chain. From #1420 by @openmason, rebased.
 
+### Fixed
+
+- **A class method named `eval` is not the global `eval` (JS/TS).** The classless `eval` code_injection sink matched any call named `eval`, so a tree-walking evaluator's own method (`this.eval(node)`, `evaluator.eval(expr)`) became a CWE-94 sink whenever a tainted value reached it. A call through `this` / `super`, or through a receiver declared in the file as an instance of a class that declares `eval` (`const ev = new Evaluator(...)`, `ev: Evaluator`, `this.ev`), is no longer a sink. The global `eval(x)` and `window.eval(x)` still are, and so is `obj.eval(x)` on a receiver with no such evidence.
+
 ## [4.27.0] - 2026-12-11
 
 ### Added
