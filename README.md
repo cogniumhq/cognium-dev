@@ -48,7 +48,7 @@ These are **product-mode** results: the published CLI, run on the whole benchmar
 | SecuriBench Micro: 123 annotated cases | Java | **88.0%** | **6.7%** |
 | CWE-Bench-Java: 120 real CVEs, finding inside the fix method | Java | **32.5%** (39/120) | n/a |
 
-Measured with the published CLI (`cognium-dev scan <dir> --format json --category security -l java`). Each rule and the command to reproduce it are in [`bench/README.md`](./bench/README.md#sast-accuracy-benchsast). Juliet runs with the `require-entry-path` gate disabled, because the suite reaches `bad()` only through reflection; `bench/README.md` explains why.
+Measured with the published CLI, `cognium-dev` at the time; its successor `cognium` 5 takes the same command (`cognium scan <dir> --format json --category security -l java`). Each rule and the command to reproduce it are in [`bench/README.md`](./bench/README.md#sast-accuracy-benchsast). Juliet runs with the `require-entry-path` gate disabled, because the suite reaches `bad()` only through reflection; `bench/README.md` explains why.
 
 [cogniumhq/sast-benchmarks](https://github.com/cogniumhq/sast-benchmarks) scores the **default configuration** (all categories) of later versions, so its figures differ: for example OWASP BenchmarkJava on 4.17.0 is 92.7% TPR, 19.7% FPR. Each figure there names its engine version, configuration and run.
 
