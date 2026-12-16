@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Maven: a `<dependency>` version `${property}` defined in a parent pom can be resolved.** `parseMavenDependencies(pom, warn, inherited)` takes the parent chain's properties as an optional third argument; the pom's own `<properties>` win, as in Maven. New exports for a caller that reads the chain: `mavenPomProperties` (a pom's properties as written, comments removed), `mavenParentRef` (the parent's `artifactId` and `<relativePath>`, default `../pom.xml`, `null` for an empty `<relativePath/>`) and `mavenArtifactId`. A property defined by other properties (`<a>${b}</a>`, `<v>${major}.${minor}</v>`) now resolves through them, with a cycle guard and a 256-character bound. A version that still cannot be resolved keeps its expression marked `(unresolved)`, as before. The library reads no files: the caller finds the chain. From #1420 by @openmason, rebased.
+
 ## [4.27.0] - 2026-12-11
 
 ### Added
