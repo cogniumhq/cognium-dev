@@ -8,7 +8,7 @@
  */
 
 import { disposeTree, parse, type SupportedLanguage } from '../core/parser.js';
-import { deriveTypeScriptIds } from './typescript.js';
+import { deriveTypeScriptIds, deriveTypeScriptIdsWithCallSignatureRecovery } from './typescript.js';
 import { deriveJavaIds } from './java.js';
 import { derivePythonIds } from './python.js';
 import { deriveGoIds } from './go.js';
@@ -81,6 +81,12 @@ export async function deriveStableIds(
   try {
     let result = deriveTypeScriptIds(tree, filePath, idLanguage, options);
     if (result.partial && idLanguage === 'typescript') {
+      if (result.parseError) {
+        const recovered = await deriveTypeScriptIdsWithCallSignatureRecovery(
+          code, filePath, jsx ? 'tsx' : 'typescript', result.parseError, options,
+        );
+        if (recovered) return recovered;
+      }
       const { hasExportTailProgramError } = await import('../core/ts-grammar-workarounds.js');
       if (hasExportTailProgramError(tree.rootNode)) {
         const { deriveTypeScriptIdsWithExportRecovery } = await import('./typescript.js');
