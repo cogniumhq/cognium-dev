@@ -486,7 +486,11 @@ export async function deriveTypeScriptIdsWithCallSignatureRecovery(
       }
 
       const next = firstDeclarationHidingError(root);
-      if (!next) return deriveTypeScriptIds(tree, filePath, 'typescript', options);
+      if (!next) {
+        const parseSource = lines.join('\n');
+        const file = deriveTypeScriptIds(tree, filePath, 'typescript', options);
+        return parseSource !== code ? { ...file, parseSource } : file;
+      }
       if (next.line <= error.line) return undefined;
       error = next;
     } finally {
