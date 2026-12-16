@@ -18,12 +18,13 @@
  * a member changes both.
  */
 
-import type { Node, Tree } from '../core/parser.js';
+import { disposeTree, parse, type Node, type Tree } from '../core/parser.js';
 import { Builder, placeholder } from './builder.js';
 import { bodyTokens, canonicalType, joinTokens, namedChildren } from './normalize.js';
 import { firstDeclarationHidingError } from './ts-parse-errors.js';
 import {
   STABLE_ID_SCHEME,
+  type ParseErrorSite,
   type StableDecl,
   type StableDeclKind,
   type StableIdFile,
@@ -434,6 +435,63 @@ export function deriveTypeScriptIds(
 }
 
 /**
+ * A newline can separate call signatures in an interface or object type.
+ * Tree-sitter can read the next signature's `<` as part of the previous
+ * return type, swallowing later declarations (cognium-dev#1585).
+ */
+export async function deriveTypeScriptIdsWithCallSignatureRecovery(
+  code: string,
+  filePath: string,
+  language: 'typescript' | 'tsx',
+  error: ParseErrorSite,
+  options: StableIdOptions,
+): Promise<StableIdFile | undefined> {
+  const lines = code.split('\n');
+  const positions: Array<{ row: number; column: number }> = [];
+  const signatureStart = /^[ \t]+(?=<)/;
+  // Bound the extra full-file parses on malformed input.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    // Some recoveries report the start of the enclosing declaration.
+    const row = lines.findIndex((line, i) => i >= error.line - 1 && signatureStart.test(line));
+    if (row < 0) return undefined;
+    const line = lines[row];
+    const indent = signatureStart.exec(line)?.[0];
+    if (!indent) return undefined;
+
+    // Replace indentation so the original source coordinates still apply.
+    const column = indent.length;
+    lines[row] = line.slice(0, column - 1) + ';' + line.slice(column);
+    positions.push({ row, column });
+
+    const tree = await parse(lines.join('\n'), language);
+    try {
+      const root = tree.rootNode;
+      if (!positions.every(start => {
+        const open = root.descendantForPosition(start, { row: start.row, column: start.column + 1 });
+        if (open?.type !== '<' || open.parent?.type !== 'type_parameters') return false;
+        const signature = open.parent.parent;
+        const separator = signature?.previousSibling;
+        return signature?.type === 'call_signature'
+          && signature.previousNamedSibling?.type === 'call_signature'
+          && separator?.type === ';'
+          && separator.startPosition.row === start.row
+          && separator.startPosition.column === start.column - 1;
+      })) {
+        return undefined;
+      }
+
+      const next = firstDeclarationHidingError(root);
+      if (!next) return deriveTypeScriptIds(tree, filePath, 'typescript', options);
+      if (next.line <= error.line) return undefined;
+      error = next;
+    } finally {
+      disposeTree(tree);
+    }
+  }
+  return undefined;
+}
+
+/**
  * When a full-file parse leaves a program-level ERROR, derive ids from each top-level
  * export in isolation (cognium-dev#1193).
  */
@@ -444,7 +502,6 @@ export async function deriveTypeScriptIdsWithExportRecovery(
   options: StableIdOptions = {},
 ): Promise<StableIdFile> {
   const { parseTypeScriptExportChunkTrees } = await import('../core/ts-grammar-workarounds.js');
-  const { disposeTree } = await import('../core/parser.js');
   const module = options.module ?? moduleNameFor(filePath, options);
   const builder = new Builder(language, options.keepBodyTokens === true);
   const trees = await parseTypeScriptExportChunkTrees(code, language);

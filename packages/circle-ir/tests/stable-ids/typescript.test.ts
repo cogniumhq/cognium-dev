@@ -49,6 +49,38 @@ export class Repo<T> {
 export const double = (n: number) => n * 2;
 `;
 
+describe('semicolonless generic call signatures', () => {
+  const overloads = [
+    'export interface Runner {',
+    '  (pieces: TemplateStringsArray): Result',
+    '  <O extends Partial<Options> = Partial<Options>, R = O extends { sync: true } ? Result<true> : Result>(opts: O): R',
+    '}',
+    'type Writer = {',
+    '  (path: string): Output',
+    '  <D extends Writable>(dest: D): Output<D>',
+    '  <D extends PromiseLike>(dest: D): D',
+    '}',
+    'export function later() {}',
+  ];
+
+  it('keeps following declarations and matches ids from explicit separators', async () => {
+    const implicit = await ts(overloads.join('\n'));
+    const explicit = await ts(overloads.map((line, i) => [1, 5, 6].includes(i) ? line + ';' : line).join('\n'));
+
+    expect(implicit.partial).toBe(false);
+    expect(explicit.partial).toBe(false);
+    expect(find(implicit, 'pkg/a:later').start_line).toBe(10);
+    expect(implicit.decls.map(d => [d.qualified_name, d.id, d.body_id]))
+      .toEqual(explicit.decls.map(d => [d.qualified_name, d.id, d.body_id]));
+  });
+
+  it('leaves an unrelated syntax error partial', async () => {
+    const f = await ts([...overloads, 'export function broken( {'].join('\n'));
+    expect(f.partial).toBe(true);
+    expect(f.parseError).toBeDefined();
+  });
+});
+
 describe('declarations', () => {
   it('extracts the module, functions, types, members and bindings', async () => {
     const f = await ts(BASE);
