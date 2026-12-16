@@ -405,6 +405,23 @@ describe('issue #1585 JSX text with unescaped ampersand', () => {
   });
 });
 
+describe('issue #1585 plain conditional type aliases', () => {
+  it.each(['', '\n  '])('preserves the following tuple alias (whitespace %j)', async whitespace => {
+    const f = await ts([
+      'export type Renderer' + whitespace + ' = ContextRenderer extends Function ? ContextRenderer : DefaultRenderer',
+      'export type Props = [...Required<Parameters<Renderer>>] extends [unknown, infer P]',
+      '  ? P',
+      '  : unknown',
+      'export function later() {}',
+    ].join('\n'));
+
+    expect(f.partial).toBe(false);
+    expect(find(f, 'pkg/a:Renderer').kind).toBe('type');
+    expect(find(f, 'pkg/a:Props').kind).toBe('type');
+    expect(find(f, 'pkg/a:later').kind).toBe('function');
+  });
+});
+
 describe('issue #1585 conditional types with infer', () => {
   it('parses a type alias with extends/infer without partial:true', async () => {
     const code = `type Box<T> = { v: T };
