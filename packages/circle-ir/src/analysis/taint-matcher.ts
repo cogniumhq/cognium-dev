@@ -147,6 +147,41 @@ function isBoundParameterCall(
 }
 
 /**
+ * RealVuln Phase 2: the ldap3 Connection sinks (add / delete / modify / search /
+ * extend) are import-gated, but the receiver-name heuristic still lets db.add(x) or
+ * session.delete(x) in a file that also imports ldap3 through. True when this call is on
+ * such an ldap3 sink and the receiver is not shown to be an LDAP connection: it is not
+ * named for LDAP, has no resolved ldap3 / Connection type, and nothing in the file binds it
+ * to Connection(...), an LDAP call or a Connection annotation.
+ */
+function isNonLdapReceiver(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+  sourceLines: string[] | undefined,
+): boolean {
+  if (language !== 'python' || pattern.type !== 'ldap_injection' || pattern.class !== 'Connection') return false;
+  if (!pattern.requires_import?.includes('ldap3')) return false;
+  const receiver = (call.receiver ?? '').trim();
+  if (!receiver) return false;
+  if (/ldap/i.test(receiver) || /^(?:ldap3\.)?Connection\(/.test(receiver)) return false;
+  if (call.receiver_type === 'Connection' || (call.receiver_type_fqn ?? '').includes('ldap3')) return false;
+  if (!sourceLines) return false;
+  const name = receiver.replace(/^self\./, '');
+  if (!/^[A-Za-z_]\w*$/.test(name)) return false;
+  const bound = new RegExp(String.raw`\b${name}\b\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)`);
+  const withAs = new RegExp(String.raw`\bas\s+${name}\b`);
+  const annotated = new RegExp(String.raw`\b${name}\s*:\s*(?:ldap3\.)?Connection\b`);
+  for (const line of sourceLines) {
+    if (annotated.test(line)) return false;
+    const m = bound.exec(line);
+    if (m && /Connection\s*\(|ldap/i.test(m[1])) return false;
+    if (withAs.test(line) && /Connection\s*\(|ldap/i.test(line)) return false;
+  }
+  return true;
+}
+
+/**
  * `SinkPattern.requires_import`: the file imports one of the listed modules
  * (exact name, or a subpath of it). Patterns without the field always apply.
  */
@@ -2755,6 +2790,11 @@ function findSinks(
         // `.prepare(...)` in this file. Values bound to a prepared statement
         // are parameters, not SQL text.
         if (isBoundParameterCall(call, pattern, sourceLines)) {
+          continue;
+        }
+
+        // ldap3 sinks only on a receiver shown to be an LDAP connection (RealVuln Phase 2).
+        if (isNonLdapReceiver(call, pattern, language, sourceLines)) {
           continue;
         }
 
