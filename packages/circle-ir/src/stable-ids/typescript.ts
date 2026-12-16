@@ -451,8 +451,13 @@ export async function deriveTypeScriptIdsWithCallSignatureRecovery(
   const signatureStart = /^[ \t]+(?=<)/;
   // Bound the extra full-file parses on malformed input.
   for (let attempt = 0; attempt < 4; attempt++) {
+    // A missing brace at the end of one overload can point to the next one.
+    const nextIsOverload = error.nodeKind === 'MISSING }'
+      && (error.parent === 'interface_body' || error.parent === 'object_type')
+      && signatureStart.test(lines[error.line] ?? '');
+    const firstRow = nextIsOverload ? error.line : error.line - 1;
     // Some recoveries report the start of the enclosing declaration.
-    const row = lines.findIndex((line, i) => i >= error.line - 1 && signatureStart.test(line));
+    const row = lines.findIndex((line, i) => i >= firstRow && signatureStart.test(line));
     if (row < 0) return undefined;
     const line = lines[row];
     const indent = signatureStart.exec(line)?.[0];

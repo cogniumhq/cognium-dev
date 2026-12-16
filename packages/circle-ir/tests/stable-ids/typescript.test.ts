@@ -74,6 +74,25 @@ describe('semicolonless generic call signatures', () => {
       .toEqual(explicit.decls.map(d => [d.qualified_name, d.id, d.body_id]));
   });
 
+  it('uses the next overload when the parser reports a missing brace on the previous one', async () => {
+    const code = [
+      'interface Values<E extends Env> {',
+      '  <K extends keyof E["Variables"]>(key: K): E["Variables"][K]',
+      '  <K extends keyof ContextVariableMap>(key: K): ContextVariableMap[K]',
+      '}',
+      'export function later() {}',
+    ].join('\n');
+
+    const implicit = await ts(code);
+    const explicit = await ts(code.replace('E["Variables"][K]\n', 'E["Variables"][K];\n'));
+
+    expect(implicit.partial).toBe(false);
+    expect(explicit.partial).toBe(false);
+    expect(find(implicit, 'pkg/a:later').start_line).toBe(5);
+    expect(implicit.decls.map(d => [d.qualified_name, d.id, d.body_id]))
+      .toEqual(explicit.decls.map(d => [d.qualified_name, d.id, d.body_id]));
+  });
+
   it('leaves an unrelated syntax error partial', async () => {
     const f = await ts([...overloads, 'export function broken( {'].join('\n'));
     expect(f.partial).toBe(true);
