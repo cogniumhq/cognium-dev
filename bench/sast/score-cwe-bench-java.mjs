@@ -3,7 +3,7 @@
 // fix method's line range (re-anchored by method name with circle-ir). Projects
 // that are missing, time out, or fail to scan count as misses.
 // Usage: CIRCLE_IR=<circle-ir dist/index.js> node score-cwe-bench-java.mjs \
-//          <cognium-dev cli.js> <cwe-bench-java checkout> <projects dir> <out dir> \
+//          <cognium dist/bin.js> <cwe-bench-java checkout> <projects dir> <out dir> \
 //          [--concurrency N] [--timeout-min N] [--limit N]
 // <projects dir> holds one checkout per project, named by `project_slug`, at the
 // vulnerable tag from project_info.csv. Scans are cached in <out dir>.
