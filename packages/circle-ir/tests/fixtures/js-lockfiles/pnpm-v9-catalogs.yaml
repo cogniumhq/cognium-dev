@@ -1,0 +1,63 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+catalogs:
+  default:
+    lodash:
+      specifier: ^4.17.15
+      version: 4.17.21
+    react:
+      specifier: ^18.2.0
+      version: 18.2.0
+  react17:
+    react:
+      specifier: ^17.0.0
+      version: 17.0.2
+
+importers:
+
+  .:
+    dependencies:
+      lodash:
+        specifier: 'catalog:'
+        version: 4.17.21
+      react:
+        specifier: 'catalog:'
+    devDependencies:
+      semver:
+        specifier: catalog:tools
+        version: 7.6.0
+
+  packages/legacy:
+    dependencies:
+      react:
+        specifier: catalog:react17
+      left-pad:
+        specifier: catalog:missing
+
+packages:
+
+  lodash@4.17.21:
+    resolution: {integrity: sha512-a}
+
+  react@17.0.2:
+    resolution: {integrity: sha512-b}
+
+  react@18.2.0:
+    resolution: {integrity: sha512-c}
+
+  semver@7.6.0:
+    resolution: {integrity: sha512-d}
+
+snapshots:
+
+  lodash@4.17.21: {}
+
+  react@17.0.2: {}
+
+  react@18.2.0: {}
+
+  semver@7.6.0: {}
