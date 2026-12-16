@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TypeScript `ids@0.1`: node ids after call-signature recovery (Refs #1619).** When overload recovery inserts separators, `StableIdFile.parseSource` carries the repaired text so `analyze()` and the stable-ID node check share the same parse as declaration extraction.
 - **A class method named `eval` is not the global `eval` (JS/TS).** The classless `eval` code_injection sink matched any call named `eval`, so a tree-walking evaluator's own method (`this.eval(node)`, `evaluator.eval(expr)`) became a CWE-94 sink whenever a tainted value reached it. A call through `this` / `super`, or through a receiver declared in the file as an instance of a class that declares `eval` (`const ev = new Evaluator(...)`, `ev: Evaluator`, `this.ev`), is no longer a sink. The global `eval(x)` and `window.eval(x)` still are, and so is `obj.eval(x)` on a receiver with no such evidence.
 
 ## [4.27.0] - 2026-12-11

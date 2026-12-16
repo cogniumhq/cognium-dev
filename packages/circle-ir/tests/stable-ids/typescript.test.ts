@@ -72,6 +72,8 @@ describe('semicolonless generic call signatures', () => {
     expect(find(implicit, 'pkg/a:later').start_line).toBe(10);
     expect(implicit.decls.map(d => [d.qualified_name, d.id, d.body_id]))
       .toEqual(explicit.decls.map(d => [d.qualified_name, d.id, d.body_id]));
+    expect(implicit.parseSource).toBeDefined();
+    expect(implicit.parseSource).toContain(';');
   });
 
   it('uses the next overload when the parser reports a missing brace on the previous one', async () => {

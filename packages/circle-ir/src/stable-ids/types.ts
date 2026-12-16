@@ -73,6 +73,12 @@ export interface StableIdFile {
   partial: boolean;
   /** When `partial`: the first error, in source order, that made it so. */
   parseError?: ParseErrorSite;
+  /**
+   * When declaration extraction repaired the parse (for example semicolonless
+   * call-signature recovery), the source `analyze()` should use so node ids
+   * align with these declaration ids. Omitted when it matches the original text.
+   */
+  parseSource?: string;
 }
 
 /**
