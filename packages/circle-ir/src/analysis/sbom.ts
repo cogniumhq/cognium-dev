@@ -132,13 +132,56 @@ function dep(ecosystem: Ecosystem, name: string, version: string, scope: Depende
 // per-ecosystem manifest parsers
 // ---------------------------------------------------------------------------
 
+/** The named catalogs of a pnpm workspace: catalog name → package → version spec. */
+type PnpmCatalogs = Map<string, Map<string, string>>;
+
+/**
+ * Read the catalogs of a `pnpm-workspace.yaml`: the default `catalog:` map
+ * and each named map under `catalogs:`. `catalogs.default` is the default
+ * catalog too; `catalog:` wins where both name a package. Malformed YAML or
+ * no catalogs yields an empty map.
+ */
+function pnpmWorkspaceCatalogs(pnpmWorkspace: string | undefined): PnpmCatalogs {
+  const out: PnpmCatalogs = new Map();
+  if (!pnpmWorkspace) return out;
+  let root: Record<string, unknown> | undefined;
+  try {
+    root = asRecord(parseYaml(pnpmWorkspace, { uniqueKeys: false }));
+  } catch {
+    return out;
+  }
+  if (!root) return out;
+  const add = (catalog: string, entries: unknown): void => {
+    const map = out.get(catalog) ?? new Map<string, string>();
+    for (const [pkg, spec] of Object.entries(asRecord(entries) ?? {})) {
+      if (typeof spec === 'string' || typeof spec === 'number') map.set(pkg, String(spec));
+    }
+    if (map.size > 0) out.set(catalog, map);
+  };
+  for (const [name, entries] of Object.entries(asRecord(root.catalogs) ?? {})) add(name, entries);
+  add('default', root.catalog);
+  return out;
+}
+
+/** The catalog a `catalog:` / `catalog:<name>` specifier names (`default` when bare), else `null`. */
+function pnpmCatalogName(spec: string): string | null {
+  const m = spec.trim().match(/^catalog:(.*)$/);
+  return m ? m[1].trim() || 'default' : null;
+}
+
 /**
  * Parse an npm `package.json`. `dependencies` → required,
  * `optionalDependencies` / `peerDependencies` → optional,
  * `devDependencies` → dev. Malformed JSON yields an empty list rather than
  * throwing — a bad manifest should not abort a scan.
+ *
+ * A pnpm catalog specifier (`catalog:`, `catalog:<name>`) takes the version
+ * spec the workspace catalog gives the package, when `pnpmWorkspace` (raw
+ * `pnpm-workspace.yaml`) is supplied and lists it; a range stays a range, as
+ * any other `package.json` spec. Otherwise the specifier is kept and marked
+ * `(unresolved)` (e.g. `catalog:react18 (unresolved)`); no version is guessed.
  */
-export function parseNpmDependencies(packageJson: string): Dependency[] {
+export function parseNpmDependencies(packageJson: string, pnpmWorkspace?: string): Dependency[] {
   if (!packageJson) return [];
   let parsed: unknown;
   try {
@@ -149,6 +192,7 @@ export function parseNpmDependencies(packageJson: string): Dependency[] {
   if (!parsed || typeof parsed !== 'object') return [];
   const obj = parsed as Record<string, unknown>;
   const out: Dependency[] = [];
+  let catalogs: PnpmCatalogs | undefined;
   const sections: Array<[string, DependencyScope]> = [
     ['dependencies', 'required'],
     ['optionalDependencies', 'optional'],
@@ -159,7 +203,14 @@ export function parseNpmDependencies(packageJson: string): Dependency[] {
     const block = obj[key];
     if (!block || typeof block !== 'object') continue;
     for (const [name, spec] of Object.entries(block as Record<string, unknown>)) {
-      out.push(dep('npm', name, typeof spec === 'string' ? spec : 'unknown', scope));
+      let version = typeof spec === 'string' ? spec : 'unknown';
+      const catalog = pnpmCatalogName(version);
+      if (catalog !== null) {
+        catalogs ??= pnpmWorkspaceCatalogs(pnpmWorkspace);
+        const resolved = catalogs.get(catalog)?.get(name);
+        version = resolved !== undefined && pnpmCatalogName(resolved) === null ? resolved : `${version.trim()} (unresolved)`;
+      }
+      out.push(dep('npm', name, version, scope));
     }
   }
   return out;
@@ -374,12 +425,24 @@ function pnpmRef(depName: string, ref: unknown): string | null {
   return parsed ? `${parsed.name}@${parsed.version}` : null;
 }
 
-/** The version of an importer entry: v6/v9 `{ specifier, version }`, v5 a plain string. */
-function importerVersion(entry: unknown): unknown {
-  if (entry && typeof entry === 'object' && 'version' in (entry as Record<string, unknown>)) {
-    return (entry as Record<string, unknown>).version;
+/** The lockfile's top-level `catalogs:` section (pnpm 9+): catalog → package → `{ specifier, version }`. */
+type LockCatalogs = Record<string, unknown> | undefined;
+
+/**
+ * The version of an importer entry: v6/v9 `{ specifier, version }`, v5 a plain
+ * string. An entry whose specifier is `catalog:` / `catalog:<name>` and that
+ * records no version takes the version the lockfile's `catalogs:` section
+ * resolved for that package; an unknown catalog leaves it unresolved.
+ */
+function importerVersion(entry: unknown, name?: string, catalogs?: LockCatalogs): unknown {
+  const rec = asRecord(entry);
+  if (!rec) return entry;
+  if (rec.version !== undefined && rec.version !== null) return rec.version;
+  const catalog = typeof rec.specifier === 'string' ? pnpmCatalogName(rec.specifier) : null;
+  if (catalog !== null && name !== undefined) {
+    return asRecord(asRecord(asRecord(catalogs)?.[catalog])?.[name])?.version;
   }
-  return entry;
+  return 'version' in rec ? rec.version : entry;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | undefined {
@@ -441,6 +504,7 @@ export function parsePnpmLockDependencies(pnpmLock: string): Dependency[] {
   if (!root) return [];
 
   const nodes = pnpmLockNodes(root);
+  const catalogs = asRecord(root.catalogs);
   const roots: LockRoots = { required: [], optional: [], dev: [] };
   const importers = asRecord(root.importers);
   const projects: Record<string, unknown>[] = importers
@@ -453,7 +517,7 @@ export function parsePnpmLockDependencies(pnpmLock: string): Dependency[] {
       ['devDependencies', roots.dev],
     ] as const) {
       for (const [n, entry] of Object.entries(asRecord(project[section]) ?? {})) {
-        const k = pnpmRef(n, importerVersion(entry));
+        const k = pnpmRef(n, importerVersion(entry, n, catalogs));
         if (k) bucket.push(k);
       }
     }
@@ -535,6 +599,7 @@ export function parsePnpmLockImporterDependencies(pnpmLock: string): PnpmImporte
   }
   if (!root) return [];
   const nodes = pnpmLockNodes(root);
+  const catalogs = asRecord(root.catalogs);
   const importerMap = asRecord(root.importers);
   const projects = new Map<string, Record<string, unknown>>();
   if (importerMap) {
@@ -596,7 +661,7 @@ export function parsePnpmLockImporterDependencies(pnpmLock: string): PnpmImporte
               if (!isImporter && section === 'devDependencies') continue;
               const next = weaker(scope, sectionScope);
               for (const [n, entry] of Object.entries(asRecord(project[section]) ?? {})) {
-                const ref = importerVersion(entry);
+                const ref = importerVersion(entry, n, catalogs);
                 if (typeof ref === 'string' && ref.startsWith('link:')) {
                   const target = joinImporterPath(dir, ref.slice('link:'.length));
                   if (projects.has(target)) push({ node: `p:${target}`, scope: next, via: [...via, n] });
@@ -1509,7 +1574,7 @@ export function collectDependencies(ctx: DependencyContext | undefined): Depende
   if (ctx.js?.pnpmLock) all.push(...parsePnpmLockDependencies(ctx.js.pnpmLock));
   else if (ctx.js?.packageLock) all.push(...parseNpmLockDependencies(ctx.js.packageLock));
   else if (ctx.js?.yarnLock) all.push(...parseYarnLockDependencies(ctx.js.yarnLock, ctx.js.packageJson));
-  else if (ctx.js?.packageJson) all.push(...parseNpmDependencies(ctx.js.packageJson));
+  else if (ctx.js?.packageJson) all.push(...parseNpmDependencies(ctx.js.packageJson, ctx.js.pnpmWorkspace));
   if (ctx.python?.requirementsTxt) all.push(...parsePypiDependencies(ctx.python.requirementsTxt));
   if (ctx.python?.pyprojectToml) all.push(...parsePyprojectDependencies(ctx.python.pyprojectToml));
   // Resolved Java dependency sets (exact + transitive) supersede the declared

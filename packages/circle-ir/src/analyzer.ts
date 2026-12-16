@@ -724,6 +724,12 @@ export interface DependencyContext {
      */
     pnpmLock?: string;
     /**
+     * Raw `pnpm-workspace.yaml`. Read by SBOM collection only, to resolve
+     * `catalog:` / `catalog:<name>` specifiers in `packageJson` when no
+     * lockfile is supplied.
+     */
+    pnpmWorkspace?: string;
+    /**
      * Raw Yarn classic (v1) `yarn.lock`. Read by SBOM collection only, where
      * it supersedes `packageJson` (which still supplies the roots).
      */
