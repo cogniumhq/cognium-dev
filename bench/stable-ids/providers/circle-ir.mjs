@@ -29,6 +29,7 @@ function load() {
 }
 
 function language(file) {
+  if (file.endsWith('.java')) return 'java';
   return file.endsWith('.tsx') ? 'tsx' : 'typescript';
 }
 

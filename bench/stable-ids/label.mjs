@@ -503,7 +503,6 @@ export function labelPair(files, read) {
   const after = [];
   const partialBefore = new Set();
   const partialAfter = new Set();
-  const moves = [];
   for (const f of files) {
     if (f.before) {
       const r = declarationsOf(f.before, read('before', f.before));
@@ -515,8 +514,13 @@ export function labelPair(files, read) {
       if (r.partial) partialAfter.add(f.after);
       after.push(...r.decls);
     }
-    if (f.before && f.after && f.before !== f.after) moves.push(f);
   }
+  return labelFromDeclarations(files, { before, after, partialBefore, partialAfter });
+}
+
+/** Apply the stable-labels@1 rule to pre-parsed declarations from any language labeller. */
+export function labelFromDeclarations(files, { before, after, partialBefore, partialAfter }) {
+  const moves = files.filter(f => f.before && f.after && f.before !== f.after);
   const afterOf = new Map(files.filter(f => f.before).map(f => [f.before, f.after]));
   const group = list => {
     const m = new Map();

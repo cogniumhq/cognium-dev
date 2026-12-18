@@ -66,7 +66,7 @@ export function labelsText(records) {
 
 /** Paths a pair never labels even when they are TypeScript: build output, vendored and generated code, fixtures. */
 export function isExcludedPath(path) {
-  return /(^|\/)(dist|build|vendor|node_modules|__snapshots__|fixtures?)\//.test(path) || /\.(gen|generated)\.ts$/.test(path);
+  return /(^|\/)(dist|build|vendor|node_modules|__snapshots__|fixtures?)\//.test(path) || /\.(gen|generated)\.(?:ts|java)$/.test(path);
 }
 
 export function corpusRoot(env = process.env) {
