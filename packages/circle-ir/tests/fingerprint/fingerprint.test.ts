@@ -17,6 +17,7 @@ import {
   FINGERPRINT_SCHEME,
   type FunctionFingerprint,
 } from '../../src/fingerprint/index.js';
+import { literalLabel } from '../../src/fingerprint/labels.js';
 
 beforeAll(async () => {
   await initParser();
@@ -355,5 +356,42 @@ describe('large bodies and a shared tree', () => {
     const a = await fns('function outer(a: number) { const k = a + 1; return [1].map(x => x + k); }', 'typescript');
     const b = await fns('function outer(q: number) { const z = q + 1; return [1].map(y => y + z); }', 'typescript');
     expect(a.map(f => f.fp_exact)).toEqual(b.map(f => f.fp_exact));
+  });
+});
+
+describe('hex and suffixed numeric literals', () => {
+  const numNode = (text: string, type = 'number') => ({ type, text }) as Parameters<typeof literalLabel>[0];
+
+  it('preserves trailing hex digits f/F/d/D instead of stripping them as float/double suffixes', () => {
+    expect(literalLabel(numNode('0xFF', 'hex_integer_literal'))).toBe('n:255');
+    expect(literalLabel(numNode('0xD', 'hex_integer_literal'))).toBe('n:13');
+    expect(literalLabel(numNode('0xdf', 'number'))).toBe('n:223');
+    expect(literalLabel(numNode('0xFFL', 'hex_integer_literal'))).toBe('n:255');
+    expect(literalLabel(numNode('0xFFn', 'number'))).toBe('n:255');
+    expect(literalLabel(numNode('0x100', 'number'))).toBe('n:256');
+    expect(literalLabel(numNode('0x101', 'number'))).toBe('n~5');
+    expect(literalLabel(numNode('42L', 'decimal_integer_literal'))).toBe('n:42');
+    expect(literalLabel(numNode('42n', 'number'))).toBe('n:42');
+    expect(literalLabel(numNode('1.5f', 'decimal_floating_point_literal'))).toBe('n:1.5');
+    expect(literalLabel(numNode('2.5D', 'decimal_floating_point_literal'))).toBe('n:2.5');
+  });
+
+  it('distinguishes 0xFF from 0xF and matches 255 in both TS and Java fingerprints', async () => {
+    const tsFF = await one('function f() { return 0xFF; }', 'typescript', 'f');
+    const tsF = await one('function f() { return 0xF; }', 'typescript', 'f');
+    const ts255 = await one('function f() { return 255; }', 'typescript', 'f');
+    const tsD = await one('function f() { return 0xD; }', 'typescript', 'f');
+    const ts13 = await one('function f() { return 13; }', 'typescript', 'f');
+    expect(tsFF.fp_exact).not.toBe(tsF.fp_exact);
+    expect(tsFF.fp_exact).toBe(ts255.fp_exact);
+    expect(tsD.fp_exact).toBe(ts13.fp_exact);
+
+    const javaFF = await one('class A { int f() { return 0xFF; } }', 'java', 'f');
+    const javaF = await one('class A { int f() { return 0xF; } }', 'java', 'f');
+    const java255 = await one('class A { int f() { return 255; } }', 'java', 'f');
+    const javaFFL = await one('class A { long f() { return 0xFFL; } }', 'java', 'f');
+    expect(javaFF.fp_exact).not.toBe(javaF.fp_exact);
+    expect(javaFF.fp_exact).toBe(java255.fp_exact);
+    expect(javaFFL.fp_exact).toBe(javaFF.fp_exact);
   });
 });
