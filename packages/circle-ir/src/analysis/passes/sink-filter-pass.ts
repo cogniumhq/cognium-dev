@@ -4714,12 +4714,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // object literal with an ORM builder key (`where`/`select`/…) — a bound
     // parameter, not a raw query. Raw `db.query("… WHERE …")` has no `key:`
     // colon and is kept.
-    if (['javascript', 'typescript'].includes(language)) {
+    if (['javascript', 'typescript', 'tsx'].includes(language)) {
       const sourceLines = ctx.code.split('\n');
       filtered = filtered.filter(sink => {
         if (sink.type !== 'sql_injection' && sink.type !== 'nosql_injection') return true;
-        const sinkLineText = sourceLines[sink.line - 1] ?? '';
-        return !ORM_BUILDER_KEY_RE.test(sinkLineText);
+        const arg0 = sink.method ? jsCallFirstArgText(sourceLines, sink.line, sink.method) : null;
+        const target = arg0 ?? sourceLines.slice(sink.line - 1, sink.line + 5).join('\n');
+        return !ORM_BUILDER_KEY_RE.test(target);
       });
     }
 
