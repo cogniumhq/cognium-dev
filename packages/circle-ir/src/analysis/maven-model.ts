@@ -813,22 +813,46 @@ function builtInPropertiesFor(coords: MavenCoords, parent: MavenParent | null): 
  * over parent), and resolves each project dependency's version without ever
  * dropping a dependency or guessing an unknown version.
  */
-export function resolveMavenModelOffline(
-  pomPath: string,
-  poms: ReadonlyMap<string, string>,
-  options: ResolveMavenOfflineOptions = {},
-): ResolvedMavenModel {
-  const maxParentDepth = options.maxParentDepth ?? 10;
-  const includeActiveProfiles = options.includeActiveByDefaultProfiles ?? false;
+interface ParentChainEntry {
+  path: string;
+  model: MavenModel;
+}
 
-  const normalizedPoms = new Map<string, string>();
-  for (const [k, v] of poms) normalizedPoms.set(normalizePosixPath(k), v);
+type ManagedPin = {
+  dep: MavenDependency;
+  source: 'dependencyManagement' | 'parent';
+};
 
-  const startPath = normalizePosixPath(pomPath);
-  const startXml = normalizedPoms.get(startPath) ?? '';
-  const startModel = parseMavenModel(startXml, options.warn);
+function findMatchingParentPom(
+  currentPath: string,
+  parentRef: MavenParent,
+  normalizedPoms: ReadonlyMap<string, string>,
+  visited: ReadonlySet<string>,
+  warn?: ManifestWarning,
+): ParentChainEntry | null {
+  if (parentRef.relativePath === null) return null;
+  const candidates = resolveRelativePomPath(currentPath, parentRef.relativePath);
+  for (const candPath of candidates) {
+    const candXml = normalizedPoms.get(candPath);
+    if (candXml === undefined || visited.has(candPath)) continue;
+    const candModel = parseMavenModel(candXml, warn);
+    if (candModel.coords.artifactId !== parentRef.artifactId) continue;
+    if (parentRef.groupId && candModel.coords.groupId && candModel.coords.groupId !== parentRef.groupId) {
+      continue;
+    }
+    return { path: candPath, model: candModel };
+  }
+  return null;
+}
 
-  const chain: Array<{ path: string; model: MavenModel }> = [{ path: startPath, model: startModel }];
+function walkMavenParentChain(
+  startPath: string,
+  startModel: MavenModel,
+  normalizedPoms: ReadonlyMap<string, string>,
+  maxParentDepth: number,
+  warn?: ManifestWarning,
+): { chain: ParentChainEntry[]; unresolvedParent: MavenParent | null } {
+  const chain: ParentChainEntry[] = [{ path: startPath, model: startModel }];
   const visited = new Set<string>([startPath]);
   let unresolvedParent: MavenParent | null = null;
 
@@ -836,25 +860,7 @@ export function resolveMavenModelOffline(
     const current = chain[chain.length - 1];
     const parentRef = current.model.parent;
     if (!parentRef) break;
-    if (parentRef.relativePath === null) {
-      unresolvedParent = parentRef;
-      break;
-    }
-
-    const candidates = resolveRelativePomPath(current.path, parentRef.relativePath);
-    let matched: { path: string; model: MavenModel } | null = null;
-    for (const candPath of candidates) {
-      const candXml = normalizedPoms.get(candPath);
-      if (candXml === undefined || visited.has(candPath)) continue;
-      const candModel = parseMavenModel(candXml, options.warn);
-      if (candModel.coords.artifactId !== parentRef.artifactId) continue;
-      if (parentRef.groupId && candModel.coords.groupId && candModel.coords.groupId !== parentRef.groupId) {
-        continue;
-      }
-      matched = { path: candPath, model: candModel };
-      break;
-    }
-
+    const matched = findMatchingParentPom(current.path, parentRef, normalizedPoms, visited, warn);
     if (!matched) {
       unresolvedParent = parentRef;
       break;
@@ -867,39 +873,32 @@ export function resolveMavenModelOffline(
     unresolvedParent = chain[chain.length - 1].model.parent;
   }
 
-  let effGroupId = startModel.coords.groupId;
-  let effVersion = startModel.coords.version;
-  for (let i = 1; i < chain.length && (!effGroupId || !effVersion); i++) {
-    effGroupId = effGroupId ?? chain[i].model.coords.groupId;
-    effVersion = effVersion ?? chain[i].model.coords.version;
-  }
-  const rawCoords: MavenCoords = {
-    groupId: effGroupId,
-    artifactId: startModel.coords.artifactId,
-    version: effVersion,
-    packaging: startModel.coords.packaging,
-  };
+  return { chain, unresolvedParent };
+}
 
-  const mergedRawProps = new Map<string, string>(builtInPropertiesFor(rawCoords, startModel.parent));
+function mergeMavenChainProperties(
+  chain: readonly ParentChainEntry[],
+  rawCoords: MavenCoords,
+  includeActiveProfiles: boolean,
+): Map<string, string> {
+  const mergedRawProps = new Map<string, string>(builtInPropertiesFor(rawCoords, chain[0].model.parent));
   for (let i = chain.length - 1; i >= 0; i--) {
     for (const [k, v] of chain[i].model.properties) mergedRawProps.set(k, v);
-    if (includeActiveProfiles) {
-      for (const prof of chain[i].model.profiles) {
-        if (!prof.activeByDefault) continue;
-        for (const [k, v] of prof.properties) mergedRawProps.set(k, v);
-      }
+    if (!includeActiveProfiles) continue;
+    for (const prof of chain[i].model.profiles) {
+      if (!prof.activeByDefault) continue;
+      for (const [k, v] of prof.properties) mergedRawProps.set(k, v);
     }
   }
-  const properties = resolveMavenProperties(mergedRawProps);
+  return resolveMavenProperties(mergedRawProps);
+}
 
-  const coords: MavenCoords = {
-    groupId: rawCoords.groupId ? interpolateMavenValue(rawCoords.groupId, properties).value : null,
-    artifactId: rawCoords.artifactId ? interpolateMavenValue(rawCoords.artifactId, properties).value : null,
-    version: rawCoords.version ? interpolateMavenValue(rawCoords.version, properties).value : null,
-    packaging: rawCoords.packaging,
-  };
-
-  const managedPins = new Map<string, { dep: MavenDependency; source: 'dependencyManagement' | 'parent' }>();
+function collectManagedDependencies(
+  chain: readonly ParentChainEntry[],
+  properties: ReadonlyMap<string, string>,
+  includeActiveProfiles: boolean,
+): { managedPins: Map<string, ManagedPin>; bomImports: MavenDependency[] } {
+  const managedPins = new Map<string, ManagedPin>();
   const bomImports: MavenDependency[] = [];
 
   const recordManagement = (
@@ -925,13 +924,20 @@ export function resolveMavenModelOffline(
   for (let i = 0; i < chain.length; i++) {
     const src: 'dependencyManagement' | 'parent' = i === 0 ? 'dependencyManagement' : 'parent';
     recordManagement(chain[i].model.dependencyManagement, src);
-    if (includeActiveProfiles) {
-      for (const prof of chain[i].model.profiles) {
-        if (prof.activeByDefault) recordManagement(prof.dependencyManagement, src);
-      }
+    if (!includeActiveProfiles) continue;
+    for (const prof of chain[i].model.profiles) {
+      if (prof.activeByDefault) recordManagement(prof.dependencyManagement, src);
     }
   }
 
+  return { managedPins, bomImports };
+}
+
+function collectDeclaredDependencies(
+  chain: readonly ParentChainEntry[],
+  properties: ReadonlyMap<string, string>,
+  includeActiveProfiles: boolean,
+): MavenDependency[] {
   const rawDeps: MavenDependency[] = [];
   const seenDepKeys = new Set<string>();
   const addDeps = (deps: readonly MavenDependency[]): void => {
@@ -946,101 +952,140 @@ export function resolveMavenModelOffline(
   };
   for (let i = 0; i < chain.length; i++) {
     addDeps(chain[i].model.dependencies);
-    if (includeActiveProfiles) {
-      for (const prof of chain[i].model.profiles) {
-        if (prof.activeByDefault) addDeps(prof.dependencies);
-      }
+    if (!includeActiveProfiles) continue;
+    for (const prof of chain[i].model.profiles) {
+      if (prof.activeByDefault) addDeps(prof.dependencies);
     }
   }
+  return rawDeps;
+}
 
-  const dependencies: ResolvedMavenDependency[] = rawDeps.map((d) => {
-    const key = managementKey(d);
-    const managed = managedPins.get(key);
-    const scope = d.scope ?? managed?.dep.scope ?? 'compile';
-    const type = d.type ?? 'jar';
-    const exclusions = d.exclusions.length > 0 ? d.exclusions : (managed?.dep.exclusions ?? []);
+function resolveSingleDependency(
+  d: MavenDependency,
+  managed: ManagedPin | undefined,
+  properties: ReadonlyMap<string, string>,
+  hasBomImports: boolean,
+  hasUnresolvedParent: boolean,
+): ResolvedMavenDependency {
+  const base = {
+    groupId: d.groupId,
+    artifactId: d.artifactId,
+    scope: d.scope ?? managed?.dep.scope ?? 'compile',
+    type: d.type ?? 'jar',
+    classifier: d.classifier,
+    optional: d.optional,
+    exclusions: d.exclusions.length > 0 ? d.exclusions : (managed?.dep.exclusions ?? []),
+  };
 
-    if (d.version !== null) {
-      if (!d.version.includes('${')) {
-        return {
-          groupId: d.groupId,
-          artifactId: d.artifactId,
-          declaredVersion: d.version,
-          resolvedVersion: d.version,
-          versionSource: 'manifest',
-          unresolvedReason: null,
-          scope,
-          type,
-          classifier: d.classifier,
-          optional: d.optional,
-          exclusions,
-        };
-      }
-      const interp = interpolateMavenValue(d.version, properties);
+  if (d.version !== null) {
+    if (!d.version.includes('${')) {
       return {
-        groupId: d.groupId,
-        artifactId: d.artifactId,
+        ...base,
         declaredVersion: d.version,
-        resolvedVersion: interp.resolved ? interp.value : null,
-        versionSource: interp.resolved ? 'property' : null,
-        unresolvedReason: interp.resolved ? null : 'unresolved-property',
-        scope,
-        type,
-        classifier: d.classifier,
-        optional: d.optional,
-        exclusions,
+        resolvedVersion: d.version,
+        versionSource: 'manifest',
+        unresolvedReason: null,
       };
     }
-
-    if (managed?.dep.version) {
-      const interp = interpolateMavenValue(managed.dep.version, properties);
-      return {
-        groupId: d.groupId,
-        artifactId: d.artifactId,
-        declaredVersion: null,
-        resolvedVersion: interp.resolved ? interp.value : null,
-        versionSource: interp.resolved ? managed.source : null,
-        unresolvedReason: interp.resolved ? null : 'unresolved-property',
-        scope,
-        type,
-        classifier: d.classifier,
-        optional: d.optional,
-        exclusions,
-      };
-    }
-
-    const unresolvedReason: MavenUnresolvedReason =
-      bomImports.length > 0
-        ? 'import-bom-offline'
-        : unresolvedParent !== null
-          ? 'missing-parent'
-          : 'no-version';
-
+    const interp = interpolateMavenValue(d.version, properties);
     return {
-      groupId: d.groupId,
-      artifactId: d.artifactId,
-      declaredVersion: null,
-      resolvedVersion: null,
-      versionSource: null,
-      unresolvedReason,
-      scope,
-      type,
-      classifier: d.classifier,
-      optional: d.optional,
-      exclusions,
+      ...base,
+      declaredVersion: d.version,
+      resolvedVersion: interp.resolved ? interp.value : null,
+      versionSource: interp.resolved ? 'property' : null,
+      unresolvedReason: interp.resolved ? null : 'unresolved-property',
     };
-  });
+  }
 
+  if (managed?.dep.version) {
+    const interp = interpolateMavenValue(managed.dep.version, properties);
+    return {
+      ...base,
+      declaredVersion: null,
+      resolvedVersion: interp.resolved ? interp.value : null,
+      versionSource: interp.resolved ? managed.source : null,
+      unresolvedReason: interp.resolved ? null : 'unresolved-property',
+    };
+  }
+
+  const unresolvedReason: MavenUnresolvedReason = hasBomImports
+    ? 'import-bom-offline'
+    : hasUnresolvedParent
+      ? 'missing-parent'
+      : 'no-version';
+
+  return {
+    ...base,
+    declaredVersion: null,
+    resolvedVersion: null,
+    versionSource: null,
+    unresolvedReason,
+  };
+}
+
+function collectEffectiveModules(startModel: MavenModel, includeActiveProfiles: boolean): string[] {
   const modules = [...startModel.modules];
-  if (includeActiveProfiles) {
-    for (const prof of startModel.profiles) {
-      if (prof.activeByDefault) {
-        for (const mod of prof.modules) {
-          if (!modules.includes(mod)) modules.push(mod);
-        }
-      }
+  if (!includeActiveProfiles) return modules;
+  for (const prof of startModel.profiles) {
+    if (!prof.activeByDefault) continue;
+    for (const mod of prof.modules) {
+      if (!modules.includes(mod)) modules.push(mod);
     }
   }
+  return modules;
+}
+
+export function resolveMavenModelOffline(
+  pomPath: string,
+  poms: ReadonlyMap<string, string>,
+  options: ResolveMavenOfflineOptions = {},
+): ResolvedMavenModel {
+  const maxParentDepth = options.maxParentDepth ?? 10;
+  const includeActiveProfiles = options.includeActiveByDefaultProfiles ?? false;
+
+  const normalizedPoms = new Map<string, string>();
+  for (const [k, v] of poms) normalizedPoms.set(normalizePosixPath(k), v);
+
+  const startPath = normalizePosixPath(pomPath);
+  const startXml = normalizedPoms.get(startPath) ?? '';
+  const startModel = parseMavenModel(startXml, options.warn);
+
+  const { chain, unresolvedParent } = walkMavenParentChain(
+    startPath,
+    startModel,
+    normalizedPoms,
+    maxParentDepth,
+    options.warn,
+  );
+
+  let effGroupId = startModel.coords.groupId;
+  let effVersion = startModel.coords.version;
+  for (let i = 1; i < chain.length && (!effGroupId || !effVersion); i++) {
+    effGroupId = effGroupId ?? chain[i].model.coords.groupId;
+    effVersion = effVersion ?? chain[i].model.coords.version;
+  }
+  const rawCoords: MavenCoords = {
+    groupId: effGroupId,
+    artifactId: startModel.coords.artifactId,
+    version: effVersion,
+    packaging: startModel.coords.packaging,
+  };
+
+  const properties = mergeMavenChainProperties(chain, rawCoords, includeActiveProfiles);
+
+  const coords: MavenCoords = {
+    groupId: rawCoords.groupId ? interpolateMavenValue(rawCoords.groupId, properties).value : null,
+    artifactId: rawCoords.artifactId ? interpolateMavenValue(rawCoords.artifactId, properties).value : null,
+    version: rawCoords.version ? interpolateMavenValue(rawCoords.version, properties).value : null,
+    packaging: rawCoords.packaging,
+  };
+
+  const { managedPins, bomImports } = collectManagedDependencies(chain, properties, includeActiveProfiles);
+  const rawDeps = collectDeclaredDependencies(chain, properties, includeActiveProfiles);
+  const dependencies = rawDeps.map((d) =>
+    resolveSingleDependency(d, managedPins.get(managementKey(d)), properties, bomImports.length > 0, unresolvedParent !== null),
+  );
+  const modules = collectEffectiveModules(startModel, includeActiveProfiles);
 
   return {
     path: startPath,
