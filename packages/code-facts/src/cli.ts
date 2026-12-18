@@ -4,9 +4,11 @@
  * Arrow IPC folder (`<relation>.arrow` + `manifest.json`) for Java, TypeScript,
  * or JavaScript trees (end-to-end-model D33 / CF-D33 option (a)).
  */
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { exportFacts2Arrow, type FactsArrowLanguage } from './facts-arrow.js';
 
-const USAGE = [
+export const USAGE = [
   'Usage: code-facts <dir> --out <facts-dir> [--language java|ts|js] [--exported-packages]',
   '',
   'Write a facts@2 Arrow IPC folder (<relation>.arrow + manifest.json) for a',
@@ -20,13 +22,15 @@ const USAGE = [
   '',
 ].join('\n');
 
-function parseArgs(argv: readonly string[]): {
+export interface ParsedCliArgs {
   help: boolean;
   root?: string;
   outDir?: string;
   language?: FactsArrowLanguage;
   exportedPackages: boolean;
-} {
+}
+
+export function parseArgs(argv: readonly string[]): ParsedCliArgs {
   let root: string | undefined;
   let outDir: string | undefined;
   let language: string | undefined;
@@ -71,24 +75,37 @@ function parseArgs(argv: readonly string[]): {
   };
 }
 
-async function main(): Promise<void> {
-  let parsed;
+export interface CliIo {
+  stdout: (chunk: string) => void;
+  stderr: (chunk: string) => void;
+}
+
+export async function runCli(
+  argv: readonly string[],
+  io: CliIo = {
+    stdout: (chunk) => {
+      process.stdout.write(chunk);
+    },
+    stderr: (chunk) => {
+      process.stderr.write(chunk);
+    },
+  },
+): Promise<number> {
+  let parsed: ParsedCliArgs;
   try {
-    parsed = parseArgs(process.argv.slice(2));
+    parsed = parseArgs(argv);
   } catch (err) {
-    process.stderr.write(`code-facts: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
-    process.exitCode = 2;
-    return;
+    io.stderr(`code-facts: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
+    return 2;
   }
 
   if (parsed.help) {
-    process.stdout.write(USAGE);
-    return;
+    io.stdout(USAGE);
+    return 0;
   }
   if (!parsed.root || !parsed.outDir) {
-    process.stderr.write(`code-facts: both <dir> and --out <facts-dir> are required\n${USAGE}`);
-    process.exitCode = 2;
-    return;
+    io.stderr(`code-facts: both <dir> and --out <facts-dir> are required\n${USAGE}`);
+    return 2;
   }
 
   try {
@@ -98,11 +115,17 @@ async function main(): Promise<void> {
       ...(parsed.exportedPackages ? { exportedPackages: true } : {}),
     });
     const relCount = Object.keys(res.facts.relations).length;
-    process.stderr.write(`Wrote ${res.scheme} (${relCount} relations + manifest.json) to ${res.outDir}\n`);
+    io.stderr(`Wrote ${res.scheme} (${relCount} relations + manifest.json) to ${res.outDir}\n`);
+    return 0;
   } catch (err) {
-    process.stderr.write(`code-facts: ${err instanceof Error ? err.message : String(err)}\n`);
-    process.exitCode = 2;
+    io.stderr(`code-facts: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 2;
   }
 }
 
-void main();
+/* v8 ignore next 7 */
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  void runCli(process.argv.slice(2)).then((code) => {
+    if (code !== 0) process.exitCode = code;
+  });
+}
