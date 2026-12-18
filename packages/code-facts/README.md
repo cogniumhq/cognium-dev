@@ -34,9 +34,9 @@ Languages: Java, JavaScript, TypeScript, Python.
 
 Requires a circle-ir release that includes `pathSetDiff`, `remedyClassOf`, `deriveBranchFacts` and `remedyClassOf`'s `scope` option, which is the release after 4.17.0.
 
-## `facts@2` Arrow folder export (Conformis / Illata reads, D33)
+## `facts@2` Arrow folder export (read-only Illata queries, D33)
 
-For read-only Illata queries (`illata-query` / Conformis `--facts <dir>`), `@cognium/code-facts` also writes the `facts@2` Arrow IPC folder (`<relation>.arrow` for each of the 12 `facts@2` relations plus `manifest.json`) for Java, TypeScript, and JavaScript trees:
+For read-only Illata queries (`illata-query`), `@cognium/code-facts` also writes the `facts@2` Arrow IPC folder (`<relation>.arrow` for each of the 12 `facts@2` relations plus `manifest.json`) for Java, TypeScript, and JavaScript trees:
 
 ```bash
 npx @cognium/code-facts /path/to/repo --out /path/to/facts-dir

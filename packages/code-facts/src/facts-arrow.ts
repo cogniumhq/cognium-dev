@@ -1,5 +1,5 @@
 /**
- * `facts@2` Arrow IPC folder export for Conformis read-only Illata queries
+ * `facts@2` Arrow IPC folder export for read-only Illata queries
  * (end-to-end-model D33 / CF-D33 option (a)).
  *
  * Produces the same `<dir>/<relation>.arrow` + `<dir>/manifest.json` folder
