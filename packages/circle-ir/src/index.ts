@@ -84,6 +84,28 @@ export type {
   ManifestWarning,
 } from './analysis/sbom.js';
 
+// Section-aware Maven POM model and offline resolver
+export {
+  parseMavenModel,
+  resolveMavenProperties,
+  interpolateMavenValue,
+  resolveMavenModelOffline,
+} from './analysis/maven-model.js';
+export type {
+  MavenCoords,
+  MavenParent,
+  MavenExclusion,
+  MavenDependency,
+  MavenDependencyManagement,
+  MavenProfile,
+  MavenModel,
+  MavenVersionSource,
+  MavenUnresolvedReason,
+  ResolvedMavenDependency,
+  ResolveMavenOfflineOptions,
+  ResolvedMavenModel,
+} from './analysis/maven-model.js';
+
 // Known-vulnerability matching against caller-supplied OSV records (deterministic)
 export { compareMavenVersions, canonicalMavenVersion } from './analysis/maven-version.js';
 export { compareSemver, parseSemver } from './analysis/semver-version.js';
