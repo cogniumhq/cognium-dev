@@ -1299,6 +1299,14 @@ async function analyzeFile(
     return unsupportedLanguageIR(code, filePath, language);
   }
 
+  if (language === 'java') {
+    const { detectJavaUnsupportedSyntax } = await import('./core/java-unsupported-syntax.js');
+    const javaUnsupported = detectJavaUnsupportedSyntax(code);
+    if (javaUnsupported) {
+      return unsupportedSyntaxIR(code, filePath, language, javaUnsupported);
+    }
+  }
+
   const tParse = phaseStart();
   const tree = await parse(code, parseGrammar);
   phaseEnd('parse', tParse);
@@ -1891,6 +1899,15 @@ async function analyzeFile(
  * clean file with no findings.
  */
 function unsupportedLanguageIR(code: string, filePath: string, language: SupportedLanguage): CircleIR {
+  return unsupportedSyntaxIR(code, filePath, language, `no ${language} grammar is available`);
+}
+
+function unsupportedSyntaxIR(
+  code: string,
+  filePath: string,
+  language: SupportedLanguage,
+  reason: string,
+): CircleIR {
   return {
     meta: extractMeta(code, null, filePath, language),
     types: [],
@@ -1904,7 +1921,7 @@ function unsupportedLanguageIR(code: string, filePath: string, language: Support
     enriched: {},
     parse_status: {
       state: 'unsupported',
-      reason: `no ${language} grammar is available`,
+      reason,
       success: false,
       has_errors: false,
       error_count: 0,
