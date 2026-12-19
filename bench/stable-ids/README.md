@@ -189,3 +189,20 @@ output. Changing the labelling rule means a new rule version, a new seal and a
 new digest; `verify --relabel` re-derives every label from the fetched corpus
 and must reproduce the sealed files byte for byte (the manifest records the
 TypeScript version that sealed them).
+
+## Java conformance set
+
+A sibling 30-pair Java set lives in `bench/stable-ids/java/` (`stable-ids-java`).
+Pass `--dir bench/stable-ids/java` to any command:
+
+    node bench/stable-ids/run.mjs verify --dir bench/stable-ids/java
+    node bench/stable-ids/run.mjs fetch  --dir bench/stable-ids/java
+    node bench/stable-ids/run.mjs check  --dir bench/stable-ids/java
+    node bench/stable-ids/run.mjs score  --dir bench/stable-ids/java
+
+The Java labeller (`label-java.mjs` + `JavaAst.java`) parses Java sources with
+JDK 17's standard `javac` Compiler Tree API (`com.sun.source.tree.*`), never
+calls the engine, and feeds its declarations into the same `stable-labels@1`
+rule in `label.mjs`. `verify` and `check` need no JDK; `verify --relabel`
+and `seal --language java` require `javac` and `java` (JDK 17+) on `PATH`.
+
