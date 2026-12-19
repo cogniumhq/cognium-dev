@@ -1086,6 +1086,24 @@ function neutralizeOverlongLines(code: string): { code: string; dropped: number 
   return { code: out, dropped };
 }
 
+/** cognium-dev#1307 — surface omitted over-long / minified lines in `parse_status`. */
+function parseStatusWithOmittedOverlongLines(
+  status: ReturnType<typeof extractParseStatus>,
+  omittedLineCount: number,
+): ReturnType<typeof extractParseStatus> & { reason?: string } {
+  if (omittedLineCount <= 0) {
+    return status;
+  }
+  const omitted = `${omittedLineCount} line(s) exceeded ${MAX_ANALYZABLE_LINE_LENGTH} characters and were omitted before parse`;
+  return {
+    ...status,
+    state: 'partial',
+    reason: omitted,
+    has_errors: true,
+    success: false,
+  };
+}
+
 /**
  * Thrown by `analyze()` when `AnalyzerOptions.fileTimeoutMs` is set and the
  * file's analysis passes it (cognium-dev#1007).
@@ -1251,7 +1269,8 @@ async function analyzeFile(
   // attach it to the IR so consumers can distinguish "no findings" from
   // "no findings because the parser dropped half the file".
   const tParseStatus = phaseStart();
-  const parseStatus = extractParseStatus(tree);
+  let parseStatus = extractParseStatus(tree);
+  parseStatus = parseStatusWithOmittedOverlongLines(parseStatus, neutralized.dropped);
   phaseEnd('extractParseStatus', tParseStatus);
   checkDeadline('extractParseStatus');
   if (parseStatus.has_errors) {
@@ -1296,7 +1315,7 @@ async function analyzeFile(
       taint: { sources: [], sinks: [], sanitizers: [] },
       imports: [], exports: [], unresolved: [], enriched: {},
       metrics: { file: filePath, metrics: [] },
-      parse_status: parseStatus,
+      parse_status: parseStatusWithOmittedOverlongLines(parseStatus, neutralized.dropped),
     };
   }
 
