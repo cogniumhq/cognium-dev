@@ -147,6 +147,64 @@ function isBoundParameterCall(
 }
 
 /**
+ * precision phase 2: the ldap3 Connection sinks (add / delete / modify / search /
+ * extend) are import-gated, but the receiver-name heuristic still lets db.add(x) or
+ * session.delete(x) in a file that also imports ldap3 through. True when this call is on
+ * such an ldap3 sink and the receiver is not shown to be an LDAP connection: it is not
+ * named for LDAP, has no resolved ldap3 / Connection type, and nothing in the file binds it
+ * to Connection(...), an LDAP call or a Connection annotation.
+ */
+function isNonLdapReceiver(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+  sourceLines: string[] | undefined,
+): boolean {
+  if (language !== 'python' || pattern.type !== 'ldap_injection' || pattern.class !== 'Connection') return false;
+  if (!pattern.requires_import?.includes('ldap3')) return false;
+  const receiver = (call.receiver ?? '').trim();
+  if (!receiver) return false;
+  if (/ldap/i.test(receiver) || /^(?:ldap3\.)?Connection\(/.test(receiver)) return false;
+  if (call.receiver_type === 'Connection' || (call.receiver_type_fqn ?? '').includes('ldap3')) return false;
+  if (!sourceLines) return false;
+  const name = receiver.replace(/^self\./, '');
+  if (!/^[A-Za-z_]\w*$/.test(name)) return false;
+  // Static patterns only: `name` is matched as a whole token, never interpolated into a RegExp.
+  const isWordChar = (ch: string | undefined): boolean => ch !== undefined && /\w/.test(ch);
+  const tokens = (line: string): Array<{ text: string; start: number; end: number }> => {
+    const out: Array<{ text: string; start: number; end: number }> = [];
+    for (const m of line.matchAll(/\w+/g)) out.push({ text: m[0], start: m.index, end: m.index + m[0].length });
+    return out;
+  };
+  for (const line of sourceLines) {
+    const toks = tokens(line);
+    // annotated: /\b${name}\s*:\s*(?:ldap3\.)?Connection\b/
+    if (toks.some((t) => {
+      if (t.text !== name || isWordChar(line[t.start - 1])) return false;
+      const rest = line.slice(t.end);
+      const m = /^\s*:\s*(?:ldap3\.)?Connection/.exec(rest);
+      return m !== null && !isWordChar(rest[m[0].length]);
+    })) return false;
+    // bound: /\b${name}\b\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)/ (first match on the line)
+    for (const t of toks) {
+      if (t.text !== name || isWordChar(line[t.start - 1]) || isWordChar(line[t.end])) continue;
+      const m = /^\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)/.exec(line.slice(t.end));
+      if (m) {
+        if (/Connection\s*\(|ldap/i.test(m[1])) return false;
+        break;
+      }
+    }
+    // withAs: /\bas\s+${name}\b/
+    if (/Connection\s*\(|ldap/i.test(line) && toks.some((t, k) =>
+      t.text === name && k > 0 && toks[k - 1].text === 'as'
+      && !isWordChar(line[toks[k - 1].start - 1])
+      && /^\s+$/.test(line.slice(toks[k - 1].end, t.start))
+      && !isWordChar(line[t.end]))) return false;
+  }
+  return true;
+}
+
+/**
  * `SinkPattern.requires_import`: the file imports one of the listed modules
  * (exact name, or a subpath of it). Patterns without the field always apply.
  */
@@ -2788,6 +2846,11 @@ function findSinks(
         // `.prepare(...)` in this file. Values bound to a prepared statement
         // are parameters, not SQL text.
         if (isBoundParameterCall(call, pattern, sourceLines)) {
+          continue;
+        }
+
+        // ldap3 sinks only on a receiver shown to be an LDAP connection (precision phase 2).
+        if (isNonLdapReceiver(call, pattern, language, sourceLines)) {
           continue;
         }
 

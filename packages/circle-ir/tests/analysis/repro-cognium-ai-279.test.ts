@@ -62,6 +62,41 @@ export async function f(client, req) {
 }`;
     expect(fires(await analyze(code, 'd.ts', 'typescript'))).toBe(true);
   });
+
+  it('does NOT flag multi-line ORM find({ where: ... }) as nosql injection', async () => {
+    const code = `
+export async function f(repo, req) {
+  const tenantId = req.query.tenantId;
+  return await repo.find({
+    where: { tenantId },
+    relations: ['owner'],
+  });
+}`;
+    expect(fires(await analyze(code, 'c-multi-nosql.ts', 'typescript'))).toBe(false);
+  });
+
+  it('does NOT flag multi-line ORM findOne({ where: ... }) as sql/nosql injection', async () => {
+    const code = `
+export async function f(prisma, req) {
+  const id = req.params.id;
+  return await prisma.user.findOne({
+    select: { id: true, email: true },
+    where: { id },
+  });
+}`;
+    expect(fires(await analyze(code, 'c-multi-sql.ts', 'typescript'))).toBe(false);
+  });
+
+  it('STILL flags multi-line MongoDB $where operator injection', async () => {
+    const code = `
+export async function f(collection, req) {
+  const name = req.query.name;
+  return await collection.find({
+    $where: "this.name == '" + name + "'",
+  });
+}`;
+    expect(fires(await analyze(code, 'd-multi-mongo.ts', 'typescript'))).toBe(true);
+  });
 });
 
 describe('cognium-ai#279 R-3: SSRF in a browser client component is a category error', () => {

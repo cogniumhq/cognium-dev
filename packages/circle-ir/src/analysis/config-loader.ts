@@ -2330,8 +2330,9 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'andHaving', type: 'sql_injection', cwe: 'CWE-89', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'orHaving',  type: 'sql_injection', cwe: 'CWE-89', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
-  // Browser DOM XSS sinks
-  { method: 'setAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1] },
+  // Browser DOM XSS sinks. precision phase 1: JS/TS only. Classless, so without
+  // a language scope it fired on Java `request.setAttribute` (a model write).
+  { method: 'setAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1], languages: ['javascript', 'typescript'] },
 
   // Angular DomSanitizer.bypassSecurityTrust* — CWE-79 (#184 Sprint 55).
   // These methods explicitly bypass Angular's built-in sanitizer; passing
@@ -3085,7 +3086,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // which subsumes mass assignment for JS sinks operating on plain Objects.
   // We keep the existing `mass_assignment` SinkType so consumers route the
   // findings the same way; only the CWE shifts to flag prototype-pollution.
-  { method: 'assign',           class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1, 2, 3], languages: ['javascript', 'typescript'] },
+  // precision phase 1: `Object.assign(target, req.body)` copies own enumerable
+  // keys (no walk into the prototype chain as a deep merge does), so it is
+  // mass assignment, CWE-915. Deep merges below stay CWE-1321.
+  { method: 'assign',           class: 'Object', type: 'mass_assignment', cwe: 'CWE-915',  severity: 'high', arg_positions: [1, 2, 3], languages: ['javascript', 'typescript'] },
   { method: 'defineProperty',   class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1, 2], languages: ['javascript', 'typescript'] },
   { method: 'defineProperties', class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1], languages: ['javascript', 'typescript'] },
   // Lodash bulk-merge helpers behave identically. `_.merge` and `lodash.merge`
