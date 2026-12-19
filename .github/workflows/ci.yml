@@ -63,7 +63,7 @@ jobs:
 
   build:
     name: build + typecheck
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted", "grace"]') }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'cognium-ci-public' }}
     # Container: the runner is persistent, unlike a GitHub-hosted one, so
     # without this the jobs share ~/.npm and leftover node_modules with every
     # other repo on the box. Must stay a glibc image (not alpine):
@@ -95,7 +95,7 @@ jobs:
 
   test:
     name: test — ${{ matrix.package }}
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted", "grace"]') }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'cognium-ci-public' }}
     container:
       image: node:22-bookworm
     timeout-minutes: 30
