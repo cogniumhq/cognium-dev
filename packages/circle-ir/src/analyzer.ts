@@ -196,7 +196,7 @@ import { SecurityHeadersPass, type SecurityHeadersOptions, checkInheritedCorsHea
 import { ScanSecretsPass } from './analysis/passes/scan-secrets-pass.js';
 import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver-taint-format-pass.js';
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
-import { scanProjectResources } from './analysis/project-resources.js';
+import { scanProjectResources, scanProjectLoginRateLimit } from './analysis/project-resources.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
@@ -2804,6 +2804,16 @@ async function analyzeProjectKeepingTrees(
   if (options.resources !== undefined && !disabledPasses.includes('scan-secrets')) {
     const resourceFindings = scanProjectResources(options.resources);
     if (resourceFindings.length > 0) projectAnalysis.resource_findings = resourceFindings;
+  }
+  // RealVuln Phase 2: login / password-reset / OTP endpoints in a project with no
+  // rate limiting or lockout anywhere (CWE-307, project-login-rate-limit.ts).
+  if (!disabledPasses.includes('login-rate-limit')) {
+    const loginFindings = scanProjectLoginRateLimit(
+      new Map(files.map(f => [f.filePath, f.code] as [string, string])),
+      options.resources,
+      deriveProjectRoot(files.map(f => f.filePath)),
+    );
+    if (loginFindings.length > 0) projectAnalysis.resource_findings = [...(projectAnalysis.resource_findings ?? []), ...loginFindings];
   }
   return projectAnalysis;
 }
