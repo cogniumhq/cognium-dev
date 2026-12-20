@@ -100,7 +100,8 @@ function annotationArgs(lines: string[], i: number): string {
 function relativeTo(path: string, root: string | undefined): string {
   const p = path.replace(/\\/g, '/');
   if (!root) return p;
-  const r = root.replace(/\\/g, '/').replace(/\/+$/, '');
+  let r = root.replace(/\\/g, '/');
+  while (r.endsWith('/')) r = r.slice(0, -1);
   return p.startsWith(r + '/') ? p.slice(r.length + 1) : p;
 }
 
