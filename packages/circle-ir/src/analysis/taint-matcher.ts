@@ -146,6 +146,24 @@ function isBoundParameterCall(
   return sourceLines.some((line) => assignedFromPrepare.test(line));
 }
 
+const AFTER_BOUND_RE = /^\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)/;
+const AFTER_ANNOTATED_RE = /^\s*:\s*(?:ldap3\.)?Connection\b/;
+const AS_NAME_RE = /\bas\s+([A-Za-z_]\w*)\b/g;
+
+/** The text that follows each whole-word occurrence of the identifier `name` in `line`. */
+function textAfterWord(line: string, name: string): string[] {
+  const out: string[] = [];
+  let from = line.indexOf(name);
+  while (from !== -1) {
+    const end = from + name.length;
+    const before = from === 0 ? '' : line[from - 1];
+    const after = end >= line.length ? '' : line[end];
+    if (!/\w/.test(before) && !/\w/.test(after)) out.push(line.slice(end));
+    from = line.indexOf(name, end);
+  }
+  return out;
+}
+
 /**
  * RealVuln Phase 2: the ldap3 Connection sinks (add / delete / modify / search /
  * extend) are import-gated, but the receiver-name heuristic still lets db.add(x) or
@@ -169,14 +187,14 @@ function isNonLdapReceiver(
   if (!sourceLines) return false;
   const name = receiver.replace(/^self\./, '');
   if (!/^[A-Za-z_]\w*$/.test(name)) return false;
-  const bound = new RegExp(String.raw`\b${name}\b\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)`);
-  const withAs = new RegExp(String.raw`\bas\s+${name}\b`);
-  const annotated = new RegExp(String.raw`\b${name}\s*:\s*(?:ldap3\.)?Connection\b`);
   for (const line of sourceLines) {
-    if (annotated.test(line)) return false;
-    const m = bound.exec(line);
-    if (m && /Connection\s*\(|ldap/i.test(m[1])) return false;
-    if (withAs.test(line) && /Connection\s*\(|ldap/i.test(line)) return false;
+    const tails = textAfterWord(line, name);
+    if (tails.some(t => AFTER_ANNOTATED_RE.test(t))) return false;
+    for (const t of tails) {
+      const m = AFTER_BOUND_RE.exec(t);
+      if (m && /Connection\s*\(|ldap/i.test(m[1])) return false;
+    }
+    if (/Connection\s*\(|ldap/i.test(line) && Array.from(line.matchAll(AS_NAME_RE)).some(x => x[1] === name)) return false;
   }
   return true;
 }
