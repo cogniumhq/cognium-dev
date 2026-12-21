@@ -12,12 +12,13 @@
  */
 import { describe, it, expect } from 'vitest';
 import { PlaintextPasswordStoragePass } from '../../../src/analysis/passes/plaintext-password-storage-pass.js';
+import type { SupportedLanguage } from '../../../src/types/index.js';
 import { makeIR, makeCtx, call } from './_pass-fixtures.js';
 
-const run = (calls: ReturnType<typeof call>[], language: string, code = '') => {
+const run = (calls: ReturnType<typeof call>[], language: SupportedLanguage, code = '') => {
   const ir = makeIR({
     meta: { circle_ir: '3.0', file: 'store', language, loc: 40, hash: '' },
-    calls: calls as never,
+    calls,
   });
   const ctx = makeCtx(ir, code, language);
   new PlaintextPasswordStoragePass().run(ctx);
@@ -131,11 +132,23 @@ describe('PlaintextPasswordStoragePass — serializers, writelines, redis', () =
   });
 
   it('flags json.dumps of a credential in Python', () => {
+    // Records current behaviour: `dumps` only serialises, it does not persist,
+    // so this is arguably a false positive. If the pass narrows to `dump`,
+    // update this case rather than treating it as a regression.
     const ctx = run(
       [call('json', 'dumps', [['password', 'password']])],
       'python',
     );
     expect(ctx.findings).toHaveLength(1);
+  });
+
+  it('flags yaml.dump(password, f) in Python', () => {
+    const ctx = run(
+      [call('yaml', 'dump', [['password', 'password'], ['f']])],
+      'python',
+    );
+    expect(ctx.findings).toHaveLength(1);
+    expect(ctx.findings[0].evidence?.api).toBe('yaml.dump');
   });
 
   it('flags writelines(passwords) on a Python file handle', () => {
@@ -162,6 +175,16 @@ describe('PlaintextPasswordStoragePass — serializers, writelines, redis', () =
       'javascript',
     );
     expect(ctx.findings).toHaveLength(1);
+  });
+
+  it('does not flag redis.set when the credential is the key, not the value', () => {
+    // redis.set reads the stored value at position 1; a credential-named key
+    // at position 0 is not a stored secret.
+    const ctx = run(
+      [call('redis', 'set', [['password', 'password'], ['"v"']])],
+      'python',
+    );
+    expect(ctx.findings).toHaveLength(0);
   });
 
   it('does not flag redis.get(key): nothing is stored', () => {

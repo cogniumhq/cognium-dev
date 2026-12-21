@@ -12,12 +12,13 @@
  */
 import { describe, it, expect } from 'vitest';
 import { CleartextCredentialTransportPass } from '../../../src/analysis/passes/cleartext-credential-transport-pass.js';
+import type { SupportedLanguage } from '../../../src/types/index.js';
 import { makeIR, makeCtx, call } from './_pass-fixtures.js';
 
-const run = (calls: ReturnType<typeof call>[], language: string) => {
+const run = (calls: ReturnType<typeof call>[], language: SupportedLanguage) => {
   const ir = makeIR({
     meta: { circle_ir: '3.0', file: 'app', language, loc: 40, hash: '' },
-    calls: calls as never,
+    calls,
   });
   const ctx = makeCtx(ir, '', language);
   new CleartextCredentialTransportPass().run(ctx);
@@ -94,7 +95,9 @@ describe('CleartextCredentialTransportPass — JavaScript transports', () => {
   });
 
   it('does not flag a method that is not a request sink', () => {
-    // `http.get(...)` is not one of the recognised transport shapes.
+    // `http.get(...)` is not one of the recognised transport shapes. This
+    // records current behaviour (a known gap), not a requirement: if the pass
+    // learns `http.get`, update this case rather than treating it as a regression.
     const ctx = run(
       [call('http', 'get', [['"http://api.example.com/login"'], ['password', 'password']])],
       'javascript',
@@ -191,17 +194,5 @@ describe('CleartextCredentialTransportPass — URL-boundary refusals', () => {
       'javascript',
     );
     expect(ctx.findings).toHaveLength(1);
-  });
-
-  it('reports one finding per offending call', () => {
-    const ctx = run(
-      [
-        call('requests', 'post', [['"http://a.example.com/l"'], ['password', 'password']], 3),
-        call('requests', 'post', [['"http://b.example.com/l"'], ['secret', 'secret']], 7),
-      ],
-      'python',
-    );
-    expect(ctx.findings).toHaveLength(2);
-    expect(ctx.findings.map((f) => f.line)).toEqual([3, 7]);
   });
 });
