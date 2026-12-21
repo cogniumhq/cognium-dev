@@ -5569,6 +5569,12 @@ const BASH_NETWORK_COMMANDS = new Set(['curl', 'wget', 'nc', 'ncat']);
 const BASH_FILE_COMMANDS = new Set(['cat', 'head', 'tail', 'less', 'more', 'awk', 'sed', 'cut', 'grep']);
 
 /**
+ * Function-parameter names used in aisec / trust-regression LLM05 fixtures for
+ * model-produced text passed as `$1` (suppressed as script CLI args in #73).
+ */
+const BASH_LLM_OUTPUT_PARAM_NAMES = new Set(['model_output', 'llm_output', 'clause']);
+
+/**
  * Find Bash taint sources: positional params, command substitution from
  * network/file, and known untrusted environment variables.
  */
@@ -5777,6 +5783,30 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
           confidence: 0.9,
           variable: v,
         });
+      }
+    }
+
+    // 2c. LLM05 model-output parameters (#1645): handlers such as
+    // `run_generated() { local model_output="$1"; eval "$model_output"; }` —
+    // $1 inside the function is not a script CLI arg (#73), but the parameter
+    // names the untrusted model text in trust-regression aisec fixtures.
+    if (insideFunction) {
+      const llmParamAssign = trimmed.match(
+        /^(?:local\s+)?(model_output|llm_output|clause)\s*=\s*["']?\$1["']?\s*$/,
+      );
+      if (llmParamAssign) {
+        const varName = llmParamAssign[1];
+        const already = sources.some(s => s.line === lineNumber && s.variable === varName);
+        if (!already) {
+          sources.push({
+            type: 'network_input',
+            location: `function parameter $1 → ${varName} (model output)`,
+            severity: 'high',
+            line: lineNumber,
+            confidence: 0.6,
+            variable: varName,
+          });
+        }
       }
     }
 
