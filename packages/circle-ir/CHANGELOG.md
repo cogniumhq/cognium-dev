@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Bash: LLM05 model-output function parameters are `network_input` sources (#1645 S2).** Trust-regression aisec handlers bind model text as `local model_output="$1"` / `clause="$1"` inside functions (not script CLI args per #73); those bindings are now seeded so flows reach `eval` / interpolated SQL sinks.
 - **JS/TS: remote LLM response text into `eval` is tracked as `code_injection` (#1645).** `REMOTE_RESPONSE_SINKS` in `js-stored-content.ts` already followed chat-completion text into SQL, command, path and XSS sinks; it now includes `code_injection` for trust-regression LLM05 javascript fixtures.
 - **JS/TS: `arr.map((p) => … escapeHtml(p) …)` into an HTML response no longer reports XSS on the array (#1636).** Collection flows treated the whole mapped result as raw taint from the collection variable; per-element HTML encoders in the `.map` callback are now credited on the sink line.
 
