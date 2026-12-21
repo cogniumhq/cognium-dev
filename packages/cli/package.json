@@ -63,6 +63,6 @@
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
-    "cognium": "^5.1.2"
+    "cognium": "^5.2.0"
   }
 }
