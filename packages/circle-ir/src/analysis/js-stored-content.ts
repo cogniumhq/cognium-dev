@@ -106,7 +106,13 @@ function isAggregateOnly(sql: string): boolean {
 }
 
 /** Sink types a remote API response is followed into. */
-const REMOTE_RESPONSE_SINKS: ReadonlySet<SinkType> = new Set<SinkType>(['sql_injection', 'command_injection', 'path_traversal', 'xss']);
+const REMOTE_RESPONSE_SINKS: ReadonlySet<SinkType> = new Set<SinkType>([
+  'sql_injection',
+  'command_injection',
+  'path_traversal',
+  'xss',
+  'code_injection',
+]);
 
 /** `X.chat.completions.create`, `X.completions.create`, `X.responses.create`, `X.messages.create` (callee text, `?.` as `.`). */
 const REMOTE_API_CALLEE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.(?:chat\.completions|completions|responses|messages)\.create$/;
