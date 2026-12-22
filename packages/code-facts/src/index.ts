@@ -47,6 +47,8 @@ export { readTree, EXTENSIONS, TEMPLATE_EXTENSIONS, DEFAULT_EXCLUDED_DIRS } from
 export { findJar, mavenJarPath } from './dependency-calls.js';
 export type { DependencyCallsParams, DependencyCallRow, DependencyCallsSite } from './dependency-calls.js';
 export type { CodeLanguage, TreeFile } from './tree.js';
+export { exportFacts2Arrow, writeFactsArrow, DEFAULT_FACTS_EXCLUDED_DIRS } from './facts-arrow.js';
+export type { FactsArrowLanguage, FactsArrowFamily, ExportFactsArrowParams, ExportFactsArrowResult } from './facts-arrow.js';
 
 /** The version of the observation shape. A consumer pins it and refuses any other. */
 export const SCHEMA_VERSION = '0.1' as const;
