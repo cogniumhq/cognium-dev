@@ -1351,22 +1351,135 @@ function isConstNonShellExe(raw: string | null | undefined): boolean {
 }
 
 // Extract the executable literal from a `new ProcessStartInfo("exe", …)`
-// expression, or by resolving a bare `psi` variable back to its
-// `psi = new ProcessStartInfo("exe", …)` construction in the file. Returns the
+// expression, a `FileName = "exe"` object-initializer member, or by resolving
+// a bare `psi` variable back to its construction in the file. Returns the
 // raw literal (e.g. `"grep"`) or null when it cannot be determined statically.
 const PSI_CTOR_EXE_RE = /\bnew\s+ProcessStartInfo\s*(?:<[^>]*>)?\s*\(\s*(@?"[^"]*")/;
+const PSI_NEW_RE = /\bnew\s+ProcessStartInfo\b/;
+
+/** Body of the `{ … }` object initializer that follows `new ProcessStartInfo`, if any. */
+function processStartInfoInitializerBody(text: string): string | null {
+  const start = text.search(PSI_NEW_RE);
+  if (start < 0) return null;
+  let i = start + text.slice(start).match(PSI_NEW_RE)![0].length;
+  while (i < text.length && /\s/.test(text[i]!)) i++;
+  if (text[i] === '<') {
+    const close = text.indexOf('>', i);
+    if (close < 0) return null;
+    i = close + 1;
+    while (i < text.length && /\s/.test(text[i]!)) i++;
+  }
+  if (text[i] === '(') {
+    let depth = 1;
+    i++;
+    let quote = '';
+    for (; i < text.length && depth > 0; i++) {
+      const ch = text[i]!;
+      if (quote) {
+        if (ch === '\\' && quote === '"') { i++; continue; }
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === '\'') { quote = ch; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')') depth--;
+    }
+    while (i < text.length && /\s/.test(text[i]!)) i++;
+  }
+  if (text[i] !== '{') return null;
+  let depth = 1;
+  let quote = '';
+  const bodyStart = i + 1;
+  for (i = bodyStart; i < text.length && depth > 0; i++) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"') { i++; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === '\'') { quote = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+  }
+  return depth === 0 ? text.slice(bodyStart, i - 1) : null;
+}
+
+/** Split an initializer body on top-level commas, respecting strings and nesting. */
+function splitInitializerMembers(body: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote = '';
+  let cur = '';
+  for (let k = 0; k < body.length; k++) {
+    const ch = body[k]!;
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && quote === '"') { cur += body[++k] ?? ''; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === '\'') { quote = ch; cur += ch; continue; }
+    if (ch === '(' || ch === '{' || ch === '[') depth++;
+    if (ch === ')' || ch === '}' || ch === ']') depth--;
+    if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+/**
+ * Executable written by a `ProcessStartInfo` construction. An initializer
+ * `FileName` overrides the constructor argument (C# object-initializer order).
+ * `undefined` means the text is not a construction this helper can read.
+ */
+function exeFromProcessStartInfoText(text: string): string | null | undefined {
+  if (!PSI_NEW_RE.test(text)) return undefined;
+  const init = processStartInfoInitializerBody(text);
+  if (init != null) {
+    const fileNames: string[] = [];
+    for (const member of splitInitializerMembers(init)) {
+      const eq = member.indexOf('=');
+      if (eq < 0 || member[eq + 1] === '=') continue;
+      if (member.slice(0, eq).trim() !== 'FileName') continue;
+      fileNames.push(member.slice(eq + 1).trim());
+    }
+    if (fileNames.length > 1) return null;
+    if (fileNames.length === 1) {
+      const value = fileNames[0]!;
+      const lit = /^@?"[^"]*"$/.exec(value);
+      return lit ? lit[0] : null;
+    }
+  }
+  const ctor = PSI_CTOR_EXE_RE.exec(text);
+  return ctor ? ctor[1]! : null;
+}
+
+function processStartInfoConstructionFromLines(varName: string, sourceLines: string[]): string | null {
+  const assignRe = new RegExp(`\\b${varName}\\s*=\\s*new\\s+ProcessStartInfo\\b`);
+  for (let i = 0; i < sourceLines.length; i++) {
+    if (!assignRe.test(sourceLines[i]!)) continue;
+    let text = '';
+    for (let k = i; k < sourceLines.length && k < i + 40; k++) {
+      const raw = k === i ? sourceLines[k]! : ' ' + sourceLines[k]!;
+      const comment = raw.indexOf('//');
+      text += comment >= 0 ? raw.slice(0, comment) : raw;
+      if (text.includes(';')) break;
+    }
+    return text;
+  }
+  return null;
+}
+
 function processStartInfoExe(expr: string, sourceLines: string[] | undefined): string | null {
-  const inline = PSI_CTOR_EXE_RE.exec(expr);
-  if (inline) return inline[1];
+  const inline = exeFromProcessStartInfoText(expr);
+  if (inline !== undefined) return inline;
   // Bare identifier — resolve its construction from the file text.
   if (sourceLines && /^[A-Za-z_]\w*$/.test(expr.trim())) {
-    const varName = expr.trim();
-    const assignRe = new RegExp(
-      `\\b${varName}\\s*=\\s*new\\s+ProcessStartInfo\\s*(?:<[^>]*>)?\\s*\\(\\s*(@?"[^"]*")`,
-    );
-    for (const line of sourceLines) {
-      const m = assignRe.exec(line);
-      if (m) return m[1];
+    const constructed = processStartInfoConstructionFromLines(expr.trim(), sourceLines);
+    if (constructed) {
+      const fromCtorOrInit = exeFromProcessStartInfoText(constructed);
+      if (fromCtorOrInit !== undefined) return fromCtorOrInit;
     }
   }
   return null;
