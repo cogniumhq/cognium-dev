@@ -18,7 +18,7 @@ tree-sitter-javascript  0.25.0          MIT      dist/wasm/tree-sitter-javascrip
 tree-sitter-python      0.25.0          MIT      dist/wasm/tree-sitter-python.wasm
 tree-sitter-rust        (not recorded)  MIT      dist/wasm/tree-sitter-rust.wasm
 tree-sitter-typescript  0.23.2          MIT      dist/wasm/tree-sitter-tsx.wasm, dist/wasm/tree-sitter-typescript.wasm
-web-tree-sitter         0.27.2          MIT      dist/browser/circle-ir.js, dist/core/circle-ir-core.js, dist/core/circle-ir-core.cjs, dist/wasm/web-tree-sitter.wasm
+web-tree-sitter         0.27.3          MIT      dist/browser/circle-ir.js, dist/core/circle-ir-core.js, dist/core/circle-ir-core.cjs, dist/wasm/web-tree-sitter.wasm
 
 WebAssembly files, with SHA-256 and origin:
 
@@ -53,8 +53,8 @@ WebAssembly files, with SHA-256 and origin:
     778025db5a8be0e70f8ccc3671e486dfeddd048c25d9e8a70c26de2e1bf6f97d
     same bytes as the .wasm in tree-sitter-typescript@0.23.2 on npm
   dist/wasm/web-tree-sitter.wasm
-    488beeff7adb7fd7e21e97cc29a43dc6d031977755eda892d6d96c7f456cfdec
-    copied from web-tree-sitter@0.27.2 at build time
+    b64cf74c14a04c90fd4fc8a343632fd25a29ef9d91ae0ada0fe3eaf80cdcd658
+    copied from web-tree-sitter@0.27.3 at build time
 
 ==============================================================================
 tree-sitter-bash 0.25.1 (MIT)
@@ -318,7 +318,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-web-tree-sitter 0.27.2 (MIT)
+web-tree-sitter 0.27.3 (MIT)
 Source: https://github.com/tree-sitter/tree-sitter
 Shipped in: dist/browser/circle-ir.js, dist/core/circle-ir-core.js, dist/core/circle-ir-core.cjs, dist/wasm/web-tree-sitter.wasm
 
