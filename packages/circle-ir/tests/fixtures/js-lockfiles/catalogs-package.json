@@ -1,0 +1,14 @@
+{
+  "name": "catalog-app",
+  "dependencies": {
+    "react": "catalog:",
+    "react-dom": "catalog:react17",
+    "lodash": "catalog:default",
+    "zod": "catalog:",
+    "left-pad": "catalog:missing",
+    "express": "^4.19.0"
+  },
+  "devDependencies": {
+    "vitest": "catalog:"
+  }
+}

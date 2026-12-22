@@ -6,7 +6,7 @@ Static facts about a code change between two versions of a tree, read with [circ
 |---|---|---|
 | `path-set-diff` | `runPathSetDiff(root, {}, { cwe, language })` | One anchor per path key: every source-to-sink path of the CWE at each version, its state (`absent` · `sanitized` · `guarded` · `present`) and the change (`removed` · `sanitized` · `guarded` · `unchanged` · `added` · `other`). A `site` anchor holds the counts and, per version, the unresolved edges, unresolved cross-file calls, budget flags and `complete` |
 | `remedy-class` | `runRemedyClass(root, { table }, { cwe, language, scope?, pathSet? })` | One anchor per sink of a path the change closed, and with `scope: 'all'` also per sink of a path it left open. Each holds the row of the `safe-construct-table@0.1` that the changed code matches (`multiple`, `unrecognized` or `abstained` otherwise), every matched row with its steps, and the table's digest. A `site` anchor holds the counts by match |
-| `dependency-calls` | `runDependencyCalls(root, { jar? }, { artifact, language: 'java', jarPath?, mavenRepo? })` | For a dependency bump (E02): one anchor per call site into the Maven artifact (`call:<file>:<line>:<col>`), `covered` when a test reaches it over strong edges, else `uncovered`, with the tests. A `site` anchor holds the artifact, its packages and where they came from (`jar` with its digest, or `table`), the counts, `covered`, and the unattributed sites (external calls that cannot be ruled in or out) |
+| `dependency-calls` | `runDependencyCalls(root, { jar? }, { artifact, language: 'java', jarPath?, mavenRepo? })` | For a dependency bump: one anchor per call site into the Maven artifact (`call:<file>:<line>:<col>`), `covered` when a test reaches it over strong edges, else `uncovered`, with the tests. A `site` anchor holds the artifact, its packages and where they came from (`jar` with its digest, or `table`), the counts, `covered`, and the unattributed sites (external calls that cannot be ruled in or out) |
 
 `dependency-calls` reads **one tree** (`root` is a directory: check out the version under test). The packages come from `views.jar`, `jarPath`, or the local Maven repository (`$MAVEN_REPO_LOCAL`, else `~/.m2/repository`) for a `group:artifact:version`; without a jar, circle-ir's fallback table for the demo dependencies; an artifact none of these resolves throws circle-ir's `UnknownArtifact`. The jar's digest is in every anchor's `inputDigest`.
 
@@ -33,3 +33,19 @@ The output is deterministic: no network and no model, so the same trees, table a
 Languages: Java, JavaScript, TypeScript, Python.
 
 Requires a circle-ir release that includes `pathSetDiff`, `remedyClassOf`, `deriveBranchFacts` and `remedyClassOf`'s `scope` option, which is the release after 4.17.0.
+
+## `facts@2` Arrow folder export (read-only Illata queries, D33)
+
+For read-only Illata queries (`illata-query`), `@cognium/code-facts` also writes the `facts@2` Arrow IPC folder (`<relation>.arrow` for each of the 12 `facts@2` relations plus `manifest.json`) for Java, TypeScript, and JavaScript trees:
+
+```bash
+npx @cognium/code-facts /path/to/repo --out /path/to/facts-dir
+```
+
+```ts
+import { exportFacts2Arrow } from '@cognium/code-facts';
+
+const { outDir, files } = await exportFacts2Arrow('/path/to/repo', { outDir: '/path/to/facts-dir' });
+```
+
+Python and Go trees are refused until circle-ir ships fact builders for them. Requires `circle-ir >= 4.27.0`.

@@ -201,6 +201,9 @@ export interface TaintSourcePattern {
   // Which part is tainted
   returnTainted?: boolean;
   paramPositions?: number[];
+
+  /** Only in files that import one of these modules (`SourcePattern.requires_import`). */
+  requiresImport?: string[];
 }
 
 /**

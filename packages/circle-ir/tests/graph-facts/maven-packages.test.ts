@@ -1,5 +1,5 @@
 /**
- * Maven coordinates → Java packages (E02): from the resolved jar's package
+ * Maven coordinates → Java packages: from the resolved jar's package
  * directories, else a fallback table; and `dependencyCalls({ artifact })`.
  */
 

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Exhibits</title>
+</head>
+<body>
+  <p id="count"></p>
+  <div id="grid"></div>
+  <ul id="list"></ul>
+  <script>
+    const BASE = window.location.pathname.replace(/\/[^/]*$/, '');
+    const grid = document.getElementById('grid');
+    const list = document.getElementById('list');
+
+    function escapeText(s) {
+      const d = document.createElement('div');
+      d.textContent = s == null ? '' : String(s);
+      return d.innerHTML;
+    }
+
+    function card(x) {
+      return `<figure class="card">
+        <img src="${escapeText(x.imagePath || '/img/none.svg')}" alt="${escapeText(x.caption)}" loading="lazy">
+        <figcaption>${escapeText(x.caption)}</figcaption>
+      </figure>`;
+    }
+
+    function entry(x) {
+      return `<li><a class="entry" title="${escapeText(x.maker)}">${escapeText(x.caption)}</a></li>`;
+    }
+
+    function render(rows, q) {
+      document.getElementById('count').textContent = rows.length + (q ? ' found' : ' shown');
+      grid.innerHTML = rows.map(x => card(x)).join('');
+      list.innerHTML = rows.map(x => entry(x)).join('');
+    }
+
+    async function refresh(q = '') {
+      const url = BASE + '/api/exhibits' + (q ? '?q=' + encodeURIComponent(q) : '');
+      const res = await fetch(url);
+      const rows = await res.json();
+      render(rows, q);
+    }
+
+    refresh();
+  </script>
+</body>
+</html>

@@ -15,6 +15,7 @@ import type {
   SanitizerPattern,
   HeaderRule,
 } from '../types/config.js';
+import { GO_SQLX_SINKS } from './go-sqlx.js';
 
 /**
  * Parse YAML/JSON configuration content.
@@ -150,7 +151,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   // it reaches `sendRedirect`. Registering as a source ensures the
   // reaching-def walk does not credit an upstream URLEncoder.encode
   // sanitizer for taint that has since been re-expanded.
-  { method: 'decode', class: 'URLDecoder', type: 'http_path', severity: 'high', return_tainted: true },
+  // Java only: a `TextDecoder` in JavaScript or TypeScript turns bytes into a string and reads no request.
+  { method: 'decode', class: 'URLDecoder', type: 'http_path', severity: 'high', return_tainted: true, languages: ['java'] },
   // Additional HTTP request methods that can be attacker-controlled
   { method: 'getProtocol', class: 'HttpServletRequest', type: 'http_header', severity: 'medium', return_tainted: true },
   { method: 'getScheme', class: 'HttpServletRequest', type: 'http_header', severity: 'medium', return_tainted: true },
@@ -531,10 +533,18 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   { property: 'search', object: 'location', type: 'http_param', severity: 'high', property_tainted: true },
   { property: 'href', object: 'location', type: 'http_path', severity: 'high', property_tainted: true },
   { property: 'pathname', object: 'location', type: 'http_path', severity: 'medium', property_tainted: true },
+  // The page URL read whole: `document.URL`, `document.documentURI` and
+  // `location.toString()` (the same string as `location.href`).
+  { property: 'URL', object: 'document', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
+  { property: 'documentURI', object: 'document', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
+  { property: 'toString', object: 'location', type: 'http_path', severity: 'high', property_tainted: true, languages: ['javascript', 'typescript'] },
   { property: 'data', object: 'event', type: 'dom_input', severity: 'high', property_tainted: true },
   { property: 'data', object: 'e', type: 'dom_input', severity: 'high', property_tainted: true },
   { property: 'data', object: 'msg', type: 'dom_input', severity: 'high', property_tainted: true },
   { property: 'data', object: 'message', type: 'dom_input', severity: 'high', property_tainted: true },
+  // Vue Router current route (`this.$route.query.q`, `$route.params.id` in a template)
+  { property: 'query', object: '$route', type: 'http_param', severity: 'high', property_tainted: true },
+  { property: 'params', object: '$route', type: 'http_path', severity: 'high', property_tainted: true },
 
   // =========================================================================
   // Python / Flask / Django Sources
@@ -608,6 +618,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   { annotation: 'Session',      type: 'http_cookie',  severity: 'high', param_tainted: true },
   { annotation: 'Ip',           type: 'network_input', severity: 'high', param_tainted: true },
   { annotation: 'HostParam',    type: 'http_path',    severity: 'high', param_tainted: true },
+  // `@Headers('x-name') name` / `@Headers() headers` (FastAPI's is the singular `Header`).
+  { annotation: 'Headers',      type: 'http_header',  severity: 'high', param_tainted: true, languages: ['javascript', 'typescript'] },
   { annotation: 'UploadedFile', type: 'file_input',   severity: 'high', param_tainted: true },
   { annotation: 'UploadedFiles', type: 'file_input',  severity: 'high', param_tainted: true },
   // FastAPI Request object
@@ -1133,10 +1145,12 @@ const TRUST_BOUNDARY_FRAMEWORK_SINKS: SinkPattern[] = [
   // Express: res.cookie(name, value, opts) — cookie-jar write.
   { method: 'cookie',  class: 'Response', type: 'trust_boundary', cwe: 'CWE-501', severity: 'medium', arg_positions: [1], languages: ['javascript', 'typescript'] },
 
-  // --- Java: SecurityContext / System.setProperty (not Cookie — #1152) -----
-  // Tainted `new Cookie(name, value)` / `setValue` are covered by crlf +
-  // insecure-cookie on the Set-Cookie path; Cookie is not server-side session
-  // storage (gates static #118).
+  // --- Java: Cookie / SecurityContext / System.setProperty ----------------
+  // `new Cookie(name, value)` / `setValue` — CWE-501 when the value is HTTP-sourced
+  // in-method (#1247 variant `cookie_trusted`); non-HTTP method params are dropped
+  // in `TaintPropagationPass` (#1152 static #118 / InsecureCookieTp).
+  { method: 'Cookie',            class: 'Cookie',          type: 'trust_boundary', cwe: 'CWE-501', severity: 'medium', arg_positions: [1], languages: ['java'] },
+  { method: 'setValue',          class: 'Cookie',          type: 'trust_boundary', cwe: 'CWE-501', severity: 'medium', arg_positions: [0], languages: ['java'] },
   // Spring Security: SecurityContext.setAuthentication(userSuppliedAuth) —
   // installs an untrusted principal into the request-scoped security
   // context; downstream authz decisions become attacker-controlled.
@@ -1592,7 +1606,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'handleDiv', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   { method: 'handleImage', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   { method: 'handleLink', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'render', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  { method: 'render', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
+  // Python Jinja/Mako template `.render()` — keep separate from the Java wiki
+  // row so a classless match does not fire on JS/TS locals named `render` (#1432).
+  { method: 'render', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['python'] },
   { method: 'renderHTML', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   { method: 'parseHTML', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   // HTML sanitizer/validator sinks (AntiSamy, OWASP HTML Sanitizer, etc.)
@@ -1685,7 +1702,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
 
   // FreeMarker Template Engine (XSS sinks)
   { method: 'process', class: 'Template', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'getTemplate', class: 'Configuration', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  // `Configuration.getTemplate(name)`: the name selects a file and is not
+  // rendered (path traversal, below).
   { method: 'put', class: 'SimpleHash', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1] },
 
   // Velocity Template Engine (XSS sinks)
@@ -1781,6 +1799,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'eval', class: 'ScriptContext', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
   // Dynamic class loading (can lead to RCE)
   { method: 'forName', class: 'Class', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
+  // Attacker-chosen class names used for reflective instantiation (yamlbeans CVE-2023-24621, cognium-dev#1290)
+  { method: 'forName', class: 'Class', type: 'deserialization', cwe: 'CWE-502', severity: 'critical', arg_positions: [0], languages: ['java'] },
   { method: 'loadClass', class: 'ClassLoader', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
   { method: 'defineClass', class: 'ClassLoader', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0, 1] },
   { method: 'newInstance', class: 'Class', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [] },
@@ -1795,10 +1815,13 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // Reflection-based invocation
   { method: 'invoke', class: 'Method', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0, 1] },
   { method: 'newInstance', class: 'Constructor', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
-  // Template engines
-  { method: 'merge', class: 'VelocityEngine', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0, 1] },
-  { method: 'evaluate', class: 'Velocity', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [1] },
-  { method: 'process', class: 'Template', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
+  // Template engines: CWE-1336, reported as `template_injection`
+  // (template-injection.ts) after the code-injection rules have run.
+  { method: 'merge', class: 'VelocityEngine', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0, 1] },
+  // `Velocity.evaluate(context, writer, logTag, templateText)`: the text is argument 3.
+  { method: 'evaluate', class: 'Velocity', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [3] },
+  // FreeMarker `Template.process(dataModel, out)` renders an already parsed
+  // template: argument 0 is the data model, not template text, and is no sink.
   // Configuration update (common RCE vector)
   { method: 'update', class: 'Configuration', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
   // Jenkins/CI Pipeline execution
@@ -1822,12 +1845,17 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // Struts OGNL
   { method: 'setValue', class: 'OgnlValueStack', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
   { method: 'findValue', class: 'OgnlValueStack', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
-  // Additional template engines
-  { method: 'render', class: 'Template', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
-  { method: 'render', class: 'Pebble', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
-  { method: 'render', class: 'Freemarker', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
-  { method: 'compile', class: 'Handlebars', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
-  { method: 'process', class: 'TemplateEngine', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
+  // Additional template engines (CWE-1336, as above). `Template.render(model)`
+  // renders a compiled template with a data model, not template text: no
+  // template sink. Python Jinja2 does not escape that data unless the
+  // environment turns autoescape on, so there it is an XSS sink (the
+  // autoescape gate in the taint matcher clears it for an escaping
+  // environment).
+  { method: 'render', class: 'Template', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['python'] },
+  { method: 'render', class: 'Pebble', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
+  { method: 'render', class: 'Freemarker', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
+  { method: 'compile', class: 'Handlebars', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
+  { method: 'process', class: 'TemplateEngine', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
   // Nashorn/GraalJS
   { method: 'getEngineByName', class: 'ScriptEngineManager', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
   // Spring Security OAuth expression
@@ -1872,12 +1900,16 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // Thymeleaf StandardExpression (CVE-2023-38286 and similar)
   { method: 'parseExpression', class: 'StandardExpressionParser', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [1] },
   { method: 'getValue', class: 'StandardExpression', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [] },
-  // FreeMarker direct template construction (CVE-2022-26336 and similar)
-  { method: 'Template', class: 'Template', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [1] },  // new Template(name, tainted)
-  { method: 'getTemplate', class: 'Configuration', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
+  // FreeMarker direct template construction (CVE-2022-26336 and similar).
+  // Template engines: CWE-1336, as above.
+  { method: 'Template', class: 'Template', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [1] },  // new Template(name, tainted)
+  // `cfg.getTemplate(name)` loads a template file by name through the
+  // configured loader: the name selects a file (path traversal), it is not
+  // template text.
+  { method: 'getTemplate', class: 'Configuration', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
   // Jinjava (Java Jinja template engine)
-  { method: 'render', class: 'Jinjava', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
-  { method: 'renderForResult', class: 'Jinjava', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
+  { method: 'render', class: 'Jinjava', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
+  { method: 'renderForResult', class: 'Jinjava', type: 'code_injection', cwe: 'CWE-1336', severity: 'high', arg_positions: [0] },
   // Spring Cloud Function RoutingFunction (CVE-2022-22963)
   { method: 'getRequestedBeanName', class: 'RoutingFunction', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [] },
   // Kotlin reflection (RCE via reflective construction)
@@ -1921,13 +1953,13 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // Java serialization constructors
   { method: 'ObjectInputStream', class: 'constructor', type: 'deserialization', cwe: 'CWE-502', severity: 'critical', arg_positions: [0] },
 
-  // LDAP Injection (CWE-90)
-  { method: 'search', class: 'DirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1] },
-  { method: 'search', class: 'InitialDirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1] },
-  { method: 'search', class: 'LdapContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1] },
-  { method: 'lookup', class: 'Context', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0] },
-  { method: 'lookup', class: 'InitialContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0] },
-  { method: 'list', class: 'DirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0] },
+  // LDAP Injection (CWE-90) — JNDI / javax.naming (Java only; JS ldapjs rows below)
+  { method: 'search', class: 'DirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['java'] },
+  { method: 'search', class: 'InitialDirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['java'] },
+  { method: 'search', class: 'LdapContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['java'] },
+  { method: 'lookup', class: 'Context', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'lookup', class: 'InitialContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'list', class: 'DirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['java'] },
 
   // XPath Injection (CWE-643)
   { method: 'evaluate', class: 'XPath', type: 'xpath_injection', cwe: 'CWE-643', severity: 'high', arg_positions: [0] },
@@ -2183,6 +2215,27 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'rmdir', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
   { method: 'createReadStream', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
   { method: 'createWriteStream', class: 'fs', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
+  // Express `res.sendFile(path, [options], [fn])` / `res.download(path, [filename], [options], [fn])`
+  // read the file at `path` and send it. With a `root` option the path is resolved under that
+  // directory and `..` is refused (sink-filter Stage 15f4 drops that call).
+  { method: 'sendFile', class: 'Response', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'download', class: 'Response', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+
+  // Node.js promise-based File System API (`fs/promises`, `node:fs/promises`,
+  // `fs.promises`). The class is the module specifier: the taint matcher binds
+  // it through the file's imports (`import { readFile } from 'fs/promises'`,
+  // `import * as fsp from 'fs/promises'`, `const fsp = require('fs/promises')`,
+  // `import { promises as fs } from 'fs'`) and `fs.promises.<method>(...)`.
+  { method: 'readFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'writeFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'appendFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'open', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'readdir', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'unlink', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'rm', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'mkdir', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'copyFile', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0, 1], languages: ['javascript', 'typescript'] },
+  { method: 'rename', class: 'fs/promises', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0, 1], languages: ['javascript', 'typescript'] },
 
   // Node.js SQL (mysql, pg, sqlite, etc.)
   // Language-scoped: generic class names `Pool`/`Connection`/`Client` substring-match
@@ -2277,8 +2330,9 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'andHaving', type: 'sql_injection', cwe: 'CWE-89', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'orHaving',  type: 'sql_injection', cwe: 'CWE-89', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
-  // Browser DOM XSS sinks
-  { method: 'setAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1] },
+  // Browser DOM XSS sinks. RealVuln Phase 1: JS/TS only. Classless, so without
+  // a language scope it fired on Java `request.setAttribute` (a model write).
+  { method: 'setAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1], languages: ['javascript', 'typescript'] },
 
   // Angular DomSanitizer.bypassSecurityTrust* — CWE-79 (#184 Sprint 55).
   // These methods explicitly bypass Angular's built-in sanitizer; passing
@@ -2289,6 +2343,14 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'bypassSecurityTrustStyle',       type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'bypassSecurityTrustUrl',         type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'bypassSecurityTrustResourceUrl', type: 'xss', cwe: 'CWE-79', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+
+  // JSX URL attributes: `<a href={x}>`, `<iframe src={x}>`, `<script src={x}>`
+  // (a `javascript:` URL runs script). The calls are synthetic, emitted by the
+  // JS call extractor with this receiver type so no real `href()` / `src()`
+  // call matches; flows into them are kept only from browser or URL input
+  // (`gateJsxUrlAttributeFlows`).
+  { method: 'href', class: 'JSXUrlAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'src',  class: 'JSXUrlAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
   // Express.js XSS (response methods)
   { method: 'send', class: 'Response', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
@@ -2446,19 +2508,26 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'parseFromString', class: 'DOMParser', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'parseFromString', class: 'xmldom',    type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
-  // Node.js Server-Side Template Injection (SSTI) — CWE-94
+  // Node.js Server-Side Template Injection (SSTI)
   // cognium-dev#104 Sprint 22: ejs/handlebars/pug template render with
-  // tainted templates → arbitrary JS execution. Uses `code_injection`
-  // SinkType to mirror the Python Jinja2/Mako pattern above.
-  { method: 'render',   class: 'ejs',        type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'compile',  class: 'ejs',        type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'render',   class: 'handlebars', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'compile',  class: 'handlebars', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'render',   class: 'pug',        type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'compile',  class: 'pug',        type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'render',   class: 'mustache',   type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'render',   class: 'nunjucks',   type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  { method: 'renderString', class: 'nunjucks', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  // tainted templates → arbitrary JS execution. Template-engine sinks carry
+  // CWE-1336: they run through the code-injection rules and are reported as
+  // `template_injection` (template-injection.ts).
+  { method: 'render',   class: 'ejs',        type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'compile',  class: 'ejs',        type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'render',   class: 'handlebars', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'compile',  class: 'handlebars', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'render',   class: 'pug',        type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'compile',  class: 'pug',        type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'render',   class: 'mustache',   type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  // `nunjucks.render(name, ctx)` loads the template file `name` from the
+  // configured search paths (path traversal); `renderString(src, ctx)` takes
+  // the template text.
+  { method: 'render',   class: 'nunjucks',   type: 'path_traversal', cwe: 'CWE-22',   severity: 'high',     arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'renderString', class: 'nunjucks', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  // doT (`require('dot')`): `doT.template(text)` compiles the text to a function.
+  { method: 'template',     class: 'doT',      type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
+  { method: 'template',     class: 'dot',      type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
   // =========================================================================
   // Python Sinks
@@ -2516,14 +2585,18 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'rmdir', class: 'os', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'rmtree', class: 'shutil', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0] },
   { method: 'send_file', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['python'] },
+  // FastAPI / Starlette `FileResponse(path)` streams the file at `path`.
+  // Import-gated: Django's `FileResponse(open(p, "rb"))` takes a file object,
+  // whose `open` is already the sink.
+  { method: 'FileResponse', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['fastapi', 'fastapi.responses', 'starlette', 'starlette.responses'] },
 
   // Python XSS / SSTI
   // Issue #54: Flask's `render_template_string(template_str)` with an
   // attacker-controlled template string is Server-Side Template Injection
-  // (Jinja2 SSTI → RCE), not reflected XSS. Classify as code_injection
-  // (CWE-94) with critical severity to match `jinja2.Template().render()`
-  // and `Template.from_string()` entries above.
-  { method: 'render_template_string', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['python'] },
+  // (Jinja2 SSTI → RCE), not reflected XSS. CWE-1336 with critical severity,
+  // like `jinja2.Template()` and `Template.from_string()`: reported as
+  // `template_injection` (template-injection.ts).
+  { method: 'render_template_string', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['python'] },
   { method: 'Markup', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['python'] },
   { method: 'mark_safe', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['python'] },
 
@@ -2560,12 +2633,14 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'search_s', class: 'ldap', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 2], languages: ['python'] },
   { method: 'search_ext', class: 'ldap', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 2], languages: ['python'] },
   { method: 'search_ext_s', class: 'ldap', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 2], languages: ['python'] },
-  // ldap3 library (different API from python-ldap)
-  { method: 'search', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['python'] },
-  { method: 'extend', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'] },
-  { method: 'modify', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'] },
-  { method: 'add', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'] },
-  { method: 'delete', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'] },
+  // ldap3 library (different API from python-ldap). Import-gated: `add` /
+  // `delete` / `modify` are also SQLAlchemy `Session` methods (`db.add(user)`),
+  // and a receiver named `db` / `conn` must not make those LDAP sinks (RealVuln study fix 3).
+  { method: 'search', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['python'], requires_import: ['ldap3'] },
+  { method: 'extend', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['ldap3'] },
+  { method: 'modify', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['ldap3'] },
+  { method: 'add', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['ldap3'] },
+  { method: 'delete', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['ldap3'] },
 
   // Python Trust Boundary (CWE-501)
   // The vulnerability is storing untrusted data in session that gets trusted later
@@ -2607,10 +2682,17 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'replace_one', type: 'nosql_injection', cwe: 'CWE-943', severity: 'critical', arg_positions: [0, 1], languages: ['python'] },
   { method: 'count_documents', type: 'nosql_injection', cwe: 'CWE-943', severity: 'critical', arg_positions: [0], languages: ['python'] },
 
-  // Python Template Injection (Jinja2, Mako)
-  { method: 'from_string', class: 'Template', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
-  { method: 'Template', class: 'jinja2', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
-  { method: 'Template', class: 'mako', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
+  // Python Template Injection (Jinja2, Mako): the template's source text.
+  // CWE-1336 — reported as `template_injection` (template-injection.ts).
+  { method: 'from_string', class: 'Template', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0] },
+  { method: 'Template', class: 'jinja2', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0] },
+  { method: 'Template', class: 'mako', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0] },
+  // `Environment(...).from_string(text)` and the classes imported by name
+  // (`from mako.template import Template`, `from django.template import
+  // Template`). `string.Template` only substitutes `$names` and is not one.
+  { method: 'from_string', class: 'Environment', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['python'] },
+  { method: 'Template', class: 'mako.template', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['python'] },
+  { method: 'Template', class: 'django.template', type: 'code_injection', cwe: 'CWE-1336', severity: 'critical', arg_positions: [0], languages: ['python'] },
 
   // Python Log Injection — cognium-dev #193: positions [0, 1, 2, 3, 4]
   // cover both the format string (arg 0) and Python `logging`'s positional
@@ -2782,7 +2864,9 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // Rust XSS (actix-web, rocket, axum response body)
   { method: 'body', class: 'HttpResponseBuilder', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   { method: 'body', class: 'HttpResponse', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'Html', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  // axum::response::Html. Rust only: unscoped, it matched any Java/C#/JS
+  // `new Html(...)` by name (#1841: a config class fed only Booleans).
+  { method: 'Html', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['rust'] },
 
   // Rust SSRF (reqwest, hyper, ureq)
   { method: 'get', class: 'Client', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
@@ -3002,7 +3086,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // which subsumes mass assignment for JS sinks operating on plain Objects.
   // We keep the existing `mass_assignment` SinkType so consumers route the
   // findings the same way; only the CWE shifts to flag prototype-pollution.
-  { method: 'assign',           class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1, 2, 3], languages: ['javascript', 'typescript'] },
+  // RealVuln Phase 1: `Object.assign(target, req.body)` copies own enumerable
+  // keys (no walk into the prototype chain as a deep merge does), so it is
+  // mass assignment, CWE-915. Deep merges below stay CWE-1321.
+  { method: 'assign',           class: 'Object', type: 'mass_assignment', cwe: 'CWE-915',  severity: 'high', arg_positions: [1, 2, 3], languages: ['javascript', 'typescript'] },
   { method: 'defineProperty',   class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1, 2], languages: ['javascript', 'typescript'] },
   { method: 'defineProperties', class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1], languages: ['javascript', 'typescript'] },
   // Lodash bulk-merge helpers behave identically. `_.merge` and `lodash.merge`
@@ -3450,6 +3537,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // pattern: constants defined near the ship-1 blocks and spread here.
   ...DESERIALIZATION_FRAMEWORK_SINKS,
   ...NOSQL_FRAMEWORK_SINKS,
+  // Go sqlx query methods (`go-sqlx.ts`).
+  ...GO_SQLX_SINKS,
 ];
 
 export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
@@ -3514,7 +3603,7 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   { method: 'forJavaScript', class: 'Encode', removes: ['xss'] },
   { method: 'encode_text', removes: ['xss'] },  // Rust html_escape crate
   { method: 'encode_safe', removes: ['xss'] },  // Rust html_escape crate
-  { method: 'render', class: 'Template', removes: ['xss'] },  // Rust askama auto-escapes
+  { method: 'render', class: 'Template', removes: ['xss'], languages: ['rust'] },  // Rust askama auto-escapes
   { method: 'encodeForJavaScript', removes: ['xss'] },
   { method: 'encodeForCSS', removes: ['xss'] },
 
@@ -3623,6 +3712,10 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
 
   // Log Injection sanitizers
   { method: 'replace', removes: ['log_injection'] },  // Used to remove newlines/control chars
+  // JSON.stringify escapes CR/LF (and every other control character) inside a
+  // string, so a log entry cannot be split. Log injection only: the output still
+  // carries `<`, quotes and shell/SQL metacharacters.
+  { method: 'stringify', class: 'JSON', removes: ['log_injection'] },
 
   // LDAP Injection
   { method: 'encodeForLDAP', removes: ['ldap_injection'] },
@@ -3684,9 +3777,11 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   // Type coercion (removes string-based injections)
   // Sprint 29 (#113): include external_taint_escape — a numeric cast cannot
   // carry an unvalidated string payload across a function boundary.
-  { method: 'parseInt', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'xss', 'external_taint_escape', 'path_traversal', 'code_injection'] },
-  { method: 'parseFloat', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'external_taint_escape', 'path_traversal', 'code_injection'] },
-  { method: 'Number', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'external_taint_escape', 'path_traversal', 'code_injection'] },
+  // #1305 E2: a number has no CR/LF, so it cannot split or forge a log entry: log_injection too.
+  // (Still not size-sensitive consumers: a parsed number is attacker-chosen.)
+  { method: 'parseInt', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'xss', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
+  { method: 'parseFloat', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
+  { method: 'Number', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
 
   // Sprint 29 (#113): bounds-clamp Math.min / Math.max — when used to bound
   // a numeric/size value (e.g. `Math.min(size, MAX_BYTES)`), the result is
@@ -3718,6 +3813,8 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   // SQL - parameterized queries (mysql, pg)
   { method: 'escape', class: 'mysql', removes: ['sql_injection'] },
   { method: 'escapeId', class: 'mysql', removes: ['sql_injection'] },
+  // BenchProctor express_ts safe ORDER BY (cognium-dev#1332): escapeIdentifier wrapper before concat query
+  { method: 'escapeIdentifier', removes: ['sql_injection', 'external_taint_escape'] },
   { method: 'format', class: 'mysql', removes: ['sql_injection'] },
 
   // MongoDB - sanitization
@@ -3922,6 +4019,13 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   // (a re.escape-wrapped pattern cannot execute anything, so both are safe).
   { method: 'escape', class: 're', removes: ['redos', 'code_injection'] },
 
+  // JS/TS ReDoS — escaping a request value before `new RegExp(...)` makes it a
+  // literal: lodash `_.escapeRegExp`, the `escape-string-regexp` package, and
+  // the common local helper names.
+  { method: 'escapeRegExp', removes: ['redos'] },
+  { method: 'escapeStringRegexp', removes: ['redos'] },
+  { method: 'escapeRegex', removes: ['redos'] },
+
   // Python SQLAlchemy — `text(...).bindparams(...)` binds params safely.
   // The `bindparams` call is the sanitizer; the parent `text` wraps the
   // template. Also add `expression.literal` for explicit SQL literals.
@@ -3983,7 +4087,7 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   { method: 'fromString', class: 'UUID', removes: ['sql_injection', 'command_injection', 'path_traversal', 'code_injection'] },
 
   // JavaScript numeric coercion (Number/parseInt/parseFloat already covered above; add path_traversal/code_injection)
-  { method: 'BigInt', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'path_traversal', 'code_injection'] },
+  { method: 'BigInt', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'path_traversal', 'code_injection', 'log_injection'] },
 
   // Go numeric parse — strconv.Atoi, ParseInt, ParseFloat, ParseUint, ParseBool
   { method: 'Atoi', class: 'strconv', removes: ['sql_injection', 'command_injection', 'path_traversal', 'code_injection'] },
@@ -4074,6 +4178,12 @@ export const DEFAULT_SINK_SEMANTICS: SinkSemanticsEntry[] = [
     real_class: 'jdk_internal',
     overrides: ['code_injection'],
     note: 'java.lang.invoke.MethodHandle — JDK-internal',
+  },
+  {
+    signature: 'Class#forName',
+    real_class: 'jdk_reflection',
+    overrides: ['deserialization'],
+    note: 'User-controlled Class.forName is CWE-94 code_injection; drop CWE-502 duplicate (#1349)',
   },
 ];
 

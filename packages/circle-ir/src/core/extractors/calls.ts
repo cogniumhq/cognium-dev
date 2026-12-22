@@ -5,6 +5,7 @@
 import type { Node, Tree } from 'web-tree-sitter';
 import type { CallInfo, ArgumentInfo, CallResolution } from '../../types/index.js';
 import { findNodes, findAncestor, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
+import { jsxElementRendersAnchor } from './jsx-link-components.js';
 
 // Context for tracking types in the current file
 interface ResolutionContext {
@@ -100,6 +101,13 @@ export interface CallExtractionOptions {
    * constructor calls named `super` / `this`.
    */
   navigationTypes?: boolean;
+  /**
+   * Java only: method names the file declares more than once (overloads).
+   * A call to one of these names gets `ArgumentInfo.type` even without
+   * `navigationTypes`, so inter-procedural taint can pick the overload by
+   * argument types. Calls to other names are unchanged.
+   */
+  overloadedMethodNames?: ReadonlySet<string>;
 }
 
 export function extractCalls(
@@ -146,8 +154,14 @@ export function extractCalls(
   // Find all method invocations
   const invocations = getNodesFromCache(tree.rootNode, 'method_invocation', cache);
   const typed = options.navigationTypes === true;
+  const overloaded = options.overloadedMethodNames;
   for (const inv of invocations) {
-    calls.push(extractCallInfo(inv, context, typed));
+    const info = extractCallInfo(inv, context, typed);
+    if (!typed && overloaded?.has(info.method_name)) {
+      const argsNode = inv.childForFieldName('arguments');
+      if (argsNode) addArgumentTypes(argsNode, info.arguments);
+    }
+    calls.push(info);
   }
 
   // Find object creation expressions (constructor calls)
@@ -157,6 +171,12 @@ export function extractCalls(
     if (callInfo) {
       calls.push(callInfo);
     }
+  }
+
+  // Method references (`Foo::bar`, `this::f`, `Box::new`) are call sites too.
+  for (const ref of getNodesFromCache(tree.rootNode, 'method_reference', cache)) {
+    const callInfo = extractMethodReference(ref, context);
+    if (callInfo) calls.push(callInfo);
   }
 
   // Explicit constructor invocations (`super(…)`, `this(…)`): navigation
@@ -681,9 +701,21 @@ function extractJavaScriptCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
   // (cognium-dev #68 — Phase D.1)
   const jsxAttributes = getNodesFromCache(tree.rootNode, 'jsx_attribute', cache);
   for (const attr of jsxAttributes) {
-    const callInfo = extractJSXAttributeSink(attr);
+    const callInfo = extractJSXAttributeSink(attr) ?? extractJSXUrlAttributeSink(attr);
     if (callInfo) {
       calls.push(callInfo);
+    }
+  }
+
+  // The same React prop written as an object key, outside JSX:
+  // `React.createElement('div', { dangerouslySetInnerHTML: { __html: x } })`,
+  // `jsx('div', { … })`, or a props object spread onto an element.
+  if (tree.rootNode.text.includes('dangerouslySetInnerHTML')) {
+    for (const pair of findNodes(tree.rootNode, 'pair')) {
+      const callInfo = extractDangerouslySetInnerHTMLPropSink(pair);
+      if (callInfo) {
+        calls.push(callInfo);
+      }
     }
   }
 
@@ -768,8 +800,10 @@ function extractDomPropertyAssignmentSink(node: Node): CallInfo | null {
  * Currently handles `dangerouslySetInnerHTML={{ __html: expr }}` on any JSX
  * element. The synthetic call has method `dangerouslySetInnerHTML`, no
  * receiver, and a single argument carrying the `__html` value expression.
- * The taint matcher then catches the call via the standard
- * `dangerouslySetInnerHTML` sink entry in `configs/sinks/nodejs.json`.
+ * The call sits where that value is written, which is a later line than the
+ * attribute name when the object literal spans lines. The taint matcher then
+ * catches the call via the `dangerouslySetInnerHTML` sink entry of the
+ * JavaScript plugin.
  */
 function extractJSXAttributeSink(attr: Node): CallInfo | null {
   // `jsx_attribute` has children: property_identifier '=' jsx_expression
@@ -832,10 +866,15 @@ function extractJSXAttributeSink(attr: Node): CallInfo | null {
   }
   if (!htmlValue) return null;
 
+  return dangerouslySetInnerHTMLCall(attr, htmlValue);
+}
+
+/** The synthetic `dangerouslySetInnerHTML` sink call for the `__html` value `htmlValue`. */
+function dangerouslySetInnerHTMLCall(owner: Node, htmlValue: Node): CallInfo {
   const expression = getNodeText(htmlValue);
   const { variable, literal } = analyzeJSArgument(htmlValue);
 
-  const enclosingFunc = findJSEnclosingFunction(attr);
+  const enclosingFunc = findJSEnclosingFunction(owner);
 
   return {
     method_name: 'dangerouslySetInnerHTML',
@@ -849,14 +888,109 @@ function extractJSXAttributeSink(attr: Node): CallInfo | null {
       },
     ],
     location: {
-      line: attr.startPosition.row + 1,
-      column: attr.startPosition.column,
+      line: htmlValue.startPosition.row + 1,
+      column: htmlValue.startPosition.column,
     },
     in_method: enclosingFunc,
     resolved: true,
     resolution: {
       status: 'resolved',
       target: 'react.dangerouslySetInnerHTML',
+    },
+  };
+}
+
+/**
+ * `dangerouslySetInnerHTML: { __html: expr }` as a key of an object literal
+ * (React props built without JSX). The `__html` value is the sink argument.
+ */
+function extractDangerouslySetInnerHTMLPropSink(pair: Node): CallInfo | null {
+  const keyNode = pair.childForFieldName('key');
+  if (!keyNode || getNodeText(keyNode).replace(/^["']|["']$/g, '') !== 'dangerouslySetInnerHTML') return null;
+  const value = pair.childForFieldName('value');
+  if (!value || value.type !== 'object') return null;
+  for (let i = 0; i < value.namedChildCount; i++) {
+    const inner = value.namedChild(i);
+    if (!inner || inner.type !== 'pair') continue;
+    const innerKey = inner.childForFieldName('key');
+    if (!innerKey || getNodeText(innerKey).replace(/^["']|["']$/g, '') !== '__html') continue;
+    const htmlValue = inner.childForFieldName('value');
+    return htmlValue ? dangerouslySetInnerHTMLCall(pair, htmlValue) : null;
+  }
+  return null;
+}
+
+/**
+ * JSX URL attributes that load or navigate to their value: an attacker who
+ * controls it can supply a `javascript:` URL (CWE-79). Keyed by attribute,
+ * then by the intrinsic (lower-case) element names it is a sink on.
+ */
+const JSX_URL_ATTRIBUTES: Readonly<Record<string, ReadonlySet<string>>> = {
+  href: new Set(['a']),
+  src: new Set(['iframe', 'script']),
+};
+
+/**
+ * Receiver type of the synthetic call for a JSX URL attribute; the `href` /
+ * `src` sinks are registered on it so that no real `src()` / `href()` call
+ * (`gulp.src(glob)`) matches them.
+ */
+export const JSX_URL_ATTRIBUTE_RECEIVER = 'JSXUrlAttribute';
+
+/**
+ * Emit a synthetic CallInfo for `href={expr}` on `<a>` (or a UI-library
+ * component that renders one, jsx-link-components.ts) and `src={expr}` on
+ * `<iframe>` / `<script>`. A quoted value (`href="/home"`) is a constant and
+ * is skipped. The call sits on the line of the value expression.
+ */
+function extractJSXUrlAttributeSink(attr: Node): CallInfo | null {
+  const nameNode = attr.namedChild(0);
+  if (!nameNode || nameNode.type !== 'property_identifier') return null;
+  const attrName = getNodeText(nameNode);
+  const elements = JSX_URL_ATTRIBUTES[attrName];
+  if (!elements) return null;
+
+  const element = attr.parent;
+  if (!element || (element.type !== 'jsx_opening_element' && element.type !== 'jsx_self_closing_element')) return null;
+  const elementName = element.childForFieldName('name');
+  if (!elementName) return null;
+  // `<Button href={x}>` from reactstrap, MUI, react-bootstrap or `next/link` renders an `<a>`.
+  if (!elements.has(getNodeText(elementName)) && !(attrName === 'href' && jsxElementRendersAnchor(element))) return null;
+
+  let valueExpr: Node | null = null;
+  for (let i = 0; i < attr.childCount; i++) {
+    const child = attr.child(i);
+    if (child && child.type === 'jsx_expression') {
+      valueExpr = child.namedChild(0);
+      break;
+    }
+  }
+  if (!valueExpr) return null;
+
+  const { variable, literal } = analyzeJSArgument(valueExpr);
+  if (literal !== null) return null;
+
+  return {
+    method_name: attrName,
+    receiver: null,
+    receiver_type: JSX_URL_ATTRIBUTE_RECEIVER,
+    arguments: [
+      {
+        position: 0,
+        expression: getNodeText(valueExpr),
+        variable,
+        literal,
+      },
+    ],
+    location: {
+      line: valueExpr.startPosition.row + 1,
+      column: valueExpr.startPosition.column,
+    },
+    in_method: findJSEnclosingFunction(attr),
+    resolved: true,
+    resolution: {
+      status: 'resolved',
+      target: `react.${getNodeText(elementName)}.${attrName}`,
     },
   };
 }
@@ -920,10 +1054,42 @@ function buildJSResolutionContext(tree: Tree, cache?: NodeCache): JSResolutionCo
         context.imports.set(name, destructMatch[2]);
       }
     }
+    const namespaceMatch = text.match(/import\s+\*\s+as\s+(\w+)\s+from\s+['"]([^'"]+)['"]/);
+    if (namespaceMatch && JS_FS_MODULES.has(namespaceMatch[2])) {
+      context.imports.set(namespaceMatch[1], namespaceMatch[2]);
+    }
+  }
+
+  // CommonJS bindings of the Node file-system module (`const fsp =
+  // require('fs/promises')`, `const { readFile } = require('node:fs/promises')`,
+  // `const fsp = require('fs').promises`), so their calls resolve like the
+  // ES imports above.
+  for (const decl of [...varDecls, ...lexDecls]) {
+    for (const declarator of findNodes(decl, 'variable_declarator')) {
+      const nameNode = declarator.childForFieldName('name');
+      const valueNode = declarator.childForFieldName('value');
+      if (!nameNode || !valueNode) continue;
+      const req = /^require\(\s*['"]([^'"]+)['"]\s*\)(\.promises)?$/.exec(getNodeText(valueNode).replace(/\s+/g, ''));
+      if (!req || !JS_FS_MODULES.has(req[1]!)) continue;
+      if (nameNode.type === 'identifier') {
+        context.imports.set(getNodeText(nameNode), req[1]!);
+      } else if (nameNode.type === 'object_pattern') {
+        for (const m of getNodeText(nameNode).slice(1, -1).split(',')) {
+          const local = m.split(':').pop()!.split('=')[0]!.trim();
+          if (/^[A-Za-z_$][\w$]*$/.test(local)) context.imports.set(local, req[1]!);
+        }
+      }
+    }
   }
 
   return context;
 }
+
+/**
+ * The Node file-system module specifiers. A call on (or imported from) any of
+ * them resolves to `fs.<method>`, the class the `fs` sink rows are keyed on.
+ */
+const JS_FS_MODULES = new Set(['fs', 'node:fs', 'fs/promises', 'node:fs/promises']);
 
 /**
  * Extract call information from a JS call_expression node.
@@ -1146,6 +1312,13 @@ function findJSEnclosingFunction(node: Node): string | null {
         }
       }
     }
+    // A function a module exports under a key (`exports.fn = …`,
+    // `module.exports = { fn: … }`, `export default function …`): the
+    // types extractor records it as a `<module>` method of that name.
+    if (current.type === 'arrow_function' || current.type === 'function_expression') {
+      const exported = jsExportedFunctionName(current);
+      if (exported) return exported;
+    }
     // Express route handler pattern: app.get('/path', (req, res) => { ... })
     if (current.type === 'arrow_function' || current.type === 'function_expression') {
       const parent = current.parent;
@@ -1168,6 +1341,62 @@ function findJSEnclosingFunction(node: Node): string | null {
   return null;
 }
 
+/** `exports` or `module.exports`. */
+function isJSExportsObject(node: Node | null): boolean {
+  if (!node) return false;
+  if (node.type === 'identifier') return getNodeText(node) === 'exports';
+  return node.type === 'member_expression' && getNodeText(node).replace(/\s+/g, '') === 'module.exports';
+}
+
+/** True when `node` is a statement directly in the program. */
+function isTopLevelStatement(node: Node | null): boolean {
+  return node?.parent?.type === 'program';
+}
+
+/**
+ * The name a module exports the function `fn` under, matching the
+ * `<module>` methods the types extractor records for exported functions;
+ * null when `fn` is not exported that way.
+ */
+function jsExportedFunctionName(fn: Node): string | null {
+  const ownName = (): string => {
+    const n = fn.childForFieldName('name');
+    return n ? getNodeText(n) : 'default';
+  };
+  const keyName = (key: Node | null): string | null => {
+    if (!key) return null;
+    if (key.type === 'property_identifier' || key.type === 'identifier') return getNodeText(key);
+    const m = key.type === 'string' ? /^(['"])([A-Za-z_$][\w$]*)\1$/.exec(getNodeText(key)) : null;
+    return m ? m[2] : null;
+  };
+  /** The object is `module.exports = { … }` or `export default { … }` at the top level. */
+  const exportedObject = (obj: Node | null): boolean => {
+    const p = obj?.parent;
+    if (!p) return false;
+    if (p.type === 'export_statement') return isTopLevelStatement(p);
+    return p.type === 'assignment_expression'
+      && p.childForFieldName('right')?.id === obj?.id
+      && isJSExportsObject(p.childForFieldName('left'))
+      && getNodeText(p.childForFieldName('left')!).replace(/\s+/g, '') === 'module.exports'
+      && p.parent?.type === 'expression_statement' && isTopLevelStatement(p.parent);
+  };
+
+  const parent = fn.parent;
+  if (!parent) return null;
+  if (parent.type === 'export_statement') return isTopLevelStatement(parent) ? ownName() : null;
+  if (parent.type === 'pair') {
+    return parent.childForFieldName('value')?.id === fn.id && exportedObject(parent.parent)
+      ? keyName(parent.childForFieldName('key'))
+      : null;
+  }
+  if (parent.type !== 'assignment_expression' || parent.childForFieldName('right')?.id !== fn.id) return null;
+  if (parent.parent?.type !== 'expression_statement' || !isTopLevelStatement(parent.parent)) return null;
+  const left = parent.childForFieldName('left');
+  if (left?.type !== 'member_expression') return null;
+  if (getNodeText(left).replace(/\s+/g, '') === 'module.exports') return ownName();
+  return isJSExportsObject(left.childForFieldName('object')) ? keyName(left.childForFieldName('property')) : null;
+}
+
 /**
  * Resolve a JS function/method call to determine its target.
  */
@@ -1186,6 +1415,11 @@ function resolveJSCall(
           target: methodName,
         },
       };
+    }
+
+    // `import { readFile } from 'fs/promises'; readFile(p)`
+    if (JS_FS_MODULES.has(context.imports.get(methodName) ?? '')) {
+      return { resolved: true, resolution: { status: 'resolved', target: `fs.${methodName}` } };
     }
 
     // Built-in globals
@@ -1228,7 +1462,7 @@ function resolveJSCall(
       resolved: true,
       resolution: {
         status: 'resolved',
-        target: `${moduleName}.${methodName}`,
+        target: `${JS_FS_MODULES.has(moduleName) ? 'fs' : moduleName}.${methodName}`,
       },
     };
   }
@@ -1377,7 +1611,13 @@ function buildResolutionContext(tree: Tree, cache?: NodeCache): ResolutionContex
       for (const declarator of declarators) {
         const nameNode = declarator.childForFieldName('name');
         if (nameNode) {
-          context.localVarTypes.set(getNodeText(nameNode), typeName);
+          let stored = typeName;
+          if (typeName === 'var') {
+            const valueNode = declarator.childForFieldName('value');
+            const inferred = valueNode ? javaStaticType(valueNode) : null;
+            if (inferred) stored = stripGenerics(inferred);
+          }
+          context.localVarTypes.set(getNodeText(nameNode), stored);
         }
       }
     }
@@ -1454,6 +1694,25 @@ function stripGenerics(type: string): string {
 }
 
 /**
+ * Resolve a declared type from a field, local, or parameter. When the
+ * declaration uses a fully-qualified name (no import for `Logger`), keep the
+ * FQN so class-scoped sink patterns (e.g. Log4j `Logger.info`) match.
+ */
+function resolveDeclaredJavaType(
+  rawType: string,
+  context: ResolutionContext,
+): { simpleName: string | null; fqn: string | null } {
+  const bare = stripGenerics(rawType.trim());
+  if (bare.includes('.')) {
+    const simple = bare.substring(bare.lastIndexOf('.') + 1);
+    if (/^[A-Z][A-Za-z0-9_]*$/.test(simple)) {
+      return { simpleName: simple, fqn: bare };
+    }
+  }
+  return resolveFqn(bare, context);
+}
+
+/**
  * Resolve the receiver expression to its declared simple type and (if
  * available) fully-qualified name. Returns `{ simpleName: null, fqn: null }`
  * for receivers that cannot be statically resolved — dynamic dispatch,
@@ -1474,7 +1733,7 @@ function resolveReceiverType(
   if (receiver.startsWith('this.')) {
     const fieldName = receiver.substring('this.'.length);
     const fieldType = context.fieldTypes.get(fieldName);
-    if (fieldType) return resolveFqn(stripGenerics(fieldType), context);
+    if (fieldType) return resolveDeclaredJavaType(fieldType, context);
     return { simpleName: null, fqn: null };
   }
 
@@ -1490,9 +1749,10 @@ function resolveReceiverType(
   const ctorMatch = receiver.match(/^new\s+([A-Za-z_$][\w$.]*)\s*[<(]/);
   if (ctorMatch) {
     const ctorClass = ctorMatch[1];
-    const simple = ctorClass.includes('.')
-      ? ctorClass.substring(ctorClass.lastIndexOf('.') + 1)
-      : ctorClass;
+    if (ctorClass.includes('.')) {
+      return resolveDeclaredJavaType(ctorClass, context);
+    }
+    const simple = ctorClass;
     return resolveFqn(simple, context);
   }
 
@@ -1502,7 +1762,7 @@ function resolveReceiverType(
     context.paramTypes.get(receiver) ??
     context.fieldTypes.get(receiver);
   if (declaredType) {
-    return resolveFqn(stripGenerics(declaredType), context);
+    return resolveDeclaredJavaType(declaredType, context);
   }
 
   // Receiver starts with uppercase letter — likely a static class reference.
@@ -1773,6 +2033,55 @@ function extractObjectCreation(node: Node, context: ResolutionContext, typed = f
   };
 }
 
+/**
+ * A method reference as a call site, with its form (`CallInfo.reference_form`).
+ * `X::m` and `super::m` are named and resolved like `X.m()` and `super.m()`;
+ * `T::new` like `new T()`. Null for `T[]::new`, which creates an array.
+ */
+function extractMethodReference(node: Node, context: ResolutionContext): CallInfo | null {
+  const target = node.namedChildren[0];
+  if (!target) return null;
+  const isNew = node.children.some(c => c?.type === 'new');
+  if (isNew && target.type === 'array_type') return null;
+  const location = { line: node.startPosition.row + 1, column: node.startPosition.column };
+  const inMethod = findEnclosingMethod(node);
+  const written = getNodeText(target);
+
+  if (isNew) {
+    const { simpleName, fqn } = resolveFqn(stripGenerics(written), context);
+    return {
+      method_name: written,
+      receiver: null,
+      receiver_type: simpleName,
+      receiver_type_fqn: fqn,
+      arguments: [],
+      location,
+      in_method: inMethod,
+      reference_form: 'constructor',
+      resolved: true,
+      resolution: { status: 'resolved', target: `${written}.<init>` },
+    };
+  }
+
+  const nameNode = node.namedChildren[node.namedChildCount - 1];
+  if (!nameNode || nameNode.type !== 'identifier' || nameNode === target) return null;
+  const methodName = getNodeText(nameNode);
+  const { resolved, resolution } = resolveMethodCall(methodName, written, context);
+  const { simpleName, fqn } = resolveReceiverType(stripGenerics(written), context);
+  return {
+    method_name: methodName,
+    receiver: written,
+    receiver_type: simpleName,
+    receiver_type_fqn: fqn,
+    arguments: [],
+    location,
+    in_method: inMethod,
+    reference_form: target.type === 'super' ? 'super' : 'method',
+    resolved,
+    resolution,
+  };
+}
+
 /** The Java declarations that name a type; the nesting path counts each one, as the type extractor's does. */
 const JAVA_TYPE_DECLARATIONS = new Set(['class_declaration', 'interface_declaration', 'enum_declaration', 'record_declaration']);
 
@@ -1899,6 +2208,21 @@ function extractArguments(argsNode: Node, typed = false): ArgumentInfo[] {
   }
 
   return args;
+}
+
+/**
+ * Give each argument its static type (`ArgumentInfo.type`) and nothing else:
+ * the overload-selection input for a call to a same-file overloaded method
+ * when `navigationTypes` is off.
+ */
+function addArgumentTypes(argsNode: Node, args: ArgumentInfo[]): void {
+  let position = 0;
+  for (let i = 0; i < argsNode.childCount; i++) {
+    const child = argsNode.child(i);
+    if (!child || child.type === '(' || child.type === ')' || child.type === ',') continue;
+    const arg = args[position++];
+    if (arg) arg.type = javaStaticType(child);
+  }
 }
 
 const NUMERIC_RANK: Record<string, number> = { byte: 1, short: 2, char: 2, int: 3, long: 4, float: 5, double: 6 };
@@ -2273,6 +2597,46 @@ function findEnclosingMethod(node: Node): string | null {
     return '<init>';
   }
 
+  return findEnclosingInitializer(node) ?? findEnclosingFieldInitializer(node);
+}
+
+/**
+ * `<clinit>` for a node inside a `static { … }` block, `<init>` for one inside
+ * an instance initializer `{ … }` (a block directly in a class or enum body),
+ * else `null`. Code there runs at class load or construction, so its calls
+ * belong to that pseudo-method rather than to no method at all.
+ */
+function findEnclosingInitializer(node: Node): string | null {
+  for (let cur = node.parent; cur; cur = cur.parent) {
+    if (cur.type === 'static_initializer') return '<clinit>';
+    if (cur.type === 'block' && (cur.parent?.type === 'class_body' || cur.parent?.type === 'enum_body_declarations')) {
+      return '<init>';
+    }
+  }
+  return null;
+}
+
+/**
+ * `<clinit>` for a node inside a Java static field's initializer, an
+ * interface constant's, or an enum constant's arguments; `<init>` for one
+ * inside an instance field's initializer; else `null`. That code runs at class
+ * load or construction, so its calls belong to that pseudo-method rather than
+ * to no method at all. Only a field directly in a Java type body counts, so
+ * C# fields (in a `declaration_list`) keep `null`.
+ */
+function findEnclosingFieldInitializer(node: Node): string | null {
+  for (let cur = node, parent = node.parent; parent; cur = parent, parent = parent.parent) {
+    if (parent.type === 'constant_declaration') return '<clinit>';
+    if (parent.type === 'enum_constant') {
+      return cur.type === 'argument_list' ? '<clinit>' : null;
+    }
+    if (parent.type === 'field_declaration') {
+      const body = parent.parent?.type;
+      if (body !== 'class_body' && body !== 'enum_body_declarations') return null;
+      const modifiers = parent.namedChildren.find(c => c?.type === 'modifiers');
+      return modifiers?.children.some(c => c?.type === 'static') ? '<clinit>' : '<init>';
+    }
+  }
   return null;
 }
 
@@ -2853,7 +3217,9 @@ function extractPythonLiteral(node: Node): string | null {
           return null;
         }
       }
-      return text.replace(/^['"]|['"]$/g, '').replace(/^f['"]|['"]$/g, '');
+      // Drop the prefix (`r`, `b`, `f`, `rb`, …) and the quotes, single or triple.
+      const m = /^[rRbBuUfF]{0,2}("""|'''|"|')([\s\S]*)\1$/.exec(text);
+      return m ? m[2] : text;
     }
     return text;
   }

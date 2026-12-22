@@ -9,7 +9,11 @@
 #   4. Verifies (typecheck, build, test, dry-run publish)
 #   5. Creates a single commit + two tags (circle-ir-vX, cognium-dev-vX)
 #   6. Pushes branch + tags, creates two GitHub releases
-#   7. Publishes circle-ir, then cognium-dev (CLI depends on lib)
+#
+# It does not publish. Each pushed tag starts .github/workflows/release.yml,
+# which builds and tests the tagged commit, waits for a reviewer to approve
+# the `release` environment, and publishes with npm provenance. Approve the
+# circle-ir run first, then cognium-dev.
 
 set -euo pipefail
 
@@ -32,9 +36,6 @@ BUMP=$1
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_ROOT"
 
-# shellcheck source=scripts/report-rollouts.sh
-source "$REPO_ROOT/scripts/report-rollouts.sh"
-
 LIB_DIR="packages/circle-ir"
 CLI_DIR="packages/cli"
 
@@ -45,7 +46,6 @@ command -v node >/dev/null 2>&1 || die "node not found"
 command -v npm  >/dev/null 2>&1 || die "npm not found"
 command -v gh   >/dev/null 2>&1 || die "GitHub CLI (gh) not found — brew install gh"
 gh auth status  >/dev/null 2>&1 || die "Not authenticated with GitHub CLI — run: gh auth login"
-npm whoami      >/dev/null 2>&1 || die "Not logged in to npm — run: npm login"
 success "Prerequisites OK"
 # Tests set this to prove a missing curl or jq does not abort the release.
 if [[ -n "${RELEASE_STOP_AFTER_PREREQ:-}" ]]; then
@@ -98,10 +98,11 @@ node -e "
   const fs = require('fs');
   const p = '$CLI_DIR/package.json';
   const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-  j.dependencies['circle-ir'] = '$NEW_VERSION';
+  // The forwarding release depends on cognium, not circle-ir.
+  if (j.dependencies['circle-ir']) j.dependencies['circle-ir'] = '$NEW_VERSION';
   fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
 "
-success "CLI dep pinned to $NEW_VERSION (exact)"
+success "CLI dep pinned to $NEW_VERSION (exact, when the CLI still depends on circle-ir)"
 
 # ── Update companion packages' circle-ir dep ────────────────────────────────────
 # project-profile-detect keeps its own independent version stream, but its circle-ir
@@ -185,9 +186,12 @@ info "Running tests..."
 npm test
 success "Tests pass"
 
-# Confirm CLI built binary reports the right version
-node "$CLI_DIR/dist/cli.js" version | grep -q "$NEW_VERSION" \
-  || die "Built CLI reports wrong version (expected $NEW_VERSION)"
+# cognium-dev is the forwarder to `cognium` 5: there is
+# no built CLI here any more, so check the forwarder parses and carries the
+# new version.
+node --check "$CLI_DIR/forward.mjs" || die "cognium-dev forward.mjs does not parse"
+[[ "$(node -p "require('./$CLI_DIR/package.json').version")" == "$NEW_VERSION" ]] \
+  || die "cognium-dev package.json is not at $NEW_VERSION"
 
 # ── Dry-run publishes ───────────────────────────────────────────────────────────
 info "npm publish --dry-run for circle-ir..."
@@ -223,46 +227,18 @@ CLI_NOTES=$(extract_notes "$CLI_DIR/CHANGELOG.md")
 gh release create "$CLI_TAG" --title "cognium-dev $NEW_VERSION" --notes "$CLI_NOTES"
 success "GitHub releases created"
 
-# ── npm publish ─────────────────────────────────────────────────────────────────
+# ── Publishing happens in CI ────────────────────────────────────────────────────
+# Publishing is not done from this machine. The two tags pushed above each
+# start the Release workflow, which publishes after a reviewer approves the
+# `release` environment.
 echo ""
-warn "About to publish to npm. CLI depends on lib, so circle-ir must be published FIRST."
-warn "If 2FA is on, you'll be prompted for an OTP per publish."
+info "Approve the two Release runs to publish (circle-ir first, then cognium-dev):"
+echo "  https://github.com/cogniumhq/cognium-dev/actions/workflows/release.yml"
 echo ""
-
-confirm "Publish circle-ir@$NEW_VERSION to npm?" || die "Aborted before publish"
-LIB_SERVICE="$(node -p "require('./$LIB_DIR/package.json').name")"
-report_rollouts "$LIB_SERVICE" bootstrap
-report_rollouts "$LIB_SERVICE" start
-publish_status=0
-(cd "$LIB_DIR" && npm publish) || publish_status=$?
-if [[ "$publish_status" -eq 0 ]]; then
-  report_rollouts "$LIB_SERVICE" finish succeeded
-  success "circle-ir@$NEW_VERSION published"
-else
-  report_rollouts "$LIB_SERVICE" finish failed "npm publish exited $publish_status"
-  die "circle-ir publish failed"
-fi
-
-# Brief pause so the npm registry catches up before CLI publishes
-sleep 5
-
-confirm "Publish cognium-dev@$NEW_VERSION to npm?" || die "Aborted before CLI publish — circle-ir already live; run 'cd $CLI_DIR && npm publish' manually"
-CLI_SERVICE="$(node -p "require('./$CLI_DIR/package.json').name")"
-report_rollouts "$CLI_SERVICE" bootstrap
-report_rollouts "$CLI_SERVICE" start
-publish_status=0
-(cd "$CLI_DIR" && npm publish) || publish_status=$?
-if [[ "$publish_status" -eq 0 ]]; then
-  report_rollouts "$CLI_SERVICE" finish succeeded
-  success "cognium-dev@$NEW_VERSION published"
-else
-  report_rollouts "$CLI_SERVICE" finish failed "npm publish exited $publish_status"
-  die "cognium-dev publish failed — circle-ir already live; run 'cd $CLI_DIR && npm publish' manually"
-fi
 
 # ── Done ────────────────────────────────────────────────────────────────────────
 echo ""
-success "Release $NEW_VERSION complete!"
+success "Release $NEW_VERSION tagged. npm shows it once both runs are approved and finish:"
 echo ""
 echo "  circle-ir:    https://www.npmjs.com/package/circle-ir/v/$NEW_VERSION"
 echo "  cognium-dev:  https://www.npmjs.com/package/cognium-dev/v/$NEW_VERSION"

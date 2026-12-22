@@ -19,7 +19,8 @@ import { CSharpCredit } from './csharp-sanitizer-credit.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import type { TaintMatcherResult } from './taint-matcher-pass.js';
-import type { TaintPropagationPassResult } from './taint-propagation-pass.js';
+import { isInJavaSanitizedMethod, type TaintPropagationPassResult } from './taint-propagation-pass.js';
+import type { LanguageSourcesResult } from './language-sources-pass.js';
 import {
   analyzeInterprocedural,
   findTaintBridges,
@@ -78,6 +79,19 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
     const constProp   = ctx.getResult<ConstantPropagatorResult>('constant-propagation');
     const sinkFilter  = ctx.getResult<SinkFilterResult>('sink-filter');
     const taintProp   = ctx.getResult<TaintPropagationPassResult>('taint-propagation');
+    const langSources = ctx.getResult<LanguageSourcesResult>('language-sources');
+
+    const taintedVariables = (() => {
+      const merged = new Set(constProp.tainted);
+      const lang = graph.ir.meta.language;
+      if (
+        (lang === 'javascript' || lang === 'typescript') &&
+        langSources.jsSubscribeInterproceduralVars.size > 0
+      ) {
+        for (const name of langSources.jsSubscribeInterproceduralVars) merged.add(name);
+      }
+      return merged;
+    })();
 
     const { sources, sinks, sanitizers } = sinkFilter;
 
@@ -115,7 +129,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
     // --- Scenario A: sources AND sinks present --------------------------------
     if (sinks.length > 0) {
       const interProc = analyzeInterprocedural(graph, sources, sinks, sanitizers, {
-        taintedVariables: constProp.tainted,
+        taintedVariables,
         sourceCode: typeof ctx.code === 'string' ? ctx.code : undefined,
       });
 
@@ -136,6 +150,11 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
             sanitizerMethodNames.add(match ? match[1] : san.method);
           }
         }
+
+        const isJs = language === 'javascript' || language === 'typescript';
+        const sourceReachesCaller = isJs
+          ? makeSourceReachesCaller(graph.ir, interProc.callEdges)
+          : () => true;
 
         for (const sink of interProc.propagatedSinks) {
           if (sink.type === 'external_taint_escape') continue;
@@ -162,9 +181,38 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
               continue;
             }
 
+            // Java: a source in another method than the call reaches it
+            // through the call graph, wherever that method is declared; the
+            // line test is for a source in the calling method itself (C5 F4).
+            const callerRange = language === 'java' ? enclosingMethodRange(graph.ir.types, edge.callLine) : null;
+            let flowAdded = false;
             for (const source of sources) {
-              if (source.line > edge.callLine) continue;
+              if (source.line > edge.callLine &&
+                  !(callerRange !== null && (source.line < callerRange[0] || source.line > callerRange[1]))) continue;
               if (source.type === 'interprocedural_param' && source.confidence < 0.6) continue;
+              // JS/TS (dogfood 2026-11-03): the source must be able to reach this
+              // call — in the calling function, or in a function that calls it
+              // (directly or through others). A read in an unrelated function
+              // above the call (`loadRules()` while `scan()` calls
+              // `this.saveReport(report, outputDir)`) passes nothing to it.
+              if (isJs && !sourceReachesCaller(source.line, edge.callerMethod)) {
+                const code = typeof ctx.code === 'string' ? ctx.code : '';
+                if (
+                  !(
+                    source.type === 'http_body' &&
+                    source.variable &&
+                    code &&
+                    isSubscribeCallbackForwardingToCallee(
+                      code,
+                      edge.callLine,
+                      source.variable,
+                      method.name,
+                    )
+                  )
+                ) {
+                  continue;
+                }
+              }
               // cognium-dev #128 — drop `interprocedural_param` sources whose
               // enclosing method is a TIER_3_LIBRARY_API surface (utility/helper
               // classes, template/engine packages, JDK facade implementers, or
@@ -211,9 +259,13 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
                 confidence: sink.confidence * source.confidence * 0.85,
                 sanitized: false,
               });
+              flowAdded = true;
               break; // one source per sink is enough
             }
-            break; // one call edge per sink is enough
+            // One call edge per sink is enough. Java: the first edge that
+            // yields a flow, so the answer does not hang on which caller of
+            // the method comes first in the file.
+            if (language !== 'java' || flowAdded) break;
           }
         }
       }
@@ -265,7 +317,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
         return { additionalSinks, additionalFlows, interprocedural };
       }
       const interProc = analyzeInterprocedural(graph, fallbackSources, [], sanitizers, {
-        taintedVariables: constProp.tainted,
+        taintedVariables,
         sourceCode: typeof ctx.code === 'string' ? ctx.code : undefined,
       });
 
@@ -314,16 +366,24 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
       // Generate simple source→sink flows for any newly-found sinks
       if (additionalSinks.length > 0 && sources.length > 0) {
         for (const sink of additionalSinks) {
+          // Java: the earliest source in the sink's own method, at or above
+          // the sink, when there is one. `sources[0]` is whichever source
+          // comes first in the file, so moving a method changed the source
+          // (and with it the line range the sanitizer filter below reads),
+          // which dropped live escapes (C5 F4, WebGoat `VerifyAccount`).
+          const source = (language === 'java' ? sourceInSinkMethod(graph.ir.types, fallbackSources, sink.line) : null) ?? sources[0];
+          // Several escaping calls on one line are one flow.
+          if (additionalFlows.some(f => f.source_line === source.line && f.sink_line === sink.line && f.sink_type === sink.type)) continue;
           additionalFlows.push({
-            source_line: sources[0].line,
+            source_line: source.line,
             sink_line:   sink.line,
-            source_type: sources[0].type,
+            source_type: source.type,
             sink_type:   sink.type,
             path: [
-              { variable: 'input', line: sources[0].line, type: 'source' as const },
+              { variable: 'input', line: source.line, type: 'source' as const },
               { variable: 'input', line: sink.line,       type: 'sink'   as const },
             ],
-            confidence: sources[0].confidence * sink.confidence,
+            confidence: source.confidence * sink.confidence,
             sanitized: false,
           });
         }
@@ -425,6 +485,17 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
         const callsAtSink = graph.callsByLine.get(f.sink_line) ?? [];
         return !shouldSuppressGatedLoggerLogInjection(f, callsAtSink);
       });
+    }
+
+    // The method-level Java guards (#101: a hardened XML factory, the
+    // canonical-path check) protect the sink's method whichever way taint
+    // reached it. TaintPropagationPass applies them to its own flows; the
+    // flows added above came after that filter, so apply them here too.
+    if (language === 'java' && typeof ctx.code === 'string') {
+      const code = ctx.code;
+      filteredAdditionalFlows = filteredAdditionalFlows.filter(f =>
+        (f.sink_type !== 'xxe' && f.sink_type !== 'path_traversal') ||
+        !isInJavaSanitizedMethod(code, graph.ir.types, f.sink_line, f.sink_type));
     }
 
     return { additionalSinks: filteredAdditionalSinks, additionalFlows: filteredAdditionalFlows, interprocedural };
@@ -1281,4 +1352,101 @@ export function csharpParamReachesSink(
   if (!credit) return true;
   const safe = new Set([...credit.sanitizedVarsAt(sink.type, sink.line), ...credit.guardedVarsAt(sink.type, sink.line)]);
   return reaching.some(v => !safe.has(v));
+}
+
+/**
+ * JS/TS: a test of whether a source on a given line can reach a call made in a
+ * given function, judged on the call graph: the source sits in that function,
+ * in one that calls it directly or through others, or outside every function
+ * (module scope). Function names are matched by simple name, so two methods of
+ * the same name in different classes both count (the looser answer).
+ */
+/**
+ * cognium-dev #1381 — RxJS subscribe callbacks are extracted as synthetic
+ * `subscribe_handler` callers; http_body sources on the enclosing `.subscribe(`
+ * line still sit in `load()`. Accept when the call line forwards the source
+ * param into this callee.
+ */
+function isSubscribeCallbackForwardingToCallee(
+  code: string,
+  callLine: number,
+  sourceVar: string,
+  calleeMethodName: string,
+): boolean {
+  const lines = code.split('\n');
+  const start = Math.max(0, callLine - 4);
+  const window = lines.slice(start, Math.min(callLine + 2, lines.length)).join('\n');
+  if (!/\.subscribe\s*\(/.test(window)) return false;
+  const callLineText = lines[callLine - 1] ?? '';
+  const escaped = sourceVar.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const calleeShort = calleeMethodName.split('.').pop() ?? calleeMethodName;
+  return new RegExp(`\\bthis\\.${calleeShort}\\s*\\(\\s*${escaped}\\b`).test(
+    callLineText,
+  );
+}
+
+function makeSourceReachesCaller(
+  ir: CircleIR,
+  edges: InterproceduralResult['callEdges'],
+): (sourceLine: number, callerMethod: string) => boolean {
+  const callersOf = new Map<string, Set<string>>();
+  for (const e of edges) {
+    const callee = e.calleeMethod.split('.').pop() ?? e.calleeMethod;
+    let set = callersOf.get(callee);
+    if (!set) { set = new Set(); callersOf.set(callee, set); }
+    set.add(e.callerMethod);
+  }
+  const ancestors = new Map<string, Set<string>>();
+  const ancestorsOf = (fn: string): Set<string> => {
+    const cached = ancestors.get(fn);
+    if (cached) return cached;
+    const seen = new Set<string>([fn]);
+    const queue = [fn];
+    while (queue.length > 0) {
+      for (const c of callersOf.get(queue.shift()!) ?? []) {
+        if (!seen.has(c)) { seen.add(c); queue.push(c); }
+      }
+    }
+    ancestors.set(fn, seen);
+    return seen;
+  };
+  const methodOfLine = (line: number): string | null => {
+    let best: MethodInfo | null = null;
+    for (const t of ir.types ?? []) {
+      for (const m of t.methods ?? []) {
+        if (line < m.start_line || line > m.end_line) continue;
+        if (!best || m.end_line - m.start_line < best.end_line - best.start_line) best = m;
+      }
+    }
+    return best?.name ?? null;
+  };
+  return (sourceLine, callerMethod) => {
+    const fn = methodOfLine(sourceLine);
+    if (fn === null) return true;
+    return ancestorsOf(callerMethod.split('.').pop() ?? callerMethod).has(fn);
+  };
+}
+
+/** The line range of the innermost method around `line`, or `null`. */
+function enclosingMethodRange(types: readonly TypeInfo[], line: number): [number, number] | null {
+  let best: [number, number] | null = null;
+  for (const t of types) {
+    for (const m of t.methods) {
+      if (line < m.start_line || line > m.end_line) continue;
+      if (best === null || m.end_line - m.start_line < best[1] - best[0]) best = [m.start_line, m.end_line];
+    }
+  }
+  return best;
+}
+
+/** The earliest source inside the innermost method around `sinkLine`, at or above it, or `null`. */
+function sourceInSinkMethod<S extends { line: number }>(types: readonly TypeInfo[], sources: readonly S[], sinkLine: number): S | null {
+  const range = enclosingMethodRange(types, sinkLine);
+  if (range === null) return null;
+  let best: S | null = null;
+  for (const s of sources) {
+    if (s.line < range[0] || s.line > sinkLine) continue;
+    if (best === null || s.line < best.line) best = s;
+  }
+  return best;
 }

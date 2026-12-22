@@ -43,6 +43,9 @@ import type { SastFinding, Severity, SarifLevel } from '../../types/index.js';
 import { pemHasInlineBody, isCliOptionKeyValue } from './_fp-allowlists.js';
 import { DEMO_PATH_RE } from './source-semantics-pass.js';
 
+/** Longest session lifetime not reported (kept equal to `config-secrets.ts`). */
+const MAX_SESSION_SECONDS = 8 * 3600;
+
 // ---------------------------------------------------------------------------
 // Demo-path severity downgrade (cognium-dev #138 Filter 3 consumption)
 //
@@ -81,7 +84,7 @@ function applyDemoDowngrade(
 const TEST_PATH_RE = /(?:^|[\\/])(?:test|tests|spec|specs|__tests?__|__mocks?__|fixtures?|testdata)(?:[\\/]|$)/i;
 const TEST_FILENAME_RE = /(?:\.(?:test|spec)\.[cm]?[jt]sx?|_test\.go|_test\.py|Test\.java|Tests\.java)$/i;
 
-function isTestFile(file: string): boolean {
+export function isTestFile(file: string): boolean {
   return TEST_PATH_RE.test(file) || TEST_FILENAME_RE.test(file);
 }
 
@@ -97,7 +100,7 @@ const GENERATED_PATH_RE =
   /(?:^|[\\/])(?:gen|generated|build[\\/]generated|src[\\/](?:main|test)[\\/]generated|target[\\/]generated-sources|target[\\/]generated-test-sources|node_modules[\\/]\.cache)(?:[\\/]|$)/i;
 const GENERATED_FILENAME_RE = /__[ch]\.java$|\.pb\.go$|_pb2\.py$|\.generated\.[cm]?[jt]sx?$/i;
 
-function isGeneratedFile(file: string): boolean {
+export function isGeneratedFile(file: string): boolean {
   return GENERATED_PATH_RE.test(file) || GENERATED_FILENAME_RE.test(file);
 }
 
@@ -404,7 +407,7 @@ const BASE64ISH_RE = /^[A-Za-z0-9+/=_-]+$/;
 const HEXISH_RE = /^[a-fA-F0-9]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const PLACEHOLDER_RE =
+export const PLACEHOLDER_RE =
   /(?:changeme|your[-_]?(?:key|secret|token|password)(?:[-_]?here)?|replace[-_]?me|example[-_]?(?:key|secret|token)?|placeholder|todo|fixme|test[-_]?(?:key|secret|token)|fake[-_]?(?:key|secret|token)|dummy|sample|insert[-_]?your)/i;
 
 /** Bare cryptographic-hash shapes (MD5 / SHA1 / SHA256) — high entropy but rarely a secret on their own. */
@@ -695,7 +698,32 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
 
   run(ctx: PassContext): ScanSecretsPassResult {
     const file = ctx.graph.ir.meta.file;
+    const credentialLines = new Set<number>();
+    const result = this.scanText(file, ctx.code, ctx.getFindings?.() ?? [], (f) => {
+      if (f.rule_id === 'hardcoded-credential') credentialLines.add(f.line);
+      ctx.addFinding(f);
+    });
+    // Django settings and seed / demo password literals (RealVuln study, fix 2).
+    if (!isGeneratedFile(file)) {
+      for (const f of scanSourceConfigIssues(file, ctx.code)) {
+        // The named-credential layer already reported this literal.
+        if (f.cwe === 'CWE-798' && credentialLines.has(f.line)) continue;
+        ctx.addFinding(f);
+      }
+    }
+    return result;
+  }
 
+  /**
+   * The pass body over raw text: no graph is read, so `scanPlistSecrets` runs
+   * the same layers on a resource file that has no parse tree.
+   */
+  scanText(
+    file: string,
+    code: string,
+    prior: readonly SastFinding[],
+    addFinding: (finding: SastFinding) => void,
+  ): ScanSecretsPassResult {
     if (isTestFile(file) || isGeneratedFile(file)) {
       return { providerFindings: 0, entropyFindings: 0 };
     }
@@ -706,8 +734,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
     // entropy`) is deliberately NOT downgraded.
     const demoPath = DEMO_PATH_RE.test(file);
 
-    const lines = ctx.code.split('\n');
-    const prior = ctx.getFindings?.() ?? [];
+    const lines = code.split('\n');
     // Build dedup index keyed on `${line}:${rule_id}` for O(1) lookup.
     const seen = new Set<string>();
     for (const f of prior) {
@@ -724,17 +751,17 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
     //
     // Provider patterns (Layer 1) and named-credential matcher (Layer 1b)
     // are unaffected — they run unconditionally below.
-    const hasEntropyCandidate = FAST_CANDIDATE_PROBE_RE.test(ctx.code);
+    const hasEntropyCandidate = FAST_CANDIDATE_PROBE_RE.test(code);
 
     // Pre-scan: line ranges to suppress in the entropy layer (#125 Gates 1 & 3).
     // Provider patterns and named-credential layers are intentionally NOT gated
     // by these — they retain full recall on real credential shapes.
     // Only computed when the entropy layer has work to do.
     const annotationLines: Set<number> = hasEntropyCandidate
-      ? findAnnotationLineRanges(ctx.code)
+      ? findAnnotationLineRanges(code)
       : new Set<number>();
     const arrayLines: Set<number> = hasEntropyCandidate
-      ? findStringArrayLineRanges(ctx.code)
+      ? findStringArrayLineRanges(code)
       : new Set<number>();
 
     let providerFindings = 0;
@@ -777,7 +804,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
         seen.add(key);
 
         const dg = applyDemoDowngrade(demoPath, pattern.severity, pattern.level);
-        ctx.addFinding({
+        addFinding({
           id: `hardcoded-credential-${file}-${lineNum}`,
           pass: this.name,
           category: this.category,
@@ -815,7 +842,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
       seen.add(key);
 
       const dg = applyDemoDowngrade(demoPath, 'high', 'error');
-      ctx.addFinding({
+      addFinding({
         id: `hardcoded-credential-${file}-${lineNum}`,
         pass: this.name,
         category: this.category,
@@ -847,7 +874,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
       seen.add(key);
 
       const dg = applyDemoDowngrade(demoPath, 'high', 'error');
-      ctx.addFinding({
+      addFinding({
         id: `hardcoded-credential-${file}-${lineNum}`,
         pass: this.name,
         category: this.category,
@@ -896,7 +923,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
         if (seen.has(`${lineNum}:hardcoded-credential`)) continue;
         seen.add(key);
 
-        ctx.addFinding({
+        addFinding({
           id: `hardcoded-credential-entropy-${file}-${lineNum}`,
           pass: this.name,
           category: this.category,
@@ -953,4 +980,161 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
     const threshold = isHex ? 3.3 : 4.1;
     return shannonEntropy(value) >= threshold;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Property-list resources (cognium-dev #1311)
+//
+// An iOS / React Native / Expo app keeps config in XML property lists
+// (`ios/<App>/Info.plist`), which are not source files and were never read.
+// A credential there is a `<key>NAME</key>` followed by `<string>VALUE</string>`,
+// so the value never sits on a line with its name. Each such `<string>` line is
+// rewritten to `NAME = "VALUE"` (same line count) and the pass's own layers run
+// over the result, so every FP guard applies unchanged. Snippets are taken
+// from the original lines. A binary plist (`bplist` header) is skipped.
+//
+// The key name is captured untrimmed and trimmed in code: a `\s*` on either
+// side of a lazy `[^<\n]*?` overlaps it and backtracks polynomially on a long
+// run of spaces after `<key>`.
+//
+// Firebase writes the app's client identifiers into `GoogleService-Info.plist`
+// (`API_KEY`, `CLIENT_ID`, ...). They ship in every app bundle and are limited
+// server-side, so a finding there is reported as a note, not a credential leak.
+// The note is keyed on the name of the key whose value the finding's line now
+// holds, so a real secret written on the same source line is not downgraded.
+// ---------------------------------------------------------------------------
+
+const PLIST_KEY_STRING_RE = /<key>([^<\n]*)<\/key>\s*<string>([^<\n]*)<\/string>/g;
+
+const FIREBASE_PLIST_RE = /(?:^|\/)GoogleService-Info\.plist$/i;
+const FIREBASE_PUBLIC_KEYS = new Set(['API_KEY', 'CLIENT_ID', 'REVERSED_CLIENT_ID', 'GOOGLE_APP_ID']);
+
+/** Hardcoded-credential findings for one XML property list (`*.plist`). */
+export function scanPlistSecrets(file: string, text: string): SastFinding[] {
+  if (text.startsWith('bplist')) return [];
+  const lines = text.split('\n');
+  const view = [...lines];
+  // Line of each `<string>`, counted forward from the previous match.
+  let lineIdx = 0;
+  let counted = 0;
+  const firebase = FIREBASE_PLIST_RE.test(file);
+  // Key name rewritten onto each 1-based line (the last pair on that line).
+  const keyByLine = new Map<number, string>();
+  PLIST_KEY_STRING_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = PLIST_KEY_STRING_RE.exec(text)) !== null) {
+    const stringAt = m.index + m[0].lastIndexOf('<string>');
+    for (; counted < stringAt; counted++) if (text.charCodeAt(counted) === 10) lineIdx++;
+    const name = m[1].trim();
+    const indent = /^\s*/.exec(lines[lineIdx])?.[0] ?? '';
+    view[lineIdx] = `${indent}${name} = "${m[2]}"`;
+    keyByLine.set(lineIdx + 1, name);
+  }
+  const findings: SastFinding[] = [];
+  new ScanSecretsPass().scanText(file, view.join('\n'), [], (f) => findings.push(f));
+  for (const f of findings) {
+    f.snippet = lines[f.line - 1].trim().substring(0, 120);
+    const name = keyByLine.get(f.line);
+    if (firebase && name !== undefined && FIREBASE_PUBLIC_KEYS.has(name)) {
+      f.severity = 'low';
+      f.level = 'note';
+      f.message = `Firebase client identifier \`${name}\` in GoogleService-Info.plist: it ships in the app and is not a secret`;
+      if (name === 'API_KEY') f.message += '; check that the API key is restricted';
+    }
+  }
+  return findings;
+}
+
+// ---------------------------------------------------------------------------
+// Source-file checks: Django settings and seed / demo password literals
+// (RealVuln study, fix 2). Run by `ScanSecretsPass.run` on every source file.
+// ---------------------------------------------------------------------------
+
+const DJANGO_SETTINGS_PATH_RE = /(?:^|[\\/])(?:settings(?:_\w+)?\.py|settings[\\/][\w-]+\.py|config[\\/]settings\.py)$/i;
+const SEED_PATH_RE = /(?:^|[\\/_.-])(?:seeds?|seeder|seeding|fixtures?|bootstrap|init[-_]?db|initdb|init[-_]?data|initial[-_]?data|demo[-_]?data|populate|sample[-_]?data|dev[-_]?data|data[-_]?(?:loader|initiali[sz]er|seeder))(?:[\\/_.-]|$)|(?:DataLoader|DataInitiali[sz]er|DataSeeder|DbSeeder|DatabaseSeeder|SeedData|Bootstrap\w*|InitData\w*)\.(?:java|kt|ts|js|py)$/i;
+/** A password hash / encode call fed a string literal: the plaintext ships in the code. */
+const HASH_LITERAL_RE =
+  /\b(?:hash_?[Pp]assword|hashPasswordSync|bcrypt(?:js)?\.hash(?:Sync)?|argon2\.hash|make_password|generate_password_hash|set_password|passwordEncoder\.encode|encoder\.encode|PasswordEncoder\(\)\.encode|hashpw|pbkdf2_sha256\.hash|pwd_context\.hash|get_password_hash|createHash\w*Password)\s*\(\s*(?:b)?(["'`])([^"'`\n$]{4,64})\1/;
+const SEED_PASSWORD_ASSIGN_RE =
+  /\b(?:password|passwd|pwd|pass|plain_?password|default_?password|admin_?password|demo_?password|DEFAULT_PASSWORD|ADMIN_PASSWORD|DEMO_PASSWORD|SEED_PASSWORD)\b["']?\s*(?:[:=]|=>)\s*(["'`])([^"'`\n$]{4,64})\1/i;
+
+/** `os.getenv(...)` / `os.environ.get(...)` / decouple `config(...)`. */
+const ENV_READ_RE = /\b(?:getenv|environ\.get|config)\(/;
+
+/** The text after the last comma of a call (`getenv("X", "d")` → `"d")`), trimmed. */
+function lastCallArg(rhs: string): string {
+  const i = rhs.lastIndexOf(',');
+  return i < 0 ? '' : rhs.slice(i + 1).trim();
+}
+
+/** Hardcoded demo / seed passwords and Django settings issues in one source file. */
+export function scanSourceConfigIssues(file: string, code: string): SastFinding[] {
+  if (isTestFile(file)) return [];
+  const out: SastFinding[] = [];
+  const lines = code.split('\n');
+  const mk = (line: number, rule_id: string, cwe: string, severity: SastFinding['severity'], message: string, fix: string, redact: boolean): SastFinding => ({
+    id: `${rule_id}-${file}-${line}`,
+    pass: 'scan-secrets',
+    category: 'security',
+    rule_id,
+    cwe,
+    severity,
+    level: severity === 'high' || severity === 'critical' ? 'error' : 'warning',
+    message,
+    file,
+    line,
+    snippet: redact ? '<redacted>' : lines[line - 1].trim().substring(0, 120),
+    fix,
+  });
+  const isPy = /\.py$/i.test(file);
+  if (isPy && DJANGO_SETTINGS_PATH_RE.test(file) && /\b(?:INSTALLED_APPS|MIDDLEWARE|ROOT_URLCONF|DATABASES)\b/.test(code)) {
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const debug = /^DEBUG\s*=(.*)$/.exec(l)?.[1].trim();
+      if (debug !== undefined && (/^True\b/.test(debug) || (ENV_READ_RE.test(debug)
+        && /^(?:default\s*=\s*)?(?:True|["'](?:1|true|True|yes)["'])/.test(lastCallArg(debug))))) {
+        out.push(mk(i + 1, 'django-debug-enabled', 'CWE-215', 'medium', 'Django DEBUG is on (or defaults to on): stack traces and settings are shown to visitors',
+          "Set DEBUG = False in production and read it from the environment with a False default.", false));
+      }
+      const skRhs = /^SECRET_KEY\s*=(.*)$/.exec(l)?.[1].trim();
+      if (skRhs !== undefined && (/^(["'])[^"'\n]{8,}\1/.test(skRhs) || (ENV_READ_RE.test(skRhs)
+        && /^(?:default\s*=\s*)?(["'])[^"'\n]{8,}\1/.test(lastCallArg(skRhs))))) {
+        out.push(mk(i + 1, 'hardcoded-crypto-key', 'CWE-321', 'high', 'Django SECRET_KEY is a literal in settings (or has a literal default)',
+          'Read SECRET_KEY from the environment with no default and rotate the committed key.', true));
+      }
+      if (/^(?:SESSION_COOKIE_SECURE|CSRF_COOKIE_SECURE)\s*=\s*False\b/.test(l)) {
+        out.push(mk(i + 1, 'insecure-cookie-config', 'CWE-614', 'medium', 'Django sends the session / CSRF cookie without the Secure flag',
+          'Set SESSION_COOKIE_SECURE = True and CSRF_COOKIE_SECURE = True.', false));
+      }
+      if (/^SESSION_COOKIE_HTTPONLY\s*=\s*False\b/.test(l)) {
+        out.push(mk(i + 1, 'cookie-httponly-disabled', 'CWE-1004', 'medium', 'Django session cookie is readable from JavaScript',
+          'Leave SESSION_COOKIE_HTTPONLY = True.', false));
+      }
+      const age = /^SESSION_COOKIE_AGE\s*=([\d\s*]+)$/.exec(l.trim());
+      if (age) {
+        const secs = age[1].split('*').map(s => parseInt(s.trim(), 10)).reduce((a, b) => a * b, 1);
+        if (Number.isFinite(secs) && secs > MAX_SESSION_SECONDS) {
+          out.push(mk(i + 1, 'session-timeout-excessive', 'CWE-613', 'medium', 'Django session lifetime is longer than 8 hours',
+            'Use a short SESSION_COOKIE_AGE and expire sessions on browser close where possible.', false));
+        }
+      }
+    }
+  }
+  const seedy = SEED_PATH_RE.test(file);
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (l.length > 1000) continue;
+    const t = l.trimStart();
+    if (t.startsWith('//') || t.startsWith('#') || t.startsWith('*')) continue;
+    let hit = HASH_LITERAL_RE.exec(l);
+    if (!hit && seedy) hit = SEED_PASSWORD_ASSIGN_RE.exec(l);
+    if (!hit) continue;
+    const value = hit[2];
+    if (/^\s|\s$/.test(value) || /^(?:\*+|x+|password|\{[^}]*\}|%s|<[^>]*>)$/i.test(value)) continue;
+    if (/^(?:your|replace|change|placeholder|todo|example)/i.test(value) && !/\d/.test(value)) continue;
+    out.push(mk(i + 1, 'hardcoded-seed-password', 'CWE-798', 'medium',
+      'Hardcoded password: a literal password is hashed or seeded in code, so every install ships the same known credential',
+      'Generate seed / demo passwords at install time or read them from the environment, and force a change on first login.', true));
+  }
+  return out;
 }

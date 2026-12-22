@@ -26,7 +26,7 @@ import { BaseLanguagePlugin } from './base.js';
 export class JavaScriptPlugin extends BaseLanguagePlugin {
   readonly id = 'javascript' as const;
   readonly name = 'JavaScript/TypeScript';
-  readonly extensions = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs'];
+  readonly extensions = ['.js', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs'];
   readonly wasmPath = 'tree-sitter-typescript.wasm';
 
   readonly nodeTypes: LanguageNodeTypes = {
@@ -407,12 +407,16 @@ export class JavaScriptPlugin extends BaseLanguagePlugin {
       // React Native Sources
       // =========================================================
       {
-        // React Navigation route params
+        // React Navigation route params. Vue Router exports a `useRoute`
+        // too, whose route object is mostly the app's own route record
+        // (`name`, `meta`); its URL fields are sources of their own
+        // (vue-route-sources.ts).
         method: 'useRoute',
         type: 'navigation_param',
         severity: 'high',
         confidence: 0.9,
         returnTainted: true,
+        requiresImport: ['@react-navigation/native', '@react-navigation/core'],
       },
       {
         // Deep linking

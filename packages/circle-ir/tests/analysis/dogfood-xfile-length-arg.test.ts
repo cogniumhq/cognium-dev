@@ -1,5 +1,5 @@
 /**
- * #1137 (dogfood 2026-11-03, circle-pack `trust-runner.ts:337`):
+ * #1137 (dogfood 2026-11-03, a job runner):
  * `jobStore.updateMetrics(jobId, { files_analyzed: results.length })` passes
  * only the length of a tainted array, but the callee's sink was reported with
  * the array's `file_input` origin. In JS/TS, `name.length` is a number.

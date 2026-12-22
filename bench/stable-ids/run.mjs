@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { LABEL_RULE, isLabelledPath, labelPair, loadTypeScript, summarize } from './label.mjs';
+import { isLabelledJavaPath, labelJavaPair, loadJavaCompiler } from './label-java.mjs';
 import {
   ADMITTED_LICENCES, HERE, checkPair, corpusRoot, fetchPairs, findLicenceFile, gitBlobId, isExcludedPath,
   labelsText, licenceOf, loadManifest, openClone, pairDigest, readLabels, readPairFile, setDigest, sha256,
@@ -23,13 +24,14 @@ const USAGE = `usage: node bench/stable-ids/run.mjs <command> [options] [pair-id
   score [--provider <file>] [--nodes] [--json <file>] [--strict] [--show <n>]
                              measure a provider's ids against the labels
                              (default provider: providers/circle-ir.mjs)
-  seal <selection-file>      build manifest.json and labels/ from a selection
+  seal <selection-file> [--language typescript|java]
+                             build manifest.json and labels/ from a selection
                              (lines "id repository-url after-sha"); maintainers only
 
-options: --dir <dir> uses another set directory (default: this one)`;
+options: --dir <dir> uses another set directory (default: this one; e.g. bench/stable-ids/java)`;
 
 function parseArgs(argv) {
-  const opts = { ids: [], provider: null, json: null, nodes: false, strict: false, relabel: false, show: 10, dir: HERE };
+  const opts = { ids: [], provider: null, json: null, nodes: false, strict: false, relabel: false, show: 10, dir: HERE, language: null };
   const [cmd, ...rest] = argv;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -40,6 +42,7 @@ function parseArgs(argv) {
     else if (a === '--relabel') opts.relabel = true;
     else if (a === '--show') opts.show = Number(rest[++i]);
     else if (a === '--dir') opts.dir = resolve(rest[++i]);
+    else if (a === '--language') opts.language = rest[++i];
     else if (a.startsWith('--')) throw new Error(`unknown option ${a}\n\n${USAGE}`);
     else opts.ids.push(a);
   }
@@ -79,13 +82,15 @@ export function verifyManifest(dir, { relabel = false, root = null } = {}) {
   }
   if (setDigest(manifest.pairs) !== manifest.digest) problems.push('set digest does not match the pair entries');
   if (relabel) {
-    const ts = loadTypeScript();
+    const isJava = manifest.language === 'java';
+    const currentParser = isJava ? `javac@${loadJavaCompiler().version}` : `typescript@${loadTypeScript().version}`;
     const want = manifest.labeller && manifest.labeller.parser;
-    if (want && want !== `typescript@${ts.version}`) notes.push(`labels were sealed with ${want}; re-deriving with typescript@${ts.version}`);
+    if (want && want !== currentParser) notes.push(`labels were sealed with ${want}; re-deriving with ${currentParser}`);
+    const runLabeller = isJava ? labelJavaPair : labelPair;
     for (const p of manifest.pairs) {
       const pr = checkPair(root, p);
       if (pr.length > 0) { problems.push(...pr); continue; }
-      const r = labelPair(p.files.map(f => ({ before: f.before, after: f.after })), (side, path) => readPairFile(root, p, side, path));
+      const r = runLabeller(p.files.map(f => ({ before: f.before, after: f.after })), (side, path) => readPairFile(root, p, side, path));
       if (labelsText(r.records) !== readFileSync(join(dir, p.labels), 'utf8')) problems.push(`${p.id}: re-derived labels differ from ${p.labels}`);
       if (r.added !== p.counts.added) problems.push(`${p.id}: re-derived added count ${r.added}, sealed ${p.counts.added}`);
       if (r.kinds.join(',') !== p.kinds.join(',')) problems.push(`${p.id}: re-derived kinds ${r.kinds.join(',')}, sealed ${p.kinds.join(',')}`);
@@ -225,8 +230,9 @@ function printReport(report, show, wantNodes) {
  * pin the parent, list the touched TypeScript files, record the licence,
  * write the files under `root` and the labels under `dir`. Returns the manifest.
  */
-export function sealPairs(selection, { root, dir, log = () => {} }) {
-  const ts = loadTypeScript();
+export function sealPairs(selection, { root, dir, language = 'typescript', log = () => {} }) {
+  const isJava = language === 'java';
+  const parserId = isJava ? `javac@${loadJavaCompiler().version}` : `typescript@${loadTypeScript().version}`;
   const pairs = [];
   const byRepo = new Map();
   for (const s of selection) {
@@ -242,11 +248,11 @@ export function sealPairs(selection, { root, dir, log = () => {} }) {
         const parents = clone.text(['rev-list', '--parents', '-n', '1', s.after]).trim().split(' ').slice(1);
         if (parents.length !== 1) throw new Error(`${s.id}: ${s.after} has ${parents.length} parents; only single-parent commits are pairs`);
         const before = parents[0];
-        const ext = ['--', '*.ts', '*.tsx', '*.mts', '*.cts'];
+        const ext = isJava ? ['--', '*.java'] : ['--', '*.ts', '*.tsx', '*.mts', '*.cts'];
         const plain = clone.text(['diff-tree', '-r', '--raw', '--no-commit-id', before, s.after, ...ext]).trim();
         clone.prefetch(plain.split('\n').filter(Boolean).flatMap(l => l.split('\t')[0].split(' ').slice(2, 4)));
         const raw = clone.text(['diff-tree', '-r', '--raw', '-M50%', '--no-commit-id', before, s.after, ...ext]).trim();
-        const keep = p => !!p && isLabelledPath(p) && !isExcludedPath(p);
+        const keep = p => !!p && (isJava ? isLabelledJavaPath(p) : isLabelledPath(p)) && !isExcludedPath(p);
         const files = [];
         for (const line of raw.split('\n').filter(Boolean)) {
           const [meta, ...paths] = line.split('\t');
@@ -261,14 +267,14 @@ export function sealPairs(selection, { root, dir, log = () => {} }) {
           files.push({ before: b, after: a, before_blob: b ? m[2] : null, after_blob: a ? m[3] : null });
         }
         files.sort((x, y) => ((x.before ?? x.after) < (y.before ?? y.after) ? -1 : 1));
-        if (files.length === 0) throw new Error(`${s.id}: touches no labelled TypeScript file`);
+        if (files.length === 0) throw new Error(`${s.id}: touches no labelled ${isJava ? 'Java' : 'TypeScript'} file`);
         const licence_file = findLicenceFile(clone, s.after);
         if (!licence_file) throw new Error(`${s.id}: no licence file at the repository root`);
         clone.prefetch([licence_file.blob]);
         const licence = licenceOf(clone.blob(licence_file.blob).toString('utf8'));
         if (!licence || !ADMITTED_LICENCES.has(licence)) throw new Error(`${s.id}: licence file ${licence_file.path} is not MIT, Apache-2.0 or BSD`);
         const read = (side, path) => clone.blob(files.find(f => f[side] === path)[side + '_blob']).toString('utf8');
-        const r = labelPair(files.map(f => ({ before: f.before, after: f.after })), read);
+        const r = (isJava ? labelJavaPair : labelPair)(files.map(f => ({ before: f.before, after: f.after })), read);
         const labels = `labels/${s.id}.jsonl`;
         const text = labelsText(r.records);
         writeFileSync(join(dir, labels), text);
@@ -301,11 +307,11 @@ export function sealPairs(selection, { root, dir, log = () => {} }) {
   const order = new Map(selection.map((s, i) => [s.id, i]));
   pairs.sort((x, y) => order.get(x.id) - order.get(y.id));
   const manifest = {
-    set: 'stable-ids-typescript',
+    set: isJava ? 'stable-ids-java' : 'stable-ids-typescript',
     scheme: 'ids@0.1',
-    language: 'typescript',
+    language: isJava ? 'java' : 'typescript',
     label_rule: LABEL_RULE,
-    labeller: { parser: `typescript@${ts.version}` },
+    labeller: { parser: parserId },
     pairs,
     digest: setDigest(pairs),
   };
@@ -383,7 +389,8 @@ export async function main(argv) {
       const [selectionFile] = opts.ids;
       if (!selectionFile) throw new Error(USAGE);
       const root = corpusRoot();
-      const manifest = sealPairs(parseSelection(readFileSync(selectionFile, 'utf8')), { root, dir: opts.dir, log: s => console.log(s) });
+      const language = opts.language ?? (opts.dir.endsWith('/java') ? 'java' : 'typescript');
+      const manifest = sealPairs(parseSelection(readFileSync(selectionFile, 'utf8')), { root, dir: opts.dir, language, log: s => console.log(s) });
       console.log(`sealed   ${manifest.pairs.length} pairs, ${manifest.digest}`);
       return 0;
     }

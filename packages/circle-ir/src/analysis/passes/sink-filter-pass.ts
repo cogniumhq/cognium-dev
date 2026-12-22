@@ -35,8 +35,11 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { LanguageSourcesResult } from './language-sources-pass.js';
 import { JS_TAINTED_PATTERNS } from './language-sources-pass.js';
 import { LIBRARY_API_SURFACE_TAG } from '../library-api-surface-downgrade.js';
+import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
+import { jsHelperCallCleansHtml } from '../js-html-escape-helper.js';
+import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
 import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
@@ -284,6 +287,39 @@ const OS_EXEC_RECEIVER_RE =
 // a ranking failure caused by FP volume, not a detection gap.
 const JAVA_STDOUT_PRINT_RE =
   /\bSystem\s*\.\s*(?:out|err)\s*\.\s*(?:println|print|printf|write|append)\s*\(/;
+
+// Stage 15e, second shape — the same print through a variable. A CLI tool
+// prints via a `PrintStream ps` parameter, a `PrintStream` field (a small file
+// logger) or its own `Logger out`. The receiver type resolves, so `sink.class`
+// names it. `java.io.PrintStream` writes to a console or a file, and a logger
+// to a log; neither is an HTML document. The set is matched by simple type
+// name only: a project's own class named `Logger` or `Log` is trusted to be a
+// logger whatever it writes to.
+//
+// A `PrintStream` can wrap the servlet response's output stream, and a servlet
+// can hand that stream to a helper in another file. So the sinks are kept when
+// the file itself calls `getOutputStream()`, or when any Java file of the
+// project does (`javaOpensResponseStream`, passed in by `analyzeProject`).
+const JAVA_NON_HTML_PRINT_RECEIVERS: ReadonlySet<string> = new Set([
+  'PrintStream', 'Logger', 'Log',
+]);
+const JAVA_RESPONSE_OUTPUT_STREAM_RE = /\bgetOutputStream\s*\(/;
+
+/**
+ * True when any Java file in `files` calls `getOutputStream()`, so a
+ * `PrintStream` anywhere in the project may write to a servlet response.
+ * `analyzeProject` computes this before its per-file loop and passes it to
+ * each file as `AnalyzerOptions.javaOpensResponseStream`; a caller that
+ * analyses files itself (`AnalyzerOptions.analyzeFile`) sets it the same way.
+ */
+export function javaProjectOpensResponseStream(
+  files: Iterable<{ code: string; language: string }>,
+): boolean {
+  for (const f of files) {
+    if (f.language === 'java' && JAVA_RESPONSE_OUTPUT_STREAM_RE.test(f.code)) return true;
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------------------
 // Stage 11 — Java command_injection (CWE-78) FP reduction.
@@ -1415,6 +1451,408 @@ const REPLACE_ALL_TO_PLACEHOLDER_RE =
 // output context.
 const HTML_CONTENT_TYPE_RE = /text\/html|TEXT_HTML/;
 
+// JS/TS response writers (`res.end`, `res.send`, `res.write`,
+// `c.body`) are XSS sinks because a browser renders their body as HTML. When
+// the handler sets the response's own Content-Type to a non-HTML type first
+// (`res.writeHead(200, {'Content-Type': 'application/json'})`,
+// `res.setHeader(...)`, `res.type('json')`, `c.body(x, 200, {headers})`), the
+// browser does not render the body as markup, so the write is not an XSS sink.
+// A type that a browser can render as a document (HTML, XHTML, SVG, XML) keeps
+// the sink; so does an unset type or one we cannot read.
+const JS_RESPONSE_WRITE_METHODS = new Set(['end', 'send', 'write', 'body']);
+const JS_CONTENT_TYPE_SETTERS = new Set([
+  'writeHead', 'setHeader', 'setHeaders', 'set', 'header', 'append', 'type', 'contentType', 'body',
+]);
+// Calls on the response that leave its Content-Type alone: body writes
+// (Express's `send` / `json` set a type only when none is set), status and
+// cookie writes, header reads and event hooks. Any other call on the response
+// after the type is set may change it (`removeHeader`, `attachment`,
+// `render`, `redirect`, `format`, …).
+const JS_TYPE_KEEPING_METHODS = new Set([
+  'end', 'send', 'write', 'json', 'status', 'cookie', 'clearCookie', 'vary',
+  'get', 'getHeader', 'getHeaders', 'getHeaderNames', 'hasHeader',
+  'on', 'once', 'off', 'flushHeaders', 'setTimeout', 'cork', 'uncork',
+]);
+const JS_CONTENT_TYPE_KEY_RE = /^\s*['"`]content-type['"`]\s*$/i;
+const JS_CONTENT_TYPE_PROP_RE = /['"`]content-type['"`]\s*:\s*([^,}\n]+)/gi;
+const JS_RENDERABLE_TYPE_RE = /html|svg|xml/i;
+const JS_STRING_LITERAL_RE = /^\s*(['"`])([^'"`$]*)\1\s*$/;
+// A static file server picks the type from the served file's extension
+// (`MIME[path.extname(file)]`, `mime.getType(file)`, `mime.lookup(file)`); the
+// body is that file on disk, never request text rendered into a page. Group 1
+// or 2 is the path the type is looked up for.
+const JS_MIME_LOOKUP_RE =
+  /\[\s*(?:[\w$]+\.)?extname\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\]|\b(?:getType|lookup|contentType)\s*\(\s*(?:(?:[\w$]+\.)?extname\s*\(\s*)?([A-Za-z_$][\w$]*)\s*(?:\)\s*)?\)/;
+// What may stand around the lookup: the map or module it is read from and one
+// literal fallback (`TYPES[...] || 'application/octet-stream'`).
+const JS_MIME_LOOKUP_REST_RE =
+  /^\s*(?:[A-Za-z_$][\w$.]*\s*)?(?:(?:\|\||\?\?)\s*(['"`])([^'"`$]*)\1\s*)?$/;
+const JS_FILE_READ_METHODS = 'readFileSync|readFile|createReadStream';
+
+/** Lines of the innermost function passed as an argument that holds `line`. */
+function jsEnclosingCallbackRange(calls: readonly CallInfo[], line: number): [number, number] | null {
+  let best: [number, number] | null = null;
+  for (const call of calls) {
+    for (const arg of call.arguments) {
+      const expr = arg.expression;
+      if (!/^\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(expr)) continue;
+      const start = call.location.line;
+      const end = start + (expr.match(/\n/g)?.length ?? 0);
+      if (line < start || line > end) continue;
+      if (!best || end - start < best[1] - best[0]) best = [start, end];
+    }
+  }
+  return best;
+}
+
+/** The Content-Type expressions one call sets on its receiver. */
+function jsContentTypeExpressions(call: CallInfo): string[] {
+  const args = call.arguments.map(a => a.expression);
+  if (call.method_name === 'type' || call.method_name === 'contentType') {
+    return args.length > 0 ? [args[0]] : [];
+  }
+  if (['setHeader', 'set', 'header', 'append'].includes(call.method_name) &&
+      args.length >= 2 && JS_CONTENT_TYPE_KEY_RE.test(args[0])) {
+    return [args[1]];
+  }
+  const out: string[] = [];
+  for (const a of args) {
+    for (const m of a.matchAll(JS_CONTENT_TYPE_PROP_RE)) out.push(m[1].trim());
+  }
+  return out;
+}
+
+/**
+ * True when the header object or list `expr` may set a Content-Type we cannot
+ * read: a variable, a call, a spread or computed key (after any literal
+ * `content-type` key, since a later key wins), or a raw header list that names
+ * the type or holds a non-literal entry.
+ */
+function jsHeaderValueMayChangeType(expr: string): boolean {
+  const value = expr.trim();
+  if (/^(?:\d+|(['"`])[^'"`$]*\1)$/.test(value)) return false;
+  const headers = /^new\s+Headers\s*\(([\s\S]*)\)$/.exec(value);
+  if (headers) return headers[1]!.trim() !== '' && jsHeaderValueMayChangeType(headers[1]!);
+  if (value.startsWith('{')) {
+    const keys = [...value.matchAll(/['"`]content-type['"`]\s*:/gi)];
+    const tail = keys.length > 0 ? value.slice(keys[keys.length - 1]!.index) : value;
+    return /\.\.\.|[{,]\s*\[/.test(tail);
+  }
+  if (value.startsWith('[')) {
+    return /content-type/i.test(value) || /[[,]\s*[^'"`\s\]]/.test(value);
+  }
+  return true;
+}
+
+/**
+ * True when the call `call` on the response may change its Content-Type to a
+ * value we cannot read, or unset it: `res.writeHead(200, headers)`,
+ * `res.setHeader(name, value)` with a non-literal name, `res.set(headers)`,
+ * `res.setHeaders(map)`, a header object with a spread after its
+ * `content-type` key, `res.removeHeader('Content-Type')`, or any method not
+ * known to leave the type alone.
+ */
+function jsHeaderWriteMayChangeType(call: CallInfo): boolean {
+  const args = call.arguments.map(a => a.expression);
+  switch (call.method_name) {
+    case 'writeHead':
+    case 'body':
+      return args.slice(1).some(jsHeaderValueMayChangeType);
+    case 'setHeader':
+    case 'set':
+    case 'header':
+    case 'append':
+      if (args.length >= 2) return !JS_STRING_LITERAL_RE.test(args[0]!);
+      return args.length === 1 && jsHeaderValueMayChangeType(args[0]!);
+    case 'setHeaders':
+      return args.length > 0 && jsHeaderValueMayChangeType(args[0]!);
+    case 'removeHeader':
+      return args.length === 0 || !JS_STRING_LITERAL_RE.test(args[0]!) || JS_CONTENT_TYPE_KEY_RE.test(args[0]!);
+    case 'type':
+    case 'contentType':
+      return false;
+    default:
+      return !JS_TYPE_KEEPING_METHODS.has(call.method_name);
+  }
+}
+
+/**
+ * True when the call argument `expr` hands over the response `receiver` itself
+ * (`setType(res)`, `send({ res })`), so the callee may change its type. A
+ * member read (`res.locals`) or a function argument does not count.
+ */
+function jsArgumentPassesReceiver(expr: string, receiver: string): boolean {
+  if (/^\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(expr)) return false;
+  const text = expr.replace(/'[^'\n]*'|"[^"\n]*"|`[^`]*`/g, '""');
+  const name = receiver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\w$.])${name}(?![\\w$.[]|\\?\\.)`).test(text);
+}
+
+/**
+ * The receiver and method of a call. A bracket call (`res['setHeader'](…)`)
+ * has no receiver in the IR and its whole callee as the method name; read it
+ * as `res` / `setHeader`. A computed name (`res[m](…)`) gives method `''`,
+ * which no method set holds, so it counts as a call that may change the type.
+ */
+function jsCallTarget(call: CallInfo): { receiver: string | null; method: string } {
+  if (call.receiver) return { receiver: call.receiver, method: call.method_name };
+  const m = /^([A-Za-z_$][\w$.]*)\s*(?:\?\.)?\[([\s\S]*)\]$/.exec(call.method_name);
+  if (!m) return { receiver: null, method: call.method_name };
+  const lit = JS_STRING_LITERAL_RE.exec(m[2]!);
+  return { receiver: m[1]!, method: lit ? lit[2]! : '' };
+}
+
+/**
+ * Names that hold the same response as `receiver`: `const out = res`,
+ * `res = out`, and chains of those. A call on one may change the type the
+ * write sends.
+ */
+function jsReceiverAliases(code: string, receiver: string): Set<string> {
+  const aliases = new Set<string>();
+  const queue = [receiver];
+  while (queue.length > 0) {
+    const name = queue.pop()!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const found = [
+      ...code.matchAll(new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)\\s*=\\s*${name}(?![\\w$.([]|\\s*\\?\\.)`, 'g')),
+      ...code.matchAll(new RegExp(`(?<![\\w$.])${name}\\s*=(?!=)\\s*([A-Za-z_$][\\w$]*)(?![\\w$.([]|\\s*\\?\\.)`, 'g')),
+    ];
+    for (const m of found) {
+      if (m[1] !== receiver && !aliases.has(m[1]!)) {
+        aliases.add(m[1]!);
+        queue.push(m[1]!);
+      }
+    }
+  }
+  return aliases;
+}
+
+/**
+ * How a call's receiver text relates to the response `name`: `'self'` when it
+ * is the response or a chain of calls on it (`res.status(200)`, which returns
+ * the response), `'member'` when it is another chain rooted at it
+ * (`res.locals.x`), `null` when it is not rooted at it.
+ */
+function jsReceiverChainKind(text: string, name: string): 'self' | 'member' | null {
+  if (text === name) return 'self';
+  if (!text.startsWith(name) || !/^\s*(?:\??\.|\[)/.test(text.slice(name.length))) return null;
+  let i = name.length;
+  while (i < text.length) {
+    const seg = /^\s*\??\.\s*[A-Za-z_$][\w$]*\s*\(/.exec(text.slice(i));
+    if (!seg) return 'member';
+    i += seg[0].length;
+    for (let depth = 1; depth > 0; i++) {
+      if (i >= text.length) return 'member';
+      if (text[i] === '(') depth++;
+      else if (text[i] === ')') depth--;
+    }
+  }
+  return 'self';
+}
+
+/** `code` with string, template and comment text blanked, offsets kept. */
+function jsMaskStringsAndComments(code: string): string {
+  return code.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\[\s\S]|[^`\\])*`/g,
+    m => m.replace(/[^\n]/g, ' '));
+}
+
+/**
+ * Offsets in `code` before `to` where one of `names` (the response or another
+ * name for it) is used as a value after the response is declared: handed to a
+ * call (`asHtml(out)`), wrapped (`{ res }`, `[res]`, `(res)`), or anything
+ * other than a member access, a parameter, an assignment target or a plain
+ * alias (`const out = res`). The value may reach code that changes the type.
+ */
+function jsReceiverEscapes(code: string, names: readonly string[], to: number): number[] {
+  const text = jsMaskStringsAndComments(code.slice(0, to));
+  const esc = (n: string): string => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const uses = [...text.matchAll(new RegExp(`(?<![\\w$.])(?:${names.map(esc).join('|')})(?![\\w$])`, 'g'))];
+  // A parameter list: the `)` that closes it starts a body, arrow or return type.
+  const isParameter = (at: number): boolean => {
+    let depth = 0;
+    for (let i = at; i < text.length; i++) {
+      if (text[i] === '(') depth++;
+      else if (text[i] === ')' && --depth < 0) return /^\s*(?:=>|\{|:)/.test(text.slice(i + 1));
+      else if (depth === 0 && /[;{}]/.test(text[i]!)) return false;
+    }
+    return false;
+  };
+  const declared = uses.filter(m => isParameter(m.index!)).pop()?.index ?? -1;
+  return uses
+    .filter(m => m.index! > declared)
+    .filter(m => {
+      const after = text.slice(m.index! + m[0].length);
+      if (/^\s*(?:\??\.|\[)|^\s*=(?!=)/.test(after)) return false;
+      const before = text.slice(0, m.index!);
+      return !(/(?<![=!<>])=\s*$/.test(before) && /^\s*(?:[;\n]|$)/.test(after));
+    })
+    .map(m => m.index!);
+}
+
+/** Offset in `code` of a call's start (1-based line, 0-based column). */
+function jsCallOffset(lineStarts: readonly number[], call: CallInfo): number {
+  return (lineStarts[call.location.line - 1] ?? 0) + call.location.column;
+}
+
+/**
+ * True when the statement starting at `from` runs on every path to `to`: it
+ * is a plain statement (not the body of a braceless `if` / `else` / loop, nor
+ * an operand of `&&` / `||` / `?:`), and no block that holds it closes before
+ * `to` (so it is not inside an `if`, an early-return branch, or a callback).
+ */
+function jsStatementDominates(code: string, from: number, to: number): boolean {
+  if (from >= to) return false;
+  let b = from - 1;
+  while (b >= 0 && !';{}\n'.includes(code[b]!)) b--;
+  if (!/^\s*(?:await\s+)?$/.test(code.slice(b + 1, from))) return false;
+  if (b >= 0 && code[b] === '\n') {
+    const prev = code.slice(0, b).split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('//')).pop() ?? '';
+    if (/(?:\)|\belse|\bdo|&&|\|\||[?:=,(+\-*/]|=>)$/.test(prev)) return false;
+  }
+  let depth = 0;
+  for (let i = from; i < to; i++) {
+    const ch = code[i]!;
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      for (i++; i < to && code[i] !== ch; i++) if (code[i] === '\\') i++;
+    } else if (ch === '/' && code[i + 1] === '/') {
+      while (i < to && code[i] !== '\n') i++;
+    } else if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end < 0 ? to : end + 1;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}' && --depth < 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * True when the non-literal type `expr` is a mime lookup of the file that
+ * `sinkCall` writes: `MIME[path.extname(file)]`, `mime.getType(file)`, … where
+ * `file` is read from disk into the body (`res.end(fs.readFileSync(file))`).
+ */
+function jsTypeIsServedFileMime(code: string, expr: string, setterAt: number, sinkCall: CallInfo): boolean {
+  let value = expr.trim();
+  if (/^[A-Za-z_$][\w$]*$/.test(value)) {
+    const name = value;
+    const before = code.slice(0, setterAt);
+    const decls = [...before.matchAll(new RegExp(`\\b(?:const|let|var)\\s+${name}\\s*=\\s*([^;\\n]+)`, 'g'))];
+    const writes = before.match(new RegExp(`(?<![\\w$.])${name}\\s*=(?!=)`, 'g'))?.length ?? 0;
+    if (decls.length !== 1 || writes !== 1) return false;
+    value = decls[0]![1]!.trim();
+  }
+  const m = JS_MIME_LOOKUP_RE.exec(value);
+  if (!m) return false;
+  const rest = JS_MIME_LOOKUP_REST_RE.exec(value.slice(0, m.index) + value.slice(m.index + m[0].length));
+  if (!rest || (rest[2] !== undefined && JS_RENDERABLE_TYPE_RE.test(rest[2]))) return false;
+
+  const file = (m[1] ?? m[2])!;
+  const reads = (v: string): RegExp =>
+    new RegExp(`\\b(?:${JS_FILE_READ_METHODS})\\s*\\(\\s*${v}\\b`);
+  return sinkCall.arguments.some(a => {
+    if (reads(file).test(a.expression)) return true;
+    const body = a.expression.trim();
+    if (!/^[A-Za-z_$][\w$]*$/.test(body)) return false;
+    const read = `(?:${JS_FILE_READ_METHODS})\\s*\\(\\s*${file}\\b`;
+    return new RegExp(`\\b(?:const|let|var)\\s+${body}\\s*=\\s*(?:await\\s+)?[\\w$.]*${read}`).test(code) ||
+      new RegExp(`\\b${read}[^;]*?\\(\\s*[\\w$]+\\s*,\\s*${body}\\s*\\)\\s*=>`).test(code) ||
+      new RegExp(`\\b${read}[^;]*?function\\s*\\(\\s*[\\w$]+\\s*,\\s*${body}\\s*\\)`).test(code);
+  });
+}
+
+/**
+ * True when the response written by the xss sink `sinkCall` has an explicit
+ * Content-Type that a browser does not render as a document. Every type set
+ * on that response before the write must be non-renderable, at least one
+ * must be set on every path to the write, and no call after it (on any path)
+ * may change the type: a header write we cannot read, a removal, a method not
+ * known to leave the type alone, a call chained on or through a member of the
+ * response, or the response (or another name for it) handed on or wrapped.
+ */
+function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[], sinkCall: CallInfo): boolean {
+  const receiver = sinkCall.receiver;
+  if (!receiver) return false;
+  const line = sinkCall.location.line;
+  const range = jsEnclosingCallbackRange(calls, line);
+  const inScope = (c: CallInfo): boolean => range
+    ? c.location.line >= range[0] && c.location.line <= range[1]
+    : (c.in_method ?? null) === (sinkCall.in_method ?? null);
+
+  const lineStarts = [0];
+  for (let i = 0; i < code.length; i++) if (code[i] === '\n') lineStarts.push(i + 1);
+  const sinkAt = jsCallOffset(lineStarts, sinkCall);
+
+  // A helper called inside the write may set the type: `res.end(render(res))`.
+  const aliases = jsReceiverAliases(code, receiver);
+  if (sinkCall.arguments.some(a => [receiver, ...aliases].some(n => jsArgumentPassesReceiver(a.expression, n)))) {
+    return false;
+  }
+
+  // Offsets of the last type set that runs on every path to the write, and of
+  // the last call that may change the type to one we cannot read.
+  let lastSetAt = -1;
+  let lastChangeAt = -1;
+  // The response handed on or wrapped (`asHtml(out)`, `{ res }`, `[res]`,
+  // `(res)`): we cannot follow it, so it may change the type from there.
+  for (const at of jsReceiverEscapes(code, [receiver, ...aliases], sinkAt)) {
+    lastChangeAt = Math.max(lastChangeAt, at);
+  }
+  for (const setter of calls) {
+    if (setter.location.line > line || !inScope(setter)) continue;
+    const setterAt = jsCallOffset(lineStarts, setter);
+    if (setterAt > sinkAt) continue;
+    const target = jsCallTarget(setter);
+    let call = target.receiver === setter.receiver && target.method === setter.method_name
+      ? setter
+      : { ...setter, receiver: target.receiver, method_name: target.method };
+    const recv = call.receiver;
+    if (recv !== null && [...aliases].some(a => jsReceiverChainKind(recv, a) !== null)) {
+      // Another name for the response (`const out = res`): any call on it
+      // that may touch the type, a type set included, keeps the sink.
+      if (!JS_TYPE_KEEPING_METHODS.has(call.method_name)) {
+        lastChangeAt = Math.max(lastChangeAt, setterAt);
+      }
+      continue;
+    }
+    const kind = recv === null ? null : jsReceiverChainKind(recv, receiver);
+    if (kind === 'member') {
+      // A call on a member of the response (`res.locals.x.f()`): we cannot
+      // tell what it touches, so unless it leaves the type alone, keep it.
+      if (!JS_TYPE_KEEPING_METHODS.has(call.method_name)) {
+        lastChangeAt = Math.max(lastChangeAt, setterAt);
+      }
+      continue;
+    }
+    // A call chained on the response (`res.status(200).type('html')`) acts
+    // on the response itself.
+    if (kind === 'self' && recv !== receiver) call = { ...call, receiver };
+    if (call.receiver !== receiver) {
+      // A helper handed the response may set its type: `setJsonType(res)`.
+      if (setter.arguments.some(a => jsArgumentPassesReceiver(a.expression, receiver))) {
+        lastChangeAt = Math.max(lastChangeAt, setterAt);
+      }
+      continue;
+    }
+    // The write itself, or an earlier `c.body`, which is another response.
+    if (call.method_name === 'body' ? setter !== sinkCall : setter === sinkCall) continue;
+    if (jsHeaderWriteMayChangeType(call)) lastChangeAt = Math.max(lastChangeAt, setterAt);
+    if (!JS_CONTENT_TYPE_SETTERS.has(call.method_name)) continue;
+    const types = jsContentTypeExpressions(call);
+    if (types.length === 0) continue;
+    const ok = types.every(expr => {
+      const lit = JS_STRING_LITERAL_RE.exec(expr);
+      if (lit) return !JS_RENDERABLE_TYPE_RE.test(lit[2]);
+      return jsTypeIsServedFileMime(code, expr, setterAt, sinkCall);
+    });
+    if (!ok) return false;
+    if (setter === sinkCall || jsStatementDominates(code, setterAt, sinkAt)) {
+      lastSetAt = Math.max(lastSetAt, setterAt);
+    }
+  }
+  return lastSetAt >= 0 && lastChangeAt < lastSetAt;
+}
+
 // skillsregistry#49 — the classless `fetch` SSRF sink (config-loader) exists for
 // the global Web `fetch` API, but `method: 'fetch'` matches any `.fetch(` call —
 // including SDK/ORM entity lookups like discord.js `client.channels.fetch(id)` /
@@ -1435,8 +1873,6 @@ const FETCH_MEMBER_RECEIVER_RE = /[\w$)\]]\s*\.\s*fetch\s*\(/;
 // sink" test. Real `collection.find({ ... })` passes an object literal and is
 // unaffected.
 const NOSQL_ARRAY_METHODS = new Set(['find', 'filter', 'some', 'every', 'findIndex', 'findLast']);
-/** A shell or interpreter that would run its arguments as a command. */
-const SHELL_PROGRAM = /(?:^|[\\/])(?:sh|bash|zsh|dash|ksh|fish|cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|node|python3?|perl|ruby|php|osascript|env)$/i;
 
 const FUNCTION_FIRST_ARG_RE =
   /\.\s*(?:find|filter|some|every|findIndex|findLast)\s*\(\s*(?:async\s+)?(?:function\b|(?:\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>)/;
@@ -1788,6 +2224,190 @@ function isSchemeHostPrefix(prefix: string): boolean {
  * host-guarded above (following one-hop derivations), and the guard has a
  * throwing/returning body (reject polarity — the safe path is everything below).
  */
+/** Names bound to the in-process supertest helper (`require('supertest')` / default import). */
+function jsSupertestRequestBindingNames(code: string): Set<string> {
+  const names = new Set<string>();
+  for (const line of code.split('\n')) {
+    let m = line.match(
+      /\b(?:const|let|var)\s+(\w+)\s*=\s*require\s*\(\s*['"]supertest['"]\s*\)/,
+    );
+    if (m) names.add(m[1]!);
+    m = line.match(/\bimport\s+(\w+)\s+from\s+['"]supertest['"]/);
+    if (m) names.add(m[1]!);
+    m = line.match(/\bimport\s+\*\s+as\s+(\w+)\s+from\s+['"]supertest['"]/);
+    if (m) names.add(m[1]!);
+    m = line.match(/\bimport\s+(\w+)\s*,\s*\{[^}]*\}\s*from\s+['"]supertest['"]/);
+    if (m) names.add(m[1]!);
+  }
+  return names;
+}
+
+/**
+ * Stage 15f1 (#1332) — true for `/^…$/` regex literals whose body is a finite
+ * allowlist: explicit anchors, no unescaped `.` wildcard. Alternation inside
+ * the anchored body is allowed (BenchProctor express_ts safe cmdi/xpathi shapes).
+ */
+function isJsAnchoredFiniteAllowlistRegexBody(src: string): boolean {
+  if (!src.startsWith('^') || !src.endsWith('$')) return false;
+  const inner = src.slice(1, -1);
+  if (inner === '') return false;
+  const stripped = inner.replace(/\[(?:[^\]\\]|\\.)*\]/g, '');
+  const cleaned = stripped.replace(/\\./g, '');
+  return !cleaned.includes('.');
+}
+
+/**
+ * Returns 1-indexed lines whose sinks are covered by a reject-guard that
+ * returns or throws, then uses `var` (or a one-hop assignment from it) below.
+ * Mirrors `jsSsrfHostGuardedLines`. Recognised guard shapes:
+ * - `if (!/^allowlist$/.test(var)) { … return|throw; … }`
+ * - `if (!["a", "b"].includes(var)) { … return|throw; … }` — a literal
+ *   string-array allowlist (exact membership).
+ * - `const p = z.string().regex(/^allowlist$/).safeParse(var);` followed by
+ *   `if (!p.success) { … return|throw; … }`; `p.data` then carries the
+ *   guarded value.
+ */
+function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
+  const covered = new Set<number>();
+  const lines = code.split('\n');
+  const rejectRegexTest =
+    /\bif\s*\(\s*!\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\.\s*test\s*\(\s*(?:String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*\)\s*\)/;
+  const terminatorRe = /\b(throw|return)\b/;
+  const assignRe = /^\s*(?:const|let|var\s+)?\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*(.*)$/;
+
+  // `if (!["a", "b"].includes(var))` — literal string elements only.
+  const rejectArrayIncludes =
+    /\bif\s*\(\s*!\s*\[\s*(?:"[^"\\]*"|'[^'\\]*')(?:\s*,\s*(?:"[^"\\]*"|'[^'\\]*'))*\s*(?:,\s*)?\]\s*\.\s*includes\s*\(\s*(?:String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*\)\s*\)/;
+  // `const p = z.string().regex(/^…$/).safeParse(var)` — the zod chain may
+  // only add length / trim refinements around the anchored regex.
+  const zodRefine = String.raw`(?:\s*\.\s*(?:min|max|length|trim|nonempty)\s*\([^()]*\))*`;
+  const zodRegexSafeParse = new RegExp(
+    String.raw`^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[A-Za-z_$][\w$]*\s*\.\s*)*z\s*\.\s*string\s*\(\s*\)` +
+      zodRefine +
+      String.raw`\s*\.\s*regex\s*\(\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\)` +
+      zodRefine +
+      String.raw`\s*\.\s*safeParse\s*\(\s*(?:String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*\)\s*(?:;\s*)?$`,
+  );
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? '';
+    let guardedVar: string | undefined;
+    let guardLine = i;
+    const extraGuarded: string[] = [];
+    const rm = rejectRegexTest.exec(line);
+    if (rm && isJsAnchoredFiniteAllowlistRegexBody(rm[1] ?? '')) {
+      guardedVar = rm[2];
+    } else {
+      const am = rejectArrayIncludes.exec(line);
+      if (am) {
+        guardedVar = am[1];
+      } else {
+        const zm = zodRegexSafeParse.exec(line);
+        if (!zm || !isJsAnchoredFiniteAllowlistRegexBody(zm[2] ?? '')) continue;
+        const parsed = zm[1]!;
+        // The reject check on `parsed.success` must follow within a few lines.
+        const successCheck = new RegExp(
+          String.raw`\bif\s*\(\s*!\s*${escapeReSf(parsed)}\s*\.\s*success\s*\)`,
+        );
+        let found = -1;
+        for (let j = i + 1; j < Math.min(lines.length, i + 4); j++) {
+          if (successCheck.test(lines[j] ?? '')) { found = j; break; }
+        }
+        if (found < 0) continue;
+        guardedVar = zm[3];
+        guardLine = found;
+        extraGuarded.push(parsed);
+      }
+    }
+    if (!guardedVar) continue;
+
+    let hasTerminator = terminatorRe.test(lines[guardLine] ?? '');
+    if (!hasTerminator) {
+      for (let j = guardLine + 1; j < Math.min(lines.length, guardLine + 6); j++) {
+        const ln = lines[j] ?? '';
+        if (terminatorRe.test(ln)) { hasTerminator = true; break; }
+        // Closing brace of the guard `if` — not `});` inside the block body.
+        if (/^\s*}\s*$/.test(ln) || /^\s*}\s*else\b/.test(ln)) break;
+      }
+    }
+    if (!hasTerminator) continue;
+
+    const guarded = new Set<string>([guardedVar, ...extraGuarded]);
+    const mentionsGuarded = (text: string): boolean => {
+      for (const name of guarded) if (new RegExp(`\\b${name}\\b`).test(text)) return true;
+      return false;
+    };
+    for (let p = 0; p <= guardLine; p++) {
+      const pre = assignRe.exec(lines[p] ?? '');
+      if (pre && mentionsGuarded(pre[2]!)) guarded.add(pre[1]!);
+    }
+    for (let l = guardLine + 1; l < lines.length; l++) {
+      const lineText = lines[l] ?? '';
+      const assign = assignRe.exec(lineText);
+      if (assign) {
+        if (mentionsGuarded(assign[2]!)) guarded.add(assign[1]!);
+        else if (assign[1] !== guardedVar) guarded.delete(assign[1]!);
+      }
+      if (mentionsGuarded(lineText)) covered.add(l + 1);
+    }
+  }
+  return covered;
+}
+
+/**
+ * Stage 19b (#1347) — Python: `if not re.fullmatch(<allowlist>, var): return`
+ * before subprocess / exec-shaped sinks. Covers interop IL-77 safe mirrors
+ * where a numeric allowlist rejects attacker input before crossing to node.
+ */
+function pythonFullmatchRejectGuardedLines(code: string): Set<number> {
+  const covered = new Set<number>();
+  const lines = code.split('\n');
+  const rejectFullmatch =
+    /\bif\s+not\s+re\s*\.\s*(?:fullmatch|match)\s*\(\s*r["']((?:[^"'\\]|\\.)*)["']\s*,\s*([A-Za-z_]\w*)\s*\)/;
+  const terminatorRe = /\b(throw|return)\b/;
+  const assignRe = /^\s*([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rm = rejectFullmatch.exec(lines[i] ?? '');
+    if (!rm || !isImplicitlyAnchoredAllowlistRegex(rm[1] ?? '')) continue;
+    const guardedVar = rm[2];
+    if (!guardedVar) continue;
+
+    let hasTerminator = terminatorRe.test(lines[i] ?? '');
+    if (!hasTerminator) {
+      for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
+        const ln = lines[j] ?? '';
+        if (terminatorRe.test(ln)) { hasTerminator = true; break; }
+        if (/^\s*elif\b/.test(ln) || /^\s*else\s*:/.test(ln)) break;
+        if (ln.trim() !== '' && !/^\s+/.test(ln)) break;
+      }
+    }
+    if (!hasTerminator) continue;
+
+    const guarded = new Set<string>([guardedVar]);
+    const mentionsGuarded = (text: string): boolean => {
+      for (const name of guarded) {
+        if (new RegExp(`\\b${escapeRegex(name)}\\b`).test(text)) return true;
+      }
+      return false;
+    };
+    for (let p = 0; p <= i; p++) {
+      const pre = assignRe.exec(lines[p] ?? '');
+      if (pre && mentionsGuarded(pre[2]!)) guarded.add(pre[1]!);
+    }
+    for (let l = i + 1; l < lines.length; l++) {
+      const lineText = lines[l] ?? '';
+      const assign = assignRe.exec(lineText);
+      if (assign) {
+        if (mentionsGuarded(assign[2]!)) guarded.add(assign[1]!);
+        else if (assign[1] !== guardedVar) guarded.delete(assign[1]!);
+      }
+      if (mentionsGuarded(lineText)) covered.add(l + 1);
+    }
+  }
+  return covered;
+}
+
 function jsSsrfHostGuardedLines(code: string): Set<number> {
   const covered = new Set<number>();
   const lines = code.split('\n');
@@ -1838,8 +2458,9 @@ function jsSsrfHostGuardedLines(code: string): Set<number> {
 /**
  * True when a libxmljs `parseXml` / `parseXmlString` call at `sinkLine` has
  * disabled external entities: `noent: false`, an inline options object without
- * `noent: true`, or a single-argument call (default `noent: false`).
- * Dynamic options (`parseXml(buf, opts)`) → false (unknown; keep the sink).
+ * `noent: true`, or a two-argument call whose inline options omit `noent: true`.
+ * Single-argument calls and dynamic options (`parseXml(buf, opts)`) → false
+ * (unknown entity resolution; keep the sink — flow-combo c02 / #1244).
  * (cognium-dev#1222)
  */
 function jsLibxmljsNoentDisablesXxe(code: string, sinkLine: number): boolean {
@@ -1873,7 +2494,7 @@ function jsLibxmljsNoentDisablesXxe(code: string, sinkLine: number): boolean {
 
   const inner = afterCall.slice(openParen + 1, closeIdx);
   const commaIdx = inner.indexOf(',');
-  if (commaIdx < 0) return true;
+  if (commaIdx < 0) return false;
 
   const secondArg = inner.slice(commaIdx + 1).trim();
   if (/^[A-Za-z_$][\w$]*$/.test(secondArg)) return false;
@@ -2539,9 +3160,350 @@ function isSameOriginQueryPrefix(prefix: string): boolean {
   return prefix.includes('?');                 // taint lands in the query
 }
 
+/**
+ * The values a JS sink call reads: each dotted name (`target`, `req.query.next`)
+ * in the argument list of `method(` on the sink line, outside string literals,
+ * and not itself called. Empty when the call is not found on the line.
+ */
+export function jsSinkArgumentValues(lineText: string, method?: string): string[] {
+  if (!method) return [];
+  const m = new RegExp(`\\b${method.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`).exec(lineText);
+  if (!m) return [];
+  let depth = 1, i = m.index + m[0].length;
+  const start = i;
+  for (; i < lineText.length && depth > 0; i++) {
+    const ch = lineText[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+  }
+  const args = lineText.slice(start, depth === 0 ? i - 1 : i)
+    .replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, '""');
+  const out = new Set<string>();
+  const re = /(?<![\w$.])([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)(?![\w$])(?!\s*\()/g;
+  for (let r = re.exec(args); r; r = re.exec(args)) {
+    const name = r[1].replace(/\s+/g, '');
+    if (!/^(?:true|false|null|undefined|this|new|typeof|await)$/.test(name)) out.add(name);
+  }
+  return [...out];
+}
+
+/**
+ * `const host = new URL(nxt, base).hostname;` → `{ name: 'host', of: 'nxt' }`.
+ * Also `.host` and `.origin`, with `let` / `var` and a TS type annotation.
+ */
+export function jsUrlHostOf(lineText: string): { name: string; of: string } | undefined {
+  const m = /^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*string\s*)?=\s*new\s+URL\s*\(\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*(?:,[^()]*)?\)\s*\.\s*(?:hostname|host|origin)\s*(?:;\s*)?$/
+    .exec(lineText);
+  return m ? { name: m[1], of: m[2] } : undefined;
+}
+
+/**
+ * The condition of an `if (…)` that opens the line and leads straight into the
+ * `method(` call (`if (c) res.redirect(x)`, `if (c) { return res.redirect(x); }`),
+ * trimmed. Undefined for any other shape.
+ */
+export function jsSameLineIfCondition(lineText: string, method?: string): string | undefined {
+  if (!method) return undefined;
+  const open = /^\s*(?:\}\s*else\s+)?if\s*\(/.exec(lineText);
+  if (!open) return undefined;
+  let depth = 1, i = open[0].length;
+  for (; i < lineText.length && depth > 0; i++) {
+    const ch = lineText[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+  }
+  if (depth !== 0) return undefined;
+  const rest = lineText.slice(i);
+  const call = new RegExp(`^\\s*\\{?\\s*(?:return\\s+)?(?:[A-Za-z_$][\\w$]*\\s*\\.\\s*)*${method.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`)
+    .test(rest);
+  return call ? lineText.slice(open[0].length, i - 1).trim() : undefined;
+}
+
+/** A name or property chain (`nxt`, `req.query.next`, `cfg?.allowed`), whole. */
+const JS_NAME_CHAIN = /^[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*$/;
+
+/** `cfg ?. allowed` → `cfg.allowed`, for comparing chains. */
+function jsChainKey(chain: string): string {
+  return chain.replace(/\s+/g, '').replace(/\?\./g, '.');
+}
+
+/**
+ * True if an `if` condition is one positive allow-list membership test and
+ * nothing else, in any outer parentheses:
+ * `A.includes(v)`, `A.has(v)`, `A.indexOf(v) !== -1` / `>= 0` / `> -1`, and
+ * `A.some(p => …)` whose callback is exactly `v.startsWith(p)`, `v === p`,
+ * `p === v` or `new URL(v[, base]).origin|host|hostname === p`.
+ * The argument of `includes` / `has` / `indexOf` must be a bare name chain.
+ * Anything else is not credited: a negation (`!`, `=== -1`, `=== false`,
+ * `< 0`), a comparison, a ternary, or `||` / `&&` / `??` anywhere, inside the
+ * callback included, and a prefix, substring or regex test on the value itself
+ * (`v.startsWith("/")` passes `//evil.example`).
+ * With `values`, the tested name must be one of them and the receiver must not
+ * be one of them.
+ * When `sourceLines` / `beforeLine` are set, `A.some(p => v.startsWith(p))` is
+ * credited only if every string entry in the allow-list array literal ends
+ * with `/` or carries a path (weak `https://host` prefixes still fire).
+ */
+export function jsPositiveMembershipTest(
+  condition: string,
+  values?: string[],
+  opts?: { sourceLines?: readonly string[]; beforeLine?: number },
+): boolean {
+  let s = condition.trim();
+  while (s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0, closes = -1;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') depth++;
+      else if (s[i] === ')' && --depth === 0) { closes = i; break; }
+    }
+    if (closes !== s.length - 1) break;
+    s = s.slice(1, -1).trim();
+  }
+  // The receiver is a name chain; the last name in it is the method.
+  const chain = /^[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*/.exec(s)?.[0];
+  if (!chain) return false;
+  const lastDot = chain.lastIndexOf('.');
+  if (lastDot < 0) return false;
+  let receiver = chain.slice(0, lastDot).trim();
+  if (receiver.endsWith('?')) receiver = receiver.slice(0, -1).trim();
+  const rest = chain.slice(lastDot) + s.slice(chain.length);
+  const call = /^\.\s*(includes|has|some|indexOf)\s*\(/.exec(rest);
+  if (!call) return false;
+  const keys = values?.map(jsChainKey);
+  const isValue = (c: string): boolean => {
+    const k = jsChainKey(c);
+    return keys?.some(v => k === v || k.startsWith(v + '.')) ?? false;
+  };
+  if (isValue(receiver)) return false;
+  // Strings cannot hide an operator; blank them before reading the arguments.
+  const tail = rest.slice(call[0].length).replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, '""');
+  let depth = 1, i = 0;
+  for (; i < tail.length && depth > 0; i++) {
+    if (tail[i] === '(') depth++;
+    else if (tail[i] === ')') depth--;
+  }
+  if (depth !== 0) return false;
+  const args = tail.slice(0, i - 1).trim();
+  const suffix = tail.slice(i).trim();
+  const tested = (c: string): boolean => JS_NAME_CHAIN.test(c) && (keys === undefined || isValue(c));
+  if (call[1] === 'some') {
+    const arrow = args.indexOf('=>');
+    if (arrow < 0 || suffix !== '') return false;
+    const p = args.slice(0, arrow).trim().replace(/^\(([^()]*)\)$/, '$1').trim();
+    if (!/^[A-Za-z_$][\w$]*$/.test(p)) return false;
+    // Spaces around punctuation go, so the shapes below can be read exactly.
+    const body = args.slice(arrow + 2).replace(/\s+/g, ' ').replace(/ ?([().,=]) ?/g, '$1').trim();
+    const sw = body.lastIndexOf('.startsWith(');
+    if (sw > 0 && body.endsWith(')')) {
+      if (body.slice(sw + '.startsWith('.length, -1) !== p || !tested(body.slice(0, sw))) return false;
+      const allowReceiver = receiver.replace(/\?\./g, '.');
+      if (/^[A-Za-z_$][\w$]*$/.test(allowReceiver) && opts?.sourceLines && opts.beforeLine) {
+        const entries = jsStringArrayLiteralEntries(opts.sourceLines, allowReceiver, opts.beforeLine);
+        if (entries !== undefined && !jsAllowListStartsWithEntriesStrong(entries)) return false;
+      }
+      return true;
+    }
+    const sides = body.split('===');
+    if (sides.length !== 2) return false;
+    const other = sides[0] === p ? sides[1] : sides[1] === p ? sides[0] : undefined;
+    if (other === undefined) return false;
+    if (tested(other)) return true;
+    const url = /^new URL\(([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)(?:,(?:""|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*))?\)\.(?:origin|host|hostname)$/.exec(other);
+    return url !== null && tested(url[1]);
+  }
+  if (!tested(args)) return false;
+  if (call[1] === 'indexOf') return /^(?:!==?\s*-\s*1|>=\s*0|>\s*-\s*1)$/.test(suffix);
+  return suffix === '';
+}
+
+/**
+ * True if a line assigns to `name` as a whole name: `name = …`, `name += …`,
+ * `name++`, `--name`, or a destructuring target (`[name] = …`, `({ name } = o)`).
+ * Not `name === …`, `obj.name = …`, `name => …` or `{ name: 1 }`.
+ */
+export function jsReassigns(line: string, name: string): boolean {
+  const n = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const whole = `(?<![\\w$.])${n}(?![\\w$])`;
+  return new RegExp(`${whole}\\s*(?:\\*\\*|<<|>>>?|\\?\\?|&&|\\|\\||[-+*/%&|^])?=(?![=>])`).test(line)
+    || new RegExp(`${whole}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${whole}`).test(line)
+    || new RegExp(`[[{][^=;]*${whole}[^=;]*[\\]}]\\s*=(?![=>])`).test(line);
+}
+
+/**
+ * The object literal an options argument is: the argument itself, or the
+ * literal the nearest preceding `const` / `let` / `var` declaration of that
+ * name binds (`const options = { root: … }`), with the lines it spans.
+ * Undefined for anything else, and for a binding assigned or mutated again
+ * before the call (`options = …`, `options.root = …`).
+ */
+function jsOptionsObject(
+  lines: readonly string[],
+  expr: string,
+  callLine: number,
+): { text: string; startLine: number; endLine: number } | undefined {
+  if (expr.startsWith('{')) return { text: expr, startLine: callLine, endLine: callLine };
+  if (!/^[A-Za-z_$][\w$]*$/.test(expr)) return undefined;
+  const decl = new RegExp(`(?:^\\s*|[;{]\\s*)(?:const|let|var)\\s+${expr.replace(/\$/g, '\\$')}\\s*(?::[^=]*)?=\\s*\\{`);
+  const reassigned = new RegExp(`(?<![\\w$.])${expr.replace(/\$/g, '\\$')}\\s*(?:\\.\\s*[A-Za-z_$][\\w$]*\\s*|\\[[^\\]]*\\]\\s*)?=(?![=>])|Object\\.assign\\s*\\(\\s*${expr.replace(/\$/g, '\\$')}\\b`);
+  for (let l = callLine - 1; l >= 1 && l >= callLine - 200; l--) {
+    const text = lines[l - 1] ?? '';
+    const m = decl.exec(text);
+    if (!m) {
+      if (reassigned.test(text)) return undefined;
+      continue;
+    }
+    // Collect the literal from its `{` until its braces balance.
+    let body = text.slice(m.index + m[0].length - 1);
+    let end = l;
+    let depth = 0;
+    let closed = -1;
+    for (let k = l; k <= Math.min(lines.length, l + 40); k++) {
+      const chunk = k === l ? body : (lines[k - 1] ?? '');
+      if (k !== l) body += '\n' + chunk;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (ch === '"' || ch === "'" || ch === '`') {
+          for (i++; i < chunk.length && chunk[i] !== ch; i++) if (chunk[i] === '\\') i++;
+        } else if (ch === '{') depth++;
+        else if (ch === '}' && --depth === 0) { closed = body.length - chunk.length + i; break; }
+      }
+      end = k;
+      if (closed >= 0) break;
+    }
+    if (closed < 0) return undefined;
+    for (let k = end + 1; k < callLine; k++) if (reassigned.test(lines[k - 1] ?? '')) return undefined;
+    return { text: body.slice(0, closed + 1), startLine: l, endLine: end };
+  }
+  return undefined;
+}
+
+/**
+ * The value text of the top-level property `key` of the object literal `text`.
+ * Undefined when a spread (`...other`) may set it instead.
+ */
+function jsObjectProperty(text: string, key: string): string | undefined {
+  const t = text.trim();
+  if (!t.startsWith('{') || !t.endsWith('}')) return undefined;
+  let depth = 0;
+  let start = 1;
+  const entries: string[] = [];
+  for (let i = 1; i < t.length - 1; i++) {
+    const ch = t[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      for (i++; i < t.length && t[i] !== ch; i++) if (t[i] === '\\') i++;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) { entries.push(t.slice(start, i)); start = i + 1; }
+  }
+  entries.push(t.slice(start, t.length - 1));
+  if (entries.some(e => e.trim().startsWith('...'))) return undefined;
+  for (const raw of entries) {
+    const entry = raw.trim();
+    if (entry === key) return key;
+    const colon = entry.indexOf(':');
+    if (colon > 0 && entry.slice(0, colon).trim().replace(/^(['"])(.*)\1$/, '$2') === key) return entry.slice(colon + 1).trim();
+  }
+  return undefined;
+}
+
+/**
+ * Does `expr`, a property value of the object literal `object` (written on
+ * lines `from`..`to`), read a tainted value: a variable the propagation marked
+ * tainted, a source's variable, or a source read inside that literal that
+ * holds the value or sits in it?
+ */
+function jsExpressionReadsTaint(
+  expr: string,
+  object: string,
+  from: number,
+  to: number,
+  tainted: ReadonlySet<string>,
+  sources: ReadonlyArray<TaintSource>,
+): boolean {
+  const names = new Set(expr.match(/[A-Za-z_$][\w$]*/g) ?? []);
+  if ([...names].some(n => tainted.has(n))) return true;
+  if (sources.some(s => s.variable !== undefined && names.has(s.variable))) return true;
+  const compact = expr.replace(/\s+/g, '');
+  const literal = object.replace(/\s+/g, '');
+  return sources.some(s => {
+    if (s.line < from || s.line > to || s.type === 'interprocedural_param') return false;
+    const at = (s.location ?? '').lastIndexOf(' in ');
+    const read = (at >= 0 ? (s.location ?? '').slice(0, at) : (s.location ?? '')).replace(/\s+/g, '');
+    // A source whose text is a whole enclosing function (a one-line handler)
+    // is not a read inside the literal.
+    return read !== '' && literal.includes(read) && (read.includes(compact) || compact.includes(read));
+  });
+}
+
+/**
+ * String literals from `const name = [ ... ]` declared above `beforeLine`.
+ * Undefined when no matching single-line or balanced multi-line array literal.
+ */
+export function jsStringArrayLiteralEntries(
+  lines: readonly string[],
+  name: string,
+  beforeLine: number,
+): string[] | undefined {
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const decl = new RegExp(`^\\s*(?:const|let|var)\\s+${esc}\\s*=\\s*\\[`);
+  for (let l = beforeLine - 1; l >= 1 && l >= beforeLine - 200; l--) {
+    const text = lines[l - 1] ?? '';
+    const m = decl.exec(text);
+    if (!m) continue;
+    let body = text.slice(m.index! + m[0].length - 1);
+    let depth = 0;
+    let closedAt = -1;
+    for (let k = l; k <= Math.min(lines.length, l + 40); k++) {
+      const chunk = k === l ? body : (lines[k - 1] ?? '');
+      if (k !== l) body += '\n' + chunk;
+      for (let i = 0; i < chunk.length; i++) {
+        const ch = chunk[i];
+        if (ch === '"' || ch === "'" || ch === '`') {
+          for (i++; i < chunk.length && chunk[i] !== ch; i++) if (chunk[i] === '\\') i++;
+        } else if (ch === '[') depth++;
+        else if (ch === ']') {
+          depth--;
+          if (depth === 0) { closedAt = k; break; }
+        }
+      }
+      if (closedAt >= 0) break;
+    }
+    if (closedAt < 0) return undefined;
+    const literals: string[] = [];
+    const strRe = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+    for (const hit of body.matchAll(strRe)) literals.push(hit[2].replace(/\\(.)/g, '$1'));
+    return literals;
+  }
+  return undefined;
+}
+
+/** `startsWith` on `https://host` without a path suffix is bypassable (`host.evil`). */
+export function jsAllowListStartsWithEntriesStrong(literals: string[]): boolean {
+  return literals.every(lit => !/^https?:\/\/[^/?#]+$/i.test(lit));
+}
+
+/** True if a guard line mentions one of the sink's values as a whole name. */
+function guardTestsValue(line: string, values: string[]): boolean {
+  return values.some(v => new RegExp(
+    `(?<![\\w$.])${v.replace(/[.$]/g, '\\$&')}(?![\\w$])`,
+  ).test(line));
+}
+
 export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
   readonly name = 'sink-filter';
   readonly category = 'security' as const;
+
+  /**
+   * @param javaOpensResponseStream another Java file of the project calls
+   *   `getOutputStream()` (Stage 15e); see `javaProjectOpensResponseStream`.
+   * @param jsResponseDataLines JS/TS lines that write HTTP client response
+   *   data into an HTML or URL sink (`jsResponseDataSinkLines`); Stage 7 keeps
+   *   their XSS sinks for the response-data rule to decide.
+   */
+  constructor(
+    private readonly javaOpensResponseStream = false,
+    private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
+  ) {}
 
   run(ctx: PassContext): SinkFilterResult {
     const { graph, language } = ctx;
@@ -2746,10 +3708,19 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (sink.type !== 'xss') return true;
         const sinkLineText = sourceLines[sink.line - 1] ?? '';
 
+        // 6a-pre. Probe / codegen text that only mentions `.innerHTML =` in literals (#1652).
+        if (jsInnerHtmlSinkTextOnlyInStringLiterals(sinkLineText)) return false;
+
         // 6a. If a sanitizer is used on this line, suppress the finding.
         // The sanitizer covers its own operand. A source operand that is
         // still outside that call keeps the sink (#641).
-        if (JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
+        // A same-file helper named like one (`escapeHtml`) that does not cover
+        // where its result is written (a DOM-text escape inside `alt="…"`) is
+        // not a sanitizer here: the flow decides.
+        const uncovering = (callsByLine.get(sink.line) ?? []).some(c =>
+          !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
+          && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
+        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
@@ -2780,16 +3751,26 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // 6c. Validation-guard heuristic: suppress .href / location sinks inside validated blocks.
         // If nearby lines (within 5 lines above) contain a conditional validation pattern
         // (if + includes/startsWith/indexOf/test/match/endsWith), suppress the sink.
+        // A `javascript:` blocklist (`if (u.indexOf('javascript:') !== 0)`) is not
+        // such a validation: leading spaces or a tab in the scheme get past it.
         if (/\.href\s*=|location\s*=/.test(sinkLineText)) {
           const guardPatterns = /\b(?:includes|startsWith|endsWith|indexOf|test|match)\s*\(/;
           const startLine = Math.max(0, sink.line - 6);
           for (let i = startLine; i < sink.line - 1; i++) {
             const line = sourceLines[i] ?? '';
-            if (/\bif\s*\(/.test(line) && guardPatterns.test(line)) {
+            if (/\bif\s*\(/.test(line) && guardPatterns.test(line) && !isJavascriptSchemeBlocklist(line)) {
               return false;
             }
           }
         }
+
+        // A line reading a database row or a remote API response (or a local
+        // built from one) keeps its sink; the flow gate decides on HTML.
+        const storedVars = langSources.jsStoredContentVars;
+        if (storedVars && [...storedVars.keys()].some(v => new RegExp(`(?<![\\w$.])${v.replace(/\$/g, '\\$')}(?![\\w$])`).test(sinkLineText))) return true;
+        // So does a line that writes HTTP client response data, which is no taint
+        // source of the file: the response-data rule decides it (js-response-data-flows.ts).
+        if (this.jsResponseDataLines.has(sink.line)) return true;
 
         // 6d. If known tainted vars exist, require one on this line to keep the sink
         if (jsTaintedVars.size > 0) {
@@ -2823,6 +3804,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (sink.type !== 'xxe') return true;
         return !jsLibxmljsNoentDisablesXxe(ctx.code, sink.line);
       });
+
+      // Stage 7c — JS/TS xss: response written with a non-HTML Content-Type
+      //. See JS_RESPONSE_WRITE_METHODS above.
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'xss' || !JS_RESPONSE_WRITE_METHODS.has(sink.method ?? '')) return true;
+        const sinkCall = (callsByLine.get(sink.line) ?? []).find(c => c.method_name === sink.method);
+        return !sinkCall || !jsResponseTypeIsNotRenderable(ctx.code, calls, sinkCall);
+      });
     }
 
     // Stage 8 — JavaScript open_redirect / crlf / header_injection FP reduction.
@@ -2840,12 +3829,42 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         }
         const sinkLineText = sourceLines[sink.line - 1] ?? '';
         // 8a. Conditional-allowlist guard: if (allowed.includes(x)) res.redirect(x);
+        // The guard must test a value the sink uses: a check on an unrelated
+        // variable (`if (name.includes(' '))`) no longer drops the sink. When the
+        // sink's argument names no value (the call is not found on the line),
+        // any guard in the window still drops it, as before.
+        const sinkValues = jsSinkArgumentValues(sinkLineText, sink.method);
         const startLine = Math.max(0, sink.line - 7);
+        // A host read from a sink value (`const host = new URL(nxt, base).hostname`)
+        // is tested in its place: an allow-list on it checks where `nxt` goes.
+        const guardValues = [...sinkValues];
+        // A later assignment to the alias (`host = "app.example.com";`) drops it.
+        for (let i = startLine; i < sink.line - 1 && sinkValues.length > 0; i++) {
+          const host = jsUrlHostOf(sourceLines[i] ?? '');
+          if (!host || !sinkValues.includes(host.of)) continue;
+          let reassigned = false;
+          for (let j = i + 1; j < sink.line && !reassigned; j++) {
+            reassigned = jsReassigns(sourceLines[j] ?? '', host.name);
+          }
+          if (!reassigned) guardValues.push(host.name);
+        }
         for (let i = startLine; i < sink.line - 1; i++) {
           const line = sourceLines[i] ?? '';
-          if (/\bif\s*\(/.test(line) && guardPatterns.test(line)) {
+          if (/\bif\s*\(/.test(line) && guardPatterns.test(line)
+              && (sinkValues.length === 0 || guardTestsValue(line, guardValues))) {
             return false;
           }
+        }
+        // The one-line form, `if (ALLOWED.some(p => nxt.startsWith(p))) res.redirect(nxt);`:
+        // the condition must open the line's statement, lead straight into the
+        // sink call, and be one positive allow-list membership test on the value.
+        const sameLineGuard = jsSameLineIfCondition(sinkLineText, sink.method);
+        if (sameLineGuard !== undefined && sinkValues.length > 0
+            && jsPositiveMembershipTest(sameLineGuard, guardValues, {
+              sourceLines,
+              beforeLine: sink.line,
+            })) {
+          return false;
         }
         // 8b. Sanitized via encodeURIComponent/encodeURI on the sink line.
         if (/\bencodeURIComponent\s*\(|\bencodeURI\s*\(/.test(sinkLineText)) {
@@ -3523,10 +4542,20 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // and an unresolved real writer print would lose the latter. The sink
     // carries no column, and every other stage here judges on line text, so
     // this follows the existing convention rather than inventing a new one.
+    //
+    // A sink WITH a resolved class carries the receiver's type. It is dropped
+    // only when that type is a PrintStream or a logger and neither the file
+    // nor any other Java file of the project opens the response's output
+    // stream (JAVA_NON_HTML_PRINT_RECEIVERS).
     if (language === 'java') {
       const sourceLines = ctx.code.split('\n');
+      const writesResponseStream = this.javaOpensResponseStream
+        || JAVA_RESPONSE_OUTPUT_STREAM_RE.test(ctx.code);
       filtered = filtered.filter(sink => {
-        if (sink.type !== 'xss' || sink.class !== undefined) return true;
+        if (sink.type !== 'xss') return true;
+        if (sink.class !== undefined) {
+          return writesResponseStream || !JAVA_NON_HTML_PRINT_RECEIVERS.has(sink.class);
+        }
         return !JAVA_STDOUT_PRINT_RE.test(sourceLines[sink.line - 1] ?? '');
       });
     }
@@ -3568,7 +4597,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // `Connection` rows (sqlite3's `db.get(sql, …)`) also matched
     // `db.prepare(sql).get(...params)` (better-sqlite3, sqlite3's Statement),
     // so a request value passed as a `?` binding was a critical sql_injection
-    // (dogfood 2026-11-01: circle-pack findings store). The receiver is a
+    // (dogfood 2026-11-01: a findings store). The receiver is a
     // statement when the call chains off `.prepare(…)` or is a variable
     // assigned from `.prepare(…)` in the file. The SQL text itself is the
     // argument of `prepare`, which this stage does not touch.
@@ -3598,6 +4627,32 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       });
     }
 
+    // Stage 15f4 — JS/TS: Express `res.sendFile(p, { root })` /
+    // `res.download(p, name, { root })` resolve `p` under `root` and refuse a
+    // path that climbs out of it with `..`, so the file read stays inside that
+    // directory. The options are an object literal with a `root` key, inline
+    // in the call or bound to a name the call passes (`const options = { root:
+    // path.join(__dirname, 'public') }`, as in Express's documentation). The
+    // root itself must not come from the request: `{ root: req.query.base }`
+    // confines nothing.
+    if (['javascript', 'typescript'].includes(language)) {
+      const lines = ctx.code.split('\n');
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'path_traversal' || (sink.method !== 'sendFile' && sink.method !== 'download')) return true;
+        const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        if (!call) return true;
+        return !call.arguments.some(a => {
+          if (a.position === 0) return false;
+          const options = jsOptionsObject(lines, (a.expression ?? '').trim(), call.location.line);
+          if (!options) return false;
+          const root = jsObjectProperty(options.text, 'root');
+          return root !== undefined
+            && !jsExpressionReadsTaint(root, options.text, options.startLine, options.endLine, constProp.tainted, executableSources);
+        });
+      });
+    }
+
     // Stage 15f2 — JS/TS: spawn / spawnSync / execFile / execFileSync with a
     // fixed program (`process.execPath` or a string literal that is not a
     // shell), no `shell: true`, and no node `-e`/`--eval`/`-p`: the arguments
@@ -3619,7 +4674,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         const fixed = program === 'process.execPath'
           || (literal !== null && !SHELL_PROGRAM.test(literal[2]!) && !runsArgvAsCommand(literal[2]!));  // #1066
         if (!fixed) return true;
-        if (/\bshell\s*:\s*(?!false\b)/.test(stmt)) return true;
+        if (SHELL_OPTION_ON.test(stmt)) return true;
         if (/['"`]-(?:e|p|-eval|-print)['"`]/.test(stmt)) return true;
         return false;
       });
@@ -3662,12 +4717,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // object literal with an ORM builder key (`where`/`select`/…) — a bound
     // parameter, not a raw query. Raw `db.query("… WHERE …")` has no `key:`
     // colon and is kept.
-    if (['javascript', 'typescript'].includes(language)) {
+    if (['javascript', 'typescript', 'tsx'].includes(language)) {
       const sourceLines = ctx.code.split('\n');
       filtered = filtered.filter(sink => {
         if (sink.type !== 'sql_injection' && sink.type !== 'nosql_injection') return true;
-        const sinkLineText = sourceLines[sink.line - 1] ?? '';
-        return !ORM_BUILDER_KEY_RE.test(sinkLineText);
+        const arg0 = sink.method ? jsCallFirstArgText(sourceLines, sink.line, sink.method) : null;
+        // Unreadable first argument: fall back to the sink line alone, so an
+        // unrelated `{ where: … }` on a following line cannot hide a raw query.
+        const target = arg0 ?? sourceLines[sink.line - 1] ?? '';
+        return !ORM_BUILDER_KEY_RE.test(target);
       });
     }
 
@@ -3763,6 +4821,44 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         filtered = filtered.filter(
           sink => !(sink.type === 'ssrf' && guardedLines.has(sink.line)),
         );
+      }
+    }
+
+    // Stage 15f1 — JS/TS: anchored allowlist reject-guard on user input
+    // (cognium-dev#1332 BenchProctor express_ts). `if (!/^tokens$/.test(x)) return`
+    // before cmdi/xpathi/sqli/xss sinks drops the sink when the line references
+    // the guarded (or one-hop derived) variable.
+    if (['javascript', 'typescript'].includes(language)) {
+      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code);
+      if (allowlistGuarded.size > 0) {
+        const CREDITED = new Set([
+          'command_injection',
+          'xpath_injection',
+          'sql_injection',
+          'xss',
+          'unsafe_deserialization',
+          'code_injection',
+          'path_traversal',
+        ]);
+        filtered = filtered.filter(
+          sink => !(CREDITED.has(sink.type) && allowlistGuarded.has(sink.line)),
+        );
+      }
+    }
+
+    // Stage 15f2 — JS/TS ssrf: supertest drives an in-process Express app, not a
+    // network URL (#1326). Drop the classless `request(app)` SSRF sink when the
+    // callee is bound to `require('supertest')` / a default import from
+    // supertest.
+    if (['javascript', 'typescript'].includes(language)) {
+      const supertestNames = jsSupertestRequestBindingNames(ctx.code);
+      if (supertestNames.size > 0) {
+        filtered = filtered.filter(sink => {
+          if (sink.type !== 'ssrf' || sink.method !== 'request') return true;
+          const callee = (sink.code ?? '').match(/^([A-Za-z_$][\w$]*)\s*\(/);
+          if (callee && supertestNames.has(callee[1]!)) return false;
+          return true;
+        });
       }
     }
 
@@ -4120,6 +5216,18 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (!sawHelperWithGuard) return true;
         return false;
       });
+    }
+
+    // Stage 19b — Python command/code injection: inline `re.fullmatch` reject-guard
+    // (#1347 interop IL-77 safe py→node mirror).
+    if (language === 'python') {
+      const guardedLines = pythonFullmatchRejectGuardedLines(ctx.code);
+      if (guardedLines.size > 0) {
+        const CREDITED = new Set(['command_injection', 'code_injection']);
+        filtered = filtered.filter(
+          sink => !(CREDITED.has(sink.type) && guardedLines.has(sink.line)),
+        );
+      }
     }
 
     return { sources, sinks: filtered, sanitizers };
@@ -4910,6 +6018,40 @@ function jsCallFirstArgText(lines: string[], line: number, method: string): stri
     else if (ch === ',' && depth === 0) return text.slice(start, i);
   }
   return null;
+}
+
+/** cognium-dev#1652: true when `index` sits inside ', ", or ` on one source line. */
+function jsIsInsideStringLiteral(line: string, index: number): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let escape = false;
+  for (let pos = 0; pos < index; pos++) {
+    const c = line[pos]!;
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (c === '\\') {
+      escape = true;
+      continue;
+    }
+    if (!inDouble && !inTemplate && c === "'") inSingle = !inSingle;
+    else if (!inSingle && !inTemplate && c === '"') inDouble = !inDouble;
+    else if (!inSingle && !inDouble && c === '`') inTemplate = !inTemplate;
+  }
+  return inSingle || inDouble || inTemplate;
+}
+
+/** When every `.innerHTML` / `.outerHTML` setter mention is only inside string literals. */
+function jsInnerHtmlSinkTextOnlyInStringLiterals(line: string): boolean {
+  const re = /\.(?:innerHTML|outerHTML)\s*=/g;
+  let found = false;
+  for (const m of line.matchAll(re)) {
+    found = true;
+    if (!jsIsInsideStringLiteral(line, m.index ?? 0)) return false;
+  }
+  return found;
 }
 
 /**

@@ -128,6 +128,19 @@ export interface ReferenceEdge {
   site: CallEdgeSite;
 }
 
+/** Resolved `extends` target for a class declaration. */
+export type ClassExtendsTarget =
+  | { kind: 'in-tree'; to: string }
+  | { kind: 'external'; name: string; module: string | null };
+
+/** Class heritage (`extends` / `implements`) at the declaration site. */
+export interface ClassHeritage {
+  class: string;
+  extends?: ClassExtendsTarget;
+  implements: string[];
+  site: CallEdgeSite;
+}
+
 /**
  * A body reads or writes a field of its own class (`this.x`, also through an
  * accessor): whenever the body runs, the field is in use.
@@ -190,6 +203,26 @@ export interface UnresolvedCall {
   evidence: string;
   /** Java `external` sites: the library type the call lands on (`java-graph@0.1`). */
   receiver?: string;
+  /**
+   * npm package of an `external` site (`semver`, `@scope/name`), the bare
+   * package of the import specifier. Absent on a Java site, a global, and a
+   * built-in type's method.
+   */
+  package?: string;
+  /**
+   * Set when a computed property call names only these declarations: the
+   * exports of a module namespace, or the members of the class of `this`.
+   * Absent on a computed callee whose receiver is unknown, which can name
+   * any declaration.
+   */
+  binds?: readonly string[];
+}
+
+/** A `this[k]` read or an escaping `this`: the body may read `to` without naming it. */
+export interface OpenField {
+  from: string;
+  to: string;
+  site: CallEdgeSite;
 }
 
 export interface TsCallGraph {
@@ -204,8 +237,12 @@ export interface TsCallGraph {
   /** Call and `new` sites walked; equals the distinct sites over `edges` and `unresolved`. */
   sites: number;
   references: ReferenceEdge[];
+  /** `extends` / `implements` on class declarations (additive; empty when none). */
+  heritage: ClassHeritage[];
   /** `this.x` reads and writes of the enclosing class's fields and accessors. */
   fieldUses: FieldUseEdge[];
+  /** `this[k]` reads and escaping `this`: any field of the class may be read. */
+  openFields: OpenField[];
   imports: ImportEdge[];
   /** Module loads inside bodies (`import()` / `require()` with a literal specifier). */
   loads: LoadEdge[];
@@ -266,7 +303,7 @@ interface FileCtx {
   /** Exported name → local name. */
   exports: Map<string, string>;
   defaultLocal: string | null;
-  reexports: Map<string, { module: string | null; name: string }>;
+  reexports: Map<string, { module: string | null; name: string; specifier?: string }>;
   stars: (string | null)[];
   /** Modules this file loads (imports, re-exports, `require`), resolved paths. */
   loads: string[];
@@ -280,8 +317,34 @@ interface FileCtx {
 type Target =
   | { kind: 'decls'; decls: StableDecl[]; ctx: FileCtx }
   | { kind: 'namespace'; ctx: FileCtx }
-  | { kind: 'external' }
+  | { kind: 'external'; pkg?: string }
   | { kind: 'none' };
+
+/** Names a script may call without importing. Anything else unbound may be the package. */
+const JS_GLOBALS = new Set([
+  'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'setImmediate', 'clearImmediate',
+  'queueMicrotask', 'fetch', 'process', 'Buffer', 'require', 'module', 'exports', 'global', 'globalThis',
+  'window', 'document', 'navigator', 'performance', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder',
+  'structuredClone', 'atob', 'btoa', 'queueMicrotask',
+  'test', 'it', 'describe', 'expect', 'suite', 'before', 'after', 'beforeEach', 'afterEach', 'beforeAll', 'afterAll',
+  'jest', 'vi',
+]);
+
+/**
+ * The bare npm package a specifier names. Relative, absolute and runtime
+ * specifiers (`node:`, `bun:`, `deno:`, `file:`, `data:`) are not packages.
+ * A subpath is stripped: `semver/functions` is `semver`, `@scope/name/path` is `@scope/name`.
+ */
+function bareNpmPackage(spec: string | undefined): string | undefined {
+  if (!spec || spec.startsWith('.') || spec.startsWith('/') || spec.startsWith('node:') || spec.startsWith('bun:') || spec.startsWith('deno:') || spec.startsWith('file:') || spec.startsWith('data:')) return undefined;
+  if (spec.startsWith('@')) {
+    const [scope, name] = spec.split('/');
+    if (!scope || !name) return undefined;
+    return `${scope}/${name}`;
+  }
+  const name = spec.split('/')[0];
+  return name || undefined;
+}
 
 const BUILTIN_TYPE_SHAPES = new Set([
   'array_type', 'tuple_type', 'literal_type', 'template_literal_type', 'function_type', 'object_type',
@@ -402,6 +465,8 @@ function filePath(segments: readonly string[]): string {
   return joinRoutePath(out);
 }
 
+type LocalBinding = { kind: 'param'; node: Node } | { kind: 'var'; node: Node } | { kind: 'fn'; node: Node };
+
 class Graph {
   private readonly files = new Map<string, FileCtx>();
   readonly edges: CallEdge[] = [];
@@ -410,7 +475,17 @@ class Graph {
   /** Type decl id → its class or interface node and file. */
   private readonly typeNodes = new Map<string, { node: Node; ctx: FileCtx }>();
   /** Type decl id → direct supertypes (resolved decls). */
-  private readonly supers = new Map<string, { extends: StableDecl | 'external' | null; implements: StableDecl[] }>();
+  private readonly supers = new Map<
+    string,
+    {
+      extends: StableDecl | 'external' | null;
+      implements: StableDecl[];
+      site: CallEdgeSite;
+      extendsName?: string;
+      extendsModule?: string | null;
+    }
+  >();
+  readonly heritage: ClassHeritage[] = [];
   /** Type decl id → direct subtypes. */
   private readonly subs = new Map<string, StableDecl[]>();
   /** Declarations without a body: overload, interface and abstract signatures. */
@@ -422,6 +497,7 @@ class Graph {
   private readonly maxInferred: number;
   readonly references: ReferenceEdge[] = [];
   readonly fieldUses: FieldUseEdge[] = [];
+  readonly openFields: OpenField[] = [];
   readonly loadEdges: LoadEdge[] = [];
   /** Fields and accessors by name (class members only). */
   private readonly fieldsByName = new Map<string, StableDecl[]>();
@@ -430,6 +506,13 @@ class Graph {
   private readonly tables: EntryTables;
   private readonly pendingRoutes: PendingRoute[] = [];
   private readonly mounts: { parent: string; child: string; prefix: string }[] = [];
+  /** Per-block name index (#1338): one scan per statement_block / for loop body. */
+  private readonly blockBindings = new WeakMap<Node, Map<string, LocalBinding>>();
+
+  /** Package root → whether its files have platform variants; built on first use. */
+  private platformRoots: Map<string, boolean> | null = null;
+  /** package.json `name` → workspace package; ambiguous names omitted. */
+  private workspaceByName: Map<string, { root: string; json: Record<string, unknown> }> | null = null;
 
   constructor(private readonly options: TsCallGraphOptions) {
     this.maxInferred = options.maxInferred ?? 16;
@@ -485,6 +568,38 @@ class Graph {
         else this.subs.set(p.id, [self]);
       }
     }
+    this.emitClassHeritage();
+  }
+
+  /** Publish class heritage and reference edges for resolved `extends` / `implements`. */
+  private emitClassHeritage(): void {
+    for (const [id, s] of this.supers) {
+      const decl = this.declById(id);
+      if (!decl || decl.kind !== 'type') continue;
+      let extendsTarget: ClassExtendsTarget | undefined;
+      if (s.extends && s.extends !== 'external') {
+        extendsTarget = { kind: 'in-tree', to: s.extends.id };
+        if (s.extends.id !== id) this.references.push({ from: id, to: s.extends.id, site: s.site });
+      } else if (s.extends === 'external' && s.extendsName) {
+        extendsTarget = { kind: 'external', name: s.extendsName, module: s.extendsModule ?? null };
+      }
+      const implementsIds = s.implements.map(i => i.id);
+      for (const to of implementsIds) {
+        if (to !== id) this.references.push({ from: id, to, site: s.site });
+      }
+      if (extendsTarget || implementsIds.length > 0) {
+        this.heritage.push({
+          class: id,
+          extends: extendsTarget,
+          implements: implementsIds,
+          site: s.site,
+        });
+      }
+    }
+    this.heritage.sort(
+      (a, b) =>
+        a.site.file < b.site.file ? -1 : a.site.file > b.site.file ? 1 : a.site.line - b.site.line || a.site.col - b.site.col,
+    );
   }
 
   private sortedFiles(): FileCtx[] {
@@ -510,6 +625,11 @@ class Graph {
           break;
         }
       }
+      if (base === null) {
+        const ws = this.resolveWorkspacePackage(specifier);
+        if (ws) return ws;
+        return null;
+      }
     }
     if (base === null) return null;
     const stems = [base];
@@ -520,7 +640,171 @@ class Graph {
       for (const ext of EXTENSIONS) if (this.files.has(stem + ext)) return stem + ext;
       for (const ext of EXTENSIONS) if (this.files.has(`${stem}/index${ext}`)) return `${stem}/index${ext}`;
     }
+    // React Native: `./Button` may exist only as `Button.ios.tsx`, `Button.android.tsx`, ….
+    const platforms = this.platformsFor(from);
+    for (const stem of stems) {
+      for (const p of platforms) for (const ext of EXTENSIONS) if (this.files.has(`${stem}.${p}${ext}`)) return `${stem}.${p}${ext}`;
+      for (const p of platforms) for (const ext of EXTENSIONS) if (this.files.has(`${stem}/index.${p}${ext}`)) return `${stem}/index.${p}${ext}`;
+    }
     return null;
+  }
+
+  private workspacePackages(): Map<string, { root: string; json: Record<string, unknown> }> {
+    if (this.workspaceByName !== null) return this.workspaceByName;
+    const out = new Map<string, { root: string; json: Record<string, unknown> }>();
+    const rootByName = new Map<string, string>();
+    for (const pkg of this.options.packages ?? []) {
+      let json: Record<string, unknown>;
+      try {
+        json = (JSON.parse(pkg.packageJson) ?? {}) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const name = json.name;
+      if (typeof name !== 'string' || !name) continue;
+      const root = normalizePath(pkg.root);
+      const prev = rootByName.get(name);
+      if (prev !== undefined && prev !== root) {
+        out.delete(name);
+        rootByName.set(name, '');
+      } else if (prev === undefined) {
+        rootByName.set(name, root);
+        out.set(name, { root, json });
+      }
+    }
+    for (const [name, r] of rootByName) {
+      if (r === '') out.delete(name);
+    }
+    this.workspaceByName = out;
+    return out;
+  }
+
+  private collectManifestPaths(v: unknown, out: string[] = []): string[] {
+    if (typeof v === 'string') out.push(v);
+    else if (Array.isArray(v)) for (const x of v) this.collectManifestPaths(x, out);
+    else if (v && typeof v === 'object') {
+      for (const k of Object.keys(v).sort()) this.collectManifestPaths((v as Record<string, unknown>)[k], out);
+    }
+    return out;
+  }
+
+  /** Resolve `import … from '@scope/pkg'` when `options.packages` includes that package name. */
+  private resolveWorkspacePackage(specifier: string): string | null {
+    const entry = this.workspacePackages().get(specifier);
+    if (!entry) return null;
+    const paths = [
+      ...this.collectManifestPaths(entry.json.main),
+      ...this.collectManifestPaths(entry.json.module),
+      ...this.collectManifestPaths(entry.json.exports),
+    ].filter(p => !p.endsWith('.json') && !p.endsWith('.d.ts') && !p.includes('*'));
+    for (const p of [...new Set(paths)]) {
+      const file = this.sourceFor(entry.root, p);
+      if (file) return file;
+    }
+    return null;
+  }
+
+  /** The platform suffixes a file's nearest package resolves (React Native, Expo); none outside them. */
+  private platformsFor(path: string): readonly string[] {
+    const table = this.tables.platformFiles;
+    if (!table) return [];
+    if (this.platformRoots === null) {
+      this.platformRoots = new Map();
+      for (const pkg of this.options.packages ?? []) {
+        let on = false;
+        try {
+          const m = (JSON.parse(pkg.packageJson) ?? {}) as Record<string, unknown>;
+          const deps = { ...(m.dependencies as Record<string, unknown> | undefined), ...(m.devDependencies as Record<string, unknown> | undefined) };
+          on = table.dependencies.some(n => Object.prototype.hasOwnProperty.call(deps, n));
+        } catch {
+          // manifestEntries reports a manifest that does not parse.
+        }
+        this.platformRoots.set(normalizePath(pkg.root), on);
+      }
+    }
+    // The nearest package root wins; its flag is kept while choosing it (no second lookup).
+    let best: string | null = null;
+    let bestOn = false;
+    for (const [root, on] of this.platformRoots) {
+      if ((root === '' || path.startsWith(root + '/')) && (best === null || root.length > best.length)) {
+        best = root;
+        bestOn = on;
+      }
+    }
+    return bestOn ? table.platforms : [];
+  }
+
+  /**
+   * Platform variants of one module (`Button.ts`, `Button.ios.tsx`,
+   * `Button.android.tsx`) are built for different platforms from the same
+   * imports: whatever reaches a declaration in one reaches its counterpart,
+   * by name or by export, in each other.
+   */
+  linkPlatformVariants(): void {
+    const groups = new Map<string, FileCtx[]>();
+    for (const ctx of this.sortedFiles()) {
+      const platforms = this.platformsFor(ctx.path);
+      if (platforms.length === 0 || ctx.path.endsWith('.d.ts')) continue;
+      const stem = ctx.path.replace(/\.[cm]?[jt]sx?$/, '');
+      const dot = stem.lastIndexOf('.');
+      const platform = dot > stem.lastIndexOf('/') && platforms.includes(stem.slice(dot + 1));
+      const base = platform ? stem.slice(0, dot) : stem;
+      const group = groups.get(base) ?? [];
+      group.push(ctx);
+      groups.set(base, group);
+    }
+    const counterpart = new Map<string, Set<string>>();
+    const fileCounterpart = new Map<string, string[]>();
+    const rel = (ctx: FileCtx, d: StableDecl): string => d.qualified_name.slice(ctx.module.qualified_name.length);
+    for (const group of groups.values()) {
+      if (group.length < 2) continue;
+      for (const a of group) {
+        fileCounterpart.set(a.path, group.filter(b => b !== a).map(b => b.path));
+        for (const b of group) {
+          if (a === b) continue;
+          const byRel = new Map<string, StableDecl[]>();
+          for (const d of b.ids.decls) byRel.set(rel(b, d), [...(byRel.get(rel(b, d)) ?? []), d]);
+          const link = (from: StableDecl, key: string): void => {
+            for (const to of byRel.get(key) ?? []) {
+              if (to.kind !== from.kind) continue;
+              const set = counterpart.get(from.id) ?? new Set<string>();
+              set.add(to.id);
+              counterpart.set(from.id, set);
+            }
+          };
+          for (const d of a.ids.decls) link(d, rel(a, d));
+          // An export may have a different name in each variant (`export default function IosButton`).
+          for (const name of new Set([...a.exports.keys(), 'default'])) {
+            const ta = this.resolveExport(a, name, 0);
+            const tb = this.resolveExport(b, name, 0);
+            if (ta.kind !== 'decls' || tb.kind !== 'decls' || ta.ctx !== a || tb.ctx !== b) continue;
+            for (const da of ta.decls) {
+              for (const db of tb.decls) {
+                if (da.kind !== db.kind) continue;
+                const pa = rel(a, da);
+                const pb = rel(b, db);
+                if (pa === '' || pb === '') continue;
+                for (const d of a.ids.decls) {
+                  const r = rel(a, d);
+                  if (r === pa || r.startsWith(pa + '.') || r.startsWith(pa + '/')) link(d, pb + r.slice(pa.length));
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (counterpart.size === 0) return;
+    const copy = <T extends { to: string }>(list: T[]): void => {
+      for (const e of [...list]) for (const to of [...(counterpart.get(e.to) ?? [])].sort()) list.push({ ...e, to });
+    };
+    copy(this.edges);
+    copy(this.references);
+    copy(this.fieldUses);
+    copy(this.loadEdges);
+    for (const ctx of this.files.values()) {
+      for (const m of [...ctx.loads]) for (const other of fileCounterpart.get(m) ?? []) if (other !== ctx.path && !ctx.loads.includes(other)) ctx.loads.push(other);
+    }
   }
 
   private scanModule(ctx: FileCtx): void {
@@ -596,7 +880,7 @@ class Graph {
         for (const s of named(clause)) {
           const name = s.childForFieldName('name')?.text;
           const alias = s.childForFieldName('alias')?.text ?? name;
-          if (name && alias) ctx.reexports.set(alias, { module, name });
+          if (name && alias) ctx.reexports.set(alias, { module, name, specifier: source });
         }
         return;
       }
@@ -633,6 +917,18 @@ class Graph {
         else {
           const own = value.childForFieldName('name');
           ctx.defaultLocal = own ? own.text : 'default';
+        }
+      }
+      return;
+    }
+    if (t === 'expression_statement') {
+      const expr = named(stmt)[0];
+      if (expr?.type === 'assignment_expression') {
+        const exportName = this.cjsExportName(expr.childForFieldName('left'));
+        if (exportName) {
+          const right = expr.childForFieldName('right');
+          const local = right?.type === 'identifier' ? right.text : exportName;
+          ctx.exports.set(exportName, local);
         }
       }
       return;
@@ -686,15 +982,33 @@ class Graph {
         }
         const ifaceExt = named(node).find(c => c.type === 'extends_type_clause');
         if (ifaceExt) implNodes.push(...named(ifaceExt));
+        const heritageSite: CallEdgeSite = {
+          file: ctx.path,
+          line: (heritage ?? node).startPosition.row + 1,
+          col: (heritage ?? node).startPosition.column,
+        };
+        let extendsName: string | undefined;
+        let extendsModule: string | null | undefined;
         if (extendsNodes[0]) {
           const r = this.resolveTypeRef(ctx, extendsNodes[0]);
           ext = r === null ? null : r;
+          if (r === 'external' && (extendsNodes[0].type === 'identifier' || extendsNodes[0].type === 'type_identifier')) {
+            extendsName = extendsNodes[0].text;
+            const binding = ctx.imports.get(extendsName);
+            extendsModule = binding ? binding.specifier : null;
+          }
         }
         for (const n of implNodes) {
           const r = this.resolveTypeRef(ctx, n);
           if (r && r !== 'external') impls.push(r);
         }
-        this.supers.set(decl.id, { extends: ext, implements: impls });
+        this.supers.set(decl.id, {
+          extends: ext,
+          implements: impls,
+          site: heritageSite,
+          extendsName,
+          extendsModule,
+        });
         if (t !== 'interface_declaration') this.decoratorEntries(ctx, node, decl);
       }
     }
@@ -736,7 +1050,7 @@ class Graph {
     const re = ctx.reexports.get(name);
     if (re) {
       const target = re.module === null ? undefined : this.files.get(re.module);
-      return target ? this.resolveExport(target, re.name, depth + 1) : { kind: 'external' };
+      return target ? this.resolveExport(target, re.name, depth + 1) : { kind: 'external', pkg: bareNpmPackage(re.specifier) };
     }
     if (ctx.top.has(name)) return this.resolveLocal(ctx, name, depth + 1);
     for (const m of ctx.stars) {
@@ -762,7 +1076,7 @@ class Graph {
   /** What an import binding denotes: a namespace, or the export it names. */
   private resolveBinding(imp: ImportBinding, depth = 0): Target {
     const target = imp.module === null ? undefined : this.files.get(imp.module);
-    if (!target) return { kind: 'external' };
+    if (!target) return { kind: 'external', pkg: bareNpmPackage(imp.specifier) };
     if (imp.kind === 'namespace') return { kind: 'namespace', ctx: target };
     return this.resolveExport(target, imp.kind === 'default' ? 'default' : imp.name, depth + 1);
   }
@@ -814,12 +1128,39 @@ class Graph {
 
   // -- lexical scope ---------------------------------------------------------
 
+  /** Build once per block; answers every `localBinding` query for names in that block. */
+  private blockBindingMap(block: Node): Map<string, LocalBinding> {
+    let map = this.blockBindings.get(block);
+    if (map) return map;
+    map = new Map();
+    for (const s of named(block)) {
+      if ((s.type === 'function_declaration' || s.type === 'generator_function_declaration')) {
+        const fnName = s.childForFieldName('name')?.text;
+        if (fnName) map.set(fnName, { kind: 'fn', node: s });
+      }
+      if (s.type === 'lexical_declaration' || s.type === 'variable_declaration') {
+        for (const d of named(s)) {
+          if (d.type !== 'variable_declarator') continue;
+          const pat = d.childForFieldName('name');
+          for (const nm of patternNames(pat)) map.set(nm, { kind: 'var', node: d });
+        }
+      }
+    }
+    if (block.type === 'for_in_statement') {
+      for (const nm of patternNames(block.childForFieldName('left'))) {
+        map.set(nm, { kind: 'param', node: block });
+      }
+    }
+    this.blockBindings.set(block, map);
+    return map;
+  }
+
   /**
    * The nearest binding of `name` inside the enclosing functions and blocks
    * (module level excluded): a parameter, a variable declarator, or a nested
    * function declaration.
    */
-  private localBinding(start: Node, name: string): { kind: 'param'; node: Node } | { kind: 'var'; node: Node } | { kind: 'fn'; node: Node } | null {
+  private localBinding(start: Node, name: string): LocalBinding | null {
     for (let n: Node | null = start.parent; n && n.type !== 'program'; n = n.parent) {
       if (FUNCTION_NODES.has(n.type)) {
         const params = n.childForFieldName('parameters');
@@ -836,17 +1177,8 @@ class Graph {
         return { kind: 'param', node: n };
       }
       if (n.type === 'statement_block' || n.type === 'for_statement' || n.type === 'for_in_statement') {
-        for (const s of named(n)) {
-          if ((s.type === 'function_declaration' || s.type === 'generator_function_declaration') && s.childForFieldName('name')?.text === name) {
-            return { kind: 'fn', node: s };
-          }
-          if (s.type === 'lexical_declaration' || s.type === 'variable_declaration') {
-            for (const d of named(s)) {
-              if (d.type === 'variable_declarator' && patternNames(d.childForFieldName('name')).includes(name)) return { kind: 'var', node: d };
-            }
-          }
-        }
-        if (n.type === 'for_in_statement' && patternNames(n.childForFieldName('left')).includes(name)) return { kind: 'param', node: n };
+        const hit = this.blockBindingMap(n).get(name);
+        if (hit) return hit;
       }
     }
     return null;
@@ -988,11 +1320,130 @@ class Graph {
     return [...out.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
   }
 
+  // -- computed property and escaping this ------------------------------------
+
+  /** `x as T`, `(x)`, `x!`, `x satisfies T` — the value underneath. */
+  private unwrapExpr(node: Node): Node {
+    let n: Node | null = node;
+    while (n && (n.type === 'parenthesized_expression' || n.type === 'as_expression' || n.type === 'non_null_expression' || n.type === 'satisfies_expression')) {
+      n = named(n)[0] ?? null;
+    }
+    return n ?? node;
+  }
+
+  /** The class, its supertypes and its subtypes: a dynamic `this` can land on any of them. */
+  private typeClosure(cls: StableDecl): Set<string> {
+    const ids = new Set<string>();
+    const walkSup = (t: StableDecl | 'external' | null | undefined, seen: Set<string>): void => {
+      if (!t || t === 'external' || seen.has(t.id)) return;
+      seen.add(t.id);
+      ids.add(t.id);
+      walkSup(this.supers.get(t.id)?.extends, seen);
+    };
+    walkSup(cls, new Set());
+    const walkSub = (t: StableDecl, seen: Set<string>): void => {
+      for (const s of this.subs.get(t.id) ?? []) {
+        if (seen.has(s.id)) continue;
+        seen.add(s.id);
+        ids.add(s.id);
+        walkSub(s, seen);
+      }
+    };
+    walkSub(cls, new Set([cls.id]));
+    return ids;
+  }
+
+  private membersIn(ids: ReadonlySet<string>, map: ReadonlyMap<string, StableDecl[]>): StableDecl[] {
+    const out: StableDecl[] = [];
+    for (const list of map.values()) for (const d of list) if (d.parent && ids.has(d.parent)) out.push(d);
+    return out;
+  }
+
+  private bindIds(decls: readonly StableDecl[]): string[] {
+    return [...new Set(decls.map(d => d.id))].sort();
+  }
+
+  /**
+   * `this` handed to a caller (`return this`, `f(this)`, `x = this`). A
+   * property read (`this.x`, `this[k]`) is not an escape; the subscript is
+   * recorded on its own.
+   */
+  private thisEscapes(node: Node): boolean {
+    let cur: Node | null = node;
+    let parent: Node | null = node.parent;
+    while (parent) {
+      if ((parent.type === 'member_expression' || parent.type === 'subscript_expression') && parent.childForFieldName('object') === cur) return false;
+      if (parent.type === 'parenthesized_expression' || parent.type === 'as_expression' || parent.type === 'non_null_expression' || parent.type === 'satisfies_expression') {
+        cur = parent;
+        parent = parent.parent;
+        continue;
+      }
+      if (parent.type === 'return_statement' || parent.type === 'arguments' || parent.type === 'array' || parent.type === 'jsx_expression') return true;
+      if (parent.type === 'pair' && parent.childForFieldName('value') === cur) return true;
+      if (parent.type === 'assignment_expression' && parent.childForFieldName('right') === cur) return true;
+      if (parent.type === 'variable_declarator' && parent.childForFieldName('value') === cur) return true;
+      if (parent.type === 'export_statement' && parent.childForFieldName('value') === cur) return true;
+      if ((parent.type === 'public_field_definition' || parent.type === 'field_definition') && parent.childForFieldName('value') === cur) return true;
+      if (parent.type === 'arrow_function' && parent.childForFieldName('body') === cur) return true;
+      return false;
+    }
+    return false;
+  }
+
+  /** `this` leaves the enclosing method: every field of the class may be read. */
+  private noteEscapingThis(ctx: FileCtx, node: Node): void {
+    const cls = this.enclosingClass(ctx, node);
+    if (!cls) return;
+    const fields = this.membersIn(this.typeClosure(cls), this.fieldsByName);
+    if (fields.length === 0) return;
+    const site: CallEdgeSite = { file: ctx.path, line: node.startPosition.row + 1, col: node.startPosition.column };
+    const from = (ctx.locate(site.line, site.col) ?? ctx.module).id;
+    for (const d of fields) if (d.id !== from) this.openFields.push({ from, to: d.id, site });
+  }
+
+  /**
+   * `this[k]` or `(this as any)[k]`. A call can name a method or a function
+   * held in a field; a read can name a field. Recorded as one unresolved
+   * call when it is the callee, otherwise as open field reads.
+   */
+  private dynamicThis(ctx: FileCtx, node: Node, kind: 'call' | 'read'): boolean {
+    const object = node.childForFieldName('object');
+    if (!object) return false;
+    const recv = this.unwrapExpr(object);
+    if (recv.type !== 'this') return false;
+    const cls = this.enclosingClass(ctx, recv);
+    if (!cls) return false;
+    const ids = this.typeClosure(cls);
+    const fields = this.membersIn(ids, this.fieldsByName);
+    const site: CallEdgeSite = { file: ctx.path, line: node.startPosition.row + 1, col: node.startPosition.column };
+    const from = (ctx.locate(site.line, site.col) ?? ctx.module).id;
+    if (kind === 'read') {
+      for (const d of fields) if (d.id !== from) this.openFields.push({ from, to: d.id, site });
+      return true;
+    }
+    const methods = this.membersIn(ids, this.methodsByName).filter(d => !this.bodiless.has(d.id));
+    this.unresolved.push({
+      from,
+      methodName: '<member>',
+      site,
+      reason: 'dynamic',
+      evidence: 'computed property call on this',
+      binds: this.bindIds([...methods, ...fields]),
+    });
+    return true;
+  }
+
   // -- sites -----------------------------------------------------------------
 
   walk(ctx: FileCtx, node: Node): void {
     const t = node.type;
     if (t === 'member_expression' && node.childForFieldName('object')?.type === 'this') this.fieldUse(ctx, node);
+    if (t === 'this' && this.thisEscapes(node)) this.noteEscapingThis(ctx, node);
+    if (t === 'subscript_expression') {
+      const parent = node.parent;
+      const callee = parent?.type === 'call_expression' && parent.childForFieldName('function') === node;
+      if (!callee) this.dynamicThis(ctx, node, 'read');
+    }
     if (t === 'call_expression' || t === 'new_expression') {
       this.site(ctx, node);
       if (t === 'call_expression') {
@@ -1047,6 +1498,31 @@ class Graph {
 
   // -- references (functions and classes used as values) ---------------------
 
+  /** `exports.X` / `module.exports.X` on the left of an assignment → export name `X`. */
+  private cjsExportName(left: Node | null): string | null {
+    if (!left || left.type !== 'member_expression') return null;
+    const object = left.childForFieldName('object');
+    const property = left.childForFieldName('property');
+    if (!object || !property) return null;
+    if (object.type === 'identifier' && object.text === 'exports') return property.text;
+    if (object.type === 'member_expression') {
+      const mod = object.childForFieldName('object');
+      const prop = object.childForFieldName('property')?.text;
+      if (mod?.type === 'identifier' && mod.text === 'module' && prop === 'exports') return property.text;
+    }
+    return null;
+  }
+
+  private isCjsExportsReceiver(ctx: FileCtx, object: Node): boolean {
+    if (object.type === 'identifier' && object.text === 'exports' && !this.localBinding(object, 'exports')) return true;
+    if (object.type === 'member_expression') {
+      const mod = object.childForFieldName('object');
+      const prop = object.childForFieldName('property')?.text;
+      if (mod?.type === 'identifier' && mod.text === 'module' && !this.localBinding(mod, 'module') && prop === 'exports') return true;
+    }
+    return false;
+  }
+
   private reference(ctx: FileCtx, node: Node | null): void {
     if (!node) return;
     if (node.type === 'parenthesized_expression' || node.type === 'as_expression' || node.type === 'non_null_expression' || node.type === 'satisfies_expression') {
@@ -1095,6 +1571,10 @@ class Graph {
     if (object.type === 'this') {
       const cls = this.enclosingClass(ctx, node);
       return cls ? this.memberBodies(cls, name) : [];
+    }
+    if (this.isCjsExportsReceiver(ctx, object)) {
+      const r = this.resolveExport(ctx, name, 0);
+      return r.kind === 'decls' ? this.callables(r.decls) : [];
     }
     if (object.type === 'identifier' && !this.localBinding(object, object.text)) {
       const t = this.resolveLocal(ctx, object.text);
@@ -1437,6 +1917,18 @@ class Graph {
 
   // -- React Native, Expo and Jest ---------------------------------------------
 
+  /** Whether the package ships a Jest config file (preset-only setups may omit a `jest` dependency). */
+  private packageHasJestConfig(root: string): boolean {
+    const prefix = normalizePath(root);
+    const pattern = /^jest\.config\.[cm]?[jt]s$/;
+    for (const ctx of this.sortedFiles()) {
+      if (prefix !== '' && !ctx.path.startsWith(prefix + '/')) continue;
+      const rel = prefix === '' ? ctx.path : ctx.path.slice(prefix.length + 1);
+      if (pattern.test(rel)) return true;
+    }
+    return false;
+  }
+
   /** Files a tool loads by name or place, for the tools the package depends on. */
   private toolFileEntries(root: string, has: (names: readonly string[]) => boolean): void {
     const rows = (this.tables.toolFiles ?? []).filter(r => has(r.dependencies));
@@ -1448,6 +1940,31 @@ class Graph {
       if (rel.split('/').includes('node_modules')) continue;
       const row = rows.find(r => r.pattern.test(rel));
       if (row) this.toolFile(ctx, row.kind, row.tool, `loaded by ${row.tool} (${rel})`);
+    }
+  }
+
+  /**
+   * Jest `roots` / `testMatch` from the package.json `jest` key. The default
+   * patterns are already tool-file rows; this covers a project that sets its own.
+   */
+  private jestPatternEntries(root: string, jest: Record<string, unknown>): void {
+    const rawMatch = jest.testMatch;
+    const patterns = (Array.isArray(rawMatch) ? rawMatch : typeof rawMatch === 'string' ? [rawMatch] : [])
+      .filter((p): p is string => typeof p === 'string' && p !== '');
+    if (patterns.length === 0) return;
+    const regs = patterns.map(jestGlob);
+    const rawRoots = jest.roots;
+    const roots = (Array.isArray(rawRoots) ? rawRoots : typeof rawRoots === 'string' ? [rawRoots] : ['<rootDir>'])
+      .filter((r): r is string => typeof r === 'string')
+      .map(r => r.replace(/<rootDir>\/?/g, '').replace(/^\.\//, '').replace(/\/$/, ''));
+    const prefix = normalizePath(root);
+    for (const ctx of this.sortedFiles()) {
+      if (prefix !== '' && !ctx.path.startsWith(prefix + '/')) continue;
+      const rel = prefix === '' ? ctx.path : ctx.path.slice(prefix.length + 1);
+      if (rel.split('/').includes('node_modules')) continue;
+      const under = roots.some(r => r === '' || rel === r || rel.startsWith(r + '/'));
+      if (!under || !regs.some(re => re.test(rel))) continue;
+      this.toolFile(ctx, 'test', 'jest', `Jest testMatch (${rel})`);
     }
   }
 
@@ -1701,8 +2218,23 @@ class Graph {
       const next = this.tables.nextFileRoutes;
       if (next && Object.prototype.hasOwnProperty.call(deps, next.dependency)) this.nextFileRoutes(pkg.root);
       this.scriptEntries(pkg.root, m.scripts);
-      const has = (names: readonly string[]): boolean => names.some(n => Object.prototype.hasOwnProperty.call(deps, n));
+      const has = (names: readonly string[]): boolean => {
+        if (names.some(n => Object.prototype.hasOwnProperty.call(deps, n))) return true;
+        if (names.includes('jest')) {
+          if (Object.prototype.hasOwnProperty.call(deps, 'jest-expo')) return true;
+          // A `jest` key in package.json is Jest configured, even with no direct dependency.
+          if (m.jest !== null && typeof m.jest === 'object') return true;
+          const jestEcosystem = Object.keys(deps).some(
+            k => k === 'jest' || k === 'jest-expo' || k.startsWith('@jest/'),
+          );
+          if (jestEcosystem && this.packageHasJestConfig(pkg.root)) return true;
+        }
+        return false;
+      };
       this.toolFileEntries(pkg.root, has);
+      if (has(['jest']) && m.jest !== null && typeof m.jest === 'object') {
+        this.jestPatternEntries(pkg.root, m.jest as Record<string, unknown>);
+      }
       if (this.tables.expo && has(this.tables.expo.dependencies)) {
         this.expoFileRoutes(pkg.root);
         this.expoPlugins(pkg, where);
@@ -1799,8 +2331,8 @@ class Graph {
       if (via) e.via = via.id;
       this.edges.push(e);
     };
-    const unresolved = (methodName: string, reason: UnresolvedReason, evidence: string): void => {
-      this.unresolved.push({ from, methodName, site, reason, evidence });
+    const unresolved = (methodName: string, reason: UnresolvedReason, evidence: string, pkg?: string): void => {
+      this.unresolved.push({ from, methodName, site, reason, evidence, ...(pkg ? { package: pkg } : {}) });
     };
 
     if (node.type === 'new_expression') {
@@ -1827,8 +2359,49 @@ class Graph {
       return;
     }
     if (fn.type === 'member_expression') {
-      this.callMember(ctx, fn, edge, unresolved);
+      this.callMember(ctx, fn, site, edge, unresolved);
       return;
+    }
+    if (fn.type === 'subscript_expression') {
+      this.callComputed(ctx, fn, from, site, unresolved);
+      return;
+    }
+    unresolved('<expr>', 'dynamic', `callee is a ${fn.type}`);
+  }
+
+  /**
+   * `obj[name]()`, `(ns as any)[key]()`, `(this as any)[n]()`. A module
+   * namespace reaches only that module's exported functions. `this` reaches
+   * only the class's members. An unknown receiver stays a computed callee,
+   * which can name any declaration.
+   */
+  private callComputed(
+    ctx: FileCtx,
+    fn: Node,
+    from: string,
+    site: CallEdgeSite,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
+  ): void {
+    const object = fn.childForFieldName('object');
+    const recv = object ? this.unwrapExpr(object) : null;
+    if (recv?.type === 'this') {
+      if (!this.dynamicThis(ctx, fn, 'call')) unresolved('<member>', 'dynamic', 'computed property call on this outside a class');
+      return;
+    }
+    if (recv?.type === 'identifier' && !this.localBinding(recv, recv.text)) {
+      const target = this.resolveLocal(ctx, recv.text);
+      if (target.kind === 'namespace') {
+        const fns = this.exportedDecls(target.ctx).filter(d => (d.kind === 'function' || d.kind === 'method') && !this.bodiless.has(d.id));
+        this.unresolved.push({
+          from,
+          methodName: '<member>',
+          site,
+          reason: 'dynamic',
+          evidence: 'computed property call on a module namespace',
+          binds: this.bindIds(fns),
+        });
+        return;
+      }
     }
     unresolved('<expr>', 'dynamic', `callee is a ${fn.type}`);
   }
@@ -1837,7 +2410,7 @@ class Graph {
     ctx: FileCtx,
     fn: Node,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string, via?: StableDecl) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const name = fn.text;
     if (fn.type !== 'identifier' && fn.type !== 'member_expression') {
@@ -1849,7 +2422,15 @@ class Graph {
       return;
     }
     const t = this.resolveTypeRef(ctx, fn);
-    if (t === 'external' || t === null) unresolved(name, 'external', 'class outside the tree');
+    if (t === 'external' || t === null) {
+      let pkg: string | undefined;
+      if (fn.type === 'identifier' && !this.localBinding(fn, fn.text)) {
+        const r = this.resolveLocal(ctx, fn.text);
+        if (r.kind === 'external') pkg = r.pkg;
+      }
+      unresolved(name, 'external', 'class outside the tree', pkg);
+      return;
+    }
     else this.constructType(t, name, edge);
   }
 
@@ -1862,7 +2443,7 @@ class Graph {
     ctx: FileCtx,
     fn: Node,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const name = fn.text;
     const local = this.localBinding(fn, name);
@@ -1885,15 +2466,15 @@ class Graph {
     target: Target,
     name: string,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
     how: string,
   ): void {
     if (target.kind === 'external') {
-      unresolved(name, 'external', 'imported from outside the tree');
+      unresolved(name, 'external', 'imported from outside the tree', target.pkg);
       return;
     }
     if (target.kind === 'none') {
-      unresolved(name, 'external', 'not declared in the tree (global or ambient)');
+      unresolved(name, 'external', JS_GLOBALS.has(name) ? 'not declared in the tree (global or ambient)' : 'receiver declared outside the tree');
       return;
     }
     if (target.kind === 'namespace') {
@@ -1914,7 +2495,7 @@ class Graph {
   }
 
   /** The namespace a module load gives: a local bound to one, or the load expression itself. */
-  private loadedNamespace(ctx: FileCtx, object: Node): Target | null {
+  private loadedNamespace(ctx: FileCtx, object: Node): Extract<Target, { kind: 'namespace' | 'external' }> | null {
     let binding: ImportBinding | null = null;
     if (object.type === 'identifier') {
       const local = this.localBinding(object, object.text);
@@ -1928,11 +2509,38 @@ class Graph {
     return t.kind === 'namespace' || t.kind === 'external' ? t : null;
   }
 
+  /** Member bodies `recv.name` denotes (for `.bind` reference edges). */
+  private memberValueTargets(ctx: FileCtx, object: Node, name: string): StableDecl[] {
+    if (object.type === 'this') {
+      const cls = this.enclosingClass(ctx, object);
+      return cls ? this.memberBodies(cls, name) : [];
+    }
+    if (object.type === 'identifier' && !this.localBinding(object, object.text)) {
+      const t = this.resolveLocal(ctx, object.text);
+      if (t.kind === 'namespace') {
+        const m = this.resolveExport(t.ctx, name, 0);
+        return m.kind === 'decls' ? this.callables(m.decls) : [];
+      }
+      const type = t.kind === 'decls' ? t.decls.find(d => d.kind === 'type') : undefined;
+      if (type) return this.memberBodies(type, name);
+    }
+    const type = this.typeOf(ctx, object);
+    return type && type !== 'external' ? this.memberBodies(type, name) : [];
+  }
+
+  private memberReferenceAt(ctx: FileCtx, object: Node, methodName: string, site: CallEdgeSite): void {
+    const targets = this.memberValueTargets(ctx, object, methodName);
+    if (targets.length === 0) return;
+    const from = (ctx.locate(site.line, site.col) ?? ctx.module).id;
+    for (const d of targets) if (d.id !== from) this.references.push({ from, to: d.id, site });
+  }
+
   private callMember(
     ctx: FileCtx,
     fn: Node,
+    site: CallEdgeSite,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string, via?: StableDecl) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const object = fn.childForFieldName('object');
     const property = fn.childForFieldName('property');
@@ -1941,13 +2549,65 @@ class Graph {
       return;
     }
     const name = property.text;
+    if (name === 'call' || name === 'apply' || name === 'bind') {
+      if (object.type === 'member_expression') {
+        const recv = object.childForFieldName('object');
+        const innerName = object.childForFieldName('property')?.text;
+        if (recv && innerName) {
+          if (name === 'bind') this.memberReferenceAt(ctx, recv, innerName, site);
+          else this.resolveMemberCall(ctx, recv, innerName, edge, unresolved);
+          return;
+        }
+      }
+      unresolved(
+        name,
+        'unknown',
+        'receiver type unknown and no method of this name in the tree',
+      );
+      return;
+    }
     if (property.type === 'private_property_identifier' && object.type !== 'this') {
       unresolved(name, 'unknown', 'private member on another receiver');
       return;
     }
+    this.resolveMemberCall(ctx, object, name, edge, unresolved);
+  }
+
+  /** `const c = axios.create()` / `const c = axios()`: the package `c` came from, one hop. */
+  private packageOfInitializer(ctx: FileCtx, declarator: Node): string | undefined {
+    const raw = declarator.childForFieldName('value');
+    if (!raw) return undefined;
+    const value = this.unwrapExpr(raw);
+    const callee = value.type === 'call_expression' ? value.childForFieldName('function') : value;
+    if (!callee) return undefined;
+    const recv = callee.type === 'member_expression' ? callee.childForFieldName('object') : callee;
+    if (!recv || recv.type !== 'identifier' || this.localBinding(recv, recv.text)) return undefined;
+    const t = this.resolveLocal(ctx, recv.text);
+    return t.kind === 'external' ? t.pkg : undefined;
+  }
+
+  /** A receiver whose type is a language built-in (`string`, an array), not an imported class. */
+  private builtinReceiver(ctx: FileCtx, object: Node): boolean {
+    const n = this.unwrapExpr(object);
+    if (BUILTIN_TYPE_SHAPES.has(n.type)) return true;
+    if (n.type !== 'identifier') return false;
+    const b = this.localBinding(n, n.text);
+    const typeNode = b?.kind === 'param' ? b.node.childForFieldName('type') : b?.kind === 'var' ? b.node.childForFieldName('type') : null;
+    if (!typeNode) return false;
+    const inner = typeNode.type === 'type_annotation' ? (named(typeNode)[0] ?? null) : typeNode;
+    return inner?.type === 'predefined_type' || (inner != null && BUILTIN_TYPE_SHAPES.has(inner.type));
+  }
+
+  private resolveMemberCall(
+    ctx: FileCtx,
+    object: Node,
+    name: string,
+    edge: (to: StableDecl, tier: Tier, name: string, evidence: string, via?: StableDecl) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
+  ): void {
     // `super.m()`
     if (object.type === 'super') {
-      const cls = this.enclosingClass(ctx, fn);
+      const cls = this.enclosingClass(ctx, object);
       const sup = cls ? this.supers.get(cls.id)?.extends : null;
       if (!sup || sup === 'external') {
         unresolved(name, sup === 'external' ? 'external' : 'unknown', 'superclass method');
@@ -1965,7 +2625,7 @@ class Graph {
         const member = this.resolveExport(loadedNs.ctx, name, 0);
         if (member.kind === 'none') unresolved(name, 'unknown', 'not exported by a module in the tree');
         else this.bindTarget(member, name, edge, unresolved, 'module namespace from a module load');
-      } else unresolved(name, 'external', 'module loaded from outside the tree');
+      } else if (loadedNs.kind === 'external') unresolved(name, 'external', 'module loaded from outside the tree', loadedNs.pkg);
       return;
     }
     // `ns.f()` on a module namespace, `C.m()` on a class name
@@ -1977,8 +2637,12 @@ class Graph {
         else this.bindTarget(member, name, edge, unresolved, 'module namespace');
         return;
       }
-      if (target.kind === 'external' || (target.kind === 'none' && !ctx.topVars.has(object.text))) {
-        unresolved(name, 'external', 'receiver declared outside the tree');
+      if (target.kind === 'external') {
+        unresolved(name, 'external', 'receiver declared outside the tree', target.pkg);
+        return;
+      }
+      if (target.kind === 'none' && !ctx.topVars.has(object.text)) {
+        unresolved(name, 'external', JS_GLOBALS.has(object.text) ? 'not declared in the tree (global or ambient)' : 'receiver declared outside the tree');
         return;
       }
       if (target.kind === 'decls') {
@@ -1991,9 +2655,19 @@ class Graph {
         }
       }
     }
+    if (object.type === 'identifier') {
+      const local = this.localBinding(object, object.text);
+      if (local?.kind === 'var') {
+        const pkg = this.packageOfInitializer(ctx, local.node);
+        if (pkg) {
+          unresolved(name, 'external', 'receiver returned by a call on an import', pkg);
+          return;
+        }
+      }
+    }
     const type = this.typeOf(ctx, object);
     if (type === 'external') {
-      unresolved(name, 'external', 'receiver type declared outside the tree');
+      unresolved(name, 'external', this.builtinReceiver(ctx, object) ? 'builtin type' : 'receiver type declared outside the tree');
       return;
     }
     if (type) {
@@ -2007,7 +2681,7 @@ class Graph {
     type: StableDecl,
     name: string,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string, via?: StableDecl) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const found = this.findMember(type, name);
     if (found === 'external') {
@@ -2042,7 +2716,7 @@ class Graph {
     name: string,
     tier: Tier,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
     evidence: string,
   ): void {
     const bodied = decls.filter(d => !this.bodiless.has(d.id));
@@ -2054,7 +2728,7 @@ class Graph {
   private infer(
     name: string,
     edge: (to: StableDecl, tier: Tier, name: string, evidence: string) => void,
-    unresolved: (name: string, reason: UnresolvedReason, evidence: string) => void,
+    unresolved: (name: string, reason: UnresolvedReason, evidence: string, pkg?: string) => void,
   ): void {
     const all = (this.methodsByName.get(name) ?? []).filter(d => !this.bodiless.has(d.id));
     if (all.length === 0) {
@@ -2098,6 +2772,7 @@ export async function buildTsCallGraph(files: readonly TsSourceFile[], options: 
     graph.link();
     graph.run();
     graph.manifestEntries();
+    graph.linkPlatformVariants();
   } finally {
     for (const t of trees) disposeTree(t);
   }
@@ -2112,7 +2787,9 @@ export async function buildTsCallGraph(files: readonly TsSourceFile[], options: 
     partial,
     sites: graph.siteCount,
     references: dedupe([...graph.references].sort((a, b) => bySite(a, b) || cmp(a.to, b.to)), r => `${r.from}>${r.to}@${r.site.file}:${r.site.line}:${r.site.col}`),
+    heritage: [...graph.heritage],
     fieldUses: dedupe([...graph.fieldUses].sort((a, b) => bySite(a, b) || cmp(a.to, b.to)), r => `${r.from}>${r.to}@${r.site.file}:${r.site.line}:${r.site.col}`),
+    openFields: dedupe([...graph.openFields].sort((a, b) => bySite(a, b) || cmp(a.to, b.to)), r => `${r.from}>${r.to}@${r.site.file}:${r.site.line}:${r.site.col}`),
     imports: graph.importEdges(),
     loads: dedupe([...graph.loadEdges].sort((a, b) => bySite(a, b) || cmp(a.to, b.to)), l => `${l.from}>${l.to}`),
     typeOnly: [...graph.typeOnly].sort(),
@@ -2127,6 +2804,25 @@ export async function buildTsCallGraph(files: readonly TsSourceFile[], options: 
 
 function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** A Jest glob (`**`, `*`, `?`) against a path relative to the package root. `<rootDir>/` is the root. */
+function jestGlob(pattern: string): RegExp {
+  const rel = pattern.replace(/<rootDir>\/?/g, '').replace(/^\.\//, '');
+  let out = '';
+  for (let i = 0; i < rel.length; i++) {
+    const c = rel[i];
+    if (c === '*') {
+      if (rel[i + 1] === '*') {
+        out += '.*';
+        i++;
+        if (rel[i + 1] === '/') i++;
+      } else out += '[^/]*';
+    } else if (c === '?') out += '[^/]';
+    else if ('.+^${}()|[]\\'.includes(c)) out += `\\${c}`;
+    else out += c;
+  }
+  return new RegExp(`^(?:${out})$`);
 }
 
 function dedupe<T>(items: T[], key: (t: T) => string): T[] {

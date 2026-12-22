@@ -16,6 +16,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = dirname(HERE);
 const SCRIPT = join(HERE, 'report-rollouts.sh');
 const RELEASE = join(REPO, 'release.sh');
+const WORKFLOW = join(REPO, '.github', 'workflows', 'release.yml');
 const BASH = '/bin/bash';
 
 const cleanup = [];
@@ -118,14 +119,16 @@ test('package names from this repo are single slugs that get recorded', () => {
   assert.deepEqual(app.calls, ['cognium-dev start']);
 });
 
-test('release.sh reports package names, not package directories', () => {
-  const release = readFileSync(RELEASE, 'utf8');
-  assert.match(release, /LIB_SERVICE="\$\(node -p "require\('\.\/\$LIB_DIR\/package\.json'\)\.name"\)"/);
-  assert.match(release, /CLI_SERVICE="\$\(node -p "require\('\.\/\$CLI_DIR\/package\.json'\)\.name"\)"/);
-  assert.match(release, /report_rollouts "\$LIB_SERVICE"/);
-  assert.match(release, /report_rollouts "\$CLI_SERVICE"/);
-  assert.doesNotMatch(release, /report_rollouts "\$LIB_DIR"/);
-  assert.doesNotMatch(release, /report_rollouts "\$CLI_DIR"/);
+test('the release workflow reports package names, not package directories', () => {
+  const workflow = readFileSync(WORKFLOW, 'utf8');
+  const calls = workflow.split('\n').filter((line) => line.includes('scripts/report-rollouts.sh'));
+  assert.ok(calls.length >= 3, 'expected bootstrap, start and finish reports in release.yml');
+  for (const line of calls) assert.match(line, /report-rollouts\.sh "\$NAME" /);
+  // NAME is the package name resolved from the tag, never the workspace directory.
+  assert.match(workflow, /NAME: \$\{\{ needs\.verify\.outputs\.name \}\}/);
+  assert.doesNotMatch(workflow, /report-rollouts\.sh "\$DIR"/);
+  // release.sh no longer publishes, so it must not report a publish either.
+  assert.doesNotMatch(readFileSync(RELEASE, 'utf8'), /report_rollouts|npm publish(?! --dry-run)/);
 });
 
 test('missing curl does not fail the report', () => {

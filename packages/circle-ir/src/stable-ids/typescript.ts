@@ -18,12 +18,13 @@
  * a member changes both.
  */
 
-import type { Node, Tree } from '../core/parser.js';
+import { disposeTree, parse, type Node, type Tree } from '../core/parser.js';
 import { Builder, placeholder } from './builder.js';
 import { bodyTokens, canonicalType, joinTokens, namedChildren } from './normalize.js';
 import { firstDeclarationHidingError } from './ts-parse-errors.js';
 import {
   STABLE_ID_SCHEME,
+  type ParseErrorSite,
   type StableDecl,
   type StableDeclKind,
   type StableIdFile,
@@ -70,6 +71,22 @@ function hasToken(node: Node, text: string, before?: Node | null): boolean {
     if (!c.isNamed && c.text === text) return true;
   }
   return false;
+}
+
+function ambientDeclarationIsGlobal(node: Node): boolean {
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child?.type === 'global') return true;
+  }
+  return false;
+}
+
+function statementBlockOfAmbient(node: Node): Node | undefined {
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child?.type === 'statement_block') return child;
+  }
+  return undefined;
 }
 
 function nameText(node: Node | null): string | null {
@@ -229,7 +246,24 @@ class Extractor {
       }
       return;
     }
-    if (t === 'ambient_declaration' || (t === 'expression_statement' && stmt.namedChildCount === 1 && NAMESPACES.has(stmt.namedChild(0)?.type ?? ''))) {
+    if (t === 'ambient_declaration') {
+      if (ambientDeclarationIsGlobal(stmt)) {
+        const body = statementBlockOfAmbient(stmt);
+        if (body) {
+          const name = 'global';
+          const decl = this.b.add('module', name, prefix + name, '', stmt, parent.id);
+          replace.set(stmt.id, placeholder('module', name, ''));
+          const inner = new Map<number, string>();
+          for (const s of namedChildren(body)) this.statement(s, decl.qualified_name + '.', decl, inner);
+          this.b.setBody(decl, bodyTokens([stmt], { skip: new Set(), replace: inner }));
+          this.nested(stmt, decl, new Set(inner.keys()));
+        }
+        return;
+      }
+      for (const c of namedChildren(stmt)) this.statement(c, prefix, parent, replace);
+      return;
+    }
+    if (t === 'expression_statement' && stmt.namedChildCount === 1 && NAMESPACES.has(stmt.namedChild(0)?.type ?? '')) {
       for (const c of namedChildren(stmt)) this.statement(c, prefix, parent, replace);
       return;
     }
@@ -304,7 +338,7 @@ class Extractor {
       replace.set(holder.id, placeholder('type', name, decl.signature));
       const ownName = v.childForFieldName('name');
       const skipName = new Set<number>([...(nameNode ? [nameNode.id] : []), ...(ownName ? [ownName.id] : [])]);
-      this.members(decl, holder, null, v.childForFieldName('body'), skipName);
+      this.members(decl, holder, null, v.childForFieldName('body'), skipName, v);
       return;
     }
     if (value && (FUNCTION_DECLS.has(v.type) || FUNCTION_VALUES.has(v.type))) {
@@ -318,7 +352,14 @@ class Extractor {
   }
 
   /** Members of a class or interface body; then the container's own body. */
-  private members(decl: StableDecl, node: Node, nameNode: Node | null, body: Node | null, extraSkip: ReadonlySet<number> = new Set()): void {
+  private members(
+    decl: StableDecl,
+    node: Node,
+    nameNode: Node | null,
+    body: Node | null,
+    extraSkip: ReadonlySet<number> = new Set(),
+    nestedSelf: Node | null = null,
+  ): void {
     const replace = new Map<number, string>();
     const prefix = decl.qualified_name + '.';
     let decorators: Node[] = [];
@@ -348,7 +389,7 @@ class Extractor {
     }
     const skip = new Set<number>([...extraSkip, ...(nameNode ? [nameNode.id] : [])]);
     this.b.setBody(decl, bodyTokens([node], { skip, replace }));
-    this.nested(node, decl, new Set([...skip, ...replace.keys()]));
+    this.nested(node, decl, new Set([...skip, ...replace.keys()]), '', nestedSelf);
   }
 
   module(root: Node, decl: StableDecl): void {
@@ -394,6 +435,72 @@ export function deriveTypeScriptIds(
 }
 
 /**
+ * A newline can separate call signatures in an interface or object type.
+ * Tree-sitter can read the next signature's `<` as part of the previous
+ * return type, swallowing later declarations (cognium-dev#1585).
+ */
+export async function deriveTypeScriptIdsWithCallSignatureRecovery(
+  code: string,
+  filePath: string,
+  language: 'typescript' | 'tsx',
+  error: ParseErrorSite,
+  options: StableIdOptions,
+): Promise<StableIdFile | undefined> {
+  const lines = code.split('\n');
+  const positions: Array<{ row: number; column: number }> = [];
+  const signatureStart = /^[ \t]+(?=<)/;
+  // Bound the extra full-file parses on malformed input.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    // A missing brace at the end of one overload can point to the next one.
+    const nextIsOverload = error.nodeKind === 'MISSING }'
+      && (error.parent === 'interface_body' || error.parent === 'object_type')
+      && signatureStart.test(lines[error.line] ?? '');
+    const firstRow = nextIsOverload ? error.line : error.line - 1;
+    // Some recoveries report the start of the enclosing declaration.
+    const row = lines.findIndex((line, i) => i >= firstRow && signatureStart.test(line));
+    if (row < 0) return undefined;
+    const line = lines[row];
+    const indent = signatureStart.exec(line)?.[0];
+    if (!indent) return undefined;
+
+    // Replace indentation so the original source coordinates still apply.
+    const column = indent.length;
+    lines[row] = line.slice(0, column - 1) + ';' + line.slice(column);
+    positions.push({ row, column });
+
+    const tree = await parse(lines.join('\n'), language);
+    try {
+      const root = tree.rootNode;
+      if (!positions.every(start => {
+        const open = root.descendantForPosition(start, { row: start.row, column: start.column + 1 });
+        if (open?.type !== '<' || open.parent?.type !== 'type_parameters') return false;
+        const signature = open.parent.parent;
+        const separator = signature?.previousSibling;
+        return signature?.type === 'call_signature'
+          && signature.previousNamedSibling?.type === 'call_signature'
+          && separator?.type === ';'
+          && separator.startPosition.row === start.row
+          && separator.startPosition.column === start.column - 1;
+      })) {
+        return undefined;
+      }
+
+      const next = firstDeclarationHidingError(root);
+      if (!next) {
+        const parseSource = lines.join('\n');
+        const file = deriveTypeScriptIds(tree, filePath, 'typescript', options);
+        return parseSource !== code ? { ...file, parseSource } : file;
+      }
+      if (next.line <= error.line) return undefined;
+      error = next;
+    } finally {
+      disposeTree(tree);
+    }
+  }
+  return undefined;
+}
+
+/**
  * When a full-file parse leaves a program-level ERROR, derive ids from each top-level
  * export in isolation (cognium-dev#1193).
  */
@@ -404,7 +511,6 @@ export async function deriveTypeScriptIdsWithExportRecovery(
   options: StableIdOptions = {},
 ): Promise<StableIdFile> {
   const { parseTypeScriptExportChunkTrees } = await import('../core/ts-grammar-workarounds.js');
-  const { disposeTree } = await import('../core/parser.js');
   const module = options.module ?? moduleNameFor(filePath, options);
   const builder = new Builder(language, options.keepBodyTokens === true);
   const trees = await parseTypeScriptExportChunkTrees(code, language);

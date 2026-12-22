@@ -147,7 +147,7 @@ beforeAll(async () => {
   tsFacts = await facts2ToArrow(tsGraphFact2Set(tsGraph, [{ path: TS_PATH, code: TS_CODE, imports: [] }]), { source: 'ts-call-edges@0.1', engine: 'circle-ir@test' });
 }, 180_000);
 
-describe('default: facts@2 (graph-store T5a.1b); facts@1 on request', () => {
+describe('default: facts@2; facts@1 on request', () => {
   it('emitFacts alone writes facts@2, byte for byte the same as factsScheme facts@2', async () => {
     const byDefault = (await buildJavaGraph(files(JAVA_APP), { serviceFiles: SERVICES, emitFacts: 'arrow', facts: OPTS.facts })).facts as Facts2Arrow;
     expect(byDefault.scheme).toBe('facts@2');
@@ -388,7 +388,15 @@ describe('one TypeScript file, end to end', () => {
   });
 
   it('ref, unresolved and registration: a registration with no engine owner belongs to the declaration enclosing it (here the module)', () => {
-    expect(rowsOf(tsFacts, 'ref').map(r => `${q(r.from_id)} -> ${q(r.to_id)} +${r.rel_line as number}:${r.col as number}`)).toEqual(['src/shapes:handlers -> src/shapes:measure +0:26']);
+    expect(
+      rowsOf(tsFacts, 'ref')
+        .map(r => `${q(r.from_id)} -> ${q(r.to_id)} +${r.rel_line as number}:${r.col as number}`)
+        .sort(),
+    ).toEqual([
+      'src/shapes:Circle -> src/shapes:Square +0:20',
+      'src/shapes:Square -> src/shapes:Shape +0:20',
+      'src/shapes:handlers -> src/shapes:measure +0:26',
+    ]);
     const reg = rowsOf(tsFacts, 'registration');
     expect(tsGraph.unresolvedRegistrations).toHaveLength(1);
     expect(tsGraph.unresolvedRegistrations[0].from).toBeUndefined();

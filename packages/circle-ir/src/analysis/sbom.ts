@@ -34,7 +34,12 @@ export type DependencyScope = 'required' | 'optional' | 'dev';
 export interface Dependency {
   /** Package name. For Maven this is `groupId:artifactId`. */
   name: string;
-  /** Declared version spec verbatim (e.g. `^3.1.0`, `>=1.2`), or `'unknown'`. */
+  /**
+   * Declared version spec verbatim (e.g. `^3.1.0`, `>=1.2`), or `'unknown'` when
+   * none is declared. A Maven `${property}` version that the pom cannot resolve
+   * is the original expression followed by ` (unresolved)` (e.g.
+   * `${revision} (unresolved)`); it is not a concrete version.
+   */
   version: string;
   ecosystem: Ecosystem;
   scope: DependencyScope;
@@ -127,13 +132,56 @@ function dep(ecosystem: Ecosystem, name: string, version: string, scope: Depende
 // per-ecosystem manifest parsers
 // ---------------------------------------------------------------------------
 
+/** The named catalogs of a pnpm workspace: catalog name → package → version spec. */
+type PnpmCatalogs = Map<string, Map<string, string>>;
+
+/**
+ * Read the catalogs of a `pnpm-workspace.yaml`: the default `catalog:` map
+ * and each named map under `catalogs:`. `catalogs.default` is the default
+ * catalog too; `catalog:` wins where both name a package. Malformed YAML or
+ * no catalogs yields an empty map.
+ */
+function pnpmWorkspaceCatalogs(pnpmWorkspace: string | undefined): PnpmCatalogs {
+  const out: PnpmCatalogs = new Map();
+  if (!pnpmWorkspace) return out;
+  let root: Record<string, unknown> | undefined;
+  try {
+    root = asRecord(parseYaml(pnpmWorkspace, { uniqueKeys: false }));
+  } catch {
+    return out;
+  }
+  if (!root) return out;
+  const add = (catalog: string, entries: unknown): void => {
+    const map = out.get(catalog) ?? new Map<string, string>();
+    for (const [pkg, spec] of Object.entries(asRecord(entries) ?? {})) {
+      if (typeof spec === 'string' || typeof spec === 'number') map.set(pkg, String(spec));
+    }
+    if (map.size > 0) out.set(catalog, map);
+  };
+  for (const [name, entries] of Object.entries(asRecord(root.catalogs) ?? {})) add(name, entries);
+  add('default', root.catalog);
+  return out;
+}
+
+/** The catalog a `catalog:` / `catalog:<name>` specifier names (`default` when bare), else `null`. */
+function pnpmCatalogName(spec: string): string | null {
+  const m = spec.trim().match(/^catalog:(.*)$/);
+  return m ? m[1].trim() || 'default' : null;
+}
+
 /**
  * Parse an npm `package.json`. `dependencies` → required,
  * `optionalDependencies` / `peerDependencies` → optional,
  * `devDependencies` → dev. Malformed JSON yields an empty list rather than
  * throwing — a bad manifest should not abort a scan.
+ *
+ * A pnpm catalog specifier (`catalog:`, `catalog:<name>`) takes the version
+ * spec the workspace catalog gives the package, when `pnpmWorkspace` (raw
+ * `pnpm-workspace.yaml`) is supplied and lists it; a range stays a range, as
+ * any other `package.json` spec. Otherwise the specifier is kept and marked
+ * `(unresolved)` (e.g. `catalog:react18 (unresolved)`); no version is guessed.
  */
-export function parseNpmDependencies(packageJson: string): Dependency[] {
+export function parseNpmDependencies(packageJson: string, pnpmWorkspace?: string): Dependency[] {
   if (!packageJson) return [];
   let parsed: unknown;
   try {
@@ -144,6 +192,7 @@ export function parseNpmDependencies(packageJson: string): Dependency[] {
   if (!parsed || typeof parsed !== 'object') return [];
   const obj = parsed as Record<string, unknown>;
   const out: Dependency[] = [];
+  let catalogs: PnpmCatalogs | undefined;
   const sections: Array<[string, DependencyScope]> = [
     ['dependencies', 'required'],
     ['optionalDependencies', 'optional'],
@@ -154,7 +203,14 @@ export function parseNpmDependencies(packageJson: string): Dependency[] {
     const block = obj[key];
     if (!block || typeof block !== 'object') continue;
     for (const [name, spec] of Object.entries(block as Record<string, unknown>)) {
-      out.push(dep('npm', name, typeof spec === 'string' ? spec : 'unknown', scope));
+      let version = typeof spec === 'string' ? spec : 'unknown';
+      const catalog = pnpmCatalogName(version);
+      if (catalog !== null) {
+        catalogs ??= pnpmWorkspaceCatalogs(pnpmWorkspace);
+        const resolved = catalogs.get(catalog)?.get(name);
+        version = resolved !== undefined && pnpmCatalogName(resolved) === null ? resolved : `${version.trim()} (unresolved)`;
+      }
+      out.push(dep('npm', name, version, scope));
     }
   }
   return out;
@@ -369,12 +425,24 @@ function pnpmRef(depName: string, ref: unknown): string | null {
   return parsed ? `${parsed.name}@${parsed.version}` : null;
 }
 
-/** The version of an importer entry: v6/v9 `{ specifier, version }`, v5 a plain string. */
-function importerVersion(entry: unknown): unknown {
-  if (entry && typeof entry === 'object' && 'version' in (entry as Record<string, unknown>)) {
-    return (entry as Record<string, unknown>).version;
+/** The lockfile's top-level `catalogs:` section (pnpm 9+): catalog → package → `{ specifier, version }`. */
+type LockCatalogs = Record<string, unknown> | undefined;
+
+/**
+ * The version of an importer entry: v6/v9 `{ specifier, version }`, v5 a plain
+ * string. An entry whose specifier is `catalog:` / `catalog:<name>` and that
+ * records no version takes the version the lockfile's `catalogs:` section
+ * resolved for that package; an unknown catalog leaves it unresolved.
+ */
+function importerVersion(entry: unknown, name?: string, catalogs?: LockCatalogs): unknown {
+  const rec = asRecord(entry);
+  if (!rec) return entry;
+  if (rec.version !== undefined && rec.version !== null) return rec.version;
+  const catalog = typeof rec.specifier === 'string' ? pnpmCatalogName(rec.specifier) : null;
+  if (catalog !== null && name !== undefined) {
+    return asRecord(asRecord(asRecord(catalogs)?.[catalog])?.[name])?.version;
   }
-  return entry;
+  return 'version' in rec ? rec.version : entry;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | undefined {
@@ -436,6 +504,7 @@ export function parsePnpmLockDependencies(pnpmLock: string): Dependency[] {
   if (!root) return [];
 
   const nodes = pnpmLockNodes(root);
+  const catalogs = asRecord(root.catalogs);
   const roots: LockRoots = { required: [], optional: [], dev: [] };
   const importers = asRecord(root.importers);
   const projects: Record<string, unknown>[] = importers
@@ -448,7 +517,7 @@ export function parsePnpmLockDependencies(pnpmLock: string): Dependency[] {
       ['devDependencies', roots.dev],
     ] as const) {
       for (const [n, entry] of Object.entries(asRecord(project[section]) ?? {})) {
-        const k = pnpmRef(n, importerVersion(entry));
+        const k = pnpmRef(n, importerVersion(entry, n, catalogs));
         if (k) bucket.push(k);
       }
     }
@@ -530,6 +599,7 @@ export function parsePnpmLockImporterDependencies(pnpmLock: string): PnpmImporte
   }
   if (!root) return [];
   const nodes = pnpmLockNodes(root);
+  const catalogs = asRecord(root.catalogs);
   const importerMap = asRecord(root.importers);
   const projects = new Map<string, Record<string, unknown>>();
   if (importerMap) {
@@ -591,7 +661,7 @@ export function parsePnpmLockImporterDependencies(pnpmLock: string): PnpmImporte
               if (!isImporter && section === 'devDependencies') continue;
               const next = weaker(scope, sectionScope);
               for (const [n, entry] of Object.entries(asRecord(project[section]) ?? {})) {
-                const ref = importerVersion(entry);
+                const ref = importerVersion(entry, n, catalogs);
                 if (typeof ref === 'string' && ref.startsWith('link:')) {
                   const target = joinImporterPath(dir, ref.slice('link:'.length));
                   if (projects.has(target)) push({ node: `p:${target}`, scope: next, via: [...via, n] });
@@ -923,14 +993,65 @@ export function parseGradleDependencies(buildGradle: string): Dependency[] {
   return out;
 }
 
+/** Receives a note about input a manifest parser read in a best-effort way. */
+export type ManifestWarning = (message: string) => void;
+
+/**
+ * XML text with every `<!-- … -->` comment removed (multi-line included), in one
+ * left-to-right pass that also recognises `<![CDATA[ … ]]>` sections: whichever
+ * opens first wins, so a `<!--` inside CDATA is plain text and a `<![CDATA[` inside
+ * a comment is part of the comment. CDATA sections are kept verbatim (`'keep'`) or
+ * removed (`'drop'`).
+ *
+ * A conforming XML parser rejects an unterminated comment or CDATA section. Here it
+ * runs to the end of the text instead and is removed in both modes (an unterminated
+ * CDATA section is never kept: what follows its opener is text, so it must not be
+ * read as markup), and `warn` is told which of the two it was, so the dependencies
+ * it hides are not lost silently.
+ *
+ * Shared within the package (the declared-version index reads poms the same way);
+ * not part of the public API.
+ */
+export function stripXmlComments(xml: string, cdata: 'keep' | 'drop', warn?: ManifestWarning): string {
+  return xml.replace(/<!\[CDATA\[[\s\S]*?(\]\]>|$)|<!--[\s\S]*?(-->|$)/g, (m, cdataEnd?: string, commentEnd?: string, offset?: number) => {
+    const isCdata = cdataEnd !== undefined;
+    const terminated = !!(isCdata ? cdataEnd : commentEnd);
+    if (!terminated) {
+      const line = xml.slice(0, offset).split('\n').length;
+      warn?.(`unterminated ${isCdata ? 'CDATA section' : 'XML comment'} at line ${line} runs to the end of the file; nothing after it is read`);
+    }
+    return isCdata && terminated && cdata === 'keep' ? m : '';
+  });
+}
+
 /**
  * Parse a Maven `pom.xml` `<dependency>` blocks. Name is `groupId:artifactId`.
  * `<scope>test|provided</scope>` → dev, `<optional>true</optional>` → optional.
- * A `${...}` version is recorded as `unknown` (unresolved property reference).
+ * A `${property}` version is resolved from this pom's own `<properties>`, then
+ * from `inherited`: the properties of its parent poms, merged so that a nearer
+ * parent's value wins, as the caller read them (`mavenPomProperties`,
+ * `mavenParentRef`); this pom's own value wins, as in Maven. A property defined
+ * by other properties (`<a>${b}</a>`, `<v>${major}.${minor}</v>`) is resolved
+ * through them, after the merge, so a value the pom overrides is used there too.
+ * A version this cannot resolve (a property defined nowhere given, one that
+ * refers to itself, or a `${…}` embedded in other text) keeps the original
+ * expression and is marked `(unresolved)`. A number is never guessed. A
+ * dependency with no `<version>` stays `unknown`.
+ * Comments are removed first: a declaration inside `<!-- … -->` is not a
+ * dependency, and a comment that holds a `<dependency>` with no real closing tag
+ * must not swallow the active one after it. A `<!--` inside a CDATA section is
+ * text, not a comment. An unterminated comment or CDATA section runs to the end of
+ * the file, is not read, and is reported to `warn`, naming which of the two it was.
  */
-export function parseMavenDependencies(pomXml: string): Dependency[] {
-  if (!pomXml) return [];
+export function parseMavenDependencies(
+  rawPomXml: string,
+  warn?: ManifestWarning,
+  inherited?: ReadonlyMap<string, string>,
+): Dependency[] {
+  if (!rawPomXml) return [];
+  const pomXml = stripXmlComments(rawPomXml, 'keep', warn);
   const out: Dependency[] = [];
+  const props = resolvePomProperties(new Map([...(inherited ?? []), ...pomProperties(pomXml)]));
   const depRe = /<dependency>([\s\S]*?)<\/dependency>/g;
   let m: RegExpExecArray | null;
   while ((m = depRe.exec(pomXml)) !== null) {
@@ -938,8 +1059,7 @@ export function parseMavenDependencies(pomXml: string): Dependency[] {
     const gid = block.match(/<groupId>\s*([^<\s]+)\s*<\/groupId>/)?.[1];
     const aid = block.match(/<artifactId>\s*([^<\s]+)\s*<\/artifactId>/)?.[1];
     if (!gid || !aid) continue;
-    let version = block.match(/<version>\s*([^<\s]+)\s*<\/version>/)?.[1] ?? 'unknown';
-    if (version.startsWith('${')) version = 'unknown';
+    const version = pomVersion(block, props);
     const mvnScope = block.match(/<scope>\s*([^<\s]+)\s*<\/scope>/)?.[1];
     const optional = /<optional>\s*true\s*<\/optional>/.test(block);
     const scope: DependencyScope =
@@ -949,33 +1069,123 @@ export function parseMavenDependencies(pomXml: string): Dependency[] {
   // cognium-dev#1077 — `maven-dependency-plugin` `<artifactItem>`s (`copy` / `unpack`)
   // put third-party jars into a module (e.g. an OSGi bundle's `lib/` on
   // `Bundle-ClassPath`). They ship with it, so they count as `required` declarations.
-  // A `${property}` version is resolved from this pom's own `<properties>`; one defined
-  // in a parent pom is not visible here and stays `unknown`.
-  const props = pomProperties(pomXml);
+  // Their `${property}` versions resolve as above.
   const itemRe = /<artifactItem>([\s\S]*?)<\/artifactItem>/g;
   while ((m = itemRe.exec(pomXml)) !== null) {
     const block = m[1];
     const gid = block.match(/<groupId>\s*([^<\s]+)\s*<\/groupId>/)?.[1];
     const aid = block.match(/<artifactId>\s*([^<\s]+)\s*<\/artifactId>/)?.[1];
     if (!gid || !aid) continue;
-    let version = block.match(/<version>\s*([^<\s]+)\s*<\/version>/)?.[1] ?? 'unknown';
-    const ref = /^\$\{([^}]+)\}$/.exec(version);
-    if (ref) version = props.get(ref[1]) ?? 'unknown';
-    else if (version.includes('${')) version = 'unknown';
-    out.push(dep('maven', `${gid}:${aid}`, version, 'required'));
+    out.push(dep('maven', `${gid}:${aid}`, pomVersion(block, props), 'required'));
   }
   return out;
 }
 
-/** A pom's own `<properties>` (name → literal value); values that reference another property are left out. */
+/**
+ * A `${…}` version this pom cannot resolve. The expression is kept and marked
+ * unresolved, so a caller can show it instead of a blank version. The purl
+ * stays unversioned (`purlVersion` rejects `$`). Never a guessed number.
+ */
+function unresolvedPropertyVersion(expression: string): string {
+  return `${expression} (unresolved)`;
+}
+
+/** A block's `<version>`: literal, a whole `${property}` found in `props`, else the unresolved expression. No `<version>` is `unknown`. */
+function pomVersion(block: string, props: Map<string, string>): string {
+  const version = block.match(/<version>\s*([^<\s]+)\s*<\/version>/)?.[1];
+  if (!version) return 'unknown';
+  const ref = /^\$\{([^}]+)\}$/.exec(version);
+  if (ref) {
+    const resolved = props.get(ref[1]);
+    return resolved !== undefined ? resolved : unresolvedPropertyVersion(version);
+  }
+  return version.includes('${') ? unresolvedPropertyVersion(version) : version;
+}
+
+/**
+ * A pom's own `<properties>` (name → value as written), comments removed; a
+ * value may refer to other properties, which `parseMavenDependencies` resolves.
+ * For a caller that reads the parent chain and passes it to
+ * `parseMavenDependencies` as `inherited`.
+ */
+export function mavenPomProperties(rawPomXml: string): Map<string, string> {
+  return rawPomXml ? pomProperties(stripXmlComments(rawPomXml, 'keep')) : new Map();
+}
+
+/**
+ * A pom's `<parent>`: its `artifactId` (to check a candidate file is that
+ * parent, as Maven does) and where it is on disk, relative to this pom's
+ * directory: `<relativePath>`, default `../pom.xml`; `null` for an empty
+ * `<relativePath/>`, which tells Maven not to look on disk. Null with no
+ * `<parent>`.
+ */
+export function mavenParentRef(rawPomXml: string): { artifactId: string; relativePath: string | null } | null {
+  if (!rawPomXml) return null;
+  const block = stripXmlComments(rawPomXml, 'keep').match(/<parent>([\s\S]*?)<\/parent>/)?.[1];
+  if (!block) return null;
+  const artifactId = block.match(/<artifactId>\s*([^<\s]+)\s*<\/artifactId>/)?.[1];
+  if (!artifactId) return null;
+  if (/<relativePath\s*\/>|<relativePath>\s*<\/relativePath>/.test(block)) return { artifactId, relativePath: null };
+  const rel = block.match(/<relativePath>([^<]*)<\/relativePath>/)?.[1]?.trim() || '../pom.xml';
+  return { artifactId, relativePath: rel };
+}
+
+/** A pom's own `artifactId`: the first one outside `<parent>`, `<dependencies>` and `<build>`. */
+export function mavenArtifactId(rawPomXml: string): string | null {
+  if (!rawPomXml) return null;
+  const top = stripXmlComments(rawPomXml, 'keep')
+    .replace(/<parent>[\s\S]*?<\/parent>/g, '')
+    .replace(/<(dependencyManagement|dependencies|build|profiles|reporting|pluginRepositories|repositories)>[\s\S]*?<\/\1>/g, '');
+  return top.match(/<artifactId>\s*([^<\s]+)\s*<\/artifactId>/)?.[1] ?? null;
+}
+
+/** A pom's own `<properties>` (name → value as written, possibly referring to other properties). */
 function pomProperties(pomXml: string): Map<string, string> {
   const out = new Map<string, string>();
   for (const block of pomXml.match(/<properties>[\s\S]*?<\/properties>/g) ?? []) {
     for (const p of block.matchAll(/<([A-Za-z_][\w.-]*)>\s*([^<]*?)\s*<\/\1>/g)) {
-      if (p[2] && !p[2].includes('${')) out.set(p[1], p[2]);
+      if (p[2]) out.set(p[1], p[2]);
     }
   }
   return out;
+}
+
+/** A resolved property value longer than this is left out, so values built from doubling references stay bounded. */
+const MAX_PROPERTY_VALUE = 256;
+
+/**
+ * Properties with every `${name}` in their values replaced by that property's
+ * resolved value. A value that refers, directly or through others, to a name
+ * not in `raw` (e.g. `${project.version}`) or to itself, or that resolves to
+ * more than `MAX_PROPERTY_VALUE` characters, is left out.
+ */
+function resolvePomProperties(raw: ReadonlyMap<string, string>): Map<string, string> {
+  // A name is set to null before its value is expanded, so a name met again on its own path reads as
+  // null: the cycle's result. Every stored value is at most MAX_PROPERTY_VALUE long, so one expansion
+  // is bounded by the raw value's length times that.
+  const done = new Map<string, string | null>();
+  const resolveName = (name: string): string | null => {
+    const known = done.get(name);
+    if (known !== undefined) return known;
+    const value = raw.get(name);
+    if (value === undefined) return null;
+    done.set(name, null);
+    let ok = true;
+    const out = value.replace(/\$\{([^}]*)\}/g, (_, ref: string) => {
+      const v = resolveName(ref);
+      if (v === null) ok = false;
+      return v ?? '';
+    });
+    const result = ok && out.length <= MAX_PROPERTY_VALUE && !out.includes('${') ? out : null;
+    done.set(name, result);
+    return result;
+  };
+  const props = new Map<string, string>();
+  for (const name of raw.keys()) {
+    const v = resolveName(name);
+    if (v !== null) props.set(name, v);
+  }
+  return props;
 }
 
 /**
@@ -983,11 +1193,13 @@ function pomProperties(pomXml: string): Map<string, string> {
  * (`*.target`): `<location type="Maven">` with either the flat `groupId` / `artifactId`
  * / `version` form or a `<dependencies><dependency>` list. Tycho resolves the bundles of
  * an Eclipse-based build from these, so on such a project they, not pom `<dependency>`
- * rows, carry the third-party versions. Comments are ignored; `required` scope.
+ * rows, carry the third-party versions. Comments and CDATA sections are ignored (an
+ * unterminated one runs to the end of the file and is reported to `warn`); `required`
+ * scope.
  */
-export function parseTychoTargetDependencies(targetXml: string): Dependency[] {
+export function parseTychoTargetDependencies(targetXml: string, warn?: ManifestWarning): Dependency[] {
   if (!targetXml) return [];
-  const text = targetXml.replace(/<!--[\s\S]*?-->/g, '').replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '');
+  const text = stripXmlComments(targetXml, 'drop', warn);
   const out: Dependency[] = [];
   const coord = (block: string): void => {
     const gid = block.match(/<groupId>\s*([^<\s]+)\s*<\/groupId>/)?.[1];
@@ -997,9 +1209,12 @@ export function parseTychoTargetDependencies(targetXml: string): Dependency[] {
     if (version.includes('${')) version = 'unknown';
     out.push(dep('maven', `${gid}:${aid}`, version, 'required'));
   };
-  const locRe = /<location\b([^>]*)>([\s\S]*?)<\/location>/g;
+  // A self-closing `<location … />` (e.g. `type="Target"` or `type="Directory"`) has no
+  // body; it must not open a block that runs on into the next location's content.
+  const locRe = /<location\b([^>]*?)(?:\/>|>([\s\S]*?)<\/location>)/g;
   let m: RegExpExecArray | null;
   while ((m = locRe.exec(text)) !== null) {
+    if (m[2] === undefined) continue;
     if (!/\btype\s*=\s*["']Maven["']/i.test(m[1])) continue;
     const body = m[2];
     const deps = body.match(/<dependency>[\s\S]*?<\/dependency>/g);
@@ -1359,7 +1574,7 @@ export function collectDependencies(ctx: DependencyContext | undefined): Depende
   if (ctx.js?.pnpmLock) all.push(...parsePnpmLockDependencies(ctx.js.pnpmLock));
   else if (ctx.js?.packageLock) all.push(...parseNpmLockDependencies(ctx.js.packageLock));
   else if (ctx.js?.yarnLock) all.push(...parseYarnLockDependencies(ctx.js.yarnLock, ctx.js.packageJson));
-  else if (ctx.js?.packageJson) all.push(...parseNpmDependencies(ctx.js.packageJson));
+  else if (ctx.js?.packageJson) all.push(...parseNpmDependencies(ctx.js.packageJson, ctx.js.pnpmWorkspace));
   if (ctx.python?.requirementsTxt) all.push(...parsePypiDependencies(ctx.python.requirementsTxt));
   if (ctx.python?.pyprojectToml) all.push(...parsePyprojectDependencies(ctx.python.pyprojectToml));
   // Resolved Java dependency sets (exact + transitive) supersede the declared

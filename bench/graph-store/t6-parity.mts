@@ -14,7 +14,7 @@
  * Needs the built packages: `npm run build`.
  */
 import { writeFileSync } from 'node:fs';
-import { buildGraph } from '../../packages/cli/src/graph-facts.ts';
+import { buildGraph } from './graph-facts/graph-facts.ts';
 // One circle-ir instance for the CLI's graph builder and for the walks: the built package (`npm run build -w packages/circle-ir` first).
 import { blastRadius, impactedTests, initAnalyzer, reach, ReachGraph, T6Graph, t6RowsFromArrow } from 'circle-ir';
 import type { Facts2Arrow, ReachInput } from 'circle-ir';

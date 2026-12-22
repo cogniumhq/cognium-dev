@@ -1,0 +1,21 @@
+name: Review gate trigger
+
+# Relay only. A submitted, edited or dismissed review must re-evaluate the
+# review gate, but pull_request_review runs the workflow file from the PR's
+# merge ref, so the PR could change it, and fork PRs get a read-only token.
+# So this workflow does nothing itself: Review gate (review-gate.yml) listens
+# for it finishing via workflow_run and re-runs from the default branch with
+# its own permissions. Nothing is checked out here and the token has no scopes.
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "review event on the PR head; Review gate re-evaluates via workflow_run"

@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Records</title>
+</head>
+<body>
+  <p id="first"></p>
+  <div id="tiles"></div>
+  <ul id="rows"></ul>
+  <div id="chips"></div>
+  <script>
+    function escapeHtml(t) {
+      if (!t) return '';
+      const d = document.createElement('div');
+      d.textContent = t;
+      return d.innerHTML;
+    }
+
+    function escapeAttr(s) {
+      return String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+    }
+
+    function tile(r) {
+      return `<div class="tile" data-origin="${escapeHtml(r.origin)}">
+        <img src="${escapeHtml(r.picture || '/static/blank.svg')}" alt="${escapeHtml(r.label)}">
+        <h5>${escapeHtml(r.label)}</h5>
+      </div>`;
+    }
+
+    function row(r) {
+      return `<li>
+        <img class="thumb"
+             src="${escapeHtml(r.picture || '/static/blank.svg')}"
+             title="${escapeHtml(r.label)}">
+        <span>${escapeHtml(r.label)}</span>
+      </li>`;
+    }
+
+    function chip(r) {
+      return `<span class="chip" title="${escapeAttr(r.label)}">${escapeAttr(r.label)}</span>`;
+    }
+
+    const tiles = document.getElementById('tiles');
+    const rows = document.getElementById('rows');
+    fetch('/api/records')
+      .then(res => res.json())
+      .then(records => {
+        document.getElementById('first').textContent = records.length ? records[0].label : '';
+        tiles.innerHTML = records.map(r => tile(r)).join('');
+        rows.innerHTML = records.map(r => row(r)).join('');
+        document.getElementById('chips').innerHTML = records.map(r => chip(r)).join('');
+      });
+  </script>
+</body>
+</html>

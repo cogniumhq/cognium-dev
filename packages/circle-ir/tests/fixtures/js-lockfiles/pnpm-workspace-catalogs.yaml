@@ -1,0 +1,14 @@
+packages:
+  - 'packages/*'
+
+catalog:
+  react: ^18.2.0
+  lodash: 4.17.21
+
+catalogs:
+  default:
+    lodash: 4.17.20
+    zod: ~3.23.0
+  react17:
+    react: ^17.0.2
+    react-dom: ^17.0.2

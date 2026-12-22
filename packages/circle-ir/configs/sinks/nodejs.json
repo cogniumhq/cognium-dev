@@ -230,6 +230,96 @@
       "note": "Create write stream to file"
     },
     {
+      "method": "readFile",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "critical",
+      "arg_positions": [0],
+      "note": "Promise-based file read (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "writeFile",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "critical",
+      "arg_positions": [0],
+      "note": "Promise-based file write (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "appendFile",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "critical",
+      "arg_positions": [0],
+      "note": "Promise-based file append (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "open",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "critical",
+      "arg_positions": [0],
+      "note": "Promise-based file open (FileHandle) (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "readdir",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "high",
+      "arg_positions": [0],
+      "note": "Promise-based directory listing (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "unlink",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "critical",
+      "arg_positions": [0],
+      "note": "Promise-based file deletion (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "rm",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "critical",
+      "arg_positions": [0],
+      "note": "Promise-based file / directory removal (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "mkdir",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "high",
+      "arg_positions": [0],
+      "note": "Promise-based directory creation (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "copyFile",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "critical",
+      "arg_positions": [0, 1],
+      "note": "Promise-based copy - source and destination paths (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
+      "method": "rename",
+      "class": "fs/promises",
+      "type": "path_traversal",
+      "cwe": "CWE-22",
+      "severity": "critical",
+      "arg_positions": [0, 1],
+      "note": "Promise-based rename - old and new paths (fs/promises, node:fs/promises, fs.promises)"
+    },
+    {
       "method": "send",
       "class": "Response",
       "type": "xss",

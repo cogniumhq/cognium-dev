@@ -17,10 +17,10 @@ schedule.
 ## Provenance
 
 Two specs merged 2026-09-10: this repo's running skill (SAST boundary, benchmark differential,
-cross-repo cognium-ai triage, auto-merge) and `techspec/skills/cognium-dev-autofix.md`
+cross-repo cognium-ai triage, auto-merge) and the team autofix spec
 (2026-09-10 — `agent-*` labels, pending-PR cap, concurrency lock, batch of 3,
 `agent/fix-N` branches, rebase-conflict abort, explicit boundary exclusions, Buzz notify).
-`techspec` is read-only from here per `CLAUDE.md`; nothing was written back to it. The one
+That spec lives outside this repository and nothing was written back to it. The one
 divergence it had, auto-merge, was removed on 2026-11-10 (security review): the skill now stops
 at the labelled PR, as that spec intended, and only trusted authors' text drives it (§T).
 
@@ -88,10 +88,10 @@ admitted only because of a label.
    workspace accumulates remote-tracking refs for branches that no longer exist. If the pull is
    **not** a fast-forward, do not merge or reset — exit and report, that needs a human.
    Housekeeping, safe to skip if empty:
-   `git branch --merged main | grep -E '^\s+(agent/fix-|autofix/)' | xargs -r git branch -d`
+   `git branch --merged main | grep -E '^\s+(engine/autofix-|agent/fix-|autofix/)' | xargs -r git branch -d`
 4. `gh auth status` must be logged in.
 5. Ensure the lane + run-state labels exist (idempotent). The `agent-*` set comes from
-   the techspec spec (`techspec/skills/cognium-dev-autofix.md`, 2026-09-10) and is
+   the team autofix spec (2026-09-10) and is
    **home-repo only** — never apply an `agent-*` label to cognium-ai.
    ```
    R=cogniumhq/cognium-dev
@@ -128,11 +128,11 @@ and blocks new work (seen on #652 and #654). Clear review debt first. This step 
 batch: when it finishes, continue with §0b and discovery as normal.
 
 1. List candidates — PRs labelled `agent-pr` **and** open PRs whose head branch starts with
-   `agent/fix-` — with review state and unresolved threads:
+   `engine/autofix-`, `agent/fix-` or `autofix/` — with review state and unresolved threads:
    ```
    R=cogniumhq/cognium-dev
    gh pr list --repo $R --state open --json number,headRefName,labels,reviewDecision,updatedAt \
-     --jq '.[] | select((.labels|map(.name)|index("agent-pr")) or (.headRefName|startswith("agent/fix-")))'
+     --jq '.[] | select((.labels|map(.name)|index("agent-pr")) or (.headRefName|startswith("engine/autofix-")) or (.headRefName|startswith("agent/fix-")) or (.headRefName|startswith("autofix/")))'
    gh api graphql -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){
      pullRequest(number:$n){reviewThreads(first:100){nodes{id isResolved
      comments(first:20){nodes{databaseId author{login} authorAssociation body path line}}}}}}}' \
@@ -163,7 +163,7 @@ batch: when it finishes, continue with §0b and discovery as normal.
 
 ## 0b. Guardrails — check these before discovering anything
 
-From the techspec spec. Each is a hard exit, not a warning; report the reason and stop.
+From the team autofix spec. Each is a hard exit, not a warning; report the reason and stop.
 
 - **Pending-PR cap.** Count open PRs labeled `agent-pr`. If **>= 5**, exit:
   "Skipped: 5+ agent PRs pending merge." A person merges each PR (§8), so the cap is what
@@ -368,7 +368,7 @@ describes accepted/expected behaviour as out of boundary. Either fix the docs (s
 engine change; the full suite must stay green) or add an entry to `docs/KNOWN_ISSUES.md`
 (the shape, why it is expected, the issue number) and close the ticket via the PR.
 
-**Hard out-of-boundary, from the techspec spec — any one of these disqualifies regardless of
+**Hard out-of-boundary, from the team autofix spec — any one of these disqualifies regardless of
 how small the diff looks.** Label `agent-declined` + `autofix-skip`, comment one sentence, move on:
 - A schema change or data migration.
 - Auth, security-control, or payment code (as *product* code — analysing such code is our job;
@@ -440,7 +440,7 @@ blocker (a missing fixture, an absent corpus, a pending decision), never a gener
 ## 3. Select a batch
 
 From the eligible set, take **up to 5**, oldest first, then smallest and clearest. Fewer is
-fine. (Was 5; the techspec spec sets 3 and a smaller batch keeps the benchmark differential in
+fine. (Was 5; the team autofix spec sets 3 and a smaller batch keeps the benchmark differential in
 §7 attributable — with five fixes in one branch a single corpus delta cannot be pinned to a
 commit.) If none are eligible, go straight to §9 and report "no eligible issues".
 
@@ -455,10 +455,12 @@ intended failure direction (stop rather than double-fix), self-healing rather th
 ## 4. Branch
 
 Name the branch after the issues it fixes, not the clock — a reviewer can then tell what a
-branch is for without opening it (techspec spec):
+branch is for without opening it (team autofix spec). Agent branches use
+`engine/autofix-<issues>` (the issue numbers, joined by `-`):
 ```
-git checkout -b agent/fix-12-15-18     # the issue numbers, joined by -
+git checkout -b engine/autofix-12-15-18
 ```
+Pull requests opened earlier on `agent/fix-…` or `autofix/…` keep their branches.
 
 ## 5. Baseline the tests (regression guard)
 
@@ -566,7 +568,7 @@ and move on.
   the issue with reason "benchmark gate: <summary line>", and continue. Signature = one
   `sink_type@source_line->sink_line` per `ir.taint.flows` entry, so this measures exactly
   what the CLI reports; it is a delta tool, not the official TPR/FPR number.
-- **Rebase onto latest main before judging anything** (techspec spec — never verify a stale
+- **Rebase onto latest main before judging anything** (team autofix spec — never verify a stale
   tree): `git fetch origin && git rebase origin/main`. **On conflict: abort, do not resolve.**
   ```
   git rebase --abort
@@ -585,7 +587,7 @@ Only if §7 passed and at least one fix survived:
 
 1. `git push -u origin <branch>`.
 2. Open the PR (base `main`), labelled `agent-pr` so the §0b cap can see it. Title and body
-   shape from the techspec spec:
+   shape from the team autofix spec:
    ```
    gh pr create --repo cogniumhq/cognium-dev --base main --head <branch> --label agent-pr \
      --title "agent: fix #a, #b, #c" \

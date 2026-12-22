@@ -48,6 +48,96 @@ const SENSITIVE_METHODS: ReadonlySet<string> = new Set([
   'setAdmin', 'elevatePrivilege',
 ]);
 
+const GUARD_DOM_LANGUAGES: ReadonlySet<string> = new Set(['java', 'typescript', 'javascript']);
+
+/** Receivers whose zero-arg delete/remove are resource/API cleanup, not data-layer auth risks. */
+const NON_PERSISTENCE_RECEIVER_TYPES: ReadonlySet<string> = new Set([
+  'Set', 'Map', 'WeakMap', 'WeakSet', 'Array',
+  'TreeCursor', 'Cursor',
+]);
+
+/** Longer tokens first so `repository` wins over `repo` when scanning names. */
+const PERSISTENCE_RECEIVER_KEYWORDS = [
+  'repository', 'database', 'service', 'session', 'manager', 'client',
+  'entity', 'store', 'repo', 'dao',
+] as const;
+
+function isIdentifierChar(code: number): boolean {
+  return (code >= 48 && code <= 57)
+    || (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || code === 95;
+}
+
+function looksLikePersistenceReceiver(receiver: string): boolean {
+  const lower = receiver.toLowerCase();
+  for (const kw of PERSISTENCE_RECEIVER_KEYWORDS) {
+    let from = 0;
+    while (from <= lower.length - kw.length) {
+      const idx = lower.indexOf(kw, from);
+      if (idx === -1) break;
+      const leftOk = idx === 0 || !isIdentifierChar(lower.charCodeAt(idx - 1));
+      const rightIdx = idx + kw.length;
+      const rightOk = rightIdx === lower.length || !isIdentifierChar(lower.charCodeAt(rightIdx));
+      if (leftOk && rightOk) return true;
+      from = idx + 1;
+    }
+  }
+  return false;
+}
+
+function stripTypeGenerics(type: string): string {
+  const lt = type.indexOf('<');
+  if (lt === -1) return type;
+  let depth = 0;
+  for (let i = lt; i < type.length; i++) {
+    const ch = type[i]!;
+    if (ch === '<') depth++;
+    else if (ch === '>') {
+      depth--;
+      if (depth === 0) return (type.slice(0, lt) + type.slice(i + 1)).trim();
+    }
+  }
+  return type.slice(0, lt).trim();
+}
+
+function receiverBaseType(receiverType: string | null | undefined): string | null {
+  if (!receiverType) return null;
+  let t = receiverType.trim();
+  if (t.endsWith('[]')) return 'Array';
+  t = stripTypeGenerics(t);
+  const segment = t.split('.').pop() ?? t;
+  return segment || null;
+}
+
+function isZeroArgDeleteOrRemove(call: { method_name: string; arguments?: readonly unknown[] }): boolean {
+  if (call.method_name !== 'delete' && call.method_name !== 'remove') return false;
+  return (call.arguments?.length ?? 0) === 0;
+}
+
+/** Whether a call site should count as a sensitive operation for dominator guard checks. */
+export function isSensitiveOperationCall(call: {
+  method_name: string;
+  receiver?: string | null;
+  receiver_type?: string | null;
+  arguments?: readonly unknown[];
+}, language: string): boolean {
+  if (!SENSITIVE_METHODS.has(call.method_name)) return false;
+
+  if (!isZeroArgDeleteOrRemove(call)) return true;
+
+  const base = receiverBaseType(call.receiver_type ?? null);
+  if (base !== null && NON_PERSISTENCE_RECEIVER_TYPES.has(base)) return false;
+
+  if (language === 'typescript' || language === 'javascript') {
+    if (call.receiver && looksLikePersistenceReceiver(call.receiver)) return true;
+    return false;
+  }
+
+  if (call.receiver && looksLikePersistenceReceiver(call.receiver)) return true;
+  return true;
+}
+
 export interface MissingGuardDomResult {
   findings: number;
 }
@@ -59,7 +149,7 @@ export class MissingGuardDomPass implements AnalysisPass<MissingGuardDomResult> 
   run(ctx: PassContext): MissingGuardDomResult {
     const { graph, language } = ctx;
 
-    if (language !== 'java') return { findings: 0 };
+    if (!GUARD_DOM_LANGUAGES.has(language)) return { findings: 0 };
 
     const { cfg, calls } = graph.ir;
     if (cfg.blocks.length === 0 || cfg.edges.length === 0) return { findings: 0 };
@@ -75,7 +165,7 @@ export class MissingGuardDomPass implements AnalysisPass<MissingGuardDomResult> 
       if (AUTH_METHODS.has(call.method_name)) {
         authCallLines.push(call.location.line);
       }
-      if (SENSITIVE_METHODS.has(call.method_name)) {
+      if (isSensitiveOperationCall(call, language)) {
         sensitiveOps.push({ line: call.location.line, method: call.method_name });
       }
     }

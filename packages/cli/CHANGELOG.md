@@ -5,12 +5,316 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.28.0] - 2026-12-20
+
+### Changes
+
+- Lockstep release with circle-ir 4.28.0; the forwarder is unchanged.
+
+## [4.27.0] - 2026-12-11
+
+### Changes
+
+- Lockstep release with circle-ir 4.27.0; the forwarder is unchanged apart from the `cognium` dependency moving from `^5.0.0` to `^5.1.1` (#1551).
+
+## [4.26.3] - 2026-12-07
+
+### Changes
+
+- Lockstep release with circle-ir 4.26.3; the forwarder is unchanged apart from `forward.mjs` being committed as executable (#1537), a comment edit and the first release through the tag-based workflow with npm provenance (#1548).
+- chore: remove the committed CLI binary and internal references (#1554, #1555).
+
+## [4.26.2] - 2026-12-01
+
+### Changes
+
+- (no commits since last release)
+
+## [4.26.1] - 2026-12-01
+
+### Removed
+
+- **The old CLI source.** `packages/cli/src`, its build script, its tests and its standalone-binary build are gone: the CLI is `cognium`, built in cogniumhq/cognium-mcp. The package still ships `forward.mjs`, the Action, the README and the licence, unchanged.
+
+### Pull requests
+
+- #1515: The old cognium-dev CLI source is removed.
+- #1520, #1510, #1458, #1445, #1514, #1511: circle-ir fixes, released in circle-ir 4.26.1.
+- #1519, #1518, #1517, #1516, #1512: dependency bumps, docs and repository housekeeping.
+
+## [4.26.0] - 2026-11-29
+
+### Changes
+
+- feat(cli): cognium-dev forwards to cognium 5 (DO NOT MERGE before cognium 5.0.0 is published) (#1492)
+
+## [Unreleased]
+
+### Changed
+
+- **cognium-dev is now cognium (forwarding release).** This last `cognium-dev` release depends on `cognium@^5`, runs it with the same arguments (`list-passes` becomes `passes`), prints one stderr line naming `npm i -g cognium` (`COGNIUM_DEV_NO_NOTICE=1` silences it) and exits with its exit code. The package ships only `forward.mjs`, the Action, the README and the licence; the programmatic API is gone (use `circle-ir`). The Action (`packages/cli/action.yml`) keeps its path and inputs and installs and runs `cognium`; its `version` input is now the `cognium` version. After this release every `cognium-dev` version is deprecated, and the CLI source in `packages/cli/src` is removed one release later.
+
+## [4.25.0] - 2026-11-28
+
+### Added
+
+- **`scan`: a JSX `href` finding in a project on React 19 or later is reported at `low`.** When circle-ir tags a flow `react-19:javascript-url-blocked` (the project's manifest puts `react-dom` or `react` at 19 or later, which blocks `javascript:` URLs in `href`), the finding's severity is `low` (SARIF `warning`) and its message ends with "— React 19 and later block `javascript:` URLs in `href`".
+- **`scan`: taint findings list the assignments that carry the value.** A taint finding whose flow records them (circle-ir `TaintFlowInfo.steps`) has JSON `steps: [{ file, line, note }]`: the assignments between the source and the sink, and for a finding mirrored from a cross-file path the call that hands the value to the sink's file. SARIF `codeFlows` list them between source and sink, and a cross-file path's code flow names each carrying assignment by its note (`` `data` holds the tainted value ``).
+- **`scan` reports `idor` findings (CWE-639, medium).** circle-ir's new `idor` sink type (a Flask route that deletes or changes a record loaded by its path id with no ownership check) is reported with CWE-639 and medium severity, with its source in JSON and SARIF `codeFlows`.
+- **`scan`: pass findings that follow the value themselves carry its trace.** A finding whose pass records where the untrusted value is read and what it passes through (circle-ir `SastFinding.source` / `steps`, set by `prototype-pollution` and `redos-regex-literal`) has JSON `source: { file, line }` and `steps: [{ file, line, note }]`, and its SARIF result has `codeFlows` running source → steps → finding, like a taint finding.
+- **`scan` reads Vue single-file components (`.vue`).** A folder of `.vue` files no longer reports "No supported files found"; `--language vue` selects them. circle-ir analyses their `<script>` / `<script setup>` blocks and reports a raw-HTML template binding (`v-html`, `:innerHTML`) fed by the script's input as XSS at the binding's line.
+- **`scan`: the report names skipped files and carries each taint finding's trace.** Files the walk finds but no analyser handles are counted by extension (`.properties` / `.plist` resources, dot-files and files left out by `--language`, include/exclude or `--exclude-tests` are not counted): JSON `summary.unsupportedFiles` and `summary.unsupportedFilesByExtension` (`{ ".vue": 1 }`), a SARIF `note` notification with reason `unsupported-files` and the counts in its `properties`, and a stderr line when nothing was analysed (and in `--verbose` text summaries). A scan with no supported files still writes its JSON or SARIF report (and any `-o` file), now with those counts. A finding built from a taint flow carries `source: { file, line }` in JSON (the message is unchanged); `file` is the source's own file for a cross-file path mirrored onto its sink file. In SARIF every taint result, per file and cross-file, has `codeFlows[0].threadFlows[0].locations` ordered source → hops → sink, each with its artifact, `region.startLine` and a short message. Template-engine findings are reported as `template_injection` with CWE-1336 and critical severity.
+- **`scan`: a Java path-traversal finding from the tool's own arguments says so.** When circle-ir tags a flow `tool-arguments:local-input` (`main`'s `String[]`, a commons-cli option, a Mojo `@Parameter`), its message ends with "— input from the tool's own arguments (lower risk for a local tool)" in text, JSON and SARIF, and it carries the tag. Severity is unchanged. A cross-file path from such a source shows the same note in text and SARIF, and the tag in JSON and SARIF `properties.tags`. Where flows from other sources reach the same sink, the finding keeps the plain message.
+- **`scan --include-speculative` reports the speculative rules.** The new flag sets circle-ir `includeSpeculative`, so pass findings marked `confidence: 'medium'` / `'low'` and flows tagged `speculative` are reported; without it they are not. The `idor` findings above are speculative and need the flag. A directory scan also passes circle-ir the models the project gives an owner (`pythonProjectOwnedModels`), which the IDOR rule requires.
+
+### Pull requests
+
+Every pull request merged since `circle-ir-v4.24.0`, newest first.
+
+**CLI**
+
+- #1504: Directory scans give circle-ir each JS/TS module's ORM evidence, so a mass-assignment finding needs a model or repository. Lands #1499, #1500 and #1503.
+- #1501: A JSX `href` finding in a project on React 19 or later is reported at `low`.
+- #1498: `scan --include-speculative` sets circle-ir `includeSpeculative`.
+- #1496: Taint findings list the assignments that carry the value.
+- #1494: `scan` reports `idor` findings (CWE-639, medium).
+- #1490: `scan` reports `improper_type_validation` findings (CWE-1287, low).
+- #1482: Package description, keywords and README carry the current public copy.
+- #1478: Pass findings that follow the value carry its trace.
+- #1475: `scan` reads Vue single-file components (`.vue`).
+- #1474: Reports name skipped files; SARIF carries code flows.
+- #1469: A Java path-traversal finding from the tool's own arguments says so.
+
+**circle-ir 4.25.0 (changes what `scan` reports)**
+
+- #1505: flask-apispec and `**kwargs` webargs sources; `fs/promises` path sinks; logging only a value's shape is not log injection.
+- #1502: Template names and files are not template injection; Express `sendFile` options in a variable; the NestJS decorator scan; a Node CLI's own arguments are tagged.
+- #1495: Mass assignment survives field edits on the body; stored XSS through imported database accessors and multi-line templates.
+- #1488: JS/TS controller modules and module-level service instances are followed across files.
+- #1477: JS/TS taint follows module helpers; h3 inputs; NestJS handler returns.
+- #1476: FastAPI and webargs inputs are taint sources; sqlx query sinks.
+- #1473: Taint follows calls through constructor-injected services.
+- #1444: Java: JNDI LDAP sinks are scoped to Java only (#1433).
+- #1472: Java: Maven tag names are matched exactly, and only a no-argument `execute()` is a goal.
+- #1470: Java: Maven packaging is read per module, and plugin goals are entry points.
+
+**Elsewhere in the repository (tests, CI, tooling, docs; nothing shipped)**
+
+- #1491: circle-ir exports its pass registry as code; `scan` output is unchanged.
+- #1484: Docs: the research-mode note points at the current proof page.
+
+## [4.24.0] - 2026-11-26
+
+### Added
+
+- **Text output: a quality finding leads with its rule title.** A non-security finding's line reads `Dead code [dead-code] (Low) …` instead of `dead-code (Low) …`; the rule id stays beside the title. Security findings, JSON and SARIF ids are unchanged; JSON `rule_title` and SARIF `shortDescription.text` pick up the new titles.
+- **`scan -f json`: every finding names its rule.** Each entry in `results[].vulnerabilities` gains `rule_id` (the same value as that finding's SARIF `ruleId`: the sink type for a taint flow, circle-ir's `rule_id` for a pass finding, e.g. `variable-shadowing`) and `rule_title` (a short title, e.g. `Variable shadowing`). Each `cross_file_taint_paths` entry gains `rule_id` `cross-file-<sink>` and its `rule_title`. Existing fields and ids are unchanged. In SARIF, a rule's `shortDescription.text` is now that title (it repeated the rule id before); `ruleId`, `id` and `name` are unchanged.
+- **`scan`: `*.plist` property lists are scanned for hardcoded credentials (#1311, React Native / Expo).** A directory scan now collects `*.plist` files with the same skip rules as `*.properties` (dot-directories, skipped directories, `--exclude-tests`, config `exclude`, 1 MB cap) and reports circle-ir's `hardcoded-credential` findings in them, for example an API key in `ios/<App>/Info.plist`. Firebase's public client identifiers in `GoogleService-Info.plist` are reported as `low`, not `critical`; another key on the same line keeps its severity. `--disable-pass scan-secrets` turns it off. A single `.plist` given as the scan path is not scanned.
+
+### Changed (breaking)
+
+- **Usage and configuration errors exit `2` instead of `1`, in every command.** This covers a bad `-f`/`--format`, `--severity`, `--threads` or `--language` value, a missing path argument, an unknown command, a malformed `cognium.config.json` or an invalid `severity` in it, `deadcode`/`reach`/`entries`/`depcalls` option errors, `sbom` option errors and `sbom` finding no manifests. Old: exit `1`, the same code as "security findings present". New: exit `2`, with a one-line `Error: …` on stderr. Exit `1` now means only that `scan` found security findings, or that the `recheck` no-new-high rule failed. Analysis results keep their exit codes (0, 1 for findings; a partial run exits by its findings). `--help` has an EXIT CODES section. A script that treated `1` as "findings" no longer sees a typo as findings; a script that expected `1` on a bad option must expect `2`. Refs #1306
+- **Unknown options are refused with exit `2`.** Each command accepts the options it reads (plus `--help`, `--version` and `--log-level`); anything else stops with `Error: unknown option '--x' for 'scan'` before any work is done. Old: the option was ignored and the command ran (exit `0` or `1` by its result), so `--severty high` ran a full scan at the default severity. New: exit `2`. Every option `--help` documents is still accepted. Refs #1306
+
+### Fixed
+
+- **`scan`: a Java helper's print to a response-backed `PrintStream` is reported as xss with any `--threads` (circle-ir fix).** A directory scan passes circle-ir's project-wide `javaOpensResponseStream` to its per-file workers, so a servlet that wraps `resp.getOutputStream()` in a `PrintStream` and hands it to a helper in another file keeps the helper's `xss` finding and its cross-file path. Old: the worker pool (the default, 4 threads) judged each file alone and dropped them.
+- **`scan`: a file in a directory scan that cannot be read is reported as not analysed instead of ending the scan.** Old: one unreadable file (no read permission, or removed after the file walk) stopped the whole scan with `Analysis failed EACCES …`, exit `2` and no JSON or SARIF report. New: the other files are analysed; the file is an `[ERROR]` in text output, a `results[].error` in JSON (`could not read the file (EACCES); file skipped`) and a SARIF `error` notification with `reason: analysis-error` at its location, so `executionSuccessful` is false. The run exits by its findings. Refs #1306
+- **SARIF: every file a project scan was asked to cover but has no result for is named in `invocations[0].toolExecutionNotifications`, at its own location.** Files past the project size ceiling were never read and appeared only in a run-level count ("analysed 7 of 18 files"), so each unread file read as clean; each is now a `warning` with `reason: project-size-ceiling` that names `--max-project-source-chars`. A file read but left out of `analyzeProject`'s results is an `error` with `reason: analysis-error` ("the analyser returned no result for it"). Either makes `executionSuccessful` false, as timed-out and failed files already did. Refs #1306
+- **`sbom`: a `<!--` inside a `<![CDATA[ … ]]>` section of a `pom.xml` or Tycho `*.target` no longer hides the dependencies after it (circle-ir fix).** An unterminated comment or CDATA section is read as running to the end of the file and is reported on stderr as `Warning: <manifest>: unterminated XML comment at line N …`.
+- **A valueless or missing `-p`/`--profile` is a usage error (exit `2`), in `scan`, `sbom` and `metrics`.** Old: `--profile` with no value, or naming a file that does not exist, was ignored and the command ran without that config. New: `Error: --profile requires a config file path` or `Error: --profile: config file not found: <file>`. The `sbom` usage line and `--help` now list `-p, --profile <file>`.
+- **`scan`: `.mts` and `.cts` files are scanned as TypeScript (#1390).** The CLI's extension map skipped them, unlike circle-ir's `detectLanguage`, so a directory scan left them out.
+- **`scan`: the Bash `predictable-temp-file` rule reports CWE-379 instead of CWE-377 (#1391, circle-ir fix).** It maps to CWE-379 (Creation of Temporary File in Directory with Incorrect Permissions), since 377 is deprecated in CWE 5.0. A `--exclude-cwe CWE-377` no longer hides it; use `CWE-379`.
+- **`scan`: file names in text output and in `Not scanned` warnings are written with control characters escaped (`\x1b`, `\x0a`, bidirectional overrides as `\u{202e}`), so a file named with an escape sequence or a newline cannot recolour the terminal or forge an output line.** The same holds for the scan and metrics progress lines, `metrics` text output, the `--file-timeout-ms` stop message, the `graph-facts` text reports (dead code, removal reach, entry points, dependency calls and their `partial:` list), the warning for an oversized registering file and the project-profile folder names; direction marks and the Unicode line and paragraph separators are escaped too. JSON and SARIF output are unchanged. Refs #1305
+- **`entries` and `reach` text reports: HTTP route methods and paths are escaped the same way.** They come from string literals in the scanned source, so a route such as `"/a\u001b]0;x\u0007"` is printed as `/a\x1b]0;x\x07` instead of reaching the terminal raw. JSON and SARIF output are unchanged.
+- **`scan` text output: each finding's message and the reason after `[ERROR] <file>:` are escaped the same way.** A message can quote a file name or scanned text, and an error reason can quote the path that could not be read (`ENOENT: … open '<path>'`), so neither can now write a control character to the terminal or start a forged line. JSON and SARIF output are unchanged. Refs #1305
+- **`sbom`: reads the `exclude` patterns of `cognium.config.json` (or `-p`/`--profile <file>`), so a manifest under an excluded path adds no components (#1388).** `include` is not applied: it lists source files such as `src/**/*.ts`, not manifests. A malformed config now makes `sbom` exit `2`, as it does for `scan`.
+- **`scan`: env in `spawn` options is no longer command injection, and argv with no shell reports at medium.** A flow tagged `argv-no-shell:argument-injection` is reported at medium, like a library-API-surface flow.
+- **`scan`: the entry-path gate no longer drops findings in an Express handler that a router registers as a default import under another name, through an `index.ts` re-export, as `handlers.run`, or inside an array of handlers (Refs #1323, follow-up to #1331; circle-ir fix).**
+- **`scan`: a directory scan runs the per-file phase on `--threads` worker threads (#1324).** `--threads` (default 4, capped at the number of CPUs and the number of files) now applies to directory scans. Each file is analysed on a worker, and the results are merged in the original file order before the cross-file phase, so the output is the same as with `--threads 1`, which keeps the in-process path. A timed-out file is reported as before. A file whose analysis throws is reported as not analysed and siblings still run (cognium-dev#1351). If a worker cannot start or exits, its files are analysed on the main thread.
+- **`scan`: files that were not fully analysed, budget cuts and entry-path gate drops are reported, not silent (#1306, part 1).** SARIF now always has `runs[0].invocations[0]`. `executionSuccessful` is false when a file was not analysed (an analysis error or `--file-timeout-ms`) or when the cross-file budget or the project size ceiling cut the run. Each case is a `toolExecutionNotifications` entry with a level, the file location (plus the first error line for a parse error) and `properties.reason` (`analysis-error`, `file-timeout`, `parse-error`, `cross-file-budget`, `project-size-ceiling`). A parse error is a `warning` and the run stays successful. Before this change a scan where every file timed out wrote no `invocations` and 0 results, so it looked clean. JSON adds `results[].parse_errors`, `summary.filesWithParseErrors` and `summary.executionSuccessful`. Text output marks partly parsed files `[PARTIAL]`, and the stderr status line counts files not analysed and files with syntax errors in every format. The cross-file budget warning names `--cross-file-budget-ms`. S4 skipped-path notifications are unchanged.
+- **`scan`: findings that the `require-entry-path` gate drops are counted.** They appear as a text line, as `summary.entryPathDropped` and as a SARIF `note` (`entry-path-gate`), each naming `--disable-pass require-entry-path`. They do not affect `executionSuccessful`, and they are not reported when `--category` leaves out security.
+- **`scan`: a scan with no supported files writes a valid, empty report.** JSON and SARIF are written to stdout or `-o`, and text is written with `-o`. The SARIF has no results, `executionSuccessful: true` and a `no-files` warning. Exit 0. The bundled Action's SARIF upload no longer finds a missing file.
+- **`scan`: results follow circle-ir 4.24.0.** Most changes remove false positives (supertest `request(app)` ssrf, `escapeIdentifier` and anchored allowlist guards in JS/TS, Python `re.fullmatch` guards, Java `Set.contains` guards on deserialization, the wiki `render` xss row outside Java, bare-parameter proximity pairs in JS/TS, `orphan-module` on `.mjs` / `.cjs` / `.mts` / `.cts` imports). Rust actix `body(format!(…))` now also reports `format_string`, and TypeScript `export default = { handler }` channel handlers are reported like their JavaScript form. A very large Python file no longer overflows the stack. See the circle-ir changelog for each change.
+
+### Pull requests
+
+Every pull request merged since `circle-ir-v4.23.0`, newest first.
+
+**CLI**
+
+- #1465: Every quality rule has a plain-words title; text output leads a quality finding with it.
+- #1464: Java: the `PrintStream` xss guard is decided per project, not per file.
+- #1450: `orphan-module` judges JavaScript and TypeScript files only.
+- #1459: `scan -f json`: every finding names its rule (`rule_id`, `rule_title`).
+- #1427: Text output escapes finding messages and error reasons (#1305).
+- #1436: The Firebase plist downgrade follows the key name; one message per key.
+- #1419: An unreadable file in a directory scan is reported, not fatal.
+- #1407: React Native / Expo: `.plist` files are scanned for secrets (#1311).
+- #1403: SARIF names every unanalysed file, not only a run-level count.
+- #1401: CDATA-safe one-pass XML comment stripping in the pom and Tycho parsers.
+- #1400: `entries` and `reach` text reports escape HTTP route paths (follow-up to #1394).
+- #1394: Text output escapes control and bidirectional characters in file names (#1305).
+- #1393: Review follow-ups to #1390, #1391 and #1392.
+- #1392: `sbom` accepts `-p` / `--profile`.
+- #1389: `sbom` honours the `exclude` list in `cognium.config.json`.
+- #1358: `env` in `spawn` options is not command injection.
+- #1362: Keep scanning other files when one file's `analyze()` throws (Refs #1351).
+- #1354: Usage and configuration errors exit 2; unknown options are refused.
+- #1342: Default, re-exported, member and array Express handlers resolve as route entries.
+- #1334: Directory scans run the per-file phase on `--threads` workers.
+- #1321: SARIF reports unanalysed files, timeouts and gate drops (#1306).
+
+**circle-ir 4.24.0 (changes what `scan` reports)**
+
+- #1461: `orphan-module` counts `<script src>` references and skips minified files.
+- #1413: A partial parse reports `partial` and keeps its declarations (#1307).
+- #1452: Java: a hardened XML factory also clears the inter-procedural xxe flow.
+- #1462: Java: a print to a `PrintStream` or a logger is not xss.
+- #1453: Java: a receiver typed outside the file does not bind to a same-named method.
+- #1460: `ImportGraph` resolves `.mjs`, `.cjs`, `.mts` and `.cts` imports, so `orphan-module` has fewer false positives (#1457).
+- #1417: Java: calls in field initializers are attributed to `<clinit>` / `<init>`.
+- #1440: `String.raw` as a template tag is not a SQL `raw()` sink (Refs #1431).
+- #1447: Java: `db_input` sources need a `ResultSet` or `RowSet` receiver.
+- #1451: JS/TS: proximity-only pairs whose source is a bare parameter or constructor field are dropped when flows are known (#1434).
+- #1414: A caught error is not the request value (#1305).
+- #1448: The absolute-path / `..` guard reads multi-line imports and skips regex literals.
+- #1449: Stable finding ids (Refs #1443).
+- #1441: The wiki `render` xss sink row is scoped to Java (Refs #1432).
+- #1411: Sources in `__mocks__` do not taint production sinks (Refs #1311).
+- #1418: Dead code: a module-level field follows its module (#1311).
+- #1415: `module-side-effect` ignores a local named `http` (#1305).
+- #1416: `path_traversal` credits an absolute-path and `..` guard (#1305).
+- #1439: The two juice-shop ReDoS removals from #1121 are recorded as intended (#1314).
+- #1429: `export default = { handler }` counts as a channel export (#818).
+- #1424: A discarded `JSON.parse(req.body)` is not insecure deserialization (Refs #1332).
+- #1409: JS/TS: a number cannot forge a log entry (`log_injection`, #1305).
+- #1406: Java: enum members, constructors and records are extracted (#1308).
+- #1405: Java: method references are call sites in `ir.calls` (Refs #1308).
+- #1408: React Native / Expo platform test files are test files for the test-to-production taint gate.
+- #1402: The declared-version index reads comments with CDATA in mind; an unterminated CDATA is never read.
+- #1398: `parseMavenDependencies` strips XML comments before reading the pom.
+- #1396: Linear-time `def` / `func` header patterns in the no-op helper check.
+- #1395: A pom `<dependency>` `${property}` version resolves from the pom's own `<properties>`.
+- #1390: `detectLanguage` maps `.ts`, `.tsx`, `.mts` and `.cts` to TypeScript.
+- #1391: `predictable-temp-file` reports CWE-379 instead of the deprecated CWE-377.
+- #1384: Java: no duplicate `Class.forName` deserialization finding (#1349).
+- #1382: JS/TS: subscribe-callback taint reaches an instance method (#1381).
+- #1376: Java: drop `Class.forName` deserialization in a CLI `main` file (Refs #1349).
+- #1379: Java: `log_injection` on SLF4J messages built by concatenation (Refs #1378).
+- #1124: JS/TS: an interprocedural flow takes only a source that can reach the call (#1121).
+- #1360: A JSON response is not an xss sink.
+- #1356: Python: DRF ViewSet verbs come from the `as_view()` map only.
+- #1361: A file read does not taint its own path argument.
+- #1357: Hono `c.req.query()` is not a SQL sink.
+- #1353: Java: a heap-field source respects a strong update.
+- #1366: Dead code: module and field verdicts follow their members (Refs #1288).
+- #1365: Jest `__mocks__` entries when `jest-expo` or a Jest config is present.
+- #1364: Python: a `re.fullmatch` guard before `subprocess` is credited (Refs #1347).
+- #1359: A numeric helper returns a clean value for SQL and command sinks; Hono `c.env` is not request data.
+- #1363: Java: a `Set.contains` allowlist guard also clears `deserialization`.
+- #1355: Python: range-guard sanitizer fan-out is capped, so very large files no longer overflow the stack (#1350).
+- #1352: Python: Django `include()` prefixes compose; DRF verbs and prefixed string literals are read.
+- #1344: `TsCallGraph` emits class heritage (`extends` / `implements`) references (Refs #1343).
+- #1341: Navigation records `exports.X` / `module.exports.X` reads as references (#1340).
+- #1339: Performance: block bindings are memoized in TS call edges (#1338).
+- #1335: JS/TS: anchored allowlist reject guards clear cmdi, xpathi, sqli and xss (Refs #1332).
+- #1337: Navigation resolves `call` / `apply` / `bind` through receiver methods (#1336).
+- #1333: `escapeIdentifier` is a SQL injection sanitizer (Refs #1332).
+- #1331: Imported Express handlers are entry points (Refs #1323).
+- #1330: JS: no `ssrf` on supertest `request(app)` (#1326).
+- #1329: A private `#map = new Map()` field is an in-memory Map receiver (#1325).
+- #1322: TypeScript: import types in call type arguments are benign parse errors.
+- #1317: Rust: actix `body(format!(…))` reports a `format_string` flow.
+
+**Elsewhere in the repository (tests, CI, tooling; nothing shipped)**
+
+- #1463: Record the tree-sitter Go and JavaScript grammar versions from the wasm files.
+- #1437: Test: built-CLI fixture for a Java cookie case (Refs #1313).
+- #1426: Tests: lock the JS `trust_boundary` safe cases (Refs #1371).
+- #1423: Mark the vendored tree-sitter wasm files as third-party.
+- #1422: Test design: recheck scenarios for regex-related cases.
+- #1377: Tests: more coverage of the file watchdog and CLI option helpers.
+- #1387: CI: the pull-request scan SARIF step runs single-threaded too.
+- #1385: CI: the pull-request scan compare runs single-threaded to avoid parse timeouts.
+- #1386: CI: Dependabot skips TypeScript major updates until typescript-eslint supports them.
+- #1383: Test: the CLI locks an SLF4J concatenation `log_injection` case (#1378).
+- #1369: Test design: project-profile scan wiring scenarios.
+- #1380: Tests: lock the Java regression manifest's true-positive anchors (Refs #1349).
+- #1373: Dev dependencies: tooling group updates.
+- #1374: Dev dependencies: eslint group updates.
+- #1375: Dependencies: postcss 8.5.32 → 8.5.33 (html-index).
+- #1368: List the paths automated fixes must not edit.
+- #1367: Add a root `cognium.config.json`.
+- #1345: Test: lock the `super.update` call site after cross-file heritage (#1343).
+- #1319: CI: the rc-tag job no longer uploads an empty SHA256SUMS.
+
+## [4.23.0] - 2026-11-19
+
+### Fixed
+
+- **`recheck`: successors of anonymous handlers are matched by call-site anchor (#1287).** A `gone` verdict whose anonymous/inline handler was re-keyed (e.g. an import inserted above it) now resolves its successor declaration by the handler's call-site anchor, so an import-plus-real-fix reads the correct reason instead of `declaration-removed`.
+
+### Tests
+
+- **Lock flow-combo JS/Java XXE/xpath regressions for #1244 (#1294, #1295, #1296, #1297, #1298, #1299, #1300, #1302).** Built-CLI regression tests pinning flow-combo cases c02/c03/c04/c05/c06/c11/c13 (JS xxe) and c04 (Java xpath). No runtime behavior change.
+
+Note: #1283 (CI: cognium-ai regression scan, advisory) and #1284 (CI: engine bench regression check) are repository-CI changes, not cognium-dev CLI runtime; include only if this file lists CI. #1286 (chore: mark bench/.claude third-party for the Loop) is a chore.
+
+## [4.22.0] - 2026-11-16
+
+### Changes
+
+- fix(recheck): verdicts per flow inside a key (#1265)
+- fix(recheck): carry a finding across files when its move is evidenced (#1263)
+- feat(circle-ir): prototype-pollution (CWE-1321) for JS/TS (#1251)
+- feat(circle-ir): missing-auth-middleware (CWE-862) for JS/TS (#1254)
+- feat(circle-ir): hardcoded-secret-argument (CWE-798) for JS/TS (#1253)
+- feat(circle-ir): redos-regex-literal (CWE-1333) for JS/TS (#1250)
+- fix(circle-ir): JS/TS weak crypto through crypto named imports and aliases (#1249)
+
+## [4.21.1] - 2026-11-15
+
+### Changes
+
+- fix(circle-ir): JS/TS template_injection (CWE-1336) credits a fixed template (#1252)
+
+## [4.21.0] - 2026-11-15
+
+### Changes
+
+- test(cli): recheck re-key cases for CWE-601 and CWE-502 (JS and TS)
+- test(cli): eslint-disable on v12_stored gates fixture (Refs #1148)
+- test(cli): gates-nightly v12_stored variant XSS via built CLI (Refs #1148)
+- test(recheck): name the Java survival tests by what they cover
+- fix(recheck): identify parameter sources by the parameter; sanitized-by only for new sanitizers
+- feat(circle-ir): csrf-samesite-none-session (CWE-352) for JS/TS
+- recheck: a finding whose declaration key moved is still-present (or unknown), never gone (G1)
+- feat(circle-ir): sensitive-data-in-log (CWE-532) for JS/TS
+- fix(#1149): scan JS taint binds per-assignment; drop require in gate fixture
+- fix(js): JSON.parse(req.body) field flows to SQL sink (#1149)
+- test(cli): gates-nightly IL-57 rust JSON→yaml deser (Refs #1150)
+- fix(circle-ir): narrow #817 shell intake to sync execSync PAT shape
+- fix(circle-ir): cve-intake exported shell handlers keep command_injection (#817)
+- fix(circle-ir): cache_poisoning on the cve-intake parameter shapes, with a built-CLI test (#900)
+- chore(cli): suppress self-scan cache_poisoning on in-process Map caches
+- fix(cli): S4 — never follow symlinks in the file walk; a bad link is reported, not fatal
+- fix(circle-ir,cli): S3 — exponential regexes, a hard bound behind --file-timeout-ms, regex lint in CI
+- fix(java): field-carried Commandline argv at execute (#1199)
+- feat(circle-ir,cli): facts@2 is the default fact schema
+- feat(cli): recheck verifies a fix — --expect-gone, parse guard, evidence, --changed-from (R1–R4)
+- fix(java-graph): review — linear XML read, narrower constructor rooting
+- fix(facts@2): names in registering files are not registration rows
+- feat(java-graph): entries from registering files passed in as text
+- feat(circle-ir,cli): facts@2 follow-ups — TS graph facts, call.declaring, --facts-scheme (#1139)
+- fix(#900): restore Map.get SQL suppression; add cache_poisoning CLI maps
+
 ## [4.20.0] - 2026-11-06
 
 ### Changes
 
 - feat(cli): `entries --facts-arrow <dir> --facts-scheme facts@2` (Java only); default stays facts@1, so `--facts-arrow` alone writes what it wrote before (#1139)
-- feat(circle-ir): facts@2 schema file, ids@0.1 file kind and opt-in Java emission (graph-store T5a.1) (#1111)
+- feat(circle-ir): facts@2 schema file, ids@0.1 file kind and opt-in Java emission (#1111)
 - fix(graph-facts): Class.forName registrations: scope by from, resolve local constants, bound by use (#1092) (#1096)
 - fix(cli): write graph-fact JSON reports in pieces, not one string (#1079) (#1091)
 - fix(cli): same scan on every run under Bun (#1032) (#1033)
@@ -25,6 +329,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **`recheck`: verdicts per flow inside a key** (report `cognium-recheck@0.4`; `@0.3`, `@0.2` and `@0.1` baselines are still read). The key is `cwe|file|declaration|rule`, so several flows of one rule in one method (two SQL sinks in one handler) share it, and the report kept only the first: fixing one flow while another stayed read `still-present` with nothing more, and a refactor that lost one of two flows, or a new flow of the same rule in the same method, was invisible. A finding now lists every distinct flow under its key (`flows: [{identity, line, evidence}]`, `identity` a hash of the flow identity, present when the key holds more than one). A verdict on a key that is still reported compares the key's flows (`flows: [{identity, verdict, line, sink}]`, each `still-present`, `gone`, `changed` or `new`): some baseline flows gone and others remaining is `still-present` with `partial: true`; a new flow of the same rule in the same method is a separate `new-high` / `new-other` entry with `newFlow: true` and the key, so it counts in `summary.newHigh` and fails the no-new-high rule. A flow whose sink, source or sanitizers were edited without being removed pairs with the edited after flow as `changed` (same sink code first, then line order), never `gone`. `--expect-gone` passes only when every flow of the key is gone; a partial fix fails with `reason: partial-fix` and `flows: {gone, remaining, new}` on the target. A key whose first flow was fixed while its declaration was re-keyed (an import above an anonymous handler) is matched by any of its other flows: `still-present`, not `gone`. The key and the one verdict per key are unchanged; the new fields are optional. The schema moves to `@0.4` because `verdicts` can now hold a second entry for a key (`newFlow`), and because a baseline must say whether it lists all flows: from `@0.4`, a finding without `flows` holds one flow; an earlier baseline gives no per-flow detail.
+- **`recheck`: a finding that moved to another file is `still-present` (`moved`), not `gone` plus a new finding**, when the move is evidenced (report stays `cognium-recheck@0.3`; the new fields are optional). The key and the flow identity both hold the file, so a method moved to another file or a class renamed with its file read as a false close plus a new issue (fingerprint survival on Java: on WebGoat `v2023.8`, 67 reported moved methods and 241 of 241 reported findings in renamed classes read `gone`). Evidence is a git rename or copy between the ref and the tree (`--changed-from`, `git diff -M -C`), a rename map from the caller (`--renames old=new[,…]` or `@file`, which also takes `git diff --name-status -M` lines; the new paths join `--changed`), or a declaration whose body settles as a move by its body hash (circle-ir `detectMoves`: equal hash, unique, at least 12 tokens). Findings now record `decl.kind`, `decl.bodyHash` and `decl.tokens` for that; a baseline written before them has no body-hash evidence. Under evidence, the one after finding in the file or declaration it moved to with the same flow identity (file left out; the source's file must be the same one or have moved with it) is the baseline finding: `still-present`, `reason: moved`, `matchedBy: move`, `movedFrom` (the baseline file; `file` is the new one), `rekeyedTo`, `moveEvidence`. More than one candidate, or a shared body hash, is `unknown` (`move-ambiguous`, `rekeyCandidates`), never `gone`. A move plus a real fix (a removed sink, an added sanitizer) is still `gone`, its reason taken from the file it moved to (`movedTo`) rather than `file-removed` / `declaration-removed`. `--expect-gone` on a moved finding fails: it is not gone. Without evidence nothing changes.
+- **`recheck`: a finding whose declaration key moved is `still-present` (or `unknown`), never `gone`** (report `cognium-recheck@0.3`; `@0.2` and `@0.1` baselines are still read). A flow in an anonymous or inline handler (`app.get('/x', (req, res) => …)`) is keyed by the handler's positional stable id, so inserting a statement above it (an `import`, as most fixes do), or inside it for a flow in a nested callback, re-keyed it: the old key read `gone` (`declaration-removed`) and the same flow came back `new-high`, so a no-op could pass `--expect-gone`. Findings are now matched by flow identity first: rule, CWE, file, the sink's type and code, the source's file, type and code (code compared without whitespace) and the sanitizers in the path; for a pass finding its message and line text. One baseline and one after finding of an identity are the same finding: `still-present`, and when the key changed `reason: rekeyed`, `rekeyedTo: <new key>`, `matchedBy: flow-identity`; the after key is not also `new-*`. When more than one could match, the baseline keys are `unknown` (`rekey-ambiguous`, `rekeyCandidates`), never `gone`. A changed sink, source or sanitizer set does not match, so a real fix still reads `gone`; a key taken over by another handler's flow no longer reads `still-present` for it. A `gone` whose declaration id moved takes its reason from the one declaration with the same position-free name (`successorDecl`), so an import plus a parameterized query reads `sanitized-by`, not `declaration-removed`. Pass findings now carry their line's code as `evidence.sink.code`.
 - **S4: `scan` and `metrics` no longer follow symlinks, and a bad symlink no longer aborts the scan.** The file walk followed symlinked directories, out of the scan root too; one broken or looping link anywhere ended the scan with exit 2 ("Analysis failed ENOENT" / ELOOP) and no SARIF; a link to a directory inside the tree was scanned twice. Now a symlink is never followed. A target inside the scan root is walked at its real path, so it is counted once. A target outside the root, a broken link, a looping link and an unreadable directory are left out and reported: a warning on stderr, a SARIF `toolExecutionNotifications` entry (`warning`; `note` for a link inside the root; the run stays `executionSuccessful`) and a JSON `skipped_paths` list.
 - **S3: `scan --file-timeout-ms` now bounds a step it cannot interrupt.** The limit is checked between analysis phases, so one synchronous step (a regex that backtracks) could hold a scan for hours. With the limit set, a watchdog thread stops the scan when a file has been in flight for twice the limit (at least the limit plus one second) without the main thread running: it names the file on stderr and ends the process with SIGTERM (exit status 143). Without `--file-timeout-ms` nothing changes. The crafted Go line that hung now scans in about 0.3 s (circle-ir fix).
 
@@ -32,7 +339,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`npm run lint:regex`** (repository CI, not the package): lints `packages/*/src` with `eslint-plugin-regexp` and fails on a regex certain to backtrack exponentially, or on a file with more super-linear regexes than `scripts/regex-lint-baseline.json` (686 reports in 64 files when it landed; the baseline may only go down).
 
 ### Changed
-- **`entries --facts-arrow` writes `facts@2` by default** (graph-store T5a.1b): the twelve `facts@2` relations plus `manifest.json`. `--facts-scheme facts@1` still writes the eight `facts@1` relations. The report on stdout and `-o` is unchanged.
+- **`entries --facts-arrow` writes `facts@2` by default**: the twelve `facts@2` relations plus `manifest.json`. `--facts-scheme facts@1` still writes the eight `facts@1` relations. The report on stdout and `-o` is unchanged.
 
 ### Added
 - **`recheck` verifies a fix, not only a key diff** (report `cognium-recheck@0.2`; `@0.1` baselines are still read):
@@ -61,7 +368,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [4.19.0] - 2026-11-01
 
 ### Added
-- **`recheck`** (E20/engine): the deterministic re-check of a code-fix change. `cognium-dev recheck <path> --changed <file[,file…]|@list.txt> [--baseline <before.json>] [-o file]` analyses only the changed files and keys every security finding by CWE × enclosing declaration × rule. The declaration is the method's stable id (`ids@0.1`) where the language has one (Java, TypeScript, JavaScript, Python, Go), so the key survives edits that only move lines.
+- **`recheck`**: the deterministic re-check of a code-fix change. `cognium-dev recheck <path> --changed <file[,file…]|@list.txt> [--baseline <before.json>] [-o file]` analyses only the changed files and keys every security finding by CWE × enclosing declaration × rule. The declaration is the method's stable id (`ids@0.1`) where the language has one (Java, TypeScript, JavaScript, Python, Go), so the key survives edits that only move lines.
   - With `--baseline` (the report from the same files before the change), each key gets a verdict: `gone`, `still-present`, `new-high` (high or critical) or `new-other`, plus a summary.
   - The no-new-high rule (`noNewHigh: pass|fail`) passes when there's no `new-high`. Exit code 0 on pass, 1 on fail, 2 on a usage error.
   - Always JSON (`cognium-recheck@0.1`). No model, no network: the same files give the same report.
@@ -79,7 +386,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [4.18.0] - 2026-10-30
 
 ### Added
-- **`depcalls`** (E02): `cognium-dev depcalls --artifact <groupId:artifactId[:version]> [path]` lists every call in a Java tree into one Maven artifact, covered or not by a test (circle-ir `dependency-calls@0.1`), and the external sites that can't be attributed. Packages come from `--jar`, the local Maven repository (`--maven-repo`, `$MAVEN_REPO_LOCAL`, else `~/.m2/repository`) for a versioned coordinate, else circle-ir's table for the demo dependencies; an artifact nothing resolves exits 1. `-f text|json`, `-o`.
+- **`depcalls`**: `cognium-dev depcalls --artifact <groupId:artifactId[:version]> [path]` lists every call in a Java tree into one Maven artifact, covered or not by a test (circle-ir `dependency-calls@0.1`), and the external sites that can't be attributed. Packages come from `--jar`, the local Maven repository (`--maven-repo`, `$MAVEN_REPO_LOCAL`, else `~/.m2/repository`) for a versioned coordinate, else circle-ir's table for the demo dependencies; an artifact nothing resolves exits 1. `-f text|json`, `-o`.
 
 ### Changes
 
