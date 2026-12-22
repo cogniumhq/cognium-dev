@@ -19,6 +19,19 @@ const COUNTED_LANGUAGES = new Set([
   'vue',
 ]);
 
+// The metrics pass calls this once per method with the same file text;
+// split it once instead of once per method.
+let cachedCode: string | null = null;
+let cachedLines: string[] = [];
+
+function splitLines(code: string): string[] {
+  if (code !== cachedCode) {
+    cachedCode = code;
+    cachedLines = code.split('\n');
+  }
+  return cachedLines;
+}
+
 export function countExtraDecisions(
   code: string,
   language: string,
@@ -26,7 +39,7 @@ export function countExtraDecisions(
   endLine: number,
 ): number {
   if (!COUNTED_LANGUAGES.has(language)) return 0;
-  const lines = code.split('\n');
+  const lines = splitLines(code);
   const from = Math.max(0, startLine - 1);
   const to = Math.min(lines.length, endLine);
   if (from >= to) return 0;
