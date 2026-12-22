@@ -197,7 +197,7 @@ import { ScanSecretsPass } from './analysis/passes/scan-secrets-pass.js';
 import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver-taint-format-pass.js';
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
 import { scanProjectResources, scanProjectLoginRateLimit } from './analysis/project-resources.js';
-import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './analysis/project-noise-gates.js';
+import { gateProjectFramingFindings, gateSpring4ShellByVersion, springVersionVerdict } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
 import { WeakCryptoPass } from './analysis/passes/weak-crypto-pass.js';
@@ -208,6 +208,7 @@ import { InfoDisclosureStacktracePass } from './analysis/passes/info-disclosure-
 import { UnrestrictedFileUploadPass } from './analysis/passes/unrestricted-file-upload-pass.js';
 import { MissingSanitizerGatePass } from './analysis/passes/missing-sanitizer-gate-pass.js';
 import { InsecureDeserializationConfigPass } from './analysis/passes/insecure-deserialization-config-pass.js';
+import { UnsafeFormatterDeserializePass } from './analysis/passes/unsafe-formatter-deserialize-pass.js';
 import { PlaintextPasswordStoragePass } from './analysis/passes/plaintext-password-storage-pass.js';
 import { CleartextCredentialTransportPass } from './analysis/passes/cleartext-credential-transport-pass.js';
 import { TlsVerifyDisabledPass } from './analysis/passes/tls-verify-disabled-pass.js';
@@ -821,6 +822,35 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Resources the spring4shell version gate reads: caller `resources` plus
+ * `dependencyContext.java` manifests when those paths are not already present.
+ * Does not mutate the caller's map.
+ */
+function resourcesWithJavaManifests(options: AnalyzerOptions): ReadonlyMap<string, string> | undefined {
+  const pom = options.dependencyContext?.java?.pomXml;
+  const gradle = options.dependencyContext?.java?.buildGradle;
+  if (!options.resources && !pom && !gradle) return options.resources;
+  const map = new Map(options.resources ?? []);
+  const keys = [...map.keys()];
+  if (pom && !keys.some(k => /(?:^|[\\/])pom\.xml$/i.test(k))) map.set('pom.xml', pom);
+  if (gradle && !keys.some(k => /(?:^|[\\/])build\.gradle(?:\.kts)?$/i.test(k))) map.set('build.gradle', gradle);
+  return map;
+}
+
+/** Keep the first finding for each `(rule_id, file, line)` (#1659). */
+function dedupeFindingsByRuleFileLine(findings: SastFinding[]): SastFinding[] {
+  const seen = new Set<string>();
+  const out: SastFinding[] = [];
+  for (const f of findings) {
+    const key = `${f.rule_id}\0${f.file}\0${f.line}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(f);
+  }
+  return out;
+}
+
 function buildEnriched(
   types: CircleIR['types'],
   _calls: CircleIR['calls'],
@@ -1293,8 +1323,9 @@ async function analyzeFile(
     }
   };
 
-  // #1307: C and C++ are `SupportedLanguage` values with no bundled grammar.
-  // Report the file as unsupported instead of throwing ENOENT on the wasm.
+  // #1307: C and C++ analysis is not implemented. Report the file as
+  // unsupported unless the caller configured a grammar. The C grammar ships
+  // as `tree-sitter-c.wasm` so callers can load and parse C (#1656).
   if (!hasGrammar(parseGrammar)) {
     return unsupportedLanguageIR(code, filePath, language);
   }
@@ -1663,9 +1694,13 @@ async function analyzeFile(
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
   if (!disabledPasses.has('missing-sanitizer-gate')) pipeline.add(new MissingSanitizerGatePass());
   if (!disabledPasses.has('insecure-deserialization-config')) pipeline.add(new InsecureDeserializationConfigPass());
+  if (!disabledPasses.has('unsafe-formatter-deserialize')) pipeline.add(new UnsafeFormatterDeserializePass());
 
-  // Run the pipeline
-  const { results, findings } = pipeline.run(graph, code, language, config, options.resources,
+  // Run the pipeline. Merge caller-supplied Java manifests into resources so
+  // the spring4shell pass can read a pom / Gradle file the same way
+  // analyzeProject does from `options.resources` (#1659).
+  const pipelineResources = resourcesWithJavaManifests(options);
+  const { results, findings } = pipeline.run(graph, code, language, config, pipelineResources,
     fileDeadline > 0 ? { deadline: fileDeadline, onExpired: (phase) => new AnalysisTimeoutError(filePath, Date.now() - (fileDeadline - fileTimeoutMs), phase) } : undefined);
 
   const sinkFilter = results.get('sink-filter')    as SinkFilterResult;
@@ -1863,13 +1898,21 @@ async function analyzeFile(
   // coalesced count (not the pre-fold advisory-noise cardinality).
   const coalescedFindings = coalesceNoteLevelFindings(profiledFindings);
 
+  // cognium-dev #1659 — drop spring4shell when a pom / Gradle file pins a
+  // fixed Spring, then keep one finding per (rule, file, line).
+  const versionGatedFindings = !(options.disabledPasses ?? []).includes('spring4shell')
+    && springVersionVerdict(pipelineResources) === 'fixed'
+    ? coalescedFindings.filter(f => f.rule_id !== 'spring4shell')
+    : coalescedFindings;
+  const dedupedFindings = dedupeFindingsByRuleFileLine(versionGatedFindings);
+
   // #142 defensive per-file finding cap. If a file produces more than
   // `cap` findings, drop the individual results and emit a single
   // `saturated-file` advisory in their place. Default cap = 1000;
   // `perFileFindingCap: 0` disables.
   const cappedFindings = applyPerFileFindingCap(
     filePath,
-    coalescedFindings,
+    dedupedFindings,
     options.perFileFindingCap ?? DEFAULT_PER_FILE_FINDING_CAP,
   );
 

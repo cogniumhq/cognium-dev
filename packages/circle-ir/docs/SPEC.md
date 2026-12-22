@@ -898,6 +898,7 @@ interface Finding {
   remediation: string;
   verification: {
     graph_path_exists: boolean;
+    path_kind?: "flow" | "dfg_chain" | "proximity";
     llm_verified: boolean;
     llm_confidence: number;
   };

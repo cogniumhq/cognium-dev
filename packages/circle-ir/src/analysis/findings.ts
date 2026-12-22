@@ -27,7 +27,6 @@ import {
 } from './rules.js';
 import { isNonExecutableSourceLine } from './non-executable-lines.js';
 import { pythonImportAliases, xxeRemediation } from './xxe-remediation.js';
-import { isPythonWebParamSource } from './python-web-params.js';
 import { ARGV_NO_SHELL_TAG } from './js-spawn-argv.js';
 import { REACT_BLOCKS_JAVASCRIPT_URL_TAG } from './jsx-url-attribute-gate.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
@@ -290,8 +289,24 @@ export function generateFindings(
         continue;
       }
 
-      // Try to find a path through the DFG
-      const pathResult = findTaintPath(source, sink, dfg);
+      // Try to find a path through the DFG. Only the source's own binding
+      // counts (#1660): a nearby unrelated def is not a data path.
+      const pathResult = findTaintPath(source, sink, dfg, methodRanges, fieldNames);
+      const matchingFlow = flowsKnown && flows.some(fl =>
+        !fl.sanitized &&
+        fl.source_line === source.line &&
+        fl.sink_line === sink.line &&
+        fl.sink_type === sink.type,
+      );
+      const realPath = Boolean(matchingFlow) || pathResult.pathExists;
+      const pathKind: 'flow' | 'dfg_chain' | 'proximity' = matchingFlow
+        ? 'flow'
+        : pathResult.pathExists
+          ? 'dfg_chain'
+          : 'proximity';
+      const scoredPath: PathResult = realPath
+        ? { ...pathResult, pathExists: true }
+        : pathResult;
 
       // cognium-dev#361 left the DIRECTION of the proximity window open, noting
       // that a field or `interprocedural_param` source legitimately sits
@@ -422,11 +437,11 @@ export function generateFindings(
         // `> 0.8` escalation placed ahead of the lower fallbacks, and no rule
         // tests for LOW confidence, so threading it can raise a severity but
         // never lower one, and the finding SET is untouched.
-        const confidence = calculateConfidence(source, sink, pathResult);
+        const confidence = calculateConfidence(source, sink, scoredPath);
         const severity = calcSeverity({
           sourceType: source.type,
           sinkType: sink.type,
-          pathExists: pathResult.pathExists,
+          pathExists: realPath,
           confidence,
         });
 
@@ -452,11 +467,12 @@ export function generateFindings(
             code: sink.location,
           },
           path: pathResult.hops.length > 0 ? pathResult.hops : undefined,
-          exploitable: pathResult.pathExists && confidence > 0.7,
-          explanation: generateExplanation(source, sink, pathResult),
+          exploitable: realPath && confidence > 0.7,
+          explanation: generateExplanation(source, sink, scoredPath),
           remediation: remediationFor(sink, pyAliases),
           verification: {
-            graph_path_exists: pathResult.pathExists,
+            graph_path_exists: realPath,
+            path_kind: pathKind,
             flow_backed: isFlowBacked(sink.type, sink.line),
             llm_verified: false,
             llm_confidence: 0,
@@ -532,6 +548,7 @@ export function generateFindings(
       remediation: remediationFor(sink, pyAliases),
       verification: {
         graph_path_exists: true,
+        path_kind: 'flow',
         // #387 — derived FROM a flow by construction, so backed by definition.
         flow_backed: true,
         llm_verified: false,
@@ -567,28 +584,69 @@ export function generateFindings(
       const existingParam = existing.source.type === 'interprocedural_param';
       const incomingParam = f.source.type === 'interprocedural_param';
       const sameSourceLine = f.source.line === existing.source.line;
-      // Keep a confirmed HTTP source over the speculative param seed on the
-      // same line even when the seed's flow carries higher confidence
-      // (cognium-dev#1661). Different lines keep the original confidence rule.
-      if (existingHttp && incomingParam && sameSourceLine) {
+      // A C# action parameter and a flow anchored later in the same action
+      // (`p.StartInfo.FileName = binFile`) name the same request input.
+      const sameActionSource =
+        sameSourceLine ||
+        (language === 'csharp' && sharedMethod(f.source.line, existing.source.line, methodRanges));
+      // #1660 — a real path beats a proximity pairing even when the pairing
+      // scored a higher confidence, so a proven flow is not overwritten by a
+      // same-name guess from another function.
+      const existingReal = existing.verification.graph_path_exists;
+      const incomingReal = f.verification.graph_path_exists;
+      const realWins = incomingReal && !existingReal;
+      const samePathKind = incomingReal === existingReal;
+      const httpOverParam = incomingHttp && existingParam && sameActionSource;
+      // Keep a confirmed HTTP source over the speculative param seed of the
+      // same action even when the seed's flow carries higher confidence
+      // (cognium-dev#1661). Otherwise the original confidence rule applies.
+      const keepHttpSource = existingHttp && incomingParam && sameActionSource;
+      if (keepHttpSource && !realWins) {
         existing.confidence = Math.max(existing.confidence, f.confidence);
-      } else if (
-        f.confidence > existing.confidence ||
-        (incomingHttp && existingParam && sameSourceLine)
-      ) {
-        existing.confidence = Math.max(existing.confidence, f.confidence);
-        existing.source = f.source;
+      } else if (realWins || (samePathKind && (f.confidence > existing.confidence || httpOverParam))) {
+        existing.confidence = realWins ? f.confidence : Math.max(existing.confidence, f.confidence);
+        // A proven param flow replaces the HTTP pairing's path, not its source.
+        existing.source = keepHttpSource ? existing.source : f.source;
         existing.path = f.path;
         existing.explanation = f.explanation;
         existing.verification = f.verification;
         existing.exploitable = f.exploitable;
         existing.severity = f.severity;
+      } else if (httpOverParam) {
+        // The proven flow keeps its path; the finding cites the HTTP input
+        // of the same action instead of the speculative param seed.
+        existing.source = f.source;
       }
       existing.verification.discoveryMethod = mergedDiscovery;
     }
   }
 
   const deduped = Array.from(grouped.values());
+
+  // cognium-dev #1659 — identical (rule, file, line) findings collapse to one.
+  // The sink-line grouping above already keys on (sink.line, type); this
+  // second pass also covers findings whose reported `line` was rewritten to
+  // the source (the petclinic `@PathVariable` XSS shape).
+  {
+    const byRuleFileLine = new Map<string, Finding>();
+    for (const f of deduped) {
+      const key = `${f.type}\0${f.sink.file}\0${f.line}`;
+      const existing = byRuleFileLine.get(key);
+      // #1660 — as in the sink-line merge above, a proven path beats a
+      // proximity pairing even when the pairing scored higher.
+      const existingReal = existing?.verification.graph_path_exists === true;
+      const incomingReal = f.verification.graph_path_exists === true;
+      if (
+        !existing ||
+        (incomingReal && !existingReal) ||
+        (incomingReal === existingReal && f.confidence > existing.confidence)
+      ) {
+        byRuleFileLine.set(key, f);
+      }
+    }
+    deduped.length = 0;
+    deduped.push(...byRuleFileLine.values());
+  }
 
   // a sink whose every flow is argv with no shell is argument
   // injection at most: report it at medium.
@@ -878,109 +936,123 @@ function isArgumentLessSinkCall(sink: TaintSink): boolean {
   return new RegExp(`\\b${method.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(\\s*\\)`).test(code);
 }
 
-function findTaintPath(source: TaintSource, sink: TaintSink, dfg: DFG): PathResult {
+function findTaintPath(
+  source: TaintSource,
+  sink: TaintSink,
+  dfg: DFG,
+  methodRanges: MethodRange[] = [],
+  fieldNames: Set<string> = new Set(),
+): PathResult {
   const hops: TaintHop[] = [];
   const variables: string[] = [];
 
-  // Find definitions near the source line. A Python handler-parameter source
-  // stands for its own parameter only: `request` or a `Depends(...)` value on
-  // the same signature line is not request input.
-  const ownBindingOnly = isPythonWebParamSource(source) && source.variable !== undefined;
-  const sourceDefs = dfg.defs.filter(d =>
-    d.line >= source.line - 1 && d.line <= source.line + 1 &&
-    (!ownBindingOnly || d.variable === source.variable)
-  );
+  // #1660 — a graph path starts at the source's own binding. The previous
+  // ±1-line window treated a neighbouring parameter (`dir` on the line above
+  // `fs.readFileSync(...)`) as the source def, then a zero-hop match
+  // (`fromDefId === toDefId`) reported a path because that same parameter is
+  // used at the sink.
+  //
+  // Named sources bind `source.variable`. An unnamed call source
+  // (`request.getParameter(...)`) binds the local assigned on its own line.
+  // A bare `interprocedural_param` binds the parameter on the signature
+  // line. Callback parameters that merely share the source line (`e` in
+  // `.map((e) => fs.readFileSync(...))`) are not the source's binding.
+  const sourceDefs = dfg.defs.filter(d => {
+    if (!defsShareScope(d.line, source.line, methodRanges, fieldNames, d.variable)) return false;
+    if (source.variable) {
+      return d.variable === source.variable && d.line >= source.line && d.line <= source.line + 1;
+    }
+    if (source.type === 'interprocedural_param') {
+      return d.kind === 'param' && d.line === source.line;
+    }
+    return d.kind === 'local' && d.line === source.line;
+  });
 
-  // Find uses near the sink line
-  const sinkUses = dfg.uses.filter(u =>
-    u.line >= sink.line - 1 && u.line <= sink.line + 1
-  );
+  // Sink uses on the sink line itself. The old ±1 window picked up a use of
+  // the request object on the line above the query (`c.env.TABLE`).
+  const sinkUses = dfg.uses.filter(u => u.line === sink.line);
 
   if (sourceDefs.length === 0 || sinkUses.length === 0) {
     return { pathExists: false, hops: [], variables: [] };
   }
 
-  // Use DFG chains to find path
   const chains = dfg.chains ?? [];
+  const defById = new Map(dfg.defs.map(d => [d.id, d]));
 
-  // Try to find a path from any source def to any sink use
+  const recordPath = (path: number[]): PathResult => {
+    for (const defId of path) {
+      const def = defById.get(defId);
+      if (def) {
+        hops.push({
+          file: '',
+          method: '',
+          line: def.line,
+          code: `${def.variable} = ...`,
+          variable: def.variable,
+        });
+        variables.push(def.variable);
+      }
+    }
+    // Include the sink use so a one-def path still reports the two ends of
+    // the def-use hop (`xml = source; parse(xml)`).
+    const sinkVar = sinkUses.find(u => u.def_id === path[path.length - 1])?.variable
+      ?? variables[variables.length - 1];
+    if (sinkVar) {
+      hops.push({
+        file: '',
+        method: '',
+        line: sink.line,
+        code: `sink(${sinkVar})`,
+        variable: sinkVar,
+      });
+    }
+    return { pathExists: true, hops, variables };
+  };
+
   for (const sourceDef of sourceDefs) {
     for (const sinkUse of sinkUses) {
+      if (sinkUse.def_id === null || sinkUse.def_id === undefined) continue;
+      if (!defsShareScope(sourceDef.line, sink.line, methodRanges, fieldNames, sourceDef.variable)) {
+        continue;
+      }
+      // Direct def-use of the source's own binding is one hop: `const p = src;
+      // sink(p)`. That is a real path. The #1660 zero-hop defect was matching
+      // an unrelated nearby def to itself, which the own-binding filter above
+      // already excludes.
+      if (sourceDef.id === sinkUse.def_id) {
+        return recordPath([sourceDef.id]);
+      }
       const path = findPathThroughChains(sourceDef.id, sinkUse.def_id, chains, dfg);
       if (path.length > 0) {
-        // Build hops from path
-        for (const defId of path) {
-          const def = dfg.defs.find(d => d.id === defId);
-          if (def) {
-            hops.push({
-              file: '', // Will be filled by caller
-              method: '',
-              line: def.line,
-              code: `${def.variable} = ...`,
-              variable: def.variable,
-            });
-            variables.push(def.variable);
-          }
-        }
-
-        return { pathExists: true, hops, variables };
+        const crosses = path.some(id => {
+          const def = defById.get(id);
+          return !!def && !defsShareScope(sourceDef.line, def.line, methodRanges, fieldNames, def.variable);
+        });
+        if (!crosses) return recordPath(path);
       }
     }
   }
 
-  // Fallback: check for simple proximity-based path
-  // If source and sink are close, there might be a direct flow
-  //
-  // cognium-dev#508 — this used to accept ANY variable defined within one line
-  // of the source that was also used within one line of the sink, without ever
-  // checking that the variable had something to do with the source. The
-  // variable carrying the verdict was routinely unrelated: on the C# shape
-  //
-  //     public void Run(string input) {          // source: `input`
-  //       int n = input.Length;
-  //       var cmd = new SqlCommand("SELECT * FROM u", conn);
-  //       cmd.ExecuteReader();                   // sink
-  //     }
-  //
-  // the intersection was `conn` — the SqlConnection — so every C# method with
-  // a string parameter and an ADO.NET execute call reported CWE-89 with
-  // `taint.flows = 0`. It fired with the connection as a field, as a local,
-  // absent entirely, and with the parameter in a DIFFERENT method, because
-  // `pathExists` short-circuits the #361 method scoping in the caller.
-  //
-  // The pair is now accepted only when the shared variable IS the source's
-  // own. When the source does not name a variable there is nothing to compare
-  // against, so the original behaviour is kept rather than dropping those
-  // pairs — this change is strictly tighter, never looser.
-  if (Math.abs(source.line - sink.line) <= 10) {
-    // Look for common variables
-    const sourceVars = new Set(sourceDefs.map(d => d.variable));
-    const sinkVars = new Set(sinkUses.map(u => u.variable));
-
-    for (const v of sourceVars) {
-      if (source.variable !== undefined && v !== source.variable) continue;
-      if (sinkVars.has(v)) {
-        hops.push({
-          file: '',
-          method: '',
-          line: source.line,
-          code: `${v} = <source>`,
-          variable: v,
-        });
-        hops.push({
-          file: '',
-          method: '',
-          line: sink.line,
-          code: `sink(${v})`,
-          variable: v,
-        });
-        variables.push(v);
-        return { pathExists: true, hops, variables };
-      }
-    }
-  }
-
+  // #1660 — proximity / name-only matches are not a graph path. The caller
+  // still emits the pairing through `isProximityVulnerability`, with
+  // `graph_path_exists: false` and `path_kind: "proximity"`.
   return { pathExists: false, hops: [], variables: [] };
+}
+
+/** True when two lines sit in one function, or the name is a field. */
+function defsShareScope(
+  a: number,
+  b: number,
+  methodRanges: MethodRange[],
+  fieldNames: Set<string>,
+  variable?: string,
+): boolean {
+  if (variable && fieldNames.has(variable)) return true;
+  if (methodRanges.length === 0) return true;
+  const aKnown = anyMethodContains(a, methodRanges);
+  const bKnown = anyMethodContains(b, methodRanges);
+  if (aKnown && bKnown && !sharedMethod(a, b, methodRanges)) return false;
+  return true;
 }
 
 /**
