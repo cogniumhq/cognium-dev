@@ -19,13 +19,12 @@ concurrency:
 # own check: they run in parallel, a lint failure cannot mask a test failure,
 # and any one of them can be made required in the ruleset independently.
 #
-# The runner split follows skillsregistry: heavy build/test work goes to the
-# self-hosted `grace` node (registered per-repo at /opt/gh-runners/cognium-dev,
-# running as `ghrunner`), while the cheap independent jobs stay GitHub-hosted
-# rather than queueing behind it.
+# The runner split follows skillsregistry: heavy build/test work goes to our
+# own `cognium-ci-public` runners (the org's `public` runner group), while the
+# cheap independent jobs stay GitHub-hosted rather than queueing behind them.
 #
-# Fork PRs never reach `grace`: this repo is public, and a fork PR's code would
-# otherwise run on a persistent box we own. They run the same build/test jobs on
+# Fork PRs never reach `cognium-ci-public`: this repo is public, and a fork PR's
+# code would otherwise run on infrastructure we own. They run the same build/test jobs on
 # ubuntu-latest instead. Skipping them would be worse, because a skipped job
 # satisfies a required check, so the fork PR would look green without tests.
 
