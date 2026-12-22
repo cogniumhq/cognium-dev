@@ -82,6 +82,29 @@ function handle(req) {
     expect(codeInj(r).length).toBeGreaterThanOrEqual(1);
   });
 
+  it('STILL fires when the tainted name only appears inside a longer call or as a property call', async () => {
+    // `encode(` is not a call of `code`; `obj.next()` is not a call of the local `next`.
+    const substring = `
+function handle(req, res) {
+  const code = req.query.code;
+  res.send(encode(req.query.name));
+  setTimeout(code, 0);
+}
+`;
+    const property = `
+function handle(req, res, obj) {
+  const next = req.query.code;
+  obj.next();
+  setTimeout(next, 0);
+}
+`;
+    for (const [code, file] of [[substring, 'substring.js'], [property, 'property.js']] as const) {
+      const r = await analyze(code, file, 'javascript');
+      expect((r.taint.sinks ?? []).some(s => s.method === 'setTimeout' && s.type === 'code_injection')).toBe(true);
+      expect(codeInj(r).length).toBeGreaterThanOrEqual(1);
+    }
+  });
+
   it('STILL fires for an unresolved identifier that may hold a string', async () => {
     const code = `function schedule(userCode) { setTimeout(userCode, 0); }`;
     const r = await analyze(code, 'unresolved.js', 'javascript');

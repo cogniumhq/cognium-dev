@@ -2413,10 +2413,12 @@ function isInvokedFunctionIdentifier(
   const name = (arg.expression ?? '').trim();
   if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
   const n = escapeRe(name);
-  // Skip the declaration itself (`function next(`) so a name that is only
-  // declared, never called, is left to `isDeclaredFunctionReference`.
-  const invoked = new RegExp(`(?<!\\bfunction\\s+)${n}\\s*\\(`);
-  const callApply = new RegExp(`\\b${n}\\s*\\.\\s*(?:call|apply)\\s*\\(`);
+  // The name must stand alone: `encode(` is not a call of `code`, and
+  // `obj.next(` calls a property, not the local `next`. Skip the declaration
+  // itself (`function next(`) so a name that is only declared, never called,
+  // is left to `isDeclaredFunctionReference`.
+  const invoked = new RegExp(`(?<!\\bfunction\\s+)(?<![\\w$.])${n}\\s*\\(`);
+  const callApply = new RegExp(`(?<![\\w$.])${n}\\s*\\.\\s*(?:call|apply)\\s*\\(`);
   return sourceLines.some(l => invoked.test(l) || callApply.test(l));
 }
 
