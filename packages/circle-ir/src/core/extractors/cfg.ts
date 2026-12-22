@@ -11,10 +11,14 @@ import { getNodesFromCache, type NodeCache } from '../parser.js';
  * diverge on a handful of node names (declarations, foreach, switch cases), so
  * every processor threads a dialect instead of a lone `isJavaScript` boolean:
  *   - `'js'`  — JavaScript / TypeScript / TSX
- *   - `'java'` — Java (also used for Go and Bash bodies, unchanged behaviour)
+ *   - `'java'` — Java
  *   - `'csharp'` — C# / .NET
+ *   - `'go'` — Go (`statement_list`, expression/type switch, select)
+ *   - `'python'` — Python (`elif_clause`, `except_clause`, `match_statement`)
+ *   - `'rust'` — Rust (expression-oriented `if` / `match` / loops)
+ *   - `'bash'` — Bash (`compound_statement`, `do_group`, `case_statement`)
  */
-type Dialect = 'js' | 'java' | 'csharp';
+type Dialect = 'js' | 'java' | 'csharp' | 'go' | 'python' | 'rust' | 'bash';
 
 /** 0-based column of the last character of `node`: where a block placed on a statement's end starts. */
 function lastColumn(node: Node): number {
@@ -83,6 +87,14 @@ export function buildCFG(tree: Tree, language?: SupportedLanguage, cache?: NodeC
 
   if (effectiveLanguage === 'csharp') {
     return buildCSharpCFG(tree, blockIdCounter, cache);
+  }
+
+  if (effectiveLanguage === 'python') {
+    return buildPythonCFG(tree, blockIdCounter, cache);
+  }
+
+  if (effectiveLanguage === 'rust') {
+    return buildRustCFG(tree, blockIdCounter, cache);
   }
 
   if (isJavaScript) {
@@ -276,6 +288,27 @@ function processStatements(
     const stmt = container.child(i);
     if (!stmt) continue;
 
+    // Go wraps a block's statements in `statement_list`; Bash uses
+    // `compound_statement` / `do_group`. Recurse so nested statements are seen.
+    if (isStatementContainer(stmt)) {
+      const result = processStatements(stmt, currentId, blocks, edges, dialect);
+      currentId = result.nextId;
+      if (result.entryId === -1) continue;
+      if (firstBlockId === -1) {
+        firstBlockId = result.entryId;
+      } else {
+        for (const exitId of lastExitIds) {
+          edges.push({
+            from: exitId,
+            to: result.entryId,
+            type: 'sequential',
+          });
+        }
+      }
+      lastExitIds = result.exitIds;
+      continue;
+    }
+
     // Skip non-statement nodes
     if (!isStatement(stmt, dialect)) continue;
 
@@ -317,6 +350,11 @@ function processStatement(
 ): StatementsResult {
   switch (stmt.type) {
     case 'if_statement':
+    case 'if_expression': // Rust
+    case 'elif_clause': // Python / Bash
+      if (dialect === 'bash' && (stmt.type === 'if_statement' || stmt.type === 'elif_clause')) {
+        return processBashIfStatement(stmt, startId, blocks, edges);
+      }
       return processIfStatement(stmt, startId, blocks, edges, dialect);
 
     case 'for_statement':
@@ -324,10 +362,16 @@ function processStatement(
     case 'for_in_statement':
     case 'for_of_statement':
     case 'foreach_statement': // C#
+    case 'for_expression': // Rust
+    case 'c_style_for_statement': // Bash
       return processForStatement(stmt, startId, blocks, edges, dialect);
 
     case 'while_statement':
+    case 'while_expression': // Rust
       return processWhileStatement(stmt, startId, blocks, edges, dialect);
+
+    case 'loop_expression': // Rust
+      return processForStatement(stmt, startId, blocks, edges, dialect);
 
     case 'do_statement':
       return processDoWhileStatement(stmt, startId, blocks, edges, dialect);
@@ -337,7 +381,26 @@ function processStatement(
 
     case 'switch_expression':
     case 'switch_statement':
+    case 'expression_switch_statement':
+    case 'type_switch_statement':
+    case 'select_statement':
+    case 'match_expression':
+    case 'match_statement':
+    case 'case_statement':
       return processSwitchStatement(stmt, startId, blocks, edges, dialect);
+
+    case 'expression_statement': {
+      // Rust wraps `if` / `match` / loops in `expression_statement`.
+      const inner = firstControlFlowChild(stmt);
+      if (inner) return processStatement(inner, startId, blocks, edges, dialect);
+      return processSimpleStatement(stmt, startId, blocks);
+    }
+
+    case 'else_clause': {
+      const inner = unwrapElseClause(stmt);
+      if (inner) return processStatement(inner, startId, blocks, edges, dialect);
+      return processSimpleStatement(stmt, startId, blocks);
+    }
 
     // C# scoped blocks add no branching — flow through the inner block so its
     // nested statements are still captured.
@@ -352,6 +415,10 @@ function processStatement(
 
     case 'block':
     case 'statement_block':
+    case 'statement_list':
+    case 'compound_statement':
+    case 'do_group':
+    case 'match_block':
       return processStatements(stmt, startId, blocks, edges, dialect);
 
     default:
@@ -366,6 +433,224 @@ function lastBlockChild(node: Node): Node | null {
     if (c && c.type === 'block') return c;
   }
   return null;
+}
+
+function isStatementContainer(node: Node): boolean {
+  return node.type === 'statement_list'
+    || node.type === 'compound_statement'
+    || node.type === 'do_group'
+    || node.type === 'match_block';
+}
+
+function fieldChildren(node: Node, field: string): Node[] {
+  const out: Node[] = [];
+  for (let i = 0; i < node.childCount; i++) {
+    if (node.fieldNameForChild(i) === field) {
+      const child = node.child(i);
+      if (child) out.push(child);
+    }
+  }
+  return out;
+}
+
+function unwrapElseClause(node: Node): Node | null {
+  const body = node.childForFieldName('body');
+  if (body) return body;
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const child = node.namedChild(i);
+    if (child) return child;
+  }
+  return null;
+}
+
+const CONTROL_FLOW_TYPES = new Set([
+  'if_statement', 'if_expression', 'elif_clause',
+  'for_statement', 'for_expression', 'while_statement', 'while_expression',
+  'loop_expression', 'match_expression', 'match_statement',
+  'expression_switch_statement', 'type_switch_statement', 'select_statement',
+  'switch_statement', 'switch_expression', 'case_statement',
+]);
+
+function firstControlFlowChild(node: Node): Node | null {
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const child = node.namedChild(i);
+    if (child && CONTROL_FLOW_TYPES.has(child.type)) return child;
+  }
+  return null;
+}
+
+function switchCaseTypes(dialect: Dialect): string[] {
+  switch (dialect) {
+    case 'js':
+      return ['switch_case', 'switch_default'];
+    case 'csharp':
+      return ['switch_section'];
+    case 'go':
+      return ['expression_case', 'type_case', 'communication_case', 'default_case'];
+    case 'python':
+      return ['case_clause'];
+    case 'rust':
+      return ['match_arm'];
+    case 'bash':
+      return ['case_item'];
+    default:
+      return ['switch_block_statement_group', 'switch_rule'];
+  }
+}
+
+function processSwitchCase(
+  child: Node,
+  startId: number,
+  blocks: CFGBlock[],
+  edges: CFGEdge[],
+  dialect: Dialect,
+): StatementsResult {
+  if (child.type === 'match_arm') {
+    const value = child.childForFieldName('value');
+    if (!value) {
+      return { entryId: -1, exitIds: [], nextId: startId };
+    }
+    return processStatement(value, startId, blocks, edges, dialect);
+  }
+  if (child.type === 'case_clause') {
+    const consequence = child.childForFieldName('consequence');
+    if (!consequence) {
+      return { entryId: -1, exitIds: [], nextId: startId };
+    }
+    return processStatement(consequence, startId, blocks, edges, dialect);
+  }
+  if (child.type === 'case_item') {
+    return processStatements(child, startId, blocks, edges, dialect);
+  }
+  return processStatements(child, startId, blocks, edges, dialect);
+}
+
+/**
+ * Bash `if_statement` has no `consequence` field: the then-body is the
+ * statements between `then` and `elif` / `else` / `fi`.
+ */
+function processBashIfStatement(
+  stmt: Node,
+  startId: number,
+  blocks: CFGBlock[],
+  edges: CFGEdge[],
+): StatementsResult {
+  let currentId = startId;
+  const condBlock: CFGBlock = {
+    id: currentId++,
+    type: 'conditional',
+    start_line: stmt.startPosition.row + 1,
+    end_line: stmt.startPosition.row + 1,
+    start_column: stmt.startPosition.column,
+  };
+  blocks.push(condBlock);
+
+  const exitIds: number[] = [];
+  const thenStmts: Node[] = [];
+  const elifs: Node[] = [];
+  let elseClause: Node | null = null;
+  let seenThen = false;
+
+  for (let i = 0; i < stmt.childCount; i++) {
+    const child = stmt.child(i);
+    if (!child) continue;
+    if (child.type === 'then') {
+      seenThen = true;
+      continue;
+    }
+    if (child.type === 'elif_clause') {
+      elifs.push(child);
+      continue;
+    }
+    if (child.type === 'else_clause') {
+      elseClause = child;
+      continue;
+    }
+    if (seenThen && isBashStatement(child)) thenStmts.push(child);
+  }
+
+  const thenResult = processBashStmtList(thenStmts, currentId, blocks, edges);
+  currentId = thenResult.nextId;
+  if (thenResult.entryId !== -1) {
+    edges.push({ from: condBlock.id, to: thenResult.entryId, type: 'true' });
+    exitIds.push(...thenResult.exitIds);
+  } else {
+    exitIds.push(condBlock.id);
+  }
+
+  let falseFrom = condBlock.id;
+  for (const elif of elifs) {
+    const elifResult = processBashIfStatement(elif, currentId, blocks, edges);
+    currentId = elifResult.nextId;
+    edges.push({ from: falseFrom, to: elifResult.entryId, type: 'false' });
+    exitIds.push(...elifResult.exitIds.filter(id => id !== elifResult.entryId));
+    falseFrom = elifResult.entryId;
+  }
+
+  if (elseClause) {
+    const elseStmts: Node[] = [];
+    for (let i = 0; i < elseClause.childCount; i++) {
+      const child = elseClause.child(i);
+      if (child && isBashStatement(child)) elseStmts.push(child);
+    }
+    const elseResult = processBashStmtList(elseStmts, currentId, blocks, edges);
+    currentId = elseResult.nextId;
+    if (elseResult.entryId !== -1) {
+      edges.push({ from: falseFrom, to: elseResult.entryId, type: 'false' });
+      exitIds.push(...elseResult.exitIds);
+    } else {
+      exitIds.push(falseFrom);
+    }
+  } else if (!exitIds.includes(falseFrom)) {
+    exitIds.push(falseFrom);
+  }
+
+  return {
+    entryId: condBlock.id,
+    exitIds,
+    nextId: currentId,
+  };
+}
+
+function processBashStmtList(
+  stmts: Node[],
+  startId: number,
+  blocks: CFGBlock[],
+  edges: CFGEdge[],
+): StatementsResult {
+  let currentId = startId;
+  let firstBlockId = -1;
+  let lastExitIds: number[] = [];
+  for (const stmt of stmts) {
+    const result = processStatement(stmt, currentId, blocks, edges, 'bash');
+    currentId = result.nextId;
+    if (firstBlockId === -1) {
+      firstBlockId = result.entryId;
+    } else {
+      for (const exitId of lastExitIds) {
+        edges.push({ from: exitId, to: result.entryId, type: 'sequential' });
+      }
+    }
+    lastExitIds = result.exitIds;
+  }
+  return { entryId: firstBlockId, exitIds: lastExitIds, nextId: currentId };
+}
+
+/** Synthetic block so an empty `if` / loop body still contributes a CFG node. */
+function emptyBodyBlock(
+  node: Node,
+  startId: number,
+  blocks: CFGBlock[],
+): StatementsResult {
+  const block: CFGBlock = {
+    id: startId,
+    type: 'normal',
+    start_line: node.startPosition.row + 1,
+    end_line: node.endPosition.row + 1,
+    start_column: node.startPosition.column,
+  };
+  blocks.push(block);
+  return { entryId: startId, exitIds: [startId], nextId: startId + 1 };
 }
 
 /**
@@ -419,8 +704,12 @@ function processIfStatement(
   // Process consequence (then branch)
   const consequence = stmt.childForFieldName('consequence');
   if (consequence) {
-    const thenResult = processStatement(consequence, currentId, blocks, edges, dialect);
+    let thenResult = processStatement(consequence, currentId, blocks, edges, dialect);
     currentId = thenResult.nextId;
+    if (thenResult.entryId === -1) {
+      thenResult = emptyBodyBlock(consequence, currentId, blocks);
+      currentId = thenResult.nextId;
+    }
 
     edges.push({
       from: condBlock.id,
@@ -431,22 +720,46 @@ function processIfStatement(
     exitIds.push(...thenResult.exitIds);
   }
 
-  // Process alternative (else branch)
-  const alternative = stmt.childForFieldName('alternative');
-  if (alternative) {
-    const elseResult = processStatement(alternative, currentId, blocks, edges, dialect);
-    currentId = elseResult.nextId;
-
-    edges.push({
-      from: condBlock.id,
-      to: elseResult.entryId,
-      type: 'false',
-    });
-
-    exitIds.push(...elseResult.exitIds);
-  } else {
+  // Python `if` may have several `alternative` fields (`elif` / `else`).
+  const alternatives = fieldChildren(stmt, 'alternative');
+  if (alternatives.length === 0) {
     // No else branch - condition block can exit directly
     exitIds.push(condBlock.id);
+  } else {
+    let falseFrom = condBlock.id;
+    let lastWasOpenElif = false;
+    for (const alternative of alternatives) {
+      const elseNode = alternative.type === 'else_clause'
+        ? (unwrapElseClause(alternative) ?? alternative)
+        : alternative;
+      let elseResult = processStatement(elseNode, currentId, blocks, edges, dialect);
+      currentId = elseResult.nextId;
+      if (elseResult.entryId === -1) {
+        elseResult = emptyBodyBlock(elseNode, currentId, blocks);
+        currentId = elseResult.nextId;
+      }
+
+      edges.push({
+        from: falseFrom,
+        to: elseResult.entryId,
+        type: 'false',
+      });
+
+      if (alternative.type === 'elif_clause') {
+        // The elif processor already recorded its then-body exits; its
+        // condition remains the false-branch source for the next arm.
+        exitIds.push(...elseResult.exitIds.filter(id => id !== elseResult.entryId));
+        falseFrom = elseResult.entryId;
+        lastWasOpenElif = !fieldChildren(alternative, 'alternative').length
+          && !alternative.childForFieldName('alternative');
+      } else {
+        exitIds.push(...elseResult.exitIds);
+        lastWasOpenElif = false;
+      }
+    }
+    if (lastWasOpenElif) {
+      exitIds.push(falseFrom);
+    }
   }
 
   return {
@@ -481,8 +794,12 @@ function processForStatement(
   // Process body
   const body = stmt.childForFieldName('body');
   if (body) {
-    const bodyResult = processStatement(body, currentId, blocks, edges, dialect);
+    let bodyResult = processStatement(body, currentId, blocks, edges, dialect);
     currentId = bodyResult.nextId;
+    if (bodyResult.entryId === -1) {
+      bodyResult = emptyBodyBlock(body, currentId, blocks);
+      currentId = bodyResult.nextId;
+    }
 
     // Connect loop to body (true branch)
     edges.push({
@@ -603,11 +920,11 @@ function processTryStatement(
     exitIds.push(...bodyResult.exitIds);
   }
 
-  // Process catch clauses
+  // Process catch clauses (Java/JS `catch_clause`, Python `except_clause`)
   for (let i = 0; i < stmt.childCount; i++) {
     const child = stmt.child(i);
-    if (child?.type === 'catch_clause') {
-      const catchBody = child.childForFieldName('body');
+    if (child?.type === 'catch_clause' || child?.type === 'except_clause') {
+      const catchBody = child.childForFieldName('body') ?? lastBlockChild(child);
       if (catchBody) {
         const catchResult = processStatements(catchBody, currentId, blocks, edges, dialect);
         currentId = catchResult.nextId;
@@ -626,14 +943,14 @@ function processTryStatement(
     }
   }
 
-  // Process finally clause (Java: finally, JS: finalizer). C# has no field —
-  // the `finally_clause` is a child node whose body is a `block`.
+  // Process finally clause (Java: finally, JS: finalizer). C# / Python have no
+  // field — the `finally_clause` is a child node whose body is a `block`.
   let finallyClause = stmt.childForFieldName('finally') ?? stmt.childForFieldName('finalizer');
-  if (!finallyClause && dialect === 'csharp') {
+  if (!finallyClause && (dialect === 'csharp' || dialect === 'python')) {
     for (let i = 0; i < stmt.childCount; i++) {
       const child = stmt.child(i);
       if (child?.type === 'finally_clause') {
-        finallyClause = lastBlockChild(child);
+        finallyClause = child.childForFieldName('body') ?? lastBlockChild(child);
         break;
       }
     }
@@ -689,32 +1006,35 @@ function processSwitchStatement(
 
   const exitIds: number[] = [];
 
-  // Find switch body
-  const body = stmt.childForFieldName('body');
-  if (body) {
-    // Per-case containers: JS `switch_case`/`switch_default`,
-    // C# `switch_section`, Java `switch_block_statement_group`/`switch_rule`.
-    const caseTypes =
-      dialect === 'js'
-        ? ['switch_case', 'switch_default']
-        : dialect === 'csharp'
-          ? ['switch_section']
-          : ['switch_block_statement_group', 'switch_rule'];
+  // Find switch body. Go switch/select keep cases as direct children.
+  const body = stmt.childForFieldName('body') ?? stmt;
+  const caseTypes = switchCaseTypes(dialect);
 
-    for (let i = 0; i < body.childCount; i++) {
-      const child = body.child(i);
-      if (child && caseTypes.includes(child.type)) {
-        const caseResult = processStatements(child, currentId, blocks, edges, dialect);
-        currentId = caseResult.nextId;
+  for (let i = 0; i < body.childCount; i++) {
+    const child = body.child(i);
+    if (child && caseTypes.includes(child.type)) {
+      const caseResult = processSwitchCase(child, currentId, blocks, edges, dialect);
+      currentId = caseResult.nextId;
 
-        if (caseResult.entryId !== -1) {
-          edges.push({
-            from: switchBlock.id,
-            to: caseResult.entryId,
-            type: 'sequential',
-          });
-          exitIds.push(...caseResult.exitIds);
-        }
+      if (caseResult.entryId !== -1) {
+        edges.push({
+          from: switchBlock.id,
+          to: caseResult.entryId,
+          type: 'sequential',
+        });
+        exitIds.push(...caseResult.exitIds);
+      } else {
+        // Empty case still counts as a decision arm.
+        const empty: CFGBlock = {
+          id: currentId++,
+          type: 'normal',
+          start_line: child.startPosition.row + 1,
+          end_line: child.endPosition.row + 1,
+          start_column: child.startPosition.column,
+        };
+        blocks.push(empty);
+        edges.push({ from: switchBlock.id, to: empty.id, type: 'sequential' });
+        exitIds.push(empty.id);
       }
     }
   }
@@ -751,7 +1071,7 @@ function buildBashCFG(tree: Tree, startId: number, cache?: NodeCache): CFG {
   for (const func of functions) {
     const body = func.childForFieldName('body');
     if (!body) continue;
-    const { blocks, edges, nextId } = buildMethodCFG(body, blockIdCounter, 'java');
+    const { blocks, edges, nextId } = buildMethodCFG(body, blockIdCounter, 'bash');
     allBlocks.push(...blocks);
     allEdges.push(...edges);
     blockIdCounter = nextId;
@@ -781,7 +1101,7 @@ function buildBashCFG(tree: Tree, startId: number, cache?: NodeCache): CFG {
     let firstBlockId = -1;
 
     for (const stmt of topLevelStatements) {
-      const result = processStatement(stmt, blockIdCounter, allBlocks, allEdges, 'java');
+      const result = processStatement(stmt, blockIdCounter, allBlocks, allEdges, 'bash');
       blockIdCounter = result.nextId;
 
       if (firstBlockId === -1) {
@@ -825,6 +1145,7 @@ function isBashStatement(node: Node): boolean {
     'variable_assignment',
     'if_statement',
     'for_statement',
+    'c_style_for_statement',
     'while_statement',
     'case_statement',
     'pipeline',
@@ -842,6 +1163,12 @@ function isBashStatement(node: Node): boolean {
  */
 function isStatement(node: Node, dialect: Dialect): boolean {
   if (dialect === 'csharp') return csharpStatementTypes.has(node.type);
+  if (dialect === 'go') return goStatementTypes.has(node.type);
+  if (dialect === 'python') return pythonStatementTypes.has(node.type);
+  if (dialect === 'bash') return isBashStatement(node) || node.type === 'elif_clause' || node.type === 'else_clause';
+  if (dialect === 'rust') {
+    return node.isNamed && node.type !== 'line_comment' && node.type !== 'block_comment';
+  }
 
   const javaStatementTypes = new Set([
     'local_variable_declaration',
@@ -894,6 +1221,60 @@ function isStatement(node: Node, dialect: Dialect): boolean {
 // C# statement node types (grammar diverges from Java on declarations,
 // iteration and scoped blocks). Kept module-level so `isStatement` allocates
 // it once rather than per call.
+const goStatementTypes = new Set([
+  'short_var_declaration',
+  'var_declaration',
+  'const_declaration',
+  'assignment_statement',
+  'expression_statement',
+  'if_statement',
+  'for_statement',
+  'expression_switch_statement',
+  'type_switch_statement',
+  'select_statement',
+  'return_statement',
+  'go_statement',
+  'defer_statement',
+  'send_statement',
+  'inc_statement',
+  'dec_statement',
+  'labeled_statement',
+  'goto_statement',
+  'fallthrough_statement',
+  'break_statement',
+  'continue_statement',
+  'block',
+  'statement_list',
+]);
+
+const pythonStatementTypes = new Set([
+  'expression_statement',
+  'if_statement',
+  'elif_clause',
+  'else_clause',
+  'for_statement',
+  'while_statement',
+  'try_statement',
+  'match_statement',
+  'return_statement',
+  'raise_statement',
+  'break_statement',
+  'continue_statement',
+  'pass_statement',
+  'assert_statement',
+  'delete_statement',
+  'global_statement',
+  'nonlocal_statement',
+  'import_statement',
+  'import_from_statement',
+  'future_import_statement',
+  'with_statement',
+  'function_definition',
+  'class_definition',
+  'decorated_definition',
+  'block',
+]);
+
 const csharpStatementTypes = new Set([
   'local_declaration_statement',
   'expression_statement',
@@ -944,7 +1325,7 @@ function buildGoCFG(tree: Tree, blockIdCounter: number, cache?: NodeCache): CFG 
     const body = func.childForFieldName('body');
     if (!body || body.type !== 'block') continue;
 
-    const { blocks, edges, nextId } = buildMethodCFG(body, blockIdCounter, 'java');
+    const { blocks, edges, nextId } = buildMethodCFG(body, blockIdCounter, 'go');
     allBlocks.push(...blocks);
     allEdges.push(...edges);
     blockIdCounter = nextId;
@@ -973,25 +1354,43 @@ function buildGoCFG(tree: Tree, blockIdCounter: number, cache?: NodeCache): CFG 
  * Check if a Go node is a statement-like construct.
  */
 function isGoStatement(node: Node): boolean {
-  const goStatementTypes = new Set([
-    'short_var_declaration',
-    'var_declaration',
-    'assignment_statement',
-    'expression_statement',
-    'if_statement',
-    'for_statement',
-    'switch_statement',
-    'type_switch_statement',
-    'select_statement',
-    'return_statement',
-    'go_statement',
-    'defer_statement',
-    'send_statement',
-    'inc_statement',
-    'dec_statement',
-    'block',
-    'type_declaration',
-    'const_declaration',
-  ]);
-  return goStatementTypes.has(node.type);
+  return goStatementTypes.has(node.type) || node.type === 'type_declaration';
+}
+
+// =============================================================================
+// Python / Rust CFG builders
+// =============================================================================
+
+function buildPythonCFG(tree: Tree, blockIdCounter: number, cache?: NodeCache): CFG {
+  const allBlocks: CFGBlock[] = [];
+  const allEdges: CFGEdge[] = [];
+
+  const functions = getNodesFromCache(tree.rootNode, 'function_definition', cache);
+  for (const func of functions) {
+    const body = func.childForFieldName('body');
+    if (!body) continue;
+    const { blocks, edges, nextId } = buildMethodCFG(body, blockIdCounter, 'python');
+    allBlocks.push(...blocks);
+    allEdges.push(...edges);
+    blockIdCounter = nextId;
+  }
+
+  return { blocks: allBlocks, edges: allEdges };
+}
+
+function buildRustCFG(tree: Tree, blockIdCounter: number, cache?: NodeCache): CFG {
+  const allBlocks: CFGBlock[] = [];
+  const allEdges: CFGEdge[] = [];
+
+  const functions = getNodesFromCache(tree.rootNode, 'function_item', cache);
+  for (const func of functions) {
+    const body = func.childForFieldName('body');
+    if (!body || body.type !== 'block') continue;
+    const { blocks, edges, nextId } = buildMethodCFG(body, blockIdCounter, 'rust');
+    allBlocks.push(...blocks);
+    allEdges.push(...edges);
+    blockIdCounter = nextId;
+  }
+
+  return { blocks: allBlocks, edges: allEdges };
 }

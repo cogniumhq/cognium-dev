@@ -114,6 +114,9 @@ export function extractTypes(
   if (effectiveLanguage === 'csharp') {
     return extractCSharpTypes(tree, cache);
   }
+  if (effectiveLanguage === 'bash') {
+    return extractBashTypes(tree, cache);
+  }
   return extractJavaTypes(tree, cache, options);
 }
 
@@ -2699,6 +2702,44 @@ function extractGoParameters(params: Node): ParameterInfo[] {
 /**
  * Find child node by type.
  */
+/**
+ * Extract Bash functions as methods of a synthetic module type so metric
+ * passes can attribute per-function values (`cyclomatic_complexity`, WMC).
+ */
+function extractBashTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
+  const functions = getNodesFromCache(tree.rootNode, 'function_definition', cache);
+  if (functions.length === 0) return [];
+
+  const methods: MethodInfo[] = [];
+  for (const func of functions) {
+    const nameNode = func.childForFieldName('name');
+    if (!nameNode) continue;
+    methods.push({
+      name: getNodeText(nameNode),
+      return_type: null,
+      parameters: [],
+      annotations: [],
+      modifiers: [],
+      start_line: func.startPosition.row + 1,
+      end_line: func.endPosition.row + 1,
+    });
+  }
+  if (methods.length === 0) return [];
+
+  return [{
+    name: '<module>',
+    kind: 'class',
+    package: null,
+    extends: null,
+    implements: [],
+    annotations: [],
+    methods,
+    fields: [],
+    start_line: 1,
+    end_line: tree.rootNode.endPosition.row + 1,
+  }];
+}
+
 function findChildByType(node: Node, type: string): Node | null {
   for (let i = 0; i < node.childCount; i++) {
     const child = node.child(i);
