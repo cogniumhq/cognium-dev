@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Java: `CliMainReflectionSuppressPass` drops only argv-backed reflection sinks (#1654).** A file-level `main(String[] args)` no longer suppresses `Class.forName` fed by a non-argv parameter, so a library class with a demo `main` keeps its CWE-94 sink. CLI shapes that load a class from `args` (including the ANTLR `TestRig` constructor/field chain) stay suppressed.
 - **fp@0: hex literals ending in `f`, `F`, `d` or `D` keep that digit in their label (#1593).** `literalLabel` stripped a trailing `f/F/d/D` from every numeric literal as a type suffix, so `0xFF` was labelled as `0xF` (15) and `0xD` as `0`. Hex literals now drop only the `l`/`L`/`n` suffixes; decimal and float literals are unchanged. fp@0 hashes change for function bodies that contain such hex literals, so stored fingerprints for those functions differ after this release.
 - **JS/TS: `.innerHTML` text inside string literals is not an XSS sink (#1652 S1).** Sink filtering drops XSS when every `.innerHTML` / `.outerHTML` setter mention on the line lives inside quotes (Vue probe codegen and similar). Dogfood tests cover `go-backend.ts`, `java-backend.ts`, and `vue-template-xss-pass.ts`.
 - **Bash: LLM05 model-output function parameters are `network_input` sources (#1645 S2).** Trust-regression aisec handlers bind model text as `local model_output="$1"` / `clause="$1"` inside functions (not script CLI args per #73); those bindings are now seeded so flows reach `eval` / interpolated SQL sinks.

@@ -1,9 +1,11 @@
 /**
  * Tests for Pass #110: cli-main-reflection-suppress (category: security)
  *
- * Verifies the per-file Java heuristic that drops reflection
- * `code_injection` sinks in fat-jar CLI tool files (cognium-dev #162
- * Option B).
+ * Verifies the Java heuristic that drops reflection `code_injection`
+ * sinks whose taint comes from `main`'s `args` in fat-jar CLI tool
+ * files (cognium-dev #162 Option B, narrowed by #1654). Stand-alone
+ * harness runs below supply types and sinks without source, so argv
+ * origin cannot be proven and those sinks stay.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -141,21 +143,21 @@ const MAIN_METHOD = makeMethod(
 );
 
 // ---------------------------------------------------------------------------
-// TP: Sinks that MUST be dropped
+// TP: File-level CLI signal without argv evidence MUST keep sinks (#1654)
 // ---------------------------------------------------------------------------
 
-describe('CliMainReflectionSuppressPass — true-positive drops', () => {
-  it('TP-1: main + loadClass sink → dropped', () => {
+describe('CliMainReflectionSuppressPass — argv origin required', () => {
+  it('TP-1: main + loadClass sink without argv evidence → kept', () => {
     const { kept, cliMainSignal, droppedCount } = runOn({
       types: [makeType({ name: 'TestRig', methods: [MAIN_METHOD] })],
       sinks: [reflSink('loadClass')],
     });
     expect(cliMainSignal).toBe(true);
-    expect(kept).toHaveLength(0);
-    expect(droppedCount).toBe(1);
+    expect(kept).toHaveLength(1);
+    expect(droppedCount).toBe(0);
   });
 
-  it('TP-2: main + Class.forName + Constructor.newInstance + Method.invoke → all dropped', () => {
+  it('TP-2: main + reflection sinks without argv evidence → all kept', () => {
     const { kept, droppedCount } = runOn({
       types: [makeType({ name: 'TestRig', methods: [MAIN_METHOD] })],
       sinks: [
@@ -166,32 +168,33 @@ describe('CliMainReflectionSuppressPass — true-positive drops', () => {
         reflSink('getMethod'),
       ],
     });
-    expect(kept).toHaveLength(0);
-    expect(droppedCount).toBe(5);
+    expect(kept).toHaveLength(5);
+    expect(droppedCount).toBe(0);
   });
 
-  it('TP-3: fully-qualified String[] parameter type still matches', () => {
+  it('TP-3: fully-qualified String[] parameter type still matches the CLI signal', () => {
     const method = makeMethod(
       'main',
       [makeParam('args', 'java.lang.String[]')],
       [],
       ['public', 'static'],
     );
-    const { kept, droppedCount } = runOn({
+    const { cliMainSignal, kept, droppedCount } = runOn({
       types: [makeType({ name: 'CLI', methods: [method] })],
       sinks: [reflSink('loadClass')],
     });
-    expect(kept).toHaveLength(0);
-    expect(droppedCount).toBe(1);
+    expect(cliMainSignal).toBe(true);
+    expect(kept).toHaveLength(1);
+    expect(droppedCount).toBe(0);
   });
 
-  it('TP-4: main + defineClass → dropped', () => {
+  it('TP-4: main + defineClass without argv evidence → kept', () => {
     const { kept, droppedCount } = runOn({
       types: [makeType({ name: 'CLI', methods: [MAIN_METHOD] })],
       sinks: [reflSink('defineClass')],
     });
-    expect(kept).toHaveLength(0);
-    expect(droppedCount).toBe(1);
+    expect(kept).toHaveLength(1);
+    expect(droppedCount).toBe(0);
   });
 });
 
@@ -367,7 +370,7 @@ describe('CliMainReflectionSuppressPass — recall guards', () => {
     expect(kept).toHaveLength(1);
   });
 
-  it('TN-14: mixed drop set — reflection dropped, script eval kept', () => {
+  it('TN-14: mixed drop set without argv evidence — reflection and script eval kept', () => {
     const { kept, droppedCount } = runOn({
       types: [makeType({ name: 'CLI', methods: [MAIN_METHOD] })],
       sinks: [
@@ -376,8 +379,7 @@ describe('CliMainReflectionSuppressPass — recall guards', () => {
         reflSink('newInstance'),
       ],
     });
-    expect(droppedCount).toBe(2);
-    expect(kept).toHaveLength(1);
-    expect(kept[0].method).toBe('eval');
+    expect(droppedCount).toBe(0);
+    expect(kept).toHaveLength(3);
   });
 });

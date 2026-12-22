@@ -1,11 +1,13 @@
 /**
- * CliMainReflectionSuppressPass — cognium-dev #162 Option B
+ * CliMainReflectionSuppressPass — cognium-dev #162 Option B, narrowed by #1654
  *
- * Drops Java reflection `code_injection` sinks in files that look like
- * a fat-jar CLI tool's own artifact — files that ship a `main(String[])`
- * entry point AND carry no web-framework entry-point signal anywhere
- * in the file. The `main(String[])` on the same compilation unit *is*
- * the trust boundary; the caller is the OS shell that invoked the jar.
+ * Drops Java reflection `code_injection` sinks whose class-name (or
+ * receiver) taint comes from `main(String[])`'s `args`, in files that
+ * look like a fat-jar CLI tool's own artifact — files that ship a
+ * `main(String[])` entry point AND carry no web-framework entry-point
+ * signal anywhere in the file. The `main(String[])` on the same
+ * compilation unit is the trust boundary for argv; a demo `main` on a
+ * library class does not make every other method's parameters argv.
  *
  * Motivation (from the ticket):
  *
@@ -54,11 +56,16 @@
  * (the authoritative sink array consumed by `TaintPropagationPass` and
  * folded into `taint.sinks` by `analyzer.ts`) every sink whose
  * `type === 'code_injection'` AND `method` is a Java reflection
- * / ClassLoader surface method. The gate does NOT touch other
- * `code_injection` shapes: ScriptEngine.eval / GroovyShell.evaluate /
- * SpEL `parseExpression` remain flagged in CLI tools because they
- * evaluate scripts (a genuinely dangerous CLI misuse), not just class
- * names.
+ * / ClassLoader surface method AND whose dangerous argument or
+ * reflection receiver is derived from `main`'s `args` (including
+ * aliases, same-file helpers, constructor parameters, and fields
+ * assigned from argv). A `Class.forName` fed by a non-argv parameter
+ * stays, even when the same file declares a demo `main` (#1654).
+ * The gate does NOT touch other `code_injection` shapes:
+ * ScriptEngine.eval / GroovyShell.evaluate / SpEL `parseExpression`
+ * remain flagged in CLI tools because they evaluate scripts (a
+ * genuinely dangerous CLI misuse), not just class names.
+ * Unproven argv origin keeps the sink (recall-safe).
  *
  * ## Pipeline slot
  *
@@ -74,6 +81,8 @@
  *   the gate. Recall preserved for `@RestController` classes,
  *   `HttpServlet` subclasses, Netty handlers, Jenkins plugins, and
  *   Kafka/JMS listeners that happen to also expose a `main`.
+ *   Argv-origin that cannot be proven also keeps the sink, so a
+ *   library `Class.forName(tag)` next to a demo `main` is reported.
  * - Reflection-only: `Runtime.exec`, `ProcessBuilder.start`,
  *   `Statement.execute`, `ObjectInputStream.readObject`, SpEL,
  *   Groovy, ScriptEngine — all unaffected.
@@ -81,6 +90,7 @@
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
+import type { CallInfo, MethodInfo, TaintSink, TypeInfo } from '../../types/index.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 
 export interface CliMainReflectionSuppressResult {
@@ -249,6 +259,237 @@ function isMainMethod(name: string, paramTypes: readonly (string | null)[]): boo
   return bare === 'String[]' || bare === 'java.lang.String[]';
 }
 
+interface MethodRef {
+  type: TypeInfo;
+  method: MethodInfo;
+}
+
+interface ArgvTaint {
+  /** method.start_line → names in that method derived from main's args. */
+  namesByMethod: Map<number, Set<string>>;
+  /** Field names assigned from argv-derived values. */
+  fields: Set<string>;
+  /** method.start_line → locals holding a Class/Constructor/Method loaded via argv reflection. */
+  reflectionByMethod: Map<number, Set<string>>;
+  methods: MethodRef[];
+}
+
+const MAX_ARGV_ROUNDS = 12;
+
+function wordRe(name: string): RegExp {
+  return new RegExp(`(?<![\\w$])${name.replace(/\$/g, '\\$')}(?![\\w$])`);
+}
+
+function stripJavaNoise(line: string): string {
+  let s = line.replace(/\/\/.*$/, '');
+  s = s.replace(/"(?:\\.|[^"\\])*"/g, '""');
+  s = s.replace(/'(?:\\.|[^'\\])*'/g, "''");
+  return s;
+}
+
+function enclosingMethod(methods: readonly MethodRef[], line: number): MethodRef | undefined {
+  let best: MethodRef | undefined;
+  for (const ref of methods) {
+    if (line < ref.method.start_line || line > ref.method.end_line) continue;
+    if (!best || ref.method.end_line - ref.method.start_line < best.method.end_line - best.method.start_line) {
+      best = ref;
+    }
+  }
+  return best;
+}
+
+function namesOf(map: Map<number, Set<string>>, method: MethodInfo): Set<string> {
+  let set = map.get(method.start_line);
+  if (!set) {
+    set = new Set();
+    map.set(method.start_line, set);
+  }
+  return set;
+}
+
+function addName(map: Map<number, Set<string>>, method: MethodInfo, name: string): boolean {
+  const set = namesOf(map, method);
+  if (set.has(name)) return false;
+  set.add(name);
+  return true;
+}
+
+function expressionMentions(expr: string, names: ReadonlySet<string>, fields: ReadonlySet<string>): boolean {
+  const cleaned = stripJavaNoise(expr);
+  for (const name of names) {
+    if (wordRe(name).test(cleaned)) return true;
+  }
+  for (const field of fields) {
+    if (wordRe(field).test(cleaned)) return true;
+  }
+  return false;
+}
+
+function resolveCallee(call: CallInfo, types: readonly TypeInfo[]): MethodRef | undefined {
+  const arity = call.arguments.length;
+  const matches: MethodRef[] = [];
+  for (const type of types) {
+    for (const method of type.methods) {
+      if (method.name !== call.method_name) continue;
+      if (method.parameters.length !== arity) continue;
+      matches.push({ type, method });
+    }
+  }
+  if (matches.length === 1) return matches[0];
+  if (call.receiver_type) {
+    const typed = matches.filter((m) => m.type.name === call.receiver_type);
+    if (typed.length === 1) return typed[0];
+  }
+  if (call.is_constructor) {
+    const ctors = matches.filter((m) => m.type.name === call.method_name);
+    if (ctors.length === 1) return ctors[0];
+  }
+  return undefined;
+}
+
+function assignmentParts(line: string): { lhs: string; rhs: string } | undefined {
+  const cleaned = stripJavaNoise(line);
+  const eq = cleaned.search(/(?<![!<>=])=(?!=)/);
+  if (eq < 0) return undefined;
+  const lhs = cleaned.slice(0, eq);
+  const rhs = cleaned.slice(eq + 1).replace(/;\s*$/, '').trim();
+  const lhsName = lhs.match(/([A-Za-z_$][\w$]*)\s*$/)?.[1];
+  if (!lhsName || !rhs) return undefined;
+  return { lhs: lhsName, rhs };
+}
+
+function receiverRoot(receiver: string | null): string | null {
+  if (!receiver) return null;
+  const m = receiver.trim().match(/^([A-Za-z_$][\w$]*)/);
+  return m ? m[1] : null;
+}
+
+function rhsIsReflectionCall(rhs: string): boolean {
+  for (const method of REFLECTION_SINK_METHODS) {
+    if (new RegExp(`\\b${method}\\s*\\(`).test(rhs)) return true;
+  }
+  return false;
+}
+
+/**
+ * Intra-file argv taint from every `main(String[])` parameter.
+ * Tracks aliases, same-file helper/constructor parameters, fields
+ * written from argv, and locals that hold a class loaded through
+ * argv-driven reflection (the ANTLR TestRig chain).
+ */
+function collectArgvTaint(
+  types: readonly TypeInfo[],
+  calls: readonly CallInfo[],
+  code: string,
+): ArgvTaint {
+  const methods: MethodRef[] = [];
+  const fieldNames = new Set<string>();
+  for (const type of types) {
+    for (const field of type.fields) fieldNames.add(field.name);
+    for (const method of type.methods) methods.push({ type, method });
+  }
+
+  const namesByMethod = new Map<number, Set<string>>();
+  const reflectionByMethod = new Map<number, Set<string>>();
+  const fields = new Set<string>();
+  const lines = code.split('\n');
+
+  for (const ref of methods) {
+    const paramTypes = ref.method.parameters.map((p) => p.type);
+    if (!isMainMethod(ref.method.name, paramTypes)) continue;
+    const argName = ref.method.parameters[0]?.name;
+    if (argName) addName(namesByMethod, ref.method, argName);
+  }
+
+  for (let round = 0; round < MAX_ARGV_ROUNDS; round++) {
+    let grew = false;
+
+    for (const call of calls) {
+      const caller = enclosingMethod(methods, call.location.line);
+      if (!caller) continue;
+      const callerNames = namesOf(namesByMethod, caller.method);
+      const callee = resolveCallee(call, types);
+      if (!callee) continue;
+      call.arguments.forEach((arg, i) => {
+        const param = callee.method.parameters[i];
+        if (!param) return;
+        if (expressionMentions(arg.expression, callerNames, fields)) {
+          if (addName(namesByMethod, callee.method, param.name)) grew = true;
+        }
+      });
+    }
+
+    for (const ref of methods) {
+      const methodNames = namesOf(namesByMethod, ref.method);
+      const methodReflection = namesOf(reflectionByMethod, ref.method);
+      const start = Math.max(1, ref.method.start_line);
+      const end = Math.min(lines.length, ref.method.end_line);
+      for (let lineNo = start; lineNo <= end; lineNo++) {
+        const raw = lines[lineNo - 1] ?? '';
+        const parts = assignmentParts(raw);
+        if (!parts) continue;
+        const rhsTainted = expressionMentions(parts.rhs, methodNames, fields);
+        const rhsReflection =
+          rhsIsReflectionCall(parts.rhs) &&
+          (rhsTainted || expressionMentions(parts.rhs, methodReflection, new Set()));
+        const rhsFromReflectionLocal = [...methodReflection].some((n) => wordRe(n).test(stripJavaNoise(parts.rhs)));
+
+        if (rhsTainted && !methodNames.has(parts.lhs)) {
+          methodNames.add(parts.lhs);
+          grew = true;
+        }
+        if ((rhsReflection || rhsFromReflectionLocal) && !methodReflection.has(parts.lhs)) {
+          methodReflection.add(parts.lhs);
+          grew = true;
+        }
+        if (rhsTainted && fieldNames.has(parts.lhs) && !fields.has(parts.lhs)) {
+          fields.add(parts.lhs);
+          grew = true;
+        }
+      }
+    }
+
+    if (!grew) break;
+  }
+
+  return { namesByMethod, fields, reflectionByMethod, methods };
+}
+
+function sinkTaintComesFromMainArgs(
+  sink: TaintSink,
+  calls: readonly CallInfo[],
+  argv: ArgvTaint,
+  code: string,
+): boolean {
+  if (!code) return false;
+  const method = enclosingMethod(argv.methods, sink.line);
+  const methodNames = method ? namesOf(argv.namesByMethod, method.method) : new Set<string>();
+  const methodReflection = method ? namesOf(argv.reflectionByMethod, method.method) : new Set<string>();
+
+  const call = calls.find(
+    (c) => c.location.line === sink.line && c.method_name === sink.method,
+  );
+
+  if (call) {
+    const positions = sink.argPositions && sink.argPositions.length > 0
+      ? sink.argPositions
+      : call.arguments.map((a) => a.position);
+    for (const pos of positions) {
+      const arg = call.arguments.find((a) => a.position === pos);
+      if (arg && expressionMentions(arg.expression, methodNames, argv.fields)) return true;
+    }
+    const recv = receiverRoot(call.receiver);
+    if (recv && (methodNames.has(recv) || methodReflection.has(recv) || argv.fields.has(recv))) {
+      return true;
+    }
+    return false;
+  }
+
+  const line = code.split('\n')[sink.line - 1] ?? '';
+  return expressionMentions(line, methodNames, argv.fields) ||
+    expressionMentions(line, methodReflection, new Set());
+}
+
 export class CliMainReflectionSuppressPass
   implements AnalysisPass<CliMainReflectionSuppressResult>
 {
@@ -334,6 +575,7 @@ export class CliMainReflectionSuppressPass
       ? ctx.getResult<SinkFilterResult>('sink-filter').sinks
       : graph.ir.taint.sinks;
 
+    const argvTaint = collectArgvTaint(types, graph.ir.calls, ctx.code);
     let droppedCount = 0;
     const kept = sinks.filter((sink) => {
       const reflectionSink =
@@ -342,6 +584,9 @@ export class CliMainReflectionSuppressPass
       if (!reflectionSink) return true;
       if (!sink.method) return true;
       if (!REFLECTION_SINK_METHODS.has(sink.method)) return true;
+      if (!sinkTaintComesFromMainArgs(sink, graph.ir.calls, argvTaint, ctx.code)) {
+        return true;
+      }
       droppedCount++;
       return false;
     });

@@ -6,11 +6,12 @@ import { analyze, initAnalyzer } from '../../src/index.js';
  * artifact reflection suppression.
  *
  * The `CliMainReflectionSuppressPass` (canonical #110) drops reflection
- * `code_injection` sinks in Java files that declare `main(String[] args)`
- * AND carry no web-framework Tier-1 signal (no `@RestController` /
- * `@Controller` / `@Service` / `@Component` / `@Path` / `@WebServlet` /
- * `@ServerEndpoint` class-level annotations; no Spring/JAX-RS method
- * annotations; no HttpServlet/Filter/Netty handler supertypes).
+ * `code_injection` sinks whose taint comes from `main`'s `args` in Java
+ * files that declare `main(String[] args)` AND carry no web-framework
+ * Tier-1 signal (no `@RestController` / `@Controller` / `@Service` /
+ * `@Component` / `@Path` / `@WebServlet` / `@ServerEndpoint` class-level
+ * annotations; no Spring/JAX-RS method annotations; no
+ * HttpServlet/Filter/Netty handler supertypes).
  *
  * Rationale: fat-jar developer CLI tools (antlr `TestRig`, `javac`,
  * `java -jar`, `python -m`) documented to reflectively load user-supplied
