@@ -107,7 +107,9 @@ describe('#387 Java: a source read after the sink does not pair with it when no 
     const { flows, findings } = await run(LOOP, 'LoopCarry.java');
     expect(flows.length).toBeGreaterThan(0);
     expect(findings).toHaveLength(4);
-    expect(findings.some(f => f.source.line === 14 && f.sink.line === 13)).toBe(true);
+    // #1660 — sink 13 is flow-backed from the earlier `saved` read. Dedup
+    // keeps that proven path over a later loop-carried proximity pairing.
+    expect(findings.some(f => f.sink.line === 13 && f.verification.flow_backed === true)).toBe(true);
   });
 
   it('keeps a constant-only servlet at zero findings', async () => {

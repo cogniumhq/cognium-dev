@@ -1070,6 +1070,19 @@ export interface Finding {
      * taint layer proved nothing in the file, so every finding reads `false`.
      */
     flow_backed?: boolean;
+    /**
+     * How this finding's source/sink pair was connected (cognium-dev#1660).
+     * Additive and optional so existing consumers keep working.
+     *
+     * - `'flow'`: a `taint.flows` entry joins this source line to this sink.
+     * - `'dfg_chain'`: a def-use chain from the source's own binding reaches
+     *   the sink argument, inside one function or through a field.
+     * - `'proximity'`: the pair was accepted by line proximity or a zero-hop
+     *   name match, with no data path behind it.
+     *
+     * `graph_path_exists` is true only for `'flow'` and `'dfg_chain'`.
+     */
+    path_kind?: 'flow' | 'dfg_chain' | 'proximity';
     llm_verified: boolean;
     llm_confidence: number;
     /**

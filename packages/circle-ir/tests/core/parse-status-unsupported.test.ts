@@ -1,9 +1,10 @@
 /**
  * Parse-status for languages with no grammar (#1307).
  *
- * `c` and `cpp` are `SupportedLanguage` values, but no tree-sitter grammar
- * ships for them, so `analyze()` threw ENOENT opening the missing wasm. It now
- * returns an empty IR whose `parse_status.state` is `unsupported`.
+ * `c` and `cpp` are `SupportedLanguage` values whose analysis is not
+ * implemented, so `analyze()` returns an empty IR whose `parse_status.state`
+ * is `unsupported` unless the caller configured a grammar. The C grammar
+ * itself ships as `tree-sitter-c.wasm` (#1656); C++ still has none.
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';

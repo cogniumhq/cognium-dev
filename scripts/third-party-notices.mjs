@@ -42,6 +42,10 @@ export const GRAMMARS = {
     package: 'tree-sitter-bash', version: '0.25.1',
     sha256: '8292919c88a0f7d3fb31d0cd0253ca5a9531bc1ede82b0537f2c63dd8abe6a7a',
   },
+  'tree-sitter-c.wasm': {
+    package: 'tree-sitter-c', version: '0.24.1',
+    sha256: 'c852c2a85ebf2beb636aa3b0ef7f7e70458684d74f6741b20dcb296885bed9f9',
+  },
   'tree-sitter-csharp.wasm': {
     package: 'tree-sitter-c-sharp', version: '0.23.5',
     sha256: '6f69e1cae44e1c32c1eccc170dc5a9778fb94ff716f71113fe1f8c4299aa2f40',
