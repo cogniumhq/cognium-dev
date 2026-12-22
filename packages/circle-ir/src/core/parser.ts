@@ -519,15 +519,18 @@ export function isInitialized(): boolean {
 }
 
 /**
- * `SupportedLanguage` values with no grammar in `wasm/` (#1307). They parse
- * only when the caller supplies one through `languagePaths` or
- * `languageModules`.
+ * `SupportedLanguage` values `analyze()` does not parse by default (#1307).
+ * `tree-sitter-c.wasm` ships so callers can load and parse C (#1656); C
+ * analysis is not implemented, so `c` stays in this set and `analyze()`
+ * reports the file unsupported unless the caller configured a grammar.
+ * `cpp` has no bundled grammar.
  */
 const LANGUAGES_WITHOUT_BUNDLED_GRAMMAR: ReadonlySet<SupportedLanguage> = new Set<SupportedLanguage>(['c', 'cpp']);
 
 /**
- * Whether `parse()` has a grammar for `language`: one ships in `wasm/`, or the
- * caller configured one in `initParser()`.
+ * Whether `analyze()` will parse `language` by default: a grammar ships in
+ * `wasm/` and analysis is implemented, or the caller configured one in
+ * `initParser()`.
  */
 export function hasGrammar(language: SupportedLanguage): boolean {
   return !LANGUAGES_WITHOUT_BUNDLED_GRAMMAR.has(language)

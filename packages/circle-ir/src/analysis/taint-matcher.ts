@@ -1629,6 +1629,105 @@ function csEqualityGuardIndex(lines: string[]): Map<string, CsGuardEntry[]> {
   return map;
 }
 
+/**
+ * GraphQL executors whose `ExecuteAsync` runs a document, not SQL (#1662).
+ * HotChocolate uses `IRequestExecutor` / `IRequestExecutorResolver`;
+ * GraphQL.NET uses `IDocumentExecuter` (spelled with an `e`).
+ */
+const CSHARP_GRAPHQL_EXECUTOR_TYPES = new Set([
+  'IRequestExecutor',
+  'RequestExecutor',
+  'IRequestExecutorResolver',
+  'RequestExecutorProxy',
+  'IRequestExecutorAccessor',
+  'IDocumentExecuter',
+  'DocumentExecuter',
+  'IDocumentExecutor',
+  'DocumentExecutor',
+]);
+
+/** ADO.NET / Dapper types whose `ExecuteAsync` is a real SQL sink. */
+const CSHARP_ADO_SQL_TYPES = new Set([
+  'IDbConnection',
+  'DbConnection',
+  'SqlConnection',
+  'NpgsqlConnection',
+  'MySqlConnection',
+  'SqliteConnection',
+  'OracleConnection',
+  'OdbcConnection',
+  'OleDbConnection',
+  'IDbCommand',
+  'DbCommand',
+  'SqlCommand',
+  'NpgsqlCommand',
+  'MySqlCommand',
+  'SqliteCommand',
+  'OracleCommand',
+  'SqlMapper',
+]);
+
+const CSHARP_ADO_TYPE_RE =
+  /\b(?:IDbConnection|DbConnection|SqlConnection|NpgsqlConnection|MySqlConnection|SqliteConnection|OracleConnection|OdbcConnection|OleDbConnection|IDbCommand|DbCommand|SqlCommand|NpgsqlCommand|MySqlCommand|SqliteCommand|OracleCommand|SqlMapper|Dapper)\b/;
+
+function csharpUsingNamespace(line: string): string | null {
+  let t = line.trim();
+  if (t.startsWith('global ')) t = t.slice('global '.length).trim();
+  if (!t.startsWith('using ')) return null;
+  t = t.slice('using '.length).trim();
+  if (t.startsWith('static ')) t = t.slice('static '.length).trim();
+  if (t.endsWith(';')) t = t.slice(0, -1).trim();
+  return t || null;
+}
+
+function csharpFileHasUsingPrefix(sourceLines: string[], prefixes: readonly string[]): boolean {
+  for (const line of sourceLines) {
+    const ns = csharpUsingNamespace(line);
+    if (!ns) continue;
+    if (prefixes.some(p => ns === p || ns.startsWith(p + '.'))) return true;
+  }
+  return false;
+}
+
+function csharpSimpleTypeName(type: string | null | undefined): string | undefined {
+  if (!type) return undefined;
+  let bare = type.trim();
+  while (bare.endsWith('?')) bare = bare.slice(0, -1);
+  const generic = bare.indexOf('<');
+  if (generic >= 0) bare = bare.slice(0, generic);
+  const simple = bare.split('.').pop()?.trim();
+  return simple && simple !== 'var' ? simple : undefined;
+}
+
+/**
+ * True when a C# `ExecuteAsync` call is a GraphQL document execution, not
+ * Dapper / ADO.NET SQL (#1662).
+ *
+ * Suppress when the receiver is typed as a GraphQL executor, or when the
+ * file imports HotChocolate / GraphQL and no ADO.NET / Dapper type is
+ * involved. A resolved ADO.NET receiver, or a file that also uses those
+ * types, keeps the SQL sink so `conn.ExecuteAsync(sql + x)` still fires.
+ */
+function isCSharpGraphQlExecuteAsync(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+  sourceLines: string[] | undefined,
+): boolean {
+  if (language !== 'csharp') return false;
+  if (pattern.type !== 'sql_injection' || call.method_name !== 'ExecuteAsync') return false;
+
+  const receiverType = csharpSimpleTypeName(call.receiver_type);
+  if (receiverType && CSHARP_GRAPHQL_EXECUTOR_TYPES.has(receiverType)) return true;
+  if (receiverType && CSHARP_ADO_SQL_TYPES.has(receiverType)) return false;
+
+  if (!sourceLines || sourceLines.length === 0) return false;
+  if (!csharpFileHasUsingPrefix(sourceLines, ['HotChocolate', 'GraphQL'])) return false;
+  if (csharpFileHasUsingPrefix(sourceLines, ['Dapper', 'System.Data'])) return false;
+  if (CSHARP_ADO_TYPE_RE.test(sourceLines.join('\n'))) return false;
+  return true;
+}
+
 function isCSharpSsrfHostAllowlistGuarded(
   call: CallInfo,
   pattern: SinkPattern,
@@ -2900,6 +2999,13 @@ function findSinks(
         // allowlist (`if (host == "c") sink` / `if (host != "c") return; sink`).
         // cognium-ai#328 shape 1.
         if (isCSharpSsrfHostAllowlistGuarded(call, pattern, language, sourceLines)) {
+          continue;
+        }
+
+        // Skip C# GraphQL `ExecuteAsync` — HotChocolate / GraphQL.NET run a
+        // document, not SQL. The classless Dapper `ExecuteAsync` sink would
+        // otherwise match (#1662).
+        if (isCSharpGraphQlExecuteAsync(call, pattern, language, sourceLines)) {
           continue;
         }
 
