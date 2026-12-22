@@ -407,7 +407,8 @@ function processStatement(
     case 'using_statement':
     case 'lock_statement':
     case 'checked_statement':
-    case 'unsafe_statement': {
+    case 'unsafe_statement':
+    case 'with_statement': { // Python `with` (scoped, no branching)
       const inner = stmt.childForFieldName('body') ?? lastBlockChild(stmt);
       if (inner) return processStatement(inner, startId, blocks, edges, dialect);
       return processSimpleStatement(stmt, startId, blocks);

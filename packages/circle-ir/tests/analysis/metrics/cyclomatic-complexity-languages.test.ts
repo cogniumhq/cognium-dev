@@ -233,4 +233,28 @@ pick() {
     expect(countExtraDecisions('x = "a and b or c"  # if y', 'python', 1, 1)).toBe(0);
     expect(countExtraDecisions('return a ?? 0; // a && b', 'javascript', 1, 1)).toBe(1);
   });
+
+  it('Java: generic wildcards are not ternaries', () => {
+    const src = 'int f(List<? extends Number> xs, Map<String, ?> m, Class<?> c, List<? super T> s) {';
+    expect(countExtraDecisions(src, 'java', 1, 1)).toBe(0);
+    expect(countExtraDecisions('return a ? b : c;', 'java', 1, 1)).toBe(1);
+  });
+
+  it('Rust: zero-argument closures are not logical OR', () => {
+    expect(countExtraDecisions('let t = spawn(|| 1); let u = spawn(move || 2);', 'rust', 1, 1)).toBe(0);
+    expect(countExtraDecisions('x.unwrap_or_else(|| 0)', 'rust', 1, 1)).toBe(0);
+    expect(countExtraDecisions('if a || b {}', 'rust', 1, 1)).toBe(1);
+    expect(countExtraDecisions('if f(a) || v[0] {}', 'rust', 1, 1)).toBe(1);
+  });
+
+  it('Python: branches inside a with block are counted', async () => {
+    const code = `def f(x):
+    with open('a') as fh:
+        if x:
+            return fh.read()
+    return None
+`;
+    const r = await analyze(code, 'x.py', 'python');
+    expect(mccabe(r.metrics?.metrics).get('f')).toBe(2);
+  });
 });

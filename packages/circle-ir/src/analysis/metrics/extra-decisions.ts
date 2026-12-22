@@ -97,7 +97,9 @@ function scanDecisions(source: string, language: string): number {
       continue;
     }
     if (c === '|' && next === '|') {
-      count++;
+      // Rust: `||` after an operator, `(`, `,`, `=`, `move` or `return`
+      // opens a zero-argument closure (`spawn(|| …)`), not a logical OR.
+      if (language !== 'rust' || followsOperand(source, i)) count++;
       i += 2;
       continue;
     }
@@ -124,6 +126,11 @@ function scanDecisions(source: string, language: string): number {
         if (prev === ')' || prev === ']' || prev === '>' || isIdentChar(prev)) {
           count++;
         }
+        i++;
+        continue;
+      }
+      // Java generic wildcard (`List<?>`, `Map<String, ? extends T>`).
+      if (language === 'java' && isJavaWildcard(source, i)) {
         i++;
         continue;
       }
@@ -167,6 +174,29 @@ function isStatementIf(source: string, i: number): boolean {
   let j = i - 1;
   while (j >= 0 && (source[j] === ' ' || source[j] === '\t')) j--;
   return j < 0 || source[j] === '\n';
+}
+
+/** A `?` directly inside generic brackets: after `<` / `,`, or before `>` / `,` / `extends` / `super`. */
+function isJavaWildcard(source: string, i: number): boolean {
+  const prev = previousNonSpace(source, i);
+  if (prev === '<' || prev === ',') return true;
+  let j = i + 1;
+  while (j < source.length && /\s/.test(source[j])) j++;
+  if (source[j] === '>' || source[j] === ',') return true;
+  return isKeywordAt(source, j, 'extends') || isKeywordAt(source, j, 'super');
+}
+
+/** True when the token before `i` ends an operand, so `||` is a binary operator. */
+function followsOperand(source: string, i: number): boolean {
+  const prev = previousNonSpace(source, i);
+  if (prev === ')' || prev === ']' || prev === '?') return true;
+  if (!isIdentChar(prev)) return false;
+  let j = i - 1;
+  while (j >= 0 && /\s/.test(source[j])) j--;
+  let k = j;
+  while (k >= 0 && isIdentChar(source[k])) k--;
+  const word = source.slice(k + 1, j + 1);
+  return word !== 'move' && word !== 'return';
 }
 
 function previousNonSpace(source: string, i: number): string {
