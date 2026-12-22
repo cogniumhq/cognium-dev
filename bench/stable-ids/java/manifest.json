@@ -1,0 +1,1302 @@
+{
+  "set": "stable-ids-java",
+  "scheme": "ids@0.1",
+  "language": "java",
+  "label_rule": "stable-labels@1",
+  "labeller": {
+    "parser": "javac@17.0.21.1"
+  },
+  "pairs": [
+    {
+      "id": "jsoup-01",
+      "repository": "https://github.com/jhy/jsoup.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "0b2f502e999b3bcf3b50bbe21f0f2cff8ef0df35"
+      },
+      "before": "c4b274058c3af3a8b1fd1ee7cfd3e20d01bde7d3",
+      "after": "0d2b7846393620f2be6da06023bdf8125ee282ba",
+      "files": [
+        {
+          "before": "src/main/java/org/jsoup/internal/StringUtil.java",
+          "after": "src/main/java/org/jsoup/internal/StringUtil.java",
+          "before_blob": "50c650e4c4b93a488f86dcba6610ea3dff3561c0",
+          "after_blob": "3319308453c5f6227ebc68aea94872cb6e0c903d"
+        },
+        {
+          "before": null,
+          "after": "src/main/java/org/jsoup/parser/HtmlTagOptions.java",
+          "before_blob": null,
+          "after_blob": "1dd5e84c29d960d869786ac06af7e09b6e07173e"
+        },
+        {
+          "before": "src/main/java/org/jsoup/parser/HtmlTreeBuilder.java",
+          "after": "src/main/java/org/jsoup/parser/HtmlTreeBuilder.java",
+          "before_blob": "cca440e5ba5f565e23d80a56eacca4ce0c122385",
+          "after_blob": "f31f6f19afd886d4f1a21fd833aa55ddf1f0f207"
+        },
+        {
+          "before": "src/main/java/org/jsoup/parser/HtmlTreeBuilderState.java",
+          "after": "src/main/java/org/jsoup/parser/HtmlTreeBuilderState.java",
+          "before_blob": "1c7c626965d582c8da5014b9812fabdfc57810c3",
+          "after_blob": "eef814bc2b5aaf3220b0083ea948a7d11c1508a8"
+        },
+        {
+          "before": "src/main/java/org/jsoup/parser/Tag.java",
+          "after": "src/main/java/org/jsoup/parser/Tag.java",
+          "before_blob": "1686243b283cd54fb41c03116cb33d7e31d45263",
+          "after_blob": "c443f15c61cf5973fcb806b284109bd1b584840f"
+        },
+        {
+          "before": "src/main/java/org/jsoup/parser/TagSet.java",
+          "after": "src/main/java/org/jsoup/parser/TagSet.java",
+          "before_blob": "eae4ed575e27ed7435f217fdd5cd42fbcdc506f8",
+          "after_blob": "e7e12de4f76993e9c199c3a9d14b16723e072664"
+        },
+        {
+          "before": "src/test/java/org/jsoup/parser/HtmlTreeBuilderTest.java",
+          "after": "src/test/java/org/jsoup/parser/HtmlTreeBuilderTest.java",
+          "before_blob": "1bf62e664e9ca313abfcf47159633fdfe906e69a",
+          "after_blob": "c882a7d082c2b535c75ea1a1d98a9e77c1107371"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "remove",
+        "signature"
+      ],
+      "counts": {
+        "declarations": 322,
+        "stable": 284,
+        "body": 22,
+        "identity": 16,
+        "judgement": 0,
+        "added": 29
+      },
+      "digest": "sha256:d627223cda52841784f4b07d10bbc6449cc6b666871ca8ba44b7bb32d63541d9",
+      "labels": "labels/jsoup-01.jsonl",
+      "labels_digest": "sha256:7f1c13ad34b0d648391d0892da74eb15794b235b811dfe1c66016828320ce69d"
+    },
+    {
+      "id": "jsoup-02",
+      "repository": "https://github.com/jhy/jsoup.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "0b2f502e999b3bcf3b50bbe21f0f2cff8ef0df35"
+      },
+      "before": "c1d1945a974be05f5243dcbeadd593c40c054c07",
+      "after": "4848432864c9c2fb27b2753deb98ae92f0b8c485",
+      "files": [
+        {
+          "before": "src/test/java/org/jsoup/integration/FuzzFixesIT.java",
+          "after": "src/test/java/org/jsoup/integration/ParserSoakIT.java",
+          "before_blob": "d528eda79371c6e0a5f4a156db503dabdf409ca5",
+          "after_blob": "220452cf2e6bfd002417c0093aa8c7d12ffeea44"
+        },
+        {
+          "before": "src/test/java/org/jsoup/integration/FuzzFixesTest.java",
+          "after": "src/test/java/org/jsoup/integration/FuzzFixesTest.java",
+          "before_blob": "ebb2c2b55b37bdd82669d66f37367f11d62ca5dd",
+          "after_blob": "d6c5a1eb83471a438095b27f2ccf9280b1073382"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format",
+        "move",
+        "remove"
+      ],
+      "counts": {
+        "declarations": 17,
+        "stable": 7,
+        "body": 2,
+        "identity": 8,
+        "judgement": 0,
+        "added": 9
+      },
+      "digest": "sha256:2c3111fc1ba4e010195a9a853d186183cb5a6c8ff10748d3c5b6d82b24b934d0",
+      "labels": "labels/jsoup-02.jsonl",
+      "labels_digest": "sha256:3a60cda989f2cc26d869a7068c38574f9156bb5bf1e8e8a61c3ad9b46fb8b327"
+    },
+    {
+      "id": "jsoup-03",
+      "repository": "https://github.com/jhy/jsoup.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "0b2f502e999b3bcf3b50bbe21f0f2cff8ef0df35"
+      },
+      "before": "e1d48ba94bdd16fba82bf52a9baa18ca9e6fc878",
+      "after": "6feca03b300096c07ef60b9d771e4e094d63ba3b",
+      "files": [
+        {
+          "before": "src/main/java/org/jsoup/nodes/FormElement.java",
+          "after": "src/main/java/org/jsoup/nodes/FormElement.java",
+          "before_blob": "7e86b4abf5ea02c38e7149b8a5b29d5b5da6e714",
+          "after_blob": "6f2126e47044f39e947ff35e5c7d875043869bea"
+        },
+        {
+          "before": "src/test/java/org/jsoup/nodes/FormElementTest.java",
+          "after": "src/test/java/org/jsoup/nodes/FormElementTest.java",
+          "before_blob": "a45cd97094d8f97c17e7a90eda540abe9c299dbe",
+          "after_blob": "7794a3d79d8a37d50ba95a4063dd88b2a9e59154"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "remove"
+      ],
+      "counts": {
+        "declarations": 29,
+        "stable": 25,
+        "body": 3,
+        "identity": 1,
+        "judgement": 0,
+        "added": 2
+      },
+      "digest": "sha256:46b09fa21d161b8b8671ec90b1332cbdfc1841f6b4a2a16b81f5dadec2798657",
+      "labels": "labels/jsoup-03.jsonl",
+      "labels_digest": "sha256:b327306f0ee291a09fa7708f2e4e247829032bb44a394eb8427f9527ab574228"
+    },
+    {
+      "id": "jsoup-04",
+      "repository": "https://github.com/jhy/jsoup.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "0b2f502e999b3bcf3b50bbe21f0f2cff8ef0df35"
+      },
+      "before": "d87cddbae4287143a30d94f191740af879d52618",
+      "after": "7c58902d39b6566097a4619d8c326f4d6d81106d",
+      "files": [
+        {
+          "before": "src/main/java/org/jsoup/helper/AuthenticationHandler.java",
+          "after": "src/main/java/org/jsoup/helper/AuthenticationHandler.java",
+          "before_blob": "383163f1a9513206c78c70e19de7ce562635c267",
+          "after_blob": "1b83cf2cee4ea65dd8455f1b1801ae7fe6c586fe"
+        },
+        {
+          "before": "src/main/java/org/jsoup/helper/RequestDispatch.java",
+          "after": "src/main/java/org/jsoup/helper/RequestDispatch.java",
+          "before_blob": "a7a57d654ff94940c0e73edc757e5dc4cabba7f0",
+          "after_blob": "3f5546eb10733db2b94fb1ed6f44fc354c48c214"
+        },
+        {
+          "before": "src/main/java/org/jsoup/nodes/Attributes.java",
+          "after": "src/main/java/org/jsoup/nodes/Attributes.java",
+          "before_blob": "eb400729a53a2d3f75a3229a91103878add7e734",
+          "after_blob": "48d7159b880a41bd8596b18ecb2f70d4a110f4ce"
+        },
+        {
+          "before": "src/main/java/org/jsoup/nodes/Element.java",
+          "after": "src/main/java/org/jsoup/nodes/Element.java",
+          "before_blob": "b023320ce636763b8f174578555a128687679345",
+          "after_blob": "7254878ece49c6c711b44da8930c280b42755dcc"
+        },
+        {
+          "before": "src/main/java/org/jsoup/nodes/NodeIterator.java",
+          "after": "src/main/java/org/jsoup/nodes/NodeIterator.java",
+          "before_blob": "58f97a3df1a1a41774c7efc85a9eb8be2a494ffb",
+          "after_blob": "77d787d55d0519c42d96717a6d9c812c5aaa0996"
+        },
+        {
+          "before": "src/main/java/org/jsoup/select/Nodes.java",
+          "after": "src/main/java/org/jsoup/select/Nodes.java",
+          "before_blob": "5d14e55d2b9f1ead64bc2467769af4e7cfa8a7bd",
+          "after_blob": "35fca1172b3b8d2576615f4fea0bf5a7eedb5301"
+        },
+        {
+          "before": "src/test/java/org/jsoup/internal/SoftPoolTest.java",
+          "after": "src/test/java/org/jsoup/internal/SoftPoolTest.java",
+          "before_blob": "df0b96c64137855a375f3e3e2fc7eeb45c44d118",
+          "after_blob": "614aec5403f48bf68bb12103f369aab3541f1129"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "signature"
+      ],
+      "counts": {
+        "declarations": 325,
+        "stable": 311,
+        "body": 5,
+        "identity": 1,
+        "judgement": 8,
+        "added": 1
+      },
+      "digest": "sha256:9b37e4604ae0c1f101c3a3e0c64a1db5a5633bf4a1ece9515f3a3cf2c9a24046",
+      "labels": "labels/jsoup-04.jsonl",
+      "labels_digest": "sha256:4dcaed1bec1d24d2c1a7ee0ff03d04a22c1d5546f5d3f4387760a475093a94cf"
+    },
+    {
+      "id": "jsoup-05",
+      "repository": "https://github.com/jhy/jsoup.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "0b2f502e999b3bcf3b50bbe21f0f2cff8ef0df35"
+      },
+      "before": "0619806973d4ab9710f61c3b10451fd1db2f0776",
+      "after": "9b455ae355b09d66cdcdff1d55ad5b0de854d205",
+      "files": [
+        {
+          "before": "src/test/java/org/jsoup/integration/ConnectIT.java",
+          "after": "src/test/java/org/jsoup/integration/ConnectIT.java",
+          "before_blob": "4a2e45970dadb545693e020880070fcd0704bdf5",
+          "after_blob": "17c214896601f873b0fe2d93dac2621ea884acb9"
+        },
+        {
+          "before": "src/test/java/org/jsoup/integration/routes/SlowRider.java",
+          "after": "src/test/java/org/jsoup/integration/routes/SlowRider.java",
+          "before_blob": "96dc8978f67f587e1f4d9e23037d9fb5df2d97c3",
+          "after_blob": "fb82d3d3fddd42062fc5759d0409fbca64d5e8ed"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "rename",
+        "signature"
+      ],
+      "counts": {
+        "declarations": 31,
+        "stable": 17,
+        "body": 11,
+        "identity": 3,
+        "judgement": 0,
+        "added": 13
+      },
+      "digest": "sha256:0bc04f19b94fde7eb32553ddbb57968ae1782cc18c2d9e4c9187a713fb25cb7e",
+      "labels": "labels/jsoup-05.jsonl",
+      "labels_digest": "sha256:151ae1f1ae459bf52dbe9937948bc716f25e4ba109c341c3bcc6e5a06010dc84"
+    },
+    {
+      "id": "slf4j-01",
+      "repository": "https://github.com/qos-ch/slf4j.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "1a3d053237bec66cfaee6cd674f0678a7f7d5aa2"
+      },
+      "before": "ffa6367c7a664a1e568612fe5c145b09c6d74871",
+      "after": "0bf9797444de139340a9a8f69ff820a841e80778",
+      "files": [
+        {
+          "before": "slf4j-simple/src/test/java/org/slf4j/simple/AcceptanceTest.java",
+          "after": null,
+          "before_blob": "7698507359680bcd3ae0ed425cad612adcd7c5b8",
+          "after_blob": null
+        },
+        {
+          "before": "slf4j-simple/src/test/java/org/slf4j/simple/LoggerTestSuite.java",
+          "after": "slf4j-simple/src/test/java/org/slf4j/simple/SimpleLoggerAcceptanceTest.java",
+          "before_blob": "0513297cb6edddc17f8aad343e817abb10c6dc89",
+          "after_blob": "374d6b81d40766877521e7aab73ae963bee729bd"
+        }
+      ],
+      "kinds": [
+        "add",
+        "move",
+        "remove"
+      ],
+      "counts": {
+        "declarations": 25,
+        "stable": 0,
+        "body": 0,
+        "identity": 25,
+        "judgement": 0,
+        "added": 20
+      },
+      "digest": "sha256:df95a1e3e5512446edde8f53e29d4d7b9c8621a095de5e85741ecc4e45bee43c",
+      "labels": "labels/slf4j-01.jsonl",
+      "labels_digest": "sha256:c01d95b0bf6878a710818c4a009ce24cc66e0b9952f4c914662a1f53fe32af96"
+    },
+    {
+      "id": "slf4j-02",
+      "repository": "https://github.com/qos-ch/slf4j.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "1a3d053237bec66cfaee6cd674f0678a7f7d5aa2"
+      },
+      "before": "721969a217e1ed16b4ce8a1fcaaba9ed24e208b0",
+      "after": "4f8aacf03bb3c89e4ce09ffcfcb89c8582c58fd2",
+      "files": [
+        {
+          "before": "slf4j-scoped-mdc/src/main/java/org/slf4j/scoped/DefaultScopedMDCAdapter.java",
+          "after": "slf4j-scoped-mdc/src/main/java/org/slf4j/scoped/DefaultScopedMDCAdapter.java",
+          "before_blob": "df200e6332e0547d6443b0a3f5beb568ac0e5ab2",
+          "after_blob": "87dbeb3a1d09125a0bf80b1aef28ee8dee9a05de"
+        },
+        {
+          "before": "slf4j-scoped-mdc/src/main/java/org/slf4j/scoped/ScopedMDC.java",
+          "after": "slf4j-scoped-mdc/src/main/java/org/slf4j/scoped/ScopedMDC.java",
+          "before_blob": "a69496ef55d5a52e5d0338c5848d2517aac98fea",
+          "after_blob": "ce18f88f66252e44ade85f1bdb02e27fe5a056fd"
+        },
+        {
+          "before": "slf4j-scoped-mdc/src/main/java/org/slf4j/scoped/ScopedMDCAdapterLoader.java",
+          "after": "slf4j-scoped-mdc/src/main/java/org/slf4j/scoped/ScopedMDCAdapterLoader.java",
+          "before_blob": "dba1a05e7b7eebbad2ae82c49d39a8e4de7b2a2b",
+          "after_blob": "9b1aebf98344d53be3cf43f2f241fd6bd75ea013"
+        },
+        {
+          "before": "slf4j-scoped-mdc/src/main/java/org/slf4j/scoped/spi/ScopedMDCAdapter.java",
+          "after": "slf4j-scoped-mdc/src/main/java/org/slf4j/scoped/spi/ScopedMDCAdapter.java",
+          "before_blob": "bd30851fb3ba390ba9107384b18474510563874f",
+          "after_blob": "82b1f9b75739163c9735e8fba2296982eb2e9a15"
+        },
+        {
+          "before": "slf4j-scoped-mdc/src/test/java/org/slf4j/scoped/ScopedMDCAdapterLoaderTest.java",
+          "after": "slf4j-scoped-mdc/src/test/java/org/slf4j/scoped/ScopedMDCAdapterLoaderTest.java",
+          "before_blob": "df1877344493f020fdf6be239c710a51b01229d0",
+          "after_blob": "5d2d4d505a0c59115878dac15f43126472f8e4ec"
+        },
+        {
+          "before": "slf4j-scoped-mdc/src/test/java/org/slf4j/scoped/ScopedMDCTest.java",
+          "after": "slf4j-scoped-mdc/src/test/java/org/slf4j/scoped/ScopedMDCTest.java",
+          "before_blob": "68c0de604dadb1e8e10d229430fd70106ed9bf8f",
+          "after_blob": "414c925ca03cef5042df6704513f6386c5447cb7"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format",
+        "remove"
+      ],
+      "counts": {
+        "declarations": 79,
+        "stable": 70,
+        "body": 4,
+        "identity": 5,
+        "judgement": 0,
+        "added": 2
+      },
+      "digest": "sha256:0004367721901e2570bd046fbdc430b4f5eb66b1316921ae684df3edc7538ece",
+      "labels": "labels/slf4j-02.jsonl",
+      "labels_digest": "sha256:b20347df903cee49cd4c3274f7614379458f6bd8524f7d8fc8237fb253581d05"
+    },
+    {
+      "id": "slf4j-03",
+      "repository": "https://github.com/qos-ch/slf4j.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "1a3d053237bec66cfaee6cd674f0678a7f7d5aa2"
+      },
+      "before": "6fd5ac78a8d85f37d4f8fca4d616586cb0d17c20",
+      "after": "53082707891f4cca840f46ca277a4e6495f06804",
+      "files": [
+        {
+          "before": "slf4j-ext/src/main/java/org/slf4j/ext/LoggerWrapper.java",
+          "after": "slf4j-ext/src/main/java/org/slf4j/ext/LoggerWrapper.java",
+          "before_blob": "0c890fc9bf097e8b4b88f487d0d22055e8551883",
+          "after_blob": "ec1dab5425cc8b714c63168b0f73d8f61becf382"
+        },
+        {
+          "before": "slf4j-ext/src/test/java/org/slf4j/dummyExt/XLoggerTest.java",
+          "after": "slf4j-ext/src/test/java/org/slf4j/dummyExt/XLoggerTest.java",
+          "before_blob": "16c1bc4014aa7e6456a31795b66fc0be698eff95",
+          "after_blob": "4060c76e0e455f510974fc6d642a2d1345e82435"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format"
+      ],
+      "counts": {
+        "declarations": 82,
+        "stable": 79,
+        "body": 3,
+        "identity": 0,
+        "judgement": 0,
+        "added": 2
+      },
+      "digest": "sha256:8a340fd9cf280822e9b5126287a988430bd0d59c9a1d8199c10340ae80013f00",
+      "labels": "labels/slf4j-03.jsonl",
+      "labels_digest": "sha256:3107877c303927c7fb57a9f1441adf5c09681531034728fafe18a79b97fc4019"
+    },
+    {
+      "id": "slf4j-04",
+      "repository": "https://github.com/qos-ch/slf4j.git",
+      "licence": "MIT",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "1a3d053237bec66cfaee6cd674f0678a7f7d5aa2"
+      },
+      "before": "d56e6978069cad87f32ae73148d7c33015be23c5",
+      "after": "b13e20ad35593066c12c6a830d579ff7a19752aa",
+      "files": [
+        {
+          "before": "jcl-over-slf4j/src/main/java/org/apache/commons/logging/impl/SimpleLog.java",
+          "after": "jcl-over-slf4j/src/main/java/org/apache/commons/logging/impl/SimpleLog.java",
+          "before_blob": "e8223af6cddc9aefec116d80fa7017fde0bbbb88",
+          "after_blob": "5f1f68cfd7dd4056e4f2420f9916ad94f8685354"
+        },
+        {
+          "before": "slf4j-simple/src/main/java/org/slf4j/simple/SimpleLoggerConfiguration.java",
+          "after": "slf4j-simple/src/main/java/org/slf4j/simple/SimpleLoggerConfiguration.java",
+          "before_blob": "0a7f1310dfdac8aa9df7638f53d580b68e3178a7",
+          "after_blob": "6946257d28bb85aefdbab122a78c3cb6a98f1c64"
+        }
+      ],
+      "kinds": [
+        "body",
+        "format"
+      ],
+      "counts": {
+        "declarations": 86,
+        "stable": 81,
+        "body": 5,
+        "identity": 0,
+        "judgement": 0,
+        "added": 0
+      },
+      "digest": "sha256:9a811afb0d18d446a7eef901a919aef26feb2b8dd258f42d85e492ee9c839608",
+      "labels": "labels/slf4j-04.jsonl",
+      "labels_digest": "sha256:3683208d00f5819bcf2d1251da8165269148e3b09e3ca561f0032d52a493daad"
+    },
+    {
+      "id": "gson-01",
+      "repository": "https://github.com/google/gson.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "before": "e83ef91dc7614e6f8fb5ea8dd3fd67530602f05c",
+      "after": "56283e334359a7c9b14d608a44aeceefcd7d5fc2",
+      "files": [
+        {
+          "before": "gson/src/main/java/com/google/gson/JsonPrimitive.java",
+          "after": "gson/src/main/java/com/google/gson/JsonPrimitive.java",
+          "before_blob": "ac49270f5a07cb3392d049c6cff6ae120a641768",
+          "after_blob": "2c61b213af40ddd84067ab09c2d108d911000913"
+        },
+        {
+          "before": "gson/src/test/java/com/google/gson/JsonPrimitiveTest.java",
+          "after": "gson/src/test/java/com/google/gson/JsonPrimitiveTest.java",
+          "before_blob": "b53fcdcdf96ad014776a6c9ec962c6f7e2acfaf1",
+          "after_blob": "2e74c35de9797cbffc660b3f539dbfada1dfda90"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format"
+      ],
+      "counts": {
+        "declarations": 60,
+        "stable": 57,
+        "body": 3,
+        "identity": 0,
+        "judgement": 0,
+        "added": 2
+      },
+      "digest": "sha256:27aad42ebfa55c9f1c2233a58f2e0eb23ddfa4aa11b1cc75e89cdf6942a686b0",
+      "labels": "labels/gson-01.jsonl",
+      "labels_digest": "sha256:49c62b5344104b54a60c517b60007964ab68c8e2cca56a11420222ad1f889606"
+    },
+    {
+      "id": "gson-02",
+      "repository": "https://github.com/google/gson.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "before": "b70105ad3c7a57e5504c4fcb04fc52c6c3622ef1",
+      "after": "7a43fb487838026fa76fe2421cf85704d533c8c3",
+      "files": [
+        {
+          "before": "gson/src/main/java/com/google/gson/internal/bind/JdkOptionalTypeAdapters.java",
+          "after": "gson/src/main/java/com/google/gson/internal/bind/JdkOptionalTypeAdapters.java",
+          "before_blob": "17a05edc4747682d57c948480168221770749327",
+          "after_blob": "eaa64c49910b403901970f4d04e69345950cb81c"
+        },
+        {
+          "before": "gson/src/test/java/com/google/gson/functional/JdkOptionalTest.java",
+          "after": "gson/src/test/java/com/google/gson/functional/JdkOptionalTest.java",
+          "before_blob": "d30287995079ce74de092720d7b695b08e2a52d2",
+          "after_blob": "314263d59d1c0d8900351d9da0d86a5dc5e29c1d"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format",
+        "remove"
+      ],
+      "counts": {
+        "declarations": 39,
+        "stable": 17,
+        "body": 17,
+        "identity": 3,
+        "judgement": 2,
+        "added": 7
+      },
+      "digest": "sha256:10d035e5f60a2fe948ef4b8a972f5614f641e0b2ef3dd255342ea078b3ae99c4",
+      "labels": "labels/gson-02.jsonl",
+      "labels_digest": "sha256:10f6170c06049f4b31ef40bf9cca8222a59e55457e8954f8448c54a2f620b9b7"
+    },
+    {
+      "id": "gson-03",
+      "repository": "https://github.com/google/gson.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "before": "d9b5079eaa4567219771bba6d04289cf45c7589b",
+      "after": "7dd33831246abf6e1d3ed568474b6571380d4762",
+      "files": [
+        {
+          "before": "gson/src/main/java/com/google/gson/stream/JsonReader.java",
+          "after": "gson/src/main/java/com/google/gson/stream/JsonReader.java",
+          "before_blob": "8e3c124d40c6fb873b28b9c9bd8a04670662f9ee",
+          "after_blob": "ca5040d0157d084a3ba3a43da6f0e63d5fab3ada"
+        },
+        {
+          "before": "gson/src/test/java/com/google/gson/stream/JsonReaderTest.java",
+          "after": "gson/src/test/java/com/google/gson/stream/JsonReaderTest.java",
+          "before_blob": "892e2c9c983528a980116fdb3ad4e9af98daaa26",
+          "after_blob": "f22c7722e3df083bfacdf5d9f0aefce9b72eddc2"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "remove",
+        "signature"
+      ],
+      "counts": {
+        "declarations": 276,
+        "stable": 259,
+        "body": 13,
+        "identity": 4,
+        "judgement": 0,
+        "added": 39
+      },
+      "digest": "sha256:bad42d3741a18d602e21ecd5ac84a89682024982ccdd912c309bdb9ad9a2a947",
+      "labels": "labels/gson-03.jsonl",
+      "labels_digest": "sha256:38216e695a03c284f22226f6c39342da2da2f84a4186cceafffc3fd26cc4f535"
+    },
+    {
+      "id": "gson-04",
+      "repository": "https://github.com/google/gson.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "before": "67427c40f7306276e63e09c8bb66fefb90429d86",
+      "after": "e2292f9c9f2e07a4791827e8eea34aa7d80545d6",
+      "files": [
+        {
+          "before": "gson/src/main/java/com/google/gson/stream/JsonReader.java",
+          "after": "gson/src/main/java/com/google/gson/stream/JsonReader.java",
+          "before_blob": "192f4415f7a500c7e3517a87a1d27d614080c2e5",
+          "after_blob": "eeeafb1883689020be2eabfd9573eb04208499cf"
+        },
+        {
+          "before": "gson/src/test/java/com/google/gson/JsonArrayTest.java",
+          "after": "gson/src/test/java/com/google/gson/JsonArrayTest.java",
+          "before_blob": "4f07400e990567fb4e70ba39d2e11e6c446dc36e",
+          "after_blob": "3180dccbc91c46bd5cac24030a9f44d610514afd"
+        },
+        {
+          "before": "gson/src/test/java/com/google/gson/stream/JsonReaderPathTest.java",
+          "after": "gson/src/test/java/com/google/gson/stream/JsonReaderPathTest.java",
+          "before_blob": "b979f444c5376e4e449fa15fba96e66d37287320",
+          "after_blob": "11953bb48138146b9a36d1dba61cd3d0dcdb5325"
+        },
+        {
+          "before": "gson/src/test/java/com/google/gson/stream/JsonReaderTest.java",
+          "after": "gson/src/test/java/com/google/gson/stream/JsonReaderTest.java",
+          "before_blob": "e7f5244ec435a0d81f0621f701fdbf0183d841cb",
+          "after_blob": "892e2c9c983528a980116fdb3ad4e9af98daaa26"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format",
+        "rename",
+        "signature"
+      ],
+      "counts": {
+        "declarations": 348,
+        "stable": 338,
+        "body": 4,
+        "identity": 4,
+        "judgement": 2,
+        "added": 4
+      },
+      "digest": "sha256:4bb76769096b338863cb437e4ed7cb284a954114749450ef6013479ba7e5dbce",
+      "labels": "labels/gson-04.jsonl",
+      "labels_digest": "sha256:c32cb5cad55d5ffe9f44771f77f51821c3ec16adf0065e8d51614fc2b19e5137"
+    },
+    {
+      "id": "picocli-01",
+      "repository": "https://github.com/remkop/picocli.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "8dada3edaf50dbc082c9a125058f25def75e625a"
+      },
+      "before": "c4ba27f13f90155e8334013df3e405f47210ae41",
+      "after": "0330831d091e2b408b1c7be09e9dfac2ebf1e3c7",
+      "files": [
+        {
+          "before": "src/test/java/picocli/AutoCompleteTest.java",
+          "after": "src/test/java/picocli/AutoCompleteTest.java",
+          "before_blob": "ea6e4c1dfa7606beff43c38a38e09b7e64c5aabe",
+          "after_blob": "159fb1b405d4ca846382535fb0db715826b45f4d"
+        },
+        {
+          "before": "src/test/java/picocli/ExecuteLegacyTest.java",
+          "after": "picocli-tests-java567/src/test/java/picocli/ExecuteLegacyTest.java",
+          "before_blob": "b5263aac48e687d4bc1066d92410a7cca0280587",
+          "after_blob": "379f42f83dd468b5cc397812539b90ccf28843fb"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "move"
+      ],
+      "counts": {
+        "declarations": 214,
+        "stable": 103,
+        "body": 1,
+        "identity": 110,
+        "judgement": 0,
+        "added": 110
+      },
+      "digest": "sha256:b1c846cc7849e0e0b31529964db7485bd558053d7f4d824796f3108525ed4d3a",
+      "labels": "labels/picocli-01.jsonl",
+      "labels_digest": "sha256:a4a18e1456b84713b1162f26f67f9c653c52f7ca80f2694761c596cf8fd9a778"
+    },
+    {
+      "id": "picocli-02",
+      "repository": "https://github.com/remkop/picocli.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "8dada3edaf50dbc082c9a125058f25def75e625a"
+      },
+      "before": "84354a923700e9f10dfe4146fcd34c1fec7ce5d5",
+      "after": "3ad43e82352bdb2c83ab6757707ef919af1be2f5",
+      "files": [
+        {
+          "before": "src/main/java/picocli/AutoComplete.java",
+          "after": "src/main/java/picocli/AutoComplete.java",
+          "before_blob": "dc3c0bb9a6ac12e46585121c724c11d9a1a565db",
+          "after_blob": "0a4125d742985137e802eff4631d1b0940abd611"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "remove"
+      ],
+      "counts": {
+        "declarations": 82,
+        "stable": 78,
+        "body": 3,
+        "identity": 1,
+        "judgement": 0,
+        "added": 1
+      },
+      "digest": "sha256:d993041a00ec0626aba0bbe80b89c2d8e9a61719f64eaabac8b646e954e321a4",
+      "labels": "labels/picocli-02.jsonl",
+      "labels_digest": "sha256:901dc4a147d7346b3063ed44d7666067153e69155f3d3b13a47542f1781cb20e"
+    },
+    {
+      "id": "picocli-03",
+      "repository": "https://github.com/remkop/picocli.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "8dada3edaf50dbc082c9a125058f25def75e625a"
+      },
+      "before": "637a4872d89164a7c0c86f2c4c1413e781fca839",
+      "after": "84354a923700e9f10dfe4146fcd34c1fec7ce5d5",
+      "files": [
+        {
+          "before": "src/main/java/picocli/AutoComplete.java",
+          "after": "src/main/java/picocli/AutoComplete.java",
+          "before_blob": "995606ac4316e0cda35052fd3e4778b7b20d4632",
+          "after_blob": "dc3c0bb9a6ac12e46585121c724c11d9a1a565db"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body"
+      ],
+      "counts": {
+        "declarations": 81,
+        "stable": 78,
+        "body": 3,
+        "identity": 0,
+        "judgement": 0,
+        "added": 1
+      },
+      "digest": "sha256:fc41657d7d551f48ef069dcec6335d38633cc30f05b11daed99d1eee5a7892c7",
+      "labels": "labels/picocli-03.jsonl",
+      "labels_digest": "sha256:519ba9f939017b4c5f3580be67cdfca192a71b1b3669d4cbb73d0f72739dcd09"
+    },
+    {
+      "id": "picocli-04",
+      "repository": "https://github.com/remkop/picocli.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "8dada3edaf50dbc082c9a125058f25def75e625a"
+      },
+      "before": "2a36bff3a0fd09946d237750326696d947c72548",
+      "after": "903a763e89d63f1bb56088913dee7ef97df013cd",
+      "files": [
+        {
+          "before": "src/main/java/picocli/AutoComplete.java",
+          "after": "src/main/java/picocli/AutoComplete.java",
+          "before_blob": "46e50899790158f4816f8c6273e45f2dd04be71a",
+          "after_blob": "995606ac4316e0cda35052fd3e4778b7b20d4632"
+        }
+      ],
+      "kinds": [
+        "body"
+      ],
+      "counts": {
+        "declarations": 81,
+        "stable": 80,
+        "body": 1,
+        "identity": 0,
+        "judgement": 0,
+        "added": 0
+      },
+      "digest": "sha256:9463a5a70dd1e67324bd561ce21d0849edebb17b094e8f24f852c531e802bee1",
+      "labels": "labels/picocli-04.jsonl",
+      "labels_digest": "sha256:e028fec8173ccb81413e971d78558154fd817aa7e143ab82123498e43a67c674"
+    },
+    {
+      "id": "javapoet-01",
+      "repository": "https://github.com/square/javapoet.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "before": "0d55218ae3b8c8d6fe84132b7867d8c12698ce5e",
+      "after": "d682f2013751d25725349d79b449870d0e77354c",
+      "files": [
+        {
+          "before": "src/main/java/com/squareup/javapoet/TypeName.java",
+          "after": "src/main/java/com/squareup/javapoet/TypeName.java",
+          "before_blob": "c0986bb998d6765202b34b0c9c03e7e99891b3ca",
+          "after_blob": "a2faa009f33652a86789d8957c259285e76b5bf1"
+        },
+        {
+          "before": "src/test/java/com/squareup/javapoet/TypeNameTest.java",
+          "after": "src/test/java/com/squareup/javapoet/TypeNameTest.java",
+          "before_blob": "99ed58d9db924cd5f6e1badde4a8e890364e9c0e",
+          "after_blob": "6f9b09614b4dd2191675f0126d0af1c5d7293e2a"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body"
+      ],
+      "counts": {
+        "declarations": 74,
+        "stable": 67,
+        "body": 7,
+        "identity": 0,
+        "judgement": 0,
+        "added": 3
+      },
+      "digest": "sha256:e37ea95f5a94e12ea21491892c765c2ee168988c2dc996a5c6574ecbae3a3995",
+      "labels": "labels/javapoet-01.jsonl",
+      "labels_digest": "sha256:9c06bd99f07dc30ac1572237bce6f9b9e418939c821afe2f56dc4d0990e0b355"
+    },
+    {
+      "id": "javapoet-02",
+      "repository": "https://github.com/square/javapoet.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+      },
+      "before": "742af18b143dab63e757d9952c7773f60c1af841",
+      "after": "ed181db179bd76e801daac69a0f3b91cabbca9b8",
+      "files": [
+        {
+          "before": "src/main/java/com/squareup/javapoet/TypeSpec.java",
+          "after": "src/main/java/com/squareup/javapoet/TypeSpec.java",
+          "before_blob": "c841c9dbbd9799a3f6fcfd5649058d962659d18f",
+          "after_blob": "6cd2ea6360ccdf2589ce414f43f04626ebdd98c8"
+        },
+        {
+          "before": "src/test/java/com/squareup/javapoet/TypeSpecTest.java",
+          "after": "src/test/java/com/squareup/javapoet/TypeSpecTest.java",
+          "before_blob": "c31a7f3cdb218dbef257e5f46f15aa4f8bc2af60",
+          "after_blob": "759b99d2d24d5b4edcbd850d96bc2c9de4378cb6"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "remove"
+      ],
+      "counts": {
+        "declarations": 234,
+        "stable": 230,
+        "body": 3,
+        "identity": 1,
+        "judgement": 0,
+        "added": 1
+      },
+      "digest": "sha256:7283f7e9b2daca3b14084f7f00871f00f6c4978d7e7ca4dffc626c65f5ea1727",
+      "labels": "labels/javapoet-02.jsonl",
+      "labels_digest": "sha256:1745447b669e3064b484ff694284f6687ef364a0ffe7bc616ad6195f15dc1deb"
+    },
+    {
+      "id": "commons-lang-01",
+      "repository": "https://github.com/apache/commons-lang.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "ff9ad4530f5716304e042cbac72cecd7c40f0e0e"
+      },
+      "before": "f164995c904a592b832e98d8073f1f9051578dd7",
+      "after": "1af74dd8373965b28f876520265a1a24183ffb71",
+      "files": [
+        {
+          "before": "src/main/java/org/apache/commons/lang3/reflect/MethodUtils.java",
+          "after": "src/main/java/org/apache/commons/lang3/reflect/MethodUtils.java",
+          "before_blob": "efa329672bb3b70e71e90fcddeef722a991be19f",
+          "after_blob": "649bf1caa406587fc234e4fdd3e9564bc1ad97e1"
+        },
+        {
+          "before": "src/test/java/org/apache/commons/lang3/reflect/MethodUtilsTest.java",
+          "after": "src/test/java/org/apache/commons/lang3/reflect/MethodUtilsTest.java",
+          "before_blob": "b2ff49abfff4b5781129adad4cf8b1e06d5f717a",
+          "after_blob": "da5d1a1bab1ae45e5f62355ea89b7510443b78bf"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "reorder"
+      ],
+      "counts": {
+        "declarations": 271,
+        "stable": 266,
+        "body": 4,
+        "identity": 0,
+        "judgement": 1,
+        "added": 3
+      },
+      "digest": "sha256:1af7da78f2b72699ae622910466d0429f9121a12940cd4feaf393f0fbca96921",
+      "labels": "labels/commons-lang-01.jsonl",
+      "labels_digest": "sha256:484c20ebcfaf6464f83b46ac92eef956103720008b6f5b34df2ac211050a9ace"
+    },
+    {
+      "id": "commons-lang-02",
+      "repository": "https://github.com/apache/commons-lang.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "ff9ad4530f5716304e042cbac72cecd7c40f0e0e"
+      },
+      "before": "77f62098415696b103bd7c83dc61e98cbe9110c2",
+      "after": "5e4f4655e527d4a2665b21ab172cb29c9c2c9b4f",
+      "files": [
+        {
+          "before": "src/test/java/org/apache/commons/lang3/ThreadUtilsTest.java",
+          "after": "src/test/java/org/apache/commons/lang3/ThreadUtilsTest.java",
+          "before_blob": "1990fe4d3c16f421766268ed2837c63b35d1ffce",
+          "after_blob": "88e5f0df34bd0b19065871b5c3f056e1b4544af9"
+        }
+      ],
+      "kinds": [
+        "reorder"
+      ],
+      "counts": {
+        "declarations": 47,
+        "stable": 46,
+        "body": 0,
+        "identity": 0,
+        "judgement": 1,
+        "added": 0
+      },
+      "digest": "sha256:784ecca874233826098cda821e31459b7db574d831867d561420f89f7c5e1f07",
+      "labels": "labels/commons-lang-02.jsonl",
+      "labels_digest": "sha256:dbaaaa9d016ffb08d166119506fecfa6874e12c22436fc8c275adda7295684b9"
+    },
+    {
+      "id": "commons-lang-03",
+      "repository": "https://github.com/apache/commons-lang.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "ff9ad4530f5716304e042cbac72cecd7c40f0e0e"
+      },
+      "before": "abcc8b470df2d48b451a59de2ef3a86810051be3",
+      "after": "98f40af054ab7219f0c5b0d1f5625e90b71ffaee",
+      "files": [
+        {
+          "before": "src/test/java/org/apache/commons/lang3/builder/NoClassNameToStringStyleTest.java",
+          "after": "src/test/java/org/apache/commons/lang3/builder/NoClassNameToStringStyleTest.java",
+          "before_blob": "7ee4299bf8515cec3fbac7da506ebdbc1e422898",
+          "after_blob": "b73d06623b27509d5a024f521fdb6fb85f898338"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format",
+        "remove"
+      ],
+      "counts": {
+        "declarations": 16,
+        "stable": 1,
+        "body": 2,
+        "identity": 13,
+        "judgement": 0,
+        "added": 1
+      },
+      "digest": "sha256:71dbaeb4716ecfd932206a7a8746b10d20ed1896b2f7656948d952c919ce8459",
+      "labels": "labels/commons-lang-03.jsonl",
+      "labels_digest": "sha256:1dd15340edad29d0e0132c4ac77d013df02db44f8e41471d50f3777b7b1b2bd3"
+    },
+    {
+      "id": "commons-lang-04",
+      "repository": "https://github.com/apache/commons-lang.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "ff9ad4530f5716304e042cbac72cecd7c40f0e0e"
+      },
+      "before": "bd57d068057083b0337ebd299ae4bd088eda949d",
+      "after": "9e224bc34f8003041375d207be859b951ce505b4",
+      "files": [
+        {
+          "before": "src/test/java/org/apache/commons/lang3/builder/MultilineRecursiveToStringStyleTest.java",
+          "after": "src/test/java/org/apache/commons/lang3/builder/MultilineRecursiveToStringStyleTest.java",
+          "before_blob": "151bd83227a7cdf37e629690b7e505c119caa756",
+          "after_blob": "79273b195b3dd59c172a80a2e8cdf979644bad0e"
+        }
+      ],
+      "kinds": [
+        "reorder"
+      ],
+      "counts": {
+        "declarations": 63,
+        "stable": 62,
+        "body": 0,
+        "identity": 0,
+        "judgement": 1,
+        "added": 0
+      },
+      "digest": "sha256:c008dda3131dbd15afbf846b50779671ec81ef039a219b917a4d2dedd40e7ba7",
+      "labels": "labels/commons-lang-04.jsonl",
+      "labels_digest": "sha256:cf58fea49bcc772d8634a054d294afe1a515a6af82fef80d3177927610ab08a0"
+    },
+    {
+      "id": "commons-lang-05",
+      "repository": "https://github.com/apache/commons-lang.git",
+      "licence": "Apache-2.0",
+      "licence_file": {
+        "path": "LICENSE.txt",
+        "blob": "ff9ad4530f5716304e042cbac72cecd7c40f0e0e"
+      },
+      "before": "2c7877cf4af60e9523e0be1dfd69f2876901b160",
+      "after": "a228c376a04d93714ca19e1a9ddef4dfbca455fa",
+      "files": [
+        {
+          "before": "src/test/java/org/apache/commons/lang3/builder/ToStringBuilderTest.java",
+          "after": "src/test/java/org/apache/commons/lang3/builder/ToStringBuilderTest.java",
+          "before_blob": "61b11d7aba8d4dfac2ec6b0995bda614f749f1c2",
+          "after_blob": "d68c5f2b2ef059aba53310df8368b39d735440ff"
+        }
+      ],
+      "kinds": [
+        "add",
+        "remove",
+        "rename"
+      ],
+      "counts": {
+        "declarations": 139,
+        "stable": 127,
+        "body": 0,
+        "identity": 10,
+        "judgement": 2,
+        "added": 4
+      },
+      "digest": "sha256:e4c2f54267aa891e4db6aa6dc14f058a78939e984905beadf8b0aadf73d44075",
+      "labels": "labels/commons-lang-05.jsonl",
+      "labels_digest": "sha256:9380551893c1c8a66f6c1b160be63a67f61923f5f3eda2fcf96b40f87732adda"
+    },
+    {
+      "id": "hamcrest-01",
+      "repository": "https://github.com/hamcrest/JavaHamcrest.git",
+      "licence": "BSD-3-Clause",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "5a57af22a4513197e3a87ee4fa25d7633ac8d835"
+      },
+      "before": "3019f1bee22f9666f89ce286a1a1facc3c8eba7f",
+      "after": "01c776cc62189c26764e73f1a7c9ae813420a53f",
+      "files": [
+        {
+          "before": "hamcrest/src/main/java/org/hamcrest/optional/OptionalEmpty.java",
+          "after": "hamcrest/src/main/java/org/hamcrest/optional/OptionalEmpty.java",
+          "before_blob": "97592fe384a4df37d7721c7b0673ca47b7c79aa8",
+          "after_blob": "eafef28a8a88bdc446cde58757c9e215066efeac"
+        },
+        {
+          "before": null,
+          "after": "hamcrest/src/main/java/org/hamcrest/optional/package-info.java",
+          "before_blob": null,
+          "after_blob": "5be420505b735563aca3fef095032e6d52ce6bfd"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format"
+      ],
+      "counts": {
+        "declarations": 5,
+        "stable": 4,
+        "body": 1,
+        "identity": 0,
+        "judgement": 0,
+        "added": 2
+      },
+      "digest": "sha256:4132630eaa644384c7ddd31b8c220abb35d5797c6b2f90d64007d51564729241",
+      "labels": "labels/hamcrest-01.jsonl",
+      "labels_digest": "sha256:709cc6cd6c7659e3fedf93f5ca2f82d4bb6b670c577aa37916072e6a238c3ffa"
+    },
+    {
+      "id": "hamcrest-02",
+      "repository": "https://github.com/hamcrest/JavaHamcrest.git",
+      "licence": "BSD-3-Clause",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "5a57af22a4513197e3a87ee4fa25d7633ac8d835"
+      },
+      "before": "1bed2f5ff82cee0760c9dc508230c0d5ac7ce295",
+      "after": "1e4230f1424a85cbc5e64cce1dbf08acb7fa0aa8",
+      "files": [
+        {
+          "before": "hamcrest/src/main/java/org/hamcrest/Matchers.java",
+          "after": "hamcrest/src/main/java/org/hamcrest/Matchers.java",
+          "before_blob": "d5260fb171b6e62ca9b0f6cb3a8b67f8f22139d4",
+          "after_blob": "300560ae33baa61601009e34754b4630284e5274"
+        },
+        {
+          "before": null,
+          "after": "hamcrest/src/main/java/org/hamcrest/exception/ThrowsException.java",
+          "before_blob": null,
+          "after_blob": "19db5f9043457e4c61f323f7b8f956477fdf7c90"
+        },
+        {
+          "before": null,
+          "after": "hamcrest/src/test/java/org/hamcrest/exception/ThrowsExceptionTest.java",
+          "before_blob": null,
+          "after_blob": "374450653a996663158bfd077ec023162ba90128"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format"
+      ],
+      "counts": {
+        "declarations": 134,
+        "stable": 132,
+        "body": 2,
+        "identity": 0,
+        "judgement": 0,
+        "added": 27
+      },
+      "digest": "sha256:ba53a7679ff55d0fc6b255ac2d19eaa9a2f4462c82002704c33574110825c7ee",
+      "labels": "labels/hamcrest-02.jsonl",
+      "labels_digest": "sha256:3415eac2ed0a1777e7ddf5b88dbd1ec1fb6581b63bfc3df4eebe7c628d8ca899"
+    },
+    {
+      "id": "hamcrest-03",
+      "repository": "https://github.com/hamcrest/JavaHamcrest.git",
+      "licence": "BSD-3-Clause",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "5a57af22a4513197e3a87ee4fa25d7633ac8d835"
+      },
+      "before": "5dc01127c073923824c2202db1f1c85ea502a074",
+      "after": "f089c7ea768b56ab4c2ceabfbf709886fcf98b8f",
+      "files": [
+        {
+          "before": "hamcrest/src/main/java/org/hamcrest/Matchers.java",
+          "after": "hamcrest/src/main/java/org/hamcrest/Matchers.java",
+          "before_blob": "dcc8836603b89310c42cda009bcf0e0388cfda73",
+          "after_blob": "60d8256a4a338a44aabb372fbbd08983ff20bcfe"
+        },
+        {
+          "before": "hamcrest/src/main/java/org/hamcrest/exception/ThrowsException.java",
+          "after": "hamcrest/src/main/java/org/hamcrest/exception/ThrowsException.java",
+          "before_blob": "91f5fec4d39c7b6b5114502381a7aa1307c1fe89",
+          "after_blob": "aebb96b7caaf717d3324fff69143f3568f9fc7a8"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "format",
+        "signature"
+      ],
+      "counts": {
+        "declarations": 155,
+        "stable": 152,
+        "body": 1,
+        "identity": 2,
+        "judgement": 0,
+        "added": 2
+      },
+      "digest": "sha256:8810f9df0cbb6be37c5bc7e39d279234f298fd67af48a032e6f222427560553f",
+      "labels": "labels/hamcrest-03.jsonl",
+      "labels_digest": "sha256:3d9912dd436b7fd5953ce082dc11336eb03f979e32c48961a277a9bddc531700"
+    },
+    {
+      "id": "hamcrest-04",
+      "repository": "https://github.com/hamcrest/JavaHamcrest.git",
+      "licence": "BSD-3-Clause",
+      "licence_file": {
+        "path": "LICENSE",
+        "blob": "5a57af22a4513197e3a87ee4fa25d7633ac8d835"
+      },
+      "before": "1e4230f1424a85cbc5e64cce1dbf08acb7fa0aa8",
+      "after": "ff2c25bbfca623b2ffe27965cbe2d2ad00c36a04",
+      "files": [
+        {
+          "before": "hamcrest/src/main/java/org/hamcrest/Matchers.java",
+          "after": "hamcrest/src/main/java/org/hamcrest/Matchers.java",
+          "before_blob": "300560ae33baa61601009e34754b4630284e5274",
+          "after_blob": "eb71535b36ccc97eabee92dfa348f853f75f7b8e"
+        },
+        {
+          "before": "hamcrest/src/main/java/org/hamcrest/exception/ThrowsException.java",
+          "after": "hamcrest/src/main/java/org/hamcrest/exception/ThrowsException.java",
+          "before_blob": "19db5f9043457e4c61f323f7b8f956477fdf7c90",
+          "after_blob": "12255a32e0b0a0c4243cd6022b7fc4f3c1792a06"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body",
+        "signature"
+      ],
+      "counts": {
+        "declarations": 153,
+        "stable": 139,
+        "body": 2,
+        "identity": 12,
+        "judgement": 0,
+        "added": 12
+      },
+      "digest": "sha256:83dcaf20be25cc5b6b10cf22bf32f2073f30d4811b6fd70687bb92270f5f0fdb",
+      "labels": "labels/hamcrest-04.jsonl",
+      "labels_digest": "sha256:ed18f3594f2cdf3403cd775b13fc72ff42dbd65ffcd104815a33b5b576c9acf6"
+    },
+    {
+      "id": "kryo-01",
+      "repository": "https://github.com/EsotericSoftware/kryo.git",
+      "licence": "BSD-3-Clause",
+      "licence_file": {
+        "path": "LICENSE.md",
+        "blob": "638f70ffa1ee185e4a42ebf428c14c8021a843d0"
+      },
+      "before": "b98617c135f1ae9063f8d7b9db63ebde19fb2483",
+      "after": "004116120b8ba4396eac340f2ba3df19d1ccff93",
+      "files": [
+        {
+          "before": "src/com/esotericsoftware/kryo/unsafe/UnsafeByteBufferOutput.java",
+          "after": "src/com/esotericsoftware/kryo/unsafe/UnsafeByteBufferOutput.java",
+          "before_blob": "a515734191df76a88cffce1b96181d432f028011",
+          "after_blob": "93eeb52a85ec0a03dd2e9bc95cdfcbbec3884494"
+        },
+        {
+          "before": "test/com/esotericsoftware/kryo/io/UnsafeByteBufferInputOutputTest.java",
+          "after": "test/com/esotericsoftware/kryo/io/UnsafeByteBufferInputOutputTest.java",
+          "before_blob": "1b5e18ae791d184e502233069564f33befe9cbbe",
+          "after_blob": "a87629ad4034d75a376f3ea0739d7fb4db490552"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body"
+      ],
+      "counts": {
+        "declarations": 70,
+        "stable": 68,
+        "body": 2,
+        "identity": 0,
+        "judgement": 0,
+        "added": 1
+      },
+      "digest": "sha256:51c8fa2be0154e0894ad0cb6b295a5301110f8f6f98fa1267e09ef95aaf2bccf",
+      "labels": "labels/kryo-01.jsonl",
+      "labels_digest": "sha256:b1b3356c9a5d9ade555c5763492eb0f783f153e8c444e32b93554acda0bbc2cb"
+    },
+    {
+      "id": "kryo-02",
+      "repository": "https://github.com/EsotericSoftware/kryo.git",
+      "licence": "BSD-3-Clause",
+      "licence_file": {
+        "path": "LICENSE.md",
+        "blob": "638f70ffa1ee185e4a42ebf428c14c8021a843d0"
+      },
+      "before": "66b032bcf27b4367ef2d272621d6efb5bf44fc32",
+      "after": "57fbf4e75c36203c9a5fde54e76b6466e10aaa08",
+      "files": [
+        {
+          "before": "src/com/esotericsoftware/kryo/serializers/TaggedFieldSerializer.java",
+          "after": "src/com/esotericsoftware/kryo/serializers/TaggedFieldSerializer.java",
+          "before_blob": "7173f871c3654956ae3f2468d9bb9c01d8fa2e72",
+          "after_blob": "c106da66b8240e10d2f9fee5983947ef1c374517"
+        },
+        {
+          "before": "test/com/esotericsoftware/kryo/serializers/TaggedFieldSerializerTest.java",
+          "after": "test/com/esotericsoftware/kryo/serializers/TaggedFieldSerializerTest.java",
+          "before_blob": "dcb1f41c8319c4b2dd95ca29d8fa2655fdda87d8",
+          "after_blob": "674b5d2f1e1ed8f342d26f9ac1222288adac00a1"
+        }
+      ],
+      "kinds": [
+        "add",
+        "body"
+      ],
+      "counts": {
+        "declarations": 71,
+        "stable": 68,
+        "body": 3,
+        "identity": 0,
+        "judgement": 0,
+        "added": 11
+      },
+      "digest": "sha256:752dddcc164432d0a548cea9e6cd44b31b214f6f12561d800c017e2a8f488e27",
+      "labels": "labels/kryo-02.jsonl",
+      "labels_digest": "sha256:85667f6e838fadb4127a20f74d4dfe4d101642ddac36676366d56c9842325b36"
+    }
+  ],
+  "digest": "sha256:6444bbcc545ca019f3c0764f44ccef2703de62f161056b93cdcf660b977b3b3b"
+}
