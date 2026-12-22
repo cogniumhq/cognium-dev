@@ -416,14 +416,15 @@ export function buildVueTemplateProbes(
       // A shorthand key (`{ msg }`) becomes `msg: <sink> = (msg)`.
       const isShorthand = /^[A-Za-z_$][\w$]*$/.test(value) && body[wrap.end] !== '(' &&
         /[{,]\s*$/.test(body.slice(Math.max(0, wrap.start - 64), wrap.start));
-      const replacement = `${isShorthand ? `${value}: ` : ''}${VUE_PROBE_SINK}.innerHTML = (${value})`;
+      const prefix = isShorthand ? `${value}: ` : '';
+      const replacement = prefix + VUE_PROBE_SINK + '.innerHTML = (' + value + ')';
       body = body.slice(0, wrap.start) + replacement + body.slice(wrap.end);
       sinkLines.set(wrap.line, binding);
     }
     const appended = g.bindings.map((b, i) => {
       sinkLines.set(scriptLineCount + 1 + i, b);
       const oneLine = b.expression.split('\n').map((part) => part.trim()).join(' ');
-      return `;${VUE_PROBE_SINK}.innerHTML = (${oneLine});`;
+      return ';' + VUE_PROBE_SINK + '.innerHTML = (' + oneLine + ');';
     });
     return { code: `${body}\n${appended.join('\n')}`, sinkLines, scriptLineCount, getterDeclLines: g.getterDeclLines };
   });

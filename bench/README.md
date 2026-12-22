@@ -42,17 +42,19 @@ missing `record` support was found.
 ## SAST accuracy (`bench/sast/`)
 
 The scripts behind the published detection numbers. Each one scores a
-`cognium-dev scan` JSON report, so it measures the CLI users install, not a
+`cognium scan` JSON report, so it measures the CLI users install, not a
 library call with extra configuration. Every number in the READMEs states its
-version and comes from these commands.
+version and comes from these commands. `cognium` 5 replaced `cognium-dev` (now
+a forwarder to it) with the same `scan` flags and JSON shape; numbers taken
+before that name the `cognium-dev` version they ran.
 
-    npm install -g cognium-dev@<version>
-    export CIRCLE_IR=$(npm root -g)/cognium-dev/node_modules/circle-ir/dist/index.js
+    npm install -g cognium@<version>
+    export CIRCLE_IR=$(npm root -g)/cognium/node_modules/circle-ir/dist/index.js
 
 ### OWASP BenchmarkJava 1.2: all 2,740 cases
 
     cd BenchmarkJava
-    cognium-dev scan . --format json --category security -l java > owasp.json
+    cognium scan . --format json --category security -l java > owasp.json
     node bench/sast/score-owasp.mjs expectedresults-1.2.csv owasp.json
 
 Scorecard rule: a test case is flagged when any finding in its file carries the
@@ -63,7 +65,7 @@ ones. `--list fp|fn --cat <category>` names the cases.
 
     mkdir juliet01 && find juliet/src/testcases -name '*_01.java' -exec cp {} juliet01/ \;
     cd juliet01
-    cognium-dev scan . --format json --category security -l java \
+    cognium scan . --format json --category security -l java \
       --disable-pass require-entry-path > juliet.json
     node bench/sast/score-juliet.mjs juliet.json \
       --cwes CWE78,CWE80,CWE81,CWE83,CWE89,CWE90,CWE643,CWE23,CWE36
@@ -81,7 +83,7 @@ reflection in the harness base class. With the gate on, the CLI drops every
 ### SecuriBench Micro: 123 annotated cases
 
     cd securibench-micro/src/securibench/micro
-    cognium-dev scan . --format json --category security -l java > sb.json
+    cognium scan . --format json --category security -l java > sb.json
     node bench/sast/score-securibench.mjs . sb.json
 
 Expected count: the file's `@servlet vuln_count`. A vulnerable file is a TP when
@@ -91,7 +93,7 @@ positive when anything fires.
 
 ### CWE-Bench-Java: 120 real CVEs
 
-    node bench/sast/score-cwe-bench-java.mjs "$(npm root -g)/cognium-dev/dist/cli.js" \
+    node bench/sast/score-cwe-bench-java.mjs "$(npm root -g)/cognium/dist/bin.js" \
       cwe-bench-java projects out --concurrency 4 --timeout-min 15
 
 `projects/<project_slug>` is each project checked out at the vulnerable tag in

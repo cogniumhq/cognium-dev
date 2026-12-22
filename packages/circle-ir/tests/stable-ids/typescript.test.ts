@@ -49,6 +49,59 @@ export class Repo<T> {
 export const double = (n: number) => n * 2;
 `;
 
+describe('semicolonless generic call signatures', () => {
+  const overloads = [
+    'export interface Runner {',
+    '  (pieces: TemplateStringsArray): Result',
+    '  <O extends Partial<Options> = Partial<Options>, R = O extends { sync: true } ? Result<true> : Result>(opts: O): R',
+    '}',
+    'type Writer = {',
+    '  (path: string): Output',
+    '  <D extends Writable>(dest: D): Output<D>',
+    '  <D extends PromiseLike>(dest: D): D',
+    '}',
+    'export function later() {}',
+  ];
+
+  it('keeps following declarations and matches ids from explicit separators', async () => {
+    const implicit = await ts(overloads.join('\n'));
+    const explicit = await ts(overloads.map((line, i) => [1, 5, 6].includes(i) ? line + ';' : line).join('\n'));
+
+    expect(implicit.partial).toBe(false);
+    expect(explicit.partial).toBe(false);
+    expect(find(implicit, 'pkg/a:later').start_line).toBe(10);
+    expect(implicit.decls.map(d => [d.qualified_name, d.id, d.body_id]))
+      .toEqual(explicit.decls.map(d => [d.qualified_name, d.id, d.body_id]));
+    expect(implicit.parseSource).toBeDefined();
+    expect(implicit.parseSource).toContain(';');
+  });
+
+  it('uses the next overload when the parser reports a missing brace on the previous one', async () => {
+    const code = [
+      'interface Values<E extends Env> {',
+      '  <K extends keyof E["Variables"]>(key: K): E["Variables"][K]',
+      '  <K extends keyof ContextVariableMap>(key: K): ContextVariableMap[K]',
+      '}',
+      'export function later() {}',
+    ].join('\n');
+
+    const implicit = await ts(code);
+    const explicit = await ts(code.replace('E["Variables"][K]\n', 'E["Variables"][K];\n'));
+
+    expect(implicit.partial).toBe(false);
+    expect(explicit.partial).toBe(false);
+    expect(find(implicit, 'pkg/a:later').start_line).toBe(5);
+    expect(implicit.decls.map(d => [d.qualified_name, d.id, d.body_id]))
+      .toEqual(explicit.decls.map(d => [d.qualified_name, d.id, d.body_id]));
+  });
+
+  it('leaves an unrelated syntax error partial', async () => {
+    const f = await ts([...overloads, 'export function broken( {'].join('\n'));
+    expect(f.partial).toBe(true);
+    expect(f.parseError).toBeDefined();
+  });
+});
+
 describe('declarations', () => {
   it('extracts the module, functions, types, members and bindings', async () => {
     const f = await ts(BASE);
@@ -351,6 +404,23 @@ describe('issue #1585 JSX text with unescaped ampersand', () => {
     const f = await deriveStableIds('function ok() {}\nfunction broken( {', 'a.tsx', 'tsx');
     expect(f.partial).toBe(true);
     expect(f.decls.some(d => d.name === 'ok')).toBe(true);
+  });
+});
+
+describe('issue #1585 plain conditional type aliases', () => {
+  it.each(['', '\n  '])('preserves the following tuple alias (whitespace %j)', async whitespace => {
+    const f = await ts([
+      'export type Renderer' + whitespace + ' = ContextRenderer extends Function ? ContextRenderer : DefaultRenderer',
+      'export type Props = [...Required<Parameters<Renderer>>] extends [unknown, infer P]',
+      '  ? P',
+      '  : unknown',
+      'export function later() {}',
+    ].join('\n'));
+
+    expect(f.partial).toBe(false);
+    expect(find(f, 'pkg/a:Renderer').kind).toBe('type');
+    expect(find(f, 'pkg/a:Props').kind).toBe('type');
+    expect(find(f, 'pkg/a:later').kind).toBe('function');
   });
 });
 
