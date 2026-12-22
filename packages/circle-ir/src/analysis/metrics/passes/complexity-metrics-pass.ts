@@ -1,5 +1,6 @@
 import type { MetricValue } from '../../../types/index.js';
 import type { MetricPass, MetricContext } from '../metric-pass.js';
+import { countExtraDecisions } from '../extra-decisions.js';
 
 /**
  * Complexity Metrics Pass
@@ -43,8 +44,12 @@ export class ComplexityMetricsPass implements MetricPass {
         }
 
         const nodeCount = methodBlockIds.size;
-        // v(G) = E - N + 2, min 1
-        const vg = nodeCount === 0 ? 1 : Math.max(1, edgeCount - nodeCount + 2);
+        // v(G) = E - N + 2, min 1. Short-circuit operators and ternary /
+        // conditional expressions are extra decision points the CFG does
+        // not emit as blocks.
+        const cfgVg = nodeCount === 0 ? 1 : Math.max(1, edgeCount - nodeCount + 2);
+        const extra = countExtraDecisions(ctx.code, ctx.language, start_line, end_line);
+        const vg = cfgVg + extra;
         wmcTotal += vg;
 
         results.push({

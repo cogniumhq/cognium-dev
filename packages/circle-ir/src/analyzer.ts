@@ -2200,6 +2200,10 @@ async function analyzeMarkupFile(
   // Merge everything
   const result = mergeHtmlResults(meta, scriptResults, attributeFindings);
   result.parse_status = mergeMarkupFileParseStatus(htmlParseStatus, scriptParseIssues);
+  // Script IR is merged with HTML line offsets; metrics run on that combined
+  // graph so inline `<script>` functions emit `cyclomatic_complexity`.
+  const metricValues = new MetricRunner().run(result, code, language);
+  result.metrics = { file: filePath, metrics: metricValues };
   // A `<script setup>` binding the template reads is used, not unused.
   if (language === 'vue' && result.findings) {
     const template = vueTemplateText(tree.rootNode, code);
