@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`tree-sitter-c` grammar shipped in `dist/wasm` (#1656).** The prebuilt `tree-sitter-c@0.24.1` wasm is vendored in `wasm/`, copied to `dist/wasm` on build, and pinned by SHA-256 with the other grammars. Callers can load and parse C from the shipped file. `analyze()` on a C file still returns `parse_status.state: 'unsupported'` until C analysis lands; C++ still has no bundled grammar.
 - **Maven: section-aware POM model and offline resolver (cognium-ai#1463).** `parseMavenModel(pom)` parses one POM into coordinates, parent (with `<relativePath>`), properties, project dependencies, `<dependencyManagement>` pins, imported BOMs, `<build>` plugin dependencies, profiles and modules, kept apart instead of flattened as `parseMavenDependencies` does. `resolveMavenModelOffline(path, poms, options)` walks the parent chain through caller-supplied POM text, interpolates properties (`resolveMavenProperties`, `interpolateMavenValue`) and applies management pins to each dependency's version and scope; a version it cannot settle offline (external parent, BOM import, undefined property) is reported with an `unresolvedReason`. The library reads no files and makes no network calls.
 
 ### Fixed

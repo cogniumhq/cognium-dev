@@ -1322,8 +1322,9 @@ async function analyzeFile(
     }
   };
 
-  // #1307: C and C++ are `SupportedLanguage` values with no bundled grammar.
-  // Report the file as unsupported instead of throwing ENOENT on the wasm.
+  // #1307: C and C++ analysis is not implemented. Report the file as
+  // unsupported unless the caller configured a grammar. The C grammar ships
+  // as `tree-sitter-c.wasm` so callers can load and parse C (#1656).
   if (!hasGrammar(parseGrammar)) {
     return unsupportedLanguageIR(code, filePath, language);
   }
