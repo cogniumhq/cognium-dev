@@ -280,8 +280,26 @@ function wordRe(name: string): RegExp {
   return new RegExp(`(?<![\\w$])${name.replace(/\$/g, '\\$')}(?![\\w$])`);
 }
 
+function isIdentStart(ch: string): boolean {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_' || ch === '$';
+}
+
+function isIdentPart(ch: string): boolean {
+  return isIdentStart(ch) || (ch >= '0' && ch <= '9');
+}
+
+function trailingIdent(s: string): string | undefined {
+  let end = s.length;
+  while (end > 0 && (s[end - 1] === ' ' || s[end - 1] === '\t')) end--;
+  let start = end;
+  while (start > 0 && isIdentPart(s[start - 1]!)) start--;
+  if (start === end || !isIdentStart(s[start]!)) return undefined;
+  return s.slice(start, end);
+}
+
 function stripJavaNoise(line: string): string {
-  let s = line.replace(/\/\/.*$/, '');
+  const comment = line.indexOf('//');
+  let s = comment >= 0 ? line.slice(0, comment) : line;
   s = s.replace(/"(?:\\.|[^"\\])*"/g, '""');
   s = s.replace(/'(?:\\.|[^'\\])*'/g, "''");
   return s;
@@ -353,7 +371,7 @@ function assignmentParts(line: string): { lhs: string; rhs: string } | undefined
   if (eq < 0) return undefined;
   const lhs = cleaned.slice(0, eq);
   const rhs = cleaned.slice(eq + 1).replace(/;\s*$/, '').trim();
-  const lhsName = lhs.match(/([A-Za-z_$][\w$]*)\s*$/)?.[1];
+  const lhsName = trailingIdent(lhs);
   if (!lhsName || !rhs) return undefined;
   return { lhs: lhsName, rhs };
 }
