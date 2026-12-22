@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **C#: unsafe BCL formatter `Deserialize` reports CWE-502 at medium when taint does not (#1664).** A config-style pass `unsafe-formatter-deserialize` flags each `.Deserialize(` / `.UnsafeDeserialize(` call on `BinaryFormatter`, `SoapFormatter`, `LosFormatter`, `NetDataContractSerializer`, or `ObjectStateFormatter` when no deserialization taint flow already covers that line. File-stream and named-pipe reads with no reaching source now report one medium finding; a tainted stream keeps the existing high/critical taint finding and does not get a second one. `Serialize` alone is not reported. Test and generated paths follow the usual skip rules.
 - **Maven: section-aware POM model and offline resolver (cognium-ai#1463).** `parseMavenModel(pom)` parses one POM into coordinates, parent (with `<relativePath>`), properties, project dependencies, `<dependencyManagement>` pins, imported BOMs, `<build>` plugin dependencies, profiles and modules, kept apart instead of flattened as `parseMavenDependencies` does. `resolveMavenModelOffline(path, poms, options)` walks the parent chain through caller-supplied POM text, interpolates properties (`resolveMavenProperties`, `interpolateMavenValue`) and applies management pins to each dependency's version and scope; a version it cannot settle offline (external parent, BOM import, undefined property) is reported with an `unresolvedReason`. The library reads no files and makes no network calls.
 
 ### Fixed
