@@ -109,6 +109,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "esbuild": "^0.28.0",
     "tree-sitter-bash": "^0.25.1",
+    "tree-sitter-c": "^0.24.1",
     "tree-sitter-html": "^0.23.2",
     "tree-sitter-java": "^0.23.5",
     "tree-sitter-python": "^0.25.0",
