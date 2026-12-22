@@ -47,7 +47,8 @@ export async function derive(code, file) {
 export async function nodes(code, file, ids) {
   const l = await load();
   if (typeof l.analyze !== 'function' || typeof l.assignNodeIds !== 'function') return null;
-  const ir = await l.analyze(code, file, language(file));
+  const src = ids?.parseSource ?? code;
+  const ir = await l.analyze(src, file, language(file));
   const n = l.assignNodeIds(ids, ir);
   const byBody = new Map();
   for (const id of [...n.cfg_blocks, ...n.dfg_defs, ...n.dfg_uses, ...n.calls]) {

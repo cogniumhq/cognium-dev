@@ -10,8 +10,10 @@ import { parse, disposeTree } from './parser.js';
 /** Parenthesize unparenthesized conditional type defaults in type-parameter lists. */
 export function stabilizeTypeScriptConditionalDefaults(code: string): string {
   const re =
-    /(=\s*)([A-Za-z_$][\w$.]*)\s+extends\s+((?:[^{}]|\{[^{}]*\})*)\?\s*([^:]+):\s*([^,>\n]+)/g;
+    /\btype\s+[$_\p{ID_Start}][$_\p{ID_Continue}\u200c\u200d]*\s*=|(=\s*)([A-Za-z_$][\w$.]*)\s+extends\s+((?:[^{}]|\{[^{}]*\})*)\?\s*([^:]+):\s*([^,>\n]+)/gu;
   return code.replace(re, (full, eq, name, cond, a, b, offset) => {
+    // Consume a plain alias's assignment before the default matcher can reach it.
+    if (eq === undefined) return full;
     // `export type A<T> = T extends …` — value conditional, not a type-param default (#1585).
     const before = code.slice(Math.max(0, offset - 8), offset);
     if (/>\s*$/.test(before)) return full;

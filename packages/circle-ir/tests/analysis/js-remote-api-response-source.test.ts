@@ -78,6 +78,12 @@ describe('JS/TS remote API response text as a source', () => {
       .toEqual(['xss:8->10']);
   });
 
+  it('response text into eval (LLM05 code_injection)', async () => {
+    expect(await flows(route("  const text = r.choices[0].message.content;\n  eval(text);"))).toEqual([
+      'code_injection:8->10',
+    ]);
+  });
+
   it('into a SQL helper in another file', async () => {
     const r = await analyzeProject([
       { filePath: 'src/notes.ts', language: 'typescript', code: route("  const text = r.choices[0].message.content;\n  saveNote(text);", "import { saveNote } from './store';\n") },
