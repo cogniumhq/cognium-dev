@@ -1430,7 +1430,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       }
     }
 
-    // cognium-dev #152 (reopen) — JS setInterval/setTimeout code_injection
+    // cognium-dev #152 (reopen) — JS setInterval/setTimeout/setImmediate code_injection
     // sink fires only when arg[0] is a string. An `interprocedural_param`
     // source is an untyped JS function parameter whose runtime kind cannot
     // be proven at the call site; callers commonly pass function refs
@@ -1446,7 +1446,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     const setIntervalLines = new Set<number>();
     for (const s of sinks) {
       if (s.type === 'code_injection' &&
-          (s.method === 'setInterval' || s.method === 'setTimeout')) {
+          (s.method === 'setInterval' || s.method === 'setTimeout' || s.method === 'setImmediate')) {
         setIntervalLines.add(s.line);
       }
     }
