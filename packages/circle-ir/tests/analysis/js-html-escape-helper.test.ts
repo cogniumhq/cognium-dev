@@ -10,7 +10,12 @@
 
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
-import { jsCallInHtmlAttribute, jsHelperCleansHtmlAt, jsHelperHtmlEscape } from '../../src/analysis/js-html-escape-helper.js';
+import {
+  jsCallInHtmlAttribute,
+  jsHelperCleansHtmlAt,
+  jsHelperHtmlEscape,
+  jsMapCallbackHtmlEscapesCollection,
+} from '../../src/analysis/js-html-escape-helper.js';
 
 type Flow = { source_line: number; sink_line: number; sink_type: string };
 const xssSinks = (r: { taint: { flows?: Flow[] } }): number[] =>
@@ -37,6 +42,19 @@ describe('jsHelperHtmlEscape', () => {
     expect(jsHelperHtmlEscape(code, 'lib')).toBe('unknown');
     expect(jsHelperHtmlEscape(code, 'trim')).toBe('unknown');
     expect(jsHelperHtmlEscape(code, 'missing')).toBe('unknown');
+  });
+
+  it('recognises map callbacks that html-escape each element (#1636)', () => {
+    const code = [
+      'function escapeHtml(s) {',
+      "  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;');",
+      '}',
+    ].join('\n');
+    const safe =
+      "  res.send('<ul>' + names.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>');";
+    const bad = "  res.send('<ul>' + names.map((n) => '<li>' + n + '</li>').join('') + '</ul>');";
+    expect(jsMapCallbackHtmlEscapesCollection(code, safe, 'names')).toBe(true);
+    expect(jsMapCallbackHtmlEscapesCollection(code, bad, 'names')).toBe(false);
   });
 
   it('tells an attribute value from element content', () => {
