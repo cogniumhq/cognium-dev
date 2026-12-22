@@ -1524,6 +1524,15 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         const cur = bestByKey.get(key);
         if (!cur || f.confidence > cur.confidence) {
           bestByKey.set(key, f);
+        } else if (
+          cur.confidence === f.confidence &&
+          cur.source_type === 'interprocedural_param' &&
+          typeof f.source_type === 'string' &&
+          f.source_type.startsWith('http_')
+        ) {
+          // Same line carries both the speculative param seed and the
+          // confirmed HTTP source; keep the HTTP type (cognium-dev#1661).
+          bestByKey.set(key, f);
         }
       }
       finalFlows = finalFlows.filter(f => {
@@ -1646,6 +1655,16 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       }
     }
 
+    // cognium-dev#1661 — a controller action parameter is seeded twice:
+    // once as speculative `interprocedural_param` and once as the confirmed
+    // HTTP source (`http_param` / `http_path` / `http_body`). Flow builders
+    // often keep the param seed, so a true positive ships the wrong source
+    // type even though the HTTP source sits on the same line. Re-credit the
+    // flow to that HTTP source when it can reach the sink.
+    if (ctx.language === 'csharp') {
+      finalFlows = reattributeCSharpHttpParamFlows(finalFlows, sources);
+    }
+
     // #1660 — drop JS/TS flows whose only link is a reused local name in two
     // unrelated functions. Same-function, nested, module-level, and field
     // carriers stay. Interprocedural call-edge flows are added later.
@@ -1659,6 +1678,39 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
 
     return { flows: finalFlows };
   }
+}
+
+/**
+ * When a C# flow is credited to `interprocedural_param` and the same line
+ * also carries an HTTP source for that parameter, report the HTTP source.
+ */
+function reattributeCSharpHttpParamFlows(
+  flows: TaintFlowInfo[],
+  sources: CircleIR['taint']['sources'],
+): TaintFlowInfo[] {
+  const httpByLine = new Map<number, CircleIR['taint']['sources']>();
+  for (const s of sources) {
+    if (typeof s.type !== 'string' || !s.type.startsWith('http_')) continue;
+    const arr = httpByLine.get(s.line) ?? [];
+    arr.push(s);
+    httpByLine.set(s.line, arr);
+  }
+  if (httpByLine.size === 0) return flows;
+
+  return flows.map((f) => {
+    if (f.source_type !== 'interprocedural_param') return f;
+    const cands = httpByLine.get(f.source_line);
+    if (!cands || cands.length === 0) return f;
+    const pathVar = f.path?.[0]?.variable;
+    const named = pathVar
+      ? cands.filter((s) => !s.variable || s.variable === pathVar)
+      : cands;
+    const pick = (named.length > 0 ? named : cands).find((s) =>
+      canSourceReachSink(s.type, f.sink_type),
+    );
+    if (!pick) return f;
+    return { ...f, source_type: pick.type };
+  });
 }
 
 /**

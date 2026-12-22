@@ -2381,7 +2381,7 @@ function findVulnerabilities(
     http_body: ['sql_injection', 'command_injection', 'deserialization', 'xxe', 'xss', 'code_injection'],
     http_header: ['sql_injection', 'xss', 'ssrf'],
     http_cookie: ['sql_injection', 'xss'],
-    http_path: ['path_traversal', 'sql_injection', 'ssrf'],
+    http_path: ['path_traversal', 'sql_injection', 'ssrf', 'command_injection'],
     http_query: ['sql_injection', 'command_injection', 'xss', 'ssrf'],
     io_input: ['command_injection', 'path_traversal', 'deserialization', 'xxe', 'code_injection', 'xss'],
     env_input: ['command_injection', 'path_traversal'],
