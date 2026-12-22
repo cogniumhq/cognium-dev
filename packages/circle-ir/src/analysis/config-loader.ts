@@ -3162,6 +3162,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'QuerySingleOrDefault', type: 'sql_injection', cwe: 'CWE-89', severity: 'critical', arg_positions: [0], languages: ['csharp'] },
   { method: 'QueryMultiple', type: 'sql_injection', cwe: 'CWE-89', severity: 'critical', arg_positions: [0], languages: ['csharp'] },
   { method: 'Execute', type: 'sql_injection', cwe: 'CWE-89', severity: 'critical', arg_positions: [0], languages: ['csharp'] },
+  // Classless so Dapper `conn.ExecuteAsync(sql)` still matches when the
+  // receiver type is unresolved. GraphQL executors share the name
+  // (`IRequestExecutor.ExecuteAsync`, `IDocumentExecuter.ExecuteAsync`) and
+  // are excluded in findSinks (#1662).
   { method: 'ExecuteAsync', type: 'sql_injection', cwe: 'CWE-89', severity: 'critical', arg_positions: [0], languages: ['csharp'] },
   // ADO.NET `cmd.CommandText = "…" + x` — emitted as a synthetic call by
   // extractCSharpCalls (property-assignment sink; the ctor-arg sink misses it).
