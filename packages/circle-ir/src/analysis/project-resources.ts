@@ -13,6 +13,8 @@
  *  - `scanProjectResources(resources)`: the resource findings;
  *  - `applyProjectNoiseGates(findings, ...)`: the framing-header and
  *    Spring4Shell gates over findings of any shape;
+ *  - scanProjectLoginRateLimit(sources, resources, root): the CWE-307 login
+ *    brute-force findings (needs every source file's text, not only resources);
  *  - `INTERNAL_MARKER_TYPES`: sink types that are analysis markers, not
  *    findings (`external_taint_escape`), to leave out of a report.
  */
@@ -21,8 +23,11 @@ import type { CircleIR, SastFinding } from '../types/index.js';
 import { isScannableConfigResource, scanConfigResource } from './config-secrets.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './project-noise-gates.js';
 import { scanPlistSecrets } from './passes/scan-secrets-pass.js';
+import { scanProjectLoginRateLimit } from './project-login-rate-limit.js';
 
-const RESOURCE_FILE_RE = /(?:\.(?:properties|plist|ya?ml)|(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|[^\\/]+\.env|pom\.xml|build\.gradle(?:\.kts)?))$/i;
+export { scanProjectLoginRateLimit, projectHasLoginDefence, LOGIN_RATE_LIMIT_RULE_ID } from './project-login-rate-limit.js';
+
+const RESOURCE_FILE_RE = /(?:\.(?:properties|plist|ya?ml)|(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|[^\\/]+\.env|pom\.xml|build\.gradle(?:\.kts)?|package\.json|requirements[\w.-]*\.txt|pyproject\.toml|Pipfile))$/i;
 /** Lockfiles and other generated YAML: large, and never application config. */
 const RESOURCE_SKIP_RE = /(?:^|[\\/])(?:pnpm-lock\.ya?ml|yarn\.lock|[^\\/]*-lock\.ya?ml)$/i;
 const DOT_RESOURCE_RE = /^\.env(?:\.[\w.-]+)?$/i;

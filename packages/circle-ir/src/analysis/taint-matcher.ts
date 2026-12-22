@@ -146,6 +146,59 @@ function isBoundParameterCall(
   return sourceLines.some((line) => assignedFromPrepare.test(line));
 }
 
+const AFTER_BOUND_RE = /^\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)/;
+const AFTER_ANNOTATED_RE = /^\s*:\s*(?:ldap3\.)?Connection\b/;
+const AS_NAME_RE = /\bas\s+([A-Za-z_]\w*)\b/g;
+
+/** The text that follows each whole-word occurrence of the identifier `name` in `line`. */
+function textAfterWord(line: string, name: string): string[] {
+  const out: string[] = [];
+  let from = line.indexOf(name);
+  while (from !== -1) {
+    const end = from + name.length;
+    const before = from === 0 ? '' : line[from - 1];
+    const after = end >= line.length ? '' : line[end];
+    if (!/\w/.test(before) && !/\w/.test(after)) out.push(line.slice(end));
+    from = line.indexOf(name, end);
+  }
+  return out;
+}
+
+/**
+ * RealVuln Phase 2: the ldap3 Connection sinks (add / delete / modify / search /
+ * extend) are import-gated, but the receiver-name heuristic still lets db.add(x) or
+ * session.delete(x) in a file that also imports ldap3 through. True when this call is on
+ * such an ldap3 sink and the receiver is not shown to be an LDAP connection: it is not
+ * named for LDAP, has no resolved ldap3 / Connection type, and nothing in the file binds it
+ * to Connection(...), an LDAP call or a Connection annotation.
+ */
+function isNonLdapReceiver(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+  sourceLines: string[] | undefined,
+): boolean {
+  if (language !== 'python' || pattern.type !== 'ldap_injection' || pattern.class !== 'Connection') return false;
+  if (!pattern.requires_import?.includes('ldap3')) return false;
+  const receiver = (call.receiver ?? '').trim();
+  if (!receiver) return false;
+  if (/ldap/i.test(receiver) || /^(?:ldap3\.)?Connection\(/.test(receiver)) return false;
+  if (call.receiver_type === 'Connection' || (call.receiver_type_fqn ?? '').includes('ldap3')) return false;
+  if (!sourceLines) return false;
+  const name = receiver.replace(/^self\./, '');
+  if (!/^[A-Za-z_]\w*$/.test(name)) return false;
+  for (const line of sourceLines) {
+    const tails = textAfterWord(line, name);
+    if (tails.some(t => AFTER_ANNOTATED_RE.test(t))) return false;
+    for (const t of tails) {
+      const m = AFTER_BOUND_RE.exec(t);
+      if (m && /Connection\s*\(|ldap/i.test(m[1])) return false;
+    }
+    if (/Connection\s*\(|ldap/i.test(line) && Array.from(line.matchAll(AS_NAME_RE)).some(x => x[1] === name)) return false;
+  }
+  return true;
+}
+
 /**
  * `SinkPattern.requires_import`: the file imports one of the listed modules
  * (exact name, or a subpath of it). Patterns without the field always apply.
@@ -2788,6 +2841,11 @@ function findSinks(
         // `.prepare(...)` in this file. Values bound to a prepared statement
         // are parameters, not SQL text.
         if (isBoundParameterCall(call, pattern, sourceLines)) {
+          continue;
+        }
+
+        // ldap3 sinks only on a receiver shown to be an LDAP connection (RealVuln Phase 2).
+        if (isNonLdapReceiver(call, pattern, language, sourceLines)) {
           continue;
         }
 
