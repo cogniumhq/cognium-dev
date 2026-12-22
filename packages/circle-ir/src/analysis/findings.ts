@@ -544,6 +544,21 @@ export function generateFindings(
 
   const deduped = Array.from(grouped.values());
 
+  // cognium-dev #1659 — identical (rule, file, line) findings collapse to one.
+  // The sink-line grouping above already keys on (sink.line, type); this
+  // second pass also covers findings whose reported `line` was rewritten to
+  // the source (the petclinic `@PathVariable` XSS shape).
+  {
+    const byRuleFileLine = new Map<string, Finding>();
+    for (const f of deduped) {
+      const key = `${f.type}\0${f.sink.file}\0${f.line}`;
+      const existing = byRuleFileLine.get(key);
+      if (!existing || f.confidence > existing.confidence) byRuleFileLine.set(key, f);
+    }
+    deduped.length = 0;
+    deduped.push(...byRuleFileLine.values());
+  }
+
   // a sink whose every flow is argv with no shell is argument
   // injection at most: report it at medium.
   const argvOnlyKeys = new Set<string>();

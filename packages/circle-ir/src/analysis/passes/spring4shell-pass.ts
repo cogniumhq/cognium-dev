@@ -42,10 +42,15 @@
  *     directly without form-data binding.
  *   - Skips primitives, boxed primitives, String, and standard collection
  *     types (those use scalar conversion, not WebDataBinder).
+ *   - When a pom.xml or Gradle build file is available, skips the finding
+ *     if the declared Spring version is already fixed for CVE-2022-22965
+ *     (Framework ≥ 5.3.18 / 5.2.20, or Spring Boot ≥ 2.5.12 / 2.6.6 / 2.7).
+ *     With no manifest, or a version that cannot be read, the finding stays.
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { MethodInfo, ParameterInfo, TypeInfo } from '../../types/index.js';
+import { springVersionVerdict } from '../project-noise-gates.js';
 
 export interface Spring4ShellPassResult {
   /** Number of controller methods inspected. */
@@ -151,6 +156,13 @@ export class Spring4ShellPass implements AnalysisPass<Spring4ShellPassResult> {
 
     // Java-only pattern; no value running on other languages.
     if (language !== 'java') {
+      return { controllerMethodsScanned: 0, findingsEmitted: 0 };
+    }
+
+    // CVE-2022-22965 is a Spring Framework bug fixed in 5.3.18 / 5.2.20.
+    // A build manifest that pins a later version (including Spring Boot 3+
+    // / 4+) makes every POJO-binding hit a false positive (#1659).
+    if (springVersionVerdict(ctx.resources) === 'fixed') {
       return { controllerMethodsScanned: 0, findingsEmitted: 0 };
     }
 
