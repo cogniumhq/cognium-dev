@@ -308,6 +308,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     // -- C#: explicit ASP.NET request sources --------------------------------
     additionalSources.push(...findCSharpRequestSources(code, language));
     additionalSources.push(...findCSharpBindingAttributeSources(code, language));
+    additionalSources.push(...findCSharpControllerActionSources(code, language));
     additionalSources.push(...findCSharpMinimalApiSources(code, language));
     additionalSources.push(...findGoArgvSources(code, language));
     additionalSources.push(...findGoArchiveEntrySources(code, language));
@@ -2738,6 +2739,195 @@ function findCSharpBindingAttributeSources(sourceCode: string, language: string)
     }
   }
   return sources;
+}
+
+const CSHARP_HTTP_METHOD_ATTR =
+  /\[\s*(?:Http(?:Get|Post|Put|Delete|Patch|Head|Options)|Route|AcceptVerbs)\b/;
+const CSHARP_CONTROLLER_CLASS_ATTR = /\[\s*(?:ApiController|Controller|Route)\b/;
+const CSHARP_CONTROLLER_BASE = /:\s*(?:[\w.]+\.)?(?:ControllerBase|Controller|PageModel)\b/;
+const CSHARP_ROUTE_TEMPLATE = /\{[*]{0,2}([A-Za-z_]\w*)/g;
+const CSHARP_METHOD_SIG =
+  /^\s*(?:(?:public|protected|internal|private|static|async|override|virtual|sealed|new|partial)\s+)+[\w.<>,\[\]?]+\s+([A-Za-z_]\w*)\s*\(/;
+
+/**
+ * Implicit ASP.NET Core action parameters bound from the route template
+ * (cognium-dev#1661). `[HttpGet("exec/{cmd}")] Exec(string cmd)` binds `cmd`
+ * from the request even without `[FromRoute]`. C# class/method annotations
+ * are not populated on the IR, so this is a text scan: a parameter is seeded
+ * only when its name appears in a route template on the action or its
+ * controller, and only on a controller (`[ApiController]`, `ControllerBase` /
+ * `Controller`, or an `[Http*]` / `[Route]` method). Binding-attributed
+ * parameters are already sourced by `findCSharpBindingAttributeSources`.
+ * A plain public method outside a controller is left as `interprocedural_param`.
+ */
+function findCSharpControllerActionSources(sourceCode: string, language: string): TaintSource[] {
+  if (language !== 'csharp') return [];
+  const sources: TaintSource[] = [];
+  const lines = sourceCode.split('\n');
+
+  const classController: boolean[] = [];
+  const classRoute: string[] = [];
+  let currentController = false;
+  let currentClassRoute = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/\b(?:class|record)\s+[A-Za-z_]\w*/.test(line)) {
+      const header = collectCSharpDeclHeader(lines, i);
+      currentController =
+        CSHARP_CONTROLLER_CLASS_ATTR.test(header) || CSHARP_CONTROLLER_BASE.test(header);
+      currentClassRoute = header;
+    }
+    classController[i] = currentController;
+    classRoute[i] = currentClassRoute;
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const sigMatch = CSHARP_METHOD_SIG.exec(lines[i]);
+    if (!sigMatch) continue;
+    if (/\b(?:class|record|interface|struct)\b/.test(lines[i])) continue;
+    const methodName = sigMatch[1];
+    if (methodName === 'if' || methodName === 'while' || methodName === 'for' || methodName === 'switch') {
+      continue;
+    }
+
+    // MVC binds only public instance methods as actions: a private helper's
+    // `name` parameter is not the route's `{name}`, and `[NonAction]` opts out.
+    const modifiers = lines[i].slice(0, sigMatch.index + sigMatch[0].length);
+    if (!/\bpublic\b/.test(modifiers) || /\bstatic\b/.test(modifiers)) continue;
+
+    const attrText = collectCSharpLeadingAttributes(lines, i);
+    if (/\[\s*NonAction\b/.test(attrText)) continue;
+    const isAction =
+      classController[i] === true || CSHARP_HTTP_METHOD_ATTR.test(attrText);
+    if (!isAction) continue;
+
+    const signature = collectCSharpSignature(lines, i);
+    const routeNames = csharpRouteParamNames(`${classRoute[i] ?? ''} ${attrText} ${signature}`);
+    if (routeNames.size === 0) continue;
+
+    const params = parseCSharpSignatureParams(signature);
+    for (const param of params) {
+      if (param.attrs.some((a) => CSHARP_BINDING_ATTRS.has(a) || a === 'FromServices')) continue;
+      if (CSHARP_NON_INPUT_TYPES.has(param.baseType)) continue;
+      if (!routeNames.has(param.name)) continue;
+      const line = param.lineOffset + i + 1;
+      if (sources.some((s) => s.line === line && s.variable === param.name)) continue;
+      sources.push({
+        type: 'http_path',
+        location: `${param.name} (route)`,
+        severity: 'high',
+        line,
+        confidence: 1.0,
+        variable: param.name,
+        in_method: methodName,
+      });
+    }
+  }
+  return sources;
+}
+
+const CSHARP_BINDING_ATTRS = new Set([
+  'FromBody', 'FromQuery', 'FromRoute', 'FromForm', 'FromHeader',
+]);
+
+function collectCSharpDeclHeader(lines: string[], classLine: number): string {
+  const parts: string[] = [];
+  for (let i = classLine; i >= 0 && i >= classLine - 8; i--) {
+    const t = lines[i].trim();
+    if (i !== classLine && t !== '' && !t.startsWith('[') && !t.startsWith('//')) break;
+    parts.unshift(lines[i]);
+    if (i !== classLine && t.startsWith('[')) continue;
+  }
+  // Include the class line and the following line so a base list split
+  // across `class Foo` / `: ControllerBase` is still visible.
+  if (classLine + 1 < lines.length) parts.push(lines[classLine + 1]);
+  return parts.join(' ');
+}
+
+function collectCSharpLeadingAttributes(lines: string[], methodLine: number): string {
+  const parts: string[] = [lines[methodLine]];
+  for (let i = methodLine - 1; i >= 0 && i >= methodLine - 8; i--) {
+    const t = lines[i].trim();
+    if (t === '' || t.startsWith('//')) continue;
+    if (t.startsWith('[')) {
+      parts.unshift(lines[i]);
+      continue;
+    }
+    break;
+  }
+  return parts.join(' ');
+}
+
+function collectCSharpSignature(lines: string[], methodLine: number): string {
+  let text = '';
+  for (let i = methodLine; i < lines.length && i < methodLine + 12; i++) {
+    text += (text ? ' ' : '') + lines[i];
+    if (text.includes(')')) break;
+  }
+  return text;
+}
+
+function csharpRouteParamNames(text: string): Set<string> {
+  const names = new Set<string>();
+  const re = new RegExp(CSHARP_ROUTE_TEMPLATE.source, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) names.add(m[1]);
+  return names;
+}
+
+function parseCSharpSignatureParams(
+  signature: string,
+): Array<{ name: string; baseType: string; attrs: string[]; lineOffset: number }> {
+  const open = signature.indexOf('(');
+  const close = signature.lastIndexOf(')');
+  if (open < 0 || close <= open) return [];
+  const inner = signature.slice(open + 1, close);
+  const out: Array<{ name: string; baseType: string; attrs: string[]; lineOffset: number }> = [];
+  for (const raw of splitCSharpParams(inner)) {
+    const attrs: string[] = [];
+    let noAttr = '';
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] !== '[') {
+        noAttr += raw[i];
+        continue;
+      }
+      const end = raw.indexOf(']', i + 1);
+      if (end < 0) {
+        noAttr += raw.slice(i);
+        break;
+      }
+      const body = raw.slice(i + 1, end);
+      const attrName = body.split('(')[0].trim().split('.').pop() ?? '';
+      if (attrName) attrs.push(attrName);
+      i = end;
+    }
+    const parts = noAttr.trim().split(/\s+/).filter(Boolean);
+    if (parts.length < 2) continue;
+    const name = parts[parts.length - 1].replace(/[,?]/g, '');
+    if (!/^[A-Za-z_]\w*$/.test(name)) continue;
+    const baseType = (parts[parts.length - 2] ?? '')
+      .replace(/[?\[\]]/g, '').split('<')[0].split('.').pop() ?? '';
+    out.push({ name, baseType, attrs, lineOffset: 0 });
+  }
+  return out;
+}
+
+function splitCSharpParams(inner: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let depth = 0;
+  for (const ch of inner) {
+    if (ch === '<' || ch === '(' || ch === '[') depth++;
+    else if (ch === '>' || ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
 }
 
 /**

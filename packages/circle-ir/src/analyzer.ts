@@ -2202,6 +2202,10 @@ async function analyzeMarkupFile(
   // Merge everything
   const result = mergeHtmlResults(meta, scriptResults, attributeFindings);
   result.parse_status = mergeMarkupFileParseStatus(htmlParseStatus, scriptParseIssues);
+  // Script IR is merged with HTML line offsets; metrics run on that combined
+  // graph so inline `<script>` functions emit `cyclomatic_complexity`.
+  const metricValues = new MetricRunner().run(result, code, language);
+  result.metrics = { file: filePath, metrics: metricValues };
   // A `<script setup>` binding the template reads is used, not unused.
   if (language === 'vue' && result.findings) {
     const template = vueTemplateText(tree.rootNode, code);
@@ -2379,7 +2383,7 @@ function findVulnerabilities(
     http_body: ['sql_injection', 'command_injection', 'deserialization', 'xxe', 'xss', 'code_injection'],
     http_header: ['sql_injection', 'xss', 'ssrf'],
     http_cookie: ['sql_injection', 'xss'],
-    http_path: ['path_traversal', 'sql_injection', 'ssrf'],
+    http_path: ['path_traversal', 'sql_injection', 'ssrf', 'command_injection'],
     http_query: ['sql_injection', 'command_injection', 'xss', 'ssrf'],
     io_input: ['command_injection', 'path_traversal', 'deserialization', 'xxe', 'code_injection', 'xss'],
     env_input: ['command_injection', 'path_traversal'],
