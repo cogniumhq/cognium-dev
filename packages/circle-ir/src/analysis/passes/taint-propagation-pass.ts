@@ -1430,7 +1430,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       }
     }
 
-    // cognium-dev #152 (reopen) — JS setInterval/setTimeout code_injection
+    // cognium-dev #152 (reopen) — JS setInterval/setTimeout/setImmediate code_injection
     // sink fires only when arg[0] is a string. An `interprocedural_param`
     // source is an untyped JS function parameter whose runtime kind cannot
     // be proven at the call site; callers commonly pass function refs
@@ -1446,7 +1446,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     const setIntervalLines = new Set<number>();
     for (const s of sinks) {
       if (s.type === 'code_injection' &&
-          (s.method === 'setInterval' || s.method === 'setTimeout')) {
+          (s.method === 'setInterval' || s.method === 'setTimeout' || s.method === 'setImmediate')) {
         setIntervalLines.add(s.line);
       }
     }
@@ -1644,6 +1644,17 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
           return true;
         });
       }
+    }
+
+    // #1660 — drop JS/TS flows whose only link is a reused local name in two
+    // unrelated functions. Same-function, nested, module-level, and field
+    // carriers stay. Interprocedural call-edge flows are added later.
+    if (ctx.language === 'javascript' || ctx.language === 'typescript') {
+      finalFlows = dropJsCrossFunctionLocalFlows(
+        finalFlows,
+        types,
+        typeof ctx.code === 'string' ? ctx.code : undefined,
+      );
     }
 
     return { flows: finalFlows };
@@ -3786,21 +3797,59 @@ function matchingCloseParen(lineText: string, openParenIndex: number): number {
 }
 
 /**
- * cognium-dev#1223 — `req.query.url` contains the token `query`, which must not
- * pair with a tainted local named `query` in another function. True when every
- * occurrence of `ident` in `expr` is only as `(req|request|ctx).ident`.
+ * #1660 — a JS/TS flow whose source and sink sit in two disjoint functions
+ * is kept only when a class field carries the value. Locals of the same
+ * name in sibling functions are different bindings.
  */
-function jsBareIdentOnlyAsRequestProxy(expr: string, ident: string): boolean {
-  const escaped = ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`\\b${escaped}\\b`, 'gu');
-  let hits = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(expr)) !== null) {
-    hits++;
-    const before = expr.slice(0, m.index);
-    if (!/(?:\breq|\brequest|\bctx)\.\s*$/.test(before)) return false;
+function dropJsCrossFunctionLocalFlows(
+  flows: TaintFlowInfo[],
+  types: CircleIR['types'] | undefined,
+  code?: string,
+): TaintFlowInfo[] {
+  let ranges: Array<[number, number]> = (types ?? []).flatMap((t) =>
+    t.methods.map((m): [number, number] => [m.start_line, m.end_line]),
+  );
+  if (ranges.length === 0 && typeof code === 'string') {
+    ranges = buildJsTsFunctionRangesFromSource(code);
   }
-  return hits > 0;
+  if (ranges.length === 0) return flows;
+
+  const fields = new Set<string>();
+  for (const t of types ?? []) for (const f of t.fields ?? []) if (f?.name) fields.add(f.name);
+  const moduleVars = new Set<string>();
+  if (typeof code === 'string') {
+    for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\b/g)) fields.add(m[1]!);
+    for (const line of code.split('\n')) {
+      if (/^[ \t]/.test(line)) continue;
+      const decl = /(?:^|;)\s*(?:export\s+)?(?:let|var|const)\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+      if (decl?.[1]) moduleVars.add(decl[1]);
+    }
+  }
+
+  const enclosingStart = (line: number): number => {
+    let best = -1;
+    let bestSpan = -1;
+    for (const [start, end] of ranges) {
+      if (line >= start && line <= end && end - start > bestSpan) {
+        best = start;
+        bestSpan = end - start;
+      }
+    }
+    return best;
+  };
+
+  return flows.filter((f) => {
+    const srcFn = enclosingStart(f.source_line);
+    const sinkFn = enclosingStart(f.sink_line);
+    if (srcFn === -1 || sinkFn === -1 || srcFn === sinkFn) return true;
+    for (const step of f.path) {
+      const raw = step.variable ?? '';
+      if (/^(?:this|self)\./.test(raw)) return true;
+      const base = raw.replace(/^this\./, '').split('.')[0];
+      if (base && (fields.has(base) || moduleVars.has(base))) return true;
+    }
+    return false;
+  });
 }
 
 /**
@@ -3953,6 +4002,19 @@ function detectExpressionScanFlows(
     jsFnRanges = buildJsTsFunctionRangesFromSource(code);
   }
   const jsFnStart = (line: number): number => enclosingStart(jsFnRanges, line);
+  const jsFieldNames = new Set<string>();
+  const jsModuleVars = new Set<string>();
+  if (language === 'javascript' || language === 'typescript') {
+    for (const t of types ?? []) for (const f of t.fields ?? []) if (f?.name) jsFieldNames.add(f.name);
+    if (typeof code === 'string') {
+      for (const m of code.matchAll(/\bthis\.([A-Za-z_$][\w$]*)\b/g)) jsFieldNames.add(m[1]!);
+      for (const line of code.split('\n')) {
+        if (/^[ \t]/.test(line)) continue;
+        const decl = /(?:^|;)\s*(?:export\s+)?(?:let|var|const)\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+        if (decl?.[1]) jsModuleVars.add(decl[1]);
+      }
+    }
+  }
   // cognium-dev#548 — names declared as class fields. A field is the one kind
   // of variable whose value legitimately crosses from one method to another, so
   // the per-method gate below must not apply to it.
@@ -5172,8 +5234,10 @@ function detectExpressionScanFlows(
             if (srcFn !== -1 && sinkFn !== -1 && srcFn !== sinkFn) continue;
           }
 
-          // cognium-dev#1223 — cross-function name collision on request proxies:
-          // `req.query` must not match a local `query` in another handler.
+          // cognium-dev#1660 — two functions that reuse a local name (`p`,
+          // `cmd`) are not a flow. The #1223 request-proxy check was a
+          // special case of this; a class field is the one binding that
+          // legitimately crosses methods.
           if (
             jsFnRanges.length > 0 &&
             source.variable &&
@@ -5181,13 +5245,13 @@ function detectExpressionScanFlows(
           ) {
             const srcFn = jsFnStart(source.line);
             const sinkFn = jsFnStart(sink.line);
-            if (
-              srcFn !== -1 &&
-              sinkFn !== -1 &&
-              srcFn !== sinkFn &&
-              jsBareIdentOnlyAsRequestProxy(expr, source.variable)
-            ) {
-              continue;
+            if (srcFn !== -1 && sinkFn !== -1 && srcFn !== sinkFn) {
+              if (/^(?:this|self)\./.test(source.variable)) {
+                // Field read: the value lives on the instance, not in one method.
+              } else {
+                const base = source.variable.replace(/^this\./, '').split('.')[0];
+                if (!jsFieldNames.has(base) && !jsModuleVars.has(base)) continue;
+              }
             }
           }
 

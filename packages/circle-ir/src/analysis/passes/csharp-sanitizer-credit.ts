@@ -10,7 +10,9 @@
  *                         type, directly or through a same-file helper;
  *   - `guardedVarsAt`     a check that dominates the sink proves the value
  *                         inert (allowlist, numeric parse, host allowlist);
- *   - `fixedHostRequest`  the request URL has a constant host.
+ *   - `fixedHostRequest`  the request URL has a constant host, including
+ *                         `SendAsync` of an `HttpRequestMessage` whose URI
+ *                         is a literal or const (#1662).
  *
  * Everything is matched on source text and is deliberately narrow: when a
  * shape is not recognised the sink stays, so a miss here is a false positive,
@@ -881,6 +883,10 @@ export class CSharpCredit {
    * extend the path or query. The literal must be the first operand of the
    * argument, and must end the authority (`/`, `?` or `#` after the host), or
    * `"https://api.example.com" + x` would let `x = ".evil.org"` move the host.
+   *
+   * `SendAsync(request)` is the same question one hop earlier: the destination
+   * is the `HttpRequestMessage` URI, not the request object. A compile-time
+   * URI with taint only on `Content` / headers is not SSRF (#1662).
    */
   fixedHostRequest(sinkLine: number): boolean {
     const fixedLiteral = '\\$?@?"https?:\\/\\/[A-Za-z0-9.\\-]+(?::\\d+)?[\\/?#][^"]*"';
@@ -899,6 +905,223 @@ export class CSharpCredit {
     for (const v of fixed) {
       if (new RegExp(argStart + escapeRegex(v) + '\\s*[,)]').test(text)) return true;
     }
+    return this.fixedHostHttpRequestMessage(sinkLine);
+  }
+
+  /**
+   * `client.SendAsync(request)` whose `HttpRequestMessage` destination is a
+   * literal or const. Taint on `Content` or headers does not move the host.
+   */
+  private fixedHostHttpRequestMessage(sinkLine: number): boolean {
+    const text = this.callTextAt(sinkLine);
+    const send = /\b([A-Za-z_]\w*)\s*\.\s*SendAsync\s*\(/.exec(text);
+    if (!send) return false;
+    const open = text.indexOf('(', send.index + send[0].length - 1);
+    if (open < 0) return false;
+    const args = insideParens(text, open);
+    if (args === null) return false;
+    const requestExpr = (splitTopLevelArgs(args)[0] ?? '').trim();
+    if (!requestExpr) return false;
+    const client = send[1];
+
+    if (/^new\s+(?:System\s*\.\s*Net\s*\.\s*Http\s*\.\s*)?HttpRequestMessage\b/.test(requestExpr)) {
+      return this.httpRequestMessageExprHasFixedHost(requestExpr, sinkLine, client, null);
+    }
+    if (!/^[A-Za-z_]\w*$/.test(requestExpr)) return false;
+    return this.namedHttpRequestMessageHasFixedHost(requestExpr, sinkLine, client);
+  }
+
+  private namedHttpRequestMessageHasFixedHost(name: string, sinkLine: number, client: string): boolean {
+    const scopeStart = this.methodAt(sinkLine)?.start_line ?? 1;
+    let constructed: string | null = null;
+    let requestUriWrite: string | null = null;
+    const assignRe = new RegExp(
+      `\\b(?:var|HttpRequestMessage)\\s+${escapeRegex(name)}\\s*=\\s*(.+)$|\\b${escapeRegex(name)}\\s*=(?!=)\\s*(.+)$`,
+    );
+    const uriWriteRe = new RegExp(`\\b${escapeRegex(name)}\\s*\\.\\s*RequestUri\\s*=(?!=)\\s*(.+)$`);
+    for (const st of this.statements(scopeStart, sinkLine)) {
+      const uriWrite = uriWriteRe.exec(st.text);
+      if (uriWrite) {
+        requestUriWrite = stripStatementTail(uriWrite[1]);
+        continue;
+      }
+      const assigned = assignRe.exec(st.text);
+      if (!assigned) continue;
+      const rhs = stripStatementTail(assigned[1] ?? assigned[2] ?? '');
+      if (/^new\s+(?:System\s*\.\s*Net\s*\.\s*Http\s*\.\s*)?HttpRequestMessage\b/.test(rhs)) {
+        constructed = rhs;
+        requestUriWrite = null;
+      } else {
+        constructed = null;
+        requestUriWrite = null;
+      }
+    }
+    if (requestUriWrite !== null) {
+      return this.uriExprHasFixedHost(requestUriWrite, sinkLine, client);
+    }
+    if (!constructed) return false;
+    return this.httpRequestMessageExprHasFixedHost(constructed, sinkLine, client, name);
+  }
+
+  private httpRequestMessageExprHasFixedHost(
+    expr: string,
+    sinkLine: number,
+    client: string,
+    name: string | null,
+  ): boolean {
+    const open = expr.indexOf('(');
+    const args = open >= 0 ? insideParens(expr, open) : '';
+    const parts = args !== null && args !== undefined ? splitTopLevelArgs(args) : [];
+    let uriExpr: string | null = parts.length >= 2 ? parts[1].trim() : null;
+    const initUri = /\bRequestUri\s*=\s*([^,}]+)/.exec(expr);
+    if (initUri) uriExpr = initUri[1].trim();
+    if (name) {
+      const scopeStart = this.methodAt(sinkLine)?.start_line ?? 1;
+      const uriWriteRe = new RegExp(`\\b${escapeRegex(name)}\\s*\\.\\s*RequestUri\\s*=(?!=)\\s*(.+)$`);
+      for (const st of this.statements(scopeStart, sinkLine)) {
+        const uriWrite = uriWriteRe.exec(st.text);
+        if (uriWrite) uriExpr = stripStatementTail(uriWrite[1]);
+      }
+    }
+    if (uriExpr) return this.uriExprHasFixedHost(uriExpr, sinkLine, client);
+    // Parameterless construction with no RequestUri: destination is BaseAddress.
+    return this.clientHasConstBaseAddress(client);
+  }
+
+  private uriExprHasFixedHost(expr: string, sinkLine: number, client: string): boolean {
+    let e = expr.trim();
+    while (e.startsWith('(')) e = e.slice(1).trim();
+    while (e.endsWith(')')) e = e.slice(0, -1).trim();
+    const uriCtor = /^new\s+(?:System\s*\.\s*)?Uri\s*\(/.exec(e);
+    if (uriCtor) {
+      const inner = insideParens(e, uriCtor[0].length - 1);
+      if (inner === null) return false;
+      return this.uriExprHasFixedHost(splitTopLevelArgs(inner)[0] ?? '', sinkLine, client);
+    }
+    if (this.literalFixesHost(e)) return true;
+    if (this.relativeLiteralWithConstBase(e, client)) return true;
+    if (/^[A-Za-z_]\w*$/.test(e)) {
+      const bound = this.constantUriBinding(e, sinkLine);
+      if (bound === null) return false;
+      if (this.literalFixesHost(`"${bound}"`)) return true;
+      return this.relativeLiteralWithConstBase(`"${bound}"`, client);
+    }
     return false;
   }
+
+  /** Complete-authority literal, optionally followed by a path/query concat. */
+  private literalFixesHost(expr: string): boolean {
+    const m = /^\s*\$?@?"(https?:\/\/[A-Za-z0-9.\-]+(?::\d+)?[/?#][^"]*)"/.exec(expr);
+    return m !== null;
+  }
+
+  private relativeLiteralWithConstBase(expr: string, client: string): boolean {
+    const m = /^\s*\$?@?"([^"]*)"/.exec(expr);
+    if (!m) return false;
+    const lit = m[1];
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(lit) || lit.startsWith('//')) return false;
+    return this.clientHasConstBaseAddress(client);
+  }
+
+  private clientHasConstBaseAddress(client: string): boolean {
+    const constUri = String.raw`new\s+(?:System\s*\.\s*)?Uri\s*\(\s*\$?@?"https?:\/\/[A-Za-z0-9.\-]+(?::\d+)?[\/?#][^"]*"`;
+    const decl = new RegExp(
+      String.raw`\b(?:var|HttpClient)\s+${escapeRegex(client)}\s*=\s*new\s+HttpClient\s*(?:\([^)]*\)\s*)?\{[^}]*\bBaseAddress\s*=\s*${constUri}`,
+    );
+    const assign = new RegExp(
+      String.raw`\b${escapeRegex(client)}\s*\.\s*BaseAddress\s*=\s*${constUri}`,
+    );
+    return this.lines.some(line => decl.test(line) || assign.test(line));
+  }
+
+  /**
+   * Compile-time string value of `name` at `sinkLine`: a `const` / `readonly`
+   * field, or a local assigned a string literal and not overwritten.
+   */
+  private constantUriBinding(name: string, sinkLine: number): string | null {
+    const fieldRe = new RegExp(
+      String.raw`\b(?:const|readonly)\s+string\s+${escapeRegex(name)}\s*=\s*\$?@?"([^"]*)"`,
+    );
+    for (const line of this.lines) {
+      const m = fieldRe.exec(line);
+      if (m) return m[1];
+    }
+    const scopeStart = this.methodAt(sinkLine)?.start_line ?? 1;
+    let bound: string | null = null;
+    const localRe = new RegExp(
+      String.raw`\b(?:var|string|String)\s+${escapeRegex(name)}\s*=\s*\$?@?"([^"]*)"|\b${escapeRegex(name)}\s*=(?!=)\s*(.+)$`,
+    );
+    for (const st of this.statements(scopeStart, sinkLine)) {
+      const m = localRe.exec(st.text);
+      if (!m) continue;
+      if (m[1] !== undefined) bound = m[1];
+      else {
+        const lit = /^\$?@?"([^"]*)"\s*;?$/.exec((m[2] ?? '').trim());
+        bound = lit ? lit[1] : null;
+      }
+    }
+    return bound;
+  }
+
+  /** Sink statement text, joined across lines until `SendAsync(...)` closes. */
+  private callTextAt(line: number): string {
+    let text = this.sinkText(line);
+    const balance = (s: string): number => {
+      let depth = 0;
+      let inStr = false;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (inStr) {
+          if (ch === '\\') i++;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') inStr = true;
+        else if (ch === '(') depth++;
+        else if (ch === ')') depth--;
+      }
+      return depth;
+    };
+    let i = line;
+    while (balance(text) > 0 && i < this.lines.length && i < line + 8) {
+      i++;
+      text += ' ' + (this.lines[i - 1] ?? '').trim();
+    }
+    return text;
+  }
+}
+
+/** Drop a trailing `;` and a following `//` comment without eating `://` in a URL. */
+function stripStatementTail(text: string): string {
+  let t = text.trim();
+  const comment = t.indexOf('//');
+  if (comment >= 0 && !t.slice(0, comment).includes('"')) t = t.slice(0, comment).trim();
+  if (t.endsWith(';')) t = t.slice(0, -1).trim();
+  return t;
+}
+
+/** Split a C# argument list on top-level commas, ignoring nested calls and strings. */
+function splitTopLevelArgs(argText: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let inStr = false;
+  for (let i = 0; i < argText.length; i++) {
+    const ch = argText[i];
+    if (inStr) {
+      if (ch === '\\') i++;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '(' || ch === '{' || ch === '[') depth++;
+    else if (ch === ')' || ch === '}' || ch === ']') depth--;
+    else if (ch === ',' && depth === 0) {
+      out.push(argText.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const last = argText.slice(start).trim();
+  if (last) out.push(last);
+  return out;
 }
