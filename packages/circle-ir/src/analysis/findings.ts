@@ -578,7 +578,17 @@ export function generateFindings(
     for (const f of deduped) {
       const key = `${f.type}\0${f.sink.file}\0${f.line}`;
       const existing = byRuleFileLine.get(key);
-      if (!existing || f.confidence > existing.confidence) byRuleFileLine.set(key, f);
+      // #1660 — as in the sink-line merge above, a proven path beats a
+      // proximity pairing even when the pairing scored higher.
+      const existingReal = existing?.verification.graph_path_exists === true;
+      const incomingReal = f.verification.graph_path_exists === true;
+      if (
+        !existing ||
+        (incomingReal && !existingReal) ||
+        (incomingReal === existingReal && f.confidence > existing.confidence)
+      ) {
+        byRuleFileLine.set(key, f);
+      }
     }
     deduped.length = 0;
     deduped.push(...byRuleFileLine.values());
