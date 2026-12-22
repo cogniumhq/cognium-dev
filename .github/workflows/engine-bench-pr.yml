@@ -46,8 +46,13 @@ env:
 jobs:
   owasp:
     name: engine bench (OWASP tp_loss + FP gain)
-    # Same runner split as ci.yml: same-repo PRs on the self-hosted `grace`
-    # node, fork PRs on ubuntu-latest, never on our persistent box.
+    # Same-repo PRs stay on the self-hosted `grace` node, fork PRs on
+    # ubuntu-latest, never on our persistent box. NOT moved to
+    # `cognium-ci-public` with ci.yml: in a container job there, a step's
+    # $GITHUB_OUTPUT writes reach later steps empty (the corpus cache key came
+    # out `engine-bench-corpus-java--` and BASE was blank; run 51012096741),
+    # and this job passes its keys between steps. Move it once that runner
+    # passes step outputs through.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted", "grace"]') }}
     # Same container as ci.yml's heavy jobs, for the same reason: the runner
     # is persistent and must not share ~/.npm or node_modules across repos.
