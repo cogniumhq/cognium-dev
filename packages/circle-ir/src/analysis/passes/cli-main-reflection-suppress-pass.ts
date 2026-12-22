@@ -272,6 +272,8 @@ interface ArgvTaint {
   /** method.start_line → locals holding a Class/Constructor/Method loaded via argv reflection. */
   reflectionByMethod: Map<number, Set<string>>;
   methods: MethodRef[];
+  /** Fields hidden by a same-named parameter or local in a method. */
+  shadowOf: (method: MethodInfo) => Set<string>;
 }
 
 const MAX_ARGV_ROUNDS = 12;
@@ -332,15 +334,59 @@ function addName(map: Map<number, Set<string>>, method: MethodInfo, name: string
   return true;
 }
 
-function expressionMentions(expr: string, names: ReadonlySet<string>, fields: ReadonlySet<string>): boolean {
+function expressionMentions(
+  expr: string,
+  names: ReadonlySet<string>,
+  fields: ReadonlySet<string>,
+  shadowed: ReadonlySet<string> = new Set(),
+): boolean {
   const cleaned = stripJavaNoise(expr);
   for (const name of names) {
     if (wordRe(name).test(cleaned)) return true;
   }
   for (const field of fields) {
-    if (wordRe(field).test(cleaned)) return true;
+    // A parameter or local of the same name hides the field: only
+    // `this.field` still reads it.
+    const re = shadowed.has(field)
+      ? new RegExp(`\\bthis\\s*\\.\\s*${field.replace(/\$/g, '\\$')}(?![\\w$])`)
+      : wordRe(field);
+    if (re.test(cleaned)) return true;
   }
   return false;
+}
+
+const NOT_A_TYPE = new Set(['return', 'throw', 'new', 'else', 'case', 'yield', 'assert']);
+
+/**
+ * Field names hidden in `method` by a parameter or a local declaration of the
+ * same name (`load(String name)` next to a `name` field). Over-reporting a
+ * shadow only keeps a sink, so the local scan is a loose text match.
+ */
+function shadowedFields(
+  method: MethodInfo,
+  fieldNames: ReadonlySet<string>,
+  lines: readonly string[],
+): Set<string> {
+  const out = new Set<string>();
+  for (const p of method.parameters) {
+    if (fieldNames.has(p.name)) out.add(p.name);
+  }
+  const start = Math.max(1, method.start_line);
+  const end = Math.min(lines.length, method.end_line);
+  for (const field of fieldNames) {
+    if (out.has(field)) continue;
+    const decl = new RegExp(
+      `([A-Za-z_$][\\w$.]*)(?:<[^;=()]*>)?(?:\\[\\])*\\s+${field.replace(/\$/g, '\\$')}\\s*(?:=(?!=)|;|:|,|\\))`,
+    );
+    for (let lineNo = start; lineNo <= end; lineNo++) {
+      const m = decl.exec(stripJavaNoise(lines[lineNo - 1] ?? ''));
+      if (m && !NOT_A_TYPE.has(m[1]!)) {
+        out.add(field);
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 function resolveCallee(call: CallInfo, types: readonly TypeInfo[]): MethodRef | undefined {
@@ -365,7 +411,7 @@ function resolveCallee(call: CallInfo, types: readonly TypeInfo[]): MethodRef | 
   return undefined;
 }
 
-function assignmentParts(line: string): { lhs: string; rhs: string } | undefined {
+function assignmentParts(line: string): { lhs: string; rhs: string; thisQualified: boolean } | undefined {
   const cleaned = stripJavaNoise(line);
   const eq = cleaned.search(/(?<![!<>=])=(?!=)/);
   if (eq < 0) return undefined;
@@ -373,7 +419,8 @@ function assignmentParts(line: string): { lhs: string; rhs: string } | undefined
   const rhs = cleaned.slice(eq + 1).replace(/;\s*$/, '').trim();
   const lhsName = trailingIdent(lhs);
   if (!lhsName || !rhs) return undefined;
-  return { lhs: lhsName, rhs };
+  const thisQualified = /\bthis\s*\.\s*[A-Za-z_$][\w$]*\s*$/.test(lhs);
+  return { lhs: lhsName, rhs, thisQualified };
 }
 
 function receiverRoot(receiver: string | null): string | null {
@@ -411,6 +458,15 @@ function collectArgvTaint(
   const reflectionByMethod = new Map<number, Set<string>>();
   const fields = new Set<string>();
   const lines = code.split('\n');
+  const shadowByMethod = new Map<number, Set<string>>();
+  const shadowOf = (method: MethodInfo): Set<string> => {
+    let set = shadowByMethod.get(method.start_line);
+    if (!set) {
+      set = shadowedFields(method, fieldNames, lines);
+      shadowByMethod.set(method.start_line, set);
+    }
+    return set;
+  };
 
   for (const ref of methods) {
     const paramTypes = ref.method.parameters.map((p) => p.type);
@@ -431,7 +487,7 @@ function collectArgvTaint(
       call.arguments.forEach((arg, i) => {
         const param = callee.method.parameters[i];
         if (!param) return;
-        if (expressionMentions(arg.expression, callerNames, fields)) {
+        if (expressionMentions(arg.expression, callerNames, fields, shadowOf(caller.method))) {
           if (addName(namesByMethod, callee.method, param.name)) grew = true;
         }
       });
@@ -440,13 +496,14 @@ function collectArgvTaint(
     for (const ref of methods) {
       const methodNames = namesOf(namesByMethod, ref.method);
       const methodReflection = namesOf(reflectionByMethod, ref.method);
+      const shadowed = shadowOf(ref.method);
       const start = Math.max(1, ref.method.start_line);
       const end = Math.min(lines.length, ref.method.end_line);
       for (let lineNo = start; lineNo <= end; lineNo++) {
         const raw = lines[lineNo - 1] ?? '';
         const parts = assignmentParts(raw);
         if (!parts) continue;
-        const rhsTainted = expressionMentions(parts.rhs, methodNames, fields);
+        const rhsTainted = expressionMentions(parts.rhs, methodNames, fields, shadowed);
         const rhsReflection =
           rhsIsReflectionCall(parts.rhs) &&
           (rhsTainted || expressionMentions(parts.rhs, methodReflection, new Set()));
@@ -460,7 +517,9 @@ function collectArgvTaint(
           methodReflection.add(parts.lhs);
           grew = true;
         }
-        if (rhsTainted && fieldNames.has(parts.lhs) && !fields.has(parts.lhs)) {
+        const writesField =
+          fieldNames.has(parts.lhs) && (parts.thisQualified || !shadowed.has(parts.lhs));
+        if (rhsTainted && writesField && !fields.has(parts.lhs)) {
           fields.add(parts.lhs);
           grew = true;
         }
@@ -470,7 +529,7 @@ function collectArgvTaint(
     if (!grew) break;
   }
 
-  return { namesByMethod, fields, reflectionByMethod, methods };
+  return { namesByMethod, fields, reflectionByMethod, methods, shadowOf };
 }
 
 function sinkTaintComesFromMainArgs(
@@ -483,6 +542,7 @@ function sinkTaintComesFromMainArgs(
   const method = enclosingMethod(argv.methods, sink.line);
   const methodNames = method ? namesOf(argv.namesByMethod, method.method) : new Set<string>();
   const methodReflection = method ? namesOf(argv.reflectionByMethod, method.method) : new Set<string>();
+  const shadowed = method ? argv.shadowOf(method.method) : new Set<string>();
 
   const call = calls.find(
     (c) => c.location.line === sink.line && c.method_name === sink.method,
@@ -494,17 +554,24 @@ function sinkTaintComesFromMainArgs(
       : call.arguments.map((a) => a.position);
     for (const pos of positions) {
       const arg = call.arguments.find((a) => a.position === pos);
-      if (arg && expressionMentions(arg.expression, methodNames, argv.fields)) return true;
+      if (arg && expressionMentions(arg.expression, methodNames, argv.fields, shadowed)) return true;
     }
     const recv = receiverRoot(call.receiver);
-    if (recv && (methodNames.has(recv) || methodReflection.has(recv) || argv.fields.has(recv))) {
+    const thisField = /^this\s*\.\s*([A-Za-z_$][\w$]*)/.exec(call.receiver?.trim() ?? '')?.[1];
+    if (
+      (recv &&
+        (methodNames.has(recv) ||
+          methodReflection.has(recv) ||
+          (argv.fields.has(recv) && !shadowed.has(recv)))) ||
+      (thisField !== undefined && argv.fields.has(thisField))
+    ) {
       return true;
     }
     return false;
   }
 
   const line = code.split('\n')[sink.line - 1] ?? '';
-  return expressionMentions(line, methodNames, argv.fields) ||
+  return expressionMentions(line, methodNames, argv.fields, shadowed) ||
     expressionMentions(line, methodReflection, new Set());
 }
 

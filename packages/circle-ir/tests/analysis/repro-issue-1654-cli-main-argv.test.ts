@@ -114,4 +114,57 @@ public class MixedLoader {
     const flows = (ir.taint.flows ?? []).filter((f) => f.sink_type === 'code_injection');
     expect(flows.some((f) => f.sink_line === forName[0]?.line)).toBe(true);
   });
+
+  it('a parameter that shadows an argv-fed field still reports CWE-94', async () => {
+    const code = `
+public class TagLoader {
+    private String name;
+
+    public TagLoader(String name) {
+        this.name = name;
+    }
+
+    public static void main(String[] args) throws Exception {
+        new TagLoader(args[0]).describe();
+    }
+
+    void describe() { System.out.println(name); }
+
+    public Class<?> load(String name) throws Exception {
+        return Class.forName(name);
+    }
+}
+`;
+    const ir = await analyze(code, 'TagLoader.java', 'java');
+    const forNameLine = code.split('\n').findIndex((l) => l.includes('Class.forName(name)')) + 1;
+    const sinks = (ir.taint.sinks ?? []).filter((s) => s.method === 'forName');
+    expect(sinks.map((s) => s.line)).toEqual([forNameLine]);
+  });
+
+  it('an argv-fed field read without a shadowing name stays suppressed', async () => {
+    const code = `
+public class TagLoaderCli {
+    private String name;
+
+    public TagLoaderCli(String name) {
+        this.name = name;
+    }
+
+    public static void main(String[] args) throws Exception {
+        new TagLoaderCli(args[0]).load();
+    }
+
+    Class<?> load() throws Exception {
+        return Class.forName(name);
+    }
+
+    Class<?> loadQualified(String name) throws Exception {
+        return Class.forName(this.name);
+    }
+}
+`;
+    const ir = await analyze(code, 'TagLoaderCli.java', 'java');
+    const sinks = (ir.taint.sinks ?? []).filter((s) => s.method === 'forName');
+    expect(sinks).toHaveLength(0);
+  });
 });
