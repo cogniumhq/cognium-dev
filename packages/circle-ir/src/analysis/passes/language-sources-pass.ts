@@ -2790,7 +2790,13 @@ function findCSharpControllerActionSources(sourceCode: string, language: string)
       continue;
     }
 
+    // MVC binds only public instance methods as actions: a private helper's
+    // `name` parameter is not the route's `{name}`, and `[NonAction]` opts out.
+    const modifiers = lines[i].slice(0, sigMatch.index + sigMatch[0].length);
+    if (!/\bpublic\b/.test(modifiers) || /\bstatic\b/.test(modifiers)) continue;
+
     const attrText = collectCSharpLeadingAttributes(lines, i);
+    if (/\[\s*NonAction\b/.test(attrText)) continue;
     const isAction =
       classController[i] === true || CSHARP_HTTP_METHOD_ATTR.test(attrText);
     if (!isAction) continue;

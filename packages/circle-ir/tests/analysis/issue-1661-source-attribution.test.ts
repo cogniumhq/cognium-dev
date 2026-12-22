@@ -268,4 +268,41 @@ export function download(req: Request, res: Response): void {
     expect(f!.source.type).toBe('http_param');
     expect(f!.source.line).toBe(httpLine);
   });
+
+  it('a private helper parameter named like a route value is not an HTTP source', async () => {
+    const code = `
+using System.Diagnostics;
+using Microsoft.AspNetCore.Mvc;
+[ApiController]
+[Route("api/tools/{name}")]
+public class ToolsController : ControllerBase
+{
+    [HttpGet]
+    public IActionResult Get(int id)
+    {
+        Run("ls");
+        return Ok();
+    }
+
+    private void Run(string name)
+    {
+        Process.Start("/bin/sh", "-c " + name);
+    }
+
+    [NonAction]
+    public void Exec(string name)
+    {
+        Process.Start("/bin/sh", "-c " + name);
+    }
+
+    public static void Spawn(string name)
+    {
+        Process.Start("/bin/sh", "-c " + name);
+    }
+}
+`;
+    const ir = await analyze(code, 'ToolsController.cs', 'csharp');
+    expect(ir.taint.sources.filter((s) => s.type === 'http_path')).toEqual([]);
+    expect(ir.taint.flows.filter((f) => f.source_type === 'http_path')).toEqual([]);
+  });
 });
