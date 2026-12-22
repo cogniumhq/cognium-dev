@@ -139,5 +139,7 @@ describe('exportFacts2Arrow', () => {
       failedCode = (err as { status?: number }).status;
     }
     expect(failedCode).toBe(2);
-  });
+    // Two child `node` processes, each loading the circle-ir WASM parsers:
+    // well over vitest's 5 s default on a loaded runner.
+  }, 30_000);
 });
