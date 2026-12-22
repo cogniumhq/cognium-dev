@@ -257,6 +257,39 @@ export function generateFindings(
         continue;
       }
 
+      // cognium-dev#1661 — a C# source and sink in different methods are
+      // not a pair just because they share a parameter name (`cmd` in
+      // Exec2 and Exec3). Field-carried taint is the exception: a field
+      // write in one method is read in another. `findTaintPath`'s
+      // name-match fallback does not check method bounds, so this gate
+      // has to run even when that fallback reports a path.
+      if (
+        language === 'csharp' &&
+        methodRanges.length > 0 &&
+        anyMethodContains(source.line, methodRanges) &&
+        anyMethodContains(sink.line, methodRanges) &&
+        !sharedMethod(source.line, sink.line, methodRanges) &&
+        !(source.variable && fieldNames.has(source.variable))
+      ) {
+        continue;
+      }
+
+      // A file read is not the path used to open it. `fs.readFileSync` is
+      // both a `file_input` source (its return value) and a
+      // `path_traversal` sink (its path argument); pairing those two on
+      // the same call credits the finding to the read result instead of
+      // the HTTP request that supplied the path (cognium-dev#1661).
+      if (
+        source.type === 'file_input' &&
+        sink.type === 'path_traversal' &&
+        source.line === sink.line &&
+        sink.method &&
+        ((source.location ?? '').includes(`${sink.method}(`) ||
+          (source.location ?? '').includes(`${sink.method}()`))
+      ) {
+        continue;
+      }
+
       // Try to find a path through the DFG
       const pathResult = findTaintPath(source, sink, dfg);
 
@@ -529,8 +562,21 @@ export function generateFindings(
         existing.verification.discoveryMethod,
         f.verification.discoveryMethod,
       );
-      if (f.confidence > existing.confidence) {
-        existing.confidence = f.confidence;
+      const incomingHttp = typeof f.source.type === 'string' && f.source.type.startsWith('http_');
+      const existingHttp = typeof existing.source.type === 'string' && existing.source.type.startsWith('http_');
+      const existingParam = existing.source.type === 'interprocedural_param';
+      const incomingParam = f.source.type === 'interprocedural_param';
+      const sameSourceLine = f.source.line === existing.source.line;
+      // Keep a confirmed HTTP source over the speculative param seed on the
+      // same line even when the seed's flow carries higher confidence
+      // (cognium-dev#1661). Different lines keep the original confidence rule.
+      if (existingHttp && incomingParam && sameSourceLine) {
+        existing.confidence = Math.max(existing.confidence, f.confidence);
+      } else if (
+        f.confidence > existing.confidence ||
+        (incomingHttp && existingParam && sameSourceLine)
+      ) {
+        existing.confidence = Math.max(existing.confidence, f.confidence);
         existing.source = f.source;
         existing.path = f.path;
         existing.explanation = f.explanation;
@@ -726,7 +772,10 @@ export function canSourceReachSink(sourceType: string, sinkType: SinkType): bool
     // SecuriBench Micro where `writer.println(req.getRequestURL())` is
     // annotated `/* BAD */`. Prior to 3.163.0 the reach map omitted xss
     // so http_path → xss inline-colocation flows were silently dropped.
-    http_path: ['path_traversal', 'sql_injection', 'ssrf', 'mybatis_mapper_call', 'open_redirect', 'trust_boundary', 'xss', 'log_injection', 'format_string', 'prompt_injection', 'redos'],
+    // command_injection added cognium-dev#1661: an ASP.NET `[FromRoute]` or
+    // route-template action parameter reaching `Process.Start` is command
+    // injection, and the finding must keep the HTTP source type.
+    http_path: ['path_traversal', 'sql_injection', 'ssrf', 'mybatis_mapper_call', 'open_redirect', 'trust_boundary', 'xss', 'log_injection', 'format_string', 'prompt_injection', 'redos', 'command_injection'],
     http_query: ['sql_injection', 'command_injection', 'xss', 'ssrf', 'mybatis_mapper_call', 'code_injection', 'crlf', 'mass_assignment', 'open_redirect', 'trust_boundary', 'deserialization', 'xxe', 'log_injection', 'format_string', 'nosql_injection', 'prompt_injection', 'cache_poisoning', 'redos'],
     // ssrf added Sprint 57 #200: bash CGI/webhook handlers and scripts that
     // take a URL on stdin or as a positional CLI arg (`curl "$1"`,
