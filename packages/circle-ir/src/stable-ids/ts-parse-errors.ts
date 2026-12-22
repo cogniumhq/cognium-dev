@@ -12,8 +12,17 @@
  *   `[]` (plus any initializer) as the next expression statement; with a
  *   union or intersection (`import('m').T[] | undefined`) that statement is
  *   `[] | undefined`;
+ * - `infer` in `extends Box<infer U>` leaves an `ERROR` under `parenthesized_type`
+ *   while the type alias and following declarations remain (cognium-dev#1585).
+ * - Unescaped `&` in JSX text (`<Trans>Verify & Complete</Trans>`) becomes an `ERROR`
+ *   sibling of `jsx_text` under `jsx_element`; declarations stay visible (#1585 S2).
+ * - `expr<TypeArgs>\`tag\`` is read as a non-null assertion on an
+ *   `instantiation_expression` (`MISSING !`) with the template as the call's
+ *   next argument; declarations stay visible (#1585 S3).
  * - `importOriginal<typeof import('m')>()` as a declarator's value leaves an
  *   `ERROR` of `>()` after the declarator.
+ * - `g<typeof import('m')>()` / `g<import('m').T>()` in a call position leaves the
+ *   same `>()` tail on the `return_statement` or expression (cognium-dev#1312).
  *
  * Either way every declaration is still in the tree, so the file is not
  * "partial" for stable ids or dead code. Any other error still is.
@@ -22,7 +31,23 @@ import type { Node } from '../core/parser.js';
 import type { ParseErrorSite } from './types.js';
 import { firstParseError } from './parse-errors.js';
 
-const TYPE_CONTEXTS = new Set(['type_annotation', 'type_arguments']);
+const TYPE_CONTEXTS = new Set([
+  'type_annotation',
+  'type_arguments',
+  // Conditional / infer recoveries (cognium-dev#1585): tree-sitter can leave ERROR
+  // inside `I extends Box<infer U> ? U : never` while every declaration stays visible.
+  'conditional_type',
+  'extends_type',
+  'infer_type',
+  'parenthesized_type',
+  'union_type',
+  'intersection_type',
+  'mapped_type',
+  'tuple_type',
+  'array_type',
+  'type_query',
+  'object_type',
+]);
 const DECLARATIONS = new Set(['lexical_declaration', 'variable_declaration', 'type_alias_declaration']);
 
 /** `import('m').T` as the grammar reads it: a member expression on an `import(...)` call. */
@@ -117,11 +142,81 @@ function isSplitTypeofImportCall(n: Node): boolean {
   return arg?.type === 'call_expression' && arg.childForFieldName('function')?.type === 'import';
 }
 
+/** Leftover `>()` after `g<typeof import('m')>()` / `g<import('m').T>()` (cognium-dev#1312). */
+function isEmptyGenericCallTail(n: Node): boolean {
+  if (n.type !== 'ERROR' || n.childCount !== 2) return false;
+  const [gt, params] = [n.child(0), n.child(1)];
+  return gt?.type === '>' && params?.type === 'formal_parameters' && params.namedChildCount === 0;
+}
+
+function isLessThanImportTypeArg(right: Node | null): boolean {
+  if (!right) return false;
+  if (isImportTypeExpression(right)) return true;
+  if (right.type === 'unary_expression' && right.child(0)?.type === 'typeof') {
+    const arg = right.namedChild(0);
+    return arg?.type === 'call_expression' && arg.childForFieldName('function')?.type === 'import';
+  }
+  return false;
+}
+
+function isImportTypeGenericComparison(bin: Node): boolean {
+  return bin.type === 'binary_expression' && bin.child(1)?.type === '<' && isLessThanImportTypeArg(bin.childForFieldName('right'));
+}
+
+function isSplitImportTypeGenericCall(n: Node): boolean {
+  if (!isEmptyGenericCallTail(n)) return false;
+  const parent = n.parent;
+  if (!parent) return false;
+  if (parent.type === 'binary_expression') return isImportTypeGenericComparison(parent);
+  if (parent.type === 'return_statement') {
+    const expr = parent.childForFieldName('argument') ?? parent.namedChild(0);
+    return !!expr && isImportTypeGenericComparison(expr);
+  }
+  if (parent.type === 'expression_statement') {
+    const expr = parent.namedChild(0);
+    return !!expr && isImportTypeGenericComparison(expr);
+  }
+  return false;
+}
+
+/** `jsx_text` + `ERROR` tail when tree-sitter splits on `&` in element text (#1585). */
+function isBenignJsxTextAmpersandError(n: Node): boolean {
+  if (n.type !== 'ERROR' || n.parent?.type !== 'jsx_element') return false;
+  const text = n.text ?? '';
+  return text.startsWith('&');
+}
+
+/**
+ * `await tx.$queryRaw<Row[]>\`…\``: grammar inserts `MISSING !` on a
+ * `non_null_expression` wrapping the generic callee; the template is the real
+ * tagged-template argument (#1585 S3).
+ */
+function isBenignTaggedTemplateTypeArgMissingBang(n: Node): boolean {
+  if (!n.isMissing || n.type !== '!') return false;
+  const nn = n.parent;
+  if (!nn || nn.type !== 'non_null_expression') return false;
+  const call = nn.parent;
+  if (call?.type !== 'call_expression' || nn.nextNamedSibling?.type !== 'template_string') return false;
+  const inst = nn.namedChild(0);
+  return inst?.type === 'instantiation_expression';
+}
+
 function isBenign(n: Node): boolean {
   if (n.type === 'ERROR') {
-    return insideTypeContext(n) || isSplitTypeofImportCall(n) || isBenignInterfaceMemberRecoveryError(n);
+    return (
+      insideTypeContext(n) ||
+      isSplitTypeofImportCall(n) ||
+      isSplitImportTypeGenericCall(n) ||
+      isBenignInterfaceMemberRecoveryError(n) ||
+      isBenignJsxTextAmpersandError(n)
+    );
   }
-  if (n.isMissing) return n.type === ';' && isSplitImportArrayDeclaration(n);
+  if (n.isMissing) {
+    return (
+      (n.type === ';' && isSplitImportArrayDeclaration(n)) ||
+      isBenignTaggedTemplateTypeArgMissingBang(n)
+    );
+  }
   return false;
 }
 

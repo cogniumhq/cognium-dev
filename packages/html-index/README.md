@@ -46,7 +46,7 @@ A frame's document (`srcdoc`, or a `src` inside the root) and a declarative shad
 
 A destination is the link's `href` resolved against the page or its `<base href>`, fragment dropped, query kept, with `/about`, `/about/` and `/about/index.html` read as one. Only the site's own: a relative URL, or an absolute one whose origin is in `params.origins`. If you already ran `runHtmlIndex`, `routeIndexRun(anchors, params)` builds the observation from its anchors (pass the pages you want compared); `destinationOf` and `normaliseName` are exported as well.
 
-All three return an envelope with `schemaVersion` (`"0.2"`), an `inputDigest` per observation and an `environmentDigest`. The same input gives the same bytes.
+All three return an envelope with `schemaVersion` (`"0.3"`), an `inputDigest` per observation and an `environmentDigest`. The same input gives the same bytes.
 
 ## Tables are inputs
 

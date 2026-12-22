@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+  <div th:fragment="card(item)" class="card">
+    <h2 th:text="${item.name}">Name</h2>
+    <p th:utext="${item.description}">Description</p>
+  </div>
+</body>
+</html>

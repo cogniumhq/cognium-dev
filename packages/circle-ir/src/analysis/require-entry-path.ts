@@ -72,6 +72,7 @@ import type {
   SinkType,
   TaintFlowInfo,
   TaintHop,
+  TaintPath,
   TypeInfo,
 } from '../types/index.js';
 import { classifyEntryPointTier, isSupertypeLifecycleMethod } from './entry-point-detection.js';
@@ -181,6 +182,14 @@ export interface ApplyRequireEntryPathOptions {
    * (no annotation, no drop).
    */
   disabledPasses?: ReadonlySet<string> | ReadonlyArray<string>;
+  /**
+   * The project's cross-file taint paths. A JS/TS flow that mirrors one of
+   * them on its sink file (see `promoteCrossFilePathsToSinkFlows`) is decided
+   * at the path's source: the value came from that source, so the sink is
+   * reachable when the source is. An inline route handler or other code
+   * outside any method cannot be classified, and keeps the flow.
+   */
+  crossFileTaintPaths?: ReadonlyArray<TaintPath>;
 }
 
 /**
@@ -190,17 +199,21 @@ export interface ApplyRequireEntryPathOptions {
  * The mutation is idempotent — running twice produces the same result
  * (BFS is deterministic; annotation always overwrites prior fields
  * with the same values).
+ *
+ * Returns how many findings and taint flows were dropped, so a caller
+ * can report the gate's effect instead of leaving it invisible.
  */
 export function applyRequireEntryPath(
   fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
   options: ApplyRequireEntryPathOptions = {},
-): void {
+): number {
   const disabledSet = normalizeDisabled(options.disabledPasses);
-  if (disabledSet.has(RULE_ID_REQUIRE_ENTRY_PATH)) return;
+  if (disabledSet.has(RULE_ID_REQUIRE_ENTRY_PATH)) return 0;
 
   // Build the project-wide method index + reverse-caller adjacency once.
   const graph = buildProjectMethodGraph(fileAnalyses);
-  if (graph.methodsByKey.size === 0) return;
+  if (graph.methodsByKey.size === 0) return 0;
+  let dropped = 0;
 
   // Per-file classifier context (calls, runtime_registrations) — used
   // by the polyglot classifier for Go inline call walks and JS/TS +
@@ -208,7 +221,12 @@ export function applyRequireEntryPath(
   const fileContext = buildFileContext(fileAnalyses);
 
   // Classify entry points once — reused for every finding.
-  const entryPointKeys = collectEntryPointKeys(graph, fileContext, indexTypesByName(fileAnalyses));
+  const entryPointKeys = collectEntryPointKeys(
+    graph,
+    fileContext,
+    indexTypesByName(fileAnalyses),
+    fileAnalyses,
+  );
 
   // Per-language entry-point-key count — used by the safety guard
   // (#237): if a language has ZERO classified entry points across the
@@ -218,6 +236,14 @@ export function applyRequireEntryPath(
   const entryPointKeysByLanguage = countEntryPointKeysByLanguage(graph, entryPointKeys);
 
   const profileResolver = makeProfileResolver(options.projectProfile);
+  const byFile = new Map(fileAnalyses.map(fa => [fa.file, fa.analysis]));
+  const pathsBySink = new Map<string, TaintPath[]>();
+  for (const tp of options.crossFileTaintPaths ?? []) {
+    const key = `${tp.sink.file}:${tp.sink.line}`;
+    const list = pathsBySink.get(key);
+    if (list) list.push(tp);
+    else pathsBySink.set(key, [tp]);
+  }
 
   for (const fa of fileAnalyses) {
     const profile = profileResolver(fa.file);
@@ -250,9 +276,9 @@ export function applyRequireEntryPath(
             });
             break;
           case 'drop':
-            // Findings dropped by the entry-path gate carry no
-            // side-channel signal — downstream consumers see them
-            // as if they were never emitted.
+            // The finding itself is removed; only the returned count
+            // (`ProjectAnalysis.entry_path_dropped`) records it.
+            dropped++;
             break;
         }
       }
@@ -281,19 +307,59 @@ export function applyRequireEntryPath(
           keptFlows.push(flow);
           continue;
         }
-        const decision = classifyFinding(
-          pseudo,
-          fa.analysis,
-          graph,
-          entryPointKeys,
-          entryPointKeysByLanguage,
-          profile,
-        );
+        // A JS/TS flow mirrored from a cross-file path is decided at the
+        // path's source (see `crossFileTaintPaths`).
+        const origin = crossFileOrigin(fa, flow, pathsBySink.get(`${fa.file}:${flow.sink_line}`), byFile);
+        const decision = origin
+          ? classifyFinding(
+            { ...pseudo, file: origin.file, line: origin.line },
+            origin.analysis,
+            graph,
+            entryPointKeys,
+            entryPointKeysByLanguage,
+            profileResolver(origin.file),
+          )
+          : classifyFinding(
+            pseudo,
+            fa.analysis,
+            graph,
+            entryPointKeys,
+            entryPointKeysByLanguage,
+            profile,
+          );
         if (decision.action !== 'drop') keptFlows.push(flow);
+        else dropped++;
       }
       fa.analysis.taint.flows = keptFlows;
     }
   }
+  return dropped;
+}
+
+/**
+ * The source end of the cross-file path a JS/TS flow on `fa` mirrors, when
+ * it mirrors one that passes through another scanned file (its source is
+ * there, or it returns to `fa` through a callback).
+ */
+function crossFileOrigin(
+  fa: { file: string; analysis: CircleIR },
+  flow: TaintFlowInfo,
+  /** The cross-file paths whose sink is at the flow's sink line in `fa`. */
+  paths: ReadonlyArray<TaintPath> | undefined,
+  byFile: ReadonlyMap<string, CircleIR>,
+): { file: string; line: number; analysis: CircleIR } | null {
+  if (!paths || paths.length === 0) return null;
+  const language = (fa.analysis.meta.language ?? '').toLowerCase();
+  if (language !== 'javascript' && language !== 'typescript') return null;
+  for (const tp of paths) {
+    if (tp.sink.file !== fa.file) continue;
+    if (tp.source.file === fa.file && tp.hops.every(h => h.file === fa.file)) continue;
+    if (tp.sink.line !== flow.sink_line || tp.sink.type !== flow.sink_type) continue;
+    if (tp.source.line !== flow.source_line || tp.source.type !== flow.source_type) continue;
+    const analysis = byFile.get(tp.source.file);
+    if (analysis) return { file: tp.source.file, line: tp.source.line, analysis };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -325,6 +391,7 @@ const SINK_HC_SEVERITY: Partial<Record<SinkType, 'high' | 'critical'>> = {
   xpath_injection: 'high',
   ssrf: 'high',
   code_injection: 'critical',
+  template_injection: 'critical',
   format_string: 'high',
   mass_assignment: 'high',
 };
@@ -514,6 +581,7 @@ function collectEntryPointKeys(
   graph: ProjectMethodGraph,
   fileContext: Map<string, FileClassifierContext>,
   typesByName: Map<string, TypeInfo[]>,
+  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
 ): Set<string> {
   const entryPoints = new Set<string>();
   for (const rec of graph.methodsByKey.values()) {
@@ -529,7 +597,151 @@ function collectEntryPointKeys(
       entryPoints.add(rec.key);
     }
   }
+  addCrossFileJsTsRouteHandlerEntryPoints(fileAnalyses, graph, entryPoints);
   return entryPoints;
+}
+
+/**
+ * When an Express-family route registers an imported handler
+ * (`router.get(path, run)` with `run` from `./handler`), classify the
+ * exported function in the other file as a Tier-1 entry point
+ * (cognium-dev#1323). Also resolves a member handler on a namespace or
+ * class import (`handlers.run`, `Controller.run`), a default export whose
+ * name differs from the local binding, and one re-export hop (`index.ts`).
+ */
+function addCrossFileJsTsRouteHandlerEntryPoints(
+  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
+  graph: ProjectMethodGraph,
+  entryPoints: Set<string>,
+): void {
+  const knownFiles = new Set(fileAnalyses.map(fa => fa.file));
+  const byFile = new Map(fileAnalyses.map(fa => [fa.file, fa.analysis]));
+
+  for (const fa of fileAnalyses) {
+    const language = (fa.analysis.meta.language ?? '').toLowerCase();
+    if (
+      language !== 'javascript' &&
+      language !== 'typescript' &&
+      language !== 'tsx' &&
+      language !== 'jsx'
+    ) {
+      continue;
+    }
+    const regs = fa.analysis.runtime_registrations ?? [];
+    if (regs.length === 0) continue;
+    const imports = fa.analysis.imports ?? [];
+
+    for (const reg of regs) {
+      if (
+        reg.kind !== 'http_route' &&
+        reg.kind !== 'middleware' &&
+        reg.kind !== 'event_listener'
+      ) {
+        continue;
+      }
+      const handlerName = reg.handler?.name;
+      const ref = handlerName?.match(/^([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?$/);
+      if (!ref) continue;
+      const [, head, member] = ref;
+
+      if (!member) {
+        const localKeys = (graph.methodsByName.get(head) ?? []).filter(
+          key => graph.methodsByKey.get(key)?.file === fa.file,
+        );
+        const alreadyEntry = localKeys.some(key => entryPoints.has(key));
+        if (alreadyEntry) continue;
+      }
+
+      const imp = imports.find(
+        i => !i.is_type_only && (i.alias ?? i.imported_name) === head && i.from_package,
+      );
+      if (!imp?.from_package) continue;
+
+      const targetFile = resolveRelativeImportToScanFile(fa.file, imp.from_package, knownFiles);
+      if (!targetFile) continue;
+
+      if (!member) {
+        if (!imp.is_wildcard) addExportedHandler(targetFile, imp.imported_name, head, 0);
+      } else if (imp.is_wildcard) {
+        // `import * as handlers` / `const handlers = require(...)`, then `handlers.run`.
+        addExportedHandler(targetFile, member, member, 0);
+      } else {
+        // `import { Controller }`, then `Controller.run`.
+        for (const key of graph.methodsByName.get(member) ?? []) {
+          const rec = graph.methodsByKey.get(key);
+          if (rec?.file === targetFile && rec.className === imp.imported_name) entryPoints.add(key);
+        }
+      }
+    }
+  }
+
+  /**
+   * Mark `symbol` exported from `file`. A default export whose name differs
+   * from the local binding falls back to the file's only module-scope
+   * function. When nothing matches, follow one hop of the file's re-exports
+   * (`export { run } from './run'`, `export * from …`, both recorded as
+   * un-aliased wildcard imports) and its imports of the same name.
+   */
+  function addExportedHandler(file: string, symbol: string, local: string, hop: number): void {
+    const name = symbol === 'default' ? local : symbol;
+    let keys = (graph.methodsByName.get(name) ?? []).filter(key => graph.methodsByKey.get(key)?.file === file);
+    if (keys.length === 0 && symbol === 'default') {
+      const moduleMethods = (byFile.get(file)?.types ?? []).find(t => t.name === '<module>')?.methods ?? [];
+      if (moduleMethods.length === 1) {
+        keys = [makeMethodKey(file, '<module>', moduleMethods[0].name, moduleMethods[0].start_line)];
+      }
+    }
+    if (keys.length > 0) {
+      for (const key of keys) entryPoints.add(key);
+      return;
+    }
+    if (hop > 0 || symbol === 'default') return;
+    for (const imp of byFile.get(file)?.imports ?? []) {
+      if (!imp.from_package || imp.is_type_only) continue;
+      const reExport = imp.is_wildcard && imp.alias === null;
+      if (!reExport && (imp.alias ?? imp.imported_name) !== symbol) continue;
+      const next = resolveRelativeImportToScanFile(file, imp.from_package, knownFiles);
+      if (next && next !== file) addExportedHandler(next, reExport ? symbol : imp.imported_name, symbol, hop + 1);
+    }
+  }
+}
+
+/** Resolve a relative ES module import to a file path present in the scan. */
+function resolveRelativeImportToScanFile(
+  fromFile: string,
+  fromPackage: string,
+  knownFiles: ReadonlySet<string>,
+): string | null {
+  if (!fromPackage.startsWith('.')) return null;
+
+  const dir = fromFile.includes('/') ? fromFile.slice(0, fromFile.lastIndexOf('/')) : '';
+  let base = dir;
+  for (const segment of fromPackage.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') {
+      base = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : '';
+    } else {
+      base = base ? `${base}/${segment}` : segment;
+    }
+  }
+
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.js`,
+    `${base}.jsx`,
+    `${base}/index.ts`,
+    `${base}/index.tsx`,
+    `${base}/index.js`,
+  ];
+  for (const c of candidates) {
+    if (knownFiles.has(c)) return c;
+  }
+  for (const f of knownFiles) {
+    if (f === base || f.endsWith(`/${base}`) || f.endsWith(`/${base}.ts`)) return f;
+  }
+  return null;
 }
 
 /** Every type in the scan, by simple name (several when packages differ). */

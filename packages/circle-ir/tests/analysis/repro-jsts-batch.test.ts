@@ -276,7 +276,7 @@ app.post('/x', (req, res) => {
     expect(sink?.cwe).toBe('CWE-1321');
   });
 
-  it('#68.2 — `Object.assign({}, req.body)` should fire mass_assignment with CWE-1321', async () => {
+  it('#68.2 — `Object.assign({}, req.body)` should fire mass_assignment with CWE-915 (RealVuln Phase 1: shallow copy is mass assignment; deep merges stay CWE-1321)', async () => {
     const code = `const express = require('express');
 const app = express();
 app.post('/x', (req, res) => {
@@ -288,7 +288,7 @@ app.post('/x', (req, res) => {
     const r = await analyze(code, 'pp2.js', 'javascript');
     expect(hasFlow(r.taint.flows, 'mass_assignment')).toBe(true);
     const sink = (r.taint.sinks ?? []).find(s => s.type === 'mass_assignment');
-    expect(sink?.cwe).toBe('CWE-1321');
+    expect(sink?.cwe).toBe('CWE-915');
   });
 
   it('#80 — HTML embedded `<script>` with `eval(location.hash)` should produce code_injection taint flow with HTML-space line', async () => {

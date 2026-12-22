@@ -131,7 +131,7 @@ cache.set('key', loader);
     expect(regs).toHaveLength(0);
   });
 
-  it('returns [] for non-JS languages', async () => {
+  it('returns no registrations for a Java class without @WebServlet', async () => {
     const javaCode = `
 public class Demo {
   public void handle() {}
@@ -656,6 +656,86 @@ fn init_ping() {}
       'inventory:PingPlugin',
       'linkme:REG',
       'unknown:name',
+    ]);
+  });
+});
+
+describe('Runtime-Registrations Extractor — Java @WebServlet', () => {
+  beforeAll(async () => {
+    await initParser();
+  });
+
+  // One servlet, shaped like a BenchmarkJava testcase, plus a class that
+  // only looks like a servlet. The unannotated class must not become an entry.
+  const fixture = `
+package org.owasp.benchmark.testcode;
+
+import javax.servlet.annotation.WebServlet;
+import javax.servlet.http.HttpServlet;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+
+@WebServlet(value = "/cmdi-00/BenchmarkTest00006")
+public class BenchmarkTest00006 extends HttpServlet {
+    public void doGet(HttpServletRequest request, HttpServletResponse response) {
+        doPost(request, response);
+    }
+
+    public void doPost(HttpServletRequest request, HttpServletResponse response) {
+    }
+
+    private void helper() {}
+}
+
+class PlainClass extends HttpServlet {
+    public void doGet(HttpServletRequest request, HttpServletResponse response) {}
+    public void doPost(HttpServletRequest request, HttpServletResponse response) {}
+}
+`;
+
+  it('returns the annotated servlet handlers and not the class without @WebServlet', async () => {
+    const tree = await parse(fixture, 'java');
+    const imports = extractImports(tree, 'java');
+    const regs = extractRuntimeRegistrations(tree, undefined, 'java', imports);
+
+    expect(regs.map(r => `${r.handler.name} ${r.registrar.method} ${r.path}`)).toEqual([
+      'doGet get /cmdi-00/BenchmarkTest00006',
+      'doPost post /cmdi-00/BenchmarkTest00006',
+    ]);
+    for (const reg of regs) {
+      expect(reg.kind).toBe('http_route');
+      expect(reg.framework).toBe('servlet');
+      expect(reg.registrar.receiver).toBe('BenchmarkTest00006');
+      expect(reg.handler.line).toBeGreaterThan(reg.registrar.line);
+    }
+    expect(regs.some(r => r.handler.name === 'helper')).toBe(false);
+    expect(regs.some(r => r.registrar.receiver === 'PlainClass')).toBe(false);
+  });
+
+  it('reads jakarta urlPatterns and ignores a WebServlet from another package', async () => {
+    const code = `
+import jakarta.servlet.annotation.WebServlet;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+
+@WebServlet(urlPatterns = {"/one", "/two"})
+public class JakartaServlet extends HttpServlet {
+    protected void doGet(HttpServletRequest request, HttpServletResponse response) {}
+}
+
+@com.example.WebServlet(value = "/nope")
+class OtherAnnotation extends HttpServlet {
+    public void doPost(HttpServletRequest request, HttpServletResponse response) {}
+}
+`;
+    const tree = await parse(code, 'java');
+    const imports = extractImports(tree, 'java');
+    const regs = extractRuntimeRegistrations(tree, undefined, 'java', imports);
+
+    expect(regs.map(r => `${r.registrar.receiver} ${r.handler.name} ${r.path}`)).toEqual([
+      'JakartaServlet doGet /one',
+      'JakartaServlet doGet /two',
     ]);
   });
 });

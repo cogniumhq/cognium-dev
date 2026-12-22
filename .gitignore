@@ -1,7 +1,7 @@
 # Dependencies
 node_modules/
 
-# Root uses npm (package-lock.json); bun.lock is only valid inside packages/cli/
+# Root uses npm (package-lock.json); no bun.lock at the root
 /bun.lock
 
 # Build outputs
@@ -9,9 +9,10 @@ dist/
 coverage/
 *.tsbuildinfo
 
-# Standalone binaries (repo-root only)
+# Standalone binaries (the repo root, and the CLI package folder)
 /cognium-dev
 /cognium-dev-*
+/packages/cli/cognium-dev
 *.bun-build
 
 # Package files
@@ -54,3 +55,6 @@ bench/local/
 
 # Local comparison-run output; never committed
 .parity/
+
+# local worktrees
+wt/

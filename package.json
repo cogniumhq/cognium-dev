@@ -7,17 +7,18 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w packages/circle-ir && npm run build -w packages/code-facts && npm run build -w packages/project-profile-detect && npm run build -w packages/html-index && npm run build -w packages/cli",
-    "build:all": "npm run build:all -w packages/circle-ir && npm run build -w packages/code-facts && npm run build -w packages/project-profile-detect && npm run build -w packages/html-index && npm run build -w packages/cli",
+    "build": "npm run build -w packages/circle-ir && npm run build -w packages/code-facts && npm run build -w packages/project-profile-detect && npm run build -w packages/html-index",
+    "build:all": "npm run build:all -w packages/circle-ir && npm run build -w packages/code-facts && npm run build -w packages/project-profile-detect && npm run build -w packages/html-index",
     "test": "npm run test --workspaces",
     "test:coverage": "npm run test:coverage --workspaces",
     "typecheck": "npm run typecheck --workspaces",
     "clean": "npm run clean --workspaces",
-    "dogfood": "npm run dogfood -w packages/cli",
     "release": "bash release.sh",
     "lint": "eslint .",
     "lint:regex": "node scripts/regex-lint.mjs",
-    "test:scripts": "node --test 'scripts/*.test.mjs' 'bench/stable-ids/*.test.mjs'"
+    "test:scripts": "node --test 'scripts/*.test.mjs' 'bench/stable-ids/*.test.mjs'",
+    "notices": "node scripts/third-party-notices.mjs",
+    "notices:check": "node scripts/third-party-notices.mjs --check"
   },
   "author": {
     "name": "Cognium Labs",
@@ -36,9 +37,9 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.14.0",
-    "eslint-plugin-regexp": "3.3.1",
+    "eslint": "^10.17.0",
+    "eslint-plugin-regexp": "3.3.3",
     "typescript": "6.0.3",
-    "typescript-eslint": "^8.72.1"
+    "typescript-eslint": "^8.76.0"
   }
 }

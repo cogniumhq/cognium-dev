@@ -176,6 +176,15 @@ export interface CallInfo {
    */
   in_type?: string | null;
   is_constructor?: boolean;
+  /**
+   * Java only: the call site is a method reference, not an invocation, and
+   * this is its form. `method` is `X::m` (`System.out::println`,
+   * `String::length`, `this::f`), with `X` as the receiver; `super` is
+   * `super::m`; `constructor` is `T::new`, named like `new T(…)`. A method
+   * reference passes no arguments where it is written, so `arguments` is
+   * empty. `T[]::new` creates an array and is not a call site.
+   */
+  reference_form?: 'method' | 'super' | 'constructor';
   // PENDING: Call resolution
   resolved?: boolean;
   resolution?: CallResolution;
@@ -191,8 +200,9 @@ export interface ArgumentInfo {
    * The argument's static type as the source spells it (`String`, `long`,
    * `Money`, `List<Foo>`), or `null` where it cannot be read off the syntax
    * and the declarations in scope. `null` (the literal) is spelled `null`.
-   * Java only, and present only under `AnalyzerOptions.navigationTypes`;
-   * overload selection reads it.
+   * Java only. Present under `AnalyzerOptions.navigationTypes`, and without
+   * it on a call to a method name the file declares more than once;
+   * overload selection (navigation and inter-procedural taint) reads it.
    */
   type?: string | null;
   /**
@@ -302,12 +312,26 @@ export interface MethodTaintFlow {
 
 export interface TaintFlowInfo {
   source_line: number;
+  /**
+   * File of the source when it is not the file this flow is reported in: a
+   * cross-file path mirrored onto its sink file by `analyzeProject`. Absent
+   * when the source is in the same file.
+   */
+  source_file?: string;
   sink_line: number;
   source_type: SourceType;
   sink_type: SinkType;
   path: TaintFlowStep[];
   confidence: number;
   sanitized: boolean;
+  /**
+   * The places between the source and the sink that the value passes
+   * through, in order: the assignments in the source's function that carry
+   * it, and for a cross-file path mirrored here the call that hands it to
+   * this file. A step on the source's or the sink's own line is not listed.
+   * Python, JavaScript / TypeScript and Go; optional and additive.
+   */
+  steps?: FindingStep[];
   /**
    * Optional metadata tags carried from the originating `TaintSink` (added
    * in 3.105.0). Used by CLI/SARIF consumers for policy-aware presentation
@@ -386,11 +410,13 @@ export const SINK_TYPES = [
   "ssrf",
   "open_redirect",
   "code_injection",
+  "template_injection",
   "log_injection",
   "redos",
   "format_string",
   "crlf",
   "mass_assignment",
+  "idor",
   "mybatis_mapper_call",
   "weak_random",
   "weak_hash",
@@ -403,6 +429,7 @@ export const SINK_TYPES = [
   "prototype_pollution",
   "regex_dos",
   "unsafe_memory",
+  "improper_type_validation",
   "external_taint_escape",
 ] as const;
 
@@ -578,6 +605,11 @@ export interface ImportInfo {
   alias: string | null;
   is_wildcard: boolean;
   line_number: number | null;
+  /**
+   * TypeScript type-only import (`import type { X } …` or `import { type X } …`):
+   * it binds no runtime value. Absent for every other import.
+   */
+  is_type_only?: true;
 }
 
 // =============================================================================
@@ -827,6 +859,29 @@ export interface SastFinding {
    * (measured 0 co-locations at HIGH in the same capture).
    */
   labels?: string[];
+  /**
+   * Where the untrusted value behind a security finding is read: the file
+   * and line of the request or browser read (added 4.25.0). Set by pattern
+   * passes that follow the value themselves (`prototype-pollution`,
+   * `redos-regex-literal`); a taint flow carries its source in
+   * `TaintFlowInfo.source_line`. Optional and additive.
+   */
+  source?: { file: string; line: number };
+  /**
+   * The places between `source` and the finding's own line that the value
+   * passes through, in order: a binding, a lazy initialisation, a call, a
+   * recursive write (added 4.25.0). A step on the source's or the finding's
+   * own line is not repeated here.
+   */
+  steps?: FindingStep[];
+}
+
+/** One place an untrusted value passes through on its way to a finding (`SastFinding.steps`). */
+export interface FindingStep {
+  file: string;
+  line: number;
+  /** What happens there, in a few words. */
+  note: string;
 }
 
 // =============================================================================
@@ -928,7 +983,22 @@ export interface FileMetrics {
 // =============================================================================
 
 export interface Finding {
+  /**
+   * Stable id: a digest of {@link Finding.key}, so it carries no line and no
+   * per-file ordinal. Unchanged when lines move or another finding comes or
+   * goes. Findings that share a key are told apart by sink line order; only
+   * those can renumber each other. Before #1443 this was `vuln<N>`, a per-file
+   * counter in emit order.
+   */
   id: string;
+  /**
+   * `CWE|file|declaration|rule` — the identity `cognium-dev recheck` keys a
+   * finding by. The declaration is the enclosing method's `ids@0.1` id when
+   * the caller passed stable ids to `generateFindings`, else its
+   * `qualified@0.1` id; the rule is the sink type. Optional for findings built
+   * outside `generateFindings`.
+   */
+  key?: string;
   type: SinkType;
   cwe: string;
   severity: Severity;
@@ -1020,7 +1090,17 @@ export interface TaintHop {
   method: string;
   line: number;
   code: string;
+  /** The names the hop binds, when it is an assignment that carries the value; else ''. */
   variable: string;
+  /** What happens at the hop, in a few words, when the hop says (`` `data` holds the tainted value ``). */
+  note?: string;
+  /**
+   * The method called at this hop that hands the value to the next one (when
+   * known): the call's name and its start column. Two calls on one line
+   * (`helper(v); metrics.Count(v)`) are then told apart.
+   */
+  callee?: string;
+  column?: number;
 }
 
 // =============================================================================
@@ -1128,6 +1208,11 @@ export interface TaintPath {
   sanitizers_in_path: string[];
   path_exists: boolean;
   confidence: number;
+  /**
+   * Optional metadata tags, as on `TaintFlowInfo.tags`. For example
+   * `'tool-arguments:local-input'`: the source is the tool's own arguments.
+   */
+  tags?: string[];
 }
 
 export interface ProjectAnalysis {
@@ -1168,6 +1253,21 @@ export interface ProjectAnalysis {
    */
   timed_out_files?: Array<{ file: string; elapsed_ms: number; phase: string }>;
   /**
+   * Files skipped because `analyze()` (or `analyzeFile`) threw an error other
+   * than {@link AnalysisTimeoutError} (cognium-dev#1351). Present only when at
+   * least one file failed. These files are absent from `files`; a consumer must
+   * report them, not treat them as clean.
+   */
+  failed_files?: Array<{ file: string; message: string }>;
+  /**
+   * Files the HTTP-route phase (`cross-service-taint`) did not read because
+   * they pass its size budget (a file over 512 KiB, or past 24 MiB of source
+   * read in all), with the reason. Their per-file results are unchanged;
+   * only taint across a route into or out of them was not looked for.
+   * Present only when at least one file was skipped.
+   */
+  cross_service_skipped?: Array<{ file: string; reason: string }>;
+  /**
    * `true` when the PER-FILE phase of `analyzeProject` stopped at a size
    * ceiling (see `AnalyzerOptions.maxProjectSourceChars` /
    * `maxProjectFiles`). As with `per_file_budget_exceeded`, files were
@@ -1184,6 +1284,20 @@ export interface ProjectAnalysis {
    * Added in circle-ir 4.9.27 (cognium-dev#424).
    */
   project_size_budget_exceeded?: boolean;
+  /**
+   * How many high/critical security findings and taint flows the
+   * `require-entry-path` gate removed because no classified entry point
+   * reaches them. Present only when at least one was removed. Disabling the
+   * gate (`disabledPasses: ['require-entry-path']`) keeps them.
+   */
+  entry_path_dropped?: number;
+  /**
+   * Findings in resource files from `AnalyzerOptions.resources` that are not
+   * source files, so have no entry in `files`: hardcoded credentials in
+   * `*.plist` property lists (cognium-dev#1311). Present only when at least one
+   * was found; `disabledPasses: ['scan-secrets']` turns it off.
+   */
+  resource_findings?: SastFinding[];
 }
 
 export interface FileAnalysis {
@@ -1244,6 +1358,16 @@ export interface CircleIR {
  */
 export interface ParseStatus {
   /**
+   * `complete`: parsed without ERROR or MISSING nodes. `partial`: parsed with
+   * recovered errors, so IR may be incomplete. `unsupported`: not parsed at
+   * all because no grammar is available for the language (#1307); every IR
+   * field is empty and `reason` says why. Set on every `analyze()` result;
+   * optional only so hand-built statuses stay valid.
+   */
+  state?: 'complete' | 'partial' | 'unsupported';
+  /** Why the file was not fully parsed. Set when `state` is `unsupported`. */
+  reason?: string;
+  /**
    * `true` when tree-sitter parsed the file without any ERROR or MISSING
    * nodes. Equivalent to `!tree.rootNode.hasError`.
    */
@@ -1262,10 +1386,25 @@ export interface ParseStatus {
   error_count: number;
   /**
    * 1-based line / 0-based column of each ERROR or MISSING node, in
-   * tree-walk order, capped at 50 entries to bound memory. Lets consumers
+   * source order, capped at the first 50 to bound memory. Lets consumers
    * highlight specific lines without re-walking the tree.
    */
-  error_locations: Array<{ line: number; column: number }>;
+  error_locations: ParseErrorLocation[];
+}
+
+/**
+ * Where one ERROR or MISSING node sits. `end_line` / `end_column` give the
+ * node's span (cognium-dev#1307); a MISSING node has an empty span.
+ */
+export interface ParseErrorLocation {
+  /** 1-based start line. */
+  line: number;
+  /** 0-based start column. */
+  column: number;
+  /** 1-based end line. */
+  end_line?: number;
+  /** 0-based end column (exclusive). */
+  end_column?: number;
 }
 
 /**
@@ -1278,6 +1417,7 @@ export interface RuntimeRegistration {
     | 'express' | 'fastify' | 'koa' | 'nestjs'
     | 'flask' | 'fastapi' | 'django' | 'click' | 'pytest' | 'celery' | 'numba'
     | 'actix' | 'axum' | 'rocket' | 'tokio' | 'serde' | 'inventory' | 'linkme'
+    | 'servlet'
     | 'stdlib' | 'unknown';
   /**
    * The registration call site itself.
@@ -1291,6 +1431,8 @@ export interface RuntimeRegistration {
    *    For `inventory::submit!` / `#[linkme::distributed_slice]`, receiver is
    *    the collector module (`'inventory'` / `'linkme'`) and method is the
    *    registration verb (`'submit'` / `'distributed_slice'`).
+   *  - Java `@WebServlet`: receiver is the servlet class, method is the HTTP
+   *    verb (`'get'`, `'post'`, …), and `path` is one URL pattern.
    */
   registrar: {
     method: string;     // 'get' | 'post' | 'use' | 'on' | 'route' | 'fixture' | 'handle' | 'submit' | ...

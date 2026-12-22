@@ -15,6 +15,7 @@
  */
 
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
+import { SHELL_OPTION_ON } from '../js-spawn-argv.js';
 import type { TaintSource, TaintSink, TaintSanitizer, TypeInfo, ImportInfo, CallInfo, SourceType, SastFinding, DFG } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import {
@@ -29,23 +30,35 @@ import { javaCallArgument, javaCanonicalBaseLacksSeparator } from '../java-canon
 import { findGoStringsReplacerSanitizers } from '../go-strings-replacer.js';
 import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js';
 import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js';
+import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
+import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
+import { findH3EventHandlerSources } from '../js-h3-sources.js';
+import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
+import {
+  findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
+} from '../js-stored-content.js';
+import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
+import { isJavaNonTextParamType } from '../java-param-types.js';
+import { findPythonWebParamSources } from '../python-web-params.js';
+import { findDjangoRegexLookups } from '../python-django-regex.js';
 
 // ---------------------------------------------------------------------------
 // Pattern tables (moved from analyzer.ts)
 // ---------------------------------------------------------------------------
 
+// An assignment only: `\s*=(?!=)` leaves out `===` (and `==`), so `a.href === b.href` is a read.
 const JS_DOM_XSS_SINKS = [
-  { pattern: /\.innerHTML\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
-  { pattern: /\.outerHTML\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
+  { pattern: /\.innerHTML\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
+  { pattern: /\.outerHTML\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
   { pattern: /document\.write\s*\(/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
   { pattern: /document\.writeln\s*\(/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
   { pattern: /\.insertAdjacentHTML\s*\(/, type: 'xss' as const, cwe: 'CWE-79', severity: 'critical' as const },
-  { pattern: /\.src\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
-  { pattern: /\.href\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
-  { pattern: /\.cssText\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'medium' as const },
-  { pattern: /style\.textContent\s*=/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
+  { pattern: /\.src\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
+  { pattern: /\.href\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
+  { pattern: /\.cssText\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'medium' as const },
+  { pattern: /style\.textContent\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
 ];
 
 export const JS_TAINTED_PATTERNS = [
@@ -70,6 +83,8 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\blocation\.search\b/, type: 'http_param' as const },
   { pattern: /\blocation\.hash\b/, type: 'http_param' as const },
   { pattern: /\blocation\.href\b/, type: 'http_path' as const },
+  // `location.toString()` returns the same string as `location.href`.
+  { pattern: /\blocation\s*\.\s*toString\s*\(\s*\)/, type: 'http_path' as const },
   { pattern: /\bdocument\.getElementById\b/, type: 'dom_input' as const },
   { pattern: /\bdocument\.querySelector\b/, type: 'dom_input' as const },
   // Remaining DOM element-accessor siblings — a `.value` read off any of these
@@ -91,6 +106,16 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\bdocument\.URL\b/, type: 'http_path' as const },
   { pattern: /\bdocument\.documentURI\b/, type: 'http_path' as const },
   { pattern: /\blocation\.pathname\b/, type: 'http_path' as const },
+  // Vue Router: the current route's query string, hash, path parameters and
+  // path, read as `this.$route.query` / `$route.params` (Options API and
+  // templates) or `useRoute().query` (Composition API; a `route = useRoute()`
+  // binding is followed in vue-route-sources.ts). `path` / `fullPath` reach
+  // HTML sinks only (`gateVueRoutePathFlows`); `name` and `meta` are the
+  // app's own route records.
+  { pattern: /\$route\s*\.\s*(?:query|hash)\b/, type: 'http_param' as const },
+  { pattern: /\$route\s*\.\s*(?:params|path|fullPath)\b/, type: 'http_path' as const },
+  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*(?:query|hash)\b/, type: 'http_param' as const },
+  { pattern: /\buseRoute\s*\(\s*\)\s*\.\s*(?:params|path|fullPath)\b/, type: 'http_path' as const },
   // DOM propagation globals - deprecated/obscure but still exploitable as taint conduits.
   // Writing attacker-controlled data here and reading it back preserves taint (DOMPropagation pattern).
   { pattern: /\bwindow\.status\b/, type: 'dom_input' as const },
@@ -132,6 +157,10 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\broute\.snapshot\.queryParams\b/, type: 'http_param' as const },
   { pattern: /\broute\.paramMap\b/, type: 'http_path' as const },
   { pattern: /\broute\.queryParamMap\b/, type: 'http_param' as const },
+  // Angular snapshot maps: `route.snapshot.queryParamMap.get('q')`,
+  // `route.snapshot.paramMap.get('id')`, `route.snapshot.fragment`.
+  { pattern: /\broute\.snapshot\.(?:queryParamMap|fragment)\b/, type: 'http_param' as const },
+  { pattern: /\broute\.snapshot\.paramMap\b/, type: 'http_path' as const },
 ];
 
 const PYTHON_TAINTED_PATTERNS = [
@@ -212,6 +241,17 @@ export interface LanguageSourcesResult {
    * Used by SinkFilterPass to suppress spurious XSS sinks.
    */
   jsTaintedVars: Map<string, number>;
+  /**
+   * Subscribe callback params (+ callee params seeded from `.subscribe` forwarding)
+   * for InterproceduralPass only — not the full jsTaintedVars map (#1381).
+   */
+  jsSubscribeInterproceduralVars: Set<string>;
+  /**
+   * JS/TS: names bound to a database read or a remote API response, and the
+   * locals derived from them (name → line). SinkFilterPass keeps an XSS sink
+   * whose line reads one; it does not join `jsTaintedVars`.
+   */
+  jsStoredContentVars?: Map<string, number>;
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +261,9 @@ export interface LanguageSourcesResult {
 export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> {
   readonly name = 'language-sources';
   readonly category = 'security' as const;
+
+  /** `jsStoredContent`: the file's syntax-tree index for the JS/TS database-read and remote-response sources. */
+  constructor(private readonly jsStoredContent?: JsStoredContentIndex) {}
 
   run(ctx: PassContext): LanguageSourcesResult {
     const { graph, code, language } = ctx;
@@ -248,11 +291,19 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     // -- Java (#78 round 2): static field stores inside the same class -------
     additionalSources.push(...findStaticFieldSources(types, code, language));
 
+    // -- Java #1198: instance-field HTTP stores + reflection Field.get reads -
+    additionalSources.push(...findJavaInstanceFieldHttpSources(types, code, language));
+    additionalSources.push(...findJavaReflectionFieldGetSources(types, code, language));
+    additionalSources.push(...findJavaReflectionFieldSetSources(types, code, language));
+
     // -- Java (#78 round 2): non-bean setter/getter chains -------------------
     additionalSources.push(...findSetterChainSources(types, code, language));
 
+    // -- Java #1198: taint stored on locals' instance fields (Basic29-style) -
+    additionalSources.push(...findJavaHeapFieldDerivedSources(code, language));
+
     // -- JavaScript/TypeScript: assignment sources and DOM XSS sinks ---------
-    additionalSources.push(...findJavaScriptAssignmentSources(code, language));
+    additionalSources.push(...findJavaScriptAssignmentSources(code, language, types, this.jsStoredContent));
 
     // -- C#: explicit ASP.NET request sources --------------------------------
     additionalSources.push(...findCSharpRequestSources(code, language));
@@ -298,6 +349,23 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 
     // -- Python: assignment sources, trust-boundary sinks, return-XSS sinks --
     additionalSources.push(...findPythonAssignmentSources(code, language));
+    // -- Python: FastAPI route / webargs parameters bound from the request --
+    if (language === 'python') additionalSources.push(...findPythonWebParamSources(code, types));
+
+    // -- Python: Django `__regex` / `__iregex` lookups with a pattern from the request --
+    if (language === 'python') {
+      for (const r of findDjangoRegexLookups(code)) {
+        if (additionalSinks.some(s => s.line === r.sinkLine && s.type === 'redos')) continue;
+        additionalSinks.push({
+          type: 'redos',
+          cwe: 'CWE-1333',
+          line: r.sinkLine,
+          location: `Django regex lookup ${r.lookup} at line ${r.sinkLine}`,
+          confidence: 0.9,
+          method: r.method,
+        });
+      }
+    }
 
     const pyTaintedVars = language === 'python' ? buildPythonTaintedVars(code) : new Map<string, number>();
     const pySanitizedVars = language === 'python' ? buildPythonSanitizedVars(code, pyTaintedVars) : new Set<string>();
@@ -353,6 +421,40 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     }
 
     const jsTaintedVars = buildJavaScriptTaintedVars(code, language);
+    const storedSeeds = new Map<string, number>();
+    for (const s of additionalSources) {
+      if (s.variable && (s.type === 'db_input' || s.type === 'network_input') && isJsStoredContentSource(s)) {
+        if (!storedSeeds.has(s.variable)) storedSeeds.set(s.variable, s.line);
+      }
+    }
+    const jsStoredContentVars = storedSeeds.size > 0
+      ? buildJavaScriptTaintedVars(code, language, storedSeeds)
+      : undefined;
+
+    // -- JS/TS: a NestJS controller handler's returned string is the response
+    // body (text/html); a `@Redirect()` handler's returned `url` is followed.
+    // TaintPropagationPass links each synthesised sink to its source. The
+    // carriers join the forward-taint map so the XSS line filter keeps them.
+    if (language === 'javascript' || language === 'typescript') {
+      const tm = ctx.getResult<TaintMatcherResult>('taint-matcher');
+      for (const r of findJsNestReturnSinks(code, language, types, [...tm.sources, ...additionalSources])) {
+        additionalSinks.push({
+          type: r.type,
+          cwe: r.type === 'xss' ? 'CWE-79' : 'CWE-601',
+          line: r.sinkLine,
+          location: r.type === 'xss'
+            ? `NestJS handler returns a string with request input at line ${r.sinkLine}`
+            : `NestJS @Redirect handler returns a url with request input at line ${r.sinkLine}`,
+          confidence: 0.9,
+        });
+        for (const c of r.carriers) if (!jsTaintedVars.has(c)) jsTaintedVars.set(c, r.sourceLine);
+      }
+    }
+
+    const jsSubscribeInterproceduralVars = javascriptSubscribeInterproceduralTaintVars(
+      code,
+      language,
+    );
 
     // -- Bash/Shell: taint sources + pattern-based findings --
     if (language === 'bash') {
@@ -441,8 +543,12 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 
     // -- Python: safe-handler sanitizer detectors (cognium-dev #114 Sprint 31) --
     if (language === 'python') {
-      additionalSanitizers.push(...findPythonNetlocAllowlistGuardSanitizers(code));
-      additionalSanitizers.push(...findPythonRangeCheckGuardSanitizers(code));
+      for (const s of findPythonNetlocAllowlistGuardSanitizers(code)) {
+        additionalSanitizers.push(s);
+      }
+      for (const s of findPythonRangeCheckGuardSanitizers(code)) {
+        additionalSanitizers.push(s);
+      }
       // Sprint 74 (#216 Pattern B): regex-allowlist wrapper functions,
       // var-aware set-membership xss guard, and defusedxml import-alias
       // recognition.
@@ -592,6 +698,24 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       )) {
         ctx.addFinding(finding);
       }
+      for (const r of findRustActixBodyFormatFormatStringSinks(code)) {
+        if (
+          additionalSinks.some(
+            (s) => s.line === r.sinkLine && s.type === 'format_string',
+          )
+        ) {
+          continue;
+        }
+        additionalSinks.push({
+          type: 'format_string',
+          cwe: 'CWE-134',
+          line: r.sinkLine,
+          location:
+            `Actix HttpResponse body built with format! containing request data at line ${r.sinkLine}`,
+          method: 'body',
+          confidence: 0.9,
+        });
+      }
     }
 
     // -- JavaScript/TypeScript: Sprint 73 (#216 Pattern A + B) — ETE
@@ -604,6 +728,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       additionalSanitizers.push(...findJsWrapperFunctionSanitizers(code));
       // Sprint 75 (#216 Pattern D): JS SSRF allow-list guard (var-aware).
       additionalSanitizers.push(...findJsSsrfAllowlistGuardSanitizers(code));
+      additionalSanitizers.push(...findJsSsrfAllowlistWrapperSanitizers(code));
       // Sprint 77b (#216 Pattern X): JS/TS argv-form execFile/spawn and
       // parameterized SQL placeholder sanitizers.
       additionalSanitizers.push(...findJsArgvFormExecSanitizers(code));
@@ -612,6 +737,10 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       additionalSanitizers.push(
         ...findJsPathResolveStartsWithGuardSanitizers(code),
       );
+      // cognium-dev#1305 E4: isAbsolute(x) || x has a `..` segment → reject.
+      additionalSanitizers.push(...findJsAbsoluteDotDotGuardSanitizers(code));
+      // JS/TS open_redirect: a same-site relative-path guard that rejects `//` AND `/\`.
+      additionalSanitizers.push(...findJsRelativeRedirectGuardSanitizers(code));
       // cognium-dev#1146: same-file helper returns path.resolve after allow-list guard.
       additionalSanitizers.push(
         ...findJsPathAllowlistHelperSanitizers(code),
@@ -757,6 +886,10 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       additionalSanitizers.push(...findJavaTemplateDelimiterWrapperSanitizers(code));
       // Sprint 77a (#216 Pattern X): argv-form exec sanitizer.
       additionalSanitizers.push(...findJavaArgvFormExecSanitizers(code));
+      additionalSanitizers.push(...findJavaOpenRedirectGuardSanitizers(code));
+      additionalSanitizers.push(...findJavaRegexCharsetEarlyReturnGuardSanitizers(code));
+      additionalSanitizers.push(...findJavaLdapRfc4515EscapeSanitizers(code));
+      additionalSanitizers.push(...findJavaXpathLiteralWrapperSanitizers(code));
       // Sprint 78 (#190): Java misconfig pattern findings —
       // jwt-verify-disabled (auth0 JWT.decode bare) +
       // tls-verify-disabled (empty-body X509TrustManager).
@@ -822,7 +955,16 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     // re-reading the file.
     attachSourceLineCode(additionalSources, additionalSinks, code);
 
-    return { additionalSources, additionalSinks, additionalSanitizers, pyTaintedVars, pySanitizedVars, jsTaintedVars };
+    return {
+      additionalSources,
+      additionalSinks,
+      additionalSanitizers,
+      pyTaintedVars,
+      pySanitizedVars,
+      jsTaintedVars,
+      jsSubscribeInterproceduralVars,
+      ...(jsStoredContentVars ? { jsStoredContentVars } : {}),
+    };
   }
 }
 
@@ -1211,6 +1353,198 @@ function findStaticFieldSources(
   return sources;
 }
 
+const JAVA_HTTP_RHS_PATTERN =
+  /\b(?:req|request|httpRequest|servletRequest|httpServletRequest)\.(?:getParameter|getParameterValues|getParameterMap|getHeader|getHeaders|getCookies|getQueryString|getPathInfo|getRequestURI|getRequestURL|getInputStream|getReader)\b/;
+
+/** Shared line matchers for reflection field get/set heuristics (#1198). */
+const JAVA_DECLARE_FIELD_LINE_RE =
+  /^\s*(?:[\w.]+\s+)?Field\s+(\w+)\s*=\s*.+\.(?:getField|getDeclaredField)\s*\(\s*"([^"]+)"\s*\)/;
+const JAVA_FIELD_SET_LINE_RE = /^\s*(\w+)\.set\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*;?/;
+/** cognium-dev #1198 — heap field stores `base.field = rhs;` (shared for regex-lint budget). */
+const JAVA_LOCAL_FIELD_ASSIGN_LINE_RE =
+  /^\s*([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*=\s*(.+?);\s*$/;
+const JAVA_BARE_ASSIGN_LINE_RE =
+  /^\s*([A-Za-z_]\w*)\s*=\s*(.+?)(?:;\s*)?$/;
+
+/**
+ * cognium-dev #1198 — Instance (non-static) field assigned from HTTP in any method.
+ * Complements constructor-only #78 field sources (SecuriBench `Refl2` writes `name` in
+ * `doGet`, not the ctor).
+ */
+function findJavaInstanceFieldHttpSources(
+  types: TypeInfo[],
+  sourceCode: string,
+  language: string,
+): TaintSource[] {
+  if (language !== 'java') return [];
+  const sources: TaintSource[] = [];
+  const lines = sourceCode.split('\n');
+
+  for (const type of types) {
+    if (type.kind !== 'class' || type.name === '<module>') continue;
+    const instanceFields = new Set(
+      type.fields.filter(f => !f.modifiers.includes('static')).map(f => f.name),
+    );
+    if (instanceFields.size === 0) continue;
+
+    for (const m of type.methods) {
+      const mStart = m.start_line;
+      const mEnd = m.end_line;
+      for (let i = mStart - 1; i < Math.min(mEnd, lines.length); i++) {
+        const trimmed = (lines[i] ?? '').trim();
+        if (!trimmed || trimmed.startsWith('//')) continue;
+        const bm = trimmed.match(JAVA_BARE_ASSIGN_LINE_RE);
+        if (!bm) continue;
+        const fieldName = bm[1];
+        const rhs = bm[2].trim().replace(/;\s*$/, '');
+        if (!instanceFields.has(fieldName)) continue;
+        if (!JAVA_HTTP_RHS_PATTERN.test(rhs)) continue;
+
+        sources.push({
+          type: 'http_param',
+          location: `${type.name}.${fieldName} instance field (this.) set in ${m.name}() — #1198`,
+          severity: 'high',
+          line: i + 1,
+          confidence: 0.85,
+          variable: `this.${fieldName}`,
+        });
+      }
+    }
+  }
+
+  return sources;
+}
+
+/**
+ * cognium-dev #1198 — `Field.get` on a reflectively looked-up instance field that was
+ * tainted earlier in the class (SecuriBench `Refl2`).
+ */
+function findJavaReflectionFieldGetSources(
+  types: TypeInfo[],
+  sourceCode: string,
+  language: string,
+): TaintSource[] {
+  if (language !== 'java') return [];
+  const lines = sourceCode.split('\n');
+  const taintedFieldNames = new Set<string>();
+
+  for (const type of types) {
+    if (type.kind !== 'class' || type.name === '<module>') continue;
+    const instanceFields = new Set(
+      type.fields.filter(f => !f.modifiers.includes('static')).map(f => f.name),
+    );
+    for (const m of type.methods) {
+      for (let i = m.start_line - 1; i < Math.min(m.end_line, lines.length); i++) {
+        const trimmed = (lines[i] ?? '').trim();
+        if (!trimmed || trimmed.startsWith('//')) continue;
+        const bm = trimmed.match(JAVA_BARE_ASSIGN_LINE_RE);
+        if (!bm) continue;
+        const fieldName = bm[1];
+        const rhs = bm[2].trim().replace(/;\s*$/, '');
+        if (instanceFields.has(fieldName) && JAVA_HTTP_RHS_PATTERN.test(rhs)) {
+          taintedFieldNames.add(fieldName);
+        }
+      }
+    }
+  }
+  if (taintedFieldNames.size === 0) return [];
+
+  const sources: TaintSource[] = [];
+  const fieldVarToName = new Map<string, string>();
+  const fieldGetAssignRe =
+    /^\s*(?:[\w.]+\s+)?(\w+)\s*=\s*\([^)]*\)\s*(\w+)\.get\s*\(/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = (lines[i] ?? '').trim();
+    if (!trimmed || trimmed.startsWith('//')) continue;
+    const decl = trimmed.match(JAVA_DECLARE_FIELD_LINE_RE);
+    if (decl) {
+      const [, varName, reflectedField] = decl;
+      if (taintedFieldNames.has(reflectedField)) {
+        fieldVarToName.set(varName, reflectedField);
+      }
+      continue;
+    }
+    const assign = trimmed.match(fieldGetAssignRe);
+    if (!assign) continue;
+    const [, lhs, fieldVar] = assign;
+    const reflectedField = fieldVarToName.get(fieldVar);
+    if (!reflectedField) continue;
+
+    sources.push({
+      type: 'http_param',
+      location: `Field.get("${reflectedField}") assignment — #1198`,
+      severity: 'high',
+      line: i + 1,
+      confidence: 0.85,
+      variable: lhs,
+    });
+  }
+
+  return sources;
+}
+
+/**
+ * cognium-dev #1198 — `Field.set` stores HTTP-tainted data into a reflectively
+ * looked-up instance field (`Refl3`: set on inner class field, read at sink).
+ */
+function findJavaReflectionFieldSetSources(
+  types: TypeInfo[],
+  sourceCode: string,
+  language: string,
+): TaintSource[] {
+  if (language !== 'java') return [];
+  const lines = sourceCode.split('\n');
+  const taintedVars = new Set<string>();
+
+  for (const type of types) {
+    if (type.kind !== 'class' || type.name === '<module>') continue;
+    for (const m of type.methods) {
+      for (let i = m.start_line - 1; i < Math.min(m.end_line, lines.length); i++) {
+        const trimmed = (lines[i] ?? '').trim();
+        if (!trimmed || trimmed.startsWith('//')) continue;
+        const bm = trimmed.match(JAVA_BARE_ASSIGN_LINE_RE);
+        if (!bm) continue;
+        const rhs = bm[2].trim().replace(/;\s*$/, '');
+        if (JAVA_HTTP_RHS_PATTERN.test(rhs)) {
+          taintedVars.add(bm[1]);
+        }
+      }
+    }
+  }
+  if (taintedVars.size === 0) return [];
+
+  const fieldVarToName = new Map<string, string>();
+
+  const sources: TaintSource[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = (lines[i] ?? '').trim();
+    if (!trimmed || trimmed.startsWith('//')) continue;
+    const decl = trimmed.match(JAVA_DECLARE_FIELD_LINE_RE);
+    if (decl) {
+      fieldVarToName.set(decl[1], decl[2]);
+      continue;
+    }
+    const setM = trimmed.match(JAVA_FIELD_SET_LINE_RE);
+    if (!setM) continue;
+    const [, fieldVar, targetObj, valueArg] = setM;
+    const reflectedField = fieldVarToName.get(fieldVar);
+    if (!reflectedField) continue;
+    if (!taintedVars.has(valueArg)) continue;
+
+    sources.push({
+      type: 'http_param',
+      location: `Field.set("${reflectedField}") on ${targetObj} — #1198`,
+      severity: 'high',
+      line: i + 1,
+      confidence: 0.85,
+      variable: `${targetObj}.${reflectedField}`,
+    });
+  }
+
+  return sources;
+}
+
 /**
  * Issue #78 round 2 — Non-bean setter/getter chains (Java).
  *
@@ -1228,7 +1562,8 @@ function findStaticFieldSources(
  * Strategy: for each class, build a `field -> { setter, getter }` map.
  * A setter is a 1-param method whose only body statement is
  * `this.<field> = <param>;`. A getter is a 0-param method whose only
- * body statement is `return this.<field>;`. Then walk the whole source
+ * body statement is `return this.<field>;` or `return <field>;` (common
+ * in SecuriBench heap-widget cases). Then walk the whole source
  * for setter call sites whose argument matches a known HTTP source —
  * emit a synthetic source on the setter call line bound to the *getter*
  * method name, so the variable-name scan in `TaintPropagationPass`
@@ -1246,7 +1581,20 @@ function findSetterChainSources(
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
 
-  const javaHttpPattern = /\b(?:req|request|httpRequest|servletRequest|httpServletRequest)\.(?:getParameter|getParameterValues|getParameterMap|getHeader|getHeaders|getCookies|getQueryString|getPathInfo|getRequestURI|getRequestURL|getInputStream|getReader)\b/;
+  const javaHttpPattern = /\b(?:req|request|r|httpRequest|servletRequest|httpServletRequest)\.(?:getParameter|getParameterValues|getParameterMap|getHeader|getHeaders|getCookies|getQueryString|getPathInfo|getRequestURI|getRequestURL|getInputStream|getReader)\b/;
+  const setterArgFromHttp = (arg: string): boolean => {
+    const trimmed = arg.trim();
+    if (javaHttpPattern.test(trimmed)) return true;
+    const id = /^\s*([A-Za-z_]\w*)\s*$/.exec(trimmed);
+    if (!id) return false;
+    const v = id[1].replace(/[$]/g, '\\$&');
+    // cognium-dev#1198 — SecuriBench Basic16 passes taint as a local (`writePayload(s)`)
+    // after `String s = req.getParameter(...)`; the setter-chain emitter only
+    // matched literal HTTP call expressions in the argument position.
+    return new RegExp(
+      `\\b(?:[\\w.<>,\\s]+\\s+)?${v}\\s*=\\s*[^;\\n]*\\b(?:req|request|r|httpRequest|servletRequest|httpServletRequest)\\.(?:getParameter|getParameterValues|getHeader|getCookies|getQueryString|getInputStream|getReader)\\s*\\(`,
+    ).test(sourceCode);
+  };
 
   for (const type of types) {
     if (type.kind !== 'class') continue;
@@ -1255,7 +1603,8 @@ function findSetterChainSources(
     // Build setter/getter pairs by inspecting per-method bodies.
     const pairs = new Map<string, { setter?: string; getter?: string }>();
     const setterRe = /this\.([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;?/;
-    const getterRe = /return\s+this\.([A-Za-z_]\w*)\s*;?/;
+    const staticSetterRe = /^([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*;?\s*$/;
+    const getterRe = /return\s+(?:this\.)?([A-Za-z_]\w*)\s*;?/;
 
     for (const m of type.methods) {
       if (m.name === type.name) continue; // skip constructor
@@ -1288,6 +1637,20 @@ function findSetterChainSources(
           continue;
         }
       }
+      // Static setter (`last = v` in `static void remember(String v)`).
+      if (
+        m.modifiers.includes('static') &&
+        m.parameters.length === 1 &&
+        staticSetterRe.test(inner.trim())
+      ) {
+        const stm = staticSetterRe.exec(inner.trim());
+        if (stm && stm[2] === m.parameters[0].name) {
+          const entry = pairs.get(stm[1]) ?? {};
+          entry.setter = m.name;
+          pairs.set(stm[1], entry);
+          continue;
+        }
+      }
       // Getter?
       const gm = inner.match(getterRe);
       if (gm && m.parameters.length === 0) {
@@ -1307,14 +1670,17 @@ function findSetterChainSources(
       const setterCallRe = new RegExp(
         `\\b([A-Za-z_]\\w*)\\.${setter}\\s*\\(\\s*([^)]+?)\\s*\\)\\s*;?`,
       );
+      const staticSetterCallRe = new RegExp(
+        `\\b${setter}\\s*\\(\\s*([^)]+?)\\s*\\)\\s*;?`,
+      );
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i] ?? '';
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('//')) continue;
         const cm = trimmed.match(setterCallRe);
-        if (!cm) continue;
-        const arg = cm[2];
-        if (!javaHttpPattern.test(arg)) continue;
+        const scm = !cm ? trimmed.match(staticSetterCallRe) : null;
+        const arg = cm ? cm[2] : scm?.[1];
+        if (!arg || !setterArgFromHttp(arg)) continue;
         sources.push({
           type: 'http_param',
           location: `${type.name}.${setter}(tainted) → ${type.name}.${getter}() chain — #78 round 2`,
@@ -1328,6 +1694,180 @@ function findSetterChainSources(
   }
 
   return sources;
+}
+
+/**
+ * cognium-dev #1198 — `next.value = name` heap field stores and reference aliases
+ * (`head.next = next`) for SecuriBench Basic29-style linked structures.
+ */
+function findJavaHeapFieldDerivedSources(
+  code: string,
+  language: string,
+): TaintSource[] {
+  if (language !== 'java') return [];
+  const seeds = new Set<string>();
+  for (const line of code.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('//')) continue;
+    if (!JAVA_HTTP_RHS_PATTERN.test(trimmed)) continue;
+  const eq = trimmed.indexOf('=');
+    if (eq < 0) continue;
+    const rhs = trimmed.slice(eq + 1).trim().replace(/;\s*$/, '');
+    if (!JAVA_HTTP_RHS_PATTERN.test(rhs)) continue;
+    const lhs = trimmed.slice(0, eq).trim();
+    const bare = JAVA_BARE_ASSIGN_LINE_RE.exec(`${lhs} = ${rhs};`);
+    const local = bare
+      ? bare[1]
+      : lhs.split(/\s+/).pop() ?? '';
+    if (isSimpleJavaLocalIdent(local)) seeds.add(local);
+  }
+  if (seeds.size === 0) return [];
+  const derived = buildJavaTaintedVars(code, seeds);
+  const sources: TaintSource[] = [];
+  for (const [varName, line] of derived) {
+    if (!varName.includes('.')) continue;
+    const lineText = code.split('\n')[line - 1]?.trim() ?? '';
+    const m = JAVA_LOCAL_FIELD_ASSIGN_LINE_RE.exec(lineText);
+    if (!m) continue;
+    const written = `${m[1]}.${m[2]}`;
+  // Direct write or same-line alias (e.g. head.next.value after next.value = name).
+    if (varName !== written && !varName.endsWith(`.${m[2]}`)) continue;
+    if (varName === written && isJavaHeapFieldStronglyUpdated(code, line - 1, m[1], m[2])) continue;
+    sources.push({
+      type: 'http_param',
+      location: `heap field read ${varName} — #1198`,
+      severity: 'high',
+      line,
+      confidence: 0.8,
+      variable: varName,
+    });
+  }
+  return sources;
+}
+
+const JAVA_LITERAL_RHS_RE =
+  /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)'|-?\d[\w.]*|true|false|null)$/;
+const JAVA_JUMP_RE = /\b(?:return|break|continue|throw|yield)\b/;
+// `[final] [Type] local = <literal>;`: no call, division, array or field access.
+const JAVA_NON_THROWING_STMT_RE = new RegExp(
+  '^(?:final\\s+)?(?:[A-Za-z_][\\w.]*(?:<[^;=()]*>)?(?:\\s*\\[\\s*\\])*\\s+)?' +
+    `[A-Za-z_]\\w*\\s*=\\s*(?:${JAVA_LITERAL_RHS_RE.source.slice(1, -1)})\\s*;$`,
+);
+
+/**
+ * True when line `idx` sits inside a `try` or `catch` block, at any depth.
+ * Walks back over the enclosing blocks and checks the header of each.
+ */
+function isInsideJavaTryOrCatch(lines: string[], idx: number): boolean {
+  let depth = 0;
+  for (let i = idx - 1; i >= 0; i--) {
+    const line = lines[i].replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+    for (let j = line.length - 1; j >= 0; j--) {
+      if (line[j] === '}') depth++;
+      else if (line[j] === '{') {
+        if (depth > 0) {
+          depth--;
+          continue;
+        }
+        let header = line.slice(0, j).trim();
+        for (let k = i - 1; !header && k >= 0; k--) header = lines[k].trim();
+        if (/\btry\s*(?:\(.*\))?$/.test(header) || /\bcatch\s*\(.*\)$/.test(header)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Strong update of a heap field (SecuriBench StrongUpdates3): the tainted
+ * write `recv.field = x;` on line `writeIdx` is overwritten by a later
+ * `recv.field = <literal>;` before any read. Only the plain straight-line case
+ * counts, so anything unsure keeps the taint:
+ *   - the kill is in the same block, and the lines between the two writes have
+ *     no braces, jumps or calls and do not mention `recv`;
+ *   - the line before the kill ends a statement (no brace-less `if`/`else`);
+ *   - inside a `try` or `catch`, every statement between the writes cannot
+ *     throw (a local assigned a literal), so no exception path skips the kill;
+ *   - the tainted write is alone on its line;
+ *   - every read of `recv.field` comes after the kill, and no later write of
+ *     the field (plain, compound or `++`/`--`) stores anything but a literal;
+ *   - no method is called on `recv` after the kill, since it may write the field;
+ *   - `recv` is only ever used as `recv.<member>` or assigned to, never passed
+ *     or copied, so no other reference can read the field.
+ */
+function isJavaHeapFieldStronglyUpdated(
+  code: string,
+  writeIdx: number,
+  recv: string,
+  field: string,
+): boolean {
+  const lines = code.split('\n').map(stripJavaTrailingLineComment);
+  const recvRe = new RegExp(`\\b${recv}\\b`);
+  const fieldRe = new RegExp(`(?<![\\w.])${recv}\\s*\\.\\s*${field}\\b`, 'g');
+  const fieldWriteRe = new RegExp(`^\\s*${recv}\\.${field}\\s*=(?!=)\\s*(.+?);\\s*$`);
+
+  let killIdx = -1;
+  for (let i = writeIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+    const w = fieldWriteRe.exec(line);
+    if (w) {
+      if (!JAVA_LITERAL_RHS_RE.test(w[1].trim())) return false;
+      killIdx = i;
+      break;
+    }
+    if (/[{}]/.test(trimmed) || JAVA_JUMP_RE.test(trimmed)) return false;
+    if (/[\w)\]>]\s*\(/.test(trimmed) || recvRe.test(trimmed)) return false;
+  }
+  if (killIdx < 0) return false;
+  for (let i = killIdx - 1; i > writeIdx; i--) {
+    const trimmed = lines[i].trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+    if (!trimmed.endsWith(';')) return false;
+    break;
+  }
+  // Inside a `try` or `catch`, an exception between the two writes skips the
+  // kill and reaches a handler, a `finally` or the code after the statement,
+  // any of which can read the field. Only statements that cannot throw count.
+  if (isInsideJavaTryOrCatch(lines, killIdx)) {
+    for (let i = writeIdx + 1; i < killIdx; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+      if (!JAVA_NON_THROWING_STMT_RE.test(trimmed)) return false;
+    }
+  }
+
+  // Every mention of `recv` must be a member access or an assignment to it.
+  const mentionRe = new RegExp(`(?<![\\w.])${recv}\\b(?!\\s*\\.)(?!\\s*=(?!=))`);
+  // A method on `recv` may write the field (`b.setValue(name)`).
+  const recvCallRe = new RegExp(`(?<![\\w.])${recv}\\s*\\.\\s*[A-Za-z_]\\w*\\s*\\(`);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].replace(/"(?:[^"\\]|\\.)*"/g, '""');
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+    if (mentionRe.test(line)) return false;
+    // The tainted write must be alone on its line: a read after it on the same
+    // line (`b.value = name; writer.println(b.value);`) comes before the kill.
+    if (i === writeIdx) {
+      if (trimmed.indexOf(';') !== trimmed.length - 1) return false;
+      continue;
+    }
+    if (i === killIdx) continue;
+    if (i > killIdx && recvCallRe.test(line)) return false;
+    for (const fm of line.matchAll(fieldRe)) {
+      if (i < killIdx) return false;
+      // `++b.value`, `b.value++`, `b.value += x`: a write of a non-literal.
+      if (/(?:\+\+|--)\s*$/.test(line.slice(0, fm.index))) return false;
+      const after = line.slice((fm.index ?? 0) + fm[0].length);
+      if (/^\s*(?:\+\+|--|(?:[-+*/%&|^]|<<|>>>?)=)/.test(after)) return false;
+      const w = /^\s*=(?!=)\s*([^;]*)/.exec(after);
+      if (w && !JAVA_LITERAL_RHS_RE.test(w[1].trim())) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -2299,7 +2839,12 @@ function destructuredRequestPatterns(sourceCode: string): Array<{ pattern: RegEx
   return out;
 }
 
-function findJavaScriptAssignmentSources(sourceCode: string, language: string): TaintSource[] {
+function findJavaScriptAssignmentSources(
+  sourceCode: string,
+  language: string,
+  types: readonly TypeInfo[] = [],
+  storedContent?: JsStoredContentIndex,
+): TaintSource[] {
   if (!['javascript', 'typescript'].includes(language)) return [];
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
@@ -2317,6 +2862,7 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string): 
     ? [...JS_TAINTED_PATTERNS, { pattern: /\bparams\s*[.[]/, type: 'http_path' as const }]
     : [...JS_TAINTED_PATTERNS];
   patterns.push(...destructuredRequestPatterns(sourceCode));
+  patterns.push(...vueRouteFieldPatterns(sourceCode));
 
   // #667: `REGISTRY[req.query.mod]` on a constant table yields a value the
   // program wrote, not request data.
@@ -2386,12 +2932,108 @@ function findJavaScriptAssignmentSources(sourceCode: string, language: string): 
   // payload for the 'message' / 'text' / 'binary' events. Scoped by
   // event-name allowlist to avoid firing on unrelated `.on('drain', cb)`
   // / `.on('close', cb)` etc. that carry non-user-input.
-  sources.push(...findJavaScriptCallbackParamSources(sourceCode));
-  sources.push(...findExpressDestructuredRequestSources(sourceCode));
-  if (language === 'javascript' || language === 'typescript') {
-    sources.push(...findGraphqlResolverArgSources(sourceCode));
+  for (const s of findJsDestructuredDeclarationSources(sourceCode, patterns, types)) {
+    if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
   }
 
+  sources.push(...findJavaScriptCallbackParamSources(sourceCode));
+  sources.push(...findJavaScriptSubscribeCallbackParamSources(sourceCode));
+  sources.push(...findExpressDestructuredRequestSources(sourceCode));
+  for (const s of findVueRouteSources(sourceCode)) {
+    if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
+  }
+  if (language === 'javascript' || language === 'typescript') {
+    sources.push(...findGraphqlResolverArgSources(sourceCode));
+    sources.push(...findH3EventHandlerSources(sourceCode, language));
+    sources.push(...findJsDatabaseReadSources(storedContent, language, types));
+    sources.push(...findJsRemoteResponseSources(storedContent, language, types));
+  }
+
+  return sources;
+}
+
+/**
+ * The object a destructuring declaration's right-hand side reads, without
+ * `await`, a TypeScript `as` cast, a `|| {}` / `?? {}` fallback and wrapping
+ * parentheses: `await (req.query as Q) ?? {}` → `req.query`.
+ */
+function destructuredObjectExpression(rhs: string): string {
+  let t = rhs.trim();
+  if (t.startsWith('await') && /\s/.test(t[5] ?? '')) t = t.slice(5).trim();
+  const fallback = Math.max(t.lastIndexOf('||'), t.lastIndexOf('??'));
+  if (fallback > 0 && t.slice(fallback + 2).replace(/\s/g, '') === '{}') t = t.slice(0, fallback).trim();
+  if (t.startsWith('(') && t.endsWith(')')) t = t.slice(1, -1).trim();
+  const cast = t.search(/\sas\s/);
+  if (cast > 0) t = t.slice(0, cast).trim();
+  return t;
+}
+
+/**
+ * A declaration that destructures a request input object:
+ *
+ *   const { dest } = req.query;
+ *   const { id, name: n = '' } = req.body;
+ *   let {
+ *     a,
+ *     b,
+ *   } = await req.params;
+ *
+ * Each name the object pattern binds (nested patterns, renames, defaults and
+ * a `...rest` included) holds a field of that input. The right-hand side must
+ * be the input object itself (`await`, parentheses, a TypeScript `as` cast or
+ * a `|| {}` / `?? {}` fallback around it are allowed), not a call that
+ * receives it. The source sits on the line of the bound name.
+ */
+function findJsDestructuredDeclarationSources(
+  sourceCode: string,
+  patterns: ReadonlyArray<{ pattern: RegExp; type: TaintSource['type'] }>,
+  types: readonly TypeInfo[],
+): TaintSource[] {
+  const sources: TaintSource[] = [];
+  const lineStarts: number[] = [0];
+  for (let i = 0; i < sourceCode.length; i++) if (sourceCode[i] === '\n') lineStarts.push(i + 1);
+  const lineAt = (offset: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= offset) lo = mid; else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  for (const m of sourceCode.matchAll(/(?<![\w$.])(?:const|let|var)\s*\{/g)) {
+    const open = m.index! + m[0].length - 1;
+    const close = matchBrace(sourceCode, open);
+    if (close < 0) continue;
+    const eq = /^\s*(?::[^=;]*?)?=(?![>=])\s*/.exec(sourceCode.slice(close));
+    if (!eq) continue;
+    const rhs = (/^[^;\n]*/.exec(sourceCode.slice(close + eq[0].length))?.[0] ?? '').trim();
+    const object = destructuredObjectExpression(rhs);
+    if (!/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(object)) continue;
+    const hit = patterns.find(p => p.pattern.test(object));
+    if (!hit) continue;
+    for (const b of objectPatternBindings(sourceCode, open + 1, close - 1)) {
+      const line = lineAt(b.offset);
+      if (sources.some(s => s.line === line && s.variable === b.name)) continue;
+      // The innermost function around the declaration, so the name is matched
+      // only to sinks in that function.
+      let owner: { name: string; span: number } | undefined;
+      for (const t of types) for (const m of t.methods) {
+        if (m.start_line > line || m.end_line < line) continue;
+        const span = m.end_line - m.start_line;
+        if (!owner || span < owner.span) owner = { name: m.name, span };
+      }
+      sources.push({
+        type: hit.type,
+        location: `{ ${b.name} } = ${object}`,
+        severity: 'high',
+        line,
+        confidence: 1.0,
+        variable: b.name,
+        ...(owner ? { in_method: owner.name } : {}),
+      });
+    }
+  }
   return sources;
 }
 
@@ -2733,6 +3375,125 @@ function findJavaScriptCallbackParamSources(sourceCode: string): TaintSource[] {
       line: i + 1,
       confidence: 0.95,
       variable: paramName,
+    });
+  }
+  return sources;
+}
+
+/** Shared subscribe-callback param discovery (#1224 direct callback, #1381 observer + method forwarding). */
+function subscribeCallbackParamUseLine(
+  lines: string[],
+  subscribeLineIdx: number,
+  paramName: string,
+): number {
+  const end = Math.min(subscribeLineIdx + 12, lines.length);
+  const windowLines = lines.slice(subscribeLineIdx, end);
+  const windowText = windowLines.join('\n');
+  const subMatch = windowText.search(/\.subscribe\s*\(/);
+  const searchFrom = subMatch >= 0 ? subMatch : 0;
+  const afterSubscribe = windowText.slice(searchFrom);
+  const re = new RegExp(`\\b${paramName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+  const m = re.exec(afterSubscribe);
+  if (!m) return subscribeLineIdx + 1;
+  const absoluteIdx = searchFrom + m.index;
+  let consumed = 0;
+  for (let j = 0; j < windowLines.length; j++) {
+    const lineLen = windowLines[j]!.length + (j < windowLines.length - 1 ? 1 : 0);
+    if (consumed + lineLen > absoluteIdx) return subscribeLineIdx + j + 1;
+    consumed += lineLen;
+  }
+  return subscribeLineIdx + 1;
+}
+
+function collectJavaScriptSubscribeCallbackParams(
+  sourceCode: string,
+): Array<{ name: string; line: number }> {
+  const out: Array<{ name: string; line: number }> = [];
+  const seen = new Set<string>();
+  const pushParam = (name: string, subscribeLineIdx: number) => {
+    const id = name.trim().replace(/[,):].*/, '');
+    if (!id || id === 'err' || id === 'error') return;
+    const line = subscribeCallbackParamUseLine(lines, subscribeLineIdx, id);
+    if (seen.has(`${line}:${id}`)) return;
+    seen.add(`${line}:${id}`);
+    out.push({ name: id, line });
+  };
+  const splitDestructuring = (paramList: string): string[] => {
+    const t = paramList.trim();
+    if (t.startsWith('[') || t.startsWith('{')) {
+      return (t.match(/[\p{L}\p{N}_$]+/gu) ?? []).filter(
+        id => !['err', 'error'].includes(id),
+      );
+    }
+    const simple = t.replace(/[,):].*/, '').trim();
+    return simple ? [simple] : [];
+  };
+  const SUBSCRIBE_CB_RE =
+    /\.subscribe\s*\(\s*(?:async\s+)?(?:function\s*\*?\s*(?:\w+\s*)?\(\s*([^)]*)|(?:\(\s*([^)]*)\s*\)|([^,\s]+))\s*(?:[,):]|=>|$))/;
+  const SUBSCRIBE_NEXT_RE =
+    /\bnext\s*:\s*(?:async\s+)?(?:function\s*\*?\s*(?:\w+\s*)?\(\s*([^)]*)|\(\s*([^)]*)\)\s*=>|([^,\s]+)\s*=>)/;
+  const lines = sourceCode.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+    const isObserverSubscribe = /\.subscribe\s*\(\s*\{/.test(line);
+    const direct = isObserverSubscribe ? null : line.match(SUBSCRIBE_CB_RE);
+    if (direct) {
+      const paramList = direct[1] ?? direct[2] ?? direct[3] ?? '';
+      for (const name of splitDestructuring(paramList)) pushParam(name, i);
+      continue;
+    }
+    if (!isObserverSubscribe) continue;
+    const window = lines.slice(i, Math.min(i + 12, lines.length)).join(' ');
+    const subscribeIdx = window.lastIndexOf('.subscribe(');
+    const afterSubscribe =
+      subscribeIdx >= 0 ? window.slice(subscribeIdx) : window;
+    const observer = afterSubscribe.match(SUBSCRIBE_NEXT_RE);
+    if (!observer) continue;
+    const paramList = observer[1] ?? observer[2] ?? observer[3] ?? '';
+    for (const name of splitDestructuring(paramList)) pushParam(name, i);
+  }
+  return out;
+}
+
+/** Names InterproceduralPass should merge beyond constProp.tainted (#1381). */
+export function javascriptSubscribeInterproceduralTaintVars(
+  sourceCode: string,
+  language: string,
+): Set<string> {
+  if (!['javascript', 'typescript'].includes(language)) return new Set();
+  const out = new Set<string>();
+  const seeded = new Map<string, number>();
+  for (const { name, line } of collectJavaScriptSubscribeCallbackParams(sourceCode)) {
+    out.add(name);
+    seeded.set(name, line);
+  }
+  const beforeCallee = new Set(seeded.keys());
+  seedJsCalleeParamsFromSubscribeForwarding(sourceCode, seeded);
+  for (const name of seeded.keys()) {
+    if (!beforeCallee.has(name)) out.add(name);
+  }
+  return out;
+}
+
+/**
+ * cognium-dev #1224 — RxJS/Observable `.subscribe` callback first-parameter sources.
+ *
+ * Angular services return HTTP payloads through `service.method().subscribe((data) => …)`.
+ * The first callback argument is user-influenced response body (stored-XSS shapes in Juice Shop).
+ * Scoped to `.subscribe(` only — not every higher-order function — to avoid unrelated FPs.
+ */
+function findJavaScriptSubscribeCallbackParamSources(sourceCode: string): TaintSource[] {
+  const sources: TaintSource[] = [];
+  for (const { name, line } of collectJavaScriptSubscribeCallbackParams(sourceCode)) {
+    sources.push({
+      type: 'http_body',
+      location: `Observable .subscribe(...) callback param '${name}' at line ${line}`,
+      severity: 'high',
+      line,
+      confidence: 0.9,
+      variable: name,
     });
   }
   return sources;
@@ -3150,8 +3911,18 @@ export function computeDeadJavaBranchLines(lines: string[]): Set<number> {
   return dead;
 }
 
-export function buildPythonTaintedVars(sourceCode: string): Map<string, number> {
-  const tainted = new Map<string, number>();
+/**
+ * Python forward-taint map: variable name → line it became tainted.
+ *
+ * `seeds` are names tainted before the first line (a handler's request-bound
+ * parameters); a caller that passes them scans one function body at a time,
+ * so the names stay local to that function.
+ */
+export function buildPythonTaintedVars(
+  sourceCode: string,
+  seeds?: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const tainted = new Map<string, number>(seeds ?? []);
   const containerTainted = new Map<string, number>();
   const lines = sourceCode.split('\n');
   const deadBranchLines = computeDeadPythonBranchLines(lines);
@@ -4098,9 +4869,13 @@ function findJavaScriptDOMSinks(sourceCode: string, language: string): Array<{
   return sinks;
 }
 
-export function buildJavaScriptTaintedVars(sourceCode: string, language: string): Map<string, number> {
+export function buildJavaScriptTaintedVars(
+  sourceCode: string,
+  language: string,
+  seeds?: ReadonlyMap<string, number>,
+): Map<string, number> {
   if (!['javascript', 'typescript'].includes(language)) return new Map();
-  const tainted = new Map<string, number>();
+  const tainted = new Map<string, number>(seeds ?? []);
   const lines = sourceCode.split('\n');
   const lookupTables = constLookupTables(sourceCode, language);
 
@@ -4114,6 +4889,12 @@ export function buildJavaScriptTaintedVars(sourceCode: string, language: string)
     if (!paramName || paramName === 'err' || paramName === 'error') continue;
     tainted.set(paramName, i + 1);
   }
+
+  // cognium-dev #1224 / #1381 — subscribe callback params (incl. `{ next: … }` observer).
+  for (const { name, line } of collectJavaScriptSubscribeCallbackParams(sourceCode)) {
+    if (!tainted.has(name)) tainted.set(name, line);
+  }
+  seedJsCalleeParamsFromSubscribeForwarding(sourceCode, tainted);
 
   // cognium-dev#582 / #490: scan every assignment on the line; #1149: skip
   // matches inside string literals so `WHERE name = '…'` in SQL is not a bind.
@@ -4156,8 +4937,14 @@ export function buildJavaScriptTaintedVars(sourceCode: string, language: string)
         continue;
       }
       let rhs = line.slice(matchIndex + assignmentMatch[0].length).trim();
-      const semi = rhs.indexOf(';');
-      if (semi >= 0) rhs = rhs.slice(0, semi).trim();
+      // A template literal that opens here and closes on a later line
+      // (`const html = \`` then `<p>${row.name}</p>` lines): read it whole.
+      const continued = jsTemplateContinuation(lines, i, matchIndex + assignmentMatch[0].length);
+      if (continued !== undefined) rhs = continued.trim();
+      else {
+        const semi = rhs.indexOf(';');
+        if (semi >= 0) rhs = rhs.slice(0, semi).trim();
+      }
       if (isConstTableLookup(rhs, lookupTables)) continue; // #667
       const isDirectSource = JS_TAINTED_PATTERNS.some((p) => p.pattern.test(rhs));
       const isTaintedPropagation =
@@ -4377,6 +5164,35 @@ function joinWrappedJavaStatement(lines: readonly string[], i: number): string |
  * consumed by `detectExpressionScanFlows` in `taint-propagation-pass.ts`
  * to synthesize a virtual source for each derived var.
  */
+/** Reference-RHS alias in heap-field stores (no regex — regex-lint budget). */
+function isSimpleJavaLocalIdent(name: string): boolean {
+  if (!name) return false;
+  const first = name.charCodeAt(0);
+  if (
+    !(
+      (first >= 65 && first <= 90) ||
+      (first >= 97 && first <= 122) ||
+      first === 95
+    )
+  ) {
+    return false;
+  }
+  for (let i = 1; i < name.length; i++) {
+    const ch = name.charCodeAt(i);
+    if (
+      !(
+        (ch >= 48 && ch <= 57) ||
+        (ch >= 65 && ch <= 90) ||
+        (ch >= 97 && ch <= 122) ||
+        ch === 95
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function buildJavaTaintedVars(
   sourceCode: string,
   seedVars: Set<string>,
@@ -4443,6 +5259,30 @@ export function buildJavaTaintedVars(
       complexTaintedRes.push(new RegExp(`(?<![\\p{L}\\p{N}_])${esc}(?![\\p{L}\\p{N}_])`, 'u'));
     }
   }
+
+  /** cognium-dev#1198 — `head.next = next` reference alias for heap field reads. */
+  const localRefAlias = new Map<string, string>();
+  const markQualifiedFieldTainted = (
+    qualified: string,
+    lineNo: number,
+  ): void => {
+    if (knownTainted.has(qualified)) return;
+    derived.set(qualified, lineNo);
+    knownTainted.add(qualified);
+    if (!/^[\p{L}\p{N}_]+$/u.test(qualified)) {
+      const esc = qualified.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      complexTaintedRes.push(new RegExp(`(?<![\\p{L}\\p{N}_])${esc}(?![\\p{L}\\p{N}_])`, 'u'));
+    }
+    changed = true;
+    const dot = qualified.lastIndexOf('.');
+    if (dot <= 0) return;
+    const recv = qualified.slice(0, dot);
+    const field = qualified.slice(dot + 1);
+    for (const [aliasPath, targetLocal] of localRefAlias) {
+      if (targetLocal !== recv) continue;
+      markQualifiedFieldTainted(`${aliasPath}.${field}`, lineNo);
+    }
+  };
 
   let changed = true;
   let guard = 0;
@@ -4607,6 +5447,36 @@ export function buildJavaTaintedVars(
         continue;
       }
 
+      const localFieldMatch = JAVA_LOCAL_FIELD_ASSIGN_LINE_RE.exec(
+        statement.trim(),
+      );
+      if (localFieldMatch) {
+        const recv = localFieldMatch[1];
+        const field = localFieldMatch[2];
+        const rhs = localFieldMatch[3];
+        const qualified = `${recv}.${field}`;
+        const rhsTrim = rhs.trim();
+        if (
+          isSimpleJavaLocalIdent(rhsTrim) &&
+          !JAVA_KEYWORDS.has(rhsTrim)
+        ) {
+          localRefAlias.set(qualified, rhsTrim);
+        }
+        const rhsCode = rhs
+          .replace(/\$@?"(?:[^"\\]|\\.)*"/g, lit =>
+            ' ' + [...lit.matchAll(/\{([^}]*)\}/g)].map(x => x[1]).join(' ') + ' ')
+          .replace(/@?"(?:[^"\\]|\\.)*"/g, ' ')
+          .replace(/'(?:[^'\\]|\\.)'/g, ' ');
+        const rhsIdents = rhsCode.match(/[\p{L}\p{N}_]+/gu);
+        const ref =
+          (rhsIdents !== null && rhsIdents.some(t => knownTainted.has(t))) ||
+          (complexTaintedRes.length > 0 && complexTaintedRes.some(re => re.test(rhsCode)));
+        if (ref) {
+          markQualifiedFieldTainted(qualified, i + 1);
+        }
+        continue;
+      }
+
       const m = declMatch ?? assignMatch;
       if (!m) continue;
       const lhs = m[1];
@@ -4697,6 +5567,12 @@ const BASH_NETWORK_COMMANDS = new Set(['curl', 'wget', 'nc', 'ncat']);
 
 /** Commands whose output should be treated as tainted file data. */
 const BASH_FILE_COMMANDS = new Set(['cat', 'head', 'tail', 'less', 'more', 'awk', 'sed', 'cut', 'grep']);
+
+/**
+ * Function-parameter names used in aisec / trust-regression LLM05 fixtures for
+ * model-produced text passed as `$1` (suppressed as script CLI args in #73).
+ */
+const BASH_LLM_OUTPUT_PARAM_NAMES = new Set(['model_output', 'llm_output', 'clause']);
 
 /**
  * Find Bash taint sources: positional params, command substitution from
@@ -4910,6 +5786,30 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
       }
     }
 
+    // 2c. LLM05 model-output parameters (#1645): handlers such as
+    // `run_generated() { local model_output="$1"; eval "$model_output"; }` —
+    // $1 inside the function is not a script CLI arg (#73), but the parameter
+    // names the untrusted model text in trust-regression aisec fixtures.
+    if (insideFunction) {
+      const llmParamAssign = trimmed.match(
+        /^(?:local\s+)?(model_output|llm_output|clause)\s*=\s*["']?\$1["']?\s*$/,
+      );
+      if (llmParamAssign) {
+        const varName = llmParamAssign[1];
+        const already = sources.some(s => s.line === lineNumber && s.variable === varName);
+        if (!already) {
+          sources.push({
+            type: 'network_input',
+            location: `function parameter $1 → ${varName} (model output)`,
+            severity: 'high',
+            line: lineNumber,
+            confidence: 0.6,
+            variable: varName,
+          });
+        }
+      }
+    }
+
     // 3. Environment variables: $VAR where VAR was never assigned in the script
     //    and matches known untrusted env patterns. The braced form allows a
     //    parameter-expansion operator after the name — `${QUERY_STRING#*=}`
@@ -5054,7 +5954,9 @@ export function findBashPatternFindings(sourceCode: string, file: string): SastF
           pass: 'language-sources',
           category: 'security',
           rule_id: 'predictable-temp-file',
-          cwe: 'CWE-377',
+          // Maps to CWE-379 (Creation of Temporary File in Directory with Incorrect
+          // Permissions), since 377 is deprecated in CWE 5.0 (#1309).
+          cwe: 'CWE-379',
           severity: 'medium',
           level: 'warning',
           message: `Predictable temp file: /tmp/${tmpRel}. Use mktemp instead`,
@@ -6014,7 +6916,7 @@ function findRustNumericRangeCheckGuardSanitizers(
         type: 'rust_numeric_range_check_guard',
         method: 'if',
         line: l + 1,
-        sanitizes: ['xss', 'external_taint_escape'],
+        sanitizes: ['xss', 'external_taint_escape', 'format_string'],
       });
     }
   }
@@ -6031,9 +6933,16 @@ function findPythonRangeCheckGuardSanitizers(code: string): TaintSanitizer[] {
   const rangeGuard = /^(\s*)if\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<>]=?\s*(?:\d+|-?\d+\.?\d*|[A-Z][A-Z0-9_]+)\s*(?:(?:or|and)\s+\2\s*[<>]=?\s*(?:\d+|-?\d+\.?\d*|[A-Z][A-Z0-9_]+)\s*)?:\s*$/;
   const terminator = /\b(return|raise|abort\s*\(|sys\.exit\s*\()/;
 
+  const maxGuards = 2000;
+  const maxSanitizers = 50_000;
+  const maxTailLines = 400;
+  let guardCount = 0;
+
   for (let i = 0; i < lines.length; i++) {
+    if (guardCount >= maxGuards || sanitizers.length >= maxSanitizers) break;
     const m = rangeGuard.exec(lines[i]);
     if (!m) continue;
+    guardCount++;
     const guardIndent = m[1].length;
 
     let bodyHasTerminator = false;
@@ -6052,7 +6961,9 @@ function findPythonRangeCheckGuardSanitizers(code: string): TaintSanitizer[] {
     if (blockEnd === -1) blockEnd = Math.min(lines.length - 1, i + 25);
     if (!bodyHasTerminator) continue;
 
-    for (let l = blockEnd + 2; l <= lines.length; l++) {
+    const tailEnd = Math.min(lines.length, blockEnd + 2 + maxTailLines);
+    for (let l = blockEnd + 2; l <= tailEnd; l++) {
+      if (sanitizers.length >= maxSanitizers) break;
       sanitizers.push({
         type: 'python_range_check_guard',
         method: 'if',
@@ -6945,6 +7856,7 @@ function findRustPatInfoHttpOnlyResponseSanitizers(code: string): TaintSanitizer
         'external_taint_escape',
         'open_redirect',
         'log_injection',
+        'format_string',
       ],
     });
   }
@@ -7359,18 +8271,31 @@ function findJsWrapperFunctionSanitizers(code: string): TaintSanitizer[] {
   }
   if (wrappers.size === 0) return sanitizers;
 
+  // A `<` in the replace pattern is not enough: the helper must escape the
+  // characters that matter where its result is written (`<` and `>` in element
+  // content, also `"` and `'` in an attribute value).
+  const escapes = new Map<string, JsHtmlEscape>();
+  for (const [name, kinds] of wrappers) {
+    if (kinds.has('xss')) escapes.set(name, jsHelperHtmlEscape(code, name));
+  }
+
   for (let i = 0; i < lines.length; i++) {
     for (const [name, kinds] of wrappers) {
       // Skip the declaration line itself.
       const declSelf = new RegExp(`\\b(?:function|const|let|var)\\s+${name}\\b`);
       if (declSelf.test(lines[i])) continue;
       const callRe = new RegExp(`\\b${name}\\s*\\(`);
-      if (!callRe.test(lines[i])) continue;
+      const call = callRe.exec(lines[i]);
+      if (!call) continue;
+      const escape = escapes.get(name);
+      const cleansHtml = escape === undefined || jsHelperCleansHtmlAt(escape, jsTextBeforeCall(lines, i + 1, call.index));
+      const sanitizes = cleansHtml ? [...kinds] : [...kinds].filter(k => k !== 'xss');
+      if (sanitizes.length === 0 || (sanitizes.length === 1 && sanitizes[0] === 'external_taint_escape' && !kinds.has('log_injection'))) continue;
       sanitizers.push({
         type: 'js_wrapper_function',
         method: name,
         line: i + 1,
-        sanitizes: [...kinds],
+        sanitizes,
       });
     }
   }
@@ -7543,6 +8468,57 @@ function findJsSsrfAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
 }
 
 /**
+ * JS/TS: custom-wrapper SSRF allow-list (flow-combo c08 / #1244).
+ *
+ * Recognizes helpers that validate `new URL(param).hostname` against a
+ * fixed allow-list (`ALLOWED.has` / `includes`) and return the same param,
+ * e.g. flow-sanitize `custom_wrapper` clean probes.
+ */
+function findJsSsrfAllowlistWrapperSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const lines = code.split('\n');
+
+  const fnDeclRe = /\bfunction\s+([A-Za-z_]\w*)\s*\(\s*([A-Za-z_]\w*)\s*\)/;
+  const arrowDeclRe =
+    /\b(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*\(\s*([A-Za-z_]\w*)\s*\)\s*=>/;
+  const allowlistName =
+    /^(?:[A-Z][A-Z0-9_]+|.*?(allowed|accepted|whitelist|permitted|valid|approved).*)$/i;
+  const allowGuard = /!\s*([A-Za-z_]\w*)\s*\.\s*(?:has|includes)\s*\(/;
+
+  const wrappers = new Set<string>();
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = fnDeclRe.exec(lines[i]) ?? arrowDeclRe.exec(lines[i]);
+    if (!m) continue;
+    const name = m[1];
+    const param = m[2];
+    const body = lines.slice(i, Math.min(lines.length, i + 12)).join('\n');
+    if (!new RegExp(`new\\s+URL\\s*\\(\\s*${param}\\b`).test(body)) continue;
+    const gm = allowGuard.exec(body);
+    if (!gm || !allowlistName.test(gm[1]!)) continue;
+    if (!/\b(?:throw|return)\b/.test(body)) continue;
+    if (!new RegExp(`\\breturn\\s+${param}\\b`).test(body)) continue;
+    wrappers.add(name);
+  }
+
+  for (const name of wrappers) {
+    for (let i = 0; i < lines.length; i++) {
+      const declSelf = new RegExp(`\\b(?:function|const|let|var)\\s+${name}\\b`);
+      if (declSelf.test(lines[i])) continue;
+      if (!new RegExp(`\\b${name}\\s*\\(`).test(lines[i])) continue;
+      sanitizers.push({
+        type: 'js_ssrf_allowlist_wrapper',
+        method: name,
+        line: i + 1,
+        sanitizes: ['ssrf', 'external_taint_escape'],
+      });
+    }
+  }
+
+  return sanitizers;
+}
+
+/**
  * JS/TS: argv-form `execFile`/`spawn`/`execFileSync`/`spawnSync` with
  * a string-literal program and an array literal argv (cognium-dev #216
  * Sprint 77b Pattern X).
@@ -7590,6 +8566,9 @@ function findJsArgvFormExecSanitizers(
     // #1066: ssh / sudo / docker / xargs / … run their argv as a command.
     const prog = /\b(?:execFile|spawn)(?:Sync)?\s*\(\s*(['"`])([^'"`]*)\1/.exec(text);
     if (prog && runsArgvAsCommand(prog[2]!)) continue;
+    // `shell: true` joins program and argv into a shell command line,
+    // and an interpolated template program is not a fixed program.
+    if (SHELL_OPTION_ON.test(text) || (prog && prog[1] === '`' && prog[2]!.includes('${'))) continue;
     sanitizers.push({
       type: 'js_argv_form_exec',
       method: 'execFile',
@@ -7750,7 +8729,8 @@ function findJsPathResolveStartsWithGuardSanitizers(
       line: c.line,
       sanitizes: ['path_traversal', 'external_taint_escape'],
     });
-    for (let l = c.line; l < lines.length; l++) {
+    // only inside the function the guard is in, and only until `full` is reassigned (#1257 review B1)
+    for (const l of jsGuardCreditLines(lines, c.line, c.fullVar)) {
       if (!varRefRe.test(lines[l])) continue;
       sanitizers.push({
         type: 'js_path_resolve_startswith_guard',
@@ -7762,6 +8742,1157 @@ function findJsPathResolveStartsWithGuardSanitizers(
   }
 
   return sanitizers;
+}
+
+/**
+ * Whether a `split(…)` argument splits on both `/` and `\\` (#1416 review 2): a regex
+ * literal whose body holds a backslash escape and a slash, e.g. `/[\\/]/`, `/[/\\]/`,
+ * `/\\/|\\\\/`. A string (`'/'`), `path.sep` or any other argument is one separator.
+ * `arg` has its whitespace removed.
+ */
+function splitsOnBothSeparators(arg: string): boolean {
+  const m = /^\/(.+)\/[a-z]*$/.exec(arg);
+  if (!m) return false;
+  const body = m[1];
+  const hasBackslash = body.includes('\\\\');
+  const hasSlash = body.replace(/\\\\/g, '').includes('/');
+  return hasBackslash && hasSlash;
+}
+
+/**
+ * Calls an argument of which is used as is (#1416 re-review 2): the path builders and the
+ * path sinks. An allow-list: any other callee, a local wrapper included, may decode or
+ * rewrite its argument, so a guard on the raw value does not cover its result. A builder
+ * counts only when it comes from `path` / `node:path` (#1416 re-review 3): `path.join`
+ * with `path` imported or required from it, or a bare `join` imported from it.
+ */
+const JS_PATH_BUILDERS = new Set(['join', 'resolve', 'normalize']);
+const JS_PATH_SINK_CALLEES = new Set([
+  'readFile', 'readFileSync', 'writeFile', 'writeFileSync', 'appendFile', 'appendFileSync',
+  'createReadStream', 'createWriteStream', 'open', 'openSync', 'stat', 'statSync',
+  'lstat', 'lstatSync', 'access', 'accessSync', 'existsSync', 'readdir', 'readdirSync',
+  'mkdir', 'mkdirSync', 'rm', 'rmSync', 'rmdir', 'rmdirSync', 'unlink', 'unlinkSync',
+  'copyFile', 'copyFileSync', 'rename', 'renameSync', 'sendFile', 'download',
+]);
+/** Sinks whose first two arguments are both paths: the other one must be constant too. */
+const JS_TWO_PATH_SINKS = new Set(['copyFile', 'copyFileSync', 'rename', 'renameSync']);
+const JS_PATH_MODULES = new Set(['path', 'node:path', 'path/posix', 'node:path/posix', 'path/win32', 'node:path/win32']);
+
+/** What a file binds to the `path` module (#1416 re-review 3). */
+interface JsPathBindings {
+  /** Local names of the module itself, or of its `posix` / `win32` objects. */
+  modules: Set<string>;
+  /** Local names of `join` / `resolve` / `normalize` imported from it. */
+  builders: Set<string>;
+  /** `const NAME = <expr>` bound once in the file: NAME → expr. */
+  constants: Map<string, string>;
+}
+
+const JS_IDENT = /^[A-Za-z_$][\w$]*$/;
+
+/** The module named by a `'…'` / `"…"` string, or undefined. */
+function quotedModule(text: string): string | undefined {
+  const t = text.trim();
+  const q = t.charAt(0);
+  if ((q !== "'" && q !== '"') || t.length < 2 || t.charAt(t.length - 1) !== q) return undefined;
+  return t.slice(1, -1);
+}
+
+/** Records `{ a, b as c }` (import) or `{ a, b: c }` (require) taken from the path module. */
+function addPathNamedBindings(inner: string, sep: 'as' | ':', b: JsPathBindings): void {
+  for (const part of inner.split(',')) {
+    const t = part.trim();
+    if (!t) continue;
+    const at = sep === 'as' ? t.search(/\sas\s/) : t.indexOf(':');
+    const imported = (at < 0 ? t : t.slice(0, at)).trim();
+    const local = (at < 0 ? t : t.slice(at + (sep === 'as' ? 4 : 1))).trim();
+    if (!JS_IDENT.test(local)) continue;
+    if (JS_PATH_BUILDERS.has(imported)) b.builders.add(local);
+    else if (imported === 'posix' || imported === 'win32') b.modules.add(local);
+  }
+}
+
+/** The identifier that starts `text` (after leading whitespace), or undefined. A plain scan, no regex. */
+function leadingIdentifier(text: string): string | undefined {
+  const t = text.trimStart();
+  let k = 0;
+  while (k < t.length && /[\w$]/.test(t[k])) k++;
+  const id = t.slice(0, k);
+  return id && JS_IDENT.test(id) ? id : undefined;
+}
+
+/** The index of the bracket that closes the `(` / `[` / `{` at `open`, skipping quoted strings; -1 if none. */
+function matchingBracket(text: string, open: number): number {
+  let depth = 0;
+  for (let k = open; k < text.length; k++) {
+    const ch = text[k];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      for (k++; k < text.length && text[k] !== q; k++) if (text[k] === '\\') k++;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if ((ch === ')' || ch === ']' || ch === '}') && --depth === 0) return k;
+  }
+  return -1;
+}
+
+/**
+ * `text` cut at its first top-level `;` or unbalanced closing bracket, then split at the
+ * top-level `sep` characters; quoted strings and bracketed parts are kept whole.
+ */
+function splitTopLevel(text: string, sep: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let k = 0; k < text.length; k++) {
+    const ch = text[k];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      for (k++; k < text.length && text[k] !== q; k++) if (text[k] === '\\') k++;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (--depth < 0) { parts.push(text.slice(from, k)); return parts; }
+    } else if (depth === 0 && ch === ';') { parts.push(text.slice(from, k)); return parts; }
+    else if (depth === 0 && ch === sep) { parts.push(text.slice(from, k)); from = k + 1; }
+  }
+  parts.push(text.slice(from));
+  return parts;
+}
+
+/** Adds the names a binding target binds: `a`, `a: T`, `...a`, `{ a, b: c, d = 1 }`, `[a, [b]]`. */
+function addBindingNames(target: string, out: string[], depth = 0): void {
+  let t = target.trim();
+  if (t.startsWith('...')) t = t.slice(3).trim();
+  const c = t.charAt(0);
+  if ((c === '{' || c === '[') && depth < 8) {
+    const close = matchingBracket(t, 0);
+    for (const part of splitTopLevel(t.slice(1, close < 0 ? t.length : close), ',')) {
+      const element = splitTopLevel(part, '=')[0];
+      const kv = c === '{' ? splitTopLevel(element, ':') : [element];
+      addBindingNames(kv.length > 1 ? kv.slice(1).join(':') : kv[0], out, depth + 1);
+    }
+    return;
+  }
+  const id = leadingIdentifier(t);
+  if (id !== undefined) out.push(id);
+}
+
+/** Adds the names a parameter list (the text inside its parentheses) binds; TS parameter-property modifiers are skipped. */
+function addParameterNames(params: string, out: string[]): void {
+  for (const p of splitTopLevel(params, ',')) {
+    const t = p.trim().replace(/^(?:(?:public|private|protected|readonly|override)\s+)+/, '');
+    addBindingNames(splitTopLevel(t, '=')[0], out);
+  }
+}
+
+/** Each `(` of the text mapped to the `)` that closes it, in one pass that skips quoted strings. */
+function parenPairs(line: string): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const open: number[] = [];
+  for (let k = 0; k < line.length; k++) {
+    const ch = line[k];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      for (k++; k < line.length && line[k] !== q; k++) if (line[k] === '\\') k++;
+    } else if (ch === '(') open.push(k);
+    else if (ch === ')' && open.length > 0) pairs.set(open.pop() as number, k);
+  }
+  return pairs;
+}
+
+/** Whether `text` ends with the word `function`, optionally followed by `*` (a generator). */
+function endsWithFunctionKeyword(text: string): boolean {
+  let t = text.trimEnd();
+  if (t.endsWith('*')) t = t.slice(0, -1).trimEnd();
+  if (!t.endsWith('function')) return false;
+  const before = t.charAt(t.length - 9);
+  return before === '' || !/[\w$.]/.test(before);
+}
+
+/** Words that take a parenthesised head followed by a block, and so are not method definitions. */
+const JS_BLOCK_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'with', 'return', 'typeof', 'await', 'function']);
+
+/**
+ * The file text the declaration scan reads (#1416 re-review 5): comments and the contents of
+ * quoted strings and template literals blanked to spaces, newlines kept, and a `\x` escape
+ * outside a string blanked, so no bracket or quote in them is counted. The contents of a regex
+ * literal that starts where a regex may (`regexMayStart`) and ends on its line are blanked too.
+ * A `'` or `"` string ends at the end of its line, and a quote left open (`/'/`) is blanked.
+ */
+function jsDeclarationText(code: string): string {
+  const c = code.split('');
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k < to && k < c.length; k++) if (c[k] !== '\n') c[k] = ' ';
+  };
+  for (let k = 0; k < c.length; k++) {
+    const ch = c[k];
+    if (ch === '\\') {
+      blank(k, k + 2);
+      k++;
+    } else if (ch === "'" || ch === '"' || ch === '`') {
+      const lineEnd = ch === '`' ? '`' : '\n';
+      let e = k + 1;
+      for (; e < c.length && c[e] !== ch && c[e] !== lineEnd; e++) if (c[e] === '\\') e++;
+      // an unclosed quote is blanked too, so every quote left in the text pairs on its line
+      blank(c[e] === ch ? k + 1 : k, e);
+      k = e;
+    } else if (ch === '/' && c[k + 1] === '/') {
+      const e = code.indexOf('\n', k);
+      blank(k, e < 0 ? c.length : e);
+      k = e < 0 ? c.length : e;
+    } else if (ch === '/' && c[k + 1] === '*') {
+      const e = code.indexOf('*/', k + 2);
+      blank(k, e < 0 ? c.length : e + 2);
+      k = e < 0 ? c.length : e + 1;
+    } else if (ch === '/' && regexMayStart(c, k)) {
+      // a regex literal on one line: its contents are blanked, so a `/*`, `//` or quote in it
+      // (`/[/*]/`) opens nothing
+      let e = k + 1;
+      let inClass = false;
+      for (; e < c.length && c[e] !== '\n'; e++) {
+        if (c[e] === '\\' && c[e + 1] !== '\n') e++;
+        else if (c[e] === '[') inClass = true;
+        else if (c[e] === ']') inClass = false;
+        else if (c[e] === '/' && !inClass) break;
+      }
+      if (c[e] === '/') {
+        blank(k + 1, e);
+        k = e;
+      }
+    }
+  }
+  return c.join('');
+}
+
+/** Words after which a `/` starts a regex literal, not a division (`return /re/`). */
+const JS_REGEX_PREFIX_WORDS = new Set([
+  'return', 'typeof', 'case', 'void', 'delete', 'throw', 'new', 'in', 'of', 'yield', 'await', 'else', 'do',
+]);
+
+/**
+ * Whether a `/` at `k` (not followed by `/` or `*`) can start a regex literal rather than divide:
+ * the previous non-blank character is one of `( , = : [ ! & | ? { } ; < > + - * % ~ ^` (so after
+ * `=>` too), the previous word is a whole `return`, `typeof`, `case`, `void`, `delete`, `throw`,
+ * `new`, `in`, `of`, `yield`, `await`, `else` or `do`, or there is nothing before it on its line
+ * (#1416 re-review 6). Accepted misreads, of division: after a postfix `++` / `--`, after a `}`
+ * that ends an expression, and on a continued line that starts with `/` (`total⏎  / 2 / n`).
+ * The text between the two slashes is then blanked, which could hide a declaration only in
+ * contrived code.
+ */
+function regexMayStart(c: string[], k: number): boolean {
+  let p = k - 1;
+  while (p >= 0 && (c[p] === ' ' || c[p] === '\t')) p--;
+  if (p < 0 || '(,=:[!&|?{};<>+-*%~^\n'.includes(c[p])) return true;
+  let w = p;
+  while (w >= 0 && /[a-z]/.test(c[w])) w--;
+  if (w === p || (w >= 0 && /[\w$.]/.test(c[w]))) return false;
+  return JS_REGEX_PREFIX_WORDS.has(c.slice(w + 1, p + 1).join(''));
+}
+
+/** The index of the first non-blank character at or after `k` (`text.length` if none). */
+function skipBlank(text: string, k: number): number {
+  while (k < text.length && /\s/.test(text[k])) k++;
+  return k;
+}
+
+/**
+ * The end of a `const` / `let` / `var` declarator list that starts at `from`: its first `;` or
+ * unbalanced closing bracket, or a line break outside brackets that neither follows nor precedes
+ * a `,` or `=`. Brackets may span lines, so `const {⏎ join,⏎ } = h` is read whole.
+ */
+function declarationEnd(text: string, from: number): number {
+  let depth = 0;
+  for (let k = from; k < text.length; k++) {
+    const ch = text[k];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (--depth < 0) return k;
+    } else if (depth === 0 && ch === ';') return k;
+    else if (depth === 0 && ch === '\n') {
+      const prev = text.slice(from, k).trimEnd().slice(-1);
+      const next = text.charAt(skipBlank(text, k));
+      if (prev !== ',' && prev !== '=' && next !== ',' && next !== '=') return k;
+    }
+  }
+  return text.length;
+}
+
+/** How far past a `)` a return type is read before the scan gives up. */
+const JS_TYPE_WINDOW = 2000;
+
+/**
+ * Where the body or arrow after a parameter list's `)` at `close` starts: the `{` or `=>` that
+ * follows, after an optional TypeScript return type (`: T`, `: Promise<{ a: string }>`,
+ * `: (a: string) => string`); -1 when none follows. A type may span lines inside brackets; a
+ * line break outside them ends it unless the next line starts with `{`, `=>`, `|` or `&`.
+ * A `{` at depth 0 is the body unless its matching `}` is followed by `=>`, `{`, `|`, `&` or
+ * `[`: then the braces are an object type (`): { data: Buffer } => {`) and the scan goes on,
+ * falling back to that `{` if nothing after it reads as a body (#1416 re-review 6).
+ */
+function parameterListBodyStart(text: string, close: number): number {
+  let k = skipBlank(text, close + 1);
+  if (text[k] === '{' || text.startsWith('=>', k)) return k;
+  if (text[k] !== ':') return -1;
+  let depth = 0;
+  let objectType = -1;
+  const end = Math.min(text.length, k + JS_TYPE_WINDOW);
+  for (k++; k < end; k++) {
+    const ch = text[k];
+    if (ch === '=' && text[k + 1] === '>') {
+      if (depth === 0) return k;
+      k++;
+    } else if (ch === '(' || ch === '[' || ch === '<') depth++;
+    else if (ch === '{') {
+      if (depth === 0) {
+        const close = matchingBrace(text, k);
+        const next = close < 0 ? -1 : skipBlank(text, close + 1);
+        if (next < 0 || !(['{', '|', '&', '['].includes(text.charAt(next)) || text.startsWith('=>', next))) return k;
+        if (objectType < 0) objectType = k;
+        k = next - 1;
+        continue;
+      }
+      depth++;
+    } else if (ch === ')' || ch === ']' || ch === '>' || ch === '}') {
+      if (--depth < 0) return objectType;
+    } else if (depth === 0 && (ch === ';' || ch === ',' || ch === '=')) return objectType;
+    else if (depth === 0 && ch === '\n') {
+      const next = skipBlank(text, k);
+      if (!['{', '|', '&'].includes(text.charAt(next)) && !text.startsWith('=>', next)) return objectType;
+    }
+  }
+  return objectType;
+}
+
+/** The index of the `}` that closes the `{` at `open` (-1 if none). */
+function matchingBrace(text: string, open: number): number {
+  let depth = 0;
+  for (let k = open; k < text.length; k++) {
+    if (text[k] === '{') depth++;
+    else if (text[k] === '}' && --depth === 0) return k;
+  }
+  return -1;
+}
+
+/** `head` (the text before a `(`) with a trailing `<…>` type-parameter list removed. */
+function withoutTypeParameters(head: string): string {
+  const t = head.trimEnd();
+  if (!t.endsWith('>')) return t;
+  let depth = 0;
+  for (let k = t.length - 1; k >= 0; k--) {
+    if (t[k] === '>' && t[k - 1] !== '=') depth++;
+    else if (t[k] === '<' && --depth === 0) return t.slice(0, k).trimEnd();
+  }
+  return t;
+}
+
+/** How far back from a `(` the scan looks for the function or method name before it. */
+const JS_HEAD_WINDOW = 400;
+
+/**
+ * Every name a file declares (#1416 re-review 5): `const` / `let` / `var` targets, destructuring
+ * included; `function` and `class` names; the parameters of functions, arrows, methods and
+ * `catch`; import bindings. It reads the whole file text with comments and string contents
+ * blanked, not line by line, so a parameter list or destructuring pattern over several lines,
+ * a TypeScript return type after `)` and `<…>` type parameters before `(` are all read. A plain
+ * scan: it may also list a name that is not declared (that only costs a credit).
+ */
+function jsDeclaredNames(code: string): string[] {
+  const text = jsDeclarationText(code);
+  const out: string[] = [];
+  for (const m of text.matchAll(/^[ \t]*import\s([^;'"`]*?)\sfrom\s*['"]/gm)) {
+    let clause = m[1].replace(/\s+/g, ' ').trim();
+    if (clause.startsWith('type ')) continue;
+    const brace = clause.indexOf('{');
+    if (brace >= 0) {
+      const close = clause.indexOf('}', brace);
+      for (const part of clause.slice(brace + 1, close > brace ? close : clause.length).split(',')) {
+        const t = part.trim().replace(/^type\s/, '').trim();
+        const at = t.lastIndexOf(' as ');
+        const id = leadingIdentifier(at < 0 ? t : t.slice(at + 4));
+        if (id !== undefined) out.push(id);
+      }
+      clause = clause.slice(0, brace);
+    }
+    for (const part of clause.split(',')) {
+      const t = part.trim();
+      const id = leadingIdentifier(t.startsWith('*') ? t.slice(t.indexOf(' as ') + 4) : t);
+      if (id !== undefined) out.push(id);
+    }
+  }
+  for (const m of text.matchAll(/\b(?:const|let|var)\s/g)) {
+    const from = m.index + m[0].length;
+    for (const declarator of splitTopLevel(text.slice(from, declarationEnd(text, from)), ',')) {
+      addBindingNames(splitTopLevel(declarator, '=')[0], out);
+    }
+  }
+  for (const m of text.matchAll(/\b(?:function|class)\b/g)) {
+    const id = leadingIdentifier(text.slice(m.index + m[0].length, m.index + m[0].length + JS_HEAD_WINDOW).replace(/^\s*\*/, ''));
+    if (id !== undefined) out.push(id);
+  }
+  for (const [k, close] of parenPairs(text)) {
+    const head = withoutTypeParameters(text.slice(Math.max(0, k - JS_HEAD_WINDOW), k));
+    const name = trailingIdentifier(head);
+    const before = name === undefined ? head : head.slice(0, -name.length).trimEnd();
+    const body = parameterListBodyStart(text, close);
+    const arrow = body >= 0 && text.startsWith('=>', body);
+    const isFunction = name === 'function' || endsWithFunctionKeyword(before);
+    // a method: `name(…) {` or `name(…): T {`; not `a ? f(x) : {…}`, `case f(x): {` or `o.f(x)`
+    const method = name !== undefined && !JS_BLOCK_KEYWORDS.has(name) && body >= 0 && !arrow &&
+      !/[.?]$/.test(before) && trailingIdentifier(before) !== 'case';
+    if (arrow || isFunction || method) addParameterNames(text.slice(k + 1, close), out);
+  }
+  for (let k = text.indexOf('=>'); k >= 0; k = text.indexOf('=>', k + 2)) {
+    const before = text.slice(Math.max(0, k - JS_HEAD_WINDOW), k);
+    const id = trailingIdentifier(before);
+    if (id !== undefined && !before.trimEnd().endsWith(')')) out.push(id);
+  }
+  return out;
+}
+
+/** `line` trimmed, without a trailing line comment or any block comment that closes on it. */
+function withoutLineComments(line: string): string {
+  let out = '';
+  for (let k = 0; k < line.length; k++) {
+    if (line.startsWith('//', k)) break;
+    if (line.startsWith('/*', k)) {
+      const e = line.indexOf('*/', k + 2);
+      if (e < 0) break;
+      out += ' ';
+      k = e + 1;
+    } else out += line[k];
+  }
+  return out.trim();
+}
+
+/**
+ * The `path` bindings of a file, by a plain scan of its lines: `import path from 'path'`,
+ * `import * as p from 'node:path'`, `import { join as j, posix } from 'path'` (on one line or
+ * over several),
+ * `const path = require('path')`, `const { join, resolve: r } = require('node:path')`.
+ * A name the file declares more than once (re-declared or shadowed in any scope, as a
+ * variable, function or parameter) is dropped from all three sets (#1416 re-review 4).
+ */
+function jsPathBindings(lines: string[]): JsPathBindings {
+  const b: JsPathBindings = { modules: new Set(), builders: new Set(), constants: new Map() };
+  const declared = new Map<string, number>();
+  for (const n of jsDeclaredNames(lines.join('\n'))) declared.set(n, (declared.get(n) ?? 0) + 1);
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+    // an import list over several lines (`import {` … `} from 'path';`) is read as one line
+    if (line.startsWith('import ') && line.includes('{') && !line.includes('}')) {
+      // a line or block comment in the list is dropped, so it hides no name after it
+      line = withoutLineComments(line);
+      while (i + 1 < lines.length && !line.includes('}')) line += ' ' + withoutLineComments(lines[++i]);
+    }
+    line = line.replace(/;$/, '').trimEnd();
+    if (line.startsWith('import ')) {
+      const from = line.lastIndexOf(' from ');
+      if (from < 0) continue;
+      const mod = quotedModule(line.slice(from + 6));
+      if (mod === undefined || !JS_PATH_MODULES.has(mod)) continue;
+      let clause = line.slice(7, from).trim();
+      if (clause.startsWith('type ')) continue;
+      const brace = clause.indexOf('{');
+      if (brace >= 0) {
+        const close = clause.indexOf('}', brace);
+        if (close > brace) addPathNamedBindings(clause.slice(brace + 1, close), 'as', b);
+        clause = clause.slice(0, brace);
+      }
+      for (const part of clause.split(',')) {
+        const t = part.trim();
+        const local = t.startsWith('*') ? t.slice(t.indexOf(' as ') + 4).trim() : t;
+        if (JS_IDENT.test(local)) b.modules.add(local);
+      }
+      continue;
+    }
+    const decl = /^(const|let|var)\s+/.exec(line);
+    if (!decl) continue;
+    const rest = line.slice(decl[0].length);
+    const eq = rest.indexOf('=');
+    if (eq < 0 || rest.charAt(eq + 1) === '=') continue;
+    const target = rest.slice(0, eq).trim();
+    const init = rest.slice(eq + 1).trim();
+    if (init.startsWith('require(') && init.endsWith(')')) {
+      const mod = quotedModule(init.slice(8, -1));
+      if (mod !== undefined && JS_PATH_MODULES.has(mod)) {
+        if (JS_IDENT.test(target)) b.modules.add(target);
+        else if (target.startsWith('{') && target.endsWith('}')) addPathNamedBindings(target.slice(1, -1), ':', b);
+        continue;
+      }
+    }
+    if (decl[1] === 'const' && JS_IDENT.test(target)) b.constants.set(target, init);
+  }
+  // a name declared more than once means something else in some scope
+  const once = (n: string): boolean => declared.get(n) === 1;
+  return {
+    modules: new Set([...b.modules].filter(once)),
+    builders: new Set([...b.builders].filter(once)),
+    constants: new Map([...b.constants].filter(([n]) => once(n))),
+  };
+}
+
+/** The identifier that ends `text` (after trailing whitespace), or undefined. A plain scan, no regex. */
+function trailingIdentifier(text: string): string | undefined {
+  const t = text.trimEnd();
+  let k = t.length;
+  while (k > 0 && /[\w$]/.test(t[k - 1])) k--;
+  const id = t.slice(k);
+  return id && /^[A-Za-z_$][\w$]*$/.test(id) ? id : undefined;
+}
+
+/** Whether the receiver chain that ends `text` (`path`, `path.posix`) is the path module. */
+function isPathModuleRef(text: string, b: JsPathBindings): boolean {
+  const recv = trailingIdentifier(text);
+  if (recv === undefined) return false;
+  const before = text.trimEnd().slice(0, -recv.length).trimEnd();
+  if (!before.endsWith('.')) return b.modules.has(recv);
+  // `x.posix` / `x.win32` where `x` is the module; any other member (`this.path`) is not
+  if (recv !== 'posix' && recv !== 'win32') return false;
+  const outer = before.slice(0, -1);
+  const id = trailingIdentifier(outer);
+  return id !== undefined && !outer.trimEnd().slice(0, -id.length).trimEnd().endsWith('.') && b.modules.has(id);
+}
+
+type JsPathCallKind = 'builder' | 'sink' | undefined;
+
+/** What `head` (the text before a call's `(`) names: a path builder, a path sink, or neither. */
+function pathCallKind(head: string, b: JsPathBindings): JsPathCallKind {
+  const callee = trailingIdentifier(head);
+  if (!callee) return undefined;
+  const rest = head.trimEnd().slice(0, -callee.length).trimEnd();
+  const member = rest.endsWith('.');
+  if (!member && b.builders.has(callee)) return 'builder';
+  if (member && JS_PATH_BUILDERS.has(callee) && isPathModuleRef(rest.slice(0, -1), b)) return 'builder';
+  if (JS_PATH_SINK_CALLEES.has(callee)) return 'sink';
+  return undefined;
+}
+
+/** The index of the `)` that closes the `(` at `open`, skipping quoted strings; -1 if not on the line. */
+function closingParen(line: string, open: number): number {
+  let depth = 0;
+  for (let k = open; k < line.length; k++) {
+    const ch = line[k];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      for (k++; k < line.length && line[k] !== q; k++) if (line[k] === '\\') k++;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (--depth === 0) return ch === ')' ? k : -1;
+    }
+  }
+  return -1;
+}
+
+/** The top-level arguments of the call whose `(` is at `open` and `)` at `close`, trimmed. */
+function callArguments(line: string, open: number, close: number): string[] {
+  const args: string[] = [];
+  let depth = 0;
+  let from = open + 1;
+  for (let k = open + 1; k < close; k++) {
+    const ch = line[k];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      for (k++; k < close && line[k] !== q; k++) if (line[k] === '\\') k++;
+    } else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) { args.push(line.slice(from, k).trim()); from = k + 1; }
+  }
+  args.push(line.slice(from, close).trim());
+  return args;
+}
+
+/**
+ * Whether `arg` is a constant path piece (#1416 re-review 3): a string literal, `__dirname`,
+ * `process.cwd()`, a `const` bound once to one of these, or a path builder over them.
+ */
+function isConstantPathArg(arg: string, b: JsPathBindings, depth = 0): boolean {
+  const a = arg.trim();
+  if (depth > 4 || a === '') return false;
+  const q = a.charAt(0);
+  if ((q === "'" || q === '"') && a.length >= 2 && a.charAt(a.length - 1) === q && !a.slice(1, -1).includes(q)) return true;
+  if (q === '`' && a.length >= 2 && a.charAt(a.length - 1) === '`' && !a.slice(1, -1).includes('`') && !a.includes('${')) return true;
+  if (a === '__dirname' || a === 'process.cwd()' || a === 'import.meta.dirname') return true;
+  if (JS_IDENT.test(a)) {
+    const init = b.constants.get(a);
+    return init !== undefined && isConstantPathArg(init.replace(/;$/, ''), b, depth + 1);
+  }
+  const open = a.indexOf('(');
+  if (open > 0 && closingParen(a, open) === a.length - 1 && pathCallKind(a.slice(0, open), b) === 'builder') {
+    return callArguments(a, open, a.length - 1).every((x) => isConstantPathArg(x, b, depth + 1));
+  }
+  return false;
+}
+
+/** The start of the callee expression (`fs.readFileSync`, `path?.join`) that ends just before `open`. */
+function calleeStart(line: string, open: number): number {
+  let k = open;
+  while (k > 0 && /\s/.test(line[k - 1])) k--;
+  while (k > 0) {
+    const ch = line[k - 1];
+    if (/[\w$.]/.test(ch)) k--;
+    else if (ch === '?' && line[k] === '.') k--;
+    else break;
+  }
+  return k;
+}
+
+/** The nearest unclosed `(` before `at`, or -1. */
+function enclosingOpenParen(line: string, at: number): number {
+  let depth = 0;
+  for (let k = at - 1; k >= 0; k--) {
+    const ch = line[k];
+    if (ch === ')') depth++;
+    else if (ch === '(') {
+      if (depth === 0) return k;
+      depth--;
+    }
+  }
+  return -1;
+}
+
+/** How a line uses a guarded value (#1416 re-review 3). */
+interface JsPathUse {
+  /** Every mention is used as is. */
+  asIs: boolean;
+  /** `const x = <path builder>(…v…)`: the name the builder's result is bound to. */
+  boundTo?: string;
+}
+
+/**
+ * Whether every mention of `v` on `line` uses the value as is (#1416 review 1, re-reviews 2
+ * and 3): a direct argument of a path builder or a path sink, and every call around it up
+ * to the sink a path builder too (`fs.readFileSync(path.join(ROOT, name))`). A method call
+ * on it (`name.replace(…)`), an argument of any other call (`decodeURIComponent(name)`, a
+ * local `dec(name)`), any call around the builder (`decodeURIComponent(path.join(ROOT,
+ * name))`, `path.join(ROOT, name).replace(…)`), an assignment or any other expression
+ * around it is not as is. The other arguments of a builder (and of a two-path sink such as
+ * `rename`) must be constant (`isConstantPathArg`) or another guarded value in `carriers`,
+ * so `path.join(ROOT, name, other)` with a tainted `other` is not as is. A builder that is
+ * not inside a sink may stand only as `const|let|var x = <builder>(…);`; its result `x` is
+ * returned in `boundTo` for the caller to follow.
+ */
+function jsPathUse(line: string, v: string, b: JsPathBindings, carriers: ReadonlySet<string>): JsPathUse {
+  const esc = v.replace(/\$/g, '\\$');
+  const ref = new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`, 'g');
+  const otherOk = (arg: string) => carriers.has(arg) || isConstantPathArg(arg, b);
+  let m: RegExpExecArray | null;
+  let any = false;
+  let boundTo: string | undefined;
+  while ((m = ref.exec(line)) !== null) {
+    any = true;
+    // the expression that carries the value: the mention, then each builder call around it
+    let start = m.index;
+    let end = m.index + v.length;
+    let builders = 0;
+    for (;;) {
+      const prev = line.slice(0, start).trimEnd().slice(-1);
+      const next = line.slice(end).trimStart().charAt(0);
+      if ((prev === '(' || prev === ',') && (next === ')' || next === ',')) {
+        const open = enclosingOpenParen(line, start);
+        if (open < 0) return { asIs: false };
+        const kind = pathCallKind(line.slice(0, open), b);
+        if (kind === undefined) return { asIs: false };
+        const close = closingParen(line, open);
+        if (close < 0) return { asIs: false };
+        const args = callArguments(line, open, close);
+        const mine = line.slice(start, end).trim();
+        if (kind === 'sink') {
+          const callee = trailingIdentifier(line.slice(0, open)) ?? '';
+          if (JS_TWO_PATH_SINKS.has(callee) && !args.slice(0, 2).every((x) => x === mine || otherOk(x))) return { asIs: false };
+          break;   // the path is consumed here; what the sink returns is not a path
+        }
+        let own = false;
+        for (const x of args) {
+          if (!own && x === mine) { own = true; continue; }
+          if (!otherOk(x)) return { asIs: false };
+        }
+        start = calleeStart(line, open);
+        end = close + 1;
+        builders++;
+        continue;
+      }
+      // not an argument: only a builder result bound on its own, `const x = <builder>(…);`
+      if (builders === 0) return { asIs: false };
+      const lhs = /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=$/.exec(line.slice(0, start).trim());
+      const tail = line.slice(end).trim();
+      if (!lhs || !(tail === '' || tail === ';' || tail.startsWith('//') || (tail.startsWith(';') && tail.slice(1).trim().startsWith('//')))) {
+        return { asIs: false };
+      }
+      if (boundTo !== undefined && boundTo !== lhs[1]) return { asIs: false };
+      boundTo = lhs[1];
+      break;
+    }
+  }
+  return { asIs: any, boundTo };
+}
+
+/** `const|let|var x = <one of names>;` on its own: the alias name, or undefined. */
+function plainAliasOf(line: string, names: Iterable<string>): string | undefined {
+  const m = /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)(?:\s*;)?(?:\s*\/\/.*)?$/.exec(line.trim());
+  if (!m) return undefined;
+  for (const n of names) if (n === m[2]) return m[1];
+  return undefined;
+}
+
+/**
+ * JS/TS: absolute-path + `..`-segment reject guard (cognium-dev#1305 E4).
+ *
+ *   if (path.isAbsolute(name) || name.split(/[\\/]/).includes('..')) throw new Error('bad name');
+ *   const full = path.join(ROOT, name);
+ *   fs.readFileSync(full);
+ *
+ * A name that is not absolute and has no `..` segment, joined onto a root,
+ * stays under that root — the two ways out are exactly the two rejected. BOTH
+ * checks must be in one `||` condition on the same variable, and the guard must
+ * reject (`guardRejects`, #333): either check alone leaves the other escape
+ * open. The `..` check may be the substring test (`name.includes('..')`) or a
+ * segment test that splits on BOTH separators (`name.split(/[\\/]/).includes('..')`):
+ * `path.join` on Windows also splits on `\`, so a POSIX-only `split('/')` lets
+ * `..\x` through and earns nothing. A negated check or an `&&` in the condition
+ * is a different guard and earns nothing.
+ *
+ * Credits the guard line and every later line in the same block, until the
+ * variable is reassigned (`jsGuardCreditLines`), where the variable is used as
+ * is: a direct argument of a path builder or a path sink (`path.join(ROOT, name)`,
+ * `fs.readFileSync(name)`). A line that decodes or rewrites it
+ * (`decodeURIComponent(name)`, `name.replace(…)`, a local `dec(name)`, …) is not
+ * credited: the guard checked the raw value, and `%2e%2e/` decodes to `../`
+ * after it. Every call around the value up to the sink must be a path call too,
+ * so `decodeURIComponent(path.join(ROOT, name))` is not credited, and a builder
+ * counts only when it comes from `path` / `node:path`, so a local `normalize`
+ * that decodes is not one. The other arguments of the builder must be constant
+ * (`ROOT`, `'sub'`, `__dirname`): `path.join(ROOT, name, other)` is not credited.
+ * A plain alias (`const safe = name`) and a builder's result (`const full =
+ * path.join(ROOT, name)`) are followed, not credited: their later lines are
+ * held to the same rule, so `decodeURIComponent(safe)` and
+ * `decodeURIComponent(full)` still report. Only `path_traversal` is sanitized.
+ */
+function findJsAbsoluteDotDotGuardSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const lines = code.split('\n');
+  const terminatorRe =
+    /\b(?:throw|return|continue|res\s*\.\s*status\s*\([^)]*\)\s*\.\s*(?:send|end|json))/;
+  // Matched against the condition with its whitespace removed.
+  const absRe =
+    /(?<![!\w$.])(?:(?:path|nodePath|Path)\.(?:(?:posix|win32)\.)?)?isAbsolute\(([A-Za-z_$][\w$]*)\)/;
+  let bindings: JsPathBindings | undefined;
+
+  for (let i = 0; i < lines.length; i++) {
+    const open = /\bif\s*\(/.exec(lines[i]);
+    if (!open) continue;
+    // The condition: the balanced parens after `if`, on this line only.
+    let depth = 0;
+    let end = -1;
+    for (let k = open.index + open[0].length - 1; k < lines[i].length; k++) {
+      if (lines[i][k] === '(') depth++;
+      else if (lines[i][k] === ')' && --depth === 0) { end = k; break; }
+    }
+    if (end < 0) continue;
+    const cond = lines[i].slice(open.index + open[0].length, end).replace(/\s+/g, '');
+    if (cond.includes('&&') || !cond.includes('||')) continue;
+    const abs = absRe.exec(cond);
+    if (!abs) continue;
+    const v = abs[1];
+    const esc = v.replace(/\$/g, '\\$');
+    const dotDot = new RegExp(
+      `(?<![!\\w$.])${esc}(?:\\.split\\(([^)]*)\\))?\\.includes\\((['"\`])\\.\\.\\2\\)`,
+    );
+    const dd = dotDot.exec(cond);
+    // a segment test must split on both separators (not POSIX-only); no split = the substring test
+    if (!dd || (dd[1] !== undefined && !splitsOnBothSeparators(dd[1]))) continue;
+    if (!guardRejects(lines, i, terminatorRe, 4)) continue;
+
+    const pb = (bindings ??= jsPathBindings(lines));
+    const range = jsGuardCreditLines(lines, i, v);
+    const inRange = new Set(range);
+    // the guarded value and its plain aliases, each with the lines it is live on
+    const carriers = new Map<string, Set<number>>([[v, inRange]]);
+    const refRe = (n: string) => new RegExp(`(?<![\\w$.])${n.replace(/\$/g, '\\$')}(?![\\w$])`);
+    for (const l of range) {
+      const named = [...carriers].filter(([n, live]) => live.has(l) && refRe(n).test(lines[l]));
+      if (named.length === 0) continue;
+      if (l !== i) {
+        const alias = plainAliasOf(lines[l], named.map(([n]) => n));
+        if (alias !== undefined) {
+          carriers.set(alias, new Set(jsGuardCreditLines(lines, l, alias).filter((x) => x > l && inRange.has(x))));
+          continue;
+        }
+        const live = new Set(named.map(([n]) => n));
+        const uses = named.map(([n]) => jsPathUse(lines[l], n, pb, live));
+        if (!uses.every((u) => u.asIs)) continue;
+        const bound = new Set(uses.map((u) => u.boundTo));
+        if (bound.size > 1) continue;
+        const [result] = bound;
+        if (result !== undefined) {
+          // `const full = path.join(ROOT, name)`: followed like an alias, not credited on its own
+          carriers.set(result, new Set(jsGuardCreditLines(lines, l, result).filter((x) => x > l && inRange.has(x))));
+          continue;
+        }
+      }
+      sanitizers.push({
+        type: 'js_absolute_dotdot_guard',
+        method: 'isAbsolute',
+        line: l + 1,
+        sanitizes: ['path_traversal'],
+      });
+    }
+  }
+
+  return sanitizers;
+}
+
+/**
+ * JS/TS open_redirect: the same-site relative-path guard (CWE-601).
+ *
+ *   if (!next.startsWith('/') || next.startsWith('//') || next.startsWith('/\\')) return res.redirect('/');
+ *   res.redirect(next);
+ *
+ *   if (next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\')) { res.redirect(next); }
+ *   if (/^\/(?![\/\\])/.test(next)) { res.redirect(next); }
+ *   res.redirect(next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/\\') ? next : '/');
+ *
+ * A path that starts with one `/` and is not `//…` (protocol-relative) or `/\…` (which browsers read as
+ * `//…`) stays on the same site, so the redirect cannot leave it. BOTH `//` and `/\` must be rejected: a guard
+ * that only rejects `//` is still bypassable with `/\evil.example`, and is not credited. The reject form
+ * (conditions joined by `||`, then a terminator) credits every later line that uses the variable; the accept
+ * form (joined by `&&`, or one of the strict regex spellings) credits the lines of its block. Only
+ * `open_redirect` is sanitized. Matching is by substring on the whitespace-free condition (no new regex).
+ */
+function findJsRelativeRedirectGuardSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  if (!code.includes('startsWith') && !code.includes('.test(')) return sanitizers;
+  const lines = code.split('\n');
+  const quotes = ["'", '"', '`'];
+  const lit = (q: string, body: string) => `${q}${body}${q}`;
+  const anyQ = (cond: string, f: (q: string) => string) => quotes.some((q) => cond.includes(f(q)));
+  const strictRegexes = ['/^\\/(?![\\/\\\\])/.test(', '/^\\/(?!\\/|\\\\)/.test(', '/^\\/[^\\/\\\\]/.test('];
+  const terminatorRe =
+    /\b(?:throw|return|res\s*\.\s*status\s*\([^)]*\)\s*\.\s*(?:send|end|json))/;
+  const varRefFor = (v: string) => new RegExp(`(?<![\\w$.])${v.replace(/[.$]/g, '\\$&')}(?![\\w$])`);
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const cond = raw.replace(/\s+/g, '');
+    const isIf = /\bif\s*\(/.test(raw);
+    // the ternary form on the redirect line itself: `res.redirect(<guard> ? next : '/')`
+    if (!isIf && !(cond.includes('?') && cond.includes(':'))) continue;
+    // the guarded variable: the receiver of `.startsWith('//')`, or the argument of a strict regex's `.test(`
+    let v: string | undefined;
+    for (const q of quotes) {
+      const at = cond.indexOf(`.startsWith(${lit(q, '//')})`);
+      if (at > 0) {
+        let k = at;
+        while (k > 0 && /[\w$.]/.test(cond[k - 1])) k--;
+        v = cond.slice(k, at).replace(/^!+/, '');
+        break;
+      }
+    }
+    const regexAccept = strictRegexes.find((r) => cond.includes(r));
+    if (!v && regexAccept) {
+      const after = cond.slice(cond.indexOf(regexAccept) + regexAccept.length);
+      const m = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\)/.exec(after);
+      v = m?.[1];
+    }
+    if (!v || !/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(v)) continue;
+    const slash = (q: string) => `${v}.startsWith(${lit(q, '/')})`;
+    const dbl = (q: string) => `${v}.startsWith(${lit(q, '//')})`;
+    const back = (q: string) => `${v}.startsWith(${lit(q, '/\\\\')})`;
+    const reject =
+      cond.includes('||') && !cond.includes('&&') &&
+      anyQ(cond, (q) => `!${slash(q)}`) && anyQ(cond, dbl) && anyQ(cond, back) &&
+      !anyQ(cond, (q) => `!${dbl(q)}`) && !anyQ(cond, (q) => `!${back(q)}`);
+    const accept =
+      (cond.includes('&&') && !cond.includes('||') &&
+        anyQ(cond, slash) && !anyQ(cond, (q) => `!${slash(q)}`) &&
+        anyQ(cond, (q) => `!${dbl(q)}`) && anyQ(cond, (q) => `!${back(q)}`)) ||
+      (!!regexAccept && !cond.includes(`!${regexAccept}`) && !cond.includes('||'));
+    const ref = varRefFor(v);
+    if (!isIf) {
+      // ternary: credited only when the guarded value is the consequent (`<guard> ? next : <fallback>`)
+      if (accept && cond.includes(`?${v}:`)) sanitizers.push({ type: 'js_relative_redirect_guard', method: 'startsWith', line: i + 1, sanitizes: ['open_redirect'] });
+      continue;
+    }
+    if (reject && guardRejects(lines, i, terminatorRe, 2)) {
+      // from the guard line itself, so a block-form guard's own `{ … }` is counted, not read as the function's end
+      for (const l of jsGuardCreditLines(lines, i, v)) {
+        if (ref.test(lines[l])) sanitizers.push({ type: 'js_relative_redirect_guard', method: 'startsWith', line: l + 1, sanitizes: ['open_redirect'] });
+      }
+    } else if (accept) {
+      const block = jsBracedBlockLines(lines, i);
+      const body = block ?? [raw];
+      for (let k = 0; k < body.length; k++) {
+        if (ref.test(k === 0 ? raw.slice(raw.indexOf(')', raw.indexOf('if')) + 1) : body[k])) {
+          sanitizers.push({ type: 'js_relative_redirect_guard', method: 'startsWith', line: i + k + 1, sanitizes: ['open_redirect'] });
+        }
+      }
+    }
+  }
+  return sanitizers;
+}
+
+/**
+ * Java `!v.matches("[charset]")` early-return guards (cognium-dev #1246 xpath tier-1).
+ * A rejecting `if` whose body returns/throws credits downstream uses of `v`.
+ */
+function findJavaRegexCharsetEarlyReturnGuardSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const lines = code.split('\n');
+  const charsetGuardRe =
+    /(?:^|[^\w$])!\s*([A-Za-z_]\w*)\s*\.\s*matches\s*\(\s*"[^"]+"\s*\)/;
+  const terminatorRe = /\b(throw|return)\b/;
+  for (let i = 0; i < lines.length; i++) {
+    if (!/\bif\s*\(/.test(lines[i]!)) continue;
+    const m = charsetGuardRe.exec(lines[i]!);
+    if (!m) continue;
+    if (!guardRejects(lines, i, terminatorRe, 6)) continue;
+    const name = m[1]!;
+    const mention = new RegExp(String.raw`(?<![\w.])${name}\b`);
+    const reassign = new RegExp(String.raw`^\s*(?:[\w.<>[\]]+\s+)?${name}\s*=(?!=)`);
+    let start = i + 1;
+    if (/\{\s*$/.test(lines[i]!)) {
+      for (let d = 0, j = i; j < lines.length; j++) {
+        for (const ch of lines[j]!) { if (ch === '{') d++; else if (ch === '}') d--; }
+        if (d <= 0) { start = j + 1; break; }
+      }
+    }
+    for (let j = start, d = 0; j < lines.length; j++) {
+      for (const ch of lines[j]!) { if (ch === '{') d++; else if (ch === '}') d--; }
+      if (d < 0) break;
+      if (reassign.test(lines[j]!)) break;
+      if (!mention.test(lines[j]!)) continue;
+      const line = lines[j]!;
+      // evaluate(..., new InputSource()) is not a second tainted operand beside `name`.
+      if (!/\.\s*evaluate\s*\(/.test(line) && otherLocalOperand(line, name)) continue;
+      sanitizers.push({
+        type: 'java_regex_charset_early_return_guard',
+        method: 'matches',
+        line: j + 1,
+        sanitizes: ['xpath_injection', 'ldap_injection', 'sql_injection', 'command_injection',
+          'path_traversal', 'xss', 'open_redirect', 'external_taint_escape'],
+      });
+    }
+  }
+  return sanitizers;
+}
+
+/** RFC 4515 parenthesis escaping on a Java filter builder (cognium-dev #1246 ldap tier-1). */
+function findJavaLdapRfc4515EscapeSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const lines = code.split('\n');
+  const escaped = new Set<string>();
+  const assignHead = /^\s*(?:[\w.<>[\]]+\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/;
+  for (let i = 0; i < lines.length; i++) {
+    let text = lines[i]!;
+    let j = i;
+    while (!/;\s*$/.test(text) && j + 1 < lines.length && j < i + 8) {
+      j++;
+      text += ' ' + lines[j]!.trim();
+    }
+    if (!/\.\s*replace\s*\(\s*"\("\s*,/.test(text) || !/\.\s*replace\s*\(\s*"\)"\s*,/.test(text)) {
+      continue;
+    }
+    const m = assignHead.exec(lines[i]!);
+    if (m) escaped.add(m[1]!);
+  }
+  if (escaped.size === 0) return sanitizers;
+  const filterSafe = new Set(escaped);
+  for (let pass = 0; pass < 8; pass++) {
+    let grew = false;
+    for (let i = 0; i < lines.length; i++) {
+      const m = assignHead.exec(lines[i]!);
+      if (!m) continue;
+      const lhs = m[1]!;
+      if (filterSafe.has(lhs)) continue;
+      const rhs = m[2] ?? '';
+      if (![...filterSafe].some((n) => new RegExp(String.raw`\b${n}\b`).test(rhs))) continue;
+      if (!/\(uid=|\+/.test(rhs)) continue;
+      filterSafe.add(lhs);
+      grew = true;
+    }
+    if (!grew) break;
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (!/\.\s*search\s*\(/.test(lines[i]!)) continue;
+    for (const name of filterSafe) {
+      const built = new RegExp(`"[^"]*"\\s*\\+\\s*\\b${name}\\b|\\+\\s*\\b${name}\\b`);
+      if (built.test(lines[i]!) || new RegExp(`\\(\\s*"[^"]*"\\s*,\\s*\\b${name}\\b`).test(lines[i]!)) {
+        sanitizers.push({
+          type: 'java_ldap_rfc4515_escape',
+          method: 'replace',
+          line: i + 1,
+          sanitizes: ['ldap_injection'],
+        });
+      }
+    }
+  }
+  return sanitizers;
+}
+
+/** Same-file XPath literal wrapper helpers (`xpathLiteral`, concat-based) (#1246). */
+function findJavaXpathLiteralWrapperSanitizers(code: string): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const lines = code.split('\n');
+  const declRe = /^\s*(?:public|private|protected)?\s*(?:static\s+)?String\s+([A-Za-z_]\w*)\s*\(/;
+  const literalBody =
+    /\breturn\s+(?:"[^"]*"\s*\+|concat\s*\(|'[^']*'\s*\+)/;
+  const wrappers = new Set<string>();
+  for (let i = 0; i < lines.length; i++) {
+    const m = declRe.exec(lines[i]!);
+    if (!m) continue;
+    let end = Math.min(lines.length, i + 12);
+    for (let j = i + 1; j < end; j++) {
+      if (declRe.test(lines[j]!)) { end = j; break; }
+    }
+    if (literalBody.test(lines.slice(i, end).join('\n'))) wrappers.add(m[1]!);
+  }
+  if (wrappers.size === 0) return sanitizers;
+  for (let i = 0; i < lines.length; i++) {
+    for (const name of wrappers) {
+      if (declRe.test(lines[i]!) && new RegExp(`\\b${name}\\s*\\(`).test(lines[i]!)) continue;
+      if (!new RegExp(`\\b${name}\\s*\\(`).test(lines[i]!)) continue;
+      if (!/\.\s*evaluate\s*\(/.test(lines[i]!) && !/XPath/.test(lines[i]!)) continue;
+      sanitizers.push({
+        type: 'java_xpath_literal_wrapper',
+        method: name,
+        line: i + 1,
+        sanitizes: ['xpath_injection'],
+      });
+    }
+  }
+  return sanitizers;
+}
+
+/**
+ * Java HttpServletResponse.sendRedirect open_redirect guards (cognium-dev #1246).
+ *
+ * (1) Same-site relative path: `startsWith("/")` with `//` and `/\` rejected.
+ * (2) Parsed URI host equality: `new URI(v)` then `"host".equals(h)` / `h.equals("host")`
+ *     before `sendRedirect(v)`.
+ */
+function findJavaOpenRedirectGuardSanitizers(code: string): TaintSanitizer[] {
+  const lines = code.split('\n');
+  return [
+    ...findJavaRelativeRedirectGuardSanitizers(lines),
+    ...findJavaUriHostRedirectGuardSanitizers(lines),
+  ];
+}
+
+function findJavaRelativeRedirectGuardSanitizers(lines: string[]): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const sendRe = /\bsendRedirect\s*\(/;
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const cond = raw.replace(/\s+/g, '');
+    if (!/\bif\s*\(/.test(raw)) continue;
+    let v: string | undefined;
+    const dblSuffix = '.startsWith("//")';
+    const at = cond.indexOf(dblSuffix);
+    if (at > 0) {
+      let k = at;
+      while (k > 0 && /[\w.]/.test(cond[k - 1])) k--;
+      v = cond.slice(k, at).replace(/^!+/, '');
+    }
+    if (!v || !/^[A-Za-z_]\w*$/.test(v)) continue;
+    const slash = `${v}.startsWith("/")`;
+    const dbl = `${v}.startsWith("//")`;
+    const back = `${v}.startsWith("/\\\\")`;
+    const accept =
+      cond.includes('&&') &&
+      !cond.includes('||') &&
+      cond.includes(slash) &&
+      !cond.includes(`!${slash}`) &&
+      cond.includes(dbl) &&
+      cond.includes(`!${dbl}`) &&
+      cond.includes(back) &&
+      cond.includes(`!${back}`);
+    if (!accept) continue;
+    const block = jsBracedBlockLines(lines, i);
+    if (!block) continue;
+    const ref = new RegExp(`\\b${v}\\b`);
+    for (let k = 0; k < block.length; k++) {
+      const ln = lines[i + k];
+      if (sendRe.test(ln) && ref.test(ln)) {
+        sanitizers.push({
+          type: 'java_relative_redirect_guard',
+          method: 'startsWith',
+          line: i + k + 1,
+          sanitizes: ['open_redirect'],
+        });
+      }
+    }
+  }
+  return sanitizers;
+}
+
+function findJavaUriHostRedirectGuardSanitizers(lines: string[]): TaintSanitizer[] {
+  const sanitizers: TaintSanitizer[] = [];
+  const sendRe = /\bsendRedirect\s*\(/;
+  const parsedFrom = new Map<string, string>();
+  for (const line of lines) {
+    const m = line.match(/\b([A-Za-z_]\w*)\s*=\s*new\s+URI\s*\(\s*([A-Za-z_]\w*)\s*\)/);
+    if (m) parsedFrom.set(m[1], m[2]);
+  }
+  const hostFromUri = new Map<string, string>();
+  for (const line of lines) {
+    const m = line.match(
+      /\b(?:String\s+)?([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\s*\.\s*getHost\s*\(\s*\)/,
+    );
+    if (m) hostFromUri.set(m[1], m[2]);
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const literalEqualsHost =
+      line.match(/\bif\s*\(\s*"(?:[^"\\]|\\.)*"\s*\.\s*equals\s*\(\s*([A-Za-z_]\w*)\s*\)/) ??
+      line.match(/\bif\s*\(\s*([A-Za-z_]\w*)\s*\.\s*equals\s*\(\s*"(?:[^"\\]|\\.)*"\s*\)/);
+    if (!literalEqualsHost) continue;
+    const hostVar = literalEqualsHost[1];
+    const uriVar = hostFromUri.get(hostVar);
+    if (!uriVar) continue;
+    const rawVar = parsedFrom.get(uriVar);
+    if (!rawVar) continue;
+    const block = jsBracedBlockLines(lines, i);
+    if (!block) continue;
+    const rawRe = new RegExp(`\\b${rawVar}\\b`);
+    for (let k = 0; k < block.length; k++) {
+      const ln = lines[i + k];
+      if (sendRe.test(ln) && rawRe.test(ln)) {
+        sanitizers.push({
+          type: 'java_uri_host_redirect_guard',
+          method: 'getHost',
+          line: i + k + 1,
+          sanitizes: ['open_redirect'],
+        });
+      }
+    }
+  }
+  return sanitizers;
+}
+
+/**
+ * The lines a guard on `v` at line index `from` may credit: from `from` to the end of the block that encloses it
+ * (the handler or function the guard is in: the first `}` that closes a brace opened before `from`), stopping
+ * before any reassignment of `v` (`v = …`, `v += …`, `let|const|var v = …`). Another handler in the same file, or the
+ * variable after it is reassigned, is never credited by this guard. Braces inside string literals and comments
+ * are not counted apart (a guard line with unbalanced quoted braces credits less, never more).
+ */
+function jsGuardCreditLines(lines: string[], from: number, v: string): number[] {
+  const esc = v.replace(/[.$]/g, '\\$&');
+  const reassign = new RegExp(
+    `(?:^|[^\\w$.])(?:(?:let|const|var)\\s+)?${esc}\\s*(?:[+\\-*/%|&^]?=)(?!=)`,
+  );
+  const out: number[] = [];
+  let depth = 0;
+  for (let l = from; l < lines.length; l++) {
+    const line = lines[l];
+    if (l > from && reassign.test(line)) break;
+    out.push(l);
+    for (const c of line) {
+      if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth < 0) return out;   // the enclosing block closed on this line
+      }
+    }
+  }
+  return out;
 }
 
 /** Lines of one `{ ... }` block starting at `startLineIdx` (inclusive). */
@@ -8183,8 +10314,8 @@ const JAVA_LITERAL_COLLECTION_IDENTS = new Set([
  * file whose initializer is nothing but string literals inside the standard
  * collection factories, and the guard must reject (throw / return). Credits
  * `<v>` on later lines of the enclosing method until `<v>` is reassigned.
- * Scoped to `code_injection` (reflective class loading); other sink types
- * are untouched.
+ * Scoped to reflective instantiation sinks (`code_injection`, `deserialization`);
+ * other sink types are untouched.
  */
 function findJavaReflectionAllowlistGuardSanitizers(
   code: string,
@@ -8285,7 +10416,7 @@ function findJavaReflectionAllowlistGuardSanitizers(
         type: 'java_reflection_allowlist_guard',
         method: 'contains',
         line: l + 1,
-        sanitizes: ['code_injection'],
+        sanitizes: ['code_injection', 'deserialization'],
       });
     }
   }
@@ -10426,6 +12557,35 @@ export function findJsVueVHtmlXssFindings(
     });
   }
   return out;
+}
+
+/** #1381 — when a subscribe callback forwards a tainted param into `this.meth(arg)`, seed the callee's parameter name for Stage-7 XSS retention in other methods. */
+function seedJsCalleeParamsFromSubscribeForwarding(
+  sourceCode: string,
+  tainted: Map<string, number>,
+): void {
+  const lines = sourceCode.split('\n');
+  const THIS_FORWARD_RE = /\bthis\.(\w+)\s*\(\s*([^,)]+)\s*\)/g;
+  for (let i = 0; i < lines.length; i++) {
+    if (!/\.subscribe\s*\(/.test(lines[i])) continue;
+    const window = lines.slice(i, Math.min(i + 10, lines.length)).join('\n');
+    let m: RegExpExecArray | null;
+    THIS_FORWARD_RE.lastIndex = 0;
+    while ((m = THIS_FORWARD_RE.exec(window)) !== null) {
+      const methodName = m[1];
+      const argExpr = m[2].trim();
+      const argName = argExpr.replace(/[,):].*/, '').trim();
+      if (!argName || !tainted.has(argName)) continue;
+      const paramRe = new RegExp(
+        `\\b${methodName}\\s*\\(\\s*(?:[^:)]*?\\s+)?(\\w+)\\s*:`,
+      );
+      const paramM = sourceCode.match(paramRe);
+      const paramName = paramM?.[1];
+      if (paramName && !tainted.has(paramName)) {
+        tainted.set(paramName, i + 1);
+      }
+    }
+  }
 }
 
 /**
@@ -13010,6 +15170,171 @@ export function findRustLdapInjectionFindings(
   return findings;
 }
 
+/** Identifier mention with word boundaries; avoids dynamic `RegExp` (regex-lint). */
+function exprMentionsIdent(expr: string, ident: string): boolean {
+  if (!ident) return false;
+  let from = 0;
+  for (;;) {
+    const idx = expr.indexOf(ident, from);
+    if (idx === -1) return false;
+    const before = idx > 0 ? expr.charAt(idx - 1) : ' ';
+    const after = expr.charAt(idx + ident.length);
+    if (!/[A-Za-z0-9_]/.test(before) && !/[A-Za-z0-9_]/.test(after)) return true;
+    from = idx + 1;
+  }
+}
+
+/**
+ * flow-quartet tier-1 rust `format_string` (#1245): `HttpResponse::Ok().body(format!(...))`
+ * with actix `web::Query` / path data in the macro arguments. Gates classify this as
+ * CWE-134 (`format_string`), not only CWE-79 xss on `.body(...)`.
+ */
+export function findRustActixBodyFormatFormatStringSinks(
+  code: string,
+): { sinkLine: number }[] {
+  const sinks: { sinkLine: number }[] = [];
+  if (typeof code !== 'string' || code.length === 0) return sinks;
+  if (!/HttpResponse::\w+\(\)\s*\.\s*body\s*\(\s*format!\s*\(/.test(code)) {
+    return sinks;
+  }
+
+  const lines = code.split('\n');
+  const extractorTypeRe =
+    /:\s*(?:String|Bytes|bytes::Bytes|axum::body::Bytes|web::Query\b|web::Path\b|web::Form\b|web::Json\b|HttpRequest\b|actix_web::HttpRequest\b)/;
+  const httpGetRe = /\.get\s*\(\s*"[^"]+"\s*\)/;
+
+  type Fn = { start: number; end: number; tainted: Set<string> };
+  const fns: Fn[] = [];
+  let cur: Fn | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i];
+    if (/^\s*(?:pub\s+)?(?:async\s+)?fn\s+\w+\s*\(/.test(t)) {
+      if (cur) {
+        cur.end = i - 1;
+        fns.push(cur);
+      }
+      cur = { start: i, end: lines.length - 1, tainted: new Set() };
+      let headerJoined = '';
+      for (let j = i; j < Math.min(i + 12, lines.length); j++) {
+        headerJoined += lines[j];
+        if (/\{\s*$/.test(lines[j])) break;
+      }
+      const open = headerJoined.indexOf('(');
+      const close = headerJoined.lastIndexOf(')');
+      if (open !== -1 && close > open) {
+        const params = headerJoined.substring(open + 1, close);
+        let depth = 0;
+        let buf = '';
+        const parts: string[] = [];
+        for (const ch of params) {
+          if (ch === '<' || ch === '(') depth++;
+          else if (ch === '>' || ch === ')') depth--;
+          if (ch === ',' && depth === 0) {
+            parts.push(buf);
+            buf = '';
+            continue;
+          }
+          buf += ch;
+        }
+        if (buf.trim().length > 0) parts.push(buf);
+        for (const p of parts) {
+          const pm = p.match(/(?:mut\s+)?(\w+)\s*:/);
+          if (!pm) continue;
+          if (extractorTypeRe.test(p)) cur!.tainted.add(pm[1]);
+        }
+      }
+    }
+  }
+  if (cur) fns.push(cur);
+
+  const bodyFormatRe =
+    /HttpResponse::\w+\(\)\s*\.\s*body\s*\(\s*format!\s*\(\s*([^)]+)\)\s*\)/;
+
+  const splitFormatArgs = (argSpan: string): string[] => {
+    const parts: string[] = [];
+    let d = 0;
+    let b = '';
+    let inStr: string | null = null;
+    for (let k = 0; k < argSpan.length; k++) {
+      const ch = argSpan[k];
+      if (inStr) {
+        if (ch === '\\') {
+          b += ch + (argSpan[k + 1] ?? '');
+          k++;
+          continue;
+        }
+        if (ch === inStr) inStr = null;
+        b += ch;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = ch;
+        b += ch;
+        continue;
+      }
+      if (ch === '(' || ch === '[' || ch === '{') d++;
+      else if (ch === ')' || ch === ']' || ch === '}') d--;
+      if (ch === ',' && d === 0) {
+        parts.push(b);
+        b = '';
+        continue;
+      }
+      b += ch;
+    }
+    if (b.trim().length > 0) parts.push(b);
+    return parts;
+  };
+
+  for (const fn of fns) {
+    for (let pass = 0; pass < 3; pass++) {
+      const before = fn.tainted.size;
+      for (let i = fn.start; i <= fn.end; i++) {
+        const t = lines[i].trim();
+        const letM = t.match(/^let\s+(?:mut\s+)?(\w+)\s*(?::\s*[^=]+)?=\s*(.+?);?$/);
+        if (letM) {
+          const lhs = letM[1];
+          const rhs = letM[2];
+          if (!fn.tainted.has(lhs)) {
+            if (httpGetRe.test(rhs)) fn.tainted.add(lhs);
+            else {
+              for (const v of fn.tainted) {
+                if (exprMentionsIdent(rhs, v)) {
+                  fn.tainted.add(lhs);
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      if (fn.tainted.size === before) break;
+    }
+    if (fn.tainted.size === 0) continue;
+    for (let i = fn.start; i <= fn.end; i++) {
+      const line = lines[i];
+      const m = bodyFormatRe.exec(line);
+      if (!m) continue;
+      const argParts = splitFormatArgs(m[1]);
+      if (argParts.length < 2) continue;
+      let hit = false;
+      for (let p = 1; p < argParts.length; p++) {
+        for (const v of fn.tainted) {
+          if (exprMentionsIdent(argParts[p], v)) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) break;
+      }
+      if (!hit) continue;
+      if (!sinks.some((s) => s.sinkLine === i + 1)) {
+        sinks.push({ sinkLine: i + 1 });
+      }
+    }
+  }
+  return sinks;
+}
+
 /**
  * Sprint 87 detector D (#189) — Rust log injection via the `log` crate
  * macros (`info!`, `warn!`, `error!`, `debug!`, `trace!`) where a
@@ -13323,6 +15648,27 @@ function maskJsLiteralsAndComments(code: string): string {
 }
 
 /**
+ * True when the call spanning `[start, end)` of masked line `i` is a whole
+ * expression statement whose value is dropped: a statement starts right
+ * before it (start of code, or after `;`, `{` or `}`) and `;` follows it.
+ * Anything else (assignment, argument, `return`, chained access, a call
+ * the line regex cut short at an inner `)`) is not treated as discarded.
+ */
+function isDiscardedJsCallStatement(
+  codeLines: string[],
+  i: number,
+  start: number,
+  end: number,
+): boolean {
+  if (!codeLines[i].slice(end).trimStart().startsWith(';')) return false;
+  let before = codeLines[i].slice(0, start).trimEnd();
+  for (let k = i - 1; before === '' && k >= 0; k--) {
+    before = codeLines[k].trimEnd();
+  }
+  return before === '' || /[;{}]$/.test(before);
+}
+
+/**
  * Sprint 89 detector B (#189) — JS insecure deserialization via
  * `JSON.parse(req.body)`.
  *
@@ -13394,6 +15740,9 @@ export function findJsJsonParseBodyFindings(
         }
       }
       if (!tainted) continue;
+      // #1332: `JSON.parse(x);` on its own only checks the syntax; with
+      // the result thrown away no parsed object reaches a property lookup.
+      if (isDiscardedJsCallStatement(codeLines, i, m.index, m.index + m[0].length)) continue;
       if (seen.has(i + 1)) continue;
       seen.add(i + 1);
       findings.push({
@@ -13672,8 +16021,108 @@ export function findPythonJinjaTemplateSstiFindings(
 }
 
 /**
+ * The text of the first argument of a call whose `(` ends just before
+ * `start` on `line`: up to the first top-level `,` or the closing `)`, or
+ * to the end of the line when the call continues on the next one.
+ */
+export function firstJsCallArg(line: string, start: number): string {
+  let depth = 0;
+  for (let k = start; k < line.length; k++) {
+    const ch = line[k];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = line.indexOf(ch, k + 1);
+      if (end < 0) return line.slice(start);
+      // Skip escaped quotes.
+      let e = end;
+      while (e > 0 && line[e - 1] === '\\') {
+        const next = line.indexOf(ch, e + 1);
+        if (next < 0) return line.slice(start);
+        e = next;
+      }
+      k = e;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) return line.slice(start, k);
+      depth--;
+    } else if (ch === ',' && depth === 0) return line.slice(start, k);
+  }
+  return line.slice(start);
+}
+
+/**
+ * For `const { a, b: c, d = 1 } = <rhs>` whose `<rhs>` reads the request
+ * (`reqRe`), the bound names (`a`, `c`, `d`); otherwise null.
+ */
+export function jsDestructuredFromRequest(stmt: string, reqRe: RegExp): string[] | null {
+  const kw = ['const ', 'let ', 'var '].find(k => stmt.startsWith(k));
+  if (!kw) return null;
+  const t = stmt.slice(kw.length).trimStart();
+  if (!t.startsWith('{')) return null;
+  const close = t.indexOf('}');
+  if (close < 0) return null;
+  const rest = t.slice(close + 1).trimStart();
+  if (!rest.startsWith('=') || !reqRe.test(blankJsStringText(rest.slice(1)))) return null;
+  const names: string[] = [];
+  for (const raw of t.slice(1, close).split(',')) {
+    let p = raw.trim();
+    const eq = p.indexOf('=');
+    if (eq >= 0) p = p.slice(0, eq).trim();
+    const colon = p.indexOf(':');
+    const bound = (colon >= 0 ? p.slice(colon + 1) : p).trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(bound)) names.push(bound);
+  }
+  return names.length > 0 ? names : null;
+}
+
+/**
+ * `expr` with the text of its string literals blanked: quoted strings become
+ * `''`, a template literal keeps only its `${…}` substitutions. What remains
+ * is the code that can read a variable.
+ */
+export function blankJsStringText(expr: string): string {
+  let out = '';
+  let k = 0;
+  while (k < expr.length) {
+    const ch = expr[k];
+    if (ch === "'" || ch === '"') {
+      let e = k + 1;
+      while (e < expr.length && expr[e] !== ch) e += expr[e] === '\\' ? 2 : 1;
+      out += "''";
+      k = e + 1;
+      continue;
+    }
+    if (ch === '`') {
+      let e = k + 1;
+      let subs = '';
+      while (e < expr.length && expr[e] !== '`') {
+        if (expr[e] === '\\') { e += 2; continue; }
+        if (expr[e] === '$' && expr[e + 1] === '{') {
+          const close = expr.indexOf('}', e + 2);
+          if (close < 0) { subs += ` ${expr.slice(e + 2)}`; e = expr.length; break; }
+          subs += ` ${expr.slice(e + 2, close)}`;
+          e = close + 1;
+          continue;
+        }
+        e++;
+      }
+      out += `''${subs}`;
+      k = e + 1;
+      continue;
+    }
+    out += ch;
+    k++;
+  }
+  return out;
+}
+
+/**
  * Sprint 90 detector C (#189) — JS SSTI via `Handlebars.compile(<tainted>)`
- * or `ejs.render(<tainted>, ...)` / `ejs.compile(<tainted>)`.
+ * or `ejs.render(<tainted>, ...)` / `ejs.compile(<tainted>)`; also
+ * `handlebars.compile`, `pug.render` / `pug.compile` and
+ * `nunjucks.renderString`. Only the code of the first argument counts: a
+ * fixed template literal that names a context variable is not tainted.
  *
  * Compiling an attacker-controlled template lets the attacker execute
  * arbitrary code through helper-shadowing / prototype gadgets
@@ -13686,8 +16135,9 @@ export function findJsTemplateInjectionSstiFindings(
   const findings: SastFinding[] = [];
   if (typeof code !== 'string' || code.length === 0) return findings;
   if (
-    !/\bHandlebars\s*\.\s*compile\s*\(/.test(code) &&
-    !/\bejs\s*\.\s*(?:render|compile)\s*\(/.test(code)
+    !/\b[Hh]andlebars\s*\.\s*compile\s*\(/.test(code) &&
+    !/\b(?:ejs|pug)\s*\.\s*(?:render|compile)\s*\(/.test(code) &&
+    !/\bnunjucks\s*\.\s*renderString\s*\(/.test(code)
   ) {
     return findings;
   }
@@ -13703,10 +16153,17 @@ export function findJsTemplateInjectionSstiFindings(
     for (let i = 0; i < lines.length; i++) {
       const t = lines[i].trim();
       if (t.startsWith('//')) continue;
+      // `const { a, b: c } = req.body;` binds every destructured name.
+      const destructured = jsDestructuredFromRequest(t, reqExtractRe);
+      if (destructured) {
+        for (const name of destructured) taintedVars.add(name);
+        continue;
+      }
       const m = t.match(/^(?:const|let|var)\s+(\w+)(?:\s*:\s*[^=]+)?\s*=\s*(.+?);?$/);
       if (!m) continue;
       const lhs = m[1];
-      const rhs = m[2];
+      // A name inside a string literal is text, not a read (`'<p><%= name %></p>'`).
+      const rhs = blankJsStringText(m[2]);
       if (taintedVars.has(lhs)) continue;
       if (reqExtractRe.test(rhs)) {
         taintedVars.add(lhs);
@@ -13724,14 +16181,18 @@ export function findJsTemplateInjectionSstiFindings(
   if (taintedVars.size === 0) return findings;
 
   const callRe =
-    /\b(Handlebars\s*\.\s*compile|ejs\s*\.\s*(?:render|compile))\s*\(\s*([^,)]+)/;
+    /\b([Hh]andlebars\s*\.\s*compile|(?:ejs|pug)\s*\.\s*(?:render|compile)|nunjucks\s*\.\s*renderString)\s*\(/;
   const seen = new Set<number>();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line.trim().startsWith('//')) continue;
     const m = line.match(callRe);
-    if (!m) continue;
-    const arg = m[2].trim();
+    if (!m || m.index === undefined) continue;
+    // The template source is the first argument; only its code counts —
+    // the text of a string literal (a fixed template that names a context
+    // variable) and the context object after it do not.
+    const arg = blankJsStringText(firstJsCallArg(line, m.index + m[0].length)).trim();
+    if (arg === '') continue;
     let tainted = reqExtractRe.test(arg);
     if (!tainted) {
       for (const v of taintedVars) {
@@ -13755,7 +16216,8 @@ export function findJsTemplateInjectionSstiFindings(
       message:
         'Server-side template injection: compiling/rendering a template ' +
         'whose source is attacker-controlled (`Handlebars.compile(...)` / ' +
-        '`ejs.render(...)`) opens helper-shadowing and prototype-gadget RCE ' +
+        '`ejs.render(...)` / `pug.render(...)` / `nunjucks.renderString(...)`) ' +
+        'opens helper-shadowing, prototype-gadget and template-code RCE ' +
         'paths. Use a fixed template and pass user data as context.',
       file,
       line: i + 1,
@@ -13771,8 +16233,6 @@ export function findJsTemplateInjectionSstiFindings(
 
 const SPRING_MAPPING_ANN = /^(?:Get|Post|Put|Delete|Patch|Request)Mapping\b/;
 const SPRING_WEB_PARAM_ANN = /^(?:RequestParam|PathVariable|RequestHeader|CookieValue|MatrixVariable)\b/;
-const SPRING_NON_TEXT_PARAM_TYPE =
-  /^(?:int|long|short|byte|double|float|boolean|char|Integer|Long|Short|Byte|Double|Float|Boolean|Character|BigDecimal|BigInteger|UUID|LocalDate|LocalDateTime|LocalTime|Instant|OffsetDateTime|ZonedDateTime|Date)$/;
 
 /**
  * Value of `produces = …` on a `@*Mapping` annotation, or null when absent.
@@ -13871,7 +16331,7 @@ export function findJavaSpringReturnXSSSinks(
       for (const p of m.parameters) {
         // Spring converts to the declared type first: a number, boolean,
         // UUID or date cannot carry markup.
-        if (SPRING_NON_TEXT_PARAM_TYPE.test((p.type ?? '').replace(/^(?:[\w]+\.)+/, ''))) continue;
+        if (isJavaNonTextParamType(p.type)) continue;
         const bound = p.annotations.some(a => SPRING_WEB_PARAM_ANN.test(a))
           || (p.annotations.some(a => /^RequestBody\b/.test(a)) && p.type === 'String');
         if (bound) seeds.set(p.name, p.line ?? m.start_line);

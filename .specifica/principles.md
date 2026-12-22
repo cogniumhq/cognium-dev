@@ -32,7 +32,6 @@ Cross-cutting rules for the cognium-dev project.
 ## Retired Terms
 
 - ~~cognium~~ — Use `cognium-dev` for the CLI product.
-- ~~cognium-engine~~ — Superseded by `cognium-ai` + `cognium-dev` split.
 
 ## Communication
 

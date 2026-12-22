@@ -74,7 +74,10 @@ test('walk', () => {
     const testSourced = paths.filter(p => p.source.file === 'src/lib/export.test.ts');
     expect(testSourced).toHaveLength(0);
     expect(flows).toHaveLength(0);
-    expect(findings).toHaveLength(0);
+    // A named `node:fs` import is a sink, as the namespace form
+    // (`fs.writeFileSync`) already was, so the exported function's own
+    // parameter pairs with it here; no finding carries the test's input.
+    expect(findings.filter(f => f.source.type !== 'interprocedural_param')).toHaveLength(0);
   });
 
   it('production caller cross-file path_traversal is not suppressed (helper + prod runner)', async () => {

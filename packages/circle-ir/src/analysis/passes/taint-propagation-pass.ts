@@ -11,22 +11,29 @@
  * Depends on: sink-filter, constant-propagation
  */
 
-import type { TaintFlowInfo } from '../../types/index.js';
+import type { MethodInfo, TaintFlowInfo } from '../../types/index.js';
 import type { CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
+import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, propagateTaint } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
 import { walkBackwardDefs } from '../dfg-walk.js';
+import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
 import { javaCanonicalStartsWithAllBare } from '../java-canonical-prefix.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
+import { isPythonWebParamSource } from '../python-web-params.js';
+import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPythonTrailingComment } from '../branch-arms.js';
+import { findDjangoRegexLookups } from '../python-django-regex.js';
+import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
+import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
@@ -149,28 +156,6 @@ function hasUncoveredChain(
  * that was also a real source. Returns undefined when nothing can be
  * resolved, so the caller keeps its earliest-source fallback.
  */
-/** Drop a trailing `#…` comment, leaving `#` inside string literals alone. */
-function stripPythonTrailingComment(text: string): string {
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '"' || ch === "'") {
-      const triple = text.startsWith(ch.repeat(3), i);
-      const delim = triple ? ch.repeat(3) : ch;
-      i += delim.length;
-      while (i < text.length && !text.startsWith(delim, i)) {
-        if (text[i] === '\\') { i += 2; continue; }
-        i++;
-      }
-      i += delim.length;
-      continue;
-    }
-    if (ch === '#') return text.slice(0, i);
-    i++;
-  }
-  return text;
-}
-
 /**
  * Keep only the f-string interpolation expression: cut before a top-level
  * `!conversion` or `:format_spec` (Python replacement_field grammar). A `!`
@@ -463,6 +448,24 @@ function goConstantHelperCalleeFromLines(lines: string[], lineNumber: number): s
   return null;
 }
 
+/**
+ * Whether `step` is a variable produced by an HTML-context encoder
+ * that does not clean `sinkType` (#589 `sanitizedVarUncovered`, scoped
+ * `method:var`; a bare name looks up only its own method).
+ */
+function encoderLeavesSinkUncovered(
+  constProp: ConstantPropagatorResult,
+  graph: PassContext['graph'],
+  step: { variable: string; line: number },
+  sinkType: string,
+): boolean {
+  const unc = constProp.sanitizedVarUncovered;
+  if (!unc || unc.size === 0) return false;
+  if (step.variable.includes(':')) return !!unc.get(step.variable)?.has(sinkType);
+  const method = methodAtLine(graph, step.line);
+  return !!unc.get(method ? `${method}:${step.variable}` : step.variable)?.has(sinkType);
+}
+
 function makeConstPropVeto(
   constProp: ConstantPropagatorResult,
   graph: PassContext['graph'],
@@ -470,7 +473,13 @@ function makeConstPropVeto(
   code: string | undefined,
   language?: string,
   sanitizers?: SinkFilterResult['sanitizers'],
-): (step: { variable: string; line: number }, sourceLine: number, sinkLine: number, sinkType?: string) => boolean {
+): (
+  step: { variable: string; line: number },
+  sourceLine: number,
+  sinkLine: number,
+  sinkType?: string,
+  encodedUpstream?: boolean,
+) => boolean {
   const lines = typeof code === 'string' ? code.split('\n') : [];
   const selfReassign = new Map<string, number[]>();
   const escape = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -498,7 +507,21 @@ function makeConstPropVeto(
     const use = (graph.usesByLine.get(line) ?? []).find(u => u.variable === v && u.def_id != null);
     return use ? graph.defById.get(use.def_id!) : undefined;
   };
-  return (step, sourceLine, sinkLine, sinkType) => {
+  return (step, sourceLine, sinkLine, sinkType, encodedUpstream) => {
+    // cognium-dev#1198 — heap-field stamped sources are not in constProp.tainted.
+    if (
+      step.variable.includes('.') &&
+      sources.some(
+        (s) =>
+          s.variable === step.variable &&
+          s.line >= sourceLine &&
+          s.line <= sinkLine &&
+          typeof s.location === 'string' &&
+          s.location.includes('heap field read'),
+      )
+    ) {
+      return false;
+    }
     const method = methodAtLine(graph, step.line);
     const blockLine = defLineForUse(graph, step.variable, step.line);
     const fpLookup = constPropFlowLookup(
@@ -511,6 +534,11 @@ function makeConstPropVeto(
     const r = isFalsePositive(constProp, step.line, fpLookup);
     if (!r.isFalsePositive) return false;
     if (r.reason !== 'variable_not_tainted') return true;
+    // An earlier step is the output of an HTML-context encoder
+    // that does not clean this sink type (`sql = "…" + encodeForHTML(p)`).
+    // const-prop's "not tainted" for a value derived from it is that encoder's
+    // credit, which does not apply here.
+    if (encodedUpstream) return false;
     if (
       r.reason === 'variable_not_tainted' &&
       language === 'java' &&
@@ -683,11 +711,34 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     const verifiedFlows = propagationResult.flows.filter(flow => {
       if (constProp.unreachableLines.has(flow.sink.line)) return false;
 
+      // Once the path passes a variable whose HTML-context encoder
+      // leaves this sink type uncovered, later steps are not vetoed as
+      // "not tainted" (see `encodedUpstream` in makeConstPropVeto).
+      let encodedUpstream = false;
       for (const step of flow.path) {
-        if (isVetoed(step, flow.source.line, flow.sink.line, flow.sink.type)) return false;
+        if (isVetoed(step, flow.source.line, flow.sink.line, flow.sink.type, encodedUpstream)) return false;
+        if (!encodedUpstream) encodedUpstream = encoderLeavesSinkUncovered(constProp, graph, step, flow.sink.type);
       }
 
       if (isCorrelatedPredicateFP(constProp, flow)) return false;
+
+      // Go: the DFG joins the arms of an `if`, so the def that reached it
+      // still reaches the sink when one arm assigns a literal. Apply the
+      // same literal-overwrite test as the expression scan to each step:
+      // `if !allowed[v] { v = "/home" }` still overwrites, a default-value
+      // arm (`if v == "" { v = "/home" }`) does not. A run of steps on one
+      // variable is tested as one span, up to the step that leaves it.
+      if (ctx.language === 'go' && typeof ctx.code === 'string') {
+        for (let i = 0; i + 1 < flow.path.length;) {
+          const variable = flow.path[i].variable;
+          let j = i + 1;
+          while (j + 1 < flow.path.length && flow.path[j].variable === variable) j++;
+          if (isReassignedToLiteralBetween(
+            ctx.code, variable, flow.path[i].line, flow.path[j].line, constProp.unreachableLines, 'go',
+          )) return false;
+          i = j;
+        }
+      }
 
       // Note: Sprint 9 #58.1 sanitizer-guard suppression (regex-allowlist
       // and similar positive sanitizer evidence) is applied as a uniform
@@ -760,6 +811,32 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       }
     }
 
+    // Supplement: NestJS handler return-as-body XSS and `@Redirect()` url
+    // flows. As for Spring above, the sink LanguageSourcesPass synthesises at
+    // the `return` has no call to match arguments against.
+    if ((ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string') {
+      for (const rx of findJsNestReturnSinks(ctx.code, ctx.language, types, sources)) {
+        if (constProp.unreachableLines.has(rx.sinkLine)) continue;
+        const sink = sinks.find(sk => sk.line === rx.sinkLine && sk.type === rx.type);
+        if (!sink) continue;
+        const src = sources.find(sc => sc.line === rx.sourceLine && sc.type !== 'interprocedural_param');
+        if (!src) continue;
+        const variable = rx.carriers[0] ?? src.variable ?? 'request';
+        pushIfNew({
+          source_line: src.line,
+          sink_line: rx.sinkLine,
+          source_type: src.type,
+          sink_type: rx.type,
+          path: [
+            { variable, line: src.line, type: 'source' as const },
+            { variable, line: rx.sinkLine, type: 'sink' as const },
+          ],
+          confidence: (src.confidence ?? 1) * (sink.confidence ?? 1),
+          sanitized: false,
+        });
+      }
+    }
+
     // Supplement: Python trust-boundary (CWE-501) flows — cognium-dev#363.
     //
     // `LanguageSourcesPass` detects `session[<tainted>] = …` and synthesises a
@@ -805,6 +882,30 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             sanitized: false,
           });
         }
+      }
+    }
+
+    // Supplement: Django regex lookups (`filter(title__regex=q)`,
+    // `Q(**{f'{field}__{op}': value})`) with a pattern from the request. The
+    // sink LanguageSourcesPass synthesises for them has no arguments to match,
+    // so the detector that found it names the request read as well.
+    if (ctx.language === 'python' && typeof ctx.code === 'string') {
+      for (const r of findDjangoRegexLookups(ctx.code)) {
+        const sink = sinks.find(sk => sk.line === r.sinkLine && sk.type === 'redos');
+        const src = sources.find(sc => sc.line === r.sourceLine && sc.type !== 'interprocedural_param');
+        if (!sink || !src || constProp.unreachableLines.has(r.sinkLine)) continue;
+        pushIfNew({
+          source_line: src.line,
+          sink_line: r.sinkLine,
+          source_type: src.type,
+          sink_type: 'redos',
+          path: [
+            { variable: src.variable ?? 'pattern', line: src.line, type: 'source' as const },
+            { variable: src.variable ?? 'pattern', line: r.sinkLine, type: 'sink' as const },
+          ],
+          confidence: (src.confidence ?? 1) * (sink.confidence ?? 1),
+          sanitized: false,
+        });
       }
     }
 
@@ -917,6 +1018,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         ctx.code,
         types,
         graph,
+        ctx.language,
       ) ?? [];
     for (const f of collectionFlows) {
       if (flowKeys.has(flowKey(f))) continue;
@@ -1146,6 +1248,25 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
           }
           return true;
         }
+        if (
+          (ctx.language === 'javascript' || ctx.language === 'typescript') &&
+          f.sink_type === 'xss' &&
+          codeLines &&
+          typeof ctx.code === 'string' &&
+          f.path.length > 0
+        ) {
+          const collectionVar = f.path[f.path.length - 1].variable;
+          if (
+            collectionVar &&
+            jsMapCallbackHtmlEscapesCollection(
+              ctx.code,
+              codeLines[f.sink_line - 1] ?? '',
+              collectionVar,
+            )
+          ) {
+            return false;
+          }
+        }
         // #582: Python has no branch-aware def chain, so a literal in a sibling
         // arm can hide the one def whose sanitizer the walk below would find.
         // The flow's own source def is the whole answer when its right-hand side
@@ -1338,6 +1459,56 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       });
     }
 
+    // cognium-dev #1152 / #1247 — Java `new Cookie(…, value)` trust_boundary only
+    // when `value` is HTTP-sourced in the same method. Method parameters such as
+    // `InsecureCookieTp.set(..., String sid)` are not CWE-501 session-trust writes.
+    const javaCookieTrustSinkLines = new Set<number>();
+    for (const s of sinks) {
+      if (
+        s.type === 'trust_boundary' &&
+        (s.method === 'Cookie' || s.method === 'setValue')
+      ) {
+        javaCookieTrustSinkLines.add(s.line);
+      }
+    }
+    if (javaCookieTrustSinkLines.size > 0) {
+      finalFlows = finalFlows.filter(f => {
+        if (f.sink_type !== 'trust_boundary') return true;
+        if (!javaCookieTrustSinkLines.has(f.sink_line)) return true;
+        return typeof f.source_type === 'string' && f.source_type.startsWith('http_');
+      });
+    }
+
+    // cognium-dev #1507 — ProcessBuilder.command(argList): when the HTTP payload
+    // is tainted but pickScopedSource credits unrelated `os.name` env_input
+    // (closest preceding source), prefer the request decode/header source.
+    if (ctx.language === 'java' && typeof ctx.code === 'string' && finalFlows.length > 0) {
+      const codeLines = ctx.code.split('\n');
+      finalFlows = finalFlows.map((f) => {
+        if (f.sink_type !== 'command_injection' || f.source_type !== 'env_input') return f;
+        const srcText = codeLines[f.source_line - 1] ?? '';
+        if (!/System\s*\.\s*getProperty\s*\(\s*["']os\.name["']\s*\)/.test(srcText)) return f;
+        const sinkText = codeLines[f.sink_line - 1] ?? '';
+        if (!/\.\s*command\s*\(/.test(sinkText)) return f;
+        const httpSources = sources.filter(
+          (s) =>
+            (s.type === 'http_header' || s.type === 'http_path') &&
+            s.line < f.sink_line,
+        );
+        if (httpSources.length === 0) return f;
+        const best = httpSources.reduce((a, b) => (b.line > a.line ? b : a));
+        const path0 = f.path?.[0];
+        return {
+          ...f,
+          source_line: best.line,
+          source_type: best.type,
+          path: path0
+            ? [{ ...path0, line: best.line }, ...(f.path?.slice(1) ?? [])]
+            : f.path,
+        };
+      });
+    }
+
     // cognium-dev #49 — final dedup on (source_line, sink_line, sink_type).
     // The DFG propagator and the four supplementary detectors each emit
     // independently; merge-time dedup at the supplement seams is partial
@@ -1442,6 +1613,38 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       if (lineSinks.length === 0 || lineSources.length === 0) return true;
       return !lineSinks.every(k => lineSources.some(x => sinkNestedInSourceCall(x, k)));
     });
+
+    // cognium-devE2/E6 — spawn / spawnSync / execFile / execFileSync.
+    // Taint that reaches only the options object (`env: { ...process.env, X: v }`,
+    // `cwd`) is not command injection: drop the flow. With an argument array and
+    // no shell, tainted argv (or a program taken from the process environment)
+    // is argument injection at most: tag the flow so it reports at medium.
+    if ((ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string') {
+      const code = ctx.code;
+      const spawnSinks = sinks.filter(k => k.type === 'command_injection' && JS_SPAWN_METHODS.has(k.method ?? ''));
+      if (spawnSinks.length > 0) {
+        finalFlows = finalFlows.filter(f => {
+          if (f.sink_type !== 'command_injection') return true;
+          const sink = spawnSinks.find(k => k.line === f.sink_line);
+          if (!sink) return true;
+          const carriers = new Set<string>();
+          for (const step of f.path) {
+            if (step.variable && !step.variable.startsWith('<')) carriers.add(step.variable);
+          }
+          for (const src of sources) {
+            if (src.line !== f.source_line || src.type !== f.source_type) continue;
+            if (src.variable) carriers.add(src.variable);
+            else if (src.location) carriers.add(stripInMethodSuffix(src.location));
+          }
+          const shape = classifyJsSpawnTaint(code, sink.line, sink.method!, [...carriers], f.source_type === 'env_input');
+          if (shape === 'options-only') return false;
+          if (shape === 'argv-no-shell' && !f.tags?.includes(ARGV_NO_SHELL_TAG)) {
+            f.tags = [...(f.tags ?? []), ARGV_NO_SHELL_TAG];
+          }
+          return true;
+        });
+      }
+    }
 
     return { flows: finalFlows };
   }
@@ -1555,7 +1758,7 @@ function isMongoValueBoundFilter(sinkCode: string, sinkMethod: string, sourceVar
  * by the sink call. False-negatives are preferred over false-positives in
  * the FP corpus regression context the issue is about.
  */
-function isInJavaSanitizedMethod(
+export function isInJavaSanitizedMethod(
   code: string,
   types: CircleIR['types'] | undefined,
   sinkLine: number,
@@ -1589,15 +1792,55 @@ function isInJavaSanitizedMethod(
     return true;
   }
   if (sinkType === 'xxe') {
-    // DocumentBuilderFactory / SAXParserFactory / XMLInputFactory hardening.
-    // Any one of these features suffices per the OWASP XXE cheatsheet.
-    const setFeatureRe =
-      /\.setFeature\s*\(\s*"(?:[^"]*disallow-doctype-decl|[^"]*external-general-entities|[^"]*external-parameter-entities|[^"]*load-external-dtd)"/;
-    if (setFeatureRe.test(body)) return true;
-    // setProperty variant for XMLInputFactory: `XMLInputFactory.SUPPORT_DTD`.
-    if (/\.setProperty\s*\([^,]*SUPPORT_DTD[^,]*,\s*false\s*\)/.test(body)) return true;
-    return false;
+    return isHardenedXmlFactory(body);
   }
+  return false;
+}
+
+/**
+ * cognium-dev#1291 / #1293 follow-up — does this Java method body harden an XML
+ * factory against XXE? One table shared by every factory kind (DocumentBuilder,
+ * SAXParser, XMLInputFactory, TransformerFactory, SchemaFactory, XMLReader).
+ *
+ * Hardened when ANY of these appears in the body:
+ *   1. setFeature("…disallow-doctype-decl | external-general-entities |
+ *      external-parameter-entities | load-external-dtd", …) — a string literal.
+ *   2. setProperty(…SUPPORT_DTD…, false) — XMLInputFactory.
+ *   3. set{Attribute,Property}(…ACCESS_EXTERNAL_{DTD,STYLESHEET,SCHEMA}…, "")
+ *      or the literal "http://javax.xml.XMLConstants/property/accessExternal…"
+ *      URI, with the value argument checked to be the EMPTY STRING. Covers both
+ *      the direct `tf.setAttribute(NAME, "")` form and a wrapper call such as
+ *      angus-mail's `setAttribute(tf, NAME, "")`.
+ *
+ * FEATURE_SECURE_PROCESSING is deliberately NOT accepted: on its own it does not
+ * stop external entity or DTD resolution (JAXP). A non-empty access value such
+ * as "all" or "file" is NOT hardening and must not match (#1293 regression: it
+ * cleared `ACCESS_EXTERNAL_DTD="all"` because it never checked the value).
+ *
+ * Limits (unchanged from the prior recognizer): matching is textual and
+ * method-scoped — it does not verify the hardened factory is the one used at the
+ * sink, and an occurrence inside a comment or a log string is not excluded (the
+ * accessExternal* URI itself contains "//", so cheap comment-stripping would
+ * corrupt it).
+ */
+function isHardenedXmlFactory(body: string): boolean {
+  // (1) Feature flags that disable DTD / external-entity processing.
+  const setFeatureRe =
+    /\.setFeature\s*\(\s*"(?:[^"]*disallow-doctype-decl|[^"]*external-general-entities|[^"]*external-parameter-entities|[^"]*load-external-dtd)"/;
+  if (setFeatureRe.test(body)) return true;
+  // (2) XMLInputFactory SUPPORT_DTD = false.
+  if (/\.setProperty\s*\([^,]*SUPPORT_DTD[^,]*,\s*false\s*\)/.test(body)) return true;
+  // (3) External-access lockdown set to the empty string. The name (XMLConstants
+  // constant or literal property URI) is matched only when the value argument is
+  // the empty string, so a non-empty value like "all"/"file" is not credited.
+  // A permissive value on ANY external-access attribute (e.g. ACCESS_EXTERNAL_DTD
+  // = "all" alongside ACCESS_EXTERNAL_STYLESHEET = "") vetoes the credit — the
+  // open vector is still exploitable, so the method is not treated as hardened.
+  const accessName =
+    '(?:ACCESS_EXTERNAL_(?:DTD|STYLESHEET|SCHEMA)\\b|"https?:\\/\\/javax\\.xml\\.XMLConstants\\/property\\/accessExternal(?:DTD|Stylesheet|Schema)")';
+  const emptyExternalAccessRe = new RegExp(`${accessName}\\s*,\\s*""`);
+  const permissiveExternalAccessRe = new RegExp(`${accessName}\\s*,\\s*"[^"]+"`);
+  if (emptyExternalAccessRe.test(body) && !permissiveExternalAccessRe.test(body)) return true;
   return false;
 }
 
@@ -1997,6 +2240,7 @@ function detectCollectionFlows(
   code?: string,
   types?: CircleIR['types'],
   graph?: PassContext['graph'],
+  language?: string,
 ): CircleIR['taint']['flows'] {
   const taintedVars = constProp.tainted;
   const unreachableLines = constProp.unreachableLines;
@@ -2011,12 +2255,25 @@ function detectCollectionFlows(
   }
 
   const javaDerivedVars =
-    typeof code === 'string'
+    language === 'java' && typeof code === 'string'
       ? buildJavaTaintedVars(
           code,
           new Set(sources.map(s => s.variable).filter((v): v is string => Boolean(v))),
         )
       : undefined;
+  // Stamp qualified sources (#1198 heap-field reads) — seeds are not
+  // present in the derived-only map returned by `buildJavaTaintedVars`.
+  if (javaDerivedVars) {
+    for (const s of sources) {
+      if (
+        s.variable?.includes('.') &&
+        typeof s.location === 'string' &&
+        s.location.includes('heap field read')
+      ) {
+        javaDerivedVars.set(s.variable, s.line);
+      }
+    }
+  }
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
@@ -2030,9 +2287,27 @@ function detectCollectionFlows(
           continue;
         }
         if (arg.variable) {
-          const varName = arg.variable;
+          const expr = arg.expression ?? '';
+          let varName = arg.variable;
+          // cognium-dev#1198 — Tree-sitter sink args carry the innermost
+          // identifier (`value` in `next.value`); `buildJavaTaintedVars` keys
+          // the qualified field path instead.
+          if (
+            language === 'java' &&
+            expr.includes('.') &&
+            !expr.startsWith('this.') &&
+            (javaDerivedVars?.has(expr) ||
+              sources.some(
+                (s) =>
+                  s.variable === expr &&
+                  typeof s.location === 'string' &&
+                  s.location.includes('heap field read'),
+              ))
+          ) {
+            varName = expr;
+          }
           let scopedName = varName;
-          if (call.in_method) {
+          if (call.in_method && !varName.includes('.')) {
             const blockLine = graph
               ? defLineForUse(graph, varName, call.location.line)
               : call.location.line;
@@ -2048,7 +2323,6 @@ function detectCollectionFlows(
           // Bare `name` that is a field read (no local of that name in this
           // method) still counts as a field use — Inter4-style. A shadowing
           // local declaration in the method does not.
-          const expr = arg.expression ?? '';
           const explicitField = isFieldUseExpression(
             expr, varName, enclosingTypeNamesAt(types, call.location.line),
           );
@@ -2060,6 +2334,19 @@ function detectCollectionFlows(
           let argTainted = isTaintedInMethod(
             taintedVars, varName, scopedName, fieldNames, isFieldUse,
           );
+          if (
+            language === 'java' &&
+            !argTainted &&
+            javaDerivedVars?.has(varName) &&
+            sources.some(
+              (s) =>
+                s.variable === varName &&
+                typeof s.location === 'string' &&
+                s.location.includes('heap field read'),
+            )
+          ) {
+            argTainted = true;
+          }
           if (mapKeyRead && mapKeyRead.map === varName) {
             argTainted = isMapLiteralKeyTainted(
               constProp, varName, mapKeyRead.key, call.in_method,
@@ -2098,7 +2385,7 @@ function detectCollectionFlows(
               // demonstrably rewritten to a literal between source and sink.
               if (
                 typeof code === 'string' &&
-                isReassignedToLiteralBetween(code, varName, source.line, sink.line, unreachableLines)
+                isReassignedToLiteralBetween(code, varName, source.line, sink.line, unreachableLines, language)
               ) {
                 continue;
               }
@@ -2167,7 +2454,7 @@ function detectCollectionFlows(
                   }
                   if (
                     typeof code === 'string' &&
-                    isReassignedToLiteralBetween(code, collectionVar, source.line, sink.line, unreachableLines)
+                    isReassignedToLiteralBetween(code, collectionVar, source.line, sink.line, unreachableLines, language)
                   ) {
                     continue;
                   }
@@ -2347,6 +2634,20 @@ function detectParameterSinkFlows(
   const flows: CircleIR['taint']['flows'] = [];
 
   const paramSourcesByMethod = new Map<string, Map<string, CircleIR['taint']['sources'][0]>>();
+  // Python: methods of two classes often share a name (`get`, `post`), and the
+  // map above keeps the last one's parameters. Keyed here by the method's
+  // own range instead, so a sink is matched to its enclosing method's
+  // parameters.
+  const pyMethods = language === 'python' ? types.flatMap(t => t.methods) : [];
+  const methodAt = (line: number, name: string): MethodInfo | undefined => {
+    let best: MethodInfo | undefined;
+    for (const m of pyMethods) {
+      if (m.name !== name || line < m.start_line || line > m.end_line) continue;
+      if (!best || m.end_line - m.start_line < best.end_line - best.start_line) best = m;
+    }
+    return best;
+  };
+  const pyParamSources = new Map<MethodInfo, Map<string, CircleIR['taint']['sources'][0]>>();
   for (const source of sources) {
     if (source.type === 'interprocedural_param') {
       const match = source.location.match(/(\S+)\s+(\S+)\s+in\s+(\S+)/);
@@ -2356,11 +2657,28 @@ function detectParameterSinkFlows(
         let methodParams = paramSourcesByMethod.get(methodName);
         if (!methodParams) { methodParams = new Map(); paramSourcesByMethod.set(methodName, methodParams); }
         methodParams.set(paramName, source);
+        const own = methodAt(source.line, methodName);
+        if (own) {
+          let ownParams = pyParamSources.get(own);
+          if (!ownParams) { ownParams = new Map(); pyParamSources.set(own, ownParams); }
+          ownParams.set(paramName, source);
+        }
       }
     }
   }
 
   if (paramSourcesByMethod.size === 0) return flows;
+
+  // A Python framework source that names the same parameter (FastAPI,
+  // webargs, flask-apispec) is the real request input: cite it.
+  const webParamSources = new Map<string, CircleIR['taint']['sources'][0]>();
+  if (language === 'python') {
+    for (const source of sources) {
+      if (isPythonWebParamSource(source) && source.in_method) {
+        webParamSources.set(`${source.in_method}:${source.variable}`, source);
+      }
+    }
+  }
 
   const callsByLine = new Map<number, typeof calls>();
   for (const call of calls) {
@@ -2374,9 +2692,14 @@ function detectParameterSinkFlows(
     const callsAtSink = callsByLine.get(sink.line) ?? [];
 
     for (const call of callsAtSink) {
-      const methodName = call.in_method;
+      // Rust call extraction leaves `in_method` unset. Only the #818 channel
+      // entries (`pub fn grpc` / `pub fn serverless`) need a name here; every
+      // other rust call stays on the previous path.
+      const methodName = call.in_method
+        ?? (language === 'rust' ? rustChannelEntryNameAt(types, sink.line) : null);
       if (!methodName) continue;
-      const methodParamSources = paramSourcesByMethod.get(methodName);
+      const enclosing = language === 'python' ? methodAt(sink.line, methodName) : undefined;
+      const methodParamSources = enclosing ? pyParamSources.get(enclosing) : paramSourcesByMethod.get(methodName);
       if (!methodParamSources) continue;
 
       for (const arg of call.arguments) {
@@ -2390,7 +2713,7 @@ function detectParameterSinkFlows(
             ? compoundArgParamNames(arg.expression, methodParamSources.keys())
             : []);
         for (const varName of varNames) {
-          const paramSource = methodParamSources.get(varName);
+          const paramSource = webParamSources.get(`${methodName}:${varName}`) ?? methodParamSources.get(varName);
           if (paramSource) {
             if (
               language === 'csharp' &&
@@ -2420,7 +2743,7 @@ function detectParameterSinkFlows(
             if (!exists) {
               if (
                 typeof code === 'string' &&
-                isReassignedToLiteralBetween(code, varName, paramSource.line, sink.line, unreachableLines)
+                isReassignedToLiteralBetween(code, varName, paramSource.line, sink.line, unreachableLines, language)
               ) {
                 continue;
               }
@@ -2442,8 +2765,6 @@ function detectParameterSinkFlows(
     }
   }
 
-  // types parameter is accepted for API compatibility; not used in current implementation
-  void types;
   return flows;
 }
 
@@ -2634,6 +2955,120 @@ function csharpMethodScopedAliases(
     }
   }
   return out;
+}
+
+/**
+ * cognium-dev#1320 — Java locals copied from a tainted field of their own class
+ * (`String data = dataBad;`, `data = this.dataBad;`), one per method.
+ *
+ * `buildJavaTaintedVars` keys aliases by name across the file, so the copy in
+ * a sink method either lost to a same-named local in the writing method or
+ * took that method's source line. Each copy here starts at its own line in
+ * its own method. `tainted` is const-prop's set: a bare field name is in it
+ * when some method of the file writes taint to that field.
+ */
+function javaFieldCarriedLocals(
+  code: string,
+  types: CircleIR['types'],
+  tainted: ReadonlySet<string>,
+): Array<{ variable: string; field: string; line: number; method: string }> {
+  const out: Array<{ variable: string; field: string; line: number; method: string }> = [];
+  const lines = splitLinesCached(code);
+  const copyRe = /^\s*(?:final\s+)?(?:[A-Za-z_][\w.]*(?:\s*<[^>]*>)?(?:\s*\[\s*\])*\s+)?([A-Za-z_]\w*)\s*=\s*(this\s*\.\s*)?([A-Za-z_]\w*)\s*;/;
+  for (const t of types) {
+    const fields = new Set((t.fields ?? []).map(f => f.name).filter(n => tainted.has(n)));
+    if (fields.size === 0) continue;
+    for (const m of t.methods) {
+      for (const i of javaOwnMethodLines(types, m, lines.length)) {
+        const c = copyRe.exec(lines[i - 1] ?? '');
+        if (!c || c[1] === c[3] || !fields.has(c[3]) || fields.has(c[1])) continue;
+        // A bare `x` that is a parameter or local of this method is not the field.
+        if (!c[2] && javaMethodShadowsField(code, m, c[3], i)) continue;
+        out.push({ variable: c[1], field: c[3], line: i, method: m.name });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Lines of `m` that are not inside another method declared within it (a
+ * method of a nested, local or anonymous class listed in `types`).
+ */
+function javaOwnMethodLines(
+  types: CircleIR['types'],
+  m: CircleIR['types'][number]['methods'][number],
+  lineCount: number,
+): number[] {
+  const nested: Array<[number, number]> = [];
+  for (const t of types) {
+    for (const o of t.methods) {
+      if (o === m) continue;
+      if (o.start_line >= m.start_line && o.end_line <= m.end_line
+        && (o.start_line > m.start_line || o.end_line < m.end_line)) {
+        nested.push([o.start_line, o.end_line]);
+      }
+    }
+  }
+  const out: number[] = [];
+  for (let i = m.start_line; i <= m.end_line && i <= lineCount; i++) {
+    if (!nested.some(([s, e]) => i >= s && i <= e)) out.push(i);
+  }
+  return out;
+}
+
+/** True when `name` is a parameter or a local declared in method `m`. */
+function javaMethodShadowsField(
+  code: string,
+  m: CircleIR['types'][number]['methods'][number],
+  name: string,
+  atLine: number,
+): boolean {
+  if (m.parameters.some(p => p.name === name)) return true;
+  return methodHasLocalDecl(code, m.name, name, atLine);
+}
+
+/**
+ * cognium-dev#1320 — the source whose value a method of the file writes to
+ * class field `field` (`field = …;` or `this.field = …;`): a source on the
+ * write line, or a source in the writing method whose variable the
+ * right-hand side reads. `undefined` when no such write is found.
+ */
+function javaFieldWriterSource<S extends { line: number; variable?: string }>(
+  code: string,
+  types: CircleIR['types'],
+  field: string,
+  sources: readonly S[],
+  tainted: ReadonlySet<string>,
+): S | undefined {
+  const lines = splitLinesCached(code);
+  const esc = field.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const writeRe = new RegExp('^\\s*(this\\s*\\.\\s*)?' + esc + '\\s*=(?!=)\\s*(.+?);?\\s*$');
+  let best: S | undefined;
+  for (const t of types) {
+    if (!(t.fields ?? []).some(f => f.name === field)) continue;
+    for (const m of t.methods) {
+      for (const i of javaOwnMethodLines(types, m, lines.length)) {
+        const w = writeRe.exec(lines[i - 1] ?? '');
+        if (!w) continue;
+        if (!w[1] && javaMethodShadowsField(code, m, field, i)) continue;
+        const rhs = w[2];
+        const reads = (v: string): boolean =>
+          new RegExp('\\b' + v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b').test(rhs);
+        const before = sources.filter(s => s.line >= m.start_line && s.line < i);
+        const latest = (xs: S[]): S | undefined =>
+          xs.reduce<S | undefined>((a, s) => (!a || s.line > a.line ? s : a), undefined);
+        // A source on the write line; else one whose variable the right-hand
+        // side reads; else, when it reads a local const-prop holds tainted in
+        // this method (`t = name.trim(); field = t;`), this method's source.
+        const hit = sources.find(s => s.line === i)
+          ?? latest(before.filter(s => s.variable !== undefined && reads(s.variable)))
+          ?? ((rhs.match(/[A-Za-z_]\w*/g) ?? []).some(v => tainted.has(`${m.name}:${v}`)) ? latest(before) : undefined);
+        if (hit && (!best || hit.line < best.line)) best = hit;
+      }
+    }
+  }
+  return best;
 }
 
 let _reassignSplitCode: string | undefined;
@@ -2864,6 +3299,7 @@ function isReassignedToLiteralBetween(
   srcLine: number,
   sinkLine: number,
   unreachableLines?: ReadonlySet<number>,
+  language?: string,
 ): boolean {
   if (!variable || sinkLine - srcLine < 2) return false;
   // Bare identifiers only — attribute paths like `obj.attr` are not
@@ -2913,8 +3349,12 @@ function isReassignedToLiteralBetween(
   for (let i = lo; i < hi; i++) {
     const line = lines[i];
     if (!line) continue;
-    if (reGuarded.test(line)) return true;
-    if (!lineHasNakedLiteralReassign(line)) continue;
+    const guarded = reGuarded.test(line);
+    if (!guarded && !lineHasNakedLiteralReassign(line)) continue;
+    // `if not v: v = "/home"` only replaces an empty value; the tainted one
+    // passes the `if` unchanged (Python, Go).
+    if (defaultValueBranchKeepsTaint(lines, i, variable, srcLine, sinkLine, language)) continue;
+    if (guarded) return true;
     // A literal assigned in one case of a switch only overwrites the value
     // when no case gives the variable anything else. `case 'A': bar = param;`
     // next to `default: bar = "safe";` leaves `bar` tainted on the 'A' path.
@@ -2923,49 +3363,6 @@ function isReassignedToLiteralBetween(
     return true;
   }
   return false;
-}
-
-/** The `{` that encloses position `(line, col)`, with the statement that opens it. */
-function enclosingBrace(
-  lines: string[],
-  line: number,
-  col: number,
-): { line: number; col: number; header: string; headerLine: number } | null {
-  let depth = 0;
-  for (let i = line; i >= 0; i--) {
-    const text = lines[i];
-    for (let c = i === line ? Math.min(col, text.length) - 1 : text.length - 1; c >= 0; c--) {
-      if (text[c] === '}') depth++;
-      else if (text[c] === '{') {
-        if (depth === 0) {
-          // K&R: the statement precedes the brace on this line. Allman: the
-          // brace stands alone and the statement is the line above it.
-          let header = text.slice(0, c).trim();
-          let headerLine = i;
-          for (let h = i - 1; header === '' && h >= 0; h--) {
-            header = lines[h].trim();
-            headerLine = h;
-          }
-          return { line: i, col: c, header, headerLine };
-        }
-        depth--;
-      }
-    }
-  }
-  return null;
-}
-
-/** The `}` matching the `{` at `(line, col)`. */
-function matchingClose(lines: string[], line: number, col: number): { line: number; col: number } | null {
-  let depth = 0;
-  for (let i = line; i < lines.length; i++) {
-    const text = lines[i];
-    for (let c = i === line ? col : 0; c < text.length; c++) {
-      if (text[c] === '{') depth++;
-      else if (text[c] === '}' && --depth === 0) return { line: i, col: c };
-    }
-  }
-  return null;
 }
 
 /**
@@ -3389,6 +3786,62 @@ function matchingCloseParen(lineText: string, openParenIndex: number): number {
 }
 
 /**
+ * cognium-dev#1223 — `req.query.url` contains the token `query`, which must not
+ * pair with a tainted local named `query` in another function. True when every
+ * occurrence of `ident` in `expr` is only as `(req|request|ctx).ident`.
+ */
+function jsBareIdentOnlyAsRequestProxy(expr: string, ident: string): boolean {
+  const escaped = ident.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`\\b${escaped}\\b`, 'gu');
+  let hits = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(expr)) !== null) {
+    hits++;
+    const before = expr.slice(0, m.index);
+    if (!/(?:\breq|\brequest|\bctx)\.\s*$/.test(before)) return false;
+  }
+  return hits > 0;
+}
+
+/**
+ * cognium-dev#1223 — when `types[].methods` is empty (common for
+ * `module.exports.foo = function` handlers), derive function line ranges from
+ * the source so the #472-style same-function gate still applies.
+ */
+function buildJsTsFunctionRangesFromSource(code: string): Array<[number, number]> {
+  const lines = code.split('\n');
+  const ranges: Array<[number, number]> = [];
+  const startPatterns = [
+    /\bfunction\b/,
+    /(?:^|\s)(?:module\.)?exports\.\w+\s*=\s*(?:async\s+)?function\b/,
+    /(?:^|\s)(?:module\.)?exports\.\w+\s*=\s*(?:async\s+)?\([^)]*\)\s*=>/,
+    /(?:^|\s)(?:const|let|var)\s+\w+\s*=\s*(?:async\s+)?function\b/,
+    /(?:^|\s)(?:const|let|var)\s+\w+\s*=\s*(?:async\s+)?\([^)]*\)\s*=>/,
+  ];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.trimStart().startsWith('//')) continue;
+    if (!startPatterns.some((re) => re.test(line))) continue;
+    const startLine = i + 1;
+    let depth = 0;
+    let started = false;
+    for (let j = i; j < lines.length; j++) {
+      for (const ch of lines[j]!) {
+        if (ch === '{') {
+          depth++;
+          started = true;
+        } else if (ch === '}') depth--;
+      }
+      if (started && depth === 0) {
+        ranges.push([startLine, j + 1]);
+        break;
+      }
+    }
+  }
+  return ranges;
+}
+
+/**
  * cognium-dev#1156 — `io_input` at `*.parse(...)` has no `method` tag; `location` is
  * like `parser.parse() in m`. When `path_traversal` (`readFileSync`, …) appears only
  * inside that `.parse(` argument list on the same line, inline colocation must not
@@ -3426,6 +3879,29 @@ function sinkNestedInJsTsParseArgs(lineText: string, sinkMethod: string | undefi
   return false;
 }
 
+/**
+ * For a source and a `redos` sink on the same line: the source's expression
+ * (`req.query.p` from `req.query.p in handler`) is inside a call argument at
+ * one of the sink's pattern positions. Sources tagged with an LHS variable
+ * (`re = RegExp(...)`) carry no expression and do not qualify.
+ */
+function redosColocatedInPatternArg(
+  source: CircleIR['taint']['sources'][number],
+  sink: CircleIR['taint']['sinks'][number],
+  calls: CircleIR['calls'],
+): boolean {
+  if (source.variable) return false;
+  const loc = source.location ?? '';
+  const at = loc.indexOf(' in ');
+  const expr = (at >= 0 ? loc.slice(0, at) : loc).trim();
+  if (expr.length < 3) return false;
+  const positions = sink.argPositions && sink.argPositions.length > 0 ? sink.argPositions : [0];
+  return calls.some(c =>
+    c.location.line === sink.line &&
+    c.method_name === sink.method &&
+    c.arguments.some(a => positions.includes(a.position) && (a.expression ?? '').includes(expr)));
+}
+
 function detectExpressionScanFlows(
   calls: CircleIR['calls'],
   sources: CircleIR['taint']['sources'],
@@ -3458,6 +3934,8 @@ function detectExpressionScanFlows(
 
   const goFnRanges = methodRanges(['go']);
   const goFnStart = (line: number): number => enclosingStart(goFnRanges, line);
+  const pyFnRanges = methodRanges(['python']);
+  const pyFnStart = (line: number): number => enclosingStart(pyFnRanges, line);
 
   // cognium-dev#530 — the same gate for C#, used by the builder seeding below.
   // Available only since #539 made C# method ranges actually populate; before
@@ -3466,7 +3944,14 @@ function detectExpressionScanFlows(
   const csFnRanges = methodRanges(['csharp']);
   const csFnStart = (line: number): number => enclosingStart(csFnRanges, line);
 
-  const jsFnRanges = methodRanges(['javascript', 'typescript']);
+  let jsFnRanges = methodRanges(['javascript', 'typescript']);
+  if (
+    jsFnRanges.length === 0 &&
+    typeof code === 'string' &&
+    (language === 'javascript' || language === 'typescript')
+  ) {
+    jsFnRanges = buildJsTsFunctionRangesFromSource(code);
+  }
   const jsFnStart = (line: number): number => enclosingStart(jsFnRanges, line);
   // cognium-dev#548 — names declared as class fields. A field is the one kind
   // of variable whose value legitimately crosses from one method to another, so
@@ -3491,6 +3976,8 @@ function detectExpressionScanFlows(
   const sourcesWithVar = sources.filter((s): s is typeof s & { variable: string } =>
     typeof s.variable === 'string' && s.variable.length > 0
   );
+  // The real sources, before the Python alias expansion below adds to the list.
+  const realSourcesWithVar = sourcesWithVar.slice();
 
   // Per-alias sanitizer coverage (cognium-dev #65 pt2).
   //
@@ -3509,6 +3996,20 @@ function detectExpressionScanFlows(
   // unaffected, because the sanitizer call alone does not actually
   // sanitize the original `host` variable.
   const aliasSanitizedFor = new Map<string, Set<string>>();
+  // The same, for the Python per-function aliases below, keyed
+  // `<function start line>:<alias>` because those aliases are local to one
+  // function. `handlerAliasScopes` lists each function that derived an alias.
+  const handlerAliasSanitizedFor = new Map<string, Set<string>>();
+  const handlerAliasScopes = new Map<string, Array<{ start: number; end: number }>>();
+  /** `<start>:<alias>` of the innermost function holding `line` that derived `variable`, if any. */
+  const handlerAliasKeyAt = (line: number, variable: string): string | undefined => {
+    let best: { start: number; end: number } | undefined;
+    for (const s of handlerAliasScopes.get(variable) ?? []) {
+      if (line < s.start || line > s.end) continue;
+      if (!best || s.end - s.start < best.end - best.start) best = s;
+    }
+    return best ? `${best.start}:${variable}` : undefined;
+  };
 
   // Python alias expansion (#20): seed the scan with not only direct source
   // variables (e.g. `uid` from `uid = request.form.get(...)`) but also any
@@ -3664,6 +4165,104 @@ function detectExpressionScanFlows(
             }
           }
         }
+      }
+    }
+  }
+
+  // Python, per function: the file-wide map above is keyed by name, so when
+  // two handlers reuse a local (`data = request.get_json()` in each) an alias
+  // in one is anchored to the other's source. Aliases are derived again here
+  // from each function's own body, seeded with the sources inside it — its
+  // request-bound parameters (FastAPI / webargs / flask-apispec,
+  // `python-web-params.ts`) and its assignment sources. Each alias is tagged
+  // with its function, so it reaches sinks in that function only.
+  //
+  // Functions are told apart by their start line, not their name: two
+  // class-based views each have a `get`, and one's aliases and sanitisers say
+  // nothing about the other's. Inside a function that derived an alias here,
+  // that function's own sanitiser verdict for the alias decides, not the
+  // file-wide one (which reads only the alias's last assignment in the file).
+  if (language === 'python' && typeof code === 'string' && types) {
+    const seedSources = realSourcesWithVar.filter(s => s.type !== 'interprocedural_param');
+    if (seedSources.length > 0) {
+      const codeLines = code.split('\n');
+      const allMethods = types.flatMap(t => t.methods);
+      /** The innermost function holding `line`, named `name` when given. */
+      const methodAt = (line: number, name?: string): MethodInfo | undefined => {
+        let m: MethodInfo | undefined;
+        for (const mm of allMethods) {
+          if (line < mm.start_line || line > mm.end_line) continue;
+          if (name && mm.name !== name) continue;
+          if (!m || mm.end_line - mm.start_line < m.end_line - m.start_line) m = mm;
+        }
+        return m;
+      };
+      const have = new Set<string>();
+      for (const s of sourcesWithVar) {
+        const owner = s.in_method ? methodAt(s.line, s.in_method) : undefined;
+        if (owner) have.add(`${owner.start_line}:${s.variable}`);
+      }
+      const byMethod = new Map<MethodInfo, Array<typeof sourcesWithVar[0]>>();
+      for (const s of seedSources) {
+        const m = methodAt(s.line, s.in_method);
+        if (!m) continue;
+        byMethod.set(m, [...(byMethod.get(m) ?? []), s]);
+      }
+      for (const [m, seeds] of byMethod) {
+        // The function's own lines; derivation lines are shifted back to
+        // file-relative numbers.
+        const offset = m.start_line - 1;
+        const body = codeLines.slice(offset, m.end_line).join('\n');
+        const seedMap = new Map(seeds.map(s => [s.variable, s.line] as const));
+        const seedByVar = new Map(seeds.map(s => [s.variable, s] as const));
+        const local = new Map<string, number>();
+        const shifted = new Map([...seedMap].map(([v, line]) => [v, line - offset] as const));
+        for (const [v, line] of buildPythonTaintedVars(body, shifted)) local.set(v, line + offset);
+        const covered = new Map<string, Set<string>>();
+        const copies: Array<{ lhs: string; upstream: string }> = [];
+        // Coverage is read for the seeds too (`leaf_r = basename(request…)`
+        // is a source and sanitised), so a copy of one inherits it.
+        for (const [varName, originLine] of new Map([...seedMap, ...local])) {
+          if (!seedMap.has(varName)) {
+            const key = `${m.start_line}:${varName}`;
+            const scopes = handlerAliasScopes.get(varName);
+            if (scopes) scopes.push({ start: m.start_line, end: m.end_line });
+            else handlerAliasScopes.set(varName, [{ start: m.start_line, end: m.end_line }]);
+            if (!have.has(key)) {
+              const anchor = resolvePythonDerivedAnchor(varName, local, seedByVar, codeLines, new Set()) ?? seeds[0];
+              sourcesWithVar.push({ ...anchor, variable: varName, in_method: m.name });
+              have.add(key);
+            }
+          }
+          const lineText = codeLines[originLine - 1] ?? '';
+          // `leaf = leaf_r`: a pure copy inherits the upstream alias's coverage (#120).
+          const copy = lineText.match(/^\s*([\p{L}\p{N}_]+)\s*=\s*([\p{L}\p{N}_]+)\s*$/u);
+          if (copy && copy[1] === varName) copies.push({ lhs: varName, upstream: copy[2] });
+          // Sanitizer on the alias's own assignment (`cmd = "ping " + shlex.quote(host)`),
+          // as for the file-wide aliases above (#65 pt2), scoped to this handler.
+          if (!sanitizers) continue;
+          const rhs = lineText.slice(lineText.indexOf('=') + 1);
+          for (const san of sanitizers) {
+            if (san.line !== originLine || !san.method.endsWith('()')) continue;
+            // `shlex.quote()` → `quote`
+            const sanName = san.method.slice(0, -2).split('.').pop() ?? '';
+            if (!sanName || !rhs.includes(`${sanName}(`)) continue;
+            let set = covered.get(varName);
+            if (!set) { set = new Set<string>(); covered.set(varName, set); }
+            for (const t of san.sanitizes) set.add(t);
+          }
+        }
+        for (let changed = true, guard = 0; changed && guard < copies.length + 2; guard++) {
+          changed = false;
+          for (const { lhs, upstream } of copies) {
+            const up = covered.get(upstream);
+            if (!up || up.size === 0) continue;
+            let down = covered.get(lhs);
+            if (!down) { down = new Set<string>(); covered.set(lhs, down); }
+            for (const t of up) if (!down.has(t)) { down.add(t); changed = true; }
+          }
+        }
+        for (const [varName, set] of covered) handlerAliasSanitizedFor.set(`${m.start_line}:${varName}`, set);
       }
     }
   }
@@ -3974,6 +4573,21 @@ function detectExpressionScanFlows(
       sourcesWithVar.push(aliasEntry);
     }
   } else if ((language === 'java' || language === 'csharp') && typeof code === 'string' && sourcesWithVar.length > 0) {
+    if (language === 'java') {
+      for (const alias of javaFieldCarriedLocals(code, types ?? [], tainted)) {
+        if (sourcesWithVar.some(s => s.variable === alias.variable && s.in_method === alias.method)) continue;
+        // Credit only the source written to the field; no write found, no flow.
+        const from = javaFieldWriterSource(code, types ?? [], alias.field, sourcesWithVar, tainted);
+        if (!from) continue;
+        sourcesWithVar.push({
+          ...from,
+          variable: alias.variable,
+          line: alias.line,
+          in_method: alias.method,
+          literal_kill_line: alias.line,
+        });
+      }
+    }
     const seedVars = new Set(sourcesWithVar.map(s => s.variable));
     const derived = buildJavaTaintedVars(code, seedVars);
     if (derived.size > 0) {
@@ -4549,6 +5163,34 @@ function detectExpressionScanFlows(
             if (srcFn !== -1 && sinkFn !== -1 && srcFn !== sinkFn) continue;
           }
 
+          // Python, the same: two functions' locals of one name are different
+          // variables. A module-level source and a `self.` / `cls.` attribute
+          // still reach every function by name.
+          if (pyFnRanges.length > 0 && !/^(?:self|cls)\./.test(source.variable)) {
+            const srcFn = pyFnStart(source.line);
+            const sinkFn = pyFnStart(sink.line);
+            if (srcFn !== -1 && sinkFn !== -1 && srcFn !== sinkFn) continue;
+          }
+
+          // cognium-dev#1223 — cross-function name collision on request proxies:
+          // `req.query` must not match a local `query` in another handler.
+          if (
+            jsFnRanges.length > 0 &&
+            source.variable &&
+            !complex
+          ) {
+            const srcFn = jsFnStart(source.line);
+            const sinkFn = jsFnStart(sink.line);
+            if (
+              srcFn !== -1 &&
+              sinkFn !== -1 &&
+              srcFn !== sinkFn &&
+              jsBareIdentOnlyAsRequestProxy(expr, source.variable)
+            ) {
+              continue;
+            }
+          }
+
           // cognium-dev#752: GraphQL resolver args are seeded by name only; scope
           // them to the resolver (or factory) they came from so a same-named
           // local in another recorded function does not inherit the seed.
@@ -4614,7 +5256,12 @@ function detectExpressionScanFlows(
           // was created by an assignment that wraps the tainted operand
           // in a sanitizer covering this sink type (e.g.
           // `cmd = "ping " + shlex.quote(host)` → command_injection).
-          if (aliasSanitizedFor.get(source.variable)?.has(sink.type)) {
+          // Python: inside a function that derived this alias itself, its own
+          // verdict decides (see the per-function alias block).
+          const handlerKey = handlerAliasScopes.size > 0 ? handlerAliasKeyAt(sink.line, source.variable) : undefined;
+          if (handlerKey !== undefined) {
+            if (handlerAliasSanitizedFor.get(handlerKey)?.has(sink.type)) break;
+          } else if (aliasSanitizedFor.get(source.variable)?.has(sink.type)) {
             break;
           }
 
@@ -4634,6 +5281,7 @@ function detectExpressionScanFlows(
               source.literal_kill_line ?? source.line,
               sink.line,
               unreachableLines,
+              language,
             )
           ) {
             break;
@@ -4759,6 +5407,10 @@ function detectExpressionScanFlows(
       // Drop flows tagged constant / SPI (see sourceSemanticsAllowed
       // JSDoc for the per-sink policy).
       if (!sourceSemanticsAllowed(source, sink.type)) continue;
+      // A colocated request value reaches a `redos` sink only as the pattern
+      // argument: `new RegExp(req.query.p)`, not `req.query.p.match(/x/)` or
+      // Java `request.getParameter("x").matches("[a-z]+")`.
+      if (sink.type === 'redos' && !redosColocatedInPatternArg(source, sink, calls)) continue;
       // cognium-dev#1156 — sink nested only inside `.parse(` args (same line).
       const colocLineText = (sink as { code?: string }).code ?? '';
       if (
@@ -4831,6 +5483,16 @@ function detectExpressionScanFlows(
         source.location.includes(`${sink.method}(`)
       ) {
         continue;
+      }
+      // Python: the source call is chained on the sink call's own result
+      // (`db.session.execute(query).fetchall()` read as a database result).
+      // The sink runs first, so that result never reaches its arguments.
+      if (language === 'python' && sink.method) {
+        const sourceExpr = (source.location ?? '').replace(/ in [^ ]+$/, '');
+        const sm = sink.method.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`(?:^|[.\\s])${sm}\\s*\\(.*\\)\\s*\\.\\s*[\\p{L}_][\\p{L}\\p{N}_]*\\s*\\(\\s*\\)$`, 'u').test(sourceExpr)) {
+          continue;
+        }
       }
       // cognium-dev #914 — OWASP `Runtime.exec(args, env, new File(System.getProperty(...)))`:
       // the working-directory argument is not shell command input; inline colocation
@@ -4925,6 +5587,14 @@ function pickScopedSource(
     }
     return null;
   };
+
+  // cognium-dev#1198 — stamped heap-field sources (`next.value`) must win over
+  // RHS-derived anchor resolution (#515), which would otherwise credit `name`.
+  if (language === 'java' && taintedVar?.includes('.')) {
+    const byQualified = sources.filter((s) => s.variable === taintedVar);
+    const pickQualified = closestPreceding(byQualified);
+    if (pickQualified) return pickQualified;
+  }
 
   // cognium-dev#515 — derived locals must credit the RHS read, not an earlier
   // decoy source in the same method (alias entries can still carry a stale anchor).

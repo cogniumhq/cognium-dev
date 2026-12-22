@@ -718,6 +718,19 @@ export function fileConfiguresSnakeYamlSafely(source: string): boolean {
  * types from the package (`load` is what `safeLoad` was), and 5 keeps that.
  */
 export function resolveJsYamlMajor(js: { packageJson?: string; packageLock?: string } | undefined): { major: number; from: 'lockfile' | 'package.json' } | null {
+  return resolveNpmMajor(js, 'js-yaml');
+}
+
+/**
+ * The effective major version of the npm package `name`: the installed
+ * version from a `package-lock.json` / `npm-shrinkwrap.json` when present
+ * (the hoisted `node_modules/<name>` entry, lockfile v2/v3;
+ * `dependencies[name]` for v1), else the declared range in `package.json`
+ * when it names one major (`^19.0.0`, `~18.2.0`, `19.x`, `19.1.1`). Null
+ * when neither says (a range such as `>=18`, `*`, a git source, or no such
+ * dependency).
+ */
+export function resolveNpmMajor(js: { packageJson?: string; packageLock?: string } | undefined, name: string): { major: number; from: 'lockfile' | 'package.json' } | null {
   if (!js) return null;
   if (js.packageLock) {
     try {
@@ -725,13 +738,13 @@ export function resolveJsYamlMajor(js: { packageJson?: string; packageLock?: str
         packages?: Record<string, { version?: string }>;
         dependencies?: Record<string, { version?: string }>;
       };
-      const v = lock.packages?.['node_modules/js-yaml']?.version ?? lock.dependencies?.['js-yaml']?.version;
+      const v = lock.packages?.[`node_modules/${name}`]?.version ?? lock.dependencies?.[name]?.version;
       const m = v ? /^(\d+)\./.exec(v) : null;
       if (m) return { major: Number(m[1]), from: 'lockfile' };
     } catch { /* fall through to package.json */ }
   }
   if (js.packageJson) {
-    const dep = resolveDepFromPackageJson(js.packageJson, 'js-yaml');
+    const dep = resolveDepFromPackageJson(js.packageJson, name);
     const m = dep ? /^\s*[\^~=v]?\s*(\d+)(?:\.(?:\d+|x|\*))*\s*$/i.exec(dep.version) : null;
     if (m) return { major: Number(m[1]), from: 'package.json' };
   }
