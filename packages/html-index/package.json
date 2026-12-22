@@ -1,6 +1,6 @@
 {
   "name": "@cognium/html-index",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Static index of built HTML, from the cognium-dev checking engine. Elements with roles, accessible names, visible labels, inherited language and matching CSS declarations, the IDREF graph, parse errors, stylesheets, media, frames and shadow trees, plus a file index and a cross-page route index. Observations only; ARIA tables are inputs.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -52,13 +52,14 @@
   "type": "module",
   "publishConfig": {
     "access": "public",
+    "provenance": true,
     "registry": "https://registry.npmjs.org/"
   },
   "dependencies": {
-    "postcss": "^8.5.34"
+    "postcss": "^8.5.35"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
     "typescript": "^7.0.2",
     "vitest": "^5.0.1"

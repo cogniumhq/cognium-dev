@@ -193,9 +193,11 @@ import { MissingStreamPass } from './analysis/passes/missing-stream-pass.js';
 import { GodClassPass } from './analysis/passes/god-class-pass.js';
 import { NamingConventionPass, type NamingConventionOptions } from './analysis/passes/naming-convention-pass.js';
 import { SecurityHeadersPass, type SecurityHeadersOptions, checkInheritedCorsHeaders } from './analysis/passes/security-headers-pass.js';
-import { ScanSecretsPass, scanPlistSecrets } from './analysis/passes/scan-secrets-pass.js';
+import { ScanSecretsPass } from './analysis/passes/scan-secrets-pass.js';
 import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver-taint-format-pass.js';
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
+import { scanProjectResources, scanProjectLoginRateLimit } from './analysis/project-resources.js';
+import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
 import { WeakCryptoPass } from './analysis/passes/weak-crypto-pass.js';
@@ -722,6 +724,12 @@ export interface DependencyContext {
      */
     pnpmLock?: string;
     /**
+     * Raw `pnpm-workspace.yaml`. Read by SBOM collection only, to resolve
+     * `catalog:` / `catalog:<name>` specifiers in `packageJson` when no
+     * lockfile is supplied.
+     */
+    pnpmWorkspace?: string;
+    /**
      * Raw Yarn classic (v1) `yarn.lock`. Read by SBOM collection only, where
      * it supersedes `packageJson` (which still supplies the roots).
      */
@@ -1078,6 +1086,71 @@ function neutralizeOverlongLines(code: string): { code: string; dropped: number 
   return { code: out, dropped };
 }
 
+/** cognium-dev#1307 — surface omitted over-long / minified lines in `parse_status`. */
+function parseStatusWithOmittedOverlongLines(
+  status: ReturnType<typeof extractParseStatus>,
+  omittedLineCount: number,
+): ReturnType<typeof extractParseStatus> & { reason?: string } {
+  if (omittedLineCount <= 0) {
+    return status;
+  }
+  const omitted = `${omittedLineCount} line(s) exceeded ${MAX_ANALYZABLE_LINE_LENGTH} characters and were omitted before parse`;
+  return {
+    ...status,
+    state: 'partial',
+    reason: omitted,
+    has_errors: true,
+    success: false,
+  };
+}
+
+type ExtractedParseStatus = ReturnType<typeof extractParseStatus>;
+
+/** cognium-dev#1307 — script-block JS/TS errors surface on the markup file status. */
+function mergeMarkupFileParseStatus(
+  markupStatus: ExtractedParseStatus & { reason?: string },
+  scriptIssues: Array<{ lineOffset: number; status: ExtractedParseStatus }>,
+): ExtractedParseStatus & { reason?: string } {
+  if (scriptIssues.length === 0) {
+    return markupStatus;
+  }
+
+  const scriptReasons = scriptIssues.map(
+    ({ lineOffset }) => `syntax error in <script> block at line ${lineOffset}`,
+  );
+  let reason = markupStatus.reason;
+  for (const r of scriptReasons) {
+    reason = reason ? `${reason}; ${r}` : r;
+  }
+
+  const MAX_LOCATIONS = 50;
+  let error_count = markupStatus.error_count;
+  const error_locations = [...markupStatus.error_locations];
+  for (const { lineOffset, status } of scriptIssues) {
+    error_count += status.error_count;
+    for (const loc of status.error_locations) {
+      if (error_locations.length >= MAX_LOCATIONS) break;
+      const endLine = loc.end_line ?? loc.line;
+      error_locations.push({
+        line: lineOffset + loc.line - 1,
+        column: loc.column,
+        end_line: lineOffset + endLine - 1,
+        end_column: loc.end_column,
+      });
+    }
+  }
+  error_locations.sort((a, b) => a.line - b.line || a.column - b.column);
+
+  return {
+    state: 'partial',
+    success: false,
+    has_errors: true,
+    error_count,
+    error_locations: error_locations.slice(0, MAX_LOCATIONS),
+    reason,
+  };
+}
+
 /**
  * Thrown by `analyze()` when `AnalyzerOptions.fileTimeoutMs` is set and the
  * file's analysis passes it (cognium-dev#1007).
@@ -1226,6 +1299,14 @@ async function analyzeFile(
     return unsupportedLanguageIR(code, filePath, language);
   }
 
+  if (language === 'java') {
+    const { detectJavaUnsupportedSyntax } = await import('./core/java-unsupported-syntax.js');
+    const javaUnsupported = detectJavaUnsupportedSyntax(code);
+    if (javaUnsupported) {
+      return unsupportedSyntaxIR(code, filePath, language, javaUnsupported);
+    }
+  }
+
   const tParse = phaseStart();
   const tree = await parse(code, parseGrammar);
   phaseEnd('parse', tParse);
@@ -1243,7 +1324,8 @@ async function analyzeFile(
   // attach it to the IR so consumers can distinguish "no findings" from
   // "no findings because the parser dropped half the file".
   const tParseStatus = phaseStart();
-  const parseStatus = extractParseStatus(tree);
+  let parseStatus = extractParseStatus(tree);
+  parseStatus = parseStatusWithOmittedOverlongLines(parseStatus, neutralized.dropped);
   phaseEnd('extractParseStatus', tParseStatus);
   checkDeadline('extractParseStatus');
   if (parseStatus.has_errors) {
@@ -1288,7 +1370,7 @@ async function analyzeFile(
       taint: { sources: [], sinks: [], sanitizers: [] },
       imports: [], exports: [], unresolved: [], enriched: {},
       metrics: { file: filePath, metrics: [] },
-      parse_status: parseStatus,
+      parse_status: parseStatusWithOmittedOverlongLines(parseStatus, neutralized.dropped),
     };
   }
 
@@ -1817,6 +1899,15 @@ async function analyzeFile(
  * clean file with no findings.
  */
 function unsupportedLanguageIR(code: string, filePath: string, language: SupportedLanguage): CircleIR {
+  return unsupportedSyntaxIR(code, filePath, language, `no ${language} grammar is available`);
+}
+
+function unsupportedSyntaxIR(
+  code: string,
+  filePath: string,
+  language: SupportedLanguage,
+  reason: string,
+): CircleIR {
   return {
     meta: extractMeta(code, null, filePath, language),
     types: [],
@@ -1830,7 +1921,7 @@ function unsupportedLanguageIR(code: string, filePath: string, language: Support
     enriched: {},
     parse_status: {
       state: 'unsupported',
-      reason: `no ${language} grammar is available`,
+      reason,
       success: false,
       has_errors: false,
       error_count: 0,
@@ -1979,6 +2070,7 @@ async function analyzeMarkupFile(
   // Analyze each inline script block via standard JS pipeline
   const scriptResults: ScriptBlockResult[] = [];
   const analyzedBlocks: Array<{ code: string; lang: SupportedLanguage; lineOffset: number; ir: CircleIR }> = [];
+  const scriptParseIssues: Array<{ lineOffset: number; status: ExtractedParseStatus }> = [];
 
   for (const block of scriptBlocks) {
     if (block.kind !== 'inline' || !block.code.trim()) continue;
@@ -1990,7 +2082,13 @@ async function analyzeMarkupFile(
         ? 'typescript'
         : 'javascript';
 
+    let scriptTree: Tree | null = null;
     try {
+      scriptTree = await parse(block.code, scriptLang);
+      const scriptParseStatus = extractParseStatus(scriptTree);
+      if (scriptParseStatus.has_errors) {
+        scriptParseIssues.push({ lineOffset: block.lineOffset, status: scriptParseStatus });
+      }
       const ir = await analyze(block.code, filePath, scriptLang, options);
       scriptResults.push({ ir, lineOffset: block.lineOffset });
       analyzedBlocks.push({ code: block.code, lang: scriptLang, lineOffset: block.lineOffset, ir });
@@ -2000,6 +2098,8 @@ async function analyzeMarkupFile(
         lineOffset: block.lineOffset,
         error: e instanceof Error ? e.message : String(e),
       });
+    } finally {
+      disposeTree(scriptTree);
     }
   }
 
@@ -2056,7 +2156,7 @@ async function analyzeMarkupFile(
 
   // Merge everything
   const result = mergeHtmlResults(meta, scriptResults, attributeFindings);
-  result.parse_status = htmlParseStatus;
+  result.parse_status = mergeMarkupFileParseStatus(htmlParseStatus, scriptParseIssues);
   // A `<script setup>` binding the template reads is used, not unused.
   if (language === 'vue' && result.findings) {
     const template = vueTemplateText(tree.rootNode, code);
@@ -2598,6 +2698,16 @@ async function analyzeProjectKeepingTrees(
     }
   }
 
+  // 2.6 (RealVuln study fix 3) — project-level precision gates: framing
+  //     headers are a project fact (one finding, or none when a global
+  //     defence exists), and Spring4Shell needs a vulnerable Spring version.
+  if (!disabledPasses.includes('security-headers')) {
+    gateProjectFramingFindings(fileAnalyses, sourceLinesByFile, options.resources);
+  }
+  if (!disabledPasses.includes('spring4shell')) {
+    gateSpring4ShellByVersion(fileAnalyses, options.resources);
+  }
+
   // 3. Import-graph analysis (circular deps + orphan modules)
   const importGraph = new ImportGraph(projectGraph, scriptSrcsByPage);
   const circularFindings = disabledPasses.includes('circular-dependency')
@@ -2688,12 +2798,22 @@ async function analyzeProjectKeepingTrees(
     projectAnalysis.entry_path_dropped = entryPathDropped;
   }
   // #1311: property lists are not source files; scan them for credentials here.
+  // RealVuln study fix 2: application config files (`*.properties`, `*.yml`,
+  // compose files, `.env`) are scanned for hardcoded credentials / keys and
+  // insecure session, cookie, actuator and debug settings (config-secrets.ts).
   if (options.resources !== undefined && !disabledPasses.includes('scan-secrets')) {
-    const resourceFindings: SastFinding[] = [];
-    for (const [path, text] of options.resources) {
-      if (/\.plist$/i.test(path)) resourceFindings.push(...scanPlistSecrets(path, text));
-    }
+    const resourceFindings = scanProjectResources(options.resources);
     if (resourceFindings.length > 0) projectAnalysis.resource_findings = resourceFindings;
+  }
+  // RealVuln Phase 2: login / password-reset / OTP endpoints in a project with no
+  // rate limiting or lockout anywhere (CWE-307, project-login-rate-limit.ts).
+  if (!disabledPasses.includes('login-rate-limit')) {
+    const loginFindings = scanProjectLoginRateLimit(
+      new Map(files.map(f => [f.filePath, f.code] as [string, string])),
+      options.resources,
+      deriveProjectRoot(files.map(f => f.filePath)),
+    );
+    if (loginFindings.length > 0) projectAnalysis.resource_findings = [...(projectAnalysis.resource_findings ?? []), ...loginFindings];
   }
   return projectAnalysis;
 }

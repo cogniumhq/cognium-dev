@@ -33,6 +33,7 @@ import { isPythonWebParamSource } from '../python-web-params.js';
 import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPythonTrailingComment } from '../branch-arms.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
+import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
@@ -1246,6 +1247,25 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             }
           }
           return true;
+        }
+        if (
+          (ctx.language === 'javascript' || ctx.language === 'typescript') &&
+          f.sink_type === 'xss' &&
+          codeLines &&
+          typeof ctx.code === 'string' &&
+          f.path.length > 0
+        ) {
+          const collectionVar = f.path[f.path.length - 1].variable;
+          if (
+            collectionVar &&
+            jsMapCallbackHtmlEscapesCollection(
+              ctx.code,
+              codeLines[f.sink_line - 1] ?? '',
+              collectionVar,
+            )
+          ) {
+            return false;
+          }
         }
         // #582: Python has no branch-aware def chain, so a literal in a sibling
         // arm can hide the one def whose sanitizer the walk below would find.

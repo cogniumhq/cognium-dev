@@ -147,7 +147,7 @@ beforeAll(async () => {
   tsFacts = await facts2ToArrow(tsGraphFact2Set(tsGraph, [{ path: TS_PATH, code: TS_CODE, imports: [] }]), { source: 'ts-call-edges@0.1', engine: 'circle-ir@test' });
 }, 180_000);
 
-describe('default: facts@2 (graph-store T5a.1b); facts@1 on request', () => {
+describe('default: facts@2; facts@1 on request', () => {
   it('emitFacts alone writes facts@2, byte for byte the same as factsScheme facts@2', async () => {
     const byDefault = (await buildJavaGraph(files(JAVA_APP), { serviceFiles: SERVICES, emitFacts: 'arrow', facts: OPTS.facts })).facts as Facts2Arrow;
     expect(byDefault.scheme).toBe('facts@2');

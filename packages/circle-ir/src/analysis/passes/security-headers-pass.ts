@@ -244,6 +244,39 @@ export class SecurityHeadersPass
     // -------------------------------------------------------------------
     checkXfoCspMismatch(writtenHeaders, file, ctx);
 
+    // -------------------------------------------------------------------
+    // Step 5 (RealVuln study fix 3): framing protection switched off on
+    // purpose — Spring Security `headers().disable()` /
+    // `frameOptions().disable()`, helmet `frameguard: false`, Django
+    // `@xframe_options_exempt`, or a response that clears the header.
+    // This is where the clickjacking defect actually lives; the per-file
+    // `missing-x-frame-options` rule is now decided per project.
+    // -------------------------------------------------------------------
+    if (ctx.code) {
+      const lines = ctx.code.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (line.length > 2000) continue;
+        const t = line.trimStart();
+        if (t.startsWith('//') || t.startsWith('#') || t.startsWith('*')) continue;
+        if (!HEADERS_DISABLED_RE.test(line)) continue;
+        ctx.addFinding({
+          id: `security-headers-disabled-${file}-${i + 1}`,
+          pass: this.name,
+          category: this.category,
+          rule_id: 'security-headers-disabled',
+          cwe: 'CWE-1021',
+          severity: 'medium',
+          level: 'warning',
+          message: 'Clickjacking protection is switched off: the response can be framed by any site',
+          file,
+          line: i + 1,
+          fix: "Keep the framework's default X-Frame-Options / CSP frame-ancestors headers (DENY or SAMEORIGIN).",
+          snippet: t.substring(0, 120),
+        });
+      }
+    }
+
     return { hasHandler, writtenHeaders };
   }
 }
@@ -251,6 +284,26 @@ export class SecurityHeadersPass
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * A line that turns framing protection off (Step 5). Spring Security
+ * builder / lambda DSL forms, helmet / lusca options, Django's exemption
+ * decorator, and Python / JS responses that blank X-Frame-Options or CSP.
+ */
+export const HEADERS_DISABLED_RE = new RegExp([
+  String.raw`\bframeOptions\s*\(\s*\)\s*\.\s*disable\s*\(`,
+  String.raw`\bframeOptions\s*\(\s*(?:\(\s*\w+\s*\)|\w+)\s*->\s*\w+\s*\.\s*disable\s*\(`,
+  String.raw`\bframeOptions\s*\(\s*[\w.]*FrameOptionsConfig::disable\s*\)`,
+  String.raw`\.headers\s*\(\s*\)\s*\.\s*disable\s*\(`,
+  String.raw`\.headers\s*\(\s*(?:\(\s*\w+\s*\)|\w+)\s*->\s*\w+\s*\.\s*disable\s*\(\s*\)\s*\)`,
+  String.raw`\.headers\s*\(\s*[\w.]*(?:HeadersConfigurer|AbstractHttpConfigurer)::disable\s*\)`,
+  String.raw`\bframeguard\s*:\s*false\b`,
+  String.raw`\bxframe\s*:\s*false\b`,
+  String.raw`@xframe_options_exempt\b`,
+  String.raw`\[\s*["'](?:X-Frame-Options|Content-Security-Policy)["']\s*\]\s*=\s*(?:""|''|["']ALLOWALL["'])`,
+  String.raw`\.(?:pop|removeHeader|remove_header)\s*\(\s*["']X-Frame-Options["']`,
+  String.raw`\bdel\s+\w+(?:\.headers)?\s*\[\s*["']X-Frame-Options["']\s*\]`,
+].join('|'), 'i');
 
 /**
  * Extract the string literal value from an argument, or return null if the

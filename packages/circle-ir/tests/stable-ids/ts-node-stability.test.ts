@@ -36,8 +36,8 @@ interface Run {
 }
 
 async function run(code: string, lang: Lang = 'typescript', file = lang === 'typescript' ? 'src/a.ts' : 'src/a.js'): Promise<Run> {
-  const ir = await analyze(code, file, lang);
   const ids = await deriveStableIds(code, file, lang, { packageName: 'pkg' });
+  const ir = await analyze(ids.parseSource ?? code, file, lang);
   return { ir, ids, nodes: assignNodeIds(ids, ir) };
 }
 
@@ -252,6 +252,23 @@ describe('block placement', () => {
       },
     });
     expect(n.cfg_blocks).toEqual(['outer.h/b0', 'inner.h/b0', 'inner.h/b1', 'inner.h/b2', 'outer.h/b1']);
+  });
+});
+
+describe('call-signature recovery', () => {
+  it('node ids use parseSource so they align with recovered declaration ids (Refs #1619)', async () => {
+    const overloads = [
+      'export interface Runner {',
+      '  (pieces: TemplateStringsArray): Result',
+      '  <O extends Partial<Options> = Partial<Options>, R = O extends { sync: true } ? Result<true> : Result>(opts: O): R',
+      '}',
+      'export function later() {}',
+    ].join('\n');
+    const r = await run(overloads);
+    expect(r.ids.parseSource).toBeDefined();
+    expect(r.nodes.dfg_defs.filter(n => n === null).length).toBe(0);
+    expect(r.nodes.dfg_uses.filter(n => n === null).length).toBe(0);
+    expect(r.nodes.cfg_blocks.filter(n => n === null).length).toBe(0);
   });
 });
 

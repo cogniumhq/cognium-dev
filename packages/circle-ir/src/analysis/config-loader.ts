@@ -151,7 +151,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   // it reaches `sendRedirect`. Registering as a source ensures the
   // reaching-def walk does not credit an upstream URLEncoder.encode
   // sanitizer for taint that has since been re-expanded.
-  { method: 'decode', class: 'URLDecoder', type: 'http_path', severity: 'high', return_tainted: true },
+  // Java only: a `TextDecoder` in JavaScript or TypeScript turns bytes into a string and reads no request.
+  { method: 'decode', class: 'URLDecoder', type: 'http_path', severity: 'high', return_tainted: true, languages: ['java'] },
   // Additional HTTP request methods that can be attacker-controlled
   { method: 'getProtocol', class: 'HttpServletRequest', type: 'http_header', severity: 'medium', return_tainted: true },
   { method: 'getScheme', class: 'HttpServletRequest', type: 'http_header', severity: 'medium', return_tainted: true },
@@ -2329,8 +2330,9 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'andHaving', type: 'sql_injection', cwe: 'CWE-89', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'orHaving',  type: 'sql_injection', cwe: 'CWE-89', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
-  // Browser DOM XSS sinks
-  { method: 'setAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1] },
+  // Browser DOM XSS sinks. RealVuln Phase 1: JS/TS only. Classless, so without
+  // a language scope it fired on Java `request.setAttribute` (a model write).
+  { method: 'setAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1], languages: ['javascript', 'typescript'] },
 
   // Angular DomSanitizer.bypassSecurityTrust* — CWE-79 (#184 Sprint 55).
   // These methods explicitly bypass Angular's built-in sanitizer; passing
@@ -2631,12 +2633,14 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'search_s', class: 'ldap', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 2], languages: ['python'] },
   { method: 'search_ext', class: 'ldap', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 2], languages: ['python'] },
   { method: 'search_ext_s', class: 'ldap', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 2], languages: ['python'] },
-  // ldap3 library (different API from python-ldap)
-  { method: 'search', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['python'] },
-  { method: 'extend', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'] },
-  { method: 'modify', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'] },
-  { method: 'add', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'] },
-  { method: 'delete', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'] },
+  // ldap3 library (different API from python-ldap). Import-gated: `add` /
+  // `delete` / `modify` are also SQLAlchemy `Session` methods (`db.add(user)`),
+  // and a receiver named `db` / `conn` must not make those LDAP sinks (RealVuln study fix 3).
+  { method: 'search', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['python'], requires_import: ['ldap3'] },
+  { method: 'extend', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['ldap3'] },
+  { method: 'modify', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['ldap3'] },
+  { method: 'add', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['ldap3'] },
+  { method: 'delete', class: 'Connection', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['python'], requires_import: ['ldap3'] },
 
   // Python Trust Boundary (CWE-501)
   // The vulnerability is storing untrusted data in session that gets trusted later
@@ -3082,7 +3086,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // which subsumes mass assignment for JS sinks operating on plain Objects.
   // We keep the existing `mass_assignment` SinkType so consumers route the
   // findings the same way; only the CWE shifts to flag prototype-pollution.
-  { method: 'assign',           class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1, 2, 3], languages: ['javascript', 'typescript'] },
+  // RealVuln Phase 1: `Object.assign(target, req.body)` copies own enumerable
+  // keys (no walk into the prototype chain as a deep merge does), so it is
+  // mass assignment, CWE-915. Deep merges below stay CWE-1321.
+  { method: 'assign',           class: 'Object', type: 'mass_assignment', cwe: 'CWE-915',  severity: 'high', arg_positions: [1, 2, 3], languages: ['javascript', 'typescript'] },
   { method: 'defineProperty',   class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1, 2], languages: ['javascript', 'typescript'] },
   { method: 'defineProperties', class: 'Object', type: 'mass_assignment', cwe: 'CWE-1321', severity: 'high', arg_positions: [1], languages: ['javascript', 'typescript'] },
   // Lodash bulk-merge helpers behave identically. `_.merge` and `lodash.merge`

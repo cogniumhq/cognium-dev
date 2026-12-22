@@ -1,5 +1,5 @@
 /**
- * Dogfood 2026-10-31 (controldeck harness): `new Promise((r) => setTimeout(r, ms))`,
+ * Dogfood 2026-10-31: `new Promise((r) => setTimeout(r, ms))`,
  * the sleep idiom, was reported as CWE-94 code_injection. The Promise
  * executor's resolve / reject parameter is a function, never a string, so
  * setTimeout's eval-on-string sink does not apply to it.

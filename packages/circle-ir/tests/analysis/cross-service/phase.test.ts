@@ -76,7 +76,8 @@ describe('the HTTP-route phase', () => {
   it('analyzeProject names the files the phase skipped', async () => {
     const big = lines(
       "export const getUser = () => fetch('/api/user').then(r => r.json());",
-      ...Array.from({ length: 11000 }, (_, i) => `export const k${i} = 'filler text for size ${i}';`),
+      // Cross-service budgets source characters, so one comment is enough.
+      `/*${' '.repeat(512 * 1024)}*/`,
     );
     expect(big.length).toBeGreaterThan(512 * 1024);
     const p = await analyzeProject([...files.filter(f => f.filePath !== 'web/api.js'), { code: big, filePath: 'web/api.js', language: 'javascript' }]);
