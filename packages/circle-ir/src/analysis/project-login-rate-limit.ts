@@ -1,5 +1,5 @@
 /**
- * Login brute-force rule (precision phase 2, CWE-307: improper restriction of
+ * Login brute-force rule (RealVuln Phase 2, CWE-307: improper restriction of
  * excessive authentication attempts).
  *
  * Whether a login can be guessed against is a fact about the whole project:

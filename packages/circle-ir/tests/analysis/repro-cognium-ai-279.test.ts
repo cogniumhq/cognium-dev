@@ -97,6 +97,29 @@ export async function f(collection, req) {
 }`;
     expect(fires(await analyze(code, 'd-multi-mongo.ts', 'typescript'))).toBe(true);
   });
+
+  it('STILL flags multi-line raw SQL whose later options argument has a where: key', async () => {
+    const code = `
+export async function f(client, req) {
+  const name = req.query.name;
+  return await client.query(
+    "SELECT * FROM u WHERE name = '" + name + "'",
+    { where: 1 },
+  );
+}`;
+    expect(fires(await analyze(code, 'd-multi-raw.ts', 'typescript'))).toBe(true);
+  });
+
+  it('STILL flags raw SQL when an unrelated { where: ... } literal follows the call', async () => {
+    const code = `
+export async function f(client, req) {
+  const id = req.query.id;
+  const rows = await client.query("SELECT * FROM u WHERE id=" + id);
+  const opts = { where: { id: 1 } };
+  return [rows, opts];
+}`;
+    expect(fires(await analyze(code, 'd-raw-next.ts', 'typescript'))).toBe(true);
+  });
 });
 
 describe('cognium-ai#279 R-3: SSRF in a browser client component is a category error', () => {

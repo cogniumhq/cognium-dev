@@ -2330,7 +2330,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'andHaving', type: 'sql_injection', cwe: 'CWE-89', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'orHaving',  type: 'sql_injection', cwe: 'CWE-89', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
-  // Browser DOM XSS sinks. precision phase 1: JS/TS only. Classless, so without
+  // Browser DOM XSS sinks. RealVuln Phase 1: JS/TS only. Classless, so without
   // a language scope it fired on Java `request.setAttribute` (a model write).
   { method: 'setAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1], languages: ['javascript', 'typescript'] },
 
@@ -3086,7 +3086,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // which subsumes mass assignment for JS sinks operating on plain Objects.
   // We keep the existing `mass_assignment` SinkType so consumers route the
   // findings the same way; only the CWE shifts to flag prototype-pollution.
-  // precision phase 1: `Object.assign(target, req.body)` copies own enumerable
+  // RealVuln Phase 1: `Object.assign(target, req.body)` copies own enumerable
   // keys (no walk into the prototype chain as a deep merge does), so it is
   // mass assignment, CWE-915. Deep merges below stay CWE-1321.
   { method: 'assign',           class: 'Object', type: 'mass_assignment', cwe: 'CWE-915',  severity: 'high', arg_positions: [1, 2, 3], languages: ['javascript', 'typescript'] },

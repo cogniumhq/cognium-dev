@@ -146,8 +146,26 @@ function isBoundParameterCall(
   return sourceLines.some((line) => assignedFromPrepare.test(line));
 }
 
+const AFTER_BOUND_RE = /^\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)/;
+const AFTER_ANNOTATED_RE = /^\s*:\s*(?:ldap3\.)?Connection\b/;
+const AS_NAME_RE = /\bas\s+([A-Za-z_]\w*)\b/g;
+
+/** The text that follows each whole-word occurrence of the identifier `name` in `line`. */
+function textAfterWord(line: string, name: string): string[] {
+  const out: string[] = [];
+  let from = line.indexOf(name);
+  while (from !== -1) {
+    const end = from + name.length;
+    const before = from === 0 ? '' : line[from - 1];
+    const after = end >= line.length ? '' : line[end];
+    if (!/\w/.test(before) && !/\w/.test(after)) out.push(line.slice(end));
+    from = line.indexOf(name, end);
+  }
+  return out;
+}
+
 /**
- * precision phase 2: the ldap3 Connection sinks (add / delete / modify / search /
+ * RealVuln Phase 2: the ldap3 Connection sinks (add / delete / modify / search /
  * extend) are import-gated, but the receiver-name heuristic still lets db.add(x) or
  * session.delete(x) in a file that also imports ldap3 through. True when this call is on
  * such an ldap3 sink and the receiver is not shown to be an LDAP connection: it is not
@@ -169,37 +187,14 @@ function isNonLdapReceiver(
   if (!sourceLines) return false;
   const name = receiver.replace(/^self\./, '');
   if (!/^[A-Za-z_]\w*$/.test(name)) return false;
-  // Static patterns only: `name` is matched as a whole token, never interpolated into a RegExp.
-  const isWordChar = (ch: string | undefined): boolean => ch !== undefined && /\w/.test(ch);
-  const tokens = (line: string): Array<{ text: string; start: number; end: number }> => {
-    const out: Array<{ text: string; start: number; end: number }> = [];
-    for (const m of line.matchAll(/\w+/g)) out.push({ text: m[0], start: m.index, end: m.index + m[0].length });
-    return out;
-  };
   for (const line of sourceLines) {
-    const toks = tokens(line);
-    // annotated: /\b${name}\s*:\s*(?:ldap3\.)?Connection\b/
-    if (toks.some((t) => {
-      if (t.text !== name || isWordChar(line[t.start - 1])) return false;
-      const rest = line.slice(t.end);
-      const m = /^\s*:\s*(?:ldap3\.)?Connection/.exec(rest);
-      return m !== null && !isWordChar(rest[m[0].length]);
-    })) return false;
-    // bound: /\b${name}\b\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)/ (first match on the line)
-    for (const t of toks) {
-      if (t.text !== name || isWordChar(line[t.start - 1]) || isWordChar(line[t.end])) continue;
-      const m = /^\s*(?::[^=]+)?=\s*(?:await\s+)?(.*)/.exec(line.slice(t.end));
-      if (m) {
-        if (/Connection\s*\(|ldap/i.test(m[1])) return false;
-        break;
-      }
+    const tails = textAfterWord(line, name);
+    if (tails.some(t => AFTER_ANNOTATED_RE.test(t))) return false;
+    for (const t of tails) {
+      const m = AFTER_BOUND_RE.exec(t);
+      if (m && /Connection\s*\(|ldap/i.test(m[1])) return false;
     }
-    // withAs: /\bas\s+${name}\b/
-    if (/Connection\s*\(|ldap/i.test(line) && toks.some((t, k) =>
-      t.text === name && k > 0 && toks[k - 1].text === 'as'
-      && !isWordChar(line[toks[k - 1].start - 1])
-      && /^\s+$/.test(line.slice(toks[k - 1].end, t.start))
-      && !isWordChar(line[t.end]))) return false;
+    if (/Connection\s*\(|ldap/i.test(line) && Array.from(line.matchAll(AS_NAME_RE)).some(x => x[1] === name)) return false;
   }
   return true;
 }
@@ -2849,7 +2844,7 @@ function findSinks(
           continue;
         }
 
-        // ldap3 sinks only on a receiver shown to be an LDAP connection (precision phase 2).
+        // ldap3 sinks only on a receiver shown to be an LDAP connection (RealVuln Phase 2).
         if (isNonLdapReceiver(call, pattern, language, sourceLines)) {
           continue;
         }

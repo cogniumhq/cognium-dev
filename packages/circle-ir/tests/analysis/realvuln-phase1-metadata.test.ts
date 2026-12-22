@@ -1,5 +1,5 @@
 /**
- * precision phase 1 — sink scope and CWE metadata fixes.
+ * RealVuln Phase 1 — sink scope and CWE metadata fixes.
  *  - the classless browser-DOM `setAttribute` XSS sink is JS/TS only, so Java
  *    `request.setAttribute` (a request-attribute write) is not XSS;
  *  - `Object.assign(target, req.body)` is CWE-915 (mass assignment); deep merges
@@ -10,7 +10,7 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
 import { DEFAULT_SINKS } from '../../src/analysis/config-loader.js';
 
-describe('precision phase 1 metadata', () => {
+describe('RealVuln Phase 1 metadata', () => {
   beforeAll(async () => { await initAnalyzer(); });
 
   it('Java request.setAttribute is not an XSS sink', async () => {

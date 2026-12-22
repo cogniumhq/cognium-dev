@@ -1,5 +1,5 @@
 /**
- * precision phase 2 — CWE-307 login brute-force rule (project-login-rate-limit.ts)
+ * RealVuln Phase 2 — CWE-307 login brute-force rule (project-login-rate-limit.ts)
  * and the Python LDAP receiver check.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
@@ -146,7 +146,7 @@ describe('CWE-307 login brute-force rule', () => {
   });
 });
 
-describe('precision phase 2: Python LDAP sinks need an LDAP receiver', () => {
+describe('RealVuln Phase 2: Python LDAP sinks need an LDAP receiver', () => {
   beforeAll(async () => { await initAnalyzer(); });
 
   const ldapSinks = async (code: string) => {

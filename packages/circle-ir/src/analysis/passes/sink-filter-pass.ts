@@ -3708,6 +3708,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (sink.type !== 'xss') return true;
         const sinkLineText = sourceLines[sink.line - 1] ?? '';
 
+        // 6a-pre. Probe / codegen text that only mentions `.innerHTML =` in literals (#1652).
+        if (jsInnerHtmlSinkTextOnlyInStringLiterals(sinkLineText)) return false;
+
         // 6a. If a sanitizer is used on this line, suppress the finding.
         // The sanitizer covers its own operand. A source operand that is
         // still outside that call keeps the sink (#641).
@@ -4719,7 +4722,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       filtered = filtered.filter(sink => {
         if (sink.type !== 'sql_injection' && sink.type !== 'nosql_injection') return true;
         const arg0 = sink.method ? jsCallFirstArgText(sourceLines, sink.line, sink.method) : null;
-        const target = arg0 ?? sourceLines.slice(sink.line - 1, sink.line + 5).join('\n');
+        // Unreadable first argument: fall back to the sink line alone, so an
+        // unrelated `{ where: … }` on a following line cannot hide a raw query.
+        const target = arg0 ?? sourceLines[sink.line - 1] ?? '';
         return !ORM_BUILDER_KEY_RE.test(target);
       });
     }
@@ -6013,6 +6018,40 @@ function jsCallFirstArgText(lines: string[], line: number, method: string): stri
     else if (ch === ',' && depth === 0) return text.slice(start, i);
   }
   return null;
+}
+
+/** cognium-dev#1652: true when `index` sits inside ', ", or ` on one source line. */
+function jsIsInsideStringLiteral(line: string, index: number): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let escape = false;
+  for (let pos = 0; pos < index; pos++) {
+    const c = line[pos]!;
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (c === '\\') {
+      escape = true;
+      continue;
+    }
+    if (!inDouble && !inTemplate && c === "'") inSingle = !inSingle;
+    else if (!inSingle && !inTemplate && c === '"') inDouble = !inDouble;
+    else if (!inSingle && !inDouble && c === '`') inTemplate = !inTemplate;
+  }
+  return inSingle || inDouble || inTemplate;
+}
+
+/** When every `.innerHTML` / `.outerHTML` setter mention is only inside string literals. */
+function jsInnerHtmlSinkTextOnlyInStringLiterals(line: string): boolean {
+  const re = /\.(?:innerHTML|outerHTML)\s*=/g;
+  let found = false;
+  for (const m of line.matchAll(re)) {
+    found = true;
+    if (!jsIsInsideStringLiteral(line, m.index ?? 0)) return false;
+  }
+  return found;
 }
 
 /**

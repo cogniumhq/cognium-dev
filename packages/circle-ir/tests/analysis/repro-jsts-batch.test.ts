@@ -276,7 +276,7 @@ app.post('/x', (req, res) => {
     expect(sink?.cwe).toBe('CWE-1321');
   });
 
-  it('#68.2 — `Object.assign({}, req.body)` should fire mass_assignment with CWE-915 (precision phase 1: shallow copy is mass assignment; deep merges stay CWE-1321)', async () => {
+  it('#68.2 — `Object.assign({}, req.body)` should fire mass_assignment with CWE-915 (RealVuln Phase 1: shallow copy is mass assignment; deep merges stay CWE-1321)', async () => {
     const code = `const express = require('express');
 const app = express();
 app.post('/x', (req, res) => {

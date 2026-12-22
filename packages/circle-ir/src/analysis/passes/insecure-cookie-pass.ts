@@ -408,7 +408,7 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
       },
     });
 
-    // precision phase 1: a missing HttpOnly flag is its own weakness,
+    // RealVuln Phase 1: a missing HttpOnly flag is its own weakness,
     // CWE-1004 (the message above already names it). Emit it as a sibling
     // finding with its own rule id so CWE-614 consumers are unchanged.
     if (det.missingHttpOnly) {

@@ -42,7 +42,50 @@
 
 import { contextAfter, pinsScheme, URL_ATTRS } from './cross-service/html-context.js';
 import { DYNAMIC } from './cross-service/paths.js';
+import { HTML_CONTEXT_ENCODER_METHODS } from './constant-propagation/patterns.js';
 import { ALL_CHARS, QUOTED_CHARS, htmlEscapeCharsOfBody } from './html-escape-chars.js';
+
+function jsMapCallArgs(text: string, collectionVar: string): string | null {
+  if (!/^[A-Za-z_$][\w$]*$/.test(collectionVar)) return null;
+  const esc = collectionVar.replace(/\$/g, '\\$');
+  const head = new RegExp(String.raw`(?:^|[^A-Za-z0-9_$])${esc}\.map\s*\(`);
+  const m = head.exec(text);
+  if (!m) return null;
+  let i = m.index + m[0].length;
+  let depth = 1;
+  const start = i;
+  while (i < text.length && depth > 0) {
+    const c = text[i]!;
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    i++;
+  }
+  if (depth !== 0) return null;
+  return text.slice(start, i - 1);
+}
+
+function jsMapCallbackParam(mapArgs: string): string | null {
+  const trimmed = mapArgs.trim();
+  let paramPart: string;
+  if (trimmed.startsWith('(')) {
+    const close = trimmed.indexOf(')');
+    if (close < 0) return null;
+    paramPart = trimmed.slice(1, close);
+  } else {
+    const arrow = trimmed.indexOf('=>');
+    if (arrow < 0) return null;
+    paramPart = trimmed.slice(0, arrow).trim();
+  }
+  const param = paramPart.split(',')[0]?.trim();
+  if (!param || !/^[A-Za-z_$][\w$]*$/.test(param)) return null;
+  return param;
+}
+
+function jsMapCallbackBody(mapArgs: string): string | null {
+  const arrow = mapArgs.indexOf('=>');
+  if (arrow < 0) return null;
+  return mapArgs.slice(arrow + 2);
+}
 
 /**
  * What a same-file helper escapes: every character that can end an attribute
@@ -208,4 +251,33 @@ export function jsCallInHtmlAttribute(textBefore: string): boolean {
   const lt = textBefore.lastIndexOf('<');
   if (lt < 0 || textBefore.lastIndexOf('>') > lt) return false;
   return /^<[A-Za-z][\w:-]*\s[^<>]*$/.test(textBefore.slice(lt));
+}
+
+/**
+ * True when `collection.map((p) => … encoder(p) …)` on the sink line applies an
+ * HTML encoder to every element before the XSS sink (#1636).
+ */
+export function jsMapCallbackHtmlEscapesCollection(
+  code: string,
+  sinkLineText: string,
+  collectionVar: string,
+): boolean {
+  const mapArgs = jsMapCallArgs(sinkLineText, collectionVar);
+  if (!mapArgs) return false;
+  const param = jsMapCallbackParam(mapArgs);
+  const body = jsMapCallbackBody(mapArgs);
+  if (!param || !body) return false;
+  const paramEsc = param.replace(/\$/g, '\\$');
+  const callRe = new RegExp(String.raw`\b([A-Za-z_$][\w$]*)\s*\(\s*${paramEsc}\s*(?:,|\))`, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = callRe.exec(body))) {
+    const helper = m[1]!;
+    if (HTML_CONTEXT_ENCODER_METHODS.has(helper)) {
+      const escape = jsHelperHtmlEscape(code, helper);
+      if (escape === 'none') continue;
+      if (escape === 'unknown') return true;
+      return jsHelperCleansHtmlAt(escape, "'");
+    }
+  }
+  return false;
 }
