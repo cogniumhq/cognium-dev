@@ -933,6 +933,15 @@ function collectManagedDependencies(
   return { managedPins, bomImports };
 }
 
+/**
+ * Declared dependencies of the effective model, one per management key
+ * (groupId:artifactId:type:classifier). `chain` is ordered child first, then
+ * each ancestor, so the first declaration seen for a key wins: a child's
+ * `<dependency>` overrides an inherited one with the same key, as in Maven's
+ * inheritance merge. This is not Maven's "nearest definition" rule, which
+ * picks between transitive versions in the dependency graph and is out of
+ * scope here (no transitive resolution).
+ */
 function collectDeclaredDependencies(
   chain: readonly ParentChainEntry[],
   properties: ReadonlyMap<string, string>,

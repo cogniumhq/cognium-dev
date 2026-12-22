@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Maven: section-aware POM model and offline resolver (cognium-ai#1463).** `parseMavenModel(pom)` parses one POM into coordinates, parent (with `<relativePath>`), properties, project dependencies, `<dependencyManagement>` pins, imported BOMs, `<build>` plugin dependencies, profiles and modules, kept apart instead of flattened as `parseMavenDependencies` does. `resolveMavenModelOffline(path, poms, options)` walks the parent chain through caller-supplied POM text, interpolates properties (`resolveMavenProperties`, `interpolateMavenValue`) and applies management pins to each dependency's version and scope; a version it cannot settle offline (external parent, BOM import, undefined property) is reported with an `unresolvedReason`. The library reads no files and makes no network calls.
+
 ### Fixed
 
 - **JS/TS: `.innerHTML` text inside string literals is not an XSS sink (#1652 S1).** Sink filtering drops XSS when every `.innerHTML` / `.outerHTML` setter mention on the line lives inside quotes (Vue probe codegen and similar). Dogfood tests cover `go-backend.ts`, `java-backend.ts`, and `vue-template-xss-pass.ts`.
