@@ -233,7 +233,7 @@ C requires fundamentally different analysis capabilities that circle-ir doesn't 
 pointer analysis, buffer bounds tracking, memory lifetime tracking. Only ~40% of existing
 passes apply. Better tools exist for C (Coverity, cppcheck, Clang Static Analyzer).
 
-- [ ] Add `tree-sitter-c` WASM grammar to `wasm/`
+- [x] Add `tree-sitter-c` WASM grammar to `wasm/`
 - [ ] Create `src/languages/plugins/c.ts` extending `BaseLanguagePlugin`
 - [ ] Add source configs: `stdin`, `argv`, `getenv()`, `recv()`, `read()`, `fgets()`
 - [ ] Add sink configs: `system()`, `exec*()`, `printf()` (format string), `strcpy()`/`strcat()`
