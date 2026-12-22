@@ -97,7 +97,8 @@ export function literalLabel(node: Node): string {
     return body.length <= 24 ? `s:${JSON.stringify(body)}` : `s~${String(body.length).length}`;
   }
   // numbers
-  const clean = text.replace(/_/g, '').replace(/[lLfFdDnN]$/, '');
+  const raw = text.replace(/_/g, '');
+  const clean = /^-?0x/i.test(raw) ? raw.replace(/[lLn]$/, '') : raw.replace(/[lLfFdDnN]$/, '');
   if (/^-?(0x[0-9a-f]+|0b[01]+|0o?[0-7]+|\d+)$/i.test(clean)) {
     const n = Number(clean.replace(/^0(?=[0-7]+$)/, '0o'));
     if (Number.isFinite(n) && Math.abs(n) <= 256) return `n:${n}`;
