@@ -144,10 +144,13 @@ function buildCSharpDFG(tree: Tree, cache?: NodeCache): DFG {
       // Assignment target defs: `x = …;` → assignment_expression.left.
       // `plainTargets` collects the targets of plain `=` assignments: the name
       // on the left is written, not read (`x += …` does read it).
+      // Object-initializer members (`new T { FileName = … }`) are property
+      // writes, not local declarations (cognium-dev#1663).
       const plainTargets: Array<{ name: string; line: number }> = [];
       for (const asn of findNodes(body, 'assignment_expression')) {
         const left = asn.childForFieldName('left');
         if (left?.type === 'identifier') {
+          if (asn.parent?.type === 'initializer_expression') continue;
           const name = getNodeText(left);
           const def: DFGDef = { id: defIdCounter++, variable: name, line: asn.startPosition.row + 1, kind: 'local' };
           defs.push(def);
