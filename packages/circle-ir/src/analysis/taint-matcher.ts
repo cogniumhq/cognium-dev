@@ -1455,28 +1455,56 @@ function exeFromProcessStartInfoText(text: string): string | null | undefined {
   return ctor ? ctor[1]! : null;
 }
 
-function processStartInfoConstructionFromLines(varName: string, sourceLines: string[]): string | null {
-  const assignRe = new RegExp(`\\b${varName}\\s*=\\s*new\\s+ProcessStartInfo\\b`);
-  for (let i = 0; i < sourceLines.length; i++) {
-    if (!assignRe.test(sourceLines[i]!)) continue;
-    let text = '';
-    for (let k = i; k < sourceLines.length && k < i + 40; k++) {
-      const raw = k === i ? sourceLines[k]! : ' ' + sourceLines[k]!;
-      const comment = raw.indexOf('//');
-      text += comment >= 0 ? raw.slice(0, comment) : raw;
-      if (text.includes(';')) break;
-    }
-    return text;
+/**
+ * Text of the `ProcessStartInfo` construction that reaches `Process.Start(varName)`
+ * on `sinkLine`. Walks back from the sink to the nearest declaration of
+ * `varName` (`var psi =` / `ProcessStartInfo psi =`), so a same-named `psi` in
+ * another method of the file is not used. Returns null (unknown — the sink stays)
+ * when the variable is reassigned in that window, when its `FileName` is written
+ * after construction, or when the one assignment found is not a
+ * `new ProcessStartInfo` (cognium-dev#1663).
+ */
+function processStartInfoConstructionFromLines(
+  varName: string,
+  sourceLines: string[],
+  sinkLine: number,
+): string | null {
+  const assignRe = new RegExp(`(?<![\\w.])${varName}\\s*=(?!=)`);
+  const declRe = new RegExp(`\\b(?:var|ProcessStartInfo)\\s+${varName}\\s*=(?!=)`);
+  const fileNameWriteRe = new RegExp(`(?<![\\w.])${varName}\\s*\\.\\s*FileName\\s*=(?!=)`);
+  const constructRe = new RegExp(`(?<![\\w.])${varName}\\s*=\\s*new\\s+ProcessStartInfo\\b`);
+  const last = Math.min(sourceLines.length, sinkLine) - 1;
+  const assignments: number[] = [];
+  for (let i = last; i >= 0; i--) {
+    const line = sourceLines[i]!;
+    if (fileNameWriteRe.test(line)) return null;
+    if (!assignRe.test(line)) continue;
+    assignments.push(i);
+    if (declRe.test(line)) break;
   }
-  return null;
+  if (assignments.length !== 1) return null;
+  const i = assignments[0]!;
+  if (!constructRe.test(sourceLines[i]!)) return null;
+  let text = '';
+  for (let k = i; k < sourceLines.length && k < i + 40; k++) {
+    const raw = k === i ? sourceLines[k]! : ' ' + sourceLines[k]!;
+    const comment = raw.indexOf('//');
+    text += comment >= 0 ? raw.slice(0, comment) : raw;
+    if (text.includes(';')) break;
+  }
+  return text;
 }
 
-function processStartInfoExe(expr: string, sourceLines: string[] | undefined): string | null {
+function processStartInfoExe(
+  expr: string,
+  sourceLines: string[] | undefined,
+  sinkLine: number,
+): string | null {
   const inline = exeFromProcessStartInfoText(expr);
   if (inline !== undefined) return inline;
   // Bare identifier — resolve its construction from the file text.
   if (sourceLines && /^[A-Za-z_]\w*$/.test(expr.trim())) {
-    const constructed = processStartInfoConstructionFromLines(expr.trim(), sourceLines);
+    const constructed = processStartInfoConstructionFromLines(expr.trim(), sourceLines, sinkLine);
     if (constructed) {
       const fromCtorOrInit = exeFromProcessStartInfoText(constructed);
       if (fromCtorOrInit !== undefined) return fromCtorOrInit;
@@ -1551,7 +1579,7 @@ function isSafeCSharpProcessStartCall(
     // `ProcessStartInfo` of the same name built elsewhere in the file, so a name
     // lookup for a constant-exe construction proves nothing here.
     if (call.receiver != null && call.receiver.trim() === expr) return false;
-    return isConstNonShellExe(processStartInfoExe(expr, sourceLines));
+    return isConstNonShellExe(processStartInfoExe(expr, sourceLines, call.location.line));
   }
   return false;
 }

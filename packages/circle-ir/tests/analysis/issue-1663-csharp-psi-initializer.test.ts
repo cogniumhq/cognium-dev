@@ -126,4 +126,56 @@ describe('cognium-dev#1663 ProcessStartInfo object initializer', () => {
         Process.Start(psi);`);
     expect(cmdiSinks(shell).length).toBeGreaterThan(0);
   });
+
+  it('a same-named psi in another action does not clear a shell Process.Start', async () => {
+    const code = `using System.Diagnostics;
+using Microsoft.AspNetCore.Mvc;
+public class ToolsController : Controller
+{
+    [HttpGet("thumb")]
+    public IActionResult Thumb([FromQuery] string file)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "/usr/bin/gs",
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add(file);
+        Process.Start(psi);
+        return Ok();
+    }
+
+    [HttpGet("run")]
+    public IActionResult Run([FromQuery] string cmd)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "/bin/sh",
+            Arguments = "-c " + cmd,
+        };
+        Process.Start(psi);
+        return Ok();
+    }
+}
+`;
+    const r = await analyze(code, 'ToolsController.cs', 'csharp');
+    const starts = code.split('\n').flatMap((l, i) => (/\bProcess\.Start\s*\(/.test(l) ? [i + 1] : []));
+    expect(starts).toHaveLength(2);
+    expect(cmdiSinks(r)).toEqual([starts[1]]);
+    expect(cmdiFlows(r)).toEqual([starts[1]]);
+  });
+
+  it('a FileName written after the initializer keeps the sink', async () => {
+    const body = `        var psi = new ProcessStartInfo
+        {
+            FileName = "/usr/bin/gs",
+        };
+        psi.FileName = "/bin/sh";
+        psi.Arguments = "-c " + file;
+        Process.Start(psi);`;
+    const r = await analyzeCs(body);
+    const startLine = wrap(body).split('\n').findIndex((l) => /\bStart\s*\(/.test(l)) + 1;
+    expect(cmdiSinks(r)).toEqual([startLine]);
+    expect(cmdiFlows(r)).toEqual([startLine]);
+  });
 });
