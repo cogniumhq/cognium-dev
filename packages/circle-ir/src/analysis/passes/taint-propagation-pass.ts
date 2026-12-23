@@ -1701,23 +1701,33 @@ function reattributeCSharpHttpParamFlows(
   }
   if (httpByLine.size === 0) return flows;
 
-  const lineKeys = new Set<number>();
-  for (const s of sources) {
-    if (s.type === 'interprocedural_param' && typeof s.line === 'number' && s.line > 0) {
-      lineKeys.add(s.line);
+  const methodForSink = (sinkLine: number): string | undefined => {
+    let bestLine = 0;
+    let method: string | undefined;
+    for (const s of sources) {
+      if (s.type !== 'interprocedural_param') continue;
+      const ln = s.line;
+      const m = s.in_method;
+      if (typeof ln !== 'number' || ln <= 0 || ln >= sinkLine) continue;
+      if (typeof m !== 'string' || !m) continue;
+      if (ln > bestLine) {
+        bestLine = ln;
+        method = m;
+      }
     }
-  }
+    return method;
+  };
 
   const pickHttpForFlow = (f: TaintFlowInfo, line: number): TaintFlowInfo | undefined => {
     const cands = httpByLine.get(line);
     if (!cands || cands.length === 0) return undefined;
-    const pathVar = f.path?.[0]?.variable;
-    const named = pathVar
-      ? cands.filter((s) => !s.variable || s.variable === pathVar)
-      : cands;
-    const pick = (named.length > 0 ? named : cands).find((s) =>
-      canSourceReachSink(s.type, f.sink_type),
+    const ipOnLine = sources.find(
+      (s) => s.type === 'interprocedural_param' && s.line === line,
     );
+    const paramVar = ipOnLine?.variable;
+    if (typeof paramVar !== 'string' || !paramVar) return undefined;
+    const named = cands.filter((s) => s.variable === paramVar);
+    const pick = named.find((s) => canSourceReachSink(s.type, f.sink_type));
     if (!pick) return undefined;
     return {
       ...f,
@@ -1729,9 +1739,14 @@ function reattributeCSharpHttpParamFlows(
 
   return flows.map((f) => {
     if (f.source_type !== 'interprocedural_param') return f;
+    const owningMethod = methodForSink(f.sink_line);
     const tryLines = new Set<number>([f.source_line]);
-    for (const pl of lineKeys) {
-      if (pl < f.sink_line) tryLines.add(pl);
+    for (const s of sources) {
+      if (s.type !== 'interprocedural_param') continue;
+      if (owningMethod && s.in_method !== owningMethod) continue;
+      if (typeof s.line === 'number' && s.line > 0 && s.line < f.sink_line) {
+        tryLines.add(s.line);
+      }
     }
     for (const line of [...tryLines].sort((a, b) => b - a)) {
       const credited = pickHttpForFlow(f, line);
