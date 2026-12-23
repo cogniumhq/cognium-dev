@@ -50,7 +50,7 @@ updates:
         update-types: ["version-update:semver-major"]
 
   # Pinned action SHAs/tags go stale silently and are a supply-chain surface
-  # in their own right — this repo runs actions on a self-hosted box.
+  # in their own right, here and in every consumer of packages/cli/action.yml.
   # Every action is pinned to a commit SHA with its tag in a comment
   # (scripts/action-pins.test.mjs); Dependabot moves both together.
   # /packages/cli holds the published composite action (action.yml).
