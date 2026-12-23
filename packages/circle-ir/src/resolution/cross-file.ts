@@ -23,6 +23,7 @@ import { constLookupTables, isConstTableLookup } from '../analysis/const-table-l
 import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
 import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
+import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
@@ -2117,7 +2118,7 @@ export class CrossFileResolver {
         // When known, require the cross-file call's arguments to actually
         // reference it — otherwise the flow is at best speculative and at
         // worst a false positive when the value is sanitized in between.
-        const sourceVar = source.variable ?? this.getLocalDefVarAt(ir, source.line)
+        const sourceVar = source.variable ?? this.inlineSourceLocalDef(ir, source, filePath)
           ?? this.annotatedParamName(ir, source);
 
         // Expand the source variable to the set of locals DFG-derived from
@@ -2208,8 +2209,25 @@ export class CrossFileResolver {
             // Every parameter is tried, not only `term.positions`: the caller-side carried
             // positions can miss the real carrier (juice-shop `downloadToFile(imageUrl, dest)`
             // reported [1] only), and this check must not lose a flow on that.
+            // An exception (#1637): a value carried only inside object-literal
+            // arguments (`createApp(store, { zone })`) reaches the callee through
+            // those parameters alone, so the other parameters are not tried.
             if ((targetIR.meta.language === 'javascript' || targetIR.meta.language === 'typescript')
-                && !this.jsParamReachesSinkArgs(targetIR, targetMethod, targetMethod.parameters.map((_, i) => i), sink, term.file)) continue;
+                && !this.jsParamReachesSinkArgs(targetIR, targetMethod,
+                  term.file === resolved.targetFile && carriedPositions && carriedPositions.length > 0
+                    && carriedPositions.every(i => /^\s*\{/.test(call.arguments[i]?.expression ?? ''))
+                    ? carriedPositions
+                    : targetMethod.parameters.map((_, i) => i),
+                  sink, term.file)) continue;
+            // #1637: an options object reaches the sink only through the fields
+            // that carry the value (`openStore({ file: './db', pin: env })` does
+            // not taint `readFileSync(opts.file)`).
+            if ((targetIR.meta.language === 'javascript' || targetIR.meta.language === 'typescript')
+                && term.file === resolved.targetFile
+                && !this.jsOptionsArgsReachSink(call, carriedPositions ?? (source.type === 'env_input'
+                  ? call.arguments.flatMap((a, i) => /\bprocess\s*\.\s*env\b/.test(a.expression ?? '') ? [i] : [])
+                  : []), reachable?.names, source,
+                  targetIR, targetMethod, sink, term.file)) continue;
             // Java, through an injected receiver: the same check on the carried
             // parameters, so a service method whose sink is fed by something
             // else (a constant, a field) is not credited with the caller's value.
@@ -2477,7 +2495,8 @@ export class CrossFileResolver {
     sink: TaintSink,
     file: string,
   ): boolean {
-    const params = positions.map(i => method.parameters[i]?.name).filter((n): n is string => !!n);
+    const params = this.jsParamBindings(ir, method,
+      positions.map(i => method.parameters[i]?.name).filter((n): n is string => !!n));
     if (params.length === 0) return true;
     const calls = (this.getFileIndex(ir).callsByLine.get(sink.line) ?? [])
       .filter(c => c.method_name === sink.method
@@ -2488,6 +2507,116 @@ export class CrossFileResolver {
     return calls.some(c => c.arguments
       .filter(a => !sink.argPositions || sink.argPositions.length === 0 || sink.argPositions.includes(a.position))
       .some(a => (a.variable && names.has(a.variable)) || res.some(re => re.test(a.expression ?? ''))));
+  }
+
+  /**
+   * JS/TS (#1637): false when every carried argument is an object literal bound
+   * to a plain parameter, and the sink is reached from none of those parameters
+   * through a field that carries the value. True (no opinion) otherwise.
+   */
+  private jsOptionsArgsReachSink(
+    call: CallInfo,
+    positions: number[],
+    reachable: ReadonlySet<string> | undefined,
+    source: TaintSource,
+    ir: CircleIR,
+    method: MethodInfo,
+    sink: TaintSink,
+    file: string,
+  ): boolean {
+    if (positions.length === 0) return true;
+    const lines = this.sourceLines?.get(file);
+    if (!lines) return true;
+    const mentions = (text: string, n: string): boolean =>
+      new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`).test(text);
+    for (const pos of positions) {
+      const props = jsObjectLiteralProps(call.arguments[pos]?.expression ?? '');
+      const param = method.parameters[pos]?.name;
+      if (!props || !param || !/^[A-Za-z_$][\w$]*$/.test(param)) return true;
+      const keys = new Set<string>();
+      for (const [key, value] of props) {
+        const carries = reachable
+          ? [...reachable].some(n => mentions(value, n))
+          : source.type === 'env_input' && /\bprocess\s*\.\s*env\b/.test(value);
+        if (!carries) continue;
+        if (key === '...') return true;
+        keys.add(key);
+      }
+      if (keys.size === 0) return true;
+      if (this.jsParamFieldsReachSink(ir, method, param, keys, sink, lines)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Does parameter `param` of `method` reach `sink`'s arguments other than
+   * through `param.<k>` reads of keys outside `keys`? Conservative: true when
+   * the parameter def or the sink call is not found.
+   */
+  private jsParamFieldsReachSink(
+    ir: CircleIR,
+    method: MethodInfo,
+    param: string,
+    keys: ReadonlySet<string>,
+    sink: TaintSink,
+    lines: readonly string[],
+  ): boolean {
+    const word = new RegExp(`(?<![\\w$.])${escapeRegExp(param)}(?![\\w$])`, 'g');
+    const field = /^\s*\??\.\s*([A-Za-z_$][\w$]*)/;
+    // `text` reads `param` only as `param.<k>` with `k` outside `keys`.
+    const otherFieldsOnly = (text: string): boolean => {
+      for (const m of text.matchAll(word)) {
+        const f = field.exec(text.slice(m.index + m[0].length));
+        if (!f || keys.has(f[1]!)) return false;
+      }
+      return true;
+    };
+    const seeds = ir.dfg.defs.filter(d => d.kind === 'param' && d.variable === param
+      && d.line >= method.start_line && d.line <= method.end_line).map(d => d.id);
+    if (seeds.length === 0) return true;
+    const calls = (this.getFileIndex(ir).callsByLine.get(sink.line) ?? []).filter(c => this.callMatchesSink(sink, c));
+    if (calls.length === 0) return true;
+    const defById = new Map(ir.dfg.defs.map(d => [d.id, d]));
+    const derived = new Set<string>();
+    const visited = new Set<number>(seeds);
+    const frontier = [...seeds];
+    while (frontier.length > 0) {
+      const cur = frontier.shift()!;
+      for (const ch of ir.dfg.chains ?? []) {
+        if (ch.from_def !== cur || visited.has(ch.to_def)) continue;
+        visited.add(ch.to_def);
+        const d = defById.get(ch.to_def);
+        if (!d || !d.variable || d.variable === param) continue;
+        if (seeds.includes(cur) && otherFieldsOnly(lines[d.line - 1] ?? '')) continue;
+        derived.add(d.variable);
+        frontier.push(ch.to_def);
+      }
+    }
+    const derivedRes = [...derived].map(n => new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`));
+    return calls.some(c => this.dangerousSinkArguments(sink, c).some(a => {
+      const text = a.expression ?? a.variable ?? '';
+      if (word.test(text)) { word.lastIndex = 0; if (!otherFieldsOnly(text)) return true; }
+      word.lastIndex = 0;
+      return derivedRes.some(re => re.test(text));
+    }));
+  }
+
+  /**
+   * JS/TS: the names a parameter binds. A destructuring parameter
+   * (`{ zone = 'UTC' }`) is recorded by its pattern text; it binds the
+   * parameter defs of `method` whose names occur in that text.
+   */
+  private jsParamBindings(ir: CircleIR, method: MethodInfo, params: string[]): string[] {
+    const out: string[] = [];
+    for (const p of params) {
+      if (!/^[{[]/.test(p)) { out.push(p); continue; }
+      for (const d of ir.dfg.defs) {
+        if (d.kind !== 'param' || !d.variable || d.line < method.start_line || d.line > method.end_line) continue;
+        if (out.includes(d.variable)) continue;
+        if (new RegExp(`(?<![\\w$.'"])${escapeRegExp(d.variable)}(?![\\w$'"])`).test(p)) out.push(d.variable);
+      }
+    }
+    return out;
   }
 
   /**
@@ -2626,7 +2755,7 @@ export class CrossFileResolver {
       const idx = this.getFileIndex(ir);
       for (const source of ir.taint.sources) {
         if (source.type === 'interprocedural_param') continue;
-        const sourceVar = source.variable ?? this.getLocalDefVarAt(ir, source.line);
+        const sourceVar = source.variable ?? this.inlineSourceLocalDef(ir, source, filePath);
         if (!sourceVar) continue;
         const reachable = this.collectTaintReachable(ir, sourceVar, source.line, filePath);
         for (const call of ir.calls) {
@@ -4205,6 +4334,21 @@ export class CrossFileResolver {
   }
 
   /** Return the first local-def variable name at a given line, if any. */
+  /**
+   * The local an inline source read (no `variable`) is assigned to on its line.
+   * None for an environment read that is only a field of an options object
+   * passed to a call (`store = openStore({ pin: process.env.PIN })`, #1637):
+   * the call's result is not the environment value.
+   */
+  private inlineSourceLocalDef(ir: CircleIR, source: TaintSource, file: string): string | undefined {
+    if (source.type === 'env_input'
+        && (ir.meta.language === 'javascript' || ir.meta.language === 'typescript')) {
+      const text = this.sourceLines?.get(file)?.[source.line - 1];
+      if (text !== undefined && jsLineAssignsEnvOptionsCall(text)) return undefined;
+    }
+    return this.getLocalDefVarAt(ir, source.line);
+  }
+
   private getLocalDefVarAt(ir: CircleIR, line: number): string | undefined {
     for (const def of ir.dfg.defs) {
       if (def.line === line && def.kind === 'local' && def.variable) return def.variable;

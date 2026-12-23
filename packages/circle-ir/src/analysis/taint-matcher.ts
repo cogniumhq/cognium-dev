@@ -5197,10 +5197,13 @@ function findJsNoopHelpers(types: TypeInfo[], sourceLines: string[]): Set<string
   const fromBinding = new Set<string>();
   const otherBinding = new Set<string>();
   for (const line of sourceLines) {
-    const arrow = /(?:const|let|var)\s+(\w+)\s*=\s*\(([^)]*)\)\s*=>\s*([^;{]+)\s*;/.exec(line);
+    // Linear (cognium-dev#1305 R2): the body is captured up to the `;` and
+    // trimmed after, instead of `\s*([^;{]+)\s*;`, whose quantifiers trade
+    // whitespace and backtrack quadratically on a long line with no `;`.
+    const arrow = /(?:const|let|var)\s+(\w+)\s*=\s*\(([^)]*)\)\s*=>([^;{]+);/.exec(line);
     if (arrow) {
       const params = jsParamNamesFromList(arrow[2]!);
-      if (params.size > 0 && jsNoopReturnExpr(arrow[3]!, params)) fromBinding.add(arrow[1]!);
+      if (params.size > 0 && jsNoopReturnExpr(arrow[3]!.trim(), params)) fromBinding.add(arrow[1]!);
       else otherBinding.add(arrow[1]!);
     }
     const fnExpr = /(?:const|let|var)\s+(\w+)\s*=\s*function\s*\(([^)]*)\)\s*\{\s*return\s+([^;{}]+);\s*\}\s*;/.exec(line);
@@ -5230,9 +5233,9 @@ function isJsNoopBody(
   if (method.parameters.length === 0) return false;
   const text = sourceLines.slice(method.start_line - 1, method.end_line).join('\n');
   const params = new Set(method.parameters.map(p => p.name.replace(/^\.\.\./, '')));
-  const arrowExpr = /(?:\([^)]*\)|[\w$]+)\s*=>\s*([^{;]+?)\s*$/.exec(text.trim());
-  if (arrowExpr) {
-    return jsNoopReturnExpr(arrowExpr[1]!, params);
+  const arrowBody = jsArrowExpressionBody(text.trim());
+  if (arrowBody !== undefined) {
+    return jsNoopReturnExpr(arrowBody, params);
   }
   const open = text.indexOf('{');
   const close = text.lastIndexOf('}');
@@ -5241,6 +5244,23 @@ function isJsNoopBody(
   const m = /^\s*return\s+([^;{}]+);\s*$/.exec(body);
   if (!m) return false;
   return jsNoopReturnExpr(m[1]!, params);
+}
+
+/**
+ * The expression body of an arrow function `(a) => expr` / `a => expr` that
+ * ends `text`, or undefined. A scan over the `=>` tokens (cognium-dev#1305
+ * R2): the regex it replaces, `(?:\([^)]*\)|[\w$]+)\s*=>\s*([^{;]+?)\s*$`,
+ * retried every start position and backtracked quadratically on method text.
+ */
+export function jsArrowExpressionBody(text: string): string | undefined {
+  for (let i = text.indexOf('=>'); i >= 0; i = text.indexOf('=>', i + 2)) {
+    const body = text.slice(i + 2);
+    if (body.includes('{') || body.includes(';')) continue;
+    if (!body.trim()) return undefined;
+    const head = text.slice(0, i).trimEnd();
+    if (head.endsWith(')') || /[\w$]$/.test(head)) return body.trim();
+  }
+  return undefined;
 }
 
 function jsNoopReturnExpr(expr: string, params: Set<string>): boolean {
