@@ -125,6 +125,37 @@ describe('cognium-dev#1663 ProcessStartInfo object initializer', () => {
     expect(init.r.taint.flows.find((f) => f.sink_type === 'command_injection')?.source_type).toBe('http_param');
   });
 
+  it('ArgumentList shell initializer is exploitable at http_param confidence (cognium-dev#1705)', async () => {
+    const code = `using System.Diagnostics;
+using Microsoft.AspNetCore.Mvc;
+
+[ApiController]
+public class ShellController : ControllerBase
+{
+    [HttpGet("run")]
+    public IActionResult Run([FromQuery] string cmd)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = "/bin/sh",
+            UseShellExecute = false,
+        };
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add(cmd);
+        Process.Start(psi);
+        return Ok();
+    }
+}
+`;
+    const { r, finding } = await cmdiFinding(code);
+    const flow = r.taint.flows.find((f) => f.sink_type === 'command_injection');
+    expect(flow?.source_type).toBe('http_param');
+    expect(flow?.confidence).toBeGreaterThan(0.7);
+    expect(flow?.source_line).toBe(8);
+    expect(finding?.severity).toBe('critical');
+    expect(finding?.exploitable).toBe(true);
+  });
+
   it('a helper parameter is not credited with another action\'s request input (cognium-dev#1677)', async () => {
     const code = `using System.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
