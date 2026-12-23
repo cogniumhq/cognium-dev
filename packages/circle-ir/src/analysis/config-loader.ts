@@ -574,7 +574,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
 
   // Python environment and I/O
   { method: 'getenv', class: 'os', type: 'env_input', severity: 'medium', return_tainted: true },
-  { method: 'get', class: 'environ', type: 'env_input', severity: 'medium', return_tainted: true },
+  // Python only: a JS/TS `env.get(name)` on a local Map matched `environ` by name (#1652).
+  { method: 'get', class: 'environ', type: 'env_input', severity: 'medium', return_tainted: true, languages: ['python'] },
   { method: 'input', type: 'io_input', severity: 'high', return_tainted: true },
   { method: 'read', type: 'file_input', severity: 'medium', return_tainted: true, languages: ['python'] },
   { method: 'readline', type: 'file_input', severity: 'medium', return_tainted: true },

@@ -539,6 +539,30 @@ function lineDefinitionLacksUse(lineCode: string, variable: string, via: string)
  * of `code` (one trimmed source line) binds: `e` in `} catch (e: unknown) {`,
  * `message` in `catch ({ message })`. Empty when the line opens no catch clause.
  */
+/**
+ * The parameter names of a callback whose body opens at the end of `code`
+ * (`(req, res) => {`, `async function (req, res) {`), or undefined when the
+ * line does not end by opening one.
+ */
+function callbackOpenedParams(code: string | undefined): string[] | undefined {
+  let head = (code ?? '').trimEnd();
+  if (!head.endsWith('{')) return undefined;
+  head = head.slice(0, -1).trimEnd();
+  const arrow = head.endsWith('=>');
+  if (arrow) head = head.slice(0, -2).trimEnd();
+  if (!head.endsWith(')')) return undefined;
+  const open = head.lastIndexOf('(');
+  if (open < 0) return undefined;
+  const list = head.slice(open + 1, -1);
+  if (list.includes(')')) return undefined;
+  // `function name(` before the list when it is not an arrow
+  if (!arrow && !/\bfunction\b/.test(head.slice(0, open))) return undefined;
+  const names = list.split(',')
+    .map(p => p.trim().replace(/^\.\.\./, '').split(/[:=\s]/)[0]!)
+    .filter(p => /^[A-Za-z_$][\w$]*$/.test(p));
+  return names.length > 0 ? names : undefined;
+}
+
 function catchBindingNames(code: string | undefined): Set<string> {
   const m = code ? /^(?:\}\s*)?catch\s*\(([^)]*)\)/.exec(code) : null;
   if (!m) return new Set();
@@ -669,8 +693,15 @@ function findInitialTaint(
     // The caught error is the program's own value (an `Error` it threw, with its
     // own message), not a continuation of the source's expression.
     const nextCatchNames = jsLike ? catchBindingNames(lineText?.(source.line + 1)?.trim()) : null;
+    // #1305 E2: a source line that opens a callback (`app.post('/r', async (req,
+    // res) => {`) seeds the first body line only when that line reads one of
+    // the callback's parameters: `const started = Date.now();` takes nothing
+    // from the request.
+    const openedParams = jsLike && !source.variable ? callbackOpenedParams(source.code) : undefined;
     for (const def of defsNextLine) {
       if (nextCatchNames?.has(def.variable)) continue;
+      if (openedParams && !openedParams.some(p =>
+        new RegExp(`(?<![\\w$.])${p.replace(/\$/g, '\\$')}(?![\\w$])`).test(lineText?.(source.line + 1) ?? p))) continue;
       // Only include if there's a call on the source line
       const callsOnSourceLine = callsByLine.get(source.line) ?? [];
       if (callsOnSourceLine.length > 0) {

@@ -47,7 +47,7 @@
   "packages/circle-ir/src/analysis/rust-literal-guard.ts": 10,
   "packages/circle-ir/src/analysis/sbom.ts": 15,
   "packages/circle-ir/src/analysis/scalar-derivation.ts": 18,
-  "packages/circle-ir/src/analysis/taint-matcher.ts": 32,
+  "packages/circle-ir/src/analysis/taint-matcher.ts": 24,
   "packages/circle-ir/src/analysis/taint-propagation.ts": 5,
   "packages/circle-ir/src/core/extractors/calls.ts": 4,
   "packages/circle-ir/src/core/ts-grammar-workarounds.ts": 3,
