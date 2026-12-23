@@ -1285,6 +1285,15 @@ export interface ProjectAnalysis {
    */
   failed_files?: Array<{ file: string; message: string }>;
   /**
+   * Files skipped because their analysis passed
+   * `AnalyzerOptions.fileWorkBudget` (cognium-dev#1328): the work charged, the
+   * budget, and the phase or pass whose charge passed it. Present only when
+   * the option is set and at least one file passed it. The same files are
+   * listed on every run with the same input and options. These files are
+   * absent from `files`; a consumer must report them, not treat them as clean.
+   */
+  work_budget_files?: Array<{ file: string; work: number; budget: number; phase: string }>;
+  /**
    * Files the HTTP-route phase (`cross-service-taint`) did not read because
    * they pass its size budget (a file over 512 KiB, or past 24 MiB of source
    * read in all), with the reason. Their per-file results are unchanged;

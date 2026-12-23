@@ -385,6 +385,27 @@ export interface AnalyzerOptions {
   fileTimeoutMs?: number;
 
   /**
+   * Deterministic work limit for analysing ONE file, in work units
+   * (cognium-dev#1328). `0` or omitted disables it, so existing callers see
+   * no change.
+   *
+   * `fileTimeoutMs` is wall-clock, so where it cuts a file depends on how busy
+   * the host is, and two identical runs can differ. This limit counts work
+   * instead: after each extraction phase, and before each pipeline pass, the
+   * file is charged its size, which is its syntax node count plus, once the
+   * data-flow graph is built, that graph's defs, uses and chains. The charges
+   * depend only on the file and the options, so the same file is cut at the
+   * same phase on every run and every host. When a charge passes the limit,
+   * `analyze()` throws an {@link AnalysisWorkBudgetError}; `analyzeProject`
+   * skips the file and lists it in `ProjectAnalysis.work_budget_files`.
+   *
+   * The count is taken between phases, so it cannot stop a phase that never
+   * returns: keep a wall-clock bound (`fileTimeoutMs`, or a watchdog through
+   * `onFileStart`) as the backstop.
+   */
+  fileWorkBudget?: number;
+
+  /**
    * Called when `analyze()` starts a file and again when it ends (also when it
    * throws). A caller that needs a hard bound on a file's time, which
    * `fileTimeoutMs` cannot give for one synchronous step, can watch from
@@ -1198,6 +1219,54 @@ export class AnalysisTimeoutError extends Error {
   }
 }
 
+/**
+ * Thrown by `analyze()` when `AnalyzerOptions.fileWorkBudget` is set and the
+ * file's analysis passes it (cognium-dev#1328). Every field is a pure function
+ * of the file and the options, so the same file fails the same way on every
+ * run.
+ */
+export class AnalysisWorkBudgetError extends Error {
+  readonly file: string;
+  /** Work charged so far, including the charge that passed the budget. */
+  readonly work: number;
+  readonly budget: number;
+  /** The phase or pass whose charge passed the budget. */
+  readonly phase: string;
+  constructor(file: string, work: number, budget: number, phase: string) {
+    super(`analysis of ${file} passed its work budget of ${budget} units (${work} at ${phase})`);
+    this.name = 'AnalysisWorkBudgetError';
+    this.file = file;
+    this.work = work;
+    this.budget = budget;
+    this.phase = phase;
+  }
+}
+
+/**
+ * The per-file work meter behind `AnalyzerOptions.fileWorkBudget`. `size` is
+ * what one phase costs: the file's syntax node count, plus the data-flow
+ * graph's size once `addSize` has been told it.
+ */
+class WorkMeter {
+  private work = 0;
+  private size = 0;
+  constructor(
+    private readonly file: string,
+    private readonly budget: number,
+  ) {}
+
+  addSize(units: number): void {
+    this.size += units;
+  }
+
+  /** Charge one phase; throws once the total passes the budget. */
+  charge(phase: string): void {
+    if (this.budget <= 0) return;
+    this.work += this.size;
+    if (this.work > this.budget) throw new AnalysisWorkBudgetError(this.file, this.work, this.budget, phase);
+  }
+}
+
 export async function analyze(
   code: string,
   filePath: string,
@@ -1240,8 +1309,10 @@ async function analyzeFile(
   }
 
   const fileTimeoutMs = options.fileTimeoutMs ?? 0;
-  // Wall-clock via Date.now(): --file-timeout-ms and --cross-file-budget-ms are wall-clock, so a scan with either one set can change between identical runs when the host is busy. Reproducible or CI-gated scans should leave both at 0 (cognium CLI flag help).
+  // Wall-clock via Date.now(): --file-timeout-ms and --cross-file-budget-ms are wall-clock, so a scan with either one set can change between identical runs when the host is busy. Reproducible or CI-gated scans should leave both at 0 (cognium CLI flag help), and use `fileWorkBudget` (#1328) for a per-file limit that is the same on every run.
   const fileDeadline = fileTimeoutMs > 0 ? Date.now() + fileTimeoutMs : 0;
+  // #1328: the deterministic alternative, charged at the same checkpoints.
+  const meter = new WorkMeter(filePath, options.fileWorkBudget ?? 0);
 
   // Markup preprocessor path (HTML + Vue SFC) — extract scripts and
   // delegate to the JS/TS analyzer. Vue SFCs are HTML-syntax-wrapped, so
@@ -1318,6 +1389,7 @@ async function analyzeFile(
   // about half the time, and before this the first check after parsing was
   // the first pipeline pass, so a file could overrun its limit by that much.
   const checkDeadline = (phase: string): void => {
+    meter.charge(phase);
     if (fileDeadline > 0 && Date.now() > fileDeadline) {
       throw new AnalysisTimeoutError(filePath, Date.now() - (fileDeadline - fileTimeoutMs), phase);
     }
@@ -1343,6 +1415,8 @@ async function analyzeFile(
   phaseEnd('parse', tParse);
   let analysed = false;
   try {
+  meter.addSize(tree.rootNode.descendantCount);
+  meter.charge('parse');
   if (fileDeadline > 0 && Date.now() > fileDeadline) {
     throw new AnalysisTimeoutError(filePath, Date.now() - (fileDeadline - fileTimeoutMs), 'parse');
   }
@@ -1452,6 +1526,7 @@ async function analyzeFile(
   const tDFG = phaseStart();
   const dfg     = buildDFG(tree, nodeCache, language);
   phaseEnd('buildDFG', tDFG);
+  meter.addSize(dfg.defs.length + dfg.uses.length + (dfg.chains?.length ?? 0));
   checkDeadline('buildDFG');
   const tRuntime = phaseStart();
   const runtimeRegistrations = extractRuntimeRegistrations(tree, nodeCache, language, imports);
@@ -1702,8 +1777,11 @@ async function analyzeFile(
   // the spring4shell pass can read a pom / Gradle file the same way
   // analyzeProject does from `options.resources` (#1659).
   const pipelineResources = resourcesWithJavaManifests(options);
-  const { results, findings } = pipeline.run(graph, code, language, config, pipelineResources,
-    fileDeadline > 0 ? { deadline: fileDeadline, onExpired: (phase) => new AnalysisTimeoutError(filePath, Date.now() - (fileDeadline - fileTimeoutMs), phase) } : undefined);
+  const { results, findings } = pipeline.run(graph, code, language, config, pipelineResources, {
+    deadline: fileDeadline,
+    onExpired: (phase) => new AnalysisTimeoutError(filePath, Date.now() - (fileDeadline - fileTimeoutMs), phase),
+    beforePass: (phase) => meter.charge(phase),
+  });
 
   const sinkFilter = results.get('sink-filter')    as SinkFilterResult;
   const interProc  = results.get('interprocedural') as InterproceduralPassResult;
@@ -2541,6 +2619,7 @@ async function analyzeProjectKeepingTrees(
   const fileAnalyses: Array<{ file: string; analysis: CircleIR }> = [];
   const timedOutFiles: Array<{ file: string; elapsed_ms: number; phase: string }> = [];
   const failedFiles: Array<{ file: string; message: string }> = [];
+  const workBudgetFiles: Array<{ file: string; work: number; budget: number; phase: string }> = [];
   const projectGraph = new ProjectGraph();
   const sourceLinesByFile = new Map<string, string[]>();
   // Page → its <script src> values, so a script only a page loads is in use.
@@ -2623,6 +2702,13 @@ async function analyzeProjectKeepingTrees(
         timedOutFiles.push({ file: filePath, elapsed_ms: err.elapsedMs, phase: err.phase });
         logger.warn('analyzeProject: file analysis timed out, skipping it', {
           file: filePath, elapsedMs: err.elapsedMs, phase: err.phase,
+        });
+        continue;
+      }
+      if (err instanceof AnalysisWorkBudgetError) {
+        workBudgetFiles.push({ file: filePath, work: err.work, budget: err.budget, phase: err.phase });
+        logger.warn('analyzeProject: file passed its work budget, skipping it', {
+          file: filePath, work: err.work, budget: err.budget, phase: err.phase,
         });
         continue;
       }
@@ -2836,6 +2922,9 @@ async function analyzeProjectKeepingTrees(
   }
   if (failedFiles.length > 0) {
     projectAnalysis.failed_files = failedFiles;
+  }
+  if (workBudgetFiles.length > 0) {
+    projectAnalysis.work_budget_files = workBudgetFiles;
   }
   if (projectSizeBudgetExceeded) {
     projectAnalysis.project_size_budget_exceeded = true;
