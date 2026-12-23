@@ -8,9 +8,9 @@ branding:
 
 inputs:
   path:
-    description: 'Path to scan (file or directory)'
+    description: 'Path to scan (file or directory). Defaults to the repository root, where `cognium init` writes cognium.config.json and whose paths its include globs are relative to.'
     required: false
-    default: './src'
+    default: '.'
   severity:
     description: 'Minimum severity level to report: low, medium, high, critical. Comma-separated for exact match (e.g. "critical,high").'
     required: false
@@ -40,9 +40,11 @@ inputs:
     required: false
     default: 'true'
   version:
-    description: 'cognium npm version to install (e.g. "5.0.0" or "latest")'
+    description: 'cognium npm version to install. Defaults to the version this release of the Action was tested with, so a workflow pinned to an Action tag installs a fixed CLI. "latest" is an explicit opt-in to whatever npm serves at run time.'
     required: false
-    default: 'latest'
+    # Kept equal to the cognium version in package-lock.json, which CI's
+    # self-scan runs (scripts/action-pins.test.mjs).
+    default: '5.2.0'
 
 outputs:
   sarif-file:
@@ -59,12 +61,10 @@ runs:
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
-      run: |
-        if [ "$INPUT_VERSION" = "latest" ]; then
-          npm install -g cognium
-        else
-          npm install -g "cognium@$INPUT_VERSION"
-        fi
+      # --ignore-scripts: cognium and its dependencies need no install
+      # scripts, and none should run in a job that may hold
+      # security-events: write.
+      run: npm install -g --ignore-scripts "cognium@${INPUT_VERSION}"
 
     - name: Run security scan
       id: scan

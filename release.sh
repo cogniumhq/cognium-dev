@@ -156,12 +156,18 @@ ${COMMITS:-"- (no commits since last release)"}
   local entry_file tmp
   entry_file=$(mktemp); tmp=$(mktemp)
   printf '%s\n' "$entry" > "$entry_file"
+  # The entry goes above the first `## [` heading. When that heading is
+  # `## [Unreleased]`, the curated notes under it ship in this version, so the
+  # heading is dropped and the notes follow the entry; otherwise a stale
+  # [Unreleased] block is left below the release (#402).
   awk -v entry_file="$entry_file" '
     /^## \[/ && !inserted {
       while ((getline line < entry_file) > 0) print line
       inserted=1
+      if ($0 ~ /^## \[Unreleased\][[:space:]]*$/) { skip_blank=1; next }
     }
-    { print }
+    skip_blank && $0 == "" { skip_blank=0; next }
+    { skip_blank=0; print }
   ' "$path" > "$tmp"
   mv "$tmp" "$path"
   rm "$entry_file"
