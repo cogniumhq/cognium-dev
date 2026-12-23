@@ -9,6 +9,7 @@
 
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
+import { generateFindings } from '../../src/analysis/findings.js';
 
 const wrap = (body: string, params = 'string file') => `using System.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
@@ -97,6 +98,40 @@ describe('cognium-dev#1663 ProcessStartInfo object initializer', () => {
     const startLine = wrap(shellInitializer).split('\n').findIndex((l) => /\bStart\s*\(/.test(l)) + 1;
     expect(cmdiFlows(r)).toEqual([startLine]);
     expect(cmdiSinks(r)).toEqual([startLine]);
+  });
+
+  it('shell initializer severity matches the constructor form (cognium-dev#1677)', async () => {
+    const ctor = `        Process.Start(new ProcessStartInfo("/bin/sh", "-c " + file));`;
+    const initCode = wrap(shellInitializer);
+    const ctorCode = wrap(ctor);
+    const initIr = await analyzeCs(shellInitializer);
+    const ctorIr = await analyzeCs(ctor);
+    const initFinding = generateFindings(
+      initIr.taint.sources,
+      initIr.taint.sinks,
+      initIr.dfg,
+      'ConvertController.cs',
+      initCode,
+      'csharp',
+      initIr.taint.sanitizers ?? [],
+      initIr.types,
+      initIr.taint.flows,
+    ).find((f) => f.type === 'command_injection');
+    const ctorFinding = generateFindings(
+      ctorIr.taint.sources,
+      ctorIr.taint.sinks,
+      ctorIr.dfg,
+      'ConvertController.cs',
+      ctorCode,
+      'csharp',
+      ctorIr.taint.sanitizers ?? [],
+      ctorIr.types,
+      ctorIr.taint.flows,
+    ).find((f) => f.type === 'command_injection');
+    expect(initFinding?.severity).toBe('critical');
+    expect(ctorFinding?.severity).toBe('critical');
+    expect(initFinding?.exploitable).toBe(true);
+    expect(initIr.taint.flows[0]?.source_type).toBe('http_param');
   });
 
   it('a tainted FileName in the initializer still reports', async () => {
