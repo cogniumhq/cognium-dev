@@ -7,8 +7,9 @@
  *   - A record's compact constructor (`P { … }`) is a
  *     `compact_constructor_declaration`, which no path extracted.
  *
- * Records themselves stay behind `navigationTypes` until the resolver's
- * name-only fallback is fixed (see the hold on #1308).
+ * Records themselves are in the default output since the resolver's
+ * name-only fallback stopped binding calls on imported library classes
+ * (see issue-1308-initializer-type-and-constant-bodies.test.ts).
  *
  * Fixtures in `tests/fixtures/java-enum-body/`, read through `analyze()` with
  * default options:
@@ -107,9 +108,9 @@ describe('#1308 Java enum members and record constructors', () => {
     expect(rec!.methods.map(m => m.name).sort()).toEqual(['Endpoint', 'host', 'port', 'url']);
   });
 
-  it('still leaves records out of the default output', async () => {
+  it('declares records in the default output too', async () => {
     const types = extractTypes(await parse(RECORD, 'java'), undefined, 'java');
-    expect(types.find(t => t.name === 'Endpoint')).toBeUndefined();
+    expect(types.find(t => t.name === 'Endpoint')?.is_record).toBe(true);
   });
 });
 

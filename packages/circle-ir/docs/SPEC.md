@@ -217,6 +217,7 @@ interface CallInfo {
     column: number;
   };
   in_method: string | null;  // Java: `<clinit>` / `<init>` in a static / instance initializer block or field initializer
+  in_type?: string | null;   // Java: nesting path of the type (`Outer.Inner`, `Op.ADD` for an enum constant body) when in_method is `<clinit>` / `<init>`
 }
 
 interface ArgumentInfo {
