@@ -200,6 +200,38 @@ public class ToolsController : Controller
     expect(cmdiFlows(r)).toEqual([starts[1]]);
   });
 
+  it('HTTP reattribute does not steal another action\'s FromQuery parameter (review #1680)', async () => {
+    const code = `using System.Diagnostics;
+using Microsoft.AspNetCore.Mvc;
+public class SplitController : Controller
+{
+    [HttpGet("a")]
+    public IActionResult A([FromQuery] string file) { return Ok(file); }
+
+    public void Helper(string x)
+    {
+        Process.Start("/bin/sh", "-c " + x);
+    }
+}
+`;
+    const r = await analyze(code, 'SplitController.cs', 'csharp');
+    const helperStart = code.split('\n').findIndex((l) => l.includes('Process.Start')) + 1;
+    const flow = (r.taint.flows ?? []).find((f) => f.sink_line === helperStart);
+    expect(flow?.source_type).toBe('interprocedural_param');
+    const findings = generateFindings(
+      r.taint.sources,
+      r.taint.sinks,
+      r.dfg,
+      'SplitController.cs',
+      code,
+      'csharp',
+      r.taint.sanitizers ?? [],
+      r.types,
+      r.taint.flows,
+    ).filter((f) => f.type === 'command_injection');
+    expect(findings.every((f) => f.severity !== 'critical')).toBe(true);
+  });
+
   it('a FileName written after the initializer keeps the sink', async () => {
     const body = `        var psi = new ProcessStartInfo
         {
