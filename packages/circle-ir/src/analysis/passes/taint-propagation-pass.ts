@@ -5073,7 +5073,10 @@ function detectExpressionScanFlows(
             const maskedArg = aargs.replace(/\b(?:int|uint|long|ulong|short|ushort|byte|double|float|decimal|bool|Int16|Int32|Int64|Double|Decimal|Boolean|Guid)\s*\.\s*(?:Try)?Parse\s*\((?:[^()]|\([^()]*\))*\)|\bConvert\s*\.\s*To(?:Int16|Int32|Int64|Double|Decimal|Boolean|Byte)\s*\((?:[^()]|\([^()]*\))*\)/g, '0');
             if (reachableA.length > 0 && argsReferenceTaintedVar(maskedArg, reachableA)) {
               const fromA = earliestSeed(reachableA);
-              sourcesWithVar.push({ ...fromA, variable: aobj, line: i + 1 });
+              // cognium-dev#1705: keep the request binding line on object seeds so
+              // argument-scan flows inherit http_* confidence like direct-param paths.
+              const seedLine = fromA.type.startsWith('http_') ? fromA.line : i + 1;
+              sourcesWithVar.push({ ...fromA, variable: aobj, line: seedLine });
               seeded.add(akey);
               added = true;
             }
@@ -5104,7 +5107,8 @@ function detectExpressionScanFlows(
           : rhs;
         if (reachable.length === 0 || !argsReferenceTaintedVar(rhsForTaint, reachable)) continue;
         const from = earliestSeed(reachable);
-        sourcesWithVar.push({ ...from, variable: obj, line: i + 1 });
+        const seedLine = from.type.startsWith('http_') ? from.line : i + 1;
+        sourcesWithVar.push({ ...from, variable: obj, line: seedLine });
         seeded.add(key);
         added = true;
       }
@@ -5444,6 +5448,8 @@ function detectExpressionScanFlows(
           // Note: DFG-flow filter handles sanitizer-guard suppression
           // via `sanitizedVars` (positive-evidence check).
 
+          const argScanMultiplier =
+            language === 'csharp' && source.type.startsWith('http_') ? 1 : 0.7;
           flows.push({
             source_line: source.line,
             sink_line:   sink.line,
@@ -5453,7 +5459,7 @@ function detectExpressionScanFlows(
               { variable: source.variable, line: source.line, type: 'source' as const },
               { variable: source.variable, line: sink.line,   type: 'sink'   as const },
             ],
-            confidence: source.confidence * sink.confidence * 0.7,
+            confidence: source.confidence * sink.confidence * argScanMultiplier,
             sanitized: false,
           });
           flowKeys.add(dedupKey);
