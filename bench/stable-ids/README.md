@@ -206,3 +206,77 @@ calls the engine, and feeds its declarations into the same `stable-labels@1`
 rule in `label.mjs`. `verify` and `check` need no JDK; `verify --relabel`
 and `seal --language java` require `javac` and `java` (JDK 17+) on `PATH`.
 
+
+## Move and rename set (`detectMoves`)
+
+`moves/cases-ts.mjs` (32 cases) and `moves/cases-java.mjs` (24 cases) are a
+seeded set of moves and renames, written for this repository as synthetic
+code (no repository text). Each case is a few files in two versions and the
+author's answer: `pairs` gives each declaration's true counterpart, and
+`removed` / `added` name declarations with none (distractors: a function
+deleted while a look-alike is added). Declarations are named
+`<file>#<enclosing names>.<name>`; the answers were written before the engine
+was run and never read from its output. The cases cover renames, moves across
+files and classes, moves with renames, signature changes, class, interface,
+enum, type-alias and constant renames, a file and a package move, a nested
+class pulled out, a function turned into a static method, small and shared
+bodies, edits from tiny to full rewrites, and look-alikes at similarity 0.59
+to 0.98.
+
+    node bench/stable-ids/moves.mjs                 # report (needs npm run build:all)
+    node bench/stable-ids/moves.mjs --json out.json ts-01 java-04
+    node bench/stable-ids/moves.mjs --strict        # exit 1 on a settled false match
+
+It derives ids for both versions (`keepBodyTokens`), calls `detectMoves` with
+`similarityBar: 0` and applies each bar itself. A predicted pair is correct
+when the case pairs its two ends, a false match when either end is a
+labelled declaration and the pair is not a true one, and unlabelled otherwise
+(nested callbacks, constructors). For each language and overall it prints:
+recall of the settled facts, settled false matches, whether every pair not
+settled is still one removal plus one addition, the hash candidates (bodies
+under the settling size, or shared), and per bar the recall of facts plus
+candidates, the similar-body false matches and the true pairs left unpaired,
+each with numerator and denominator.
+
+**Measured** (engine at this commit, set `sha256:3cd12797…`):
+
+| | |
+|---|---|
+| settled recall | 65.8% (50/76): 49 settled, 1 kept its id |
+| settled false matches | **0** (0/49) |
+| not settled, left as removed + added | 100.0% (26/26) |
+| hash candidates | 10 correct, 6 false (two identical bodies renamed together, and abstract methods) |
+| similar-body, bar 0.8 | recall with candidates 89.5% (68/76), false 6 of 14 candidates, 8 pairs unpaired |
+| similar-body, bar 0.9 | recall 89.5% (68/76), false 4 of 12 |
+| similar-body, bar 1.0 | recall 78.9% (60/76), false 0 |
+
+**The bar.** No bar below 1.0 has zero similar-body false matches: a
+look-alike can be closer than the true counterpart (`ts-28`: the true rename
+scores 0.966, an added sibling 0.977; `java-21`/`java-24`: `maxOf` against
+`minOf` scores 0.970). So similarity alone never settles a pair, and similar
+bodies stay candidates. The bar stays **0.8** as the candidate bar: from 0.7
+to 0.9 recall moves by one pair and the false share stays between 33% and
+43%; below 0.7 it admits rewrites at 0.36 to 0.67 with no fewer false
+matches. Facts come only from equal hashes, settled surroundings and
+qualified names, and on this set they have no false match.
+
+## Nested and anonymous functions
+
+`nested/cases.mjs` holds 22 pairs (13 TypeScript, 9 Java) with 57 nested
+functions: arrow callbacks, nested named functions, function expressions,
+Java lambdas, anonymous classes and a local class. In every pair the nested
+functions' own text is unchanged and only the enclosing body is edited:
+a statement added before or after them, one changed in place, one removed
+before them, or the statements moved into a new block. Each nested function
+is named by an anchor, text that occurs once in each version. Measurement
+only: this does not change `stable-labels@1`, which leaves nested functions
+out of the conformance score.
+
+    node bench/stable-ids/nested.mjs [--json out.json] [pair-id...]
+
+**Measured** (set `sha256:013a731c…`): nested functions keep their id in
+43.9% (25/57), all of them with their body id; named declarations in the same
+files keep theirs in 100.0% (110/110). By edit: 100% when a statement is
+changed in place (12/12) or added after them (13/13), 0% when one is added
+(0/21) or removed (0/5) before them or they are wrapped in a block (0/6),
+because the id carries the structural path inside the enclosing body.
