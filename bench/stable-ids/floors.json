@@ -1,0 +1,13 @@
+{
+  "set": "stable-ids-typescript",
+  "digest": "sha256:dee4a54702919b6b9d304ae8eafcc8a63e0eb74d7b328790622c11e77ad4fab0",
+  "label_rule": "stable-labels@1",
+  "precision": { "min_percent": 99 },
+  "recall": { "num": 3711, "den": 3711 },
+  "measured": {
+    "commit": "bd17bff1",
+    "command": "node bench/stable-ids/run.mjs score --nodes --json report.json",
+    "precision": { "num": 3711, "den": 3715 },
+    "recall": { "num": 3711, "den": 3711 }
+  }
+}

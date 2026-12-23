@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [4.29.0] - 2026-12-23
+
+### Changed
+
+- Lockstep release with circle-ir 4.29.0.
+- **The Action installs a fixed `cognium` by default** (#578). The `version` input defaulted to `latest`, so a workflow pinned to an Action tag still installed whatever npm served at run time. It now defaults to the exact `cognium` version this repository's lockfile installs and CI runs (5.2.0), and a test keeps the two equal. `latest` still works as an explicit opt-in. The install runs with `--ignore-scripts`.
+- **The Action scans the repository root by default** (#1633). The `path` input defaulted to `./src`, which fails with exit 2 in a repository without `src/`, and in one with an init-generated `cognium.config.json`, whose `include` globs are relative to the root while `cognium` 5.2 matches them against the scan path. The default is now `.`; set `path: ./src` to keep the old scope.
+
 ## [4.28.0] - 2026-12-20
 
 ### Changes
@@ -47,8 +57,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changes
 
 - feat(cli): cognium-dev forwards to cognium 5 (DO NOT MERGE before cognium 5.0.0 is published) (#1492)
-
-## [Unreleased]
 
 ### Changed
 
@@ -326,8 +334,6 @@ Note: #1283 (CI: cognium-ai regression scan, advisory) and #1284 (CI: engine ben
 - facts@1 schema (proposed) and Arrow emission behind emitFacts / --facts-arrow
 - fix(circle-ir): js-yaml load on js-yaml >= 4 or with a safe schema is not a deserialization sink (#1068)
 
-## [Unreleased]
-
 ### Fixed
 - **`recheck`: verdicts per flow inside a key** (report `cognium-recheck@0.4`; `@0.3`, `@0.2` and `@0.1` baselines are still read). The key is `cwe|file|declaration|rule`, so several flows of one rule in one method (two SQL sinks in one handler) share it, and the report kept only the first: fixing one flow while another stayed read `still-present` with nothing more, and a refactor that lost one of two flows, or a new flow of the same rule in the same method, was invisible. A finding now lists every distinct flow under its key (`flows: [{identity, line, evidence}]`, `identity` a hash of the flow identity, present when the key holds more than one). A verdict on a key that is still reported compares the key's flows (`flows: [{identity, verdict, line, sink}]`, each `still-present`, `gone`, `changed` or `new`): some baseline flows gone and others remaining is `still-present` with `partial: true`; a new flow of the same rule in the same method is a separate `new-high` / `new-other` entry with `newFlow: true` and the key, so it counts in `summary.newHigh` and fails the no-new-high rule. A flow whose sink, source or sanitizers were edited without being removed pairs with the edited after flow as `changed` (same sink code first, then line order), never `gone`. `--expect-gone` passes only when every flow of the key is gone; a partial fix fails with `reason: partial-fix` and `flows: {gone, remaining, new}` on the target. A key whose first flow was fixed while its declaration was re-keyed (an import above an anonymous handler) is matched by any of its other flows: `still-present`, not `gone`. The key and the one verdict per key are unchanged; the new fields are optional. The schema moves to `@0.4` because `verdicts` can now hold a second entry for a key (`newFlow`), and because a baseline must say whether it lists all flows: from `@0.4`, a finding without `flows` holds one flow; an earlier baseline gives no per-flow detail.
 - **`recheck`: a finding that moved to another file is `still-present` (`moved`), not `gone` plus a new finding**, when the move is evidenced (report stays `cognium-recheck@0.3`; the new fields are optional). The key and the flow identity both hold the file, so a method moved to another file or a class renamed with its file read as a false close plus a new issue (fingerprint survival on Java: on WebGoat `v2023.8`, 67 reported moved methods and 241 of 241 reported findings in renamed classes read `gone`). Evidence is a git rename or copy between the ref and the tree (`--changed-from`, `git diff -M -C`), a rename map from the caller (`--renames old=new[,…]` or `@file`, which also takes `git diff --name-status -M` lines; the new paths join `--changed`), or a declaration whose body settles as a move by its body hash (circle-ir `detectMoves`: equal hash, unique, at least 12 tokens). Findings now record `decl.kind`, `decl.bodyHash` and `decl.tokens` for that; a baseline written before them has no body-hash evidence. Under evidence, the one after finding in the file or declaration it moved to with the same flow identity (file left out; the source's file must be the same one or have moved with it) is the baseline finding: `still-present`, `reason: moved`, `matchedBy: move`, `movedFrom` (the baseline file; `file` is the new one), `rekeyedTo`, `moveEvidence`. More than one candidate, or a shared body hash, is `unknown` (`move-ambiguous`, `rekeyCandidates`), never `gone`. A move plus a real fix (a removed sink, an added sanitizer) is still `gone`, its reason taken from the file it moved to (`movedTo`) rather than `file-removed` / `declaration-removed`. `--expect-gone` on a moved finding fails: it is not gone. Without evidence nothing changes.
@@ -569,8 +575,6 @@ Note: #1283 (CI: cognium-ai regression scan, advisory) and #1284 (CI: engine ben
 - chore: release circle-ir@4.9.27, cognium-dev@4.9.27, @cognium/mcp-server@0.1.19 (#519)
 - fix(analyzer,cli): bound the analyzeProject per-file phase by project size (#424) (#512)
 - chore(deps-dev): bump the dev-tooling group with 3 updates (#498)
-
-## [Unreleased]
 
 ### Fixed
 - **#409: `.ts` files are parsed with the TypeScript grammar.** The CLI passed
