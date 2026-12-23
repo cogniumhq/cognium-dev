@@ -155,6 +155,9 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
         const sourceReachesCaller = isJs
           ? makeSourceReachesCaller(graph.ir, interProc.callEdges)
           : () => true;
+        const javaReturnedSourceReaches = language === 'java' && typeof ctx.code === 'string'
+          ? makeJavaReturnedSourceReaches(graph.ir, ctx.code)
+          : null;
 
         for (const sink of interProc.propagatedSinks) {
           if (sink.type === 'external_taint_escape') continue;
@@ -190,6 +193,21 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
               if (source.line > edge.callLine &&
                   !(callerRange !== null && (source.line < callerRange[0] || source.line > callerRange[1]))) continue;
               if (source.type === 'interprocedural_param' && source.confidence < 0.6) continue;
+              // cognium-dev#1700: a Java source in another method reaches this call
+              // through the call graph (C5 F4), but a source that is the method's
+              // `return` value leaves its method only through a call to it. Unless
+              // the calling method, or a method above it in the call chain, calls
+              // that method, nothing carries the value here (the yamlbeans
+              // `get(alias) { return anchors.get(alias); }` accessor credited to
+              // `findTagClass(tag)`).
+              if (
+                javaReturnedSourceReaches !== null &&
+                callerRange !== null &&
+                (source.line < callerRange[0] || source.line > callerRange[1]) &&
+                !javaReturnedSourceReaches(source.line, edge.callerMethod)
+              ) {
+                continue;
+              }
               // JS/TS (dogfood 2026-11-03): the source must be able to reach this
               // call — in the calling function, or in a function that calls it
               // (directly or through others). A read in an unrelated function
@@ -1383,6 +1401,66 @@ function isSubscribeCallbackForwardingToCallee(
   return new RegExp(`\\bthis\\.${calleeShort}\\s*\\(\\s*${escaped}\\b`).test(
     callLineText,
   );
+}
+
+/**
+ * cognium-dev#1700 — Java: may a source on a `return` line in another method reach
+ * a call made in `callerMethod`? Its value leaves that method only through a call
+ * to it, so it can reach the call only when `callerMethod`, or a method that calls
+ * it directly or further up, calls the source's method. Sources on any other kind
+ * of line (a field write in `doPost` read later in `doGet`) are not judged here.
+ * A call counts as a call to a method of this file when it has no receiver, or the
+ * receiver is `this`, `super` or a type declared in the file; `anchors.get(k)` on a
+ * `Map` field is not a call to the file's own `get`.
+ */
+function makeJavaReturnedSourceReaches(
+  ir: CircleIR,
+  code: string,
+): (sourceLine: number, callerMethod: string) => boolean {
+  const lines = code.split('\n');
+  const typeNames = new Set((ir.types ?? []).map(t => t.name));
+  const callees = new Map<string, Set<string>>();
+  const callersOf = new Map<string, Set<string>>();
+  for (const c of ir.calls ?? []) {
+    if (!c.in_method) continue;
+    const r = c.receiver;
+    if (r !== null && r !== 'this' && r !== 'super' && !typeNames.has(r)) continue;
+    let out = callees.get(c.in_method);
+    if (!out) { out = new Set(); callees.set(c.in_method, out); }
+    out.add(c.method_name);
+    let inn = callersOf.get(c.method_name);
+    if (!inn) { inn = new Set(); callersOf.set(c.method_name, inn); }
+    inn.add(c.in_method);
+  }
+  const ancestorsOf = (fn: string): Set<string> => {
+    const seen = new Set<string>([fn]);
+    const queue = [fn];
+    while (queue.length > 0) {
+      for (const c of callersOf.get(queue.shift()!) ?? []) {
+        if (!seen.has(c)) { seen.add(c); queue.push(c); }
+      }
+    }
+    return seen;
+  };
+  const methodOfLine = (line: number): string | null => {
+    let best: MethodInfo | null = null;
+    for (const t of ir.types ?? []) {
+      for (const m of t.methods ?? []) {
+        if (line < m.start_line || line > m.end_line) continue;
+        if (!best || m.end_line - m.start_line < best.end_line - best.start_line) best = m;
+      }
+    }
+    return best?.name ?? null;
+  };
+  return (sourceLine, callerMethod) => {
+    if (!/^\s*return\b/.test(lines[sourceLine - 1] ?? '')) return true;
+    const fn = methodOfLine(sourceLine);
+    if (fn === null) return true;
+    for (const a of ancestorsOf(callerMethod.split('.').pop() ?? callerMethod)) {
+      if (callees.get(a)?.has(fn)) return true;
+    }
+    return false;
+  };
 }
 
 function makeSourceReachesCaller(
