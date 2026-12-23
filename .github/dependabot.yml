@@ -66,3 +66,19 @@ updates:
       actions:
         patterns: ["*"]
         update-types: [minor, patch]
+
+  # The CI container image (node:22-bookworm), pinned by digest in the
+  # workflows' `container:` blocks (#592). Dependabot cannot read those, so
+  # .github/ci-image/Dockerfile carries the same reference for it to bump;
+  # copy the new digest into .github/workflows/ in the same pull request
+  # (scripts/ci-image.test.mjs fails until they match). Node majors are
+  # ignored: the tag is the Node line CI tests on, changed by hand.
+  - package-ecosystem: docker
+    directory: /.github/ci-image
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 1
+    ignore:
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]

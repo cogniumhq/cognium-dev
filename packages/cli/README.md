@@ -24,12 +24,15 @@ The Action keeps its path, so existing workflows keep working. It now installs a
 
 ```yaml
 - name: Run cognium scan
-  uses: cogniumhq/cognium-dev/packages/cli@cognium-dev-v4.26.0
+  uses: cogniumhq/cognium-dev/packages/cli@<commit-sha> # cognium-dev-vX.Y.Z
   with:
-    path: ./src
+    path: .
     format: sarif
     output: results.sarif
 ```
+
+- `version` defaults to the exact `cognium` version released with that Action tag, so pinning the Action also pins the CLI. Pass a version to choose another, or `latest` to take whatever npm serves at run time. The install runs with `--ignore-scripts`.
+- `path` defaults to `.`, the repository root. `cognium init` writes `cognium.config.json` there with `include` globs relative to the root, and `cognium` 5.2 matches those globs against the scan path, so scanning a subdirectory such as `./src` with an init-generated config finds no files and exits 2. Before this release the default was `./src`; set `path: ./src` to keep scanning only that directory.
 
 Grant `security-events: write` to the workflow token for the built-in SARIF upload (`upload-sarif: true`, the default).
 
