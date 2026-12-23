@@ -39,9 +39,13 @@ export function promoteCrossFilePathsToSinkFlows(
     );
     if (exists) continue;
 
+    // cognium-dev#1652 — a hop in another file names that file: its line is
+    // not a line of the sink file (read there, it lands on whatever happens
+    // to sit at that number, often a blank line).
     const path: TaintFlowStep[] = tp.hops.map((h, i) => ({
       variable: h.variable,
       line: h.line,
+      ...(h.file !== tp.sink.file ? { file: h.file } : {}),
       type: i === 0 ? 'source' : i === tp.hops.length - 1 ? 'sink' : 'use',
     }));
 
