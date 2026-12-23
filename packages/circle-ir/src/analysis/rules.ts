@@ -552,20 +552,49 @@ export interface SeverityContext {
   confidence?: number;
 }
 
+const SEVERITY_RANK: Record<Severity, number> = { low: 0, medium: 1, high: 2, critical: 3 };
+
+/**
+ * Highest severity a finding may carry for a given source/sink pair, or
+ * `undefined` when the source type imposes no cap.
+ *
+ * Environment variables and system properties (`env_input`) are set by
+ * whoever deploys the program, not by a remote caller, so a flow from them
+ * stays reported but is rated lower (cognium-dev#1138, #1637):
+ * - into `command_injection` / `code_injection`: at most `high`;
+ * - into any other sink: at most `medium`.
+ */
+export function sourceSeverityCap(
+  sourceType: string | undefined,
+  sinkType: SinkType | string,
+): Severity | undefined {
+  if (sourceType !== 'env_input') return undefined;
+  return sinkType === 'command_injection' || sinkType === 'code_injection' ? 'high' : 'medium';
+}
+
+/**
+ * Lower `severity` to the source-type cap from {@link sourceSeverityCap}.
+ * Never raises a severity.
+ */
+export function capSeverityForSource(
+  severity: Severity,
+  sourceType: string | undefined,
+  sinkType: SinkType | string,
+): Severity {
+  const cap = sourceSeverityCap(sourceType, sinkType);
+  return cap !== undefined && SEVERITY_RANK[severity] > SEVERITY_RANK[cap] ? cap : severity;
+}
+
 /**
  * Calculate severity based on source, sink, and path information.
+ * The result is capped by source type (see {@link sourceSeverityCap}).
  */
 export function calculateSeverity(context: SeverityContext): Severity {
-  const { sourceType, sinkType, pathExists, confidence = 0.5 } = context;
+  return capSeverityForSource(uncappedSeverity(context), context.sourceType, context.sinkType);
+}
 
-  // cognium-dev#1138 (decision A): operator-controlled env vars into SSRF /
-  // open-redirect sinks stay visible but must not gate at --severity high.
-  if (
-    sourceType === 'env_input' &&
-    (sinkType === 'ssrf' || sinkType === 'open_redirect')
-  ) {
-    return 'medium';
-  }
+function uncappedSeverity(context: SeverityContext): Severity {
+  const { sourceType, sinkType, pathExists, confidence = 0.5 } = context;
 
   const isCritical = isCriticalSink(sinkType);
   const isHigh = isHighSink(sinkType);

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Severity of taint findings from environment input is capped by sink (#1637, extends #1138).** A finding whose source is `env_input` (environment variables and system properties: `System.getenv`, `System.getProperty`, `process.env`, `os.environ`, `os.Getenv`, ...) is rated at most `high` into `command_injection` or `code_injection`, and at most `medium` into any other sink (`sql_injection`, `xss`, `path_traversal`, `ssrf`, `open_redirect`, ...). The cap only lowers: a severity already at or below it is unchanged. It applies in `calculateSeverity` (both severity sites of `generateFindings`) and in `analyzeForAPI` vulnerabilities. Which findings are reported, their confidence and `exploitable` are unchanged. The rule lives in `sourceSeverityCap` and `capSeverityForSource` in `src/analysis/rules.ts`.
 ### Fixed
 
 - **JS/TS: a Redis / Memcached client read is a `db_input` source whatever the receiver is named (#1372).** `<recv>.get|hGet|hget|mGet|mget|lRange|lrange(...)` now seeds a medium `db_input` source (return tainted) when the file imports `redis`, `ioredis` or `memcached` (`import` or `require`) and binds `<recv>`, a bare identifier or the property of `this.x`, with `= [await] [redis.]createClient(`, `= new Redis(`, `= new Memcached(`, or `= <client>.duplicate(` of such a binding. Before, only a receiver named `cache` (or one that looked like the `Redis` class) was seeded, so `const client = createClient(); client.get(key)` produced no source. A parameter that is merely named `client`, an `axios.create()` instance, a receiver declared as a `Map`, and a `createClient()` from a module that is not a cache client stay non-sources. The `cache` receiver keeps its behaviour; `this.cache.get` is now kept when the file assigns `this.cache` from a cache client.
