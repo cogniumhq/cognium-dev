@@ -2,8 +2,8 @@
 //
 // Parses Java sources with JDK 17's standard javac Compiler Tree API
 // (JavaAst.java), never with the engine's parser and never calling the engine.
-// Feeds the resulting declarations into the exact same stable-labels@1 rule
-// implemented in label.mjs.
+// Feeds the resulting declarations into the exact same labelling rule
+// (stable-labels@1, or @2 with nested functions) implemented in label.mjs.
 
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LABEL_RULE, labelFromDeclarations, summarize } from './label.mjs';
+import { LABEL_RULE, LABEL_RULE_V1, labelFromDeclarations, labelsNested, nestedPlaceholder, numberSteps, summarize } from './label.mjs';
 
 export { LABEL_RULE, summarize };
 
@@ -278,6 +278,7 @@ function placeholder(d) {
 
 function buildFileDecls(path, text, rawFile) {
   const mod = javaModulePath(path);
+  const fileOf = path;
   const rawDecls = rawFile.decls;
   const built = [];
   for (let i = 0; i < rawDecls.length; i++) {
@@ -311,6 +312,58 @@ function buildFileDecls(path, text, rawFile) {
     built.push(d);
   }
 
+  // Nested and anonymous functions (stable-labels@2): the enclosing
+  // declaration is the innermost one whose span holds the function, the
+  // parent the innermost nested function that does.
+  const nested = [];
+  const raws = rawFile.nested ?? [];
+  const holds = (o, n) => o.startPos <= n.startPos && n.endPos <= o.endPos && !(o.startPos === n.startPos && o.endPos === n.endPos);
+  const narrower = (a, b) => !b || a.endPos - a.startPos < b.endPos - b.startPos;
+  const items = raws.map((rn, i) => ({ rn, i }));
+  for (const it of items) {
+    let enc = null;
+    for (const d of built) if (holds(d._raw, it.rn) && narrower(d._raw, enc && enc._raw)) enc = d;
+    let par = null;
+    for (const o of items) if (o !== it && holds(o.rn, it.rn) && narrower(o.rn, par && par.rn)) par = o;
+    // A nested function belongs to the declaration nearest to it: a parent
+    // outside that declaration does not count.
+    if (par && enc && !holds(enc._raw, par.rn)) par = null;
+    it.enclosing = enc;
+    it.parent = par;
+    it.slot = it.rn.slot;
+    it.parentId = par ? 'n' + par.i : 'd' + enc.index;
+  }
+  items.sort((a, b) => a.rn.startPos - b.rn.startPos || b.rn.endPos - a.rn.endPos);
+  numberSteps(items);
+  const done = new Set();
+  const pathOf = it => {
+    if (!done.has(it)) {
+      it.path = it.parent ? pathOf(it.parent) + '/' + it.step : it.step;
+      done.add(it);
+    }
+    return it.path;
+  };
+  // A nested class is a container: each member that is itself a nested
+  // function or class (a method, a member class) is one placeholder in its text.
+  const reps = new Map();
+  for (const it of items) {
+    if (!it.parent || it.parent.rn.kind !== 'type' || (it.rn.kind !== 'method' && it.rn.kind !== 'type')) continue;
+    const g = reps.get(it.parent) ?? [];
+    g.push({ start: it.rn.startPos, end: it.rn.endPos, placeholder: nestedPlaceholder({ kind: it.rn.kind, step: it.step }) });
+    reps.set(it.parent, g);
+  }
+  for (const it of items) {
+    const rn = it.rn;
+    const e = it.enclosing;
+    const npath = pathOf(it);
+    const col = rn.startPos - (text.lastIndexOf('\n', rn.startPos - 1) + 1);
+    nested.push({
+      file: fileOf, module: mod, kind: rn.kind, name: rn.name, chain: e.isFile ? [] : [...e.chain, e.name], path: npath,
+      enclosingKey: e.key, key: e.key + '\u0000' + npath, line: rn.nameLine, start: rn.startLine, end: rn.endLine, col,
+      full: tokensOfSpans(text, [[rn.startPos, rn.endPos]], null, reps.get(it) ?? []),
+    });
+  }
+
   for (const d of built) {
     const rd = d._raw;
     const reps = d._members.map(m => ({ start: m._raw.startPos, end: m._raw.endPos, placeholder: placeholder(m) }));
@@ -326,7 +379,7 @@ function buildFileDecls(path, text, rawFile) {
     delete d._members;
   }
 
-  return { file: path, module: mod, decls: built, partial: !!rawFile.partial };
+  return { file: path, module: mod, decls: built, nested, partial: !!rawFile.partial };
 }
 
 /**
@@ -358,10 +411,12 @@ export function declarationsOfJava(path, text) {
 }
 
 /**
- * Label one Java commit pair using the exact same stable-labels@1 rule as
- * label.mjs. Parses all files of the pair in a single javac invocation.
+ * Label one Java commit pair using the exact same rule as label.mjs
+ * (`rule`: stable-labels@1, or @2 with nested functions). Parses all files
+ * of the pair in a single javac invocation.
  */
-export function labelJavaPair(files, read) {
+export function labelJavaPair(files, read, { rule = LABEL_RULE_V1 } = {}) {
+  const withNested = labelsNested(rule);
   const entries = [];
   const map = [];
   for (const f of files) {
@@ -377,6 +432,8 @@ export function labelJavaPair(files, read) {
   const results = declarationsOfJavaBatch(entries);
   const before = [];
   const after = [];
+  const nestedBefore = [];
+  const nestedAfter = [];
   const partialBefore = new Set();
   const partialAfter = new Set();
   for (let i = 0; i < results.length; i++) {
@@ -384,11 +441,13 @@ export function labelJavaPair(files, read) {
     if (map[i].side === 'before') {
       if (r.partial) partialBefore.add(r.file);
       before.push(...r.decls);
+      nestedBefore.push(...r.nested);
     } else {
       if (r.partial) partialAfter.add(r.file);
       after.push(...r.decls);
+      nestedAfter.push(...r.nested);
     }
   }
-  return labelFromDeclarations(files, { before, after, partialBefore, partialAfter });
+  return labelFromDeclarations(files, { before, after, partialBefore, partialAfter, ...(withNested ? { nestedBefore, nestedAfter } : {}) });
 }
 

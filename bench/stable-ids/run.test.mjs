@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonical, checkPair, fetchPairs, gitBlobId, licenceOf, loadManifest, pairDigest, setDigest, sha256 } from './pairs.mjs';
-import { checkProviderOutput, main, parseSelection, scoreSet, sealPairs, verifyManifest } from './run.mjs';
+import { checkProviderOutput, main, parseSelection, scoreSet, sealFrom, sealPairs, verifyManifest } from './run.mjs';
 import * as reference from './providers/reference.mjs';
 
 const tmp = mkdtempSync(join(tmpdir(), 'stable-ids-test-'));
@@ -35,6 +35,7 @@ function makeRepo() {
     '  one(): void { first(); }',
     '  two(): void { second(); }',
     '}',
+    'export function cb(xs: number[]) { return xs.map(x => x + 1) }',
     '',
   ].join('\n'));
   writeFileSync(join(repo, 'src', 'm.ts'), 'export function mv(x: number): number { return x + 1 }\n');
@@ -52,6 +53,7 @@ function makeRepo() {
     '  two(): void { second(); }',
     '  one(): void { first(); }',
     '}',
+    'export function cb(xs: number[]) { log(); return xs.map(x => x + 1) }',
     '',
   ].join('\n'));
   mkdirSync(join(repo, 'lib'));
@@ -126,6 +128,28 @@ test('verify accepts the sealed set and catches tampering', () => {
   writeFileSync(mp, savedManifest.replace(origin.before, origin.after));
   assert.ok(verifyManifest(setDir).problems.some(x => x.includes('pin digest')));
   writeFileSync(mp, savedManifest);
+});
+
+test('seal --from: the same pins under another rule, from the corpus', async () => {
+  const v1Dir = join(tmp, 'set-v1');
+  const v1 = sealFrom(setDir, { root, dir: v1Dir, rule: 'stable-labels@1' });
+  const v2 = loadManifest(setDir);
+  assert.equal(v1.label_rule, 'stable-labels@1');
+  assert.equal(v2.label_rule, 'stable-labels@2');
+  assert.equal(v1.pairs[0].digest, v2.pairs[0].digest, 'the pins are the same');
+  assert.notEqual(v1.digest, v2.digest, 'a new rule is a new digest');
+  assert.equal(v1.pairs[0].counts.nested, undefined);
+  assert.deepEqual(v2.pairs[0].counts.nested, { declarations: 1, stable: 1, body: 0, identity: 0, judgement: 0, added: 0 }, 'a statement added before the callback');
+  assert.deepEqual(verifyManifest(v1Dir, { relabel: true, root }).problems, []);
+  // @2 labels the named declarations exactly as @1 does.
+  const named = readFileSync(join(setDir, v2.pairs[0].labels), 'utf8').split('\n').filter(l => l && !l.includes('"nested":true'));
+  assert.deepEqual(named, readFileSync(join(v1Dir, v1.pairs[0].labels), 'utf8').split('\n').filter(Boolean));
+  const report = await scoreSet({ dir: v1Dir, root, provider: reference });
+  assert.equal(report.nested, undefined, 'an @1 set reports no nested functions');
+  const r2 = await scoreSet({ dir: setDir, root, provider: reference });
+  assert.equal(r2.nested.pairs, 1);
+  assert.equal(r2.nested.labelled, 1);
+  assert.deepEqual(r2.nested.metrics.recall, { value: 1, num: 1, den: 1 });
 });
 
 test('fetch writes the pinned files and deletes its clone; check catches edits', () => {

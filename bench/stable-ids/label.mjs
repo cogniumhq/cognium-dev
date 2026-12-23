@@ -11,8 +11,22 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 
-/** Version of the labelling rule. Bump it when any label could change. */
-export const LABEL_RULE = 'stable-labels@1';
+/**
+ * Versions of the labelling rule. A rule change that could change any label is
+ * a new version, sealed on its own: `@1` labels named declarations only; `@2`
+ * labels the same named declarations exactly as `@1` does and adds nested and
+ * anonymous functions. `LABEL_RULE` is the latest, which new seals use.
+ */
+export const LABEL_RULE_V1 = 'stable-labels@1';
+export const LABEL_RULE_V2 = 'stable-labels@2';
+export const LABEL_RULES = [LABEL_RULE_V1, LABEL_RULE_V2];
+export const LABEL_RULE = LABEL_RULE_V2;
+
+/** Whether `rule` labels nested and anonymous functions. */
+export function labelsNested(rule) {
+  if (!LABEL_RULES.includes(rule)) throw new Error(`unknown label rule ${rule}`);
+  return rule !== LABEL_RULE_V1;
+}
 
 let tsCache = null;
 
@@ -334,9 +348,9 @@ class Collector {
             const span = list.length === 1 ? s : v;
             const init = v.initializer;
             if (isFunctionValue(tk, init)) {
-              this.add(parent, { kind: 'function', name: v.name.text, signature: fnSig(tk, init), span, nameNode: v.name, inner: [init.body] });
+              this.add(parent, { kind: 'function', name: v.name.text, signature: fnSig(tk, init), span, nameNode: v.name, inner: [init.body], self: init });
             } else if (init && init.kind === K.ClassExpression) {
-              const d = this.add(parent, { kind: 'type', name: v.name.text, signature: typeParamsSig(tk, init), span, nameNode: v.name, inner: braceChildren(tk, init), container: true });
+              const d = this.add(parent, { kind: 'type', name: v.name.text, signature: typeParamsSig(tk, init), span, nameNode: v.name, inner: braceChildren(tk, init), container: true, self: init });
               this.classMembers(d, init.members);
             } else {
               this.add(parent, { kind: 'field', name: v.name.text, signature: v.type ? tk.text(v.type) : '_', span, nameNode: v.name, inner: init ? [init] : [] });
@@ -377,7 +391,7 @@ class Collector {
         case K.PropertyDeclaration: {
           const name = propName(tk, m.name);
           if (name === null) break;
-          this.add(parent, { kind: 'field', name, signature: stat + q + (m.type ? tk.text(m.type) : '_'), span: m, nameNode: m.name, inner: m.initializer ? [m.initializer] : [] });
+          this.add(parent, { kind: 'field', name, signature: stat + q + (m.type ? tk.text(m.type) : '_'), span: m, nameNode: m.name, inner: m.initializer ? [m.initializer] : [], self: isFunctionValue(tk, m.initializer) ? m.initializer : null });
           break;
         }
         default:
@@ -406,11 +420,191 @@ function placeholder(d) {
   return `@@${d.kind} ${d.name} ${d.signature}@@`;
 }
 
+// ---------------------------------------------------------------------------
+// Nested and anonymous functions (stable-labels@2).
+//
+// Every function or class that is not a declaration above and is not the
+// whole value of one (`const f = () => …`, a property set to an arrow
+// function): arrow functions, function expressions, function and class
+// declarations inside a body, class expressions, and the methods, accessors
+// and constructors of object literals and of those classes. Each one is keyed
+// by its enclosing declaration and a structural path: one step per nested
+// function from that declaration down, each step its slot (below) and its
+// ordinal among the functions with the same slot under the same parent.
+
+/** Expressions a function may be wrapped in without changing its slot. */
+function unwrapParent(tk, node) {
+  const K = tk.K;
+  let child = node;
+  let p = node.parent;
+  while (p && (p.kind === K.ParenthesizedExpression || p.kind === K.AsExpression || p.kind === K.SatisfiesExpression
+    || p.kind === K.NonNullExpression || p.kind === K.TypeAssertionExpression)) {
+    child = p;
+    p = p.parent;
+  }
+  return { child, p };
+}
+
+/** The short name of a callee: `f`, `.map`, or `<expr>`. */
+function calleeName(tk, e) {
+  const K = tk.K;
+  if (!e) return '<expr>';
+  if (e.kind === K.Identifier) return e.text;
+  if (e.kind === K.PropertyAccessExpression) return '.' + e.name.text;
+  if (e.kind === K.SuperKeyword) return 'super';
+  return '<expr>';
+}
+
+/** Own name of a nested function or class, or the name it is bound to; null when it has none. */
+function nestedName(tk, node) {
+  const K = tk.K;
+  if (node.kind === K.Constructor) return 'constructor';
+  if (node.name) {
+    const n = propName(tk, node.name);
+    if (n !== null) return n;
+  }
+  const { child, p } = unwrapParent(tk, node);
+  if (!p) return null;
+  if (p.kind === K.VariableDeclaration && p.initializer === child && p.name.kind === K.Identifier) return p.name.text;
+  if ((p.kind === K.PropertyAssignment || p.kind === K.PropertyDeclaration) && p.initializer === child) return propName(tk, p.name);
+  return null;
+}
+
+/** The slot of a nested function: what it is in the code around it, without positions. */
+function nestedSlot(tk, node) {
+  const K = tk.K;
+  const isClass = node.kind === K.ClassExpression || node.kind === K.ClassDeclaration;
+  if (node.kind === K.Constructor) return 'constructor';
+  if (node.kind === K.GetAccessor || node.kind === K.SetAccessor) {
+    const n = propName(tk, node.name);
+    return (node.kind === K.GetAccessor ? 'get ' : 'set ') + (n ?? '<computed>');
+  }
+  if (node.name) {
+    const n = propName(tk, node.name);
+    if (n !== null) return n;
+  }
+  const { child, p } = unwrapParent(tk, node);
+  if (p) {
+    switch (p.kind) {
+      case K.VariableDeclaration:
+        if (p.initializer === child && p.name.kind === K.Identifier) return p.name.text + '=';
+        break;
+      case K.PropertyAssignment:
+      case K.PropertyDeclaration:
+        if (p.initializer === child) return (propName(tk, p.name) ?? '<computed>') + ':';
+        break;
+      case K.BinaryExpression:
+        if (p.right === child && p.operatorToken.kind >= K.FirstAssignment && p.operatorToken.kind <= K.LastAssignment) {
+          return joinTokens(tk.tokens([p.left]).f) + '=';
+        }
+        break;
+      case K.CallExpression:
+      case K.NewExpression: {
+        const args = p.arguments ? [...p.arguments] : [];
+        const i = args.indexOf(child);
+        if (i >= 0) return (p.kind === K.NewExpression ? 'new ' : '') + calleeName(tk, p.expression) + '(' + i + ')';
+        if (p.expression === child) return '<call>';
+        break;
+      }
+      case K.ReturnStatement:
+      case K.ArrowFunction:
+        return '<return>';
+      case K.ExportAssignment:
+        return '<default>';
+      case K.JsxExpression:
+        if (p.parent && p.parent.kind === K.JsxAttribute) return propName(tk, p.parent.name) ?? '<jsx>';
+        return '<jsx>';
+      default:
+        break;
+    }
+  }
+  return isClass ? '<class>' : '<function>';
+}
+
+function nestedKind(tk, node) {
+  const K = tk.K;
+  if (node.kind === K.ClassExpression || node.kind === K.ClassDeclaration) return 'type';
+  if (node.kind === K.MethodDeclaration || node.kind === K.GetAccessor || node.kind === K.SetAccessor || node.kind === K.Constructor) return 'method';
+  return 'function';
+}
+
+/**
+ * Number the steps of nested functions: `slot#k`, k counting the earlier
+ * functions with the same slot under the same parent (source order).
+ * `list` holds `{ slot, parentId }` in source order; sets `step` on each.
+ */
+export function numberSteps(list) {
+  const seen = new Map();
+  for (const n of list) {
+    const k = n.parentId + '\u0000' + n.slot;
+    const i = seen.get(k) ?? 0;
+    seen.set(k, i + 1);
+    n.step = n.slot + '#' + i;
+  }
+}
+
+/** The placeholder of a nested class member in its class's text. */
+export function nestedPlaceholder(n) {
+  return `@@${n.kind} ${n.step}@@`;
+}
+
+/** The nested functions of one parsed file, keyed under the declarations `c` collected. */
+function nestedOf(tk, c) {
+  const K = tk.K;
+  const sf = tk.sf;
+  const FN = new Set([K.ArrowFunction, K.FunctionExpression, K.FunctionDeclaration, K.ClassExpression, K.ClassDeclaration,
+    K.MethodDeclaration, K.GetAccessor, K.SetAccessor, K.Constructor]);
+  const declAt = new Map(c.decls.map(d => [d.span, d]));
+  const selves = new Set(c.decls.map(d => d.self).filter(Boolean));
+  const out = [];
+  const visit = (node, enclosing, parent) => {
+    if (tk.isJSDoc(node)) return;
+    const d = declAt.get(node);
+    if (d) {
+      enclosing = d;
+      parent = null;
+    } else if (FN.has(node.kind) && !selves.has(node)) {
+      const start = node.getStart(sf);
+      const lc = sf.getLineAndCharacterOfPosition(start);
+      const n = {
+        node, enclosing, parent, slot: nestedSlot(tk, node), parentId: parent ? 'n' + parent.index : 'd' + c.decls.indexOf(enclosing),
+        kind: nestedKind(tk, node), name: nestedName(tk, node) ?? '<anonymous>',
+        line: node.name ? c.line(node.name.getStart(sf)) : lc.line + 1, start: lc.line + 1, end: c.line(node.getEnd()), col: lc.character,
+        index: out.length,
+      };
+      out.push(n);
+      parent = n;
+    }
+    for (const k of node.getChildren(sf)) visit(k, enclosing, parent);
+  };
+  visit(sf, null, null);
+  numberSteps(out);
+  for (const n of out) n.path = n.parent ? n.parent.path + '/' + n.step : n.step;
+  // A nested class is a container: each member that is itself a nested
+  // function (method, accessor, constructor) is one placeholder in its text.
+  const members = new Map();
+  for (const n of out) {
+    if (!n.parent || n.parent.kind !== 'type' || n.node.parent !== n.parent.node) continue;
+    const g = members.get(n.parent);
+    if (g) g.set(n.node, nestedPlaceholder(n)); else members.set(n.parent, new Map([[n.node, nestedPlaceholder(n)]]));
+  }
+  for (const n of out) n.full = tk.tokens([n.node], new Set(), members.get(n) ?? new Map());
+  return out.map(n => {
+    const e = n.enclosing;
+    const chain = e.kind === 'module-file' ? [] : [...e.chain, e.name];
+    return {
+      file: c.file, module: c.module, kind: n.kind, name: n.name, chain, path: n.path, enclosingKey: e.key,
+      key: e.key + '\u0000' + n.path, line: n.line, start: n.start, end: n.end, col: n.col, full: n.full,
+    };
+  });
+}
+
 /**
  * Parse one file version and return its declarations with their token views.
- * `partial` is true when the parser reported syntax errors.
+ * `partial` is true when the parser reported syntax errors. With `nested`,
+ * also the nested and anonymous functions (stable-labels@2).
  */
-export function declarationsOf(path, text) {
+export function declarationsOf(path, text, { nested = false } = {}) {
   const ts = loadTypeScript();
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(ts, path));
   const tk = new Tokenizer(ts, sf);
@@ -445,7 +639,9 @@ export function declarationsOf(path, text) {
   }));
   decls.forEach((d, i) => { d.index = i; });
   const partial = (sf.parseDiagnostics ?? []).length > 0;
-  return { file: path, module: c.module, decls, partial };
+  const result = { file: path, module: c.module, decls, partial };
+  if (nested) result.nested = nestedOf(tk, c);
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -498,28 +694,79 @@ function identityReason(b, added) {
  * order), the number of declarations only the later version has, and the edit
  * kinds the pair exercises.
  */
-export function labelPair(files, read) {
+export function labelPair(files, read, { rule = LABEL_RULE_V1 } = {}) {
+  const nested = labelsNested(rule);
   const before = [];
   const after = [];
+  const nestedBefore = [];
+  const nestedAfter = [];
   const partialBefore = new Set();
   const partialAfter = new Set();
   for (const f of files) {
     if (f.before) {
-      const r = declarationsOf(f.before, read('before', f.before));
+      const r = declarationsOf(f.before, read('before', f.before), { nested });
       if (r.partial) partialBefore.add(f.before);
       before.push(...r.decls);
+      if (nested) nestedBefore.push(...r.nested);
     }
     if (f.after) {
-      const r = declarationsOf(f.after, read('after', f.after));
+      const r = declarationsOf(f.after, read('after', f.after), { nested });
       if (r.partial) partialAfter.add(f.after);
       after.push(...r.decls);
+      if (nested) nestedAfter.push(...r.nested);
     }
   }
-  return labelFromDeclarations(files, { before, after, partialBefore, partialAfter });
+  return labelFromDeclarations(files, { before, after, partialBefore, partialAfter, ...(nested ? { nestedBefore, nestedAfter } : {}) });
 }
 
-/** Apply the stable-labels@1 rule to pre-parsed declarations from any language labeller. */
-export function labelFromDeclarations(files, { before, after, partialBefore, partialAfter }) {
+/**
+ * Label the nested and anonymous functions of the earlier side (stable-labels@2).
+ * `bKeys` / `aKeys` group the named declarations by identity.
+ */
+function labelNested(nestedBefore, nestedAfter, { bKeys, aKeys, partialBefore, partialAfter, afterOf }) {
+  const group = list => {
+    const m = new Map();
+    for (const d of list) m.set(d.key, (m.get(d.key) ?? 0) + 1);
+    return m;
+  };
+  const bCount = group(nestedBefore);
+  const aCount = group(nestedAfter);
+  const aByKey = new Map(nestedAfter.map(d => [d.key, d]));
+  const recs = [];
+  for (const b of nestedBefore) {
+    const rec = {
+      file: b.file, kind: b.kind, name: b.name, chain: b.chain.join('.'), signature: '', nested: true, path: b.path,
+      line: b.line, start: b.start, end: b.end, col: b.col,
+      label: null, change: null, reason: null, judgement: null, after: null,
+    };
+    if (partialBefore.has(b.file) || partialAfter.has(afterOf.get(b.file))) {
+      rec.judgement = 'parse-error';
+    } else if ((bKeys.get(b.enclosingKey) ?? []).length > 1 || (aKeys.get(b.enclosingKey) ?? []).length > 1
+      || bCount.get(b.key) > 1 || (aCount.get(b.key) ?? 0) > 1) {
+      rec.judgement = 'duplicate';
+    } else {
+      const a = aByKey.get(b.key);
+      if (a) {
+        rec.after = { file: a.file, line: a.line, start: a.start, end: a.end, col: a.col };
+        if (eq(b.full.w, a.full.w)) rec.label = 'stable';
+        else if (eq(b.full.f, a.full.f)) rec.judgement = 'formatting';
+        else Object.assign(rec, { label: 'changed', change: 'body' });
+      } else {
+        Object.assign(rec, { label: 'changed', change: 'identity', reason: aKeys.has(b.enclosingKey) ? 'removed' : 'parent-changed' });
+      }
+    }
+    recs.push(rec);
+  }
+  const bSet = new Set(nestedBefore.map(d => d.key));
+  return { records: recs, added: nestedAfter.filter(d => !bSet.has(d.key)).length };
+}
+
+/**
+ * Apply the labelling rule to pre-parsed declarations from any language
+ * labeller: stable-labels@1 to the named declarations, and with
+ * `nestedBefore` / `nestedAfter` also stable-labels@2's nested functions.
+ */
+export function labelFromDeclarations(files, { before, after, partialBefore, partialAfter, nestedBefore = null, nestedAfter = null }) {
   const moves = files.filter(f => f.before && f.after && f.before !== f.after);
   const afterOf = new Map(files.filter(f => f.before).map(f => [f.before, f.after]));
   const group = list => {
@@ -606,22 +853,46 @@ export function labelFromDeclarations(files, { before, after, partialBefore, par
     const { _a, ...rest } = r;
     return rest;
   });
-  records.sort((x, y) => (x.file < y.file ? -1 : x.file > y.file ? 1 : x.start - y.start || x.line - y.line || cmp(x.name, y.name) || cmp(x.kind, y.kind)));
-  return { records, added: added.length, kinds: [...kinds].sort() };
+  let nestedAdded = null;
+  if (nestedBefore) {
+    const n = labelNested(nestedBefore, nestedAfter, { bKeys, aKeys, partialBefore, partialAfter, afterOf });
+    records.push(...n.records);
+    nestedAdded = n.added;
+  }
+  // Named declarations sort as in stable-labels@1; a nested function sorts
+  // after the named declarations that start on its line, then by column.
+  records.sort((x, y) => {
+    if (x.file !== y.file) return x.file < y.file ? -1 : 1;
+    if (x.start !== y.start) return x.start - y.start;
+    if (!x.nested && !y.nested) return x.line - y.line || cmp(x.name, y.name) || cmp(x.kind, y.kind);
+    if (!x.nested || !y.nested) return x.nested ? 1 : -1;
+    return x.col - y.col || cmp(x.path, y.path);
+  });
+  const out2 = { records, added: added.length, kinds: [...kinds].sort() };
+  if (nestedBefore) out2.nested_added = nestedAdded;
+  return out2;
 }
 
 function cmp(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Counts by outcome over label records. */
-export function summarize(records) {
-  const s = { declarations: records.length, stable: 0, body: 0, identity: 0, judgement: 0 };
-  for (const r of records) {
-    if (r.judgement) s.judgement++;
-    else if (r.label === 'stable') s.stable++;
-    else if (r.change === 'body') s.body++;
-    else s.identity++;
-  }
+/**
+ * Counts by outcome over label records: named declarations at the top level,
+ * and with `nested` (stable-labels@2) the nested functions under `nested`.
+ */
+export function summarize(records, { nested = false } = {}) {
+  const count = list => {
+    const s = { declarations: list.length, stable: 0, body: 0, identity: 0, judgement: 0 };
+    for (const r of list) {
+      if (r.judgement) s.judgement++;
+      else if (r.label === 'stable') s.stable++;
+      else if (r.change === 'body') s.body++;
+      else s.identity++;
+    }
+    return s;
+  };
+  const s = count(records.filter(r => !r.nested));
+  if (nested) s.nested = count(records.filter(r => r.nested));
   return s;
 }

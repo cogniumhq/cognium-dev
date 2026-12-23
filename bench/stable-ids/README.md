@@ -5,6 +5,10 @@ harness that measures how well a provider's `ids@0.1` ids hold across them.
 For every declaration of the earlier commit in a touched file, the set records
 an expected label, **stable** or **changed**, worked out by the rule below.
 The harness reports the precision and recall of "stable" against those labels.
+The same pairs are sealed twice: under `stable-labels@1` (named declarations,
+this directory) and under `stable-labels@2`, which also labels nested and
+anonymous functions (`v2/`; see "Nested and anonymous functions
+(`stable-labels@2`)").
 
 Not part of any published package. The labels were sealed before any engine
 ids were run against the pairs: `manifest.json` carries a digest of every pin
@@ -29,6 +33,7 @@ with their own TypeScript); `manifest.json` records it, and
     node bench/stable-ids/run.mjs score --nodes         # also: node ids under stable bodies
     node bench/stable-ids/run.mjs score --provider bench/stable-ids/providers/reference.mjs
     node bench/stable-ids/run.mjs score --json out.json --strict [pair-id...]
+    node bench/stable-ids/run.mjs score --dir bench/stable-ids/v2   # @2: nested functions too
 
 `fetch`, `check` and `score` exit 1 when a pair is missing or differs from its
 pin, and `score` exits 1 when the provider fails on any file (the report then
@@ -133,7 +138,7 @@ gets a `judgement` reason instead of a label and is left out of the score:
 | `parse-error` | either version of the file has syntax errors |
 
 **Edit kinds.** Each pair lists the kinds it exercises, derived from its
-labels: `body`, `signature`, `rename`, `move`, `reorder` (matched members of
+named declarations' labels: `body`, `signature`, `rename`, `move`, `reorder` (matched members of
 one container whose relative order changed), `format` (a stable declaration
 whose comments or whitespace changed, or a `formatting` judgement), `add`,
 `remove`.
@@ -174,9 +179,9 @@ body the provider gave node ids for, how many kept every node id (bodies with
 none on either side are counted apart and never as kept); and the
 disagreements.
 
-`providers/reference.mjs` implements the labelling rule itself as ids. It
-scores 100% by construction and checks the harness and the labels, not an
-engine.
+`providers/reference.mjs` implements the labelling rule itself as ids (both
+versions, both languages). It scores 100% by construction and checks the
+harness and the labels, not an engine.
 
 ## Sealing
 
@@ -187,8 +192,16 @@ files, to cover every edit kind across several repositories and licences
 (`list` shows each pair's kinds). Choosing used only the labels, never engine
 output. Changing the labelling rule means a new rule version, a new seal and a
 new digest; `verify --relabel` re-derives every label from the fetched corpus
-and must reproduce the sealed files byte for byte (the manifest records the
-TypeScript version that sealed them).
+under the manifest's rule and must reproduce the sealed files byte for byte
+(the manifest records the TypeScript version that sealed them). An earlier
+rule's seal stays as it is, so its results stay reproducible: `@1` lives in
+this directory and `java/`, `@2` in `v2/` and `java/v2/`.
+
+    node bench/stable-ids/run.mjs seal --from bench/stable-ids --dir bench/stable-ids/v2 --rule stable-labels@2
+
+`seal --from` seals the pins of an existing set under another rule from the
+fetched corpus, without cloning: same pairs and pin digests, new labels, new
+set digest. `seal` defaults to the latest rule (`--rule` picks another).
 
 ## CI gate
 
@@ -224,8 +237,8 @@ Pass `--dir bench/stable-ids/java` to any command:
 
 The Java labeller (`label-java.mjs` + `JavaAst.java`) parses Java sources with
 JDK 17's standard `javac` Compiler Tree API (`com.sun.source.tree.*`), never
-calls the engine, and feeds its declarations into the same `stable-labels@1`
-rule in `label.mjs`. `verify` and `check` need no JDK; `verify --relabel`
+calls the engine, and feeds its declarations into the same rule in
+`label.mjs` (`stable-labels@1`, and `@2` for `java/v2/`). `verify` and `check` need no JDK; `verify --relabel`
 and `seal --language java` require `javac` and `java` (JDK 17+) on `PATH`.
 
 
@@ -292,7 +305,8 @@ a statement added before or after them, one changed in place, one removed
 before them, or the statements moved into a new block. Each nested function
 is named by an anchor, text that occurs once in each version. Measurement
 only: this does not change `stable-labels@1`, which leaves nested functions
-out of the conformance score.
+out of the conformance score; `stable-labels@2` (below) labels them on the
+conformance pairs.
 
     node bench/stable-ids/nested.mjs [--json out.json] [pair-id...]
 
@@ -302,3 +316,107 @@ files keep theirs in 100.0% (110/110). By edit: 100% when a statement is
 changed in place (12/12) or added after them (13/13), 0% when one is added
 (0/21) or removed (0/5) before them or they are wrapped in a block (0/6),
 because the id carries the structural path inside the enclosing body.
+
+## Nested and anonymous functions (`stable-labels@2`)
+
+`stable-labels@2` labels every named declaration exactly as `@1` does (the
+same records, byte for byte, in the same order) and adds a record, marked
+`"nested":true`, for each nested or anonymous function of the earlier
+commit. It is sealed on the same 30 TypeScript and 30 Java pairs, with the
+same pins, in `v2/` and `java/v2/`:
+
+    node bench/stable-ids/run.mjs verify --dir bench/stable-ids/v2
+    node bench/stable-ids/run.mjs score  --dir bench/stable-ids/v2
+    node bench/stable-ids/run.mjs score  --dir bench/stable-ids/java/v2
+
+**Nested functions.** TypeScript: arrow functions, function expressions,
+function and class declarations inside a body, class expressions, and the
+methods, accessors and constructors of object literals and of those classes,
+wherever they are (in a function body, a field's initializer, top-level
+statements). Java: lambdas, anonymous classes, local classes, and the methods
+of those classes. A function that is the whole value of a declaration `@1`
+labels (`const f = () => …`, a class property set to an arrow function, a Java
+field set to a lambda) is that declaration, not a nested function. Method
+references are not functions here.
+
+**Identity.** A nested function is the same on both sides when its enclosing
+declaration (the innermost `@1` declaration around it, or the file) has the
+same `@1` identity and its structural path is the same. The path has one step
+per nested function from the enclosing declaration down to it, and each step
+is a slot and an ordinal, `slot#k`, where `k` counts the earlier functions
+with the same slot under the same parent. The slot says what the function is
+in the code around it, never where: its own name (a function or class
+declaration, a named function expression, a method; `get x` / `set x`,
+`constructor`), else the name it is bound to (`x=` for a variable or
+assignment target, `key:` for an object property or class field), else the
+argument it is (`.map(0)`, `describe(1)`, `new Thread(0)`: the callee's last
+name and the argument's index), else `<return>`, `<default>`, `<call>` (an
+immediately called function), a JSX attribute's name, or `<function>` /
+`<class>` / `<lambda>` / `<anonymous>`. Parentheses and type assertions or
+casts around a function do not change its slot. So a statement added,
+removed or wrapped around a nested function leaves its identity alone; adding
+another callback in the same slot before it, or renaming or re-signing the
+enclosing declaration, changes it.
+
+**Tokens.** A nested function is read as the tokens of its whole text, with
+the two views of `@1` (as written, and without formatting). Functions nested
+inside it belong to its text. A nested class is a container: each member that
+is itself a nested function (a method, accessor or constructor, a Java member
+class) is one placeholder carrying its kind and step, so editing a member is a
+change to the member, not to the class.
+
+**Labels.** For a nested function of the earlier commit:
+
+| Case | Label |
+|---|---|
+| same identity, tokens equal as written | **stable** |
+| same identity, tokens differ without formatting | **changed** (body) |
+| no nested function with the same identity on the later side | **changed** (identity) |
+
+An identity change records `parent-changed` when the enclosing declaration has
+no partner, else `removed`. Set aside: `formatting` (the two differ only in
+formatting), `duplicate` (the enclosing declaration or the nested identity is
+not unique on either side), `parse-error`. The pair's `counts.nested` holds
+the outcomes and `added`, the nested functions only the later side has.
+Each record also carries the function's 0-based start column (`col`, UTF-16
+units). A nested record holds no signature; its text from the repository is
+the names in its path and its own name (`<anonymous>` when it has none, a Java
+anonymous class's simple type name).
+
+**Scoring.** `score` counts nested functions apart from the named
+declarations, which it reports exactly as for `@1`. A labelled nested function
+joins the provider's declaration (other than the file's) spanning the same
+lines, preferring those flagged `unstable:anonymous`; then the one starting at
+its column when the provider gives `start_column`; otherwise, when several
+remain, the one in the same place in source order among those on its lines.
+The predictions and their scoring are as for named declarations. The report
+adds a section with the pairs and files covered, the number of nested
+functions labelled, and their precision and recall of stable, how often a
+changed body keeps its id and a changed identity gets a new one, and a
+confusion table, each with numerator and denominator; `--json` writes it under
+`nested`, and per pair under `pairs[].nested`.
+
+**Measured** (circle-ir `ids@0.1` at this commit; named declarations are as
+under `@1`):
+
+| | TypeScript (`sha256:2fa40d95…`) | Java (`sha256:28a10e7e…`) |
+|---|---|---|
+| pairs covered | 30 (29 with nested functions, 126 files) | 30 (21 with nested functions, 36 files) |
+| nested functions labelled | 5890 (4535 stable, 684 body, 667 identity, 4 set aside) | 673 (519 stable, 10 body, 144 identity) |
+| precision of stable, nested | 98.7% (3376/3421) | 82.8% (516/623) |
+| recall of stable, nested | 74.4% (3376/4535) | 99.4% (516/519) |
+| changed body keeps its id, nested | 65.5% (448/684) | 90.0% (9/10) |
+| changed identity, new id, nested | 92.2% (615/667) | 4.9% (7/144) |
+| precision / recall of stable, named | 99.9% (3711/3715) / 100.0% (3711/3711) | 96.5% (3246/3363) / 100.0% (3246/3246) |
+
+Of the stable TypeScript nested functions, 773 get a new id and 357 a new
+body id: the engine keys a nested function by its position in the enclosing
+body, so a statement added or removed before it re-keys it. 883 of those 1130
+are in one file (`ky-03`, `test/hooks.ts`), where an import added at the top
+moves every top-level `test(…)` callback down one statement.
+
+Java's low precision of stable for nested functions comes from one file
+(`picocli-01`, `ExecuteLegacyTest.java`): its named declarations change
+identity under `@1` while the engine keeps their ids (110 named and 107 nested
+false stables there). The same file holds the 29 identity changes with no
+provider declaration, all methods of local classes.
