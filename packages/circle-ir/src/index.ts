@@ -12,6 +12,7 @@ export {
   analyzeProject,
   isAnalyzerInitialized,
   AnalysisTimeoutError,
+  AnalysisWorkBudgetError,
   resetAnalyzer,
   type AnalyzerOptions,
 } from './analyzer.js';
