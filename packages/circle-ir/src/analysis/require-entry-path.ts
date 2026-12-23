@@ -598,7 +598,120 @@ function collectEntryPointKeys(
     }
   }
   addCrossFileJsTsRouteHandlerEntryPoints(fileAnalyses, graph, entryPoints);
+  addDjangoUrlconfEntryPoints(fileAnalyses, graph, entryPoints);
   return entryPoints;
+}
+
+/** Django URLconf route functions: `path`, `re_path`, and the older `url`. */
+const DJANGO_ROUTE_CALLS: ReadonlySet<string> = new Set(['path', 're_path', 'url']);
+const DJANGO_URL_MODULES: ReadonlySet<string> = new Set(['django.urls', 'django.conf.urls']);
+
+/**
+ * A Django function-based view is wired in a URLconf
+ * (`path("lab", views.lab)` in `urls.py`), not by a decorator, so the
+ * per-method classifier sees an undecorated module function and cannot call
+ * it an entry point. When the same project also has decorated views
+ * (`@csrf_exempt`), Python has Tier-1 entry points, and every finding in an
+ * undecorated view was dropped as unreachable. Classify the view a URLconf
+ * names as a Tier-1 entry point.
+ *
+ * Only files that import `django.urls` / `django.conf.urls` are read, and only
+ * a view given as `module.func` (module imported) or as an imported `func`.
+ * `include(...)` and `View.as_view()` are not function views and are skipped.
+ */
+function addDjangoUrlconfEntryPoints(
+  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
+  graph: ProjectMethodGraph,
+  entryPoints: Set<string>,
+): void {
+  let knownFiles: ReadonlySet<string> | null = null;
+
+  for (const fa of fileAnalyses) {
+    if ((fa.analysis.meta.language ?? '').toLowerCase() !== 'python') continue;
+    const imports = fa.analysis.imports ?? [];
+    if (!imports.some(i => i.from_package !== null && DJANGO_URL_MODULES.has(i.from_package))) continue;
+
+    for (const call of fa.analysis.calls ?? []) {
+      if (call.receiver || !DJANGO_ROUTE_CALLS.has(call.method_name)) continue;
+      const view = call.arguments.find(a => a.position === 1)?.expression?.trim();
+      const ref = view?.match(/^([A-Za-z_]\w*)(?:\.([A-Za-z_]\w*))?$/);
+      if (!ref) continue;
+      const [, head, member] = ref;
+      const imp = imports.find(i => i.from_package && (i.alias ?? i.imported_name) === head);
+      if (!imp?.from_package) continue;
+
+      // `views.lab` with `from . import views` / `import app.views as views`:
+      // the module is the import itself. A bare `lab` with
+      // `from .views import lab`: the module is the import's package.
+      let modulePath: string;
+      let symbol: string;
+      if (member) {
+        modulePath = imp.imported_name === imp.from_package
+          ? imp.from_package
+          : imp.from_package.endsWith('.')
+            ? imp.from_package + imp.imported_name
+            : `${imp.from_package}.${imp.imported_name}`;
+        symbol = member;
+      } else {
+        modulePath = imp.from_package;
+        symbol = imp.imported_name;
+      }
+
+      knownFiles ??= new Set(fileAnalyses.map(f => f.file));
+      for (const target of resolvePythonModuleToScanFiles(fa.file, modulePath, knownFiles)) {
+        for (const key of graph.methodsByName.get(symbol) ?? []) {
+          const rec = graph.methodsByKey.get(key);
+          if (rec?.file === target && rec.className === '<module>') entryPoints.add(key);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Resolve a Python module path (`.views`, `..app.views`, `app.views`) to the
+ * scan file(s) that define it (`views.py` or `views/__init__.py`). A relative
+ * path resolves against the importing file's directory. An absolute one
+ * matches by path suffix; when several files match, the ones sharing the
+ * longest directory prefix with the importing file win.
+ */
+function resolvePythonModuleToScanFiles(
+  fromFile: string,
+  modulePath: string,
+  knownFiles: ReadonlySet<string>,
+): string[] {
+  const norm = (p: string): string => p.replace(/\\/g, '/');
+  const from = norm(fromFile);
+  const dots = modulePath.match(/^\.*/)![0].length;
+  const segments = modulePath.slice(dots).split('.').filter(Boolean);
+  if (segments.length === 0) return [];
+
+  if (dots > 0) {
+    let base = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '';
+    for (let i = 1; i < dots; i++) base = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : '';
+    const stem = [base, ...segments].filter(Boolean).join('/');
+    for (const f of knownFiles) {
+      const nf = norm(f);
+      if (nf === `${stem}.py` || nf === `${stem}/__init__.py`) return [f];
+    }
+    return [];
+  }
+
+  const rel = segments.join('/');
+  const matches = [...knownFiles].filter(f => {
+    const nf = norm(f);
+    return nf === `${rel}.py` || nf === `${rel}/__init__.py` || nf.endsWith(`/${rel}.py`) || nf.endsWith(`/${rel}/__init__.py`);
+  });
+  if (matches.length <= 1) return matches;
+  const shared = (f: string): number => {
+    const a = norm(f).split('/');
+    const b = from.split('/');
+    let n = 0;
+    while (n < a.length - 1 && n < b.length - 1 && a[n] === b[n]) n++;
+    return n;
+  };
+  const best = Math.max(...matches.map(shared));
+  return matches.filter(f => shared(f) === best);
 }
 
 /**

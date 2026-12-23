@@ -175,6 +175,7 @@ const PYTHON_TAINTED_PATTERNS = [
   { pattern: /\brequest\.POST\b/,              type: 'http_body'   as SourceType },
   { pattern: /\brequest\.META\b/,              type: 'http_header' as SourceType },
   { pattern: /\brequest\.FILES\b/,             type: 'file_input'  as SourceType },
+  { pattern: /\brequest\.COOKIES\b/,           type: 'http_cookie' as SourceType },
   { pattern: /\brequest\.query_params\b/,      type: 'http_param'  as SourceType },
   { pattern: /\brequest\.path_params\b/,       type: 'http_param'  as SourceType },
   { pattern: /\brequest\.query_string\b/,      type: 'http_param'  as SourceType },
