@@ -1009,6 +1009,21 @@ function processExpression(
       if (right && assignedValueUses.length > 0) recordMultiLineValue(right, def.id, assignedValueUses, isJavaScript);
       // A straight-line reassignment replaces any branch defs carried out (#596).
       alternateDefs.get(currentScope(scopeStack))?.delete(name);
+    } else if (left && isJavaScript && jsGlobalPropertyName(left) !== null) {
+      // `global.x = v` / `globalThis.x = v`: a def of the global property, so a
+      // later `global.x` read in the same function reaches it (cognium-dev#1372).
+      const name = jsGlobalPropertyName(left)!;
+      const def: DFGDef = {
+        id: defId++,
+        variable: name,
+        line: left.startPosition.row + 1,
+        ...jsColumn(left, isJavaScript),
+        kind: 'local',
+      };
+      defs.push(def);
+      currentScope(scopeStack).set(name, def.id);
+      if (right && assignedValueUses.length > 0) recordMultiLineValue(right, def.id, assignedValueUses, isJavaScript);
+      alternateDefs.get(currentScope(scopeStack))?.delete(name);
     } else if (left) {
       // Field access or array access - extract uses
       const leftUses = extractUses(left, useId, scopeStack, isJavaScript);
@@ -1051,6 +1066,22 @@ function processExpression(
   }
 
   return { defs, uses, nextDefId: defId, nextUseId: useId };
+}
+
+/**
+ * `global.x` / `globalThis.x` as the name the JS DFG tracks it under, or null
+ * when `node` is not a plain property read on the Node.js / ES global object.
+ * The object is a shared module-wide namespace, so a property written there
+ * and read back carries the written value (cognium-dev#1372 prp12).
+ */
+function jsGlobalPropertyName(node: Node): string | null {
+  if (node.type !== 'member_expression') return null;
+  const obj = node.childForFieldName('object');
+  const prop = node.childForFieldName('property');
+  if (!obj || !prop || obj.type !== 'identifier' || prop.type !== 'property_identifier') return null;
+  const objName = getNodeText(obj);
+  if (objName !== 'global' && objName !== 'globalThis') return null;
+  return `${objName}.${getNodeText(prop)}`;
 }
 
 /**
@@ -1120,6 +1151,21 @@ function extractUses(
   let id = startId;
 
   walkTreeForUses(node, (n) => {
+    // A `global.x` / `globalThis.x` read uses the property's own def (#1372).
+    const globalProp = isJavaScript ? jsGlobalPropertyName(n) : null;
+    if (globalProp !== null) {
+      const reachingDef = findReachingDef(globalProp, scopeStack);
+      if (reachingDef !== null) {
+        uses.push({
+          id: id++,
+          variable: globalProp,
+          line: n.startPosition.row + 1,
+          ...jsColumn(n, isJavaScript),
+          def_id: reachingDef,
+        });
+      }
+      return;
+    }
     if (n.type === 'identifier') {
       // Check if it's not a method name or type name
       const parent = n.parent;
