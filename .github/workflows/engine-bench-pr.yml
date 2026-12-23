@@ -228,7 +228,9 @@ jobs:
           B="$GITHUB_WORKSPACE/bench"
           val() { grep -m1 -oE "(^| )$1=[0-9]+" "$B/owasp-diff.txt" 2>/dev/null | cut -d= -f2; }
           snap() { grep -m1 -oE '^snapshot: [0-9]+ files, [0-9]+ signatures, [0-9]+ errors, [0-9]+s' "$1" 2>/dev/null | sed 's/^snapshot: //'; }
-          fp="$(grep -m1 -oE 'fp_gain=[0-9]+' "$B/fp-gate.txt" 2>/dev/null | cut -d= -f2)"
+          # `|| true`: a run that stopped before the gates has no fp-gate.txt,
+          # and under -e/pipefail the failed grep would end the summary here.
+          fp="$(grep -m1 -oE 'fp_gain=[0-9]+' "$B/fp-gate.txt" 2>/dev/null | cut -d= -f2 || true)"
           {
             echo "## Engine bench: OWASP BenchmarkJava"
             echo
