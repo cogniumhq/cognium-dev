@@ -14,6 +14,7 @@
  * Depends on: taint-matcher, constant-propagation
  */
 
+import { jsEnvReadOnlyInOptionsArg } from '../js-options-object.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { SHELL_OPTION_ON } from '../js-spawn-argv.js';
 import type { TaintSource, TaintSink, TaintSanitizer, TypeInfo, ImportInfo, CallInfo, SourceType, SastFinding, DFG } from '../../types/index.js';
@@ -3094,6 +3095,9 @@ function findJavaScriptAssignmentSources(
 
       for (const { pattern, type } of patterns) {
         if (pattern.test(rhs)) {
+          // #1637: `x = openStore({ pin: process.env.PIN })` — the env value
+          // is one field of the options object, not the call's result.
+          if (type === 'env_input' && jsEnvReadOnlyInOptionsArg(rhs)) break;
           const alreadyExists = sources.some(s => s.line === lineNumber && s.type === type && s.variable === varName);
           if (!alreadyExists) {
             sources.push({

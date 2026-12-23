@@ -1602,7 +1602,11 @@ function extractJSParameters(params: Node): ParameterInfo[] {
     } else if (child.type === 'assignment_pattern') {
       // Default parameter: x = defaultValue
       const leftNode = child.childForFieldName('left');
-      if (leftNode && leftNode.type === 'identifier') {
+      // A destructuring parameter with a default (`{ zone = 'UTC' } = {}`)
+      // keeps its pattern text as the name, like one without a default, so
+      // later parameters keep their positions (cognium-dev#1637).
+      if (leftNode && (leftNode.type === 'identifier'
+          || leftNode.type === 'object_pattern' || leftNode.type === 'array_pattern')) {
         parameters.push({
           name: getNodeText(leftNode),
           type: null,
