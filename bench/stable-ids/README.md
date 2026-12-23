@@ -190,6 +190,28 @@ new digest; `verify --relabel` re-derives every label from the fetched corpus
 and must reproduce the sealed files byte for byte (the manifest records the
 TypeScript version that sealed them).
 
+## CI gate
+
+`.github/workflows/stable-ids.yml` runs `verify`, `fetch`, `check` and
+`score --nodes --json` for this set on one x86_64 and one arm64 GitHub-hosted
+runner, weekly and on changes under `packages/circle-ir/src/stable-ids/` or
+this directory, with the corpus under `$RUNNER_TEMP/corpora`. It then runs:
+
+    node bench/stable-ids/gate.mjs floors report.json      # against floors.json
+    node bench/stable-ids/gate.mjs compare a.json b.json   # x86_64 against arm64
+
+`floors.json` records, for the sealed set digest, the lowest precision of
+stable the gate accepts (99%) and the recall of stable last measured, as an
+integer count (`num` of `den`), so any drop is a failure and raising the floor
+is a visible change to that file. `compare` fails when the two reports differ
+in anything but `provider.entry`, the absolute path of the provider's entry
+point. When an engine change raises recall, record the new count; when it
+lowers it on purpose, lower it in the same pull request and say why. A new
+seal changes the digest and the denominator, and the gate asks for the floors
+to be recorded again. If no arm64 runner is available to the repository, set
+the repository variable `STABLE_IDS_ARM64` to `off`: the x86_64 leg still
+gates, and the comparison is skipped.
+
 ## Java conformance set
 
 A sibling 30-pair Java set lives in `bench/stable-ids/java/` (`stable-ids-java`).

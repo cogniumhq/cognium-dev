@@ -99,7 +99,7 @@ test('rc-tag: every job on ubuntu-latest, in the node container', () => {
   assert.deepEqual(Object.keys(j), ['gate', 'build', 'tag']);
   for (const [name, text] of Object.entries(j)) {
     assert.match(text, /^ {4}runs-on: ubuntu-latest$/m, name);
-    assert.match(text, /^ {6}image: node:22-bookworm$/m, name);
+    assert.match(text, /^ {6}image: node:22-bookworm@sha256:[0-9a-f]{64}$/m, name);
   }
   assert.equal([...RC_TAG.matchAll(/runs-on:/g)].length, 3);
 });
@@ -131,7 +131,7 @@ test('release-readiness: both jobs on ubuntu-latest, in the node container', () 
   assert.deepEqual(Object.keys(j), ['review', 'notes']);
   for (const [name, text] of Object.entries(j)) {
     assert.match(text, /^ {4}runs-on: ubuntu-latest$/m, name);
-    assert.match(text, /^ {6}image: node:22-bookworm$/m, name);
+    assert.match(text, /^ {6}image: node:22-bookworm@sha256:[0-9a-f]{64}$/m, name);
   }
 });
 

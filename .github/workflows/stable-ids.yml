@@ -1,0 +1,112 @@
+name: stable-ids conformance
+
+# Scores circle-ir's stable ids against the pinned TypeScript conformance set
+# (bench/stable-ids/, README "CI gate") on one x86_64 and one arm64 runner, and
+# fails when:
+#   - precision of stable drops below the percentage in bench/stable-ids/floors.json,
+#   - recall of stable drops below the count recorded there,
+#   - the two architectures produce different reports (provider.entry aside).
+#
+# Both legs are GitHub-hosted (ubuntu-24.04 and ubuntu-24.04-arm; arm64
+# GitHub-hosted runners are available to public repositories), so no PR code
+# reaches a persistent runner. If the arm64 runner is not available to this
+# repository, set the repository variable STABLE_IDS_ARM64 to `off`: the arm64
+# leg and the comparison are then skipped and the x86_64 leg still gates.
+
+on:
+  pull_request:
+    paths:
+      - 'packages/circle-ir/src/stable-ids/**'
+      - 'bench/stable-ids/**'
+      - '.github/workflows/stable-ids.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/circle-ir/src/stable-ids/**'
+      - 'bench/stable-ids/**'
+      - '.github/workflows/stable-ids.yml'
+  # Node ids (`score --nodes`) also depend on the parser and the analysis, which
+  # change outside src/stable-ids/; the weekly run catches those.
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-ids-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  score:
+    name: stable-ids score (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(vars.STABLE_IDS_ARM64 == 'off' && '["x86_64"]' || '["x86_64", "arm64"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      # The default provider loads packages/circle-ir/dist/index.js, and the
+      # node ids need the grammars that build:all copies into dist/wasm.
+      - run: npm run build:all
+
+      # The corpus lands under $CORPUS_ROOT, outside the checkout (README).
+      - name: verify, fetch, check, score
+        env:
+          CORPUS_ROOT: ${{ runner.temp }}/corpora
+        run: |
+          set -euo pipefail
+          mkdir -p "$CORPUS_ROOT" "$RUNNER_TEMP/stable-ids"
+          node bench/stable-ids/run.mjs verify
+          node bench/stable-ids/run.mjs fetch
+          node bench/stable-ids/run.mjs check
+          node bench/stable-ids/run.mjs score --nodes --json "$RUNNER_TEMP/stable-ids/report-${{ matrix.arch }}.json"
+
+      - name: Gate on the recorded floors
+        run: node bench/stable-ids/gate.mjs floors "$RUNNER_TEMP/stable-ids/report-${{ matrix.arch }}.json"
+
+      - name: Upload report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stable-ids-report-${{ matrix.arch }}
+          path: ${{ runner.temp }}/stable-ids/report-${{ matrix.arch }}.json
+          retention-days: 30
+          if-no-files-found: error
+
+  compare:
+    name: stable-ids reports match across architectures
+    needs: score
+    if: vars.STABLE_IDS_ARM64 != 'off'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: stable-ids-report-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/stable-ids
+
+      - name: Compare the x86_64 and arm64 reports
+        run: node bench/stable-ids/gate.mjs compare "$RUNNER_TEMP/stable-ids/report-x86_64.json" "$RUNNER_TEMP/stable-ids/report-arm64.json"

@@ -36,3 +36,49 @@ test('every npm version call in release.sh skips the workspace reify', () => {
     assert.match(line, /--workspaces-update=false\b/, `missing --workspaces-update=false:\n${line.trim()}`);
   }
 });
+
+// --- CHANGELOG pre-population (#402) ---
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+
+/** Runs release.sh's prepend_changelog on `text` in a throwaway git repo. */
+function prepend(text) {
+  const src = readFileSync(RELEASE, 'utf8');
+  const fn = /^prepend_changelog\(\) \{\n[\s\S]*?^\}\n/m.exec(src);
+  assert.ok(fn, 'prepend_changelog not found in release.sh');
+  const dir = mkdtempSync(join(tmpdir(), 'changelog-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-C', dir, ...args], { stdio: 'pipe' });
+    git('init', '-q');
+    writeFileSync(join(dir, 'CHANGELOG.md'), text);
+    git('add', '.');
+    git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'fix: a change');
+    const script = `set -euo pipefail\ncd "${dir}"\nNEW_VERSION=9.9.9\nTODAY=2026-01-01\n${fn[0]}\nprepend_changelog . "" CHANGELOG.md\n`;
+    execFileSync('bash', ['-c', script], { stdio: 'pipe' });
+    return readFileSync(join(dir, 'CHANGELOG.md'), 'utf8');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('prepend_changelog folds [Unreleased] into the new version', () => {
+  const out = prepend('# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- curated note\n\n## [9.9.8] - 2025-12-31\n\n- old\n');
+  assert.doesNotMatch(out, /\[Unreleased\]/);
+  assert.match(out, /## \[9\.9\.9\] - 2026-01-01\n\n### Changes\n\n- fix: a change\n\n### Fixed\n\n- curated note\n\n## \[9\.9\.8\]/);
+});
+
+test('prepend_changelog without [Unreleased] inserts above the last release', () => {
+  const out = prepend('# Changelog\n\n## [9.9.8] - 2025-12-31\n\n- old\n');
+  assert.match(out, /# Changelog\n\n## \[9\.9\.9\] - 2026-01-01\n\n### Changes\n\n- fix: a change\n\n## \[9\.9\.8\] - 2025-12-31\n\n- old\n$/);
+});
+
+test('no CHANGELOG carries [Unreleased] below a released version', () => {
+  for (const pkg of ['circle-ir', 'cli']) {
+    const text = readFileSync(join(REPO, 'packages', pkg, 'CHANGELOG.md'), 'utf8');
+    const headings = [...text.matchAll(/^## \[([^\]]+)\]/gm)].map((m) => m[1]);
+    const stale = headings.slice(1).filter((h) => h === 'Unreleased');
+    assert.deepEqual(stale, [], `${pkg}: [Unreleased] must be the first section or absent`);
+  }
+});

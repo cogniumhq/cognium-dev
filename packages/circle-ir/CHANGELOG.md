@@ -567,8 +567,6 @@ Every pull request merged since `circle-ir-v4.23.0`, newest first.
 - fix(circle-ir): Java callee param seeds — arity keys, qualified calls (#814)
 - fix(circle-ir): Java same-file callee parameter taint seeding
 
-## [Unreleased]
-
 ### Fixed
 
 - **JS/TS: a request value used as a regex pattern on the line it is read (`new RegExp(req.query.p)`) reports `redos` (CWE-1333).** `redos` was missing from the request sources' reach map, so the inline flow was never produced; only a value passed through a local reached the sink. The inline flow is emitted only when the request value sits in the sink's pattern argument (a request value as the subject, `req.query.q.match(/x/)` or Java `request.getParameter("x").matches("…")`, does not count). `escapeRegExp` (lodash), `escapeStringRegexp` (`escape-string-regexp`) and `escapeRegex` sanitize `redos`, so escaping the value reads `gone` in `cognium-dev recheck`. Fixtures under `tests/fixtures/redos-request-pattern/`.
@@ -704,8 +702,6 @@ Every pull request merged since `circle-ir-v4.23.0`, newest first.
 - fix(circle-ir): a fixed program that runs its argv as a command keeps the command_injection sink (#1066) (#1071)
 - facts@1 schema (proposed) and Arrow emission behind emitFacts / --facts-arrow
 - fix(circle-ir): js-yaml load on js-yaml >= 4 or with a safe schema is not a deserialization sink (#1068)
-
-## [Unreleased]
 
 ### Added
 - **`parsePnpmLockImporterDependencies(pnpmLock)`: one dependency set per pnpm workspace importer (#1005, dependency tool T-DT3.8 library half).** Each set holds only what that importer reaches, following `link:` workspace packages (their production and optional dependencies; a dev link makes everything behind it `dev`), with `scope` (the strongest way the importer reaches the package, also through diamond-shaped workspace links), `direct` and a shortest `via` path within that scope. Pass each set to `matchAdvisories` to name the projects an advisory reaches. Additive: `parsePnpmLockDependencies` and `collectDependencies` are unchanged.
@@ -1387,8 +1383,6 @@ trustbound each gain true positives from the switch fix. On Juliet Java 1.3
 - fix(csharp): register ASP.NET Core Response.WriteAsync as an xss sink (#503) (#510)
 - chore(deps-dev): bump the dev-tooling group with 3 updates (#498)
 - agent: fix #501, #504 (#505)
-
-## [Unreleased]
 
 ### Fixed
 - **JS/TS: Angular `DomSanitizer.bypassSecurityTrust*` fires as an `xss` sink again (#1171).** It is registered as the sink (#184), but it was also on the JS XSS sanitizer list, so sink-filter Stage 7 dropped every such sink on its own line. It is off the sanitizer list now. Real sanitizers on the line (DOMPurify, `escapeHtml`, …) still suppress, and a literal argument is still not a flow.
@@ -15553,8 +15547,6 @@ suite: 2379 passed, 1 skipped.
 
 - docs: pre-write 3.23.5 CHANGELOG entries
 - fix(circle-ir): yaml.safe_load is not a CWE-502 sink (#4)
-
-## [Unreleased]
 
 ## [3.24.0] - 2026-05-30
 
