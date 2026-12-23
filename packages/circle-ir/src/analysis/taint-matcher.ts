@@ -672,7 +672,10 @@ function findSources(
             location: `${param.type || 'any'} ${param.name} in ${method.name}`,
             severity: 'medium',
             line: paramLine,
-            confidence: param.type ? 0.7 : 0.5, // Lower confidence for untyped params
+            // #1678 — typed Java params at 0.7 landed pairing confidence at 0.6985
+            // (just under the 0.7 exploitable cut-off) for adjacent Class.forName sinks.
+            confidence:
+              param.type ? (language === 'java' ? 0.72 : 0.7) : 0.5,
             in_method: method.name,
             // cognium-dev #220 — expose the parameter name to variable-scan flow
             // detection so uses of the param (including through concat-derived
