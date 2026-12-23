@@ -3,8 +3,8 @@
  * `on_login(user)` that logs its parameter must keep the flow, as the JS
  * `onLogin(user)` export does (#1151). The #292 bare-parameter gate dropped it.
  *
- * Mirrors the sast-validation manifest path
- * `python-vuln-demo/fpcorpus/log_injection_tp.py` (not vendored here).
+ * The fixture below is written for this repository: a module-level handler
+ * that logs its request-shaped parameter through a conditional expression.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
@@ -12,12 +12,14 @@ import { initAnalyzer, analyze } from '../../src/analyzer.js';
 const logInj = (ir: Awaited<ReturnType<typeof analyze>>) =>
   (ir.taint.flows ?? []).filter((f) => f.sink_type === 'log_injection' && !f.sanitized);
 
-/** Byte-aligned with the static-parity py fixture (`log_injection_tp.py`). */
-const staticParityPy = `"""TP (CWE-117) — log injection: untrusted input logged unneutralized."""
-import logging
-log = logging.getLogger("app")
+/** Module-level handler that logs its parameter inside a conditional expression. */
+const staticParityPy = `import logging
+
+logger = logging.getLogger("auth")
+
+
 def on_login(user):
-    log.info("login user=%s", user) if False else log.info("login user=" + user)  # SINK (CWE-117)
+    logger.info("sign-in: %s", user) if False else logger.info("sign-in: " + user)
 `;
 
 const withLogin = (def: string, body = '    log.info("login user=" + user)\n') =>
@@ -29,7 +31,7 @@ describe('#1348 static-parity py log_injection (module-level channel handler)', 
   });
 
   it('reports log_injection on the static-parity py fixture', async () => {
-    const ir = await analyze(staticParityPy, 'log_injection_tp.py', 'python');
+    const ir = await analyze(staticParityPy, 'handlers.py', 'python');
     expect(logInj(ir).length).toBeGreaterThan(0);
   });
 
