@@ -1697,10 +1697,16 @@ function reattributeCSharpHttpParamFlows(
   }
   if (httpByLine.size === 0) return flows;
 
-  return flows.map((f) => {
-    if (f.source_type !== 'interprocedural_param') return f;
-    const cands = httpByLine.get(f.source_line);
-    if (!cands || cands.length === 0) return f;
+  const lineKeys = new Set<number>();
+  for (const s of sources) {
+    if (s.type === 'interprocedural_param' && typeof s.line === 'number' && s.line > 0) {
+      lineKeys.add(s.line);
+    }
+  }
+
+  const pickHttpForFlow = (f: TaintFlowInfo, line: number): TaintFlowInfo | undefined => {
+    const cands = httpByLine.get(line);
+    if (!cands || cands.length === 0) return undefined;
     const pathVar = f.path?.[0]?.variable;
     const named = pathVar
       ? cands.filter((s) => !s.variable || s.variable === pathVar)
@@ -1708,8 +1714,26 @@ function reattributeCSharpHttpParamFlows(
     const pick = (named.length > 0 ? named : cands).find((s) =>
       canSourceReachSink(s.type, f.sink_type),
     );
-    if (!pick) return f;
-    return { ...f, source_type: pick.type };
+    if (!pick) return undefined;
+    return {
+      ...f,
+      source_type: pick.type,
+      source_line: pick.line,
+      confidence: Math.max(f.confidence, pick.confidence ?? f.confidence),
+    };
+  };
+
+  return flows.map((f) => {
+    if (f.source_type !== 'interprocedural_param') return f;
+    const tryLines = new Set<number>([f.source_line]);
+    for (const pl of lineKeys) {
+      if (pl < f.sink_line) tryLines.add(pl);
+    }
+    for (const line of [...tryLines].sort((a, b) => b - a)) {
+      const credited = pickHttpForFlow(f, line);
+      if (credited) return credited;
+    }
+    return f;
   });
 }
 
