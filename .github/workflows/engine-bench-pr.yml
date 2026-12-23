@@ -46,16 +46,13 @@ env:
 jobs:
   owasp:
     name: engine bench (OWASP tp_loss + FP gain)
-    # Same-repo PRs stay on the self-hosted `grace` node, fork PRs on
-    # ubuntu-latest, never on our persistent box. NOT moved to
-    # `cognium-ci-public` with ci.yml: in a container job there, a step's
-    # $GITHUB_OUTPUT writes reach later steps empty (the corpus cache key came
-    # out `engine-bench-corpus-java--` and BASE was blank; run 51012096741),
-    # and this job passes its keys between steps. Move it once that runner
-    # passes step outputs through.
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted", "grace"]') }}
-    # Same container as ci.yml's heavy jobs, for the same reason: the runner
-    # is persistent and must not share ~/.npm or node_modules across repos.
+    # GitHub-hosted for every trigger, fork or not: this repo is public, and
+    # no pull request's code may reach a persistent self-hosted runner (#578).
+    # Nothing carries over between runs: the corpus and the base snapshot come
+    # from actions/cache (keyed below) or are rebuilt, and Bun is installed by
+    # setup-bun.
+    runs-on: ubuntu-latest
+    # Same container as ci.yml's heavy jobs: it pins the toolchain by digest.
     container:
       image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 75
@@ -94,7 +91,7 @@ jobs:
         working-directory: repo
         run: |
           set -euo pipefail
-          # Persistent runner: never read a previous run's results.
+          # Start clean even if the workspace was reused (a re-run step, a local runner).
           rm -rf "$GITHUB_WORKSPACE/bench"
           mkdir -p "$GITHUB_WORKSPACE/bench"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/repo"

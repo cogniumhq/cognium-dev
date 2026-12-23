@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main, "release/**"]
-  # Lets the self-hosted runner be re-verified without opening a PR.
+  # Lets CI be re-run on a branch without opening a PR.
   workflow_dispatch:
 
 # Read-only: this workflow builds and tests, it never writes to the repo.
@@ -19,14 +19,12 @@ concurrency:
 # own check: they run in parallel, a lint failure cannot mask a test failure,
 # and any one of them can be made required in the ruleset independently.
 #
-# The runner split follows skillsregistry: heavy build/test work goes to our
-# own `cognium-ci-public` runners (the org's `public` runner group), while the
-# cheap independent jobs stay GitHub-hosted rather than queueing behind them.
-#
-# Fork PRs never reach `cognium-ci-public`: this repo is public, and a fork PR's
-# code would otherwise run on infrastructure we own. They run the same build/test jobs on
-# ubuntu-latest instead. Skipping them would be worse, because a skipped job
-# satisfies a required check, so the fork PR would look green without tests.
+# Every job runs on a GitHub-hosted runner, for every trigger. This repo is
+# public, so no pull request's code may reach a persistent self-hosted runner
+# (#578): a PR can edit its own copy of this file, so the only safe rule is
+# that none of our workflows names one. Push and workflow_dispatch use the same
+# runners too, so a job that is green on a PR is green on main for the same
+# reasons. scripts/pr-runners.test.mjs enforces this.
 
 jobs:
   lint:
@@ -64,10 +62,10 @@ jobs:
 
   build:
     name: build + typecheck
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'cognium-ci-public' }}
-    # Container: the runner is persistent, unlike a GitHub-hosted one, so
-    # without this the jobs share ~/.npm and leftover node_modules with every
-    # other repo on the box. Must stay a glibc image (not alpine):
+    runs-on: ubuntu-latest
+    # Container: pins the toolchain (Node, npm, git, OS libraries) by image
+    # digest, so the job does not drift with ubuntu-latest's preinstalled
+    # software. Must stay a glibc image (not alpine):
     # actions/checkout runs on the node binary the runner mounts in, and that
     # binary is glibc-linked. Pinned by digest (#592); the bump path is in
     # .github/ci-image/Dockerfile, which Dependabot watches.
@@ -99,7 +97,7 @@ jobs:
 
   test:
     name: test — ${{ matrix.package }}
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'cognium-ci-public' }}
+    runs-on: ubuntu-latest
     container:
       image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 30
