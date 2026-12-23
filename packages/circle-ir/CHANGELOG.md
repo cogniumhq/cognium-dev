@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS/TS: a Redis / Memcached client read is a `db_input` source whatever the receiver is named (#1372).** `<recv>.get|hGet|hget|mGet|mget|lRange|lrange(...)` now seeds a medium `db_input` source (return tainted) when the file imports `redis`, `ioredis` or `memcached` (`import` or `require`) and binds `<recv>`, a bare identifier or the property of `this.x`, with `= [await] [redis.]createClient(`, `= new Redis(`, `= new Memcached(`, or `= <client>.duplicate(` of such a binding. Before, only a receiver named `cache` (or one that looked like the `Redis` class) was seeded, so `const client = createClient(); client.get(key)` produced no source. A parameter that is merely named `client`, an `axios.create()` instance, a receiver declared as a `Map`, and a `createClient()` from a module that is not a cache client stay non-sources. The `cache` receiver keeps its behaviour; `this.cache.get` is now kept when the file assigns `this.cache` from a cache client.
+
 ## [4.29.0] - 2026-12-23
 
 ### Added
