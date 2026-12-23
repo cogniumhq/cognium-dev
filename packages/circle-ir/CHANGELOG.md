@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.29.0] - 2026-12-23
+
 ### Added
 
 - **C#: unsafe BCL formatter `Deserialize` reports CWE-502 at medium when taint does not (#1664).** A config-style pass `unsafe-formatter-deserialize` flags each `.Deserialize(` / `.UnsafeDeserialize(` call on `BinaryFormatter`, `SoapFormatter`, `LosFormatter`, `NetDataContractSerializer`, or `ObjectStateFormatter` when no deserialization taint flow already covers that line. File-stream and named-pipe reads with no reaching source now report one medium finding; a tainted stream keeps the existing high/critical taint finding and does not get a second one. `Serialize` alone is not reported. Test and generated paths follow the usual skip rules.
@@ -16,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Java: typed `interprocedural_param` confidence crosses the 0.7 exploitable cut-off for library `Class.forName` (#1678).** Pairing confidence for an adjacent parameter sink landed at 0.6985, so yamlbeans-style `findTagClass` flows reported high but not exploitable under `--no-llm`. Typed Java method parameters now seed at 0.72 instead of 0.7.
+- **Python: Django function views routed in a URLconf are entry points, and `request.COOKIES` is a source (#1320).** A view named in `path(...)` / `re_path(...)` / `url(...)` of a file that imports `django.urls` or `django.conf.urls` (`views.lab` with the module imported, or an imported `lab`) is now a Tier-1 entry point for the reachability gate. Before, once any view in the project carried a framework decorator such as `@csrf_exempt`, every finding in an undecorated view was dropped as unreachable (PyGoat `sql_lab` CWE-89, `insec_des_lab` CWE-502). `include(...)` and `View.as_view()` are not read. Django `request.COOKIES` (`.get(...)` and subscript) now seeds `http_cookie` taint in the Python regex source tables, matching Flask's `request.cookies`.
 - **Java: `CliMainReflectionSuppressPass` drops only argv-backed reflection sinks (#1654).** A file-level `main(String[] args)` no longer suppresses `Class.forName` fed by a non-argv parameter, so a library class with a demo `main` keeps its CWE-94 sink. CLI shapes that load a class from `args` (including the ANTLR `TestRig` constructor/field chain) stay suppressed.
 - **`cyclomatic_complexity` counts decision points in Go, Python, Rust, Java, JS/TS, HTML, and Bash (#1655, #1657).** Go function bodies wrap statements in `statement_list`, so every Go method previously scored 1. Python and Rust had no CFG, so those methods also scored 1. Java / JS / TS already counted `if` but skipped `&&`, `||`, `?:` (and `??` in JS/TS). HTML markup analysis now runs the metrics pipeline on merged inline-script IR, and Bash functions are extracted as methods so both emit per-function `cyclomatic_complexity`.
 - **Source attribution: C# controller action parameters and TS `path_traversal` (#1661).** ASP.NET `[FromRoute]` and implicit route-template action parameters now report an HTTP source (`http_path`) at every sink they reach, including `Process.Start` and XXE; `[FromBody]` XXE keeps `http_body` rather than the co-located `interprocedural_param` seed. A finding in one action no longer cites a same-named parameter in another action. TS `path_traversal` on `fs.readFileSync` cites the request `http_param` rather than the read's own `file_input` result. Plain public method parameters outside a controller stay `interprocedural_param`.
@@ -568,8 +571,6 @@ Every pull request merged since `circle-ir-v4.23.0`, newest first.
 - fix(circle-ir): Java callee param seeds — arity keys, qualified calls (#814)
 - fix(circle-ir): Java same-file callee parameter taint seeding
 
-## [Unreleased]
-
 ### Fixed
 
 - **JS/TS: a request value used as a regex pattern on the line it is read (`new RegExp(req.query.p)`) reports `redos` (CWE-1333).** `redos` was missing from the request sources' reach map, so the inline flow was never produced; only a value passed through a local reached the sink. The inline flow is emitted only when the request value sits in the sink's pattern argument (a request value as the subject, `req.query.q.match(/x/)` or Java `request.getParameter("x").matches("…")`, does not count). `escapeRegExp` (lodash), `escapeStringRegexp` (`escape-string-regexp`) and `escapeRegex` sanitize `redos`, so escaping the value reads `gone` in `cognium-dev recheck`. Fixtures under `tests/fixtures/redos-request-pattern/`.
@@ -705,8 +706,6 @@ Every pull request merged since `circle-ir-v4.23.0`, newest first.
 - fix(circle-ir): a fixed program that runs its argv as a command keeps the command_injection sink (#1066) (#1071)
 - facts@1 schema (proposed) and Arrow emission behind emitFacts / --facts-arrow
 - fix(circle-ir): js-yaml load on js-yaml >= 4 or with a safe schema is not a deserialization sink (#1068)
-
-## [Unreleased]
 
 ### Added
 - **`parsePnpmLockImporterDependencies(pnpmLock)`: one dependency set per pnpm workspace importer (#1005, dependency tool T-DT3.8 library half).** Each set holds only what that importer reaches, following `link:` workspace packages (their production and optional dependencies; a dev link makes everything behind it `dev`), with `scope` (the strongest way the importer reaches the package, also through diamond-shaped workspace links), `direct` and a shortest `via` path within that scope. Pass each set to `matchAdvisories` to name the projects an advisory reaches. Additive: `parsePnpmLockDependencies` and `collectDependencies` are unchanged.
@@ -1388,8 +1387,6 @@ trustbound each gain true positives from the switch fix. On Juliet Java 1.3
 - fix(csharp): register ASP.NET Core Response.WriteAsync as an xss sink (#503) (#510)
 - chore(deps-dev): bump the dev-tooling group with 3 updates (#498)
 - agent: fix #501, #504 (#505)
-
-## [Unreleased]
 
 ### Fixed
 - **JS/TS: Angular `DomSanitizer.bypassSecurityTrust*` fires as an `xss` sink again (#1171).** It is registered as the sink (#184), but it was also on the JS XSS sanitizer list, so sink-filter Stage 7 dropped every such sink on its own line. It is off the sanitizer list now. Real sanitizers on the line (DOMPurify, `escapeHtml`, …) still suppress, and a literal argument is still not a flow.
@@ -15554,8 +15551,6 @@ suite: 2379 passed, 1 skipped.
 
 - docs: pre-write 3.23.5 CHANGELOG entries
 - fix(circle-ir): yaml.safe_load is not a CWE-502 sink (#4)
-
-## [Unreleased]
 
 ## [3.24.0] - 2026-05-30
 

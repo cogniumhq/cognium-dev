@@ -31,7 +31,7 @@
 # file as it is at the tag's commit, so a person who pushes an rc tag by hand gets that commit's
 # copy of release-readiness.yml.
 #
-# Vendored from the rc-tag template (git-branching 0.4.9), upstream commit 831c665. Changes: runs-on ubuntu-latest (public repository; GitHub-hosted runners are ephemeral); RC_TRACKS engine; tag-only.
+# Vendored from the rc-tag template (git-branching 0.4.9), upstream commit 831c665. Changes: runs-on ubuntu-latest (public repository; GitHub-hosted runners are ephemeral); RC_TRACKS engine; tag-only; container image digest-pinned (.github/ci-image/Dockerfile).
 name: rc-tag
 
 on:
@@ -58,7 +58,7 @@ jobs:
   gate:
     runs-on: ubuntu-latest
     container:
-      image: node:22-bookworm
+      image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 5
     permissions:
       contents: read
@@ -138,7 +138,7 @@ jobs:
     needs: gate
     runs-on: ubuntu-latest
     container:
-      image: node:22-bookworm
+      image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 20
     permissions:
       contents: read         # read-only: the candidate's code runs here
@@ -186,7 +186,7 @@ jobs:
     needs: [gate, build]
     runs-on: ubuntu-latest
     container:
-      image: node:22-bookworm
+      image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 10
     permissions:
       contents: write        # the tag and the pre-release; no checkout, no repository code
