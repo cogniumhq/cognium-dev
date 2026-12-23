@@ -460,6 +460,20 @@ export function attachSourceLineCode(
   }
 }
 
+/** #1678 — file declares a CLI `main(String[])` demo entry elsewhere. */
+function javaFileDeclaresMainEntry(types: TypeInfo[]): boolean {
+  for (const type of types) {
+    for (const method of type.methods) {
+      if (method.name !== 'main') continue;
+      const params = method.parameters ?? [];
+      if (params.length !== 1) continue;
+      const t = (params[0].type ?? '').replace(/\s+/g, '');
+      if (t === 'String[]' || t === 'String...' || t === 'java.lang.String[]') return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Find taint sources in method calls and annotated parameters.
  */
@@ -655,6 +669,8 @@ function findSources(
   // entry-point classification gate lives at the flow-construction
   // boundary in `interprocedural-pass.ts` instead, where it can drop
   // speculative flows without breaking the propagator's seed set.
+  const javaFileHasMain =
+    language === 'java' ? javaFileDeclaresMainEntry(types) : false;
   for (const type of types) {
     for (const method of type.methods) {
       // Skip private methods (can only be called from within the class)
@@ -699,10 +715,16 @@ function findSources(
             location: `${param.type || 'any'} ${param.name} in ${method.name}`,
             severity: 'medium',
             line: paramLine,
-            // #1678 — typed Java params at 0.7 landed pairing confidence at 0.6985
-            // (just under the 0.7 exploitable cut-off) for adjacent Class.forName sinks.
-            confidence:
-              param.type ? (language === 'java' ? 0.72 : 0.7) : 0.5,
+            // #1678 — typed library params in a file that also has a demo
+            // `main(String[])` seed at 0.7 landed pairing at 0.6985 (below
+            // the exploitable cut-off) for adjacent Class.forName sinks.
+            confidence: param.type
+              ? language === 'java' &&
+                javaFileHasMain &&
+                method.name !== 'main'
+                ? 0.72
+                : 0.7
+              : 0.5,
             in_method: method.name,
             // cognium-dev #220 — expose the parameter name to variable-scan flow
             // detection so uses of the param (including through concat-derived
