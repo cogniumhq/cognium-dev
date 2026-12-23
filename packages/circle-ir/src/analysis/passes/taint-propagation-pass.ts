@@ -1733,7 +1733,6 @@ function reattributeCSharpHttpParamFlows(
       ...f,
       source_type: pick.type,
       source_line: pick.line,
-      confidence: Math.max(f.confidence, pick.confidence ?? f.confidence),
     };
   };
 

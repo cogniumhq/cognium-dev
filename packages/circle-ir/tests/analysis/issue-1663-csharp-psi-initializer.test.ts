@@ -132,6 +132,8 @@ describe('cognium-dev#1663 ProcessStartInfo object initializer', () => {
     expect(ctorFinding?.severity).toBe('critical');
     expect(initFinding?.exploitable).toBe(true);
     expect(initIr.taint.flows[0]?.source_type).toBe('http_param');
+    // The HTTP source's confidence does not replace the flow's own.
+    expect(initIr.taint.flows[0]?.confidence).toBeLessThan(1);
   });
 
   it('a tainted FileName in the initializer still reports', async () => {

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **C#: a shell `ProcessStartInfo` object initializer is credited to its HTTP parameter (#1677).** `new ProcessStartInfo { FileName = "/bin/sh" }` plus `psi.ArgumentList.Add("-c"); psi.ArgumentList.Add(file)` with a `[FromQuery]` `file` now reports `http_param`, so its severity is `critical`, the same as the constructor form `new ProcessStartInfo("/bin/sh", "-c " + file)`; since #1663 it read `interprocedural_param` and `high`. The HTTP source is credited only when it is a parameter of the method that contains the sink and its variable matches; an HTTP parameter of another action in the same file is never credited. The flow keeps its own confidence.
+
 ## [4.30.0] - 2026-12-23
 
 ### Added
