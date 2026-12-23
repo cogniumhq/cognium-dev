@@ -4,6 +4,7 @@
  * Matches method calls and annotations against taint configurations.
  */
 
+import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
 import { SHELL_OPTION_ON } from './js-spawn-argv.js';
 import { jsHelperReturnsNoParam, jsHelperReturnsNumber } from './js-helper-return.js';
@@ -508,6 +509,31 @@ function findSources(
           type: pattern.type,
           location: formatCallLocation(call),
           severity: pattern.severity,
+          line: call.location.line,
+          confidence: 1.0,
+          in_method: call.in_method ?? undefined,
+        });
+      }
+    }
+    // cognium-dev#1372 — a JS/TS read from a Redis / Memcached client bound in
+    // this file (`client = createClient()`, `new Redis()`, `.duplicate()`) is a
+    // second-order db_input source whatever the receiver is named. Gated on a
+    // cache-client import plus that binding; a bare `client` parameter is not
+    // enough. Map-declared receivers stay excluded (`inMemoryMapGet`).
+    if (
+      !inMemoryMapGet &&
+      (language === 'javascript' || language === 'typescript') &&
+      isJsKvClientRead(call.method_name, call.receiver, sourceLines, imports)
+    ) {
+      const location = formatCallLocation(call);
+      const seeded = sources.some(
+        (s) => s.type === 'db_input' && s.line === call.location.line && s.location === location,
+      );
+      if (!seeded) {
+        sources.push({
+          type: 'db_input',
+          location,
+          severity: 'medium',
           line: call.location.line,
           confidence: 1.0,
           in_method: call.in_method ?? undefined,

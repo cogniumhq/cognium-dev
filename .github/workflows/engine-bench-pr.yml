@@ -46,16 +46,13 @@ env:
 jobs:
   owasp:
     name: engine bench (OWASP tp_loss + FP gain)
-    # Same-repo PRs stay on the self-hosted `grace` node, fork PRs on
-    # ubuntu-latest, never on our persistent box. NOT moved to
-    # `cognium-ci-public` with ci.yml: in a container job there, a step's
-    # $GITHUB_OUTPUT writes reach later steps empty (the corpus cache key came
-    # out `engine-bench-corpus-java--` and BASE was blank; run 51012096741),
-    # and this job passes its keys between steps. Move it once that runner
-    # passes step outputs through.
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || fromJSON('["self-hosted", "grace"]') }}
-    # Same container as ci.yml's heavy jobs, for the same reason: the runner
-    # is persistent and must not share ~/.npm or node_modules across repos.
+    # GitHub-hosted for every trigger, fork or not: this repo is public, and
+    # no pull request's code may reach a persistent self-hosted runner (#578).
+    # Nothing carries over between runs: the corpus and the base snapshot come
+    # from actions/cache (keyed below) or are rebuilt, and Bun is installed by
+    # setup-bun.
+    runs-on: ubuntu-latest
+    # Same container as ci.yml's heavy jobs: it pins the toolchain by digest.
     container:
       image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 75
@@ -94,7 +91,7 @@ jobs:
         working-directory: repo
         run: |
           set -euo pipefail
-          # Persistent runner: never read a previous run's results.
+          # Start clean even if the workspace was reused (a re-run step, a local runner).
           rm -rf "$GITHUB_WORKSPACE/bench"
           mkdir -p "$GITHUB_WORKSPACE/bench"
           git config --global --add safe.directory "$GITHUB_WORKSPACE/repo"
@@ -132,28 +129,45 @@ jobs:
           path: base-snapshot
           key: engine-bench-owasp-base-${{ steps.keys.outputs.base }}-${{ steps.keys.outputs.owasp }}-${{ hashFiles('repo/.claude/skills/autofix-issues/bench-diff.mts', 'repo/package-lock.json') }}
 
-      - name: Snapshot base
-        if: steps.base-cache.outputs.cache-hit != 'true'
+      # Base and head run side by side: each snapshot is one single-threaded
+      # bun process, about 30 minutes on a hosted runner, and the base cache
+      # rarely hits (main moves between pushes). In sequence they would come
+      # close to the 75-minute timeout; in parallel they take about one.
+      - name: Snapshot base and head
         working-directory: repo
         env:
           BASE: ${{ steps.keys.outputs.base }}
+          BASE_CACHED: ${{ steps.base-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           C="$GITHUB_WORKSPACE/corpora/.owasp-benchmark-java/src/main/java/org/owasp/benchmark/testcode"
-          rm -rf "$GITHUB_WORKSPACE/base-snapshot"
-          mkdir -p "$GITHUB_WORKSPACE/base-snapshot"
-          bun .claude/skills/autofix-issues/bench-diff.mts pretree "$BASE" "$GITHUB_WORKSPACE/bench/pre-base"
-          bun .claude/skills/autofix-issues/bench-diff.mts snapshot "$C" "$GITHUB_WORKSPACE/base-snapshot/owasp.json" \
-            --src "$GITHUB_WORKSPACE/bench/pre-base/packages/circle-ir/src" \
-            | tee "$GITHUB_WORKSPACE/base-snapshot/snapshot.log"
-
-      - name: Snapshot head
-        working-directory: repo
-        run: |
-          set -euo pipefail
-          C="$GITHUB_WORKSPACE/corpora/.owasp-benchmark-java/src/main/java/org/owasp/benchmark/testcode"
+          snapshot_base() {
+            rm -rf "$GITHUB_WORKSPACE/base-snapshot"
+            mkdir -p "$GITHUB_WORKSPACE/base-snapshot"
+            bun .claude/skills/autofix-issues/bench-diff.mts pretree "$BASE" "$GITHUB_WORKSPACE/bench/pre-base"
+            bun .claude/skills/autofix-issues/bench-diff.mts snapshot "$C" "$GITHUB_WORKSPACE/base-snapshot/owasp.json" \
+              --src "$GITHUB_WORKSPACE/bench/pre-base/packages/circle-ir/src" \
+              > "$GITHUB_WORKSPACE/bench/base-snapshot.out" 2>&1
+            cp "$GITHUB_WORKSPACE/bench/base-snapshot.out" "$GITHUB_WORKSPACE/base-snapshot/snapshot.log"
+          }
+          base_pid=
+          if [ "$BASE_CACHED" != 'true' ]; then
+            snapshot_base &
+            base_pid=$!
+          fi
+          head_code=0
           bun .claude/skills/autofix-issues/bench-diff.mts snapshot "$C" "$GITHUB_WORKSPACE/bench/owasp-head.json" \
-            | tee "$GITHUB_WORKSPACE/bench/head-snapshot.log"
+            > "$GITHUB_WORKSPACE/bench/head-snapshot.log" 2>&1 || head_code=$?
+          base_code=0
+          if [ -n "$base_pid" ]; then wait "$base_pid" || base_code=$?; fi
+          echo "::group::base snapshot log"
+          cat "$GITHUB_WORKSPACE/bench/base-snapshot.out" 2>/dev/null || echo "(base snapshot cached)"
+          echo "::endgroup::"
+          echo "::group::head snapshot log"
+          cat "$GITHUB_WORKSPACE/bench/head-snapshot.log"
+          echo "::endgroup::"
+          [ "$base_code" -eq 0 ] || { echo "base snapshot exited $base_code" >&2; exit 1; }
+          [ "$head_code" -eq 0 ] || { echo "head snapshot exited $head_code" >&2; exit 1; }
 
       # bench-diff exits 1 when anything was removed outside --allow (there is
       # no --allow here); the gates below judge its saved output.
@@ -214,7 +228,9 @@ jobs:
           B="$GITHUB_WORKSPACE/bench"
           val() { grep -m1 -oE "(^| )$1=[0-9]+" "$B/owasp-diff.txt" 2>/dev/null | cut -d= -f2; }
           snap() { grep -m1 -oE '^snapshot: [0-9]+ files, [0-9]+ signatures, [0-9]+ errors, [0-9]+s' "$1" 2>/dev/null | sed 's/^snapshot: //'; }
-          fp="$(grep -m1 -oE 'fp_gain=[0-9]+' "$B/fp-gate.txt" 2>/dev/null | cut -d= -f2)"
+          # `|| true`: a run that stopped before the gates has no fp-gate.txt,
+          # and under -e/pipefail the failed grep would end the summary here.
+          fp="$(grep -m1 -oE 'fp_gain=[0-9]+' "$B/fp-gate.txt" 2>/dev/null | cut -d= -f2 || true)"
           {
             echo "## Engine bench: OWASP BenchmarkJava"
             echo
