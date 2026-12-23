@@ -430,6 +430,177 @@ public class JavaAst {
     }
   }
 
+  /** A nested or anonymous function (stable-labels@2): lambda, anonymous or local class, or a method of one. */
+  static class Nested {
+    String kind;
+    String subkind;
+    String name;
+    String slot;
+    int startPos;
+    int endPos;
+    long startLine;
+    long endLine;
+    long nameLine;
+  }
+
+  /**
+   * Lambdas, anonymous classes, local classes and the methods of those
+   * classes, in source order. A lambda that is the whole initializer of a
+   * field of a named class is that field, not a nested function.
+   */
+  static class NestedScanner extends TreePathScanner<Void, Void> {
+    final CompilationUnitTree cu;
+    final SourcePositions pos;
+    final LineMap lm;
+    final String text;
+    final List<Nested> out = new ArrayList<>();
+    final Set<Tree> nestedClasses = Collections.newSetFromMap(new IdentityHashMap<>());
+
+    NestedScanner(CompilationUnitTree cu, SourcePositions pos, LineMap lm, String text) {
+      this.cu = cu;
+      this.pos = pos;
+      this.lm = lm;
+      this.text = text;
+    }
+
+    Nested add(Tree t, String kind, String subkind, String name, String slot, Tree nameAt) {
+      int s = (int) pos.getStartPosition(cu, t);
+      int e = (int) pos.getEndPosition(cu, t);
+      if (s < 0 || e <= s) return null;
+      Nested n = new Nested();
+      n.kind = kind;
+      n.subkind = subkind;
+      n.name = name;
+      n.slot = slot;
+      n.startPos = s;
+      n.endPos = e;
+      n.startLine = lm.getLineNumber(s);
+      n.endLine = lm.getLineNumber(Math.max(s, e - 1));
+      n.nameLine = n.startLine;
+      if (nameAt != null) {
+        int ns = findNameOffset(text, s, e, name);
+        if (ns >= 0) n.nameLine = lm.getLineNumber(ns);
+      }
+      out.add(n);
+      return n;
+    }
+
+    static String noSpace(String s) {
+      return s.replaceAll("\\s+", "");
+    }
+
+    String src(Tree t) {
+      int s = (int) pos.getStartPosition(cu, t);
+      int e = (int) pos.getEndPosition(cu, t);
+      return s >= 0 && e > s ? noSpace(text.substring(s, e)) : "?";
+    }
+
+    static String callee(ExpressionTree sel) {
+      if (sel instanceof MemberSelectTree ms) return "." + ms.getIdentifier();
+      if (sel instanceof IdentifierTree id) return id.getName().toString();
+      return "<expr>";
+    }
+
+    /** The slot of a lambda or anonymous class: what it is in the code around it, without positions. */
+    String slot(TreePath path, String fallback) {
+      Tree child = path.getLeaf();
+      TreePath pp = path.getParentPath();
+      while (pp != null && (pp.getLeaf() instanceof ParenthesizedTree || pp.getLeaf() instanceof TypeCastTree)) {
+        child = pp.getLeaf();
+        pp = pp.getParentPath();
+      }
+      if (pp == null) return fallback;
+      Tree p = pp.getLeaf();
+      if (p instanceof MethodInvocationTree mi) {
+        int i = indexOf(mi.getArguments(), child);
+        if (i >= 0) return callee(mi.getMethodSelect()) + "(" + i + ")";
+      } else if (p instanceof NewClassTree nc) {
+        int i = indexOf(nc.getArguments(), child);
+        if (i >= 0) return "new " + typeName(nc.getIdentifier()) + "(" + i + ")";
+      } else if (p instanceof VariableTree vt && vt.getInitializer() == child) {
+        return vt.getName() + "=";
+      } else if (p instanceof AssignmentTree at && at.getExpression() == child) {
+        return src(at.getVariable()) + "=";
+      } else if (p instanceof ReturnTree || p instanceof LambdaExpressionTree) {
+        return "<return>";
+      }
+      return fallback;
+    }
+
+    static int indexOf(List<? extends Tree> list, Tree t) {
+      for (int i = 0; i < list.size(); i++) if (list.get(i) == t) return i;
+      return -1;
+    }
+
+    static String typeName(Tree t) {
+      if (t instanceof ParameterizedTypeTree pt) return typeName(pt.getType());
+      if (t instanceof MemberSelectTree ms) return ms.getIdentifier().toString();
+      if (t instanceof IdentifierTree id) return id.getName().toString();
+      return "?";
+    }
+
+    /** A field of a named class (one the stable-labels@1 rule labels). */
+    boolean isLabelledField(TreePath vp) {
+      if (vp == null || !(vp.getLeaf() instanceof VariableTree)) return false;
+      TreePath cp = vp.getParentPath();
+      return cp != null && cp.getLeaf() instanceof ClassTree ct && !nestedClasses.contains(ct);
+    }
+
+    @Override
+    public Void visitLambdaExpression(LambdaExpressionTree t, Void v) {
+      TreePath pp = getCurrentPath().getParentPath();
+      boolean own = pp != null && isLabelledField(pp) && ((VariableTree) pp.getLeaf()).getInitializer() == t;
+      if (!own) add(t, "function", "lambda", "<lambda>", slot(getCurrentPath(), "<lambda>"), null);
+      return super.visitLambdaExpression(t, v);
+    }
+
+    @Override
+    public Void visitNewClass(NewClassTree t, Void v) {
+      if (t.getClassBody() != null) {
+        String simple = t.getIdentifier() == null || pos.getStartPosition(cu, t.getIdentifier()) < 0 ? "" : typeName(t.getIdentifier());
+        String type = simple.isEmpty() || simple.equals("?") ? "<anonymous>" : "<anonymous " + simple + ">";
+        add(t, "type", "anonymous", type, slot(getCurrentPath(), "<anonymous>"), null);
+        nestedClasses.add(t.getClassBody());
+      }
+      return super.visitNewClass(t, v);
+    }
+
+    @Override
+    public Void visitClass(ClassTree t, Void v) {
+      TreePath pp = getCurrentPath().getParentPath();
+      Tree p = pp == null ? null : pp.getLeaf();
+      boolean local = p instanceof BlockTree || (p instanceof ClassTree && nestedClasses.contains(p));
+      if (local && !nestedClasses.contains(t)) {
+        String name = t.getSimpleName().toString();
+        add(t, "type", "local", name, name, t);
+        nestedClasses.add(t);
+      }
+      return super.visitClass(t, v);
+    }
+
+    @Override
+    public Void visitMethod(MethodTree t, Void v) {
+      TreePath pp = getCurrentPath().getParentPath();
+      if (pp != null && pp.getLeaf() instanceof ClassTree ct && nestedClasses.contains(ct)) {
+        int ms = (int) pos.getStartPosition(cu, t);
+        int me = (int) pos.getEndPosition(cu, t);
+        boolean ctor = t.getName().contentEquals("<init>");
+        boolean real = ms >= 0 && me > ms;
+        if (real && ctor) {
+          // A constructor javac made up has no class name in its header.
+          int bodyStart = t.getBody() != null ? (int) pos.getStartPosition(cu, t.getBody()) : me;
+          real = findNameOffset(text, ms, bodyStart < ms ? me : bodyStart, ct.getSimpleName().toString()) >= 0;
+        }
+        if (real) {
+          String name = ctor ? "constructor" : t.getName().toString();
+          add(t, "method", "method", name, name, ctor ? null : t);
+        }
+      }
+      return super.visitMethod(t, v);
+    }
+
+  }
+
   static boolean isVarargs(String text, int typeStart, int paramEnd) {
     int from = Math.max(0, typeStart);
     int to = Math.min(text.length(), paramEnd);
@@ -478,6 +649,13 @@ public class JavaAst {
         }
       }
 
+      List<Nested> nested = new ArrayList<>();
+      for (CompilationUnitTree cu : cus) {
+        NestedScanner ns = new NestedScanner(cu, pos, cu.getLineMap(), text);
+        ns.scan(cu, null);
+        nested.addAll(ns.out);
+      }
+
       boolean partial = !diags.isEmpty();
       StringBuilder sb = new StringBuilder();
       sb.append("{\"path\":").append(jstr(path))
@@ -486,6 +664,21 @@ public class JavaAst {
       for (int i = 0; i < decls.size(); i++) {
         if (i > 0) sb.append(',');
         appendDecl(sb, decls.get(i));
+      }
+      sb.append("],\"nested\":[");
+      for (int i = 0; i < nested.size(); i++) {
+        if (i > 0) sb.append(',');
+        Nested n = nested.get(i);
+        sb.append("{\"kind\":").append(jstr(n.kind))
+          .append(",\"subkind\":").append(jstr(n.subkind))
+          .append(",\"name\":").append(jstr(n.name))
+          .append(",\"slot\":").append(jstr(n.slot))
+          .append(",\"startPos\":").append(n.startPos)
+          .append(",\"endPos\":").append(n.endPos)
+          .append(",\"startLine\":").append(n.startLine)
+          .append(",\"endLine\":").append(n.endLine)
+          .append(",\"nameLine\":").append(n.nameLine)
+          .append('}');
       }
       sb.append("]}");
       return sb.toString();

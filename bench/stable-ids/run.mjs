@@ -5,10 +5,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LABEL_RULE, isLabelledPath, labelPair, loadTypeScript, summarize } from './label.mjs';
+import { LABEL_RULE, LABEL_RULES, isLabelledPath, labelPair, labelsNested, loadTypeScript, summarize } from './label.mjs';
 import { isLabelledJavaPath, labelJavaPair, loadJavaCompiler } from './label-java.mjs';
 import {
-  ADMITTED_LICENCES, HERE, checkPair, corpusRoot, fetchPairs, findLicenceFile, gitBlobId, isExcludedPath,
+  ADMITTED_LICENCES, HERE, canonical, checkPair, corpusRoot, fetchPairs, findLicenceFile, gitBlobId, isExcludedPath,
   labelsText, licenceOf, loadManifest, openClone, pairDigest, readLabels, readPairFile, setDigest, sha256,
 } from './pairs.mjs';
 import { addCounts, formatRatio, metrics, scorePair, totals } from './score.mjs';
@@ -24,14 +24,18 @@ const USAGE = `usage: node bench/stable-ids/run.mjs <command> [options] [pair-id
   score [--provider <file>] [--nodes] [--json <file>] [--strict] [--show <n>]
                              measure a provider's ids against the labels
                              (default provider: providers/circle-ir.mjs)
-  seal <selection-file> [--language typescript|java]
+  seal <selection-file> [--language typescript|java] [--rule <rule>]
                              build manifest.json and labels/ from a selection
                              (lines "id repository-url after-sha"); maintainers only
+  seal --from <set-dir> [--rule <rule>]
+                             seal the pins of another set under a label rule,
+                             from the fetched corpus (needs CORPUS_ROOT)
+                             (rules: ${LABEL_RULES.join(', ')}; default ${LABEL_RULE})
 
 options: --dir <dir> uses another set directory (default: this one; e.g. bench/stable-ids/java)`;
 
 function parseArgs(argv) {
-  const opts = { ids: [], provider: null, json: null, nodes: false, strict: false, relabel: false, show: 10, dir: HERE, language: null };
+  const opts = { ids: [], provider: null, json: null, nodes: false, strict: false, relabel: false, show: 10, dir: HERE, language: null, rule: null, from: null };
   const [cmd, ...rest] = argv;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
@@ -43,6 +47,8 @@ function parseArgs(argv) {
     else if (a === '--show') opts.show = Number(rest[++i]);
     else if (a === '--dir') opts.dir = resolve(rest[++i]);
     else if (a === '--language') opts.language = rest[++i];
+    else if (a === '--rule') opts.rule = rest[++i];
+    else if (a === '--from') opts.from = resolve(rest[++i]);
     else if (a.startsWith('--')) throw new Error(`unknown option ${a}\n\n${USAGE}`);
     else opts.ids.push(a);
   }
@@ -66,7 +72,12 @@ export function verifyManifest(dir, { relabel = false, root = null } = {}) {
   const manifest = loadManifest(dir);
   const problems = [];
   const notes = [];
-  if (manifest.label_rule !== LABEL_RULE) problems.push(`manifest label rule ${manifest.label_rule}, labeller is ${LABEL_RULE}`);
+  const rule = manifest.label_rule;
+  if (!LABEL_RULES.includes(rule)) {
+    problems.push(`manifest label rule ${rule}; the labeller knows ${LABEL_RULES.join(', ')}`);
+    return { manifest, problems, notes };
+  }
+  const nested = labelsNested(rule);
   const ids = new Set();
   for (const p of manifest.pairs) {
     if (ids.has(p.id)) problems.push(`${p.id}: duplicate pair id`);
@@ -77,8 +88,11 @@ export function verifyManifest(dir, { relabel = false, root = null } = {}) {
     if (!existsSync(lp)) { problems.push(`${p.id}: ${p.labels} is missing`); continue; }
     const text = readFileSync(lp);
     if (sha256(text) !== p.labels_digest) problems.push(`${p.id}: ${p.labels} does not match its digest`);
-    const s = summarize(readLabels(dir, p));
-    for (const k of Object.keys(s)) if (s[k] !== p.counts[k]) problems.push(`${p.id}: counts.${k} is ${p.counts[k]}, labels give ${s[k]}`);
+    const s = summarize(readLabels(dir, p), { nested });
+    if (nested) s.nested.added = p.counts.nested?.added;
+    for (const k of Object.keys(s)) {
+      if (canonical(s[k]) !== canonical(p.counts[k])) problems.push(`${p.id}: counts.${k} is ${canonical(p.counts[k])}, labels give ${canonical(s[k])}`);
+    }
   }
   if (setDigest(manifest.pairs) !== manifest.digest) problems.push('set digest does not match the pair entries');
   if (relabel) {
@@ -90,9 +104,10 @@ export function verifyManifest(dir, { relabel = false, root = null } = {}) {
     for (const p of manifest.pairs) {
       const pr = checkPair(root, p);
       if (pr.length > 0) { problems.push(...pr); continue; }
-      const r = runLabeller(p.files.map(f => ({ before: f.before, after: f.after })), (side, path) => readPairFile(root, p, side, path));
+      const r = runLabeller(p.files.map(f => ({ before: f.before, after: f.after })), (side, path) => readPairFile(root, p, side, path), { rule });
       if (labelsText(r.records) !== readFileSync(join(dir, p.labels), 'utf8')) problems.push(`${p.id}: re-derived labels differ from ${p.labels}`);
       if (r.added !== p.counts.added) problems.push(`${p.id}: re-derived added count ${r.added}, sealed ${p.counts.added}`);
+      if (nested && r.nested_added !== p.counts.nested.added) problems.push(`${p.id}: re-derived nested added count ${r.nested_added}, sealed ${p.counts.nested.added}`);
       if (r.kinds.join(',') !== p.kinds.join(',')) problems.push(`${p.id}: re-derived kinds ${r.kinds.join(',')}, sealed ${p.kinds.join(',')}`);
     }
   }
@@ -156,7 +171,11 @@ export async function scoreSet({ dir = HERE, root, provider, pairs = null, nodes
   const missing = selected.flatMap(p => checkPair(root, p));
   if (missing.length > 0) return { missing };
   const desc = typeof provider.describe === 'function' ? await provider.describe() : { provider: provider.name ?? 'unnamed' };
+  const withNested = labelsNested(manifest.label_rule);
   const total = totals();
+  const nestedTotal = totals();
+  let nestedPairs = 0;
+  let nestedFiles = 0;
   const rows = [];
   const errors = [];
   for (const p of selected) {
@@ -165,12 +184,28 @@ export async function scoreSet({ dir = HERE, root, provider, pairs = null, nodes
     const a = await deriveSide(provider, root, p, 'after', nodes, errors);
     const engine = { before: b.decls, after: a.decls, partial: { before: b.partial, after: a.partial } };
     if (nodes) engine.nodes = { before: b.nodes, after: a.nodes };
-    const { counts, misses } = scorePair(records, engine);
+    const { counts, nested, misses } = scorePair(records, engine);
     addCounts(total, counts);
     const partialFiles = [...[...b.partial].map(f => `before/${f}`), ...[...a.partial].map(f => `after/${f}`)];
-    rows.push({ id: p.id, counts, metrics: metrics(counts), provider_partial: partialFiles, misses });
+    const row = { id: p.id, counts, metrics: metrics(counts), provider_partial: partialFiles, misses };
+    if (withNested) {
+      addCounts(nestedTotal, nested);
+      const labelled = records.filter(r => r.nested);
+      if (labelled.length > 0) nestedPairs++;
+      nestedFiles += new Set(labelled.map(r => r.file)).size;
+      row.nested = { counts: nested, metrics: metrics(nested) };
+    }
+    rows.push(row);
   }
-  return { set: manifest.set, digest: manifest.digest, label_rule: manifest.label_rule, provider: desc, totals: total, metrics: metrics(total), pairs: rows, provider_errors: errors };
+  const report = { set: manifest.set, digest: manifest.digest, label_rule: manifest.label_rule, provider: desc, totals: total, metrics: metrics(total), pairs: rows, provider_errors: errors };
+  if (withNested) {
+    const labelled = selected.reduce((n, p) => n + p.counts.nested.declarations, 0);
+    report.nested = {
+      pairs: selected.length, pairs_with_nested: nestedPairs, files: nestedFiles, labelled,
+      totals: nestedTotal, metrics: metrics(nestedTotal),
+    };
+  }
+  return report;
 }
 
 function printReport(report, show, wantNodes) {
@@ -204,6 +239,7 @@ function printReport(report, show, wantNodes) {
   console.log('confusion (rows: label, columns: provider)');
   console.log(`${pad('', 10)}${['stable', 'body', 'identity', 'none'].map(x => lpad(x, 10)).join('')}`);
   for (const l of ['stable', 'body', 'identity']) console.log(`${pad(l, 10)}${['stable', 'body', 'identity', 'none'].map(x => lpad(t.confusion[l][x], 10)).join('')}`);
+  if (report.nested) printNested(report, pad, lpad, wantNodes);
   const partial = report.pairs.flatMap(r => r.provider_partial.map(f => `${r.id}: ${f}`));
   if (partial.length > 0) {
     console.log('');
@@ -219,8 +255,32 @@ function printReport(report, show, wantNodes) {
   if (misses.length > 0 && show > 0) {
     console.log('');
     console.log(`disagreements (${misses.length}; first ${Math.min(show, misses.length)}):`);
-    for (const x of misses.slice(0, show)) console.log(`  ${x.pair} ${x.file}:${x.line} ${x.kind} ${x.name}: label ${x.label}, provider ${x.pred}${x.note ? ' (' + x.note + ')' : ''}`);
+    for (const x of misses.slice(0, show)) console.log(`  ${x.pair} ${x.file}:${x.line} ${x.nested ? 'nested ' : ''}${x.kind} ${x.name}${x.nested ? ' @ ' + x.path : ''}: label ${x.label}, provider ${x.pred}${x.note ? ' (' + x.note + ')' : ''}`);
   }
+}
+
+/** The nested and anonymous functions of a stable-labels@2 set, apart from the named declarations above. */
+function printNested(report, pad, lpad, wantNodes) {
+  const n = report.nested;
+  const t = n.totals;
+  const m = n.metrics;
+  const row = l => Object.values(t.confusion[l]).reduce((s, v) => s + v, 0);
+  console.log('');
+  console.log(`nested and anonymous functions (${report.label_rule}): ${n.pairs} pairs, ${n.labelled} nested functions labelled in ${n.files} files of ${n.pairs_with_nested} pairs`);
+  console.log(`  scored                ${t.scored} (labels: ${row('stable')} stable, ${row('body')} body changed, ${row('identity')} identity changed)`);
+  console.log(`  set aside (judgement) ${Object.entries(t.judgement).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}`);
+  console.log(`  no provider decl      ${t.unjoined} (labelled stable ${t.confusion.stable.none})`);
+  console.log(`  precision of stable   ${formatRatio(m.precision)}`);
+  console.log(`  recall of stable      ${formatRatio(m.recall)}`);
+  console.log(`  body change keeps id  ${formatRatio(m.body_keeps_decl)}`);
+  console.log(`  identity change, new id ${formatRatio(m.identity_new_decl)}`);
+  if (wantNodes) {
+    const x = t.nodes;
+    console.log(`  node ids kept (stable) ${x.checked === 0 ? 'n/a' : `${x.kept}/${x.checked}`}; ${x.without} without node ids`);
+  }
+  console.log('  confusion (rows: label, columns: provider)');
+  console.log(`  ${pad('', 10)}${['stable', 'body', 'identity', 'none'].map(x => lpad(x, 10)).join('')}`);
+  for (const l of ['stable', 'body', 'identity']) console.log(`  ${pad(l, 10)}${['stable', 'body', 'identity', 'none'].map(x => lpad(t.confusion[l][x], 10)).join('')}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -230,8 +290,9 @@ function printReport(report, show, wantNodes) {
  * pin the parent, list the touched TypeScript files, record the licence,
  * write the files under `root` and the labels under `dir`. Returns the manifest.
  */
-export function sealPairs(selection, { root, dir, language = 'typescript', log = () => {} }) {
+export function sealPairs(selection, { root, dir, language = 'typescript', rule = LABEL_RULE, log = () => {} }) {
   const isJava = language === 'java';
+  const nested = labelsNested(rule);
   const parserId = isJava ? `javac@${loadJavaCompiler().version}` : `typescript@${loadTypeScript().version}`;
   const pairs = [];
   const byRepo = new Map();
@@ -274,13 +335,13 @@ export function sealPairs(selection, { root, dir, language = 'typescript', log =
         const licence = licenceOf(clone.blob(licence_file.blob).toString('utf8'));
         if (!licence || !ADMITTED_LICENCES.has(licence)) throw new Error(`${s.id}: licence file ${licence_file.path} is not MIT, Apache-2.0 or BSD`);
         const read = (side, path) => clone.blob(files.find(f => f[side] === path)[side + '_blob']).toString('utf8');
-        const r = (isJava ? labelJavaPair : labelPair)(files.map(f => ({ before: f.before, after: f.after })), read);
+        const r = (isJava ? labelJavaPair : labelPair)(files.map(f => ({ before: f.before, after: f.after })), read, { rule });
         const labels = `labels/${s.id}.jsonl`;
         const text = labelsText(r.records);
         writeFileSync(join(dir, labels), text);
         const pair = {
           id: s.id, repository, licence, licence_file, before, after: s.after, files,
-          kinds: r.kinds, counts: { ...summarize(r.records), added: r.added },
+          kinds: r.kinds, counts: pairCounts(r, nested),
           digest: null, labels, labels_digest: sha256(Buffer.from(text, 'utf8')),
         };
         pair.digest = pairDigest(pair);
@@ -310,7 +371,53 @@ export function sealPairs(selection, { root, dir, language = 'typescript', log =
     set: isJava ? 'stable-ids-java' : 'stable-ids-typescript',
     scheme: 'ids@0.1',
     language: isJava ? 'java' : 'typescript',
-    label_rule: LABEL_RULE,
+    label_rule: rule,
+    labeller: { parser: parserId },
+    pairs,
+    digest: setDigest(pairs),
+  };
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+  return manifest;
+}
+
+/** A pair's `counts`: label outcomes, declarations only the later side has, and under stable-labels@2 the same for nested functions. */
+function pairCounts(r, nested) {
+  const s = summarize(r.records, { nested });
+  const counts = { ...s, added: r.added };
+  if (nested) {
+    delete counts.nested;
+    counts.nested = { ...s.nested, added: r.nested_added };
+  }
+  return counts;
+}
+
+/**
+ * Seal the pins of the set in `from` again under `rule`, reading the touched
+ * files from the fetched corpus instead of cloning: same pairs, same pins, new
+ * labels, new digest. Writes `dir`/manifest.json and `dir`/labels/.
+ */
+export function sealFrom(from, { root, dir, rule = LABEL_RULE, log = () => {} }) {
+  const source = loadManifest(from);
+  const isJava = source.language === 'java';
+  const nested = labelsNested(rule);
+  const parserId = isJava ? `javac@${loadJavaCompiler().version}` : `typescript@${loadTypeScript().version}`;
+  const missing = source.pairs.flatMap(p => checkPair(root, p));
+  if (missing.length > 0) throw new Error(`fetch the pairs first:\n${missing.join('\n')}`);
+  mkdirSync(join(dir, 'labels'), { recursive: true });
+  const pairs = source.pairs.map(p => {
+    const r = (isJava ? labelJavaPair : labelPair)(p.files.map(f => ({ before: f.before, after: f.after })), (side, path) => readPairFile(root, p, side, path), { rule });
+    const text = labelsText(r.records);
+    writeFileSync(join(dir, p.labels), text);
+    const pair = { ...p, kinds: r.kinds, counts: pairCounts(r, nested), labels_digest: sha256(Buffer.from(text, 'utf8')) };
+    if (pairDigest(pair) !== p.digest) throw new Error(`${p.id}: pin digest changed while sealing`);
+    log(`sealed   ${p.id}: ${pair.counts.declarations} declarations${nested ? `, ${pair.counts.nested.declarations} nested functions` : ''}`);
+    return pair;
+  });
+  const manifest = {
+    set: source.set,
+    scheme: source.scheme,
+    language: source.language,
+    label_rule: rule,
     labeller: { parser: parserId },
     pairs,
     digest: setDigest(pairs),
@@ -337,7 +444,8 @@ export async function main(argv) {
       console.log(`${m.set}: ${m.pairs.length} pairs, ${m.scheme}, labels ${m.label_rule}, ${m.digest}`);
       for (const p of selectPairs(m, opts.ids)) {
         const c = p.counts;
-        console.log(`${p.id.padEnd(18)}${p.licence.padEnd(13)}${p.before.slice(0, 7)}..${p.after.slice(0, 7)}  ${p.repository}  ${c.declarations} decls (${c.stable} stable, ${c.body} body, ${c.identity} identity, ${c.judgement} set aside)  ${p.kinds.join(' ')}`);
+        const n = c.nested ? `  ${c.nested.declarations} nested (${c.nested.stable} stable, ${c.nested.body} body, ${c.nested.identity} identity, ${c.nested.judgement} set aside)` : '';
+        console.log(`${p.id.padEnd(18)}${p.licence.padEnd(13)}${p.before.slice(0, 7)}..${p.after.slice(0, 7)}  ${p.repository}  ${c.declarations} decls (${c.stable} stable, ${c.body} body, ${c.identity} identity, ${c.judgement} set aside)${n}  ${p.kinds.join(' ')}`);
       }
       return 0;
     }
@@ -386,11 +494,19 @@ export async function main(argv) {
       return 0;
     }
     case 'seal': {
+      const rule = opts.rule ?? LABEL_RULE;
+      if (!LABEL_RULES.includes(rule)) throw new Error(`unknown label rule ${rule}; known: ${LABEL_RULES.join(', ')}`);
+      if (opts.from) {
+        if (opts.from === opts.dir) throw new Error('seal --from: give another --dir to write the new seal to');
+        const manifest = sealFrom(opts.from, { root: corpusRoot(), dir: opts.dir, rule, log: s => console.log(s) });
+        console.log(`sealed   ${manifest.pairs.length} pairs, ${manifest.label_rule}, ${manifest.digest}`);
+        return 0;
+      }
       const [selectionFile] = opts.ids;
       if (!selectionFile) throw new Error(USAGE);
       const root = corpusRoot();
       const language = opts.language ?? (opts.dir.endsWith('/java') ? 'java' : 'typescript');
-      const manifest = sealPairs(parseSelection(readFileSync(selectionFile, 'utf8')), { root, dir: opts.dir, language, log: s => console.log(s) });
+      const manifest = sealPairs(parseSelection(readFileSync(selectionFile, 'utf8')), { root, dir: opts.dir, language, rule, log: s => console.log(s) });
       console.log(`sealed   ${manifest.pairs.length} pairs, ${manifest.digest}`);
       return 0;
     }

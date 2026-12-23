@@ -1,7 +1,7 @@
 // Unit tests for the join and the scoring (node --test).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addCounts, formatRatio, joinDecl, metrics, ratio, scorePair, totals } from './score.mjs';
+import { addCounts, formatRatio, joinDecl, joinNested, metrics, ratio, scorePair, totals } from './score.mjs';
 
 const d = (id, body, name, start, end, parent = 'm', kind = 'function') => ({ id, body_id: `${id}.${body}`, name, kind, start_line: start, end_line: end, parent });
 const rec = (o) => ({ file: 'a.ts', kind: 'function', chain: '', signature: '()', line: 1, start: 1, end: 1, label: null, change: null, reason: null, judgement: null, after: null, ...o });
@@ -104,4 +104,49 @@ test('totals, ratios and formatting', () => {
   assert.equal(a.tp, 2);
   assert.equal(formatRatio(metrics(a).precision), '100.0% (2/2)');
   assert.equal(formatRatio(ratio(0, 0)), 'n/a (0/0)');
+});
+
+const anon = (id, body, start, end, col, parent = 'f') => ({ ...d(id, body, '<anonymous>', start, end, parent), start_column: col, flags: ['unstable:anonymous'] });
+
+test('joinNested: same lines, flagged anonymous first, then column, then ordinal', () => {
+  const mod = d('m', 'x', 'mod', 1, 20, null, 'module');
+  const f = d('f', 'x', 'f', 2, 9);
+  const decls = [mod, f, anon('a1', 'x', 3, 3, 10), anon('a2', 'x', 3, 3, 30), anon('b', 'x', 5, 7, 4)];
+  assert.equal(joinNested(decls, { start: 3, end: 3, col: 30 }).id, 'a2');
+  assert.equal(joinNested(decls, { start: 5, end: 7, col: 99 }).id, 'b');
+  assert.equal(joinNested(decls, { start: 4, end: 4, col: 0 }), null);
+  assert.equal(joinNested(undefined, { start: 1, end: 1 }), null);
+  // No columns from the provider: the ordinal among the labels on those lines.
+  const noCol = decls.map(x => ({ ...x, start_column: undefined }));
+  assert.equal(joinNested(noCol, { start: 3, end: 3, col: 30, ordinal: 1 }).id, 'a2');
+  assert.equal(joinNested(noCol, { start: 3, end: 3, col: 10, ordinal: 0 }).id, 'a1');
+  // Not flagged: still joined when it is all there is; the file never is.
+  assert.equal(joinNested([mod, d('g', 'x', 'g', 3, 3)], { start: 3, end: 3, col: 0 }).id, 'g');
+  assert.equal(joinNested([mod], { start: 1, end: 20, col: 0 }), null);
+});
+
+test('scorePair: nested functions are counted apart from named declarations', () => {
+  const nrec = o => rec({ nested: true, name: '<anonymous>', chain: 'f', signature: '', ...o });
+  const records = [
+    rec({ name: 'f', line: 2, start: 2, end: 9, label: 'changed', change: 'body', after: { file: 'a.ts', line: 2, start: 2, end: 10 } }),
+    nrec({ path: '.map(0)#0', line: 3, start: 3, end: 3, col: 10, label: 'stable', after: { file: 'a.ts', line: 4, start: 4, end: 4, col: 10 } }),
+    nrec({ path: '.on(1)#0', line: 3, start: 3, end: 3, col: 30, label: 'stable', after: { file: 'a.ts', line: 4, start: 4, end: 4, col: 30 } }),
+    nrec({ path: 'x=#0', line: 5, start: 5, end: 7, col: 4, label: 'changed', change: 'body', after: { file: 'a.ts', line: 6, start: 6, end: 8, col: 4 } }),
+    nrec({ path: 'y=#0', line: 8, start: 8, end: 8, col: 4, judgement: 'formatting' }),
+  ];
+  const before = [d('m', 'x', 'mod', 1, 20, null, 'module'), d('f', 'x', 'f', 2, 9), anon('a1', 'x', 3, 3, 10), anon('a2', 'x', 3, 3, 30), anon('b', 'x', 5, 7, 4)];
+  // After a statement added above: a1 keeps its id (a positional id would not); a2 is re-keyed; b's body changed.
+  const after = [d('m', 'y', 'mod', 1, 21, null, 'module'), d('f', 'y', 'f', 2, 10), anon('a1', 'x', 4, 4, 10), anon('a2-new', 'x', 4, 4, 30), anon('b', 'y', 6, 8, 4)];
+  const { counts, nested, misses } = scorePair(records, { before: map({ 'a.ts': before }), after: map({ 'a.ts': after }) });
+  assert.equal(counts.scored, 1);
+  assert.equal(counts.confusion.body.body, 1);
+  assert.equal(nested.scored, 3);
+  assert.equal(nested.tp, 1);
+  assert.equal(nested.fn, 1);
+  assert.equal(nested.fp, 0);
+  assert.equal(nested.confusion.stable.identity, 1);
+  assert.equal(nested.confusion.body.body, 1);
+  assert.deepEqual(nested.judgement, { formatting: 1 });
+  assert.deepEqual(metrics(nested).recall, { value: 0.5, num: 1, den: 2 });
+  assert.deepEqual(misses.map(x => [x.nested, x.path, x.pred]), [[true, '.on(1)#0', 'identity']]);
 });
