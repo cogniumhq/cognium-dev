@@ -3848,6 +3848,9 @@ const SINK_FQN_EXCLUSIONS: Partial<Record<SinkType, string[]>> = {
  * from another file, a type parameter, `var`, a chained call) keeps the
  * heuristic: it may well be a ClassLoader subclass.
  */
+/** `java.lang.String` and the types it extends or implements. */
+const JAVA_STRING_SUPERTYPES = new Set(['String', 'CharSequence', 'Object', 'Comparable', 'Serializable', 'Constable', 'ConstantDesc']);
+
 const DECLARED_TYPE_STRICT_SINK_CLASSES: Partial<Record<SinkType, string[]>> = {
   path_traversal: ['ClassLoader'],
 };
@@ -4041,6 +4044,15 @@ function matchesSinkPattern(
       // consult the factory-return-type registry on TypeHierarchyResolver.
       // If the mapped return type is a subtype of the sink class, accept.
       // — cognium-dev #241 Java
+    } else if (
+      language === 'java' &&
+      call.receiver_type_fqn === 'java.lang.String' &&
+      !JAVA_STRING_SUPERTYPES.has(pattern.class)
+    ) {
+      // `String` is final: a receiver declared `String` is no other class,
+      // whatever its name suggests (`path.equals(p)` is not
+      // `ClassPathResource.equals`).
+      return false;
     } else if (declaredReceiverTypeExcludes(call, pattern, typeHierarchy)) {
       // Declared receiver type is positively known not to be the sink class
       // (Spring `ResourceLoader`, `Object`, a same-file class that does not

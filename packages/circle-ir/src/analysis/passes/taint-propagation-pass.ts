@@ -579,6 +579,10 @@ function makeConstPropVeto(
     // which vetoed every C# flow through one while `var s = q;` passed. Dead
     // code and resolved constants (the reasons above) still apply.
     if (language === 'csharp') return false;
+    // cognium-dev#1372: const-prop does not model `global.x` / `globalThis.x`
+    // properties, so "not tainted" for one means "never looked".
+    if ((language === 'javascript' || language === 'typescript') &&
+        /^(?:global|globalThis)\.[\w$]+$/.test(step.variable)) return false;
     // cognium-dev#582: in JS/TS a use after an `if` / `else` / `switch` has the
     // outer def and the block's def both reaching it (the DFG lists one use per
     // reaching def). const-prop has no model of the block's assignment, so its

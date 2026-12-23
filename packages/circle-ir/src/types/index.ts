@@ -72,10 +72,19 @@ export interface TypeInfo {
   /**
    * `true` when this type was declared as a Java `record`. `kind` stays
    * `"class"`, because a record is a class to every consumer that reads
-   * `kind`. Present only under `AnalyzerOptions.navigationTypes`, which is
-   * also the only way a record appears in `ir.types` at all.
+   * `kind`. A record's components are declared as its fields and as
+   * accessor methods on the record's header line.
    */
   is_record?: boolean;
+  /**
+   * `true` when this type is a Java enum constant's own body
+   * (`ADD { int apply(int a, int b) { … } }`): an anonymous subclass of the
+   * enum, declared as a class named after the constant (`ADD`) whose
+   * `extends` is the enum. Calls in its initializers carry `in_type`
+   * `Op.ADD`, and under `AnalyzerOptions.navigationTypes` its
+   * `enclosing_type` is the enum's path.
+   */
+  is_enum_constant?: boolean;
   /**
    * The type's own type parameter names, in order — `["T"]` for
    * `class Box<T extends Serializable>`. Present only under
@@ -169,10 +178,13 @@ export interface CallInfo {
   };
   in_method?: string | null;
   /**
-   * The nesting path (`Outer.Inner`) of the type whose constructor holds the
-   * call. Java only, present only under `AnalyzerOptions.navigationTypes`,
-   * and only on an explicit constructor invocation (`super(…)` /
-   * `this(…)`): the scope its superclass name is resolved in.
+   * Java only: the nesting path (`Outer.Inner`) of the type that holds the
+   * call, when `in_method` alone does not name it. Present on a call in code
+   * outside any method (a field initializer or an initializer block, whose
+   * `in_method` is `<init>` or `<clinit>`; an enum constant's body counts as
+   * a type named after the constant, `Op.ADD`), and, under
+   * `AnalyzerOptions.navigationTypes`, on an explicit constructor invocation
+   * (`super(…)` / `this(…)`): the scope its superclass name is resolved in.
    */
   in_type?: string | null;
   is_constructor?: boolean;
@@ -1272,6 +1284,15 @@ export interface ProjectAnalysis {
    * report them, not treat them as clean.
    */
   failed_files?: Array<{ file: string; message: string }>;
+  /**
+   * Files skipped because their analysis passed
+   * `AnalyzerOptions.fileWorkBudget` (cognium-dev#1328): the work charged, the
+   * budget, and the phase or pass whose charge passed it. Present only when
+   * the option is set and at least one file passed it. The same files are
+   * listed on every run with the same input and options. These files are
+   * absent from `files`; a consumer must report them, not treat them as clean.
+   */
+  work_budget_files?: Array<{ file: string; work: number; budget: number; phase: string }>;
   /**
    * Files the HTTP-route phase (`cross-service-taint`) did not read because
    * they pass its size budget (a file over 512 KiB, or past 24 MiB of source

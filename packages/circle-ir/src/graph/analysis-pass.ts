@@ -99,7 +99,13 @@ export class AnalysisPipeline {
     language: string,
     config: TaintConfig,
     resources?: ReadonlyMap<string, string>,
-    limit?: { deadline: number; onExpired: (phase: string) => Error },
+    limit?: {
+      /** Wall-clock deadline (`Date.now()` ms); `0` turns it off. */
+      deadline: number;
+      onExpired: (phase: string) => Error;
+      /** Called with each pass's name before it runs; may throw to stop the file (#1328). */
+      beforePass?: (phase: string) => void;
+    },
   ): PipelineRunResult {
     const results = new Map<string, unknown>();
     const findings: SastFinding[] = [];
@@ -137,7 +143,8 @@ export class AnalysisPipeline {
 
     for (const pass of this.passes) {
       // cognium-dev#1007: opt-in per-file time limit, checked between passes.
-      if (limit && Date.now() > limit.deadline) throw limit.onExpired(pass.name);
+      if (limit && limit.deadline > 0 && Date.now() > limit.deadline) throw limit.onExpired(pass.name);
+      limit?.beforePass?.(pass.name);
       if (timingEnabled) {
         // eslint-disable-next-line no-console
         console.error(`[pass-start] ${pass.name} file=${graph.ir.meta.file}`);

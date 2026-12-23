@@ -122,8 +122,11 @@ describe('#387 — verification.flow_backed', () => {
     ].join('\n');
     const r = await analyze(code, 'V.java', 'java');
     expect(r.taint.flows).toEqual([]);
+    // No `language`: with 'java' the proximity-only gate (#387) now drops
+    // this pairing outright, and this test is about the metadata on a
+    // pairing that is still emitted.
     const fs = generateFindings(
-      r.taint.sources, r.taint.sinks, r.dfg, 'V.java', code, 'java',
+      r.taint.sources, r.taint.sinks, r.dfg, 'V.java', code, undefined,
       r.taint.sanitizers, r.types, r.taint.flows,
     );
     expect(fs.length).toBeGreaterThan(0);

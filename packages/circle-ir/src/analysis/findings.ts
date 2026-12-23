@@ -398,6 +398,28 @@ export function generateFindings(
         continue;
       }
 
+      // cognium-dev#387 — Java: a proximity-only pairing (no def-use chain
+      // from the source's own binding, no flow) at a sink no flow reaches is
+      // a position match, not a data path: the tainted value never shows up
+      // at the sink. Measured on OWASP BenchmarkJava (2,740 files, all nine
+      // arguments): 4,534 of 6,425 findings rows were this shape, and
+      // dropping them loses no on-category true positive in any of the seven
+      // taint categories, because every one of those files also has a
+      // flow-backed finding. Field sources stay exempt (the field carries the
+      // value to another method, SecuriBench `Refl2`), and so does a sink
+      // that any flow reaches. Callers that pass no `flows` keep the old
+      // behaviour.
+      if (
+        language === 'java' &&
+        flowsKnown &&
+        proximityHit &&
+        !matchingFlow &&
+        !isFlowBacked(sink.type, sink.line) &&
+        !(source.variable && fieldNames.has(source.variable))
+      ) {
+        continue;
+      }
+
       if (pathResult.pathExists || proximityHit) {
         // cognium-dev#387 — proximity-only pairings whose sink arguments are
         // locals with no tainted reaching defs (literals, UUID, etc.) are not
