@@ -126,6 +126,9 @@ export class MissingPublicDocPass implements AnalysisPass<MissingPublicDocPassRe
       // It is not a real class/interface and requiring a doc comment on it
       // produces misleading findings for every TypeScript/JavaScript file.
       if (type.name === '<module>') continue;
+      // A Java enum constant's body is an anonymous class: the enum's doc
+      // covers it, and nothing outside it can name its members.
+      if (type.is_enum_constant) continue;
 
       // Check type-level doc comment.
       if (!hasDocCommentBefore(lines, type.start_line)) {
@@ -147,6 +150,10 @@ export class MissingPublicDocPass implements AnalysisPass<MissingPublicDocPassRe
       // Check method-level doc comments for public methods.
       for (const method of type.methods) {
         if (!isPublicMethod(method, language)) continue;
+        // A record component's accessor is written nowhere: it is declared
+        // on the record's header line and documented by the record's own doc
+        // comment (`@param`), which the type check above covers.
+        if (type.is_record && method.start_line === type.start_line && type.fields.some(f => f.name === method.name)) continue;
 
         const documented = language === 'python'
           ? hasPythonDocstring(lines, method)
