@@ -385,6 +385,13 @@ export interface TaintFlowInfo {
 export interface TaintFlowStep {
   variable: string;
   line: number;
+  /**
+   * File of this step when it is not the file the flow is reported in: a hop
+   * of a cross-file path mirrored onto its sink file by `analyzeProject`.
+   * Absent when the step is in the same file, so `line` is read against that
+   * file (cognium-dev#1652).
+   */
+  file?: string;
   type: 'source' | 'assignment' | 'use' | 'return' | 'field' | 'sink';
 }
 

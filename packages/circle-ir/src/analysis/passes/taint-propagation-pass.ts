@@ -4007,6 +4007,28 @@ function redosColocatedInPatternArg(
     c.arguments.some(a => positions.includes(a.position) && (a.expression ?? '').includes(expr)));
 }
 
+/**
+ * #1305: true when a `catch (` clause on `raw` (one source line) lies between
+ * the sink call at `sinkCol` and every occurrence of the source expression
+ * `expr`: the two are in different parts of a one-line `try { … } catch (e)
+ * { … }`, so the sink does not receive the source's value inline.
+ */
+function jsCatchSeparatesColocated(raw: string | undefined, expr: string, sinkCol: number): boolean {
+  if (!raw || !expr || !raw.includes('catch')) return false;
+  const cuts: number[] = [];
+  const re = /\bcatch\s*\(/g;
+  for (let m = re.exec(raw); m; m = re.exec(raw)) cuts.push(m.index);
+  if (cuts.length === 0) return false;
+  const part = (i: number): number => cuts.filter(c => c <= i).length;
+  const sinkPart = part(sinkCol);
+  let seen = false;
+  for (let i = raw.indexOf(expr); i >= 0; i = raw.indexOf(expr, i + 1)) {
+    seen = true;
+    if (part(i) === sinkPart) return false;
+  }
+  return seen;
+}
+
 function detectExpressionScanFlows(
   calls: CircleIR['calls'],
   sources: CircleIR['taint']['sources'],
@@ -5523,6 +5545,7 @@ function detectExpressionScanFlows(
   // guard (`uid = source(); doSink("x = " + uid)` on the same line would
   // still have `uid` present in the sink code and thus fall to
   // variable-scan, not colocation).
+  const codeLines = code?.split('\n');
   const sourcesByLine = new Map<number, typeof sources>();
   for (const s of sources) {
     const arr = sourcesByLine.get(s.line) ?? [];
@@ -5639,6 +5662,17 @@ function detectExpressionScanFlows(
         if (/new\s+(?:java\.io\.)?File\s*\(\s*System\s*\.\s*getProperty\s*\(/.test(sinkCode)) {
           continue;
         }
+      }
+      // #1305: a one-line `try { x = JSON.parse(req.body.y) } catch (e) {
+      // console.log(e.message) }` puts the source in the try body and the
+      // sink in the catch body; the sink logs the caught error, not the
+      // request value.
+      if (
+        (language === 'javascript' || language === 'typescript') &&
+        sink.callColumn !== undefined &&
+        jsCatchSeparatesColocated(codeLines?.[sink.line - 1], (source.location ?? '').replace(/ in [^ ]+$/, ''), sink.callColumn)
+      ) {
+        continue;
       }
       if (flows.some(f =>
         f.source_line === source.line &&

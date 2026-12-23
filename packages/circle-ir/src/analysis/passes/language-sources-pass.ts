@@ -8979,6 +8979,8 @@ interface JsPathBindings {
   modules: Set<string>;
   /** Local names of `join` / `resolve` / `normalize` imported from it. */
   builders: Set<string>;
+  /** The subset of `builders` that names `join` (#1305). */
+  joins: Set<string>;
   /** `const NAME = <expr>` bound once in the file: NAME → expr. */
   constants: Map<string, string>;
 }
@@ -9002,8 +9004,10 @@ function addPathNamedBindings(inner: string, sep: 'as' | ':', b: JsPathBindings)
     const imported = (at < 0 ? t : t.slice(0, at)).trim();
     const local = (at < 0 ? t : t.slice(at + (sep === 'as' ? 4 : 1))).trim();
     if (!JS_IDENT.test(local)) continue;
-    if (JS_PATH_BUILDERS.has(imported)) b.builders.add(local);
-    else if (imported === 'posix' || imported === 'win32') b.modules.add(local);
+    if (JS_PATH_BUILDERS.has(imported)) {
+      b.builders.add(local);
+      if (imported === 'join') b.joins.add(local);
+    } else if (imported === 'posix' || imported === 'win32') b.modules.add(local);
   }
 }
 
@@ -9367,7 +9371,7 @@ function withoutLineComments(line: string): string {
  * variable, function or parameter) is dropped from all three sets (#1416 re-review 4).
  */
 function jsPathBindings(lines: string[]): JsPathBindings {
-  const b: JsPathBindings = { modules: new Set(), builders: new Set(), constants: new Map() };
+  const b: JsPathBindings = { modules: new Set(), builders: new Set(), joins: new Set(), constants: new Map() };
   const declared = new Map<string, number>();
   for (const n of jsDeclaredNames(lines.join('\n'))) declared.set(n, (declared.get(n) ?? 0) + 1);
   for (let i = 0; i < lines.length; i++) {
@@ -9421,6 +9425,7 @@ function jsPathBindings(lines: string[]): JsPathBindings {
   return {
     modules: new Set([...b.modules].filter(once)),
     builders: new Set([...b.builders].filter(once)),
+    joins: new Set([...b.joins].filter(once)),
     constants: new Map([...b.constants].filter(([n]) => once(n))),
   };
 }
@@ -9459,6 +9464,15 @@ function pathCallKind(head: string, b: JsPathBindings): JsPathCallKind {
   if (member && JS_PATH_BUILDERS.has(callee) && isPathModuleRef(rest.slice(0, -1), b)) return 'builder';
   if (JS_PATH_SINK_CALLEES.has(callee)) return 'sink';
   return undefined;
+}
+
+/** Whether `head` (the text before a call's `(`) names the path module's `join` (#1305). */
+function isPathJoinCall(head: string, b: JsPathBindings): boolean {
+  const callee = trailingIdentifier(head);
+  if (!callee) return false;
+  const rest = head.trimEnd().slice(0, -callee.length).trimEnd();
+  if (!rest.endsWith('.')) return b.joins.has(callee);
+  return callee === 'join' && isPathModuleRef(rest.slice(0, -1), b);
 }
 
 /** The index of the `)` that closes the `(` at `open`, skipping quoted strings; -1 if not on the line. */
@@ -9564,8 +9578,14 @@ interface JsPathUse {
  * so `path.join(ROOT, name, other)` with a tainted `other` is not as is. A builder that is
  * not inside a sink may stand only as `const|let|var x = <builder>(…);`; its result `x` is
  * returned in `boundTo` for the caller to follow.
+ *
+ * With `joinOnly` (#1305, a `..`-only guard), the call directly around each mention
+ * must be the path module's `join`, with the mention after a constant, non-empty first
+ * argument (`path.join(ROOT, name)`): `join` keeps that prefix even for an absolute
+ * `name`, which a `..` check alone does not reject. `path.resolve(ROOT, name)`, a
+ * sink taking `name` directly, or `path.join(name, …)` is not as is.
  */
-function jsPathUse(line: string, v: string, b: JsPathBindings, carriers: ReadonlySet<string>): JsPathUse {
+function jsPathUse(line: string, v: string, b: JsPathBindings, carriers: ReadonlySet<string>, joinOnly = false): JsPathUse {
   const esc = v.replace(/\$/g, '\\$');
   const ref = new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`, 'g');
   const otherOk = (arg: string) => carriers.has(arg) || isConstantPathArg(arg, b);
@@ -9590,6 +9610,11 @@ function jsPathUse(line: string, v: string, b: JsPathBindings, carriers: Readonl
         if (close < 0) return { asIs: false };
         const args = callArguments(line, open, close);
         const mine = line.slice(start, end).trim();
+        if (joinOnly && builders === 0) {
+          if (kind !== 'builder' || !isPathJoinCall(line.slice(0, open), b)) return { asIs: false };
+          const first = args[0] ?? '';
+          if (first === mine || /^(['"`])\1$/.test(first) || !isConstantPathArg(first, b)) return { asIs: false };
+        }
         if (kind === 'sink') {
           const callee = trailingIdentifier(line.slice(0, open)) ?? '';
           if (JS_TWO_PATH_SINKS.has(callee) && !args.slice(0, 2).every((x) => x === mine || otherOk(x))) return { asIs: false };
@@ -9660,6 +9685,15 @@ function plainAliasOf(line: string, names: Iterable<string>): string | undefined
  * path.join(ROOT, name)`) are followed, not credited: their later lines are
  * held to the same rule, so `decodeURIComponent(safe)` and
  * `decodeURIComponent(full)` still report. Only `path_traversal` is sanitized.
+ *
+ * cognium-dev#1305: a `..` check with no `isAbsolute` (`if (name.includes('..'))
+ * return res.status(400).end();`) is credited only where the value goes straight
+ * into the path module's `join` after a constant root (`path.join(ROOT, name)`,
+ * `jsPathUse` with `joinOnly`): `join` keeps the root in front of an absolute
+ * name, so `..` is the only way out. Passed straight to a sink, or to
+ * `path.resolve`, an absolute name escapes the root, so those are not credited.
+ * Its plain aliases are held to the same rule; the bound result of the `join`
+ * (`const full = path.join(ROOT, name)`) is followed as above.
  */
 function findJsAbsoluteDotDotGuardSanitizers(code: string): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
@@ -9669,6 +9703,8 @@ function findJsAbsoluteDotDotGuardSanitizers(code: string): TaintSanitizer[] {
   // Matched against the condition with its whitespace removed.
   const absRe =
     /(?<![!\w$.])(?:(?:path|nodePath|Path)\.(?:(?:posix|win32)\.)?)?isAbsolute\(([A-Za-z_$][\w$]*)\)/;
+  const dotDotOnlyRe =
+    /(?<![!\w$.])([A-Za-z_$][\w$]*)(?:\.split\([^)]*\))?\.includes\((['"`])\.\.\2\)/;
   let bindings: JsPathBindings | undefined;
 
   for (let i = 0; i < lines.length; i++) {
@@ -9683,10 +9719,14 @@ function findJsAbsoluteDotDotGuardSanitizers(code: string): TaintSanitizer[] {
     }
     if (end < 0) continue;
     const cond = lines[i].slice(open.index + open[0].length, end).replace(/\s+/g, '');
-    if (cond.includes('&&') || !cond.includes('||')) continue;
+    if (cond.includes('&&')) continue;
     const abs = absRe.exec(cond);
-    if (!abs) continue;
-    const v = abs[1];
+    // #1305: without `isAbsolute`, a `..` check alone, credited only into `path.join`
+    const joinOnly = !abs;
+    // a negated or compared `..` check (`!name.includes('..')`, `=== false`) is an accept guard
+    if (joinOnly && /[!=?]/.test(cond)) continue;
+    const v = abs ? (cond.includes('||') ? abs[1] : undefined) : dotDotOnlyRe.exec(cond)?.[1];
+    if (v === undefined) continue;
     const esc = v.replace(/\$/g, '\\$');
     const dotDot = new RegExp(
       `(?<![!\\w$.])${esc}(?:\\.split\\(([^)]*)\\))?\\.includes\\((['"\`])\\.\\.\\2\\)`,
@@ -9701,18 +9741,23 @@ function findJsAbsoluteDotDotGuardSanitizers(code: string): TaintSanitizer[] {
     const inRange = new Set(range);
     // the guarded value and its plain aliases, each with the lines it is live on
     const carriers = new Map<string, Set<number>>([[v, inRange]]);
+    // #1305: names still holding the raw value under a `..`-only guard (`joinOnly`)
+    const raw = new Set<string>(joinOnly ? [v] : []);
     const refRe = (n: string) => new RegExp(`(?<![\\w$.])${n.replace(/\$/g, '\\$')}(?![\\w$])`);
     for (const l of range) {
       const named = [...carriers].filter(([n, live]) => live.has(l) && refRe(n).test(lines[l]));
       if (named.length === 0) continue;
+      // the guard line itself mentions the value in its check, not in a `join`
+      if (joinOnly && l === i) continue;
       if (l !== i) {
         const alias = plainAliasOf(lines[l], named.map(([n]) => n));
         if (alias !== undefined) {
           carriers.set(alias, new Set(jsGuardCreditLines(lines, l, alias).filter((x) => x > l && inRange.has(x))));
+          if (named.some(([n]) => raw.has(n))) raw.add(alias);
           continue;
         }
         const live = new Set(named.map(([n]) => n));
-        const uses = named.map(([n]) => jsPathUse(lines[l], n, pb, live));
+        const uses = named.map(([n]) => jsPathUse(lines[l], n, pb, live, raw.has(n)));
         if (!uses.every((u) => u.asIs)) continue;
         const bound = new Set(uses.map((u) => u.boundTo));
         if (bound.size > 1) continue;
@@ -9724,8 +9769,8 @@ function findJsAbsoluteDotDotGuardSanitizers(code: string): TaintSanitizer[] {
         }
       }
       sanitizers.push({
-        type: 'js_absolute_dotdot_guard',
-        method: 'isAbsolute',
+        type: joinOnly ? 'js_dotdot_join_guard' : 'js_absolute_dotdot_guard',
+        method: joinOnly ? 'join' : 'isAbsolute',
         line: l + 1,
         sanitizes: ['path_traversal'],
       });

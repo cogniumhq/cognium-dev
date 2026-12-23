@@ -227,6 +227,7 @@ export function propagateTaint(
     graph.taintBarrierDefIds,
     lineText,
     jsLike && sourceLines.length > 0 ? jsTemplateSpanFinder(sourceLines) : undefined,
+    jsLike,
   );
   // #589: variables that survived only an HTML-encoder hop (`survivesOnlyFor`)
   // are not general taint, so they stay out of the reported `taintedVars`; they
@@ -563,6 +564,20 @@ function callbackOpenedParams(code: string | undefined): string[] | undefined {
   return names.length > 0 ? names : undefined;
 }
 
+/**
+ * #1305: true when `def` is the binding of a `catch (…)` clause written on its
+ * own line, as in a one-line `try { … } catch (e) { … }`. The caught error is
+ * the program's own value, not a continuation of an expression on that line.
+ */
+function isInlineCatchBinding(def: DFGDef, raw: string | undefined): boolean {
+  if (def.column === undefined || !raw || !raw.includes('catch')) return false;
+  const re = /\bcatch\s*\([^)]*\)/g;
+  for (let m = re.exec(raw); m; m = re.exec(raw)) {
+    if (def.column >= m.index && def.column < m.index + m[0].length) return true;
+  }
+  return false;
+}
+
 function catchBindingNames(code: string | undefined): Set<string> {
   const m = code ? /^(?:\}\s*)?catch\s*\(([^)]*)\)/.exec(code) : null;
   if (!m) return new Set();
@@ -614,6 +629,7 @@ function findInitialTaint(
     for (const def of defsOnLine) {
       if (seedable && !seedable.has(def.id)) continue;
       if (consumedParams?.has(def.variable)) continue;
+      if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
       // cognium-dev #308 (from cognium-ai#326 / #289): an
       // `interprocedural_param` source names exactly one parameter
       // (`source.variable`, set for Java/C#). Every parameter shares the
@@ -700,6 +716,7 @@ function findInitialTaint(
     const openedParams = jsLike && !source.variable ? callbackOpenedParams(source.code) : undefined;
     for (const def of defsNextLine) {
       if (nextCatchNames?.has(def.variable)) continue;
+      if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
       if (openedParams && !openedParams.some(p =>
         new RegExp(`(?<![\\w$.])${p.replace(/\$/g, '\\$')}(?![\\w$])`).test(lineText?.(source.line + 1) ?? p))) continue;
       // Only include if there's a call on the source line
@@ -892,6 +909,7 @@ function propagateThroughChains(
   taintBarrierDefIds: ReadonlySet<number>,
   lineText?: (line: number) => string | undefined,
   templateSpan?: (def: DFGDef) => TemplateSpan | undefined,
+  jsLike = false,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
   const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine);
@@ -919,6 +937,9 @@ function propagateThroughChains(
 
       const targetDef = defById.get(chain.to_def);
       if (!targetDef) continue;
+      // #1305: a use on a one-line `try { … } catch (e) { … }` does not flow
+      // into the catch binding.
+      if (jsLike && isInlineCatchBinding(targetDef, lineText?.(targetDef.line))) continue;
 
       // #490: the graph links a use to every definition on its line; on a line
       // with a second statement the link holds only when the use is in the
