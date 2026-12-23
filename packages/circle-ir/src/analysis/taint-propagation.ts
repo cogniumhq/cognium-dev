@@ -275,8 +275,12 @@ export function propagateTaint(
         const compoundConcat = !!arg.variable && expr !== arg.variable && (
           (javaConcat && concatOutsideStrings(expr)) ||
           (jsLike && templateInterpolationCount(expr) > 1));
+        // A `global.x` read names `global` as its variable; the use the DFG
+        // records for it is `global.x` (#1372).
         const candidateUses = arg.variable && !compoundConcat
-          ? usesAtSink.filter(u => u.variable === arg.variable)
+          ? usesAtSink.filter(u => u.variable === arg.variable ||
+              (jsLike && /^(?:global|globalThis)\./.test(u.variable) &&
+                u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)))
           : usesAtSink;
         {
           // Find if this variable use is tainted

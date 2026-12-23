@@ -151,9 +151,17 @@ const CHANNEL_EXPORT_HANDLER_NAMES: ReadonlySet<string> = new Set([
 /** Request / message shapes for channel-axis handlers (not arbitrary callback params). */
 const CHANNEL_HANDLER_PARAM = /^(event|req|request|ctx|context|message|payload|topic|id|user|_|args|info)$/;
 
+/**
+ * cognium-dev#1372 ch09: a message parameter named for its transport
+ * (`soapArg`, `grpcRequest`, `mqttPayload`). The name says the value arrives
+ * over that channel, as `payload` or `message` do.
+ */
+const CHANNEL_TRANSPORT_PARAM =
+  /^(?:soap|graphql|gql|grpc|ws|socket|mqtt|amqp|kafka|sqs|sns|pubsub)(?:Arg|Args|Msg|Message|Payload|Request|Req|Input|Body|Data)$/;
+
 function hasChannelHandlerParamSignature(method: MethodInfo): boolean {
   if (method.parameters.length === 0) return false;
-  return method.parameters.some(p => CHANNEL_HANDLER_PARAM.test(p.name));
+  return method.parameters.some(p => CHANNEL_HANDLER_PARAM.test(p.name) || CHANNEL_TRANSPORT_PARAM.test(p.name));
 }
 
 /**

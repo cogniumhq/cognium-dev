@@ -900,11 +900,24 @@ interface Finding {
   verification: {
     graph_path_exists: boolean;
     path_kind?: "flow" | "dfg_chain" | "proximity";
+    flow_backed?: boolean;     // a taint.flows row reaches this sink (same sink_type + line)
     llm_verified: boolean;
     llm_confidence: number;
   };
 }
 ```
+
+**`verification.flow_backed`** (TypeScript `generateFindings`, since 4.9.21). `generateFindings`
+pairs sources with sinks on its own, accepting a DFG path *or* a same-method
+proximity match, so it can report pairs the taint layer never proved.
+`flow_backed` says, per finding, whether some `taint.flows` row of the same
+`sink_type` reaches the same sink line. It is metadata only: it never adds,
+removes or re-ranks a finding. Backing is judged at sink level, not on the
+source line, so a re-attributed source still counts as backed. The field is
+`undefined` when the caller passed no `flows` argument (unknown, not `false`);
+an empty `flows` array makes every finding `false`. A consumer that wants only
+proven detections filters on `flow_backed === true`; `path_kind` says how an
+individual pair was connected (`flow`, `dfg_chain`, or `proximity`).
 
 **Example (PENDING):**
 ```json
