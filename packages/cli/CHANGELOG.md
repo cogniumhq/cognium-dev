@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.30.1] - 2026-12-23
+
+### Changed
+
+- Lockstep release with circle-ir 4.30.1.
+
 ## [4.30.0] - 2026-12-23
 
 ### Changed

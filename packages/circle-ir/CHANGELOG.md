@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.30.1] - 2026-12-23
+
 ### Fixed
 
 - **C#: a shell `ProcessStartInfo` built with an object initializer is critical again (#1677).** `var psi = new ProcessStartInfo { FileName = "/bin/sh" }` followed by `psi.ArgumentList.Add("-c")` and `psi.ArgumentList.Add(file)` reported high while the constructor form `new ProcessStartInfo("/bin/sh", "-c " + file)` reported critical. A controller action parameter is both an `http_*` source and a generic `interprocedural_param` source on the same line, and the seed that carries the taint onto `psi` took whichever came first. On a tie it now takes the request source, so the flow is `http_param`. The seed is still taken only from sources in the same method, so a helper's parameter is never credited with another action's request input.
