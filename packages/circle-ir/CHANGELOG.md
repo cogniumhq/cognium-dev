@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.29.0] - 2026-12-23
+
 ### Added
 
 - **C#: unsafe BCL formatter `Deserialize` reports CWE-502 at medium when taint does not (#1664).** A config-style pass `unsafe-formatter-deserialize` flags each `.Deserialize(` / `.UnsafeDeserialize(` call on `BinaryFormatter`, `SoapFormatter`, `LosFormatter`, `NetDataContractSerializer`, or `ObjectStateFormatter` when no deserialization taint flow already covers that line. File-stream and named-pipe reads with no reaching source now report one medium finding; a tainted stream keeps the existing high/critical taint finding and does not get a second one. `Serialize` alone is not reported. Test and generated paths follow the usual skip rules.

@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.29.0] - 2026-12-23
+
 ### Changed
 
+- Lockstep release with circle-ir 4.29.0.
 - **The Action installs a fixed `cognium` by default** (#578). The `version` input defaulted to `latest`, so a workflow pinned to an Action tag still installed whatever npm served at run time. It now defaults to the exact `cognium` version this repository's lockfile installs and CI runs (5.2.0), and a test keeps the two equal. `latest` still works as an explicit opt-in. The install runs with `--ignore-scripts`.
 - **The Action scans the repository root by default** (#1633). The `path` input defaulted to `./src`, which fails with exit 2 in a repository without `src/`, and in one with an init-generated `cognium.config.json`, whose `include` globs are relative to the root while `cognium` 5.2 matches them against the scan path. The default is now `.`; set `path: ./src` to keep the old scope.
 
