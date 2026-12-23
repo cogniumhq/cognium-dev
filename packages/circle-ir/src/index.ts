@@ -174,6 +174,7 @@ export type {
   TaintSource,
   TaintSink,
   TaintSanitizer,
+  MethodReturnSummary,
   ImportInfo,
   ExportInfo,
   UnresolvedItem,

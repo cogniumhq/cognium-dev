@@ -7,6 +7,7 @@
 
 import type { Node, Tree } from 'web-tree-sitter';
 import type { ConstantValue, ConstantPropagatorResult, TaintedParameter, FieldTaintInfo } from './types.js';
+import type { MethodReturnSummary } from '../../types/index.js';
 import { isKnown, createUnknown, getNodeText, getNodeLine } from './ast-utils.js';
 import { ExpressionEvaluator } from './evaluator.js';
 import {
@@ -57,6 +58,8 @@ export class ConstantPropagator {
   private methodReturnsParameter: Map<string, number> = new Map();
   // Track which methods return safe (non-tainted) values even with tainted input
   private methodReturnsSafeValue: Set<string> = new Set();
+  /** Per-declaration return verdicts exported for the scan path (#387). */
+  private methodReturnSummaries: MethodReturnSummary[] = [];
   /** Go locals (method-scoped) that were ever assigned a value const-prop cannot prove clean (#751). */
   private goUnknownVars: Set<string> = new Set();
   /** Every method-scoped name handleGoAssignment wrote; these get no unscoped alias in the result. */
@@ -162,6 +165,7 @@ export class ConstantPropagator {
     this.methodNotHtmlEncoderOnly.clear();
     this.methodReturnsParameter.clear();
     this.methodReturnsSafeValue.clear();
+    this.methodReturnSummaries = [];
     this.listElements.clear();
     this.listAddAllFromTainted.clear();
     this.loopVariables.clear();
@@ -342,6 +346,7 @@ export class ConstantPropagator {
       synchronizedLines: new Set(this.synchronizedLines),
       instanceFieldTaint: new Map(this.instanceFieldTaint),
       constantReturningMethods: new Set(this.methodReturnsConstant),
+      methodReturnSummaries: [...this.methodReturnSummaries],
     };
   }
 
@@ -739,8 +744,106 @@ export class ConstantPropagator {
         if (allReturnsSafe && !allReturnsConstant && !allReturnsSanitized) {
           this.methodReturnsSafeValue.add(methodName);
         }
+        // cognium-dev#387 — the same verdicts, per declaration, for the scan
+        // path. `param_independent` is stricter than `methodReturnsSafeValue`:
+        // this analysis starts from an empty state, so a return read from a
+        // field, from `this`, from another method of the class or from a
+        // static member looks clean here whatever that state holds; and a
+        // return that only went through a sanitizer is clean for that
+        // sanitizer's sink types, not all of them. Neither is reported.
+        const line = getNodeLine(method);
+        if (allReturnsConstant) {
+          this.methodReturnSummaries.push({ method: methodName, line, returns: 'constant' });
+        } else if (allReturnsHtmlEncoder && allReturnsSanitized) {
+          this.methodReturnSummaries.push({ method: methodName, line, returns: 'html_encoded' });
+        } else if (
+          allReturnsSafe &&
+          !allReturnsSanitized &&
+          tempPropagator.sanitizedVars.size === 0 &&
+          this.methodBodyReadsOnlyOwnState(body, params)
+        ) {
+          this.methodReturnSummaries.push({ method: methodName, line, returns: 'param_independent' });
+        }
       }
     }
+  }
+
+  /**
+   * cognium-dev#387 — true when a method body reads only its own parameters
+   * and locals: no `this` / `super`, no class field by bare name, no
+   * unqualified call (another method of the class, which may return a field),
+   * no sanitizer call, and every call or member read is made on a value rooted
+   * in a parameter, a local, a `new` expression or a literal. Anything else can
+   * bring in a value from state this per-method analysis does not see.
+   */
+  private methodBodyReadsOnlyOwnState(body: Node, params: string[]): boolean {
+    const own = new Set(params);
+    const collect = (n: Node): void => {
+      if (
+        (n.type === 'variable_declarator' || n.type === 'catch_formal_parameter' ||
+          n.type === 'enhanced_for_statement' || n.type === 'formal_parameter')
+      ) {
+        const name = n.childForFieldName('name');
+        if (name) own.add(getNodeText(name, this.source));
+      } else if (n.type === 'lambda_expression') {
+        const p = n.childForFieldName('parameters');
+        if (p?.type === 'identifier') own.add(getNodeText(p, this.source));
+        else if (p) for (const c of p.namedChildren) if (c.type === 'identifier') own.add(getNodeText(c, this.source));
+      }
+      for (const c of n.namedChildren) collect(c);
+    };
+    collect(body);
+    const rootedInOwnValue = (n: Node | null): boolean => {
+      let cur = n;
+      while (cur) {
+        switch (cur.type) {
+          case 'identifier': return own.has(getNodeText(cur, this.source));
+          case 'object_creation_expression':
+          case 'array_creation_expression':
+          case 'string_literal':
+            return true;
+          case 'field_access': cur = cur.childForFieldName('object'); break;
+          case 'method_invocation': cur = cur.childForFieldName('object'); break;
+          case 'array_access': cur = cur.childForFieldName('array'); break;
+          case 'parenthesized_expression': cur = cur.namedChildren[0] ?? null; break;
+          case 'cast_expression': cur = cur.childForFieldName('value'); break;
+          default: return false;
+        }
+      }
+      return false;
+    };
+    let ok = true;
+    const check = (n: Node): void => {
+      if (!ok) return;
+      switch (n.type) {
+        case 'this':
+        case 'super':
+          ok = false;
+          return;
+        case 'identifier':
+          if (this.classFields.has(getNodeText(n, this.source)) && !own.has(getNodeText(n, this.source))) {
+            ok = false;
+            return;
+          }
+          break;
+        case 'method_invocation': {
+          const name = n.childForFieldName('name');
+          if (name && SANITIZER_METHODS.has(getNodeText(name, this.source))) { ok = false; return; }
+          if (!rootedInOwnValue(n.childForFieldName('object'))) { ok = false; return; }
+          break;
+        }
+        case 'field_access':
+          if (!rootedInOwnValue(n.childForFieldName('object'))) { ok = false; return; }
+          break;
+        case 'method_reference':
+        case 'class_body':
+          ok = false;
+          return;
+      }
+      for (const c of n.namedChildren) check(c);
+    };
+    check(body);
+    return ok;
   }
 
   private findParameterSource(body: Node, varName: string, params: string[]): number {
