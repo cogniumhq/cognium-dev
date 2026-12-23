@@ -9,6 +9,7 @@
 
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
+import { generateFindings } from '../../src/analysis/findings.js';
 
 const wrap = (body: string, params = 'string file') => `using System.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
@@ -25,6 +26,22 @@ ${body}
 
 async function analyzeCs(body: string, params?: string) {
   return analyze(wrap(body, params), 'ConvertController.cs', 'csharp');
+}
+
+async function cmdiFinding(code: string) {
+  const r = await analyze(code, 'ConvertController.cs', 'csharp');
+  const finding = generateFindings(
+    r.taint.sources,
+    r.taint.sinks,
+    r.dfg,
+    'ConvertController.cs',
+    code,
+    'csharp',
+    r.taint.sanitizers ?? [],
+    r.types,
+    r.taint.flows,
+  ).find((f) => f.type === 'command_injection');
+  return { r, finding };
 }
 
 function cmdiSinks(r: Awaited<ReturnType<typeof analyze>>): number[] {
@@ -97,6 +114,36 @@ describe('cognium-dev#1663 ProcessStartInfo object initializer', () => {
     const startLine = wrap(shellInitializer).split('\n').findIndex((l) => /\bStart\s*\(/.test(l)) + 1;
     expect(cmdiFlows(r)).toEqual([startLine]);
     expect(cmdiSinks(r)).toEqual([startLine]);
+  });
+
+  it('a shell initializer is critical, like the constructor form (cognium-dev#1677)', async () => {
+    const init = await cmdiFinding(wrap(shellInitializer));
+    const ctor = await cmdiFinding(wrap(`        Process.Start(new ProcessStartInfo("/bin/sh", "-c " + file));`));
+    expect(ctor.finding?.severity).toBe('critical');
+    expect(init.finding?.severity).toBe('critical');
+    // The seed on `psi` keeps the request source, not the generic parameter seed.
+    expect(init.r.taint.flows.find((f) => f.sink_type === 'command_injection')?.source_type).toBe('http_param');
+  });
+
+  it('a helper parameter is not credited with another action\'s request input (cognium-dev#1677)', async () => {
+    const code = `using System.Diagnostics;
+using Microsoft.AspNetCore.Mvc;
+public class ConvertController : Controller
+{
+    [HttpGet("a")]
+    public IActionResult A([FromQuery] string file) { return Ok(file); }
+
+    public void Helper(string x)
+    {
+        Process.Start("/bin/sh", "-c " + x);
+    }
+}
+`;
+    const { r, finding } = await cmdiFinding(code);
+    const flow = r.taint.flows.find((f) => f.sink_type === 'command_injection');
+    expect(flow?.source_type).toBe('interprocedural_param');
+    expect(finding?.severity).toBe('high');
+    expect(finding?.source.line).toBe(8);
   });
 
   it('a tainted FileName in the initializer still reports', async () => {
