@@ -17,6 +17,7 @@
  */
 
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
+import { isJsKvClientBinding } from '../js-kv-client-binding.js';
 import type {
   TaintSource,
   TaintSink,
@@ -2670,7 +2671,11 @@ function isJsDisguisedCacheDbInputRead(code: string, source: TaintSource): boole
   const lines = code.split('\n');
   const lineText = lines[source.line - 1] ?? '';
   // In-object texture / loader caches: `scope.cache.get`, `this.cache.get`, etc.
-  if (/\w+\.cache\.get\s*\(/.test(lineText)) return true;
+  // `this.cache.get` stays when this file binds `this.cache` to a cache
+  // client (`this.cache = createClient()`, #1372).
+  if (/\w+\.cache\.get\s*\(/.test(lineText)) {
+    return !(/\bthis\.cache\.get\s*\(/.test(lineText) && isJsKvClientBinding('cache', lines));
+  }
   const read = /\b([A-Za-z_]\w*)\s*\.\s*get\s*\(/.exec(lineText);
   if (!read) return false;
   const recv = read[1];
@@ -2679,10 +2684,9 @@ function isJsDisguisedCacheDbInputRead(code: string, source: TaintSource): boole
     `\\b${recv}\\s*=\\s*new\\s+(?:Hash|Tree|LinkedHash|ConcurrentHash|Concurrent|Identity|Weak)?Map\\s*(?:<[^>]*>)?\\s*\\(`,
   );
   if (lines.some(l => mapCtor.test(l))) return true;
-  const redisClient = new RegExp(
-    `\\b${recv}\\s*=\\s*(?:await\\s+)?(?:redis\\.)?createClient\\s*\\(`,
-  );
-  return !lines.some(l => redisClient.test(l));
+  // `cache = [await] [redis.]createClient(`, `new Redis(`, `new Memcached(`,
+  // or `.duplicate()` of such a binding (#1372).
+  return !isJsKvClientBinding(recv, lines);
 }
 
 function isLiteralOnlyLocalMap(lines: string[], recv: string): boolean {
