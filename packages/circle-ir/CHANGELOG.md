@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Severity of taint findings from environment input is capped by sink (#1637, extends #1138).** A finding whose source is `env_input` (environment variables and system properties: `System.getenv`, `System.getProperty`, `process.env`, `os.environ`, `os.Getenv`, ...) is rated at most `high` into `command_injection` or `code_injection`, and at most `medium` into any other sink (`sql_injection`, `xss`, `path_traversal`, `ssrf`, `open_redirect`, ...). The cap only lowers: a severity already at or below it is unchanged. It applies in `calculateSeverity` (both severity sites of `generateFindings`) and in `analyzeForAPI` vulnerabilities. Which findings are reported, their confidence and `exploitable` are unchanged. The rule lives in `sourceSeverityCap` and `capSeverityForSource` in `src/analysis/rules.ts`.
+
 ## [4.29.0] - 2026-12-23
 
 ### Added

@@ -99,6 +99,7 @@ import { dropJsTestToProductionTaintPaths } from './analysis/test-to-production-
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
 import { dropEscapesExplainedByTaintPaths } from './analysis/explained-escape-gate.js';
 import { reportTemplateInjection, ruleSinkType } from './analysis/template-injection.js';
+import { capSeverityForSource } from './analysis/rules.js';
 import { applyProjectProfileTransform, type ProfileResolver } from './analysis/project-profile-transform.js';
 import { registerBuiltinPlugins } from './languages/index.js';
 import { logger } from './utils/logger.js';
@@ -2517,7 +2518,11 @@ function findVulnerabilities(
         vulnerabilities.push({
           type: sink.type,
           cwe: sink.cwe,
-          severity: sink.confidence > 0.9 ? 'critical' : 'high',
+          severity: capSeverityForSource(
+            sink.confidence > 0.9 ? 'critical' : 'high',
+            source.type,
+            ruleSinkType(sink.type),
+          ),
           source: {
             line: source.line,
             type: source.type,
