@@ -18,6 +18,7 @@ import type {
   SinkType,
   TypeInfo,
   TaintFlowInfo,
+  MethodReturnSummary,
 } from '../types/index.js';
 import {
   calculateSeverity as calcSeverity,
@@ -35,6 +36,7 @@ import { isProvablyLiteralExpression } from './literal-expression.js';
 import { ruleSinkType } from './template-injection.js';
 import { declAt } from '../path-set/path-set.js';
 import { digest128 } from '../stable-ids/hash.js';
+import { buildHelperReturnDefs, valueEscapesChains } from './java-helper-return-gate.js';
 import type { StableIdFile } from '../stable-ids/types.js';
 
 /**
@@ -76,6 +78,7 @@ export function generateFindings(
   types: TypeInfo[] = [],
   flowsArg?: TaintFlowInfo[],
   stableIds?: StableIdFile,
+  methodReturns?: readonly MethodReturnSummary[],
 ): Finding[] {
   const flows = flowsArg ?? [];
   const findings: Finding[] = [];
@@ -100,7 +103,12 @@ export function generateFindings(
   // Keyed on (sink_type, sink_line), NOT the source line: a finding whose
   // source was re-attributed by #361/#372 is still the same proven detection.
   const flowBackedSinks = new Set<string>();
+  //
+  // A `sanitized` flow is the taint layer proving the value is cleaned before
+  // the sink, so it backs nothing: `matchingFlow` and the flow-derived loop
+  // below both skip it, and so does this set.
   for (const fl of flows) {
+    if (fl.sanitized) continue;
     if (typeof fl.sink_line === 'number') flowBackedSinks.add(`${fl.sink_type}@${fl.sink_line}`);
   }
   // `flows` is an optional trailing parameter, so distinguish "no flow reaches
@@ -114,6 +122,14 @@ export function generateFindings(
 
   const methodRanges = buildMethodRanges(types);
   const fieldNames = buildFieldNames(types);
+
+  // cognium-dev#387 — Java same-file helpers the taint layer resolved. Pass
+  // `ir.taint.method_returns` as `methodReturns`; without it, or without
+  // `flows`, nothing below changes.
+  const helperReturnDefs =
+    language === 'java' && flowsKnown && methodReturns && sourceCode
+      ? buildHelperReturnDefs(methodReturns, types, dfg, sourceCode)
+      : null;
 
   const defByIdForProximity = new Map<number, DFGDef>();
   const chainsByToDefForProximity = new Map<number, DFGChain[]>();
@@ -418,6 +434,31 @@ export function generateFindings(
         !(source.variable && fieldNames.has(source.variable))
       ) {
         continue;
+      }
+
+      // cognium-dev#387 — Java: a def-use chain at a sink no flow reaches,
+      // where EVERY chain from the source to the sink passes through a call to
+      // a same-file helper whose return the taint layer resolved as clean for
+      // this sink (a constant, a value independent of its parameters, or an
+      // HTML encoder for `xss`). The chain is real but carries the helper's
+      // return, not the source. Kept when any chain bypasses the helper, when
+      // the value is also handed to a field or another object on the way
+      // (`list.add(param)`, `this.f = param`), and for field sources.
+      if (
+        helperReturnDefs &&
+        pathResult.pathExists &&
+        !matchingFlow &&
+        isFlowBacked(sink.type, sink.line) === false &&
+        !(source.variable && fieldNames.has(source.variable))
+      ) {
+        const blocked = helperReturnDefs(sink.type);
+        if (
+          blocked.size > 0 &&
+          !findTaintPath(source, sink, dfg, methodRanges, fieldNames, blocked).pathExists &&
+          !valueEscapesChains(sourceDefIds(source, dfg, methodRanges, fieldNames), blocked, dfg, sourceCode!)
+        ) {
+          continue;
+        }
       }
 
       if (pathResult.pathExists || proximityHit) {
@@ -964,6 +1005,7 @@ function findTaintPath(
   dfg: DFG,
   methodRanges: MethodRange[] = [],
   fieldNames: Set<string> = new Set(),
+  blocked: ReadonlySet<number> = new Set(),
 ): PathResult {
   const hops: TaintHop[] = [];
   const variables: string[] = [];
@@ -979,16 +1021,7 @@ function findTaintPath(
   // A bare `interprocedural_param` binds the parameter on the signature
   // line. Callback parameters that merely share the source line (`e` in
   // `.map((e) => fs.readFileSync(...))`) are not the source's binding.
-  const sourceDefs = dfg.defs.filter(d => {
-    if (!defsShareScope(d.line, source.line, methodRanges, fieldNames, d.variable)) return false;
-    if (source.variable) {
-      return d.variable === source.variable && d.line >= source.line && d.line <= source.line + 1;
-    }
-    if (source.type === 'interprocedural_param') {
-      return d.kind === 'param' && d.line === source.line;
-    }
-    return d.kind === 'local' && d.line === source.line;
-  });
+  const sourceDefs = sourceBindingDefs(source, dfg, methodRanges, fieldNames).filter(d => !blocked.has(d.id));
 
   // Sink uses on the sink line itself. The old ±1 window picked up a use of
   // the request object on the line above the query (`c.env.TABLE`).
@@ -1041,10 +1074,11 @@ function findTaintPath(
       // sink(p)`. That is a real path. The #1660 zero-hop defect was matching
       // an unrelated nearby def to itself, which the own-binding filter above
       // already excludes.
+      if (blocked.has(sinkUse.def_id)) continue;
       if (sourceDef.id === sinkUse.def_id) {
         return recordPath([sourceDef.id]);
       }
-      const path = findPathThroughChains(sourceDef.id, sinkUse.def_id, chains, dfg);
+      const path = findPathThroughChains(sourceDef.id, sinkUse.def_id, chains, dfg, new Set(blocked));
       if (path.length > 0) {
         const crosses = path.some(id => {
           const def = defById.get(id);
@@ -1059,6 +1093,34 @@ function findTaintPath(
   // still emits the pairing through `isProximityVulnerability`, with
   // `graph_path_exists: false` and `path_kind: "proximity"`.
   return { pathExists: false, hops: [], variables: [] };
+}
+
+/** The defs that bind a source's own value (see `findTaintPath`, #1660). */
+function sourceBindingDefs(
+  source: TaintSource,
+  dfg: DFG,
+  methodRanges: MethodRange[],
+  fieldNames: Set<string>,
+): DFGDef[] {
+  return dfg.defs.filter(d => {
+    if (!defsShareScope(d.line, source.line, methodRanges, fieldNames, d.variable)) return false;
+    if (source.variable) {
+      return d.variable === source.variable && d.line >= source.line && d.line <= source.line + 1;
+    }
+    if (source.type === 'interprocedural_param') {
+      return d.kind === 'param' && d.line === source.line;
+    }
+    return d.kind === 'local' && d.line === source.line;
+  });
+}
+
+function sourceDefIds(
+  source: TaintSource,
+  dfg: DFG,
+  methodRanges: MethodRange[],
+  fieldNames: Set<string>,
+): number[] {
+  return sourceBindingDefs(source, dfg, methodRanges, fieldNames).map(d => d.id);
 }
 
 /** True when two lines sit in one function, or the name is a field. */

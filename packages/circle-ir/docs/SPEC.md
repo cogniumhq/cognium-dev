@@ -918,6 +918,21 @@ source line, so a re-attributed source still counts as backed. The field is
 an empty `flows` array makes every finding `false`. A consumer that wants only
 proven detections filters on `flow_backed === true`; `path_kind` says how an
 individual pair was connected (`flow`, `dfg_chain`, or `proximity`).
+A flow marked `sanitized` does not back a sink.
+
+**Java `taint.method_returns`** (TypeScript, Java only). One entry per method
+declaration whose return the taint layer resolved with every parameter treated
+as tainted: `{ method, line, returns }`, where `returns` is `constant`,
+`param_independent` (no return carries a parameter, and the body reads only its
+own parameters and locals) or `html_encoded` (every return is an HTML encoder
+over a parameter; clean for `xss` only). A method with no entry is unresolved.
+Passed as the last argument of `generateFindings` together with `flows`, it
+drops a Java `dfg_chain` pair at a sink no flow reaches when every def-use chain
+from the source to the sink goes through a call to such a helper that cannot be
+overridden from another file (private, static or final, or declared in a
+private or final class). The pair is kept when any chain bypasses the helper,
+when the value is also stored in a field or passed into another object on the
+way, and for field sources.
 
 **Example (PENDING):**
 ```json

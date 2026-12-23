@@ -306,6 +306,35 @@ export interface Taint {
   sanitizers?: TaintSanitizer[];
   flows?: TaintFlowInfo[];  // Verified dataflow paths from sources to sinks
   interprocedural?: InterproceduralInfo;  // Cross-method taint tracking
+  /**
+   * Java only: per-declaration verdicts on what a method of this file returns,
+   * from the taint layer's per-method return analysis (the one that already
+   * clears `bar = doSomething(param)` when `doSomething` cannot hand `param`
+   * back). One entry per method declaration that has a verdict; a method with
+   * no entry is unresolved. Pass it as the last argument of
+   * `generateFindings` so the scan path agrees with `flows` on these helpers.
+   */
+  method_returns?: MethodReturnSummary[];
+}
+
+/**
+ * What a method's return value can carry, judged with every parameter
+ * treated as tainted (see `Taint.method_returns`).
+ *
+ * - `constant`: every reachable `return` is a compile-time constant.
+ * - `param_independent`: no reachable `return` carries a parameter's value,
+ *   and the body reads nothing but its own parameters and locals (no field,
+ *   `this`, unqualified call or static member), so the value cannot arrive
+ *   through shared state either.
+ * - `html_encoded`: every reachable `return` is an HTML encoder applied to a
+ *   parameter. Clean for `xss` only.
+ */
+export interface MethodReturnSummary {
+  /** Simple method name. */
+  method: string;
+  /** 1-based line of the declaration (where its modifiers start). */
+  line: number;
+  returns: 'constant' | 'param_independent' | 'html_encoded';
 }
 
 export interface InterproceduralInfo {

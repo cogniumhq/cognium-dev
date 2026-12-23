@@ -397,6 +397,10 @@ if (cmd === 'pretree') {
           // fewer and ignore the extra argument, so pretree baselines stay
           // valid.
           ir?.taint?.flows ?? [],
+          // #387 — stable ids (unused here), then the Java per-method return
+          // verdicts. Older trees take fewer parameters and ignore them.
+          undefined,
+          ir?.taint?.method_returns,
         );
         for (const fd of fs ?? []) {
           sigs.add(`F:${fd.type}@${fd.source?.line ?? '?'}->${fd.line}`);

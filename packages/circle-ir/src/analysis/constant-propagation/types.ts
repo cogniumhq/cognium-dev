@@ -2,6 +2,8 @@
  * Type definitions for constant propagation analysis.
  */
 
+import type { MethodReturnSummary } from '../../types/index.js';
+
 export type ConstantType = 'string' | 'int' | 'float' | 'char' | 'bool' | 'null' | 'unknown';
 
 export interface ConstantValue {
@@ -40,6 +42,8 @@ export interface ConstantPropagatorResult {
   instanceFieldTaint: Map<string, FieldTaintInfo>;
   /** Method/function names whose reachable returns are compile-time constants. */
   constantReturningMethods?: ReadonlySet<string>;
+  /** Per-declaration return verdicts (see `MethodReturnSummary`). */
+  methodReturnSummaries?: MethodReturnSummary[];
   /** Line → `{` block start line for block-scoped locals (#476 Collections10). */
   lineBlockScopes?: Map<number, number>;
 }

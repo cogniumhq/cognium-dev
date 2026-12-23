@@ -251,6 +251,7 @@ import { constTableLookupDefIds } from './analysis/const-table-lookup.js';
 import { honoEnvDefIds } from './analysis/hono-env.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
+import type { ConstantPropagatorResult } from './analysis/passes/constant-propagation-pass.js';
 import { makeCommentOnlyLineTest } from './analysis/comment-lines.js';
 import { analyzeCrossService, applySuperseded, crossServiceTreeFiles } from './analysis/cross-service/index.js';
 
@@ -1794,6 +1795,12 @@ async function analyzeFile(
     flows:      interProc.additionalFlows,
     interprocedural: interProc.interprocedural,
   };
+  // cognium-dev#387 — per-method return verdicts for `generateFindings`.
+  if (language === 'java') {
+    const constProp = results.get('constant-propagation') as ConstantPropagatorResult | undefined;
+    const summaries = constProp?.methodReturnSummaries ?? [];
+    if (summaries.length > 0) taint.method_returns = summaries;
+  }
 
   // cognium-dev #267 (speculative, OFF by default): client-less
   // prompt-construction flows — a function that returns/assigns an
