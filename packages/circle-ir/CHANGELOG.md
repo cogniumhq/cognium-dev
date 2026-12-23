@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Java: do not pair a sink argument with another method's `plugin_param` map read when the container source has no binding variable (#1700).
+
 ## [4.30.1] - 2026-12-23
 
 ### Fixed
