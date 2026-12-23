@@ -821,6 +821,10 @@ export class CrossFileResolver {
     // resolved above.
     const lang = this.fileIRs.get(fromFile)?.meta.language;
     if (receiverType ? isJdkType(receiverType, lang) : isJdkClassReceiver(receiver, lang)) return undefined;
+    // The same for a class the file imports by name from outside the
+    // project: `HttpMethod.POST.matches(m)` with Spring's `HttpMethod` is not
+    // the one project method named `matches` (#1308, WebGoat).
+    if (!receiverType && lang === 'java' && this.isJavaLibraryClassReceiver(receiver, fromFile)) return undefined;
 
     // JS/TS: `signer.getAddress()` on a receiver of unknown type is a method of
     // that object, not a module-level function that happens to share the name
@@ -835,6 +839,27 @@ export class CrossFileResolver {
 
     // Fallback: search by method name
     return this.resolveByMethodName(call, fromFile);
+  }
+
+  /**
+   * Java: does `receiver` start with a class (`HttpMethod` in
+   * `HttpMethod.POST`, `Jsoup` in `Jsoup.parse(s).text`) that the file imports
+   * by name from a package, when the project declares no type of that name in
+   * that package? Then the call is a method of a library type. An import of a
+   * nested type (`import a.Outer.Inner`) is not decided here: the project
+   * indexes a nested type under its package, not under `Outer`. A local or
+   * parameter that happens to carry the class's name shadows it.
+   */
+  private isJavaLibraryClassReceiver(receiver: string, fromFile: string): boolean {
+    const root = /^([A-Z][\w$]*)(?=\.|$)/.exec(receiver)?.[1];
+    if (!root) return false;
+    const ir = this.fileIRs.get(fromFile);
+    if (!ir) return false;
+    const imp = ir.imports.find(i => !i.is_wildcard && i.from_package && i.imported_name === root);
+    if (!imp?.from_package || /(?:^|\.)[A-Z][\w$]*$/.test(imp.from_package)) return false;
+    const kind = this.symbolTable.getSymbol(`${imp.from_package}.${root}`)?.kind;
+    if (kind === 'class' || kind === 'interface' || kind === 'enum') return false;
+    return !ir.dfg.defs.some(d => d.variable === root);
   }
 
   /** Is `name` bound by an import in `file` (alias, default or namespace import)? */

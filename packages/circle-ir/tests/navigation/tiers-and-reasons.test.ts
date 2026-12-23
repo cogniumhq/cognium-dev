@@ -415,13 +415,14 @@ public class B {
 });
 
 describe('`analyze` without the flag is unchanged', () => {
-  it('a record yields no type at all, as before', async () => {
+  it('a record is declared with and without the flag (#1308)', async () => {
     await initAnalyzer();
     const src = `package app;
 public record Config(String host) { public String url(String p) { return host + p; } }`;
     const plain = await analyze(src, 'app/Config.java', 'java');
     const withFlag = await analyze(src, 'app/Config.java', 'java', { navigationTypes: true });
-    expect(plain.types).toHaveLength(0);
+    expect(plain.types).toHaveLength(1);
+    expect(plain.types[0].is_record).toBe(true);
     expect(withFlag.types).toHaveLength(1);
     expect(withFlag.types[0].is_record).toBe(true);
     expect(withFlag.types[0].methods.map(m => m.name).sort()).toEqual(['host', 'url']);

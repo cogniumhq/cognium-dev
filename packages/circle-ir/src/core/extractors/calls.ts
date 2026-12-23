@@ -161,7 +161,7 @@ export function extractCalls(
       const argsNode = inv.childForFieldName('arguments');
       if (argsNode) addArgumentTypes(argsNode, info.arguments);
     }
-    calls.push(info);
+    calls.push(withInitializerType(info, inv));
   }
 
   // Find object creation expressions (constructor calls)
@@ -169,14 +169,14 @@ export function extractCalls(
   for (const creation of objectCreations) {
     const callInfo = extractObjectCreation(creation, context, typed);
     if (callInfo) {
-      calls.push(callInfo);
+      calls.push(withInitializerType(callInfo, creation));
     }
   }
 
   // Method references (`Foo::bar`, `this::f`, `Box::new`) are call sites too.
   for (const ref of getNodesFromCache(tree.rootNode, 'method_reference', cache)) {
     const callInfo = extractMethodReference(ref, context);
-    if (callInfo) calls.push(callInfo);
+    if (callInfo) calls.push(withInitializerType(callInfo, ref));
   }
 
   // Explicit constructor invocations (`super(…)`, `this(…)`): navigation
@@ -189,6 +189,37 @@ export function extractCalls(
   }
 
   return calls;
+}
+
+/**
+ * Code outside any method (a field initializer, an initializer block) is
+ * attributed to `<init>` or `<clinit>`, a name every type in the file shares,
+ * so the call also names its type (#1308).
+ */
+function withInitializerType(info: CallInfo, node: Node): CallInfo {
+  if ((info.in_method === '<init>' || info.in_method === '<clinit>') && info.in_type == null) {
+    const path = javaInitializerTypePath(node);
+    if (path) info.in_type = path;
+  }
+  return info;
+}
+
+/**
+ * The nesting path (`Outer.Inner`) of the named type whose body holds `node`.
+ * An enum constant's own body (`ADD { … }`) counts as a type named after the
+ * constant (`Op.ADD`), as `extractTypes` declares it; the constant's
+ * arguments belong to the enum.
+ */
+function javaInitializerTypePath(node: Node): string | null {
+  const path: string[] = [];
+  for (let cur: Node = node, p = node.parent; p; cur = p, p = p.parent) {
+    const named = JAVA_TYPE_DECLARATIONS.has(p.type)
+      || (p.type === 'enum_constant' && p.childForFieldName('body')?.id === cur.id);
+    if (!named) continue;
+    const n = p.childForFieldName('name');
+    if (n) path.unshift(getNodeText(n));
+  }
+  return path.length > 0 ? path.join('.') : null;
 }
 
 /**
