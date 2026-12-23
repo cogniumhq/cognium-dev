@@ -95,14 +95,17 @@ jobs:
         working-directory: conformis
         run: npm run build -w kernel
 
+      # Runs inside conformis/: `--import tsx` resolves from the working directory, and
+      # tsx is installed only in conformis/node_modules (this repo's root has none).
       - name: Run code-security/ts against this tree
         id: run
+        working-directory: conformis
         run: |
           set -euo pipefail
-          node --conditions=source --import tsx conformis/cli/pack/src/cli.ts run \
-            --repo . --commit "${{ github.event.pull_request.head.sha }}" \
+          node --conditions=source --import tsx cli/pack/src/cli.ts run \
+            --repo .. --commit "${{ github.event.pull_request.head.sha }}" \
             --packs code-security/ts \
-            --out conformis-witness.json --graph conformis-proofgraph.json
+            --out ../conformis-witness.json --graph ../conformis-proofgraph.json
 
       - name: Gate on deviations and errors
         if: always()
