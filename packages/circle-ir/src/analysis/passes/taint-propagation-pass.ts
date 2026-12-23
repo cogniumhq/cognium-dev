@@ -2439,11 +2439,11 @@ function detectCollectionFlows(
               // cross-variable matches (e.g. `id` loop-var derived from
               // `input` source in the same method body) are preserved.
               if (
-                source.variable &&
-                source.variable !== varName &&
                 source.in_method &&
                 call.in_method &&
-                source.in_method !== call.in_method
+                source.in_method !== call.in_method &&
+                ((source.variable && source.variable !== varName) ||
+                  (CONTAINER_READ_SOURCES.has(source.type) && source.variable !== varName))
               ) {
                 continue;
               }
