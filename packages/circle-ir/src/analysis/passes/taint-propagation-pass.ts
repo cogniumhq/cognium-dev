@@ -5008,6 +5008,18 @@ function detectExpressionScanFlows(
       return writes === 1 && program !== null && shellProgramRe.test(program) && flag;
     };
 
+    // cognium-dev#1677: the object seed takes the earliest source. A C# action
+    // parameter is two sources on the same line, the `http_*` binding and the
+    // generic `interprocedural_param` seed, and the tie went to whichever came
+    // first, so `psi.ArgumentList.Add(file)` carried the weaker type and the
+    // finding came out high where the constructor form is critical. On a tie
+    // the request source wins; the parameter seed is used only when it is alone.
+    const earliestSeed = <T extends { line: number; type: string }>(cands: T[]): T =>
+      cands.reduce((a, sv) => {
+        if (sv.line !== a.line) return sv.line < a.line ? sv : a;
+        return a.type === 'interprocedural_param' && sv.type !== 'interprocedural_param' ? sv : a;
+      }, cands[0]);
+
     // cognium-dev#548: seed per method, from sources in that method. The seed
     // used to be made once per file and matched by name, so `cmd.CommandText =
     // … + data` in `Bad()` tainted `cmd.ExecuteScalar()` in `GoodG2B()`, whose
@@ -5038,7 +5050,7 @@ function detectExpressionScanFlows(
             );
             const maskedArg = aargs.replace(/\b(?:int|uint|long|ulong|short|ushort|byte|double|float|decimal|bool|Int16|Int32|Int64|Double|Decimal|Boolean|Guid)\s*\.\s*(?:Try)?Parse\s*\((?:[^()]|\([^()]*\))*\)|\bConvert\s*\.\s*To(?:Int16|Int32|Int64|Double|Decimal|Boolean|Byte)\s*\((?:[^()]|\([^()]*\))*\)/g, '0');
             if (reachableA.length > 0 && argsReferenceTaintedVar(maskedArg, reachableA)) {
-              const fromA = reachableA.reduce((a, sv) => (sv.line < a.line ? sv : a), reachableA[0]);
+              const fromA = earliestSeed(reachableA);
               sourcesWithVar.push({ ...fromA, variable: aobj, line: i + 1 });
               seeded.add(akey);
               added = true;
@@ -5069,7 +5081,7 @@ function detectExpressionScanFlows(
           ? rhs.replace(/\b(?:int|uint|long|ulong|short|ushort|byte|double|float|decimal|bool|Int16|Int32|Int64|Double|Decimal|Boolean|Guid)\s*\.\s*(?:Try)?Parse\s*\((?:[^()]|\([^()]*\))*\)|\bConvert\s*\.\s*To(?:Int16|Int32|Int64|Double|Decimal|Boolean|Byte)\s*\((?:[^()]|\([^()]*\))*\)/g, '0')
           : rhs;
         if (reachable.length === 0 || !argsReferenceTaintedVar(rhsForTaint, reachable)) continue;
-        const from = reachable.reduce((a, sv) => (sv.line < a.line ? sv : a), reachable[0]);
+        const from = earliestSeed(reachable);
         sourcesWithVar.push({ ...from, variable: obj, line: i + 1 });
         seeded.add(key);
         added = true;
