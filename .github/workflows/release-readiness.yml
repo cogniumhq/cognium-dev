@@ -26,7 +26,7 @@
 # the tag has none, attaches verdict.json and verdict.json.sha256 (never overwritten) and writes
 # the verdict into its notes. Both jobs run on GitHub-hosted runners, which are ephemeral.
 #
-# Vendored from the release-readiness template 0.4.4, upstream commit 831c665. Changes: runs-on ubuntu-latest; files under .release/.
+# Vendored from the release-readiness template 0.4.4, upstream commit 831c665. Changes: runs-on ubuntu-latest; files under .release/; container image digest-pinned (.github/ci-image/Dockerfile).
 name: release-readiness
 
 on:
@@ -57,7 +57,7 @@ jobs:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     container:
-      image: node:22-bookworm
+      image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 30
     permissions:
       contents: read
@@ -213,7 +213,7 @@ jobs:
     needs: review
     runs-on: ubuntu-latest
     container:
-      image: node:22-bookworm
+      image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 5
     permissions:
       contents: write

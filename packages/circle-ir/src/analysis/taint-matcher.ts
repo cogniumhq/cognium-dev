@@ -40,6 +40,7 @@ const PYTHON_TAINTED_PATTERNS: Array<{ pattern: RegExp; sourceType: SourceType }
   { pattern: /\brequest\.POST\b/,         sourceType: 'http_body'   },
   { pattern: /\brequest\.META\b/,         sourceType: 'http_header' },
   { pattern: /\brequest\.FILES\b/,        sourceType: 'file_input'  },
+  { pattern: /\brequest\.COOKIES\b/,      sourceType: 'http_cookie' },
   { pattern: /\brequest\.query_params\b/, sourceType: 'http_param'  },
   { pattern: /\brequest\.path_params\b/,  sourceType: 'http_param'  },
   // Sprint 72 (#183 residual): builtin `input()` is a stdin user-input

@@ -57,7 +57,7 @@ jobs:
     # Same container as ci.yml's heavy jobs, for the same reason: the runner
     # is persistent and must not share ~/.npm or node_modules across repos.
     container:
-      image: node:22-bookworm
+      image: node:22-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63
     timeout-minutes: 75
     # A container job's default shell is `sh` (dash); the steps use pipefail
     # and PIPESTATUS.
