@@ -1543,13 +1543,15 @@ async function analyzeFile(
   // `options.speculativeParamSources` (unset on the precision benchmarks).
   // Runs after the prompt gate (final sink set) and before flow generation.
   pipeline.add(new SpeculativePromptParamSourcePass(options.speculativeParamSources === true));
-  // cognium-dev #162 Option B: drops Java reflection `code_injection`
-  // sinks in files that declare `main(String[])` AND carry no
-  // web-framework Tier-1 signal (annotation OR supertype OR method
-  // annotation). Same trust-boundary reasoning as `javac` / `java -jar`:
-  // the user IS the CLI. Runs after SinkSemanticsPass so its curated
-  // drops fire first, and before TaintPropagationPass so flow
-  // generators never see the dropped sinks.
+  // cognium-dev #162 Option B, narrowed by #1654: drops Java reflection
+  // `code_injection` sinks whose taint comes from `main(String[])`'s
+  // `args`, in files that declare `main` AND carry no web-framework
+  // Tier-1 signal (annotation OR supertype OR method annotation).
+  // Same trust-boundary reasoning as `javac` / `java -jar`: the user
+  // IS the CLI. A demo `main` on a library class does not suppress a
+  // `Class.forName` fed by a non-argv parameter. Runs after
+  // SinkSemanticsPass so its curated drops fire first, and before
+  // TaintPropagationPass so flow generators never see the dropped sinks.
   if (!disabledPasses.has('cli-main-reflection-suppress'))
     pipeline.add(new CliMainReflectionSuppressPass());
   // cognium-dev #232: under `library/*` project profile, drop the
