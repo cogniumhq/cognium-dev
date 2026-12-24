@@ -44,6 +44,7 @@ describe('dom-unescaped-html', () => {
 
   it.each([
     ['escaped value', "$.get('c', function (d) { $('#a').html('<b>' + escapeHtml(d.name) + '</b>') })"],
+    ['value put in by a template engine', "$.get('c', function (d) { $('#a').html(Mustache.render(tpl, d)) })"],
     ['text()', "$.get('c', function (d) { $('#a').text(d.name) })"],
     ['node built with text()', "$.get('c', function (d) { $('#a').append($('<li>').text(d.name)) })"],
     ['count', "$.get('c', function (d) { $('#a').html('<b>' + d.total + '</b>') })"],

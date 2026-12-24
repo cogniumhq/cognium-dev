@@ -52,6 +52,19 @@ describe('predictable-secret', () => {
     expect(r.length).toBeGreaterThan(0);
   });
 
+  it.each([
+    ['field', 'class A {\n  private static final Random RNG = new SecureRandom();\n  void f(byte[] token) { RNG.nextBytes(token); }\n}'],
+    ['field declared below its use', 'class A {\n  void f(byte[] token) { RNG.nextBytes(token); }\n  private final Random RNG = SecureRandom.getInstanceStrong();\n}'],
+    ['local variable', 'class A {\n  int f() { Random r = new java.security.SecureRandom();\n    int token = r.nextInt(9999);\n    return token;\n  }\n}'],
+  ])('leaves a SecureRandom kept in a %s of type Random', async (_n, code) => {
+    expect(await rules(`import java.util.Random;\nimport java.security.SecureRandom;\n${code}`, 'java')).toEqual([]);
+  });
+
+  it('reports a weak local next to a secure one of the same name', async () => {
+    const code = 'import java.util.Random;\nimport java.security.SecureRandom;\nclass A {\n  int f() { Random r = new SecureRandom();\n    return r.nextInt(9);\n  }\n  int g() { Random r = new Random();\n    int token = r.nextInt(9999);\n    return token;\n  }\n}';
+    expect(await rules(code, 'java')).toContain('predictable-secret:8');
+  });
+
   it('leaves SecureRandom and test files', async () => {
     expect(await rules('class A {\n  int pinCode = new SecureRandom().nextInt(9999);\n}', 'java')).toEqual([]);
     expect((await rules('const otp = Math.random()', 'javascript', 'test/otp.test.js')).filter((r) => r.startsWith('predictable-secret'))).toEqual([]);

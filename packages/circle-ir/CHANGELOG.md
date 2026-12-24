@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`analyzeProject`: an `xss` flow into a browser page is no longer dropped for having no entry point.** In a scan that also holds a server, `require-entry-path` removed flows into `innerHTML`, `outerHTML`, `insertAdjacentHTML` and `bypassSecurityTrustHtml` because no route leads to them. Opening the page is the entry, so these flows stay.
+- **`weak-random` (CWE-330): a `SecureRandom` kept in a variable of type `Random` is no longer reported.** `Random rng = new SecureRandom()` was judged by its declared type.
 - **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710).
 
 ## [4.30.2] - 2026-12-24

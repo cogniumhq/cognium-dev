@@ -23,7 +23,7 @@ describe('hardcoded-credential-value', () => {
     it.each(['PASSWORD_PARAM', 'tokenUrl', 'SECRET_NAME', 'passwordEncoder', 'accessTokenType', 'key', 'monkey', 'compass'])('%s does not hold a credential', (n) => {
       expect(credentialKind(n)).toBeNull();
     });
-    it.each(['password', 'spring.datasource.password', 'required', '****', 'your-password', '${DB_PASSWORD}', 'https://x.test/1', 'a b1'])('%s is not a password value', (v) => {
+    it.each(['password', 'spring.datasource.password', 'required', '****', 'your-password', '${DB_PASSWORD}', 'https://x.test/1', 'app.acme.test/backup-orchard', 'a b1'])('%s is not a password value', (v) => {
       expect(isCredentialValue(v, 'password')).toBe(false);
     });
     it('a key has to look mixed, a password does not', () => {
@@ -40,6 +40,7 @@ describe('hardcoded-credential-value', () => {
       ['encoded key', 'static final String SIGNING_SECRET = Base64Codec.encode("orchard");'],
       ['literal.equals(password)', 'boolean ok(String password) { return "orchard".equals(password); }'],
       ['password.equals(literal)', 'boolean ok(String password) { return password.equals("orchard"); }'],
+      ['comparison without case', 'boolean ok(String password) { return password.equalsIgnoreCase("orchard"); }'],
       ['getter compared', 'boolean ok(Form f) { return f.getPassword().equals("orchard"); }'],
       ['map entry', 'void init(Map<String, String> m) { m.put("password", "orchard"); }'],
       ['list of passwords', 'static final String[] PASSWORDS = {"orchard", "meadow", "river"};'],
@@ -52,6 +53,7 @@ describe('hardcoded-credential-value', () => {
       ['parameter name', 'static final String PASSWORD_PARAM = "pass1";'],
       ['slot name', 'static final String PASSWORD = "password";'],
       ['property key', 'static final String PASSWORD = "app.db.password";'],
+      ['path', 'static final String BACKUP_PASSWORD = "vault/orchard";'],
       ['token type', 'static final String TOKEN = "access";'],
       ['empty check', 'boolean ok(String password) { return "".equals(password); }'],
       ['other comparison', 'boolean ok(String color) { return "orchard".equals(color); }'],
@@ -71,6 +73,8 @@ describe('hardcoded-credential-value', () => {
       ['named value', "const adminPassword = 'orchard'"],
       ['class field', "class A {\n  readonly testPassword = 'orchard'\n}", 2],
       ['comparison', "if (req.body.password === 'orchard') next()"],
+      ['negated comparison', "if (password !== 'orchard') return deny()"],
+      ['password whose name starts with an action', "const resetPassword = 'orchard1'"],
       ['sign-in body', "login({ email: mail, password: 'orchard' })"],
       ['wallet phrase', "const mnemonic = 'apple brave cloud drift eagle flame grape house ivory joker knife lemon'"],
     ] as Array<[string, string, number?]>)('reports a %s', async (_n, code, line = 1) => {
@@ -79,6 +83,9 @@ describe('hardcoded-credential-value', () => {
 
     it.each([
       ['type check', "if (typeof password === 'string') next()"],
+      ['route name', "export const RESET_PASSWORD = 'user/reset'"],
+      ['action type', "export const FORGOT_PASSWORD = 'forgot'"],
+      ['form state', "if (resetPassword === 'success') go()"],
       ['form description without an account', "const form = { password: 'orchard' }"],
       ['validation rule', "const rules = { email: 'required', password: 'required' }"],
       ['visibility group', "const groups = { email: 'members', password: 'private' }"],

@@ -45,7 +45,7 @@ const DESCRIPTIVE_WORDS: ReadonlySet<string> = new Set([
   'alg', 'encoder', 'encoding', 'charset', 'provider', 'mode', 'policy', 'status', 'state', 'strength', 'page', 'view', 'template',
   'route', 'topic', 'queue', 'cache', 'length', 'size', 'rule', 'rules', 'validator', 'version', 'kind', 'category', 'issuer',
   'audience', 'subject', 'claim', 'claims', 'expiry', 'expiration', 'ttl', 'separator', 'delimiter', 'role', 'permission', 'authority',
-  'grant', 'mapping', 'bean', 'tag', 'constant', 'reset', 'change', 'required', 'valid', 'invalid', 'mismatch',
+  'grant', 'mapping', 'annotation', 'bean', 'tag', 'constant', 'reset', 'change', 'required', 'valid', 'invalid', 'mismatch',
 ]);
 
 /** Values that name a slot, a type, a check or a state. */
@@ -53,6 +53,13 @@ const NON_SECRET_VALUES: ReadonlySet<string> = new Set([
   'string', 'text', 'number', 'boolean', 'object', 'required', 'optional', 'hidden', 'null', 'undefined', 'none', 'true', 'false',
   'bearer', 'basic', 'digest', 'header', 'cookie', 'body', 'query', 'empty', 'invalid', 'valid', 'missing', 'redacted', 'masked',
   'encrypted', 'removed', 'default', 'expected', 'unknown', 'error', 'jwt', 'oauth', 'oauth2', 'plain', 'private', 'public', 'on', 'off', 'yes', 'no',
+]);
+
+/** First words of a name for something done with a password (`RESET_PASSWORD`, `showPassword`), not for one. */
+const ACTION_WORDS: ReadonlySet<string> = new Set([
+  'reset', 'forgot', 'forget', 'forgotten', 'change', 'update', 'show', 'hide', 'toggle', 'set', 'edit', 'save', 'send', 'request',
+  'recover', 'restore', 'lost', 'confirm', 'check', 'verify', 'validate', 'enter', 'create', 'generate', 'remove', 'clear', 'submit',
+  'fetch', 'load', 'require', 'has', 'is', 'use', 'with', 'no', 'on', 'handle',
 ]);
 
 const CREDENTIAL_WORD_RE = /pass(?:word|wd|phrase|code)?s?\b|passw|pwd|secret|token|credential|api[-_ ]?key|private[-_ ]?key|access[-_ ]?key/i;
@@ -82,6 +89,8 @@ export function isCredentialValue(value: string, kind: CredentialKind): boolean 
   if (/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(v) && CREDENTIAL_WORD_RE.test(v.replace(/_/g, ' '))) return false;
   // One repeated character: a mask such as '****' or 'xxxx'.
   if (/^(.)\1+$/.test(v)) return false;
+  // Paths and addresses in plain words (`user/reset`, `app.acme.test/backup`).
+  if (/^[a-z][a-z.-]*(?:\/[a-z][a-z.-]*)+$/i.test(v)) return false;
   // Dotted property keys (`spring.datasource.password`) and qualified names.
   if (/^[A-Za-z][\w-]*(?:\.[A-Za-z][\w-]*)+$/.test(v)) return false;
   const letters = /[A-Za-z]/.test(v);
@@ -169,9 +178,14 @@ function lineIndex(code: string): (offset: number) => number {
 function consider(out: Candidate[], at: number, name: string, value: string | undefined, shape: string): void {
   if (value === undefined) return;
   const kind = credentialKind(name);
-  if (!kind || !isCredentialValue(value, kind)) return;
+  if (!kind || !isCredentialValue(value, kind) || namesAction(name, value)) return;
   if (value.replace(/[\W_]/g, '').toLowerCase() === name.replace(/[\W_]/g, '').toLowerCase()) return;
   out.push({ at, name, value, shape, kind });
+}
+
+/** A name for an action, with a plain word: an action type, a route or a form state, not a password. */
+function namesAction(name: string, value: string): boolean {
+  return ACTION_WORDS.has(identifierWords(name)[0] ?? '') && !/[^A-Za-z_./: -]/.test(value);
 }
 
 /** Offset of the first quote at or after `from`. */
@@ -191,16 +205,16 @@ function javaCandidates(code: string): Candidate[] {
     // A key that goes through an encoder is a key whatever its value looks like.
     const encoded = /\.encode\w*\(/.test(m[0]);
     const kind = credentialKind(m[1]);
-    if (encoded && kind && isCredentialValue(m[2], 'password')) {
+    if (encoded && kind && isCredentialValue(m[2], 'password') && !namesAction(m[1], m[2])) {
       out.push({ at: literalOffset(code, m), name: m[1], value: m[2], shape: 'encoded-value', kind });
     } else {
       consider(out, literalOffset(code, m), m[1], m[2], 'named-value');
     }
   }
-  for (const m of code.matchAll(new RegExp(`${STR}\\s*\\.equals\\(\\s*(?:[a-z]\\w*\\.)?([A-Za-z_$][\\w$]*)(?:\\(\\))?\\s*\\)`, 'g'))) {
+  for (const m of code.matchAll(new RegExp(`${STR}\\s*\\.equals(?:IgnoreCase)?\\(\\s*(?:[a-z]\\w*\\.)?([A-Za-z_$][\\w$]*)(?:\\(\\))?\\s*\\)`, 'g'))) {
     comparison(out, literalOffset(code, m), m[2], m[1]);
   }
-  for (const m of code.matchAll(new RegExp(`\\b([A-Za-z_$][\\w$]*)(?:\\(\\))?\\s*\\.equals\\(\\s*${STR}\\s*\\)`, 'g'))) {
+  for (const m of code.matchAll(new RegExp(`\\b([A-Za-z_$][\\w$]*)(?:\\(\\))?\\s*\\.equals(?:IgnoreCase)?\\(\\s*${STR}\\s*\\)`, 'g'))) {
     comparison(out, literalOffset(code, m), m[1], m[2]);
   }
   for (const m of code.matchAll(new RegExp(`\\.put\\(\\s*"([\\w-]+)"\\s*,\\s*${STR}\\s*\\)`, 'g'))) {
@@ -213,7 +227,7 @@ function javaCandidates(code: string): Candidate[] {
 }
 
 function comparison(out: Candidate[], at: number, name: string, value: string): void {
-  if (credentialKind(name) !== 'password') return;
+  if (credentialKind(name) !== 'password' || namesAction(name, value)) return;
   // Comparing a password with one plain word is a check of the password, whatever the word is.
   if (/^[a-z]{12,}$/.test(value) && isCredentialValue(value.replace(CREDENTIAL_WORD_RE, ''), 'password')) {
     out.push({ at, name, value, shape: 'comparison', kind: 'password' });
@@ -246,7 +260,7 @@ function jsCandidates(code: string): Candidate[] {
     }
     consider(out, literalOffset(code, m), m[1], v, 'named-value');
   }
-  for (const m of code.matchAll(new RegExp(`(?<![\\w$.?])(typeof\\s+)?((?:[\\w$]{1,80}\\??\\.){0,12})([A-Za-z_$][\\w$]{0,79})\\s*={2,3}\\s*${JS_STR}`, 'g'))) {
+  for (const m of code.matchAll(new RegExp(`(?<![\\w$.?])(typeof\\s+)?((?:[\\w$]{1,80}\\??\\.){0,12})([A-Za-z_$][\\w$]{0,79})\\s*(?:={2,3}|!={1,2})\\s*${JS_STR}`, 'g'))) {
     if (!m[1]) comparison(out, literalOffset(code, m), m[3], val(m, 4) ?? '');
   }
   for (const m of code.matchAll(new RegExp(`(?:^|[{,\\s])['"]?(password|passwd|pwd)['"]?\\s*:\\s*${JS_STR}`, 'g'))) {
