@@ -829,16 +829,16 @@ ${body}
     cmd.ExecuteReader();`;
     expect(has(await analyze(M(verbatim.replace(/path/g, 'n')), 'C.cs', 'csharp'))).toBe(false);
     const raw = `    var cmd = new SqlCommand();
-    cmd.CommandText = """SELECT x FROM t WHERE id = @id""";
-    cmd.Parameters.AddWithValue("@id", id);
+    cmd.CommandText = """SELECT x FROM t WHERE col = @n""";
+    cmd.Parameters.AddWithValue("@n", n);
     cmd.ExecuteReader();`;
     expect(has(await analyze(M(raw), 'C.cs', 'csharp'))).toBe(false);
     const rawMultiline = `    var cmd = new SqlCommand();
     cmd.CommandText = """
       SELECT x FROM t
-      WHERE id = @id
+      WHERE col = @n
       """;
-    cmd.Parameters.AddWithValue("@id", id);
+    cmd.Parameters.AddWithValue("@n", n);
     cmd.ExecuteReader();`;
     expect(has(await analyze(M(rawMultiline), 'C.cs', 'csharp'))).toBe(false);
   });
