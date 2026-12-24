@@ -187,7 +187,7 @@ function literalOffset(code: string, m: RegExpMatchArray): number {
 
 function javaCandidates(code: string): Candidate[] {
   const out: Candidate[] = [];
-  for (const m of code.matchAll(new RegExp(`\\bString\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:[\\w.]+\\.encode\\w*\\(\\s*)?${STR}\\s*(?:\\.getBytes\\(\\s*\\)\\s*)?\\)?\\s*;`, 'g'))) {
+  for (const m of code.matchAll(new RegExp(`\\bString\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:[\\w.]+\\.encode\\w*\\(\\s*)?${STR}\\s{0,40}(?:\\.getBytes\\(\\s{0,40}\\)\\s{0,40})?(?:\\)\\s{0,40})?;`, 'g'))) {
     // A key that goes through an encoder is a key whatever its value looks like.
     const encoded = /\.encode\w*\(/.test(m[0]);
     const kind = credentialKind(m[1]);
@@ -246,7 +246,7 @@ function jsCandidates(code: string): Candidate[] {
     }
     consider(out, literalOffset(code, m), m[1], v, 'named-value');
   }
-  for (const m of code.matchAll(new RegExp(`(typeof\\s+)?((?:[\\w$]+\\??\\.)*)([A-Za-z_$][\\w$]*)\\s*={2,3}\\s*${JS_STR}`, 'g'))) {
+  for (const m of code.matchAll(new RegExp(`(?<![\\w$.?])(typeof\\s+)?((?:[\\w$]{1,80}\\??\\.){0,12})([A-Za-z_$][\\w$]{0,79})\\s*={2,3}\\s*${JS_STR}`, 'g'))) {
     if (!m[1]) comparison(out, literalOffset(code, m), m[3], val(m, 4) ?? '');
   }
   for (const m of code.matchAll(new RegExp(`(?:^|[{,\\s])['"]?(password|passwd|pwd)['"]?\\s*:\\s*${JS_STR}`, 'g'))) {

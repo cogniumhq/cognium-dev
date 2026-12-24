@@ -174,7 +174,7 @@ function statementAt(lines: readonly string[], line: number): string {
 /** Names the statement gives the value: assigned variables, object keys, and string keys or setters in a call. */
 export function statementTargets(statement: string): string[] {
   const out: string[] = [];
-  for (const m of statement.matchAll(/([A-Za-z_$][\w$]*)\s*(?::\s*[\w<>[\]]+\s*)?(?::=|\+?=(?![=>]))/g)) out.push(m[1]);
+  for (const m of statement.matchAll(/(?<![\w$])([A-Za-z_$][\w$]{0,79})\s{0,40}(?::\s*[\w<>[\]]+\s*)?(?::=|\+?=(?![=>]))/g)) out.push(m[1]);
   for (const m of statement.matchAll(/(?:^|[{,(\s])['"]?([A-Za-z_$][\w$]*)['"]?\s*:\s*[^:]/g)) out.push(m[1]);
   for (const m of statement.matchAll(/\.(set[A-Z]\w*|put|setAttribute|set|add_?[cC]ookie|cookie)\(\s*(?:["']([\w .-]+)["'])?/g)) {
     out.push(m[2] ?? m[1]);

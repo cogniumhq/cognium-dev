@@ -39,7 +39,7 @@ const HARMLESS_MEMBER_RE = /(?:^|\.)(?:id|ids|count|total|size|length|status|sta
 
 const HTTP_CALL_RE = /(?:\$|\bjQuery)\.(?:get|post|getJSON|ajax)\s*\(|(?:^|[^\w$.])fetch\s*\(|\baxios(?:\.\w+)?\s*\(/g;
 const SUBSCRIBE_RE = /\.subscribe\s*\(/g;
-const CALLBACK_RE = /(?:async\s+)?(?:function\s*[\w$]*\s*\(\s*([\w$]+)[^)]*\)\s*\{|\(\s*([\w$]+)[^()]*\)\s*(?::\s*[\w<>[\]]+\s*)?=>|([\w$]+)\s*=>)/g;
+const CALLBACK_RE = /(?:async\s+)?(?:function\b[\s\w$]{0,80}\(\s{0,40}([\w$]{1,80})[^)]{0,400}\)\s*\{|\(\s{0,40}([\w$]{1,80})[^()]{0,400}\)\s*(?::\s*[\w<>[\]]+\s*)?=>|([\w$]{1,80})\s*=>)/g;
 const CALLBACK_SLOT_RE = /(?:\b(?:success|next)\s*:|\.(?:then|done|success|subscribe)\s*\(|,)\s*$/;
 
 export interface DomUnescapedHtmlResult {
@@ -175,10 +175,10 @@ function sinksIn(code: string, region: Region): Array<{ at: number; sink: string
       if (isMarkup(expr, markup)) markup.add(m[2]);
     } });
   }
-  for (const m of body.matchAll(/\bfor\s*\(\s*(?:const|let|var)\s+([\w$]+)\s+of\s+([^)]*)\)/g)) {
+  for (const m of body.matchAll(/\bfor\s*\(\s*(?:const|let|var)\s+([\w$]+)\s+of\s([^)]*)\)/g)) {
     events.push({ at: m.index ?? 0, run: () => { if (carries(m[2], values)) values.add(m[1]); } });
   }
-  for (const m of body.matchAll(/([\w$.]+)\s*\.\s*(?:forEach|map)\s*\(\s*(?:function\s*\(\s*([\w$]+)|\(?\s*([\w$]+))/g)) {
+  for (const m of body.matchAll(/(?<![\w$.])([\w$.]{1,200})\s{0,40}\.\s{0,40}(?:forEach|map)\s*\(\s*(?:function\s*\(\s*([\w$]+)|(?:\(\s*)?([\w$]+))/g)) {
     events.push({ at: m.index ?? 0, run: () => { if (carries(m[1], values)) values.add(m[2] ?? m[3]); } });
   }
   for (const m of body.matchAll(/(?:\$|\bjQuery)\.each\s*\(\s*([\w$.]+)\s*,\s*(?:function\s*)?\(\s*[\w$]+\s*,\s*([\w$]+)/g)) {
@@ -196,9 +196,9 @@ function sinksIn(code: string, region: Region): Array<{ at: number; sink: string
     } });
   };
   for (const m of body.matchAll(/\.(innerHTML|outerHTML)\s*\+?=(?!=)\s*/g)) sink(m.index ?? 0, (m.index ?? 0) + m[0].length, m[1], false);
-  for (const m of body.matchAll(/\.insertAdjacentHTML\s*\(\s*[^,]+,\s*/g)) sink(m.index ?? 0, (m.index ?? 0) + m[0].length, 'insertAdjacentHTML', false);
+  for (const m of body.matchAll(/\.insertAdjacentHTML\s*\([^,]+,\s*/g)) sink(m.index ?? 0, (m.index ?? 0) + m[0].length, 'insertAdjacentHTML', false);
   for (const m of body.matchAll(/\bdocument\s*\.\s*(write(?:ln)?)\s*\(\s*/g)) sink(m.index ?? 0, (m.index ?? 0) + m[0].length, `document.${m[1]}`, false);
-  for (const m of body.matchAll(/(\$[\w$]*|\bjQuery|\))(?:\.[\w$]+)*\s*\.\s*(html|append|prepend|before|after|replaceWith)\s*\(\s*/g)) {
+  for (const m of body.matchAll(/(\$\w{0,80}|\bjQuery|\))(?:\.[\w$]+)*\s*\.\s*(html|append|prepend|before|after|replaceWith)\s*\(\s*/g)) {
     sink(m.index ?? 0, (m.index ?? 0) + m[0].length, m[2], m[2] !== 'html');
   }
   events.sort((a, b) => a.at - b.at);
@@ -216,7 +216,7 @@ function trustBypasses(code: string): Array<{ at: number; sink: string }> {
     const names = new Set<string>();
     // Names set in the same function from the address bar, storage or a token.
     const before = code.slice(Math.max(0, at - 3000), at);
-    for (const a of before.matchAll(/([\w$]+)\s*(?::\s*[\w<>[\]]+\s*)?=(?![=>])\s*/g)) {
+    for (const a of before.matchAll(/(?<![\w$])([\w$]{1,80})\s{0,40}(?::\s*[\w<>[\]]+\s*)?=(?![=>])\s*/g)) {
       const value = expressionAt(before, (a.index ?? 0) + a[0].length);
       if (/queryParams|queryParamMap|paramMap|location\.(?:search|hash|href)|(?:local|session)Storage\.getItem|jwtDecode\s*\(/.test(value) || carries(value, names)) names.add(a[1]);
     }
@@ -228,7 +228,7 @@ function trustBypasses(code: string): Array<{ at: number; sink: string }> {
       for (const a of body.matchAll(/(this\.[\w$]+)\s*=(?![=>])\s*/g)) {
         if (carries(expressionAt(body, (a.index ?? 0) + a[0].length), names)) names.add(a[1]);
       }
-      for (const f of body.matchAll(/\bfor\s*\(\s*(?:const|let|var)\s+([\w$]+)\s+of\s+([^)]*)\)/g)) {
+      for (const f of body.matchAll(/\bfor\s*\(\s*(?:const|let|var)\s+([\w$]+)\s+of\s([^)]*)\)/g)) {
         if (carries(f[2], names)) names.add(f[1]);
       }
     }
@@ -258,9 +258,9 @@ export function carries(expr: string, values: ReadonlySet<string>): boolean {
     e = `${e.slice(0, nameAt)} 0 ${e.slice(balancedEnd(e, open))}`;
   }
   // The test of a conditional chooses the text; it is not written.
-  e = e.replace(/[^?(){}+,]*\?(?![.?])/g, ' ');
-  for (const m of e.matchAll(/(?:^|[^\w$.])([A-Za-z_$][\w$]*)((?:\s*\??\.\s*[A-Za-z_$][\w$]*|\s*\[[^\]]*\])*)/g)) {
-    let path = m[2].replace(/\s+|\?/g, '').replace(/\[[^\]]*\]/g, '');
+  e = e.replace(/[^?(){}+,]{0,400}\?(?![.?])/g, ' ');
+  for (const m of e.matchAll(/(?:^|[^\w$.])([A-Za-z_$][\w$]*)((?:\s*\??\.\s*[A-Za-z_$][\w$]*|\s*\[[^\]]{0,200}\])*)/g)) {
+    let path = m[2].replace(/\s+|\?/g, '').replace(/\[[^\]]{0,200}\]/g, '');
     let name = m[1];
     if (name === 'this') {
       const field = /^\.[\w$]+/.exec(path)?.[0] ?? '';
