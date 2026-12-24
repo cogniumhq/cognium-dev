@@ -3606,7 +3606,9 @@ function collectJavaScriptSubscribeCallbackParams(
   const out: Array<{ name: string; line: number }> = [];
   const seen = new Set<string>();
   const pushParam = (name: string, subscribeLineIdx: number) => {
-    const id = name.trim().replace(/[,):].*/, '');
+    // A parameter, or the start of a one-line arrow (`d=>show(d)`). An argument
+    // that is no parameter (`this.onData`, `a.b.bind(a)`) names no value.
+    const id = /^([\p{L}\p{N}_$]+)(?!\s*[.(\p{L}\p{N}_$])/u.exec(name.trim())?.[1];
     if (!id || id === 'err' || id === 'error') return;
     const line = subscribeCallbackParamUseLine(lines, subscribeLineIdx, id);
     if (seen.has(`${line}:${id}`)) return;
@@ -4987,6 +4989,15 @@ function findPythonReflectionInvocationSinks(
   return sinks;
 }
 
+/** Whether `text` uses `name` as a whole identifier; `name` may hold a `$`. */
+function mentionsName(text: string, name: string): boolean {
+  if (name === '') return false;
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) {
+    if (!/[\w$]/.test(text.charAt(at - 1)) && !/[\w$]/.test(text.charAt(at + name.length))) return true;
+  }
+  return false;
+}
+
 /**
  * cognium-dev#358 — the assignment RHS on this line, if it is provably built
  * from string literals alone. See `isProvablyLiteralExpression`.
@@ -5143,7 +5154,7 @@ export function buildJavaScriptTaintedVars(
       if (isConstTableLookup(rhs, lookupTables)) continue; // #667
       const isDirectSource = JS_TAINTED_PATTERNS.some((p) => p.pattern.test(rhs));
       const isTaintedPropagation =
-        tainted.size > 0 && [...tainted.keys()].some((v) => new RegExp(`\\b${v}\\b`).test(rhs));
+        tainted.size > 0 && [...tainted.keys()].some((v) => mentionsName(rhs, v));
       if (isDirectSource || isTaintedPropagation) tainted.set(lhs, i + 1);
     }
   }
