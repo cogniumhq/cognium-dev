@@ -822,6 +822,27 @@ ${body}
     expect(has(await analyze(M(`    var cmd = new SqlCommand("SELECT * FROM u WHERE n=@n");\n    cmd.ExecuteReader();`), 'C.cs', 'csharp'))).toBe(false);
   });
 
+  it('does NOT fire on verbatim/raw parameterized CommandText (cognium-dev#1718)', async () => {
+    const verbatim = `    var cmd = new SqlCommand();
+    cmd.CommandText = @"SELECT P.Name FROM Paths P WHERE P.Path = @path";
+    cmd.Parameters.Add("@path", path);
+    cmd.ExecuteReader();`;
+    expect(has(await analyze(M(verbatim.replace(/path/g, 'n')), 'C.cs', 'csharp'))).toBe(false);
+    const raw = `    var cmd = new SqlCommand();
+    cmd.CommandText = """SELECT x FROM t WHERE id = @id""";
+    cmd.Parameters.AddWithValue("@id", id);
+    cmd.ExecuteReader();`;
+    expect(has(await analyze(M(raw), 'C.cs', 'csharp'))).toBe(false);
+    const rawMultiline = `    var cmd = new SqlCommand();
+    cmd.CommandText = """
+      SELECT x FROM t
+      WHERE id = @id
+      """;
+    cmd.Parameters.AddWithValue("@id", id);
+    cmd.ExecuteReader();`;
+    expect(has(await analyze(M(rawMultiline), 'C.cs', 'csharp'))).toBe(false);
+  });
+
   it('STILL fires on genuine concatenation / interpolation into the command', async () => {
     expect(has(await analyze(M(`    var cmd = new SqlCommand("SELECT * FROM u WHERE n=" + n);\n    cmd.ExecuteReader();`), 'C.cs', 'csharp'))).toBe(true);
     expect(has(await analyze(M(`    var cmd = new SqlCommand();\n    cmd.CommandText = "SELECT * FROM u WHERE n=" + n;\n    cmd.ExecuteReader();`), 'C.cs', 'csharp'))).toBe(true);
