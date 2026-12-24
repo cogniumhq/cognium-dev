@@ -75,6 +75,7 @@ describe('#190 Sprint 78 — Tier-2 misconfig detectors (8 cells)', () => {
     ].join('\n');
     const r = await analyze(code, 'tn_cookie_secure.rs', 'rust');
     expect(countRule(r, 'insecure-cookie')).toBe(0);
+    expect(countRule(r, 'insecure-cookie-httponly')).toBe(0);
   });
 
   // -------------------------------------------------------------------------
@@ -292,9 +293,11 @@ describe('#273 Tier-2 — C# misconfig detectors', () => {
   it('C# insecure-cookie fires on an explicit Secure/HttpOnly = false', async () => {
     const W = (b: string) => `using Microsoft.AspNetCore.Http; class C { void M(){ ${b} } }`;
     expect(countRule(await analyze(W('var o = new CookieOptions { Secure = false, HttpOnly = true };'), 'e.cs', 'csharp'), 'insecure-cookie')).toBeGreaterThanOrEqual(1);
-    expect(countRule(await analyze(W('Response.Cookies.Append("sid", val, new CookieOptions { HttpOnly = false });'), 'f.cs', 'csharp'), 'insecure-cookie')).toBeGreaterThanOrEqual(1);
+    expect(countRule(await analyze(W('Response.Cookies.Append("sid", val, new CookieOptions { HttpOnly = false });'), 'f.cs', 'csharp'), 'insecure-cookie-httponly')).toBeGreaterThanOrEqual(1);
     // both true, or no explicit false → clean (absence is not flagged)
     expect(countRule(await analyze(W('var o = new CookieOptions { Secure = true, HttpOnly = true };'), 'g.cs', 'csharp'), 'insecure-cookie')).toBe(0);
+    expect(countRule(await analyze(W('var o = new CookieOptions { Secure = true, HttpOnly = true };'), 'g.cs', 'csharp'), 'insecure-cookie-httponly')).toBe(0);
     expect(countRule(await analyze(W('var o = new CookieOptions { SameSite = SameSiteMode.Lax };'), 'h.cs', 'csharp'), 'insecure-cookie')).toBe(0);
+    expect(countRule(await analyze(W('var o = new CookieOptions { SameSite = SameSiteMode.Lax };'), 'h.cs', 'csharp'), 'insecure-cookie-httponly')).toBe(0);
   });
 });

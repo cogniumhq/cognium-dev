@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710).
+
 ## [4.30.2] - 2026-12-24
 
 ### Fixed

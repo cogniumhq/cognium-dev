@@ -8,8 +8,13 @@ import { initAnalyzer, analyze } from '../../../src/analyzer.js';
 describe('insecure-cookie pass (#43)', () => {
   beforeAll(async () => { await initAnalyzer(); });
 
-  const insecureCookieFindings = (r: { findings?: Array<{ rule_id: string; line: number }> }) =>
-    (r.findings ?? []).filter(f => f.rule_id === 'insecure-cookie');
+  const insecureCookieFindings = (r: {
+    findings?: Array<{ rule_id: string; line: number; cwe?: string; message?: string }>;
+  }) => (r.findings ?? []).filter(f => f.rule_id === 'insecure-cookie');
+
+  const httponlyCookieFindings = (r: {
+    findings?: Array<{ rule_id: string; line: number; cwe?: string; message?: string }>;
+  }) => (r.findings ?? []).filter(f => f.rule_id === 'insecure-cookie-httponly');
 
   it('JS: res.cookie() with no options is flagged', async () => {
     const code = `
@@ -21,11 +26,12 @@ app.get('/login', (req, res) => {
 });
 `;
     const r = await analyze(code, 'a.js', 'javascript');
-    const f = insecureCookieFindings(r);
-    expect(f).toHaveLength(1);
-    expect(f[0].cwe).toBe('CWE-614');
-    expect(f[0].severity).toBe('medium');
-    expect(f[0].line).toBe(5);
+    expect(insecureCookieFindings(r)).toHaveLength(1);
+    expect(httponlyCookieFindings(r)).toHaveLength(1);
+    expect(insecureCookieFindings(r)[0].cwe).toBe('CWE-614');
+    expect(httponlyCookieFindings(r)[0].cwe).toBe('CWE-1004');
+    expect(insecureCookieFindings(r)[0].severity).toBe('medium');
+    expect(insecureCookieFindings(r)[0].line).toBe(5);
   });
 
   it('JS: res.cookie() with options but no flags is flagged', async () => {
@@ -54,6 +60,7 @@ app.get('/login', (req, res) => {
 `;
     const r = await analyze(code, 'c.js', 'javascript');
     expect(insecureCookieFindings(r)).toHaveLength(1);
+    expect(httponlyCookieFindings(r)).toHaveLength(1);
   });
 
   it('JS: res.cookie() with secure=true and httpOnly=true is NOT flagged', async () => {
@@ -79,9 +86,11 @@ app.get('/login', (req, res) => {
 });
 `;
     const r = await analyze(code, 'e.js', 'javascript');
-    const f = insecureCookieFindings(r);
-    expect(f).toHaveLength(1);
-    expect(f[0].message).toContain('httpOnly');
+    expect(insecureCookieFindings(r)).toHaveLength(0);
+    const h = httponlyCookieFindings(r);
+    expect(h).toHaveLength(1);
+    expect(h[0].message).toContain('HttpOnly');
+    expect(h[0].message).not.toContain('CWE-614');
   });
 
   it('JS: res.cookie() with only httpOnly=true (missing secure) is flagged', async () => {
@@ -97,6 +106,8 @@ app.get('/login', (req, res) => {
     const f = insecureCookieFindings(r);
     expect(f).toHaveLength(1);
     expect(f[0].message).toContain('secure');
+    expect(f[0].message).not.toContain('CWE-1004');
+    expect(httponlyCookieFindings(r)).toHaveLength(0);
   });
 
   it('TS: res.cookie() w/o flags is flagged', async () => {
@@ -184,6 +195,17 @@ def handler(request, response):
     expect(insecureCookieFindings(r)).toHaveLength(0);
   });
 
+  it('Python: response.set_cookie(..., httponly=False) emits CWE-1004 only', async () => {
+    const code = `
+def handler(request, response):
+    response.set_cookie('session', request.GET['uid'], httponly=False, secure=True)
+    return response
+`;
+    const r = await analyze(code, 'py-false.py', 'python');
+    expect(insecureCookieFindings(r)).toHaveLength(0);
+    expect(httponlyCookieFindings(r)).toHaveLength(1);
+  });
+
   it('Python: response.set_cookie(..., secure=True) (missing httponly) is flagged', async () => {
     const code = `
 def handler(request, response):
@@ -191,9 +213,10 @@ def handler(request, response):
     return response
 `;
     const r = await analyze(code, 'c.py', 'python');
-    const f = insecureCookieFindings(r);
-    expect(f.length).toBeGreaterThanOrEqual(1);
-    expect(f[0].message.toLowerCase()).toContain('httponly');
+    expect(insecureCookieFindings(r)).toHaveLength(0);
+    const h = httponlyCookieFindings(r);
+    expect(h.length).toBeGreaterThanOrEqual(1);
+    expect(h[0].message.toLowerCase()).toContain('httponly');
   });
 
   // -----------------------------------------------------------------------
@@ -264,7 +287,8 @@ public class A {
 }
 `;
     const r = await analyze(code, 'C.java', 'java');
-    expect(insecureCookieFindings(r).length).toBeGreaterThanOrEqual(1);
+    expect(insecureCookieFindings(r)).toHaveLength(0);
+    expect(httponlyCookieFindings(r).length).toBeGreaterThanOrEqual(1);
   });
 
   // cognium-dev#595 — file-wide setSecure(true) must not cover a sibling cookie.
@@ -321,8 +345,7 @@ function handler(req, res) {
 }
 `;
     const r = await analyze(code, 'k.js', 'javascript');
-    const f = insecureCookieFindings(r);
-    expect(f).toHaveLength(2);
-    expect(f.map(x => x.line).sort()).toEqual([3, 4]);
+    expect(insecureCookieFindings(r).map(x => x.line).sort()).toEqual([3]);
+    expect(httponlyCookieFindings(r).map(x => x.line).sort()).toEqual([3, 4]);
   });
 });
