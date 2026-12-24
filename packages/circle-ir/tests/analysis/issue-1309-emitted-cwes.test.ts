@@ -18,7 +18,7 @@ const PINNED_SHIPPED_PASS_CWES = [
   'CWE-611', 'CWE-614', 'CWE-639', 'CWE-643', 'CWE-668', 'CWE-672', 'CWE-675', 'CWE-770', 'CWE-772',
   'CWE-776', 'CWE-798', 'CWE-829', 'CWE-835', 'CWE-862', 'CWE-915', 'CWE-916', 'CWE-918', 'CWE-942',
   'CWE-943', 'CWE-1021', 'CWE-1046', 'CWE-1047', 'CWE-1049', 'CWE-1050', 'CWE-1060', 'CWE-1086',
-  'CWE-1109', 'CWE-1321', 'CWE-1333', 'CWE-1427',
+  'CWE-1109', 'CWE-1321', 'CWE-1333', 'CWE-1336', 'CWE-1427',
 ] as const;
 
 describe('#1309 — emitted CWE ids from shipped passes', () => {
