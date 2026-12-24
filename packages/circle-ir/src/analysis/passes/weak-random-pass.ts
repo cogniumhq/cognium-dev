@@ -34,6 +34,7 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
+import { maskComments } from './_source-text.js';
 
 // Java
 const JAVA_RANDOM_METHODS = new Set([
@@ -280,13 +281,21 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
 
 const shared = new WeakRandomPass();
 
+let lastMasked: { code: string; lines: readonly string[] } | null = null;
+
+/** The lines of a file without its comments, kept for the next call in the same file. */
+function maskedLines(code: string): readonly string[] {
+  if (lastMasked?.code !== code) lastMasked = { code, lines: maskComments(code).split('\n') };
+  return lastMasked.lines;
+}
+
 /** Whether the last value given to `receiver` before `line` (or else the first one after it) is a `SecureRandom`. */
 function receiverIsSecureRandom(receiver: string, line: number, code: string): boolean {
   const name = receiver.replace(/^this\./, '');
   if (!/^\w+$/.test(name) || !code.includes('SecureRandom')) return false;
   const assigned = new RegExp(`\\b${name}\\s{0,20}=\\s{0,20}(?!=)`);
   let secure: boolean | null = null;
-  const lines = code.split('\n');
+  const lines = maskedLines(code);
   for (let i = 0; i < lines.length; i++) {
     if (i >= line && secure !== null) break;
     const m = assigned.exec(lines[i]);

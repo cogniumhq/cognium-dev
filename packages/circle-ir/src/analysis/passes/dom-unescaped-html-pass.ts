@@ -33,7 +33,7 @@ import { isGeneratedFile, isTestFile } from './scan-secrets-pass.js';
 import { balancedEnd, expressionAt, isMinified, maskComments, skipLiteral } from './_source-text.js';
 
 /** Calls whose value is made safe for HTML text, or is a number. */
-const SAFE_CALL_RE = /(?:^|[^\w$])((?:[\w$]+\.)*(?:_?esc(?:ape)?(?:Html|HTML|Attr|Xml)?|html_?[eE]scape|encodeHtml|encodeHTML|htmlEncode|sanitize\w*|purify|encodeURI(?:Component)?|Number|parseInt|parseFloat|toFixed|text|val|createTextNode|(?:Mustache|Handlebars|ejs|nunjucks)\.\w+))\s*\(/g;
+const SAFE_CALL_RE = /(?:^|[^\w$])((?:[\w$]+\.)*(?:_?esc(?:ape)?(?:Html|HTML|Attr|Xml)?|html_?[eE]scape|encodeHtml|encodeHTML|htmlEncode|sanitize\w*|purify|encodeURI(?:Component)?|Number|parseInt|parseFloat|toFixed|text|val|createTextNode|Mustache\.(?:render|to_html)|ejs\.render|nunjucks\.render(?:String)?|Handlebars\.escapeExpression))\s*\(/g;
 /** Members that hold a number, a date part or a flag, not text. */
 const HARMLESS_MEMBER_RE = /(?:^|\.)(?:id|ids|count|total|size|length|status|statusCode|index|page|pages|enabled|\w+(?:Id|Count|Total|Size|Index))$/;
 

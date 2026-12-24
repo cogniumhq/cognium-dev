@@ -65,6 +65,14 @@ describe('predictable-secret', () => {
     expect(await rules(code, 'java')).toContain('predictable-secret:8');
   });
 
+  it.each([
+    '// r = new SecureRandom() is too slow',
+    '/* r = new SecureRandom(); */',
+  ])('does not take a comment for the value: %s', async (comment) => {
+    const code = `import java.util.Random;\nclass A {\n  int f() { Random r = new Random();\n    ${comment}\n    int token = r.nextInt(9999);\n    return token;\n  }\n}`;
+    expect(await rules(code, 'java')).toEqual(['predictable-secret:5']);
+  });
+
   it('leaves SecureRandom and test files', async () => {
     expect(await rules('class A {\n  int pinCode = new SecureRandom().nextInt(9999);\n}', 'java')).toEqual([]);
     expect((await rules('const otp = Math.random()', 'javascript', 'test/otp.test.js')).filter((r) => r.startsWith('predictable-secret'))).toEqual([]);

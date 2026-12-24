@@ -43,6 +43,18 @@ describe('dom-unescaped-html', () => {
   });
 
   it.each([
+    'el.innerHTML = new Handlebars.SafeString(d.name)',
+    'el.innerHTML = Handlebars.SafeString(d.name)',
+    'el.innerHTML = new nunjucks.runtime.SafeString(d.name)',
+  ])('reports a template library call that does not escape: %s', async (write) => {
+    expect(await xssLines(`$.get('c', function (d) {\n  ${write}\n})`)).toEqual([2]);
+  });
+
+  it.each(['Mustache.render(tpl, d)', 'Mustache.to_html(tpl, d)', 'ejs.render(tpl, d)', "nunjucks.render('row.html', d)", 'nunjucks.renderString(tpl, d)', 'Handlebars.escapeExpression(d.name)'])('leaves the escaping call %s', async (call) => {
+    expect(await lines(`$.get('c', function (d) { el.innerHTML = ${call} })`)).toEqual([]);
+  });
+
+  it.each([
     ['escaped value', "$.get('c', function (d) { $('#a').html('<b>' + escapeHtml(d.name) + '</b>') })"],
     ['value put in by a template engine', "$.get('c', function (d) { $('#a').html(Mustache.render(tpl, d)) })"],
     ['text()', "$.get('c', function (d) { $('#a').text(d.name) })"],
