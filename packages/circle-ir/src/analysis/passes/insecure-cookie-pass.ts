@@ -350,28 +350,6 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
     det: InsecureCookieResult['insecureCookies'][number],
     flavor: 'js' | 'python' | 'java' | 'go' | 'rust' | 'csharp',
   ): void {
-    const missing: string[] = [];
-    if (det.missingSecure) {
-      missing.push(
-        flavor === 'js' ? '`secure: true`'
-        : flavor === 'python' ? '`secure=True`'
-        : flavor === 'java' ? '`setSecure(true)`'
-        : flavor === 'go' ? '`Secure: true`'
-        : flavor === 'csharp' ? '`Secure = true`'
-        : '`Secure` attribute',
-      );
-    }
-    if (det.missingHttpOnly) {
-      missing.push(
-        flavor === 'js' ? '`httpOnly: true`'
-        : flavor === 'python' ? '`httponly=True`'
-        : flavor === 'java' ? '`setHttpOnly(true)`'
-        : flavor === 'go' ? '`HttpOnly: true`'
-        : flavor === 'csharp' ? '`HttpOnly = true`'
-        : '`HttpOnly` attribute',
-      );
-    }
-
     const fix =
       flavor === 'js'
         ? 'Pass `{ secure: true, httpOnly: true, sameSite: "lax" }` as the third argument to `res.cookie()`.'
@@ -385,32 +363,38 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
                 ? 'Set `Secure = true` and `HttpOnly = true` on the `CookieOptions` (or enforce them globally via `CookiePolicyOptions`).'
                 : 'Append `; Secure; HttpOnly` to the `Set-Cookie` header string.';
 
-    ctx.addFinding({
-      id: `${this.name}-${file}-${det.line}`,
-      pass: this.name,
-      category: this.category,
-      rule_id: this.name,
-      cwe: 'CWE-614',
-      severity: 'medium',
-      level: 'warning',
-      message:
-        `Cookie set without ${missing.join(' and ')} — vulnerable to ` +
-        `cleartext transmission (CWE-614) and client-side JS access ` +
-        `(CWE-1004).`,
-      file,
-      line: det.line,
-      fix,
-      evidence: {
-        receiver: det.receiver,
-        options_present: det.optionsPresent,
-        missing_secure: det.missingSecure,
-        missing_http_only: det.missingHttpOnly,
-      },
-    });
+    const secureFlagLabel =
+      flavor === 'js' ? '`secure: true`'
+      : flavor === 'python' ? '`secure=True`'
+      : flavor === 'java' ? '`setSecure(true)`'
+      : flavor === 'go' ? '`Secure: true`'
+      : flavor === 'csharp' ? '`Secure = true`'
+      : '`Secure` attribute';
 
-    // RealVuln Phase 1: a missing HttpOnly flag is its own weakness,
-    // CWE-1004 (the message above already names it). Emit it as a sibling
-    // finding with its own rule id so CWE-614 consumers are unchanged.
+    if (det.missingSecure) {
+      ctx.addFinding({
+        id: `${this.name}-${file}-${det.line}`,
+        pass: this.name,
+        category: this.category,
+        rule_id: this.name,
+        cwe: 'CWE-614',
+        severity: 'medium',
+        level: 'warning',
+        message:
+          `Cookie set without ${secureFlagLabel} — vulnerable to cleartext transmission (CWE-614).`,
+        file,
+        line: det.line,
+        fix,
+        evidence: {
+          receiver: det.receiver,
+          options_present: det.optionsPresent,
+          missing_secure: det.missingSecure,
+          missing_http_only: det.missingHttpOnly,
+        },
+      });
+    }
+
+    // RealVuln Phase 1: a missing HttpOnly flag is its own weakness (CWE-1004).
     if (det.missingHttpOnly) {
       ctx.addFinding({
         id: `${this.name}-httponly-${file}-${det.line}`,
