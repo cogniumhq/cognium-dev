@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Java and JS/TS: `hardcoded-credential-value` (CWE-798), a literal the code itself uses as a password, key or token.** `scan-secrets` needs a long or random-looking value, so `"orchard".equals(password)`, `String DB_PASSWORD = "winter24"`, `m.put("password", "orchard")` and `{ email, password: 'orchard' }` were not reported. The new pass reads how the code uses the literal and emits the existing `hardcoded-credential` rule id. Names that only describe a credential (`PASSWORD_PARAM`), values that name a slot, setting or type, placeholders, and test and translation files are left out.
+- **`predictable-secret` (CWE-330), a non-cryptographic generator that makes a secret.** `weak-random` reports every use of such a generator. A use whose code names the value as a password, token, one-time code, session id, captcha or similar is now reported under its own rule id at `high`, once per method, and no longer as `weak-random` on the same line. Consumers that select findings by the `weak-random` rule id should add the new one; the CWE is unchanged.
+- **`dom-unescaped-html` (CWE-79), server text written into a page as HTML.** Browser JS/TS, judged from one file: a response value from jQuery, `fetch`, `axios` or an Angular `subscribe` that reaches `innerHTML`, `insertAdjacentHTML`, `document.write`, jQuery `html()` / `append()` of built markup or `bypassSecurityTrustHtml` with no escape. Also Thymeleaf `th:utext` of a model object's property. Medium severity, and dropped where an `xss` flow reports the same line.
+
 ### Fixed
 
+- **`analyzeProject`: an `xss` flow into a browser page is no longer dropped for having no entry point.** In a scan that also holds a server, `require-entry-path` removed flows into `innerHTML`, `outerHTML`, `insertAdjacentHTML` and `bypassSecurityTrustHtml` because no route leads to them. Opening the page is the entry, so these flows stay.
 - **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710).
 
 ## [4.30.2] - 2026-12-24

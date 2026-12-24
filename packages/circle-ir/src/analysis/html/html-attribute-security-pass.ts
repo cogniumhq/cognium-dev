@@ -13,6 +13,7 @@
  *   H6: html-autocomplete-sensitive (CWE-525) — sensitive input without autocomplete="off"
  *   H7: html-inline-event-handler (CWE-79) — inline on* handler (CSP incompatible)
  *   H8: html-form-action-javascript (CWE-79) — <form action="javascript:...">
+ *   H9: dom-unescaped-html (CWE-79) — Thymeleaf `th:utext` with a property of a model object
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
@@ -102,6 +103,42 @@ function checkElement(
   if (tagName === 'form') {
     checkFormActionJavascript(tag, filePath, line, snippet, findings);
   }
+
+  // H9: Thymeleaf unescaped output of model data
+  checkThymeleafUnescaped(tag, filePath, line, snippet, findings);
+}
+
+/**
+ * H9: `th:utext="${mail.contents}"` writes a property of a model object without
+ * the escape `th:text` applies. A bare `${message}` (often a fixed text the
+ * controller chose), `#{…}` message keys and `#strings.escapeXml(…)` are left out.
+ */
+function checkThymeleafUnescaped(
+  tag: SyntaxNode,
+  filePath: string,
+  line: number,
+  snippet: string,
+  findings: SastFinding[],
+): void {
+  const value = getAttributeValue(tag, 'th:utext') ?? getAttributeValue(tag, 'data-th-utext');
+  if (!value || /escape|sanitiz/i.test(value)) return;
+  if (!/[$*]\{\s*[A-Za-z_]\w*(?:\[[^\]]*\])?\??\.[A-Za-z_]\w*/.test(value)) return;
+  findings.push({
+    id: `dom-unescaped-html-${filePath}-${line}`,
+    pass: 'dom-unescaped-html',
+    category: 'security',
+    rule_id: 'dom-unescaped-html',
+    cwe: 'CWE-79',
+    severity: 'medium',
+    level: 'warning',
+    message:
+      '`th:utext` writes a property of a model object as HTML with no escape. ' +
+      'If it holds text another person entered, their script runs in this page.',
+    file: filePath,
+    line,
+    snippet,
+    fix: 'Use `th:text`, or sanitize the value with an allow list before it is stored in the model.',
+  });
 }
 
 /** H1: <a target="_blank"> without rel="noopener" or rel="noreferrer" */

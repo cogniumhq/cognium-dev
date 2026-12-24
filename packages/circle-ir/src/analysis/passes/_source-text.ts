@@ -1,0 +1,94 @@
+/**
+ * Helpers for pattern passes that read the source text: identifier words,
+ * comment masking, balanced spans and expression ends. Strings are kept, and
+ * every function keeps offsets, so a match maps back to its line.
+ */
+
+/** `dbPassword_v2` / `DB_PASSWORD` → `['db', 'password', 'v2']`, lower-cased. */
+export function identifierWords(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter((w) => w !== '')
+    .map((w) => w.toLowerCase());
+}
+
+/** Build output: named `*.min.js` / `*-min.js`, or with one very long line. */
+export function isMinified(file: string, code: string): boolean {
+  if (/[.-]min\.[cm]?js$/i.test(file)) return true;
+  if (code.length < 5000) return false;
+  let start = 0;
+  let long = 0;
+  for (let i = 0; i <= code.length; i++) {
+    if (i === code.length || code[i] === '\n') {
+      if (i - start > 1000) long += i - start;
+      start = i + 1;
+    }
+  }
+  return long * 2 > code.length;
+}
+
+/** Index just past the string or template literal that starts at `i`; a template's `${…}` parts are balanced. */
+export function skipLiteral(code: string, i: number): number {
+  const q = code[i];
+  for (let j = i + 1; j < code.length; j++) {
+    if (code[j] === '\\') { j++; continue; }
+    if (code[j] === q) return j + 1;
+    if (q !== '`' && code[j] === '\n') return j;
+    if (q === '`' && code[j] === '$' && code[j + 1] === '{') j = balancedEnd(code, j + 1) - 1;
+  }
+  return code.length;
+}
+
+/** Index just past the bracket that closes the one at `open` (`(`, `[` or `{`), or the end of the text. */
+export function balancedEnd(code: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    const ch = code[i];
+    if (ch === '"' || ch === "'" || ch === '`') { i = skipLiteral(code, i) - 1; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if ((ch === ')' || ch === ']' || ch === '}') && --depth === 0) return i + 1;
+  }
+  return code.length;
+}
+
+/** The source with `//` and block comments replaced by spaces (newlines kept). */
+export function maskComments(code: string): string {
+  const out: string[] = [];
+  let from = 0;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if (ch === '"' || ch === "'" || ch === '`') { i = skipLiteral(code, i) - 1; continue; }
+    if (ch !== '/') continue;
+    let end = -1;
+    if (code[i + 1] === '/') { end = code.indexOf('\n', i); if (end < 0) end = code.length; }
+    else if (code[i + 1] === '*') { end = code.indexOf('*/', i + 2); end = end < 0 ? code.length : end + 2; }
+    if (end < 0) continue;
+    out.push(code.slice(from, i), code.slice(i, end).replace(/[^\n]/g, ' '));
+    from = end;
+    i = end - 1;
+  }
+  out.push(code.slice(from));
+  return out.join('');
+}
+
+/**
+ * The expression that starts at `from`: up to a `;` or `,` at its own depth, a
+ * bracket that closes around it, or a line end where the next line does not
+ * continue it.
+ */
+export function expressionAt(code: string, from: number): string {
+  for (let i = from; i < code.length; i++) {
+    const ch = code[i];
+    if (ch === '"' || ch === "'" || ch === '`') { i = skipLiteral(code, i) - 1; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') { i = balancedEnd(code, i) - 1; continue; }
+    if (ch === ')' || ch === ']' || ch === '}' || ch === ';' || ch === ',') return code.slice(from, i);
+    if (ch !== '\n') continue;
+    const before = code.slice(from, i).trimEnd();
+    if (before === '' || /[-+*/%=<>&|?:.(]$/.test(before)) continue;
+    if (/^\s*(?:[-+*/%&|?:.]|=[^>])/.test(code.slice(i, i + 200))) continue;
+    return code.slice(from, i);
+  }
+  return code.slice(from);
+}

@@ -73,12 +73,18 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     const { graph, language } = ctx;
     const file = graph.ir.meta.file;
     const findings: WeakRandomResult['findings'] = [];
+    // `predictable-secret` runs first and reports the uses that make a secret.
+    const reported = new Set<number>();
+    for (const f of ctx.getFindings?.() ?? []) {
+      if (f.file === file && f.rule_id === 'predictable-secret') reported.add(f.line);
+    }
 
     for (const call of graph.ir.calls) {
       const api = this.detect(call, language, ctx);
       if (!api) continue;
 
       const line = call.location.line;
+      if (reported.has(line)) continue;
       findings.push({ line, language, api });
 
       ctx.addFinding({
@@ -104,7 +110,7 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     return { findings };
   }
 
-  private fixFor(language: string): string {
+  fixFor(language: string): string {
     switch (language) {
       case 'java':
         return 'Use `java.security.SecureRandom`. Example: ' +
@@ -125,7 +131,7 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     }
   }
 
-  private detect(call: CallInfo, language: string, ctx: PassContext): string | null {
+  detect(call: CallInfo, language: string, ctx: PassContext): string | null {
     const method = call.method_name;
     const receiver = call.receiver ?? '';
 
@@ -268,4 +274,16 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     // Only flag when math/rand owns the bare `rand` symbol.
     return mathRandUnaliased && !cryptoRandUnaliased;
   }
+}
+
+const shared = new WeakRandomPass();
+
+/** The non-cryptographic generator a call uses (`Math.random`, `new Random`, …), or null. */
+export function detectWeakRandom(call: CallInfo, language: string, ctx: PassContext): string | null {
+  return shared.detect(call, language, ctx);
+}
+
+/** The fix text for a language. */
+export function weakRandomFix(language: string): string {
+  return shared.fixFor(language);
 }
