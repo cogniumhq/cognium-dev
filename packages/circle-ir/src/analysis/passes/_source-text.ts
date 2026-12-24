@@ -6,12 +6,25 @@
 
 /** `dbPassword_v2` / `DB_PASSWORD` → `['db', 'password', 'v2']`, lower-cased. */
 export function identifierWords(name: string): string[] {
-  return name
-    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
-    .split(/[^A-Za-z0-9]+/)
-    .filter((w) => w !== '')
-    .map((w) => w.toLowerCase());
+  const words: string[] = [];
+  let word = '';
+  for (let i = 0; i < name.length; i++) {
+    const ch = name[i];
+    const upper = ch >= 'A' && ch <= 'Z';
+    const lower = ch >= 'a' && ch <= 'z';
+    const digit = ch >= '0' && ch <= '9';
+    // A capital starts a word after a small letter or digit, and before a small letter (`HTMLPage`).
+    const prev = name[i - 1] ?? '';
+    const next = name[i + 1] ?? '';
+    const starts = upper && (!(prev >= 'A' && prev <= 'Z') || (next >= 'a' && next <= 'z'));
+    if (word !== '' && (starts || !(upper || lower || digit))) {
+      words.push(word);
+      word = '';
+    }
+    if (upper || lower || digit) word += ch.toLowerCase();
+  }
+  if (word !== '') words.push(word);
+  return words;
 }
 
 /** Build output: named `*.min.js` / `*-min.js`, or with one very long line. */
