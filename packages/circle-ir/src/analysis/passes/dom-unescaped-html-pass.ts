@@ -158,7 +158,7 @@ function sinksIn(code: string, region: Region): Array<{ at: number; sink: string
   const { from, to } = region;
   const body = code.slice(from, to);
   const root = region.values[0];
-  const values = new Set(region.values);
+  let values = new Set(region.values);
   const markup = new Set<string>();
   for (const m of code.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=\s*/g)) {
     if (/^\s*(["'`])(?:(?!\1)[\s\S])*<\w/.test(code.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 400))) markup.add(m[1]);
@@ -171,7 +171,7 @@ function sinksIn(code: string, region: Region): Array<{ at: number; sink: string
     events.push({ at, run: () => {
       const expr = expressionAt(body, at);
       if (carries(expr, values)) values.add(m[2]);
-      else if (m[3] === '=' && m[2] !== root) values.delete(m[2]);
+      else if (m[3] === '=' && m[2] !== root) values = new Set([...values].filter((v) => v !== m[2]));
       if (isMarkup(expr, markup)) markup.add(m[2]);
     } });
   }
