@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-require-imports -- CommonJS shapes under test */
 // CWE-1336 fixture (JavaScript): fixed template with request value as data.
 const express = require('express');
 const ejs = require('ejs');
