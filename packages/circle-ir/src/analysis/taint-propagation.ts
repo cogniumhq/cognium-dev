@@ -6,6 +6,7 @@
  */
 
 import type {
+  CFGBlock,
   DFG,
   DFGDef,
   DFGUse,
@@ -236,6 +237,12 @@ export function propagateTaint(
   const operandDropped = jsLike && typeof sourceCode === 'string'
     ? jsOperandDroppedFinder(graph, sourceCode, options.pointFreeSanitizers)
     : undefined;
+  const rawReach = jsLike ? jsRawReachFinder(graph, lineText, sanitizersByLine, operandDropped) : undefined;
+  // #1795: the sanitizers of a value written over several lines, credited on
+  // its assignment line as they are when the value fits on one line.
+  let spanSanitizers: Map<number, TaintSanitizer[]> | undefined;
+  const sanitizersWithSpans = (): Map<number, TaintSanitizer[]> =>
+    (spanSanitizers ??= jsLike ? withValueSpanSanitizers(graph, lineText, sanitizersByLine) : sanitizersByLine);
 
   // Step 1: Identify initial tainted definitions (from sources)
   const rawInitialTaint = findInitialTaint(sources, callsByLine, defsByLine, graph.chainsByFromDef, jsLike, lineText);
@@ -378,7 +385,7 @@ export function propagateTaint(
                   // A sanitizer on the sink line covers its own operand, not
                   // every operand (#641). `escape(a) + b` still reaches the
                   // sink through `b`. An earlier `b = escape(b)` still credits.
-                  let sanMap = sanitizersByLine;
+                  let sanMap = sanitizersWithSpans();
                   if (
                     identifierOutsideSanitizerCalls(
                       use.variable,
@@ -387,7 +394,7 @@ export function propagateTaint(
                       sink.type,
                     )
                   ) {
-                    const stripped = new Map(sanitizersByLine);
+                    const stripped = new Map(sanMap);
                     const kept = (sanitizersByLine.get(sink.line) ?? []).filter(
                       s => !sanitizerCoversSink(s, sink.type),
                     );
@@ -408,10 +415,8 @@ export function propagateTaint(
                         use.def_id as number, taintInfo.sourceLine, sink.type, graph.chainsByToDef, defById, lineText, sanitizersByLine,
                       ),
                       // #1792: `n = Number(a); s = a + n` keeps `a` raw.
-                      ...(jsLike ? {
-                        rawPathExists: () => rawValueReachesThroughCompound(
-                          use.def_id as number, taintInfo.sourceLine, sink.type, graph.chainsByToDef, defById, lineText, sanitizersByLine, true,
-                        ),
+                      ...(rawReach ? {
+                        rawPathExists: () => rawReach([use.def_id as number], sink.line, taintInfo.sourceLine, sink.type),
                       } : {}),
                     }
                   );
@@ -988,14 +993,336 @@ function rawBesideNumericConversion(
   if (!/^[A-Za-z_$][\w$]*$/.test(variable)) return false;
   const span = defValueSpan(def, lineText);
   if (!span || span.open) return false;
-  const refs: SanitizerCallRef[] = sans.map(san => {
-    const name = san.method.slice(0, -2);
-    const dot = name.lastIndexOf('.');
-    return dot < 0 ? { methodName: name } : { receiver: name.slice(0, dot), methodName: name.slice(dot + 1) };
-  });
-  const masked = maskSanitizerCalls(span.text, refs);
+  const masked = maskSanitizerCalls(span.text, callRefsOf(sans));
   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${variable.replace(/\$/g, '\\$')}(?:[^A-Za-z0-9_$]|$)`);
   return re.test(blankStringLiterals(masked));
+}
+
+/**
+ * #1792: whether the raw value from the source on `sourceLine` reaches a use
+ * at `useLine` whose reaching definitions are `starts`, for `sinkType`. True
+ * only when a chain is positively found that carries the source's text past
+ * every sanitizer and numeric conversion on it; false when every chain is
+ * blocked and whenever the answer is unsure (a value it cannot read, a cycle,
+ * the walk budget), so the caller then does what it did before.
+ */
+export type JsRawReach = (starts: readonly number[], useLine: number, sourceLine: number, sinkType: string) => boolean;
+
+/**
+ * The `JsRawReach` of one file. Each definition on a chain is judged by its
+ * own value:
+ * - a definition the control-flow graph shows replaced on every path to the
+ *   line that reads it does not reach that line (the data-flow graph keeps
+ *   the value from before an if / else that assigns in both arms);
+ * - a predecessor whose text the value drops (`operandDropped`: `ids.length`,
+ *   `ids.map((x) => parseInt(x, 10))`) is not followed, nor a parameter of a
+ *   callback written inside the value;
+ * - on a value that calls a covering sanitizer or a numeric conversion, only
+ *   the predecessors read outside those calls are followed, and what a
+ *   compound assignment (`v += …`) held is kept.
+ * Results are cached per definition, source line and sink type.
+ */
+export function jsRawReachFinder(
+  graph: CodeGraph,
+  lineText: (line: number) => string | undefined,
+  sanitizersByLine: ReadonlyMap<number, TaintSanitizer[]>,
+  operandDropped?: JsOperandDropped,
+): JsRawReach {
+  const replaced = defReplacedFinder(graph, lineText);
+  const valueCache = new Map<number, string | null>();
+  const endLines = new Map<number, number>();
+  const valueOf = (def: DFGDef): { text: string; endLine: number } | undefined => {
+    let v = valueCache.get(def.id);
+    if (v === undefined) {
+      const span = defValueSpan(def, lineText);
+      v = span && !span.open ? span.text : null;
+      valueCache.set(def.id, v);
+      if (span && !span.open) endLines.set(def.id, span.endLine);
+    }
+    return v === null ? undefined : { text: v, endLine: endLines.get(def.id) ?? def.line };
+  };
+  const memo = new Map<string, boolean>();
+  const raw = (defId: number, sourceLine: number, sinkType: string, budget: { n: number }, onPath: Set<number>): boolean => {
+    const key = `${defId}|${sourceLine}|${sinkType}`;
+    const known = memo.get(key);
+    if (known !== undefined) return known;
+    if (onPath.has(defId) || --budget.n < 0) return false;
+    const def = graph.defById.get(defId);
+    if (!def || def.line < sourceLine) return false;
+    onPath.add(defId);
+    const value = valueOf(def);
+    const compound = isCompoundDef(def, lineText(def.line));
+    let sans: TaintSanitizer[] = [];
+    for (let l = def.line; l <= (value?.endLine ?? def.line); l++) {
+      for (const san of sanitizersByLine.get(l) ?? []) {
+        if (isJsNumericConversion(san) || sanitizerCoversSink(san, sinkType)) sans.push(san);
+      }
+    }
+    let result = false;
+    if (value) sans = sans.filter(san => sanitizerCalledIn(san, value.text));
+    if (value || sans.length === 0) {
+      const masked = sans.length > 0 && value ? maskSanitizerCalls(value.text, callRefsOf(sans)) : undefined;
+      const kept: DFGDef[] = [];
+      for (const chain of graph.chainsByToDef.get(defId) ?? []) {
+        const pred = graph.defById.get(chain.from_def);
+        if (!pred || replaced(pred, def.line, def.column)) continue;
+        if (value && pred.kind === 'param' && pred.line >= def.line && pred.line <= value.endLine && paramOfCallbackIn(value.text, pred.variable)) continue;
+        const keepsOld = compound && pred.variable === def.variable;
+        if (!keepsOld && value && operandDropped) {
+          const dropped = operandDropped(value.text, pred.variable, def.line);
+          if (dropped === 'all' || dropped?.has(sinkType)) continue;
+        }
+        if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(blankStringLiterals(masked), pred.variable)) continue;
+        kept.push(pred);
+      }
+      if (def.line === sourceLine) {
+        result = sans.length === 0 || kept.some(p => p.kind === 'param');
+      } else {
+        result = kept.some(p => raw(p.id, sourceLine, sinkType, budget, onPath));
+      }
+    }
+    onPath.delete(defId);
+    if (budget.n >= 0) memo.set(key, result);
+    return result;
+  };
+  return (starts, useLine, sourceLine, sinkType) => {
+    const budget = { n: 256 };
+    return starts.some(id => {
+      const def = graph.defById.get(id);
+      if (def === undefined) return false;
+      // Gone at every read of it on the use line (a line with no column falls back to the line).
+      const cols = (graph.usesByLine.get(useLine) ?? []).filter(u => u.def_id === id).map(u => u.column);
+      const gone = cols.length > 0 ? cols.every(c => replaced(def, useLine, c)) : replaced(def, useLine);
+      return !gone && raw(id, sourceLine, sinkType, budget, new Set());
+    });
+  };
+}
+
+/**
+ * Whether `value` declares `name` as a parameter of a function written
+ * inside it, as in `.map((x) => Number(x))`: such a parameter belongs to the
+ * callback, not to the code around the assignment.
+ */
+function paramOfCallbackIn(value: string, name: string): boolean {
+  const masked = blankStringLiterals(value);
+  let at = masked.indexOf(name);
+  while (at >= 0) {
+    const before = masked.slice(0, at);
+    const after = masked.slice(at + name.length);
+    const wordStart = at === 0 || !/[\w$]/.test(masked[at - 1]);
+    const wordEnd = after.length === 0 || !/[\w$]/.test(after[0]);
+    if (wordStart && wordEnd) {
+      if (/^\s*=>/.test(after)) return true;
+      const open = before.lastIndexOf('(');
+      const close = after.indexOf(')');
+      if (open >= 0 && close >= 0 && !before.slice(open + 1).includes(')') && !after.slice(0, close).includes('(')) {
+        const head = before.slice(0, open);
+        if (/^\s*=>/.test(after.slice(close + 1)) || endsWithFunctionKeyword(head)) return true;
+      }
+    }
+    at = masked.indexOf(name, at + 1);
+  }
+  return false;
+}
+
+/**
+ * #1795: `sanitizersByLine` plus, on the first line of an assignment whose
+ * value runs over several lines, the sanitizers called on its later lines.
+ * Only a value that calls nothing else and reads none of its predecessor
+ * variables outside those calls gets them, as in
+ * `v = cond\n ? escapeHtml(a)\n : escapeHtml(b)`.
+ * Returns `byLine` itself when no value qualifies.
+ */
+export function withValueSpanSanitizers(
+  graph: CodeGraph,
+  lineText: (line: number) => string | undefined,
+  byLine: Map<number, TaintSanitizer[]>,
+): Map<number, TaintSanitizer[]> {
+  let out: Map<number, TaintSanitizer[]> | undefined;
+  for (const def of graph.ir.dfg?.defs ?? []) {
+    if (!byLine.has(def.line + 1)) continue;
+    const span = defValueSpan(def, lineText);
+    if (!span || span.open || span.endLine <= def.line) continue;
+    const sans: TaintSanitizer[] = [];
+    for (let l = def.line + 1; l <= span.endLine; l++) {
+      for (const san of byLine.get(l) ?? []) if (sanitizerCalledIn(san, span.text)) sans.push(san);
+    }
+    if (sans.length === 0) continue;
+    const preds = graph.chainsByToDef.get(def.id) ?? [];
+    if (preds.length === 0) continue;
+    const masked = blankStringLiterals(maskSanitizerCalls(span.text, callRefsOf(sans)));
+    // Any other call may return something new (`(await fetch(enc(a))).json()`).
+    if (hasCall(masked) || /\b(?:await|new|yield)\b/.test(masked)) continue;
+    if (preds.some(c => {
+      const v = graph.defById.get(c.from_def)?.variable ?? c.via;
+      return !/^[A-Za-z_$][\w$]*$/.test(v) || readsName(masked, v);
+    })) continue;
+    out ??= new Map(byLine);
+    out.set(def.line, [...(out.get(def.line) ?? []), ...sans]);
+  }
+  return out ?? byLine;
+}
+
+/** Whether `text` ends in `function` or `function name`, with spaces allowed. */
+function endsWithFunctionKeyword(text: string): boolean {
+  let i = text.length;
+  while (i > 0 && /\s/.test(text[i - 1])) i--;
+  while (i > 0 && /[\w$]/.test(text[i - 1])) i--;
+  const name = text.slice(i).trim();
+  if (name === 'function') return i === 0 || !/[\w$]/.test(text[i - 1]);
+  while (i > 0 && /\s/.test(text[i - 1])) i--;
+  return text.slice(0, i).endsWith('function') && (i === 8 || !/[\w$]/.test(text[i - 9]));
+}
+
+/** Whether `text` has a call: a `(` right after a name, `]` or `)`, spaces aside. */
+function hasCall(text: string): boolean {
+  for (let i = text.indexOf('('); i >= 0; i = text.indexOf('(', i + 1)) {
+    let j = i - 1;
+    while (j >= 0 && /\s/.test(text[j])) j--;
+    if (j >= 0 && /[\w$\])]/.test(text[j])) return true;
+  }
+  return false;
+}
+
+/** The call names of `sans` for `maskSanitizerCalls`. */
+function callRefsOf(sans: readonly TaintSanitizer[]): SanitizerCallRef[] {
+  const refs: SanitizerCallRef[] = [];
+  for (const san of sans) {
+    if (!san.method?.endsWith('()')) continue;
+    const name = san.method.slice(0, -2);
+    const dot = name.lastIndexOf('.');
+    refs.push(dot < 0 ? { methodName: name } : { receiver: name.slice(0, dot), methodName: name.slice(dot + 1) });
+  }
+  return refs;
+}
+
+/**
+ * #1792: for one file, whether definition `def` is gone at `line` (and
+ * `column`, when given): the control-flow graph shows that every path from it
+ * to that point passes another plain assignment of its variable. Blocks are placed by line and column, so
+ * the arms of a one-line `if (c) { … } else { … }` are told apart. These do
+ * not count as a replacement:
+ * - a compound assignment (`v += …`), which keeps the old value;
+ * - an assignment in a condition or loop header;
+ * - an assignment in a `try` block, which an exception may skip;
+ * - a `switch` with no `default` lets every case be skipped.
+ * A `default:` label alone on the line before a case's block counts. False
+ * whenever the graph does not place the lines, gives a reading line with no
+ * column more than one block, or does not connect them. The index is built once
+ * per file and each answer is cached.
+ */
+function defReplacedFinder(
+  graph: CodeGraph,
+  lineText: (line: number) => string | undefined,
+): (def: DFGDef, line: number, column?: number) => boolean {
+  interface Index {
+    byLine: Map<number, CFGBlock[]>;
+    succ: Map<number, number[]>;
+    throwing: Set<number>;
+    skippable: Set<number>;
+  }
+  let index: Index | undefined;
+  const indexOf = (): Index => {
+    if (index) return index;
+    const byLine = new Map<number, CFGBlock[]>();
+    const succ = new Map<number, number[]>();
+    const throwing = new Set<number>();
+    const skippable = new Set<number>();
+    for (const b of graph.ir.cfg?.blocks ?? []) {
+      for (let l = b.start_line; l <= b.end_line; l++) {
+        const arr = byLine.get(l);
+        if (arr) arr.push(b);
+        else byLine.set(l, [b]);
+      }
+    }
+    for (const e of graph.ir.cfg?.edges ?? []) {
+      const arr = succ.get(e.from);
+      if (arr) arr.push(e.to);
+      else succ.set(e.from, [e.to]);
+      if (e.type === 'exception') throwing.add(e.from);
+    }
+    const textAt = (b: CFGBlock): string => (lineText(b.start_line) ?? '').slice(b.start_column ?? 0).trimStart();
+    for (const b of graph.ir.cfg?.blocks ?? []) {
+      if (b.type !== 'conditional' || !/^switch\b/.test(textAt(b))) continue;
+      const cases = (succ.get(b.id) ?? []).map(id => graph.blockById.get(id)).filter((x): x is CFGBlock => !!x);
+      if (!cases.some(c => /^default\b/.test(textAt(c)) || /\bdefault\s*:/.test(lineText(c.start_line) ?? '') || /^\s*default\s*:\s*$/.test(lineText(c.start_line - 1) ?? ''))) skippable.add(b.id);
+    }
+    index = { byLine, succ, throwing, skippable };
+    return index;
+  };
+  /** The block that holds the code at `line`, `column`: the latest one to start at or before it. */
+  const blockAt = (line: number, column: number): CFGBlock | undefined => {
+    let best: CFGBlock | undefined;
+    for (const b of indexOf().byLine.get(line) ?? []) {
+      const start = b.start_line < line ? -1 : (b.start_column ?? 0);
+      if (start > column) continue;
+      const bestStart = !best ? -2 : best.start_line < line ? -1 : (best.start_column ?? 0);
+      if (start > bestStart || (start === bestStart && b.start_line > best!.start_line)) best = b;
+    }
+    return best;
+  };
+  const killsByVar = new Map<string, Map<number, number[]>>();
+  /** Per block, the columns (on its start line, or -1 for later lines) of plain assignments of `variable`. */
+  const killsOf = (variable: string): Map<number, number[]> => {
+    let kills = killsByVar.get(variable);
+    if (kills) return kills;
+    kills = new Map();
+    const { throwing } = indexOf();
+    for (const d of graph.defsByVar.get(variable) ?? []) {
+      if (d.column === undefined || isCompoundDef(d, lineText(d.line))) continue;
+      const b = blockAt(d.line, d.column);
+      if (!b || b.type === 'conditional' || b.type === 'loop' || throwing.has(b.id)) continue;
+      const at = d.line === b.start_line ? d.column : d.line * 1e6 + d.column;
+      const arr = kills.get(b.id);
+      if (arr) arr.push(at);
+      else kills.set(b.id, [at]);
+    }
+    killsByVar.set(variable, kills);
+    return kills;
+  };
+  const cache = new Map<string, boolean>();
+  return (def, line, column) => {
+    const key = `${def.id}|${line}|${column ?? ''}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    let result = false;
+    const { byLine, succ, skippable } = indexOf();
+    const from = def.column === undefined ? undefined : blockAt(def.line, def.column);
+    const toBlocks = byLine.get(line) ?? [];
+    const to = column !== undefined ? blockAt(line, column) : toBlocks.length === 1 ? toBlocks[0] : undefined;
+    // The reading position in the encoding of `kills`, or past every kill on the line.
+    const readAt = (b: CFGBlock): number => column === undefined
+      ? (line === b.start_line ? Number.MAX_SAFE_INTEGER : line * 1e6)
+      : (line === b.start_line ? column : line * 1e6 + column);
+    if (from && to && from !== to) {
+      const kills = killsOf(def.variable);
+      const own = def.line === from.start_line ? def.column! : def.line * 1e6 + def.column!;
+      const killed = (b: CFGBlock): boolean => (kills.get(b.id) ?? []).length > 0;
+      const reaches = (withKills: boolean): boolean => {
+        if (withKills && (kills.get(from.id) ?? []).some(at => at > own)) return false;
+        const seen = new Set<number>([from.id]);
+        const stack = [...(succ.get(from.id) ?? [])];
+        while (stack.length > 0) {
+          const id = stack.pop()!;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          const b = graph.blockById.get(id);
+          if (!b) continue;
+          if (b === to) {
+            if (!withKills || !(kills.get(b.id) ?? []).some(k => k < readAt(b))) return true;
+            continue;
+          }
+          if (withKills && skippable.has(b.id)) return true;
+          if (withKills && killed(b)) continue;
+          stack.push(...(succ.get(id) ?? []));
+        }
+        return false;
+      };
+      result = reaches(false) && !reaches(true);
+    }
+    cache.set(key, result);
+    return result;
+  };
 }
 
 /**
@@ -1550,8 +1877,6 @@ function isCleanedSeed(
  * `x += escape(y)` cleans what is added, not what `x` held, and in
  * `x = raw + escape(y); x += "…"` the raw operand stays raw. On a line with a
  * covering sanitizer only the values used outside its call are followed.
- * With `anyAssignment` (#1792) the chain need not have a compound assignment:
- * any chain that carries the raw value past the sanitizers counts.
  */
 export function rawValueReachesThroughCompound(
   startDefId: number,
@@ -1561,10 +1886,9 @@ export function rawValueReachesThroughCompound(
   defById: ReadonlyMap<number, DFGDef>,
   lineText: (line: number) => string | undefined,
   sanitizersByLine: ReadonlyMap<number, TaintSanitizer[]>,
-  anyAssignment = false,
 ): boolean {
   const seen = new Set<string>();
-  const stack: Array<{ id: number; compound: boolean }> = [{ id: startDefId, compound: anyAssignment }];
+  const stack: Array<{ id: number; compound: boolean }> = [{ id: startDefId, compound: false }];
   while (stack.length > 0 && seen.size < 256) {
     const { id, compound: before } = stack.pop()!;
     const key = `${id}|${before}`;

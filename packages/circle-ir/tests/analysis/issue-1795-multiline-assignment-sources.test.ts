@@ -7,7 +7,9 @@
  * The scan now reads the whole value over its lines. The source stays on the
  * assignment's line, as for the one-line form. A value that holds a function
  * is not read past its line, and a value converted or sanitized as a whole
- * stays clean.
+ * stays clean. Sanitizers called on the value's later lines count on its
+ * first line, as they do when the value fits on one line, when no input is
+ * read outside them.
  *
  * Also: the whole-value reader gave up after 16 lines of comments and took
  * the value as complete; it now leaves such a value unjudged.
@@ -43,6 +45,8 @@ describe('#1795: a request value on a later line of an assignment is a source', 
     ['a property target, operator starting the line', "  const o = {};\n  o.v = '<p>'\n    + req.query.b;\n  res.send(o.v);"],
     ['a property target, a ternary', "  const o = {};\n  const flag = 1;\n  o.v = flag\n    ? req.query.b\n    : '';\n  res.send(o.v);"],
     ['two statements on the first line', "  let v; v = '<p>' +\n    req.query.b;\n  res.send(v);"],
+    ['a ternary with one raw arm on a later line', "  let v;\n  const flag = 1;\n  v = flag\n    ? validator.escape(req.query.a)\n    : req.query.b;\n  res.send(v);"],
+    ['a sanitized arm beside a raw read on the first line', "  let v;\n  v = req.query.c +\n    validator.escape(req.query.a);\n  res.send(v);"],
     ['a comment line inside the value', "  let v;\n  v = '<p>' +\n    // the name\n    req.query.b;\n  res.send(v);"],
   ];
   for (const [label, body] of REPORT) {
@@ -83,6 +87,8 @@ describe('#1795: what stays clean', () => {
     ['a call with a callback over two lines', "  let v;\n  v = [1, 2].map(\n    (x) => req.query.b + x);\n  res.send(String(v.length));"],
     ['an object passed to a call over several lines', "  let r;\n  r = JSON.stringify(\n    { headers: { token: req.query.b } },\n  ).length;\n  res.send(String(r));"],
     ['a value replaced before the sink', "  let v;\n  v = '<p>' +\n    req.query.b;\n  v = 'fixed';\n  res.send(v);"],
+    ['a ternary whose arms are both sanitized on later lines', "  let v;\n  const flag = 1;\n  v = flag\n    ? validator.escape(req.query.a)\n    : validator.escape(req.query.b);\n  res.send(v);"],
+    ['a declaration whose arms are both sanitized on later lines', "  const flag = 1;\n  const v = flag\n    ? validator.escape(req.query.a)\n    : validator.escape(req.query.b);\n  res.send(v);"],
   ];
   for (const [label, body, sinkType] of CLEAN) {
     it(`keeps ${label} clean`, async () => {

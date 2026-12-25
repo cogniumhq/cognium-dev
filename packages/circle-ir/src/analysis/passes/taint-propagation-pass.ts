@@ -18,12 +18,12 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, jsOperandDroppedFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers } from '../taint-propagation.js';
+import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
-import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from '../dfg-walk.js';
+import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
@@ -182,76 +182,6 @@ function hasUncoveredChain(
   // A value that is not from this flow counts only when the walk found
   // neither the source nor its sanitizer.
   return offFlow && !sawSource && !sawCovered;
-}
-
-/**
- * #1792: true when the control-flow graph shows that every path from def
- * `defId` to `useLine` passes another plain assignment of its variable, so
- * the def's value is gone at the use (the data-flow graph keeps it after an
- * if / else that assigns in both arms). A compound assignment (`v += …`)
- * keeps the old value, and an assignment on a line that also holds a
- * condition (`if (c) { v = Number(v); }`) may be skipped, so neither counts.
- * False whenever the graph does not place both lines or does not connect
- * them.
- */
-function defReplacedOnEveryPath(
-  graph: PassContext['graph'],
-  defId: number,
-  useLine: number,
-  codeLines: string[] | undefined,
-): boolean {
-  const def = graph.defById.get(defId);
-  const cfg = graph.ir.cfg;
-  if (!def || !cfg || cfg.blocks.length === 0) return false;
-  const blockOf = (line: number): CFGBlock | undefined => {
-    let best: CFGBlock | undefined;
-    for (const b of cfg.blocks) {
-      if (b.start_line <= line && line <= b.end_line &&
-          (!best || b.end_line - b.start_line < best.end_line - best.start_line)) best = b;
-    }
-    return best;
-  };
-  const from = blockOf(def.line);
-  const to = blockOf(useLine);
-  if (!from || !to || from === to) return false;
-  const conditionLines = new Set<number>();
-  for (const b of cfg.blocks) {
-    if (b.type === 'conditional' || b.type === 'loop') {
-      for (let l = b.start_line; l <= b.end_line; l++) conditionLines.add(l);
-    }
-  }
-  const kills = (graph.defsByVar.get(def.variable) ?? [])
-    .filter(d => d.id !== def.id && d.line !== def.line && !conditionLines.has(d.line)
-      && !isCompoundDef(d, codeLines?.[d.line - 1]))
-    .map(d => d.line);
-  const succ = new Map<number, number[]>();
-  for (const e of cfg.edges) {
-    const arr = succ.get(e.from);
-    if (arr) arr.push(e.to);
-    else succ.set(e.from, [e.to]);
-  }
-  const killedIn = (b: CFGBlock, lo: number, hi: number): boolean => kills.some(l => l >= lo && l <= hi && l >= b.start_line && l <= b.end_line);
-  /** Whether `to` is reached from `from`, with or without the kills. */
-  const reaches = (withKills: boolean): boolean => {
-    if (withKills && killedIn(from, def.line + 1, from.end_line)) return false;
-    const seen = new Set<number>([from.id]);
-    const stack = [...(succ.get(from.id) ?? [])];
-    while (stack.length > 0) {
-      const id = stack.pop()!;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const b = graph.blockById.get(id);
-      if (!b) continue;
-      if (b === to) {
-        if (!withKills || !killedIn(b, b.start_line, useLine - 1)) return true;
-        continue;
-      }
-      if (withKills && killedIn(b, b.start_line, b.end_line)) continue;
-      stack.push(...(succ.get(id) ?? []));
-    }
-    return false;
-  };
-  return reaches(false) && !reaches(true);
 }
 
 /**
@@ -1430,6 +1360,14 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         sanitizersByLine.set(san.line, arr);
       }
       const codeLines = typeof ctx.code === 'string' ? ctx.code.split('\n') : undefined;
+      // #1792: one answer to "does the raw value reach this use" per file.
+      const jsRawReach = jsCodeLines
+        ? jsRawReachFinder(graph, line => jsCodeLines[line - 1], sanitizersByLine, jsOperandDropped)
+        : undefined;
+      // #1795: the sanitizers of a value over several lines count on its first line.
+      let walkSans: typeof sanitizersByLine | undefined;
+      const walkSanitizers = (): typeof sanitizersByLine =>
+        (walkSans ??= jsCodeLines ? withValueSpanSanitizers(graph, line => jsCodeLines[line - 1], sanitizersByLine) : sanitizersByLine);
       // True unless every def at `line` among `visited` is provably off this
       // flow: not a variable on its path, and a complete backward walk from it
       // never reaches `sourceLine`.
@@ -1550,14 +1488,12 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
               if (u.variable === sinkVar && u.def_id !== null && u.def_id !== undefined) starts.push(u.def_id);
             }
             everyChainCovered = starts.length > 0 && starts.every(id =>
-              !hasUncoveredChain(id, f.sink_type, f.source_line, graph, sanitizersByLine, codeLines));
+              !hasUncoveredChain(id, f.sink_type, f.source_line, graph, walkSanitizers(), codeLines));
           }
           return everyChainCovered;
         };
-        // #1792: a JS/TS numeric conversion is credited only when no chain from
-        // a def that reaches the sink carries the raw value past it. A def the
-        // control-flow graph shows replaced on every path (`v = Number(v)` in
-        // both arms of an if / else) does not reach.
+        // #1792: a JS/TS numeric conversion is credited unless a chain from a
+        // def that reaches the sink is found to carry the raw value past it.
         let rawPastConversion: boolean | undefined;
         const rawReachesPastConversion = (): boolean => {
           if (rawPastConversion === undefined) {
@@ -1565,11 +1501,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             for (const u of usesAtSink) {
               if (u.variable === sinkVar && u.def_id !== null && u.def_id !== undefined) starts.push(u.def_id);
             }
-            const live = starts.filter(id => !defReplacedOnEveryPath(graph, id, f.sink_line, codeLines));
-            rawPastConversion = (live.length > 0 ? live : starts).some(id => rawValueReachesThroughCompound(
-              id, f.source_line, f.sink_type, graph.chainsByToDef, graph.defById,
-              line => codeLines?.[line - 1], sanitizersByLine, true,
-            ));
+            rawPastConversion = jsRawReach !== undefined && jsRawReach(starts, f.sink_line, f.source_line, f.sink_type);
           }
           return rawPastConversion;
         };
@@ -1601,7 +1533,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             // Mirrors the identical bound applied in
             // `taint-propagation.ts::checkSanitized` site #2 (#249).
             if (line < f.source_line) continue;
-            const sansAtLine = sanitizersByLine.get(line);
+            const sansAtLine = walkSanitizers().get(line);
             if (!sansAtLine || sansAtLine.length === 0) continue;
             // cognium-dev#348: the walk visits every contributor of the sink
             // value. In `clean = a.replaceAll(..); msg = clean + b; log(msg)`
@@ -1614,7 +1546,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
               // (`mixed = shown + b`, then `copy = mixed`) must not let an
               // encoder on one operand drop unrestricted taint from another.
               if (isHtmlContextEncoderSanitizer(san) && !htmlEncoderCoversEveryChain()) continue;
-              if ((ctx.language === 'javascript' || ctx.language === 'typescript') && isJsNumericConversion(san) && rawReachesPastConversion()) continue;
+              if (isJsNumericConversion(san) && rawReachesPastConversion()) continue;
               return false;
             }
           }
