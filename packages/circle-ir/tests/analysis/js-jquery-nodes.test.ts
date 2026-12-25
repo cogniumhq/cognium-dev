@@ -29,6 +29,7 @@ describe('jQuery', () => {
     ['a selector and where to look', `$('#item-' + q, this).show();`],
     ['a name that is compared', `var $l = $('<li></li>').text(q);\nif ($l !== old && $l == last) { $('#a').append($l); }`],
     ['a function that builds it in steps', `function cell(t) {\n  var c = $('<b></b>');\n  c.text(t);\n  return c;\n}\nfunction row(t) {\n  var r = $('<li></li>');\n  r.append(cell(t));\n  r.attr('title', t);\n  return r;\n}\n$('#a').append(row(q));`],
+    ['a function that also places it', `function row(t) {\n  var r = $('<li></li>').text(t);\n  r.appendTo('#list');\n  return r;\n}\n$('#a').append(row(q));`],
     ['a function that builds it with the DOM', `function row(t) {\n  var d = document.createElement('li');\n  d.textContent = t;\n  d.onclick = function () { go(t); };\n  return d;\n}\n$('#a').append(row(q));`],
   ])('leaves out %s', async (_name, code) => {
     expect(await xss(code)).toEqual([]);
@@ -59,7 +60,7 @@ describe('jQuery', () => {
     ...['||=', '??=', '&&=', '+='].map((op): [string, string, number] => [`a name that gets the text with ${op}`, `var l = $('<li></li>');\nl ${op} q;\n$('#a').append(l);`, 4]),
     ...[
       `r.html(t);`, `r.append('<b>' + t + '</b>');`, `r[0].innerHTML = t;`, `r.attr('href', t);`, `r.attr({ href: t });`,
-      `$('<b>' + t + '</b>').appendTo(r);`, `fill(r, t);`, `fill(r.get(0), t);`, `Object.assign(r[0], { innerHTML: t });`, `var s = r; fill(s, t);`, `r.load(t);`, `r.each(fill(t));`, `r['html'](t);`, `r.on('click', () => { r.html(t); });`,
+      `$('<b>' + t + '</b>').appendTo(r);`, `r.appendTo('<div>' + t + '</div>');`, `fill(r, t);`, `fill(r.get(0), t);`, `Object.assign(r[0], { innerHTML: t });`, `var s = r; fill(s, t);`, `r.load(t);`, `r.each(fill(t));`, `r['html'](t);`, `var d = r[0], k = 'innerHTML'; d[k] = t;`, `r[0][k] = t;`, `r.on('click', () => { r.html(t); });`,
     ].map((step): [string, string, number] => [`a function that does ${step}`, `function row(t) { var r = $('<li></li>'); ${step} return r; }\n$('#a').append(row(q));`, 3]),
     ['a function that adds what another builds', `function cell(t) { var c = $('<b></b>'); c.html(t); return c; }\nfunction row(t) { var r = $('<li></li>'); r.append(cell(t)); return r; }\n$('#a').append(row(q));`, 4],
     ['a parameter with the name of a function', `function row(t) { return $('<li></li>').text(t); }\nfunction g(row) { $('#a').append(row(q)); }`, 3],

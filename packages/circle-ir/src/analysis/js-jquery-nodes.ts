@@ -180,17 +180,24 @@ export function jqueryTakesNodes(source: string): (method: string, line: number)
     for (const m of body.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*=(?![=>])/g)) {
       if (holds(expressionAt(body, m.index + m[0].length))) own.add(m[1]);
     }
+    // `d[key] = t` may set `innerHTML`.
+    for (const m of body.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)(?:\[\d+\])?\[(?!\d+\])[^\]\n]{1,80}\]\s*(?:[-+|&?]{1,2})?=(?![=>])/g)) {
+      if (own.has(m[1])) return false;
+    }
     for (const m of body.matchAll(/(?:(\.)\s*)?(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
       const [, dot, method] = m;
       if (/^(?:if|for|while|switch|catch|function|return|typeof)$/.test(method)) continue;
       const args = argumentsAt(at + m.index + m[0].length - 1);
       if (!dot && (method === '$' || method === 'jQuery')) {
         if (args.length > 0 && args[0].text !== 'this' && !isWrappable(args)) return false;
+      } else if (dot && /^(?:appendTo|prependTo|insertBefore|insertAfter|replaceAll)$/.test(method)) {
+        // The argument is where it goes: `$()` reads it, so a text is markup.
+        if (!isWrappable(args)) return false;
       } else if (dot && (method === 'attr' || method === 'prop' || method === 'setAttribute')) {
         if (args.length !== 1 ? !isSafeCall('attr', args) : !plain(args[0])) return false;
       } else if (dot && (MARKUP_METHODS.has(method) || /^(?:wrap\w*|insertAdjacentHTML|parseHTML|write|writeln)$/.test(method))) {
         if (!args.every(plain)) return false;
-      } else if (!dot || !/^(?:(?:append|prepend|insert|replace)\w+|push|createElement\w*|createTextNode)$/.test(method)) {
+      } else if (!dot || !/^(?:push|createElement\w*|createTextNode|(?:append|remove|replace)Child|insertBefore)$/.test(method)) {
         // Another function may fill the element it is given, and so may a method not known here.
         const known = dot !== undefined && (RETURNS_ELEMENT.has(method) || SETTERS.has(method));
         if (known ? !isSafeHandler(method, args) : args.some((a) => holds(a.text)) || holds(/(?<![\w$])[\w$]*$/.exec(body.slice(Math.max(0, m.index - 80), m.index))?.[0] ?? '')) return false;
