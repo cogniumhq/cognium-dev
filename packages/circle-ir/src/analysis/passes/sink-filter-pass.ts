@@ -4805,6 +4805,22 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       });
     }
 
+    // Stage 15j3 — JS/TS: `router.push({ name: 'Chat', params })` goes to a route
+    // the application itself declares under that name; its params and query fill
+    // that route's own address. A `path` (or Next's `pathname`), a string and an
+    // object with a spread stay.
+    if (['javascript', 'typescript', 'tsx', 'vue'].includes(language) && filtered.some(sink => sink.type === 'open_redirect')) {
+      const lines = ctx.code.split('\n');
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'open_redirect' || (sink.method !== 'push' && sink.method !== 'replace')) return true;
+        const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        const target = jsOptionsObject(lines, (call?.arguments.find(a => a.position === 0)?.expression ?? '').trim(), sink.line);
+        return !target || jsObjectProperty(target.text, 'name') === undefined
+          || jsObjectProperty(target.text, 'path') !== undefined || jsObjectProperty(target.text, 'pathname') !== undefined;
+      });
+    }
+
     // Stage 15i — JS/TS ssrf: fixed-host URL template. (cognium-ai#279 R-6)
     // Drop an ssrf sink whose line builds the URL from a template literal with a
     // literal host (only the path is interpolated).
