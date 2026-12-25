@@ -42,6 +42,7 @@ describe('Django render shortcut', () => {
     ['a later import under that name', 'from django.shortcuts import render\nfrom app.html import page as render\n', 'render'],
     ['a function in the file', 'from django.shortcuts import render\ndef render(html):\n    return html\n', 'render'],
     ['an assignment', 'from django.shortcuts import render\nrender = page.render\n', 'render'],
+    ['a chained assignment', 'from django.shortcuts import render\nx = render = lambda html: html\n', 'render'],
     ['an import in a docstring', '"""\nfrom django.shortcuts import render\n"""\n', 'render'],
     ['an import in a comment', '# from django.shortcuts import render\n', 'render'],
   ])('keeps the finding with %s', async (_name, head, call) => {
