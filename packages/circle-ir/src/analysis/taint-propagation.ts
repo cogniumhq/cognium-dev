@@ -44,6 +44,12 @@ export interface SanitizerCheckCtx {
   maxHops?: number;
   /** Whether raw input that a compound assignment kept still reaches the use. */
   keepsRaw?: () => boolean;
+  /**
+   * #1792: whether some chain from the use back to the source carries the raw
+   * value past every sanitizer on it. When set, a JS/TS numeric conversion on
+   * the walk is not credited if this holds.
+   */
+  rawPathExists?: () => boolean;
 }
 
 /**
@@ -401,6 +407,12 @@ export function propagateTaint(
                       keepsRaw: () => rawValueReachesThroughCompound(
                         use.def_id as number, taintInfo.sourceLine, sink.type, graph.chainsByToDef, defById, lineText, sanitizersByLine,
                       ),
+                      // #1792: `n = Number(a); s = a + n` keeps `a` raw.
+                      ...(jsLike ? {
+                        rawPathExists: () => rawValueReachesThroughCompound(
+                          use.def_id as number, taintInfo.sourceLine, sink.type, graph.chainsByToDef, defById, lineText, sanitizersByLine, true,
+                        ),
+                      } : {}),
                     }
                   );
                   // #1372: a JSON call earlier on this value's path, before a
@@ -947,6 +959,46 @@ function identifierOutsideHtmlEncoderCalls(
 }
 
 /**
+ * #1792: a JS/TS numeric conversion (`Number(a)`, `parseInt(a, 10)`,
+ * `parseFloat(a)`, `BigInt(a)`, `Number.parseInt(a)`). It cleans the value it
+ * returns, not the variable it reads, so it counts only for the values made
+ * from its result.
+ */
+export function isJsNumericConversion(san: TaintSanitizer): boolean {
+  if (san.type !== 'method_call' || !san.method?.endsWith('()')) return false;
+  const name = san.method.slice(0, -2);
+  return JS_NUMERIC_CONVERSIONS.has(name.startsWith('Number.') ? name.slice(7) : name);
+}
+
+const JS_NUMERIC_CONVERSIONS: ReadonlySet<string> = new Set(['Number', 'parseInt', 'parseFloat', 'BigInt']);
+
+/**
+ * #1792: true when every sanitizer on `def`'s line is a JS/TS numeric
+ * conversion and `variable` enters the value `def` is given outside those
+ * calls: `s = a + Number(a)`, or `s = a` beside `n = Number(a)` on one line.
+ * False when the value cannot be read, as before.
+ */
+function rawBesideNumericConversion(
+  variable: string,
+  def: DFGDef,
+  sans: TaintSanitizer[] | undefined,
+  lineText: (line: number) => string | undefined,
+): boolean {
+  if (!sans || sans.length === 0 || !sans.every(isJsNumericConversion)) return false;
+  if (!/^[A-Za-z_$][\w$]*$/.test(variable)) return false;
+  const span = defValueSpan(def, lineText);
+  if (!span || span.open) return false;
+  const refs: SanitizerCallRef[] = sans.map(san => {
+    const name = san.method.slice(0, -2);
+    const dot = name.lastIndexOf('.');
+    return dot < 0 ? { methodName: name } : { receiver: name.slice(0, dot), methodName: name.slice(dot + 1) };
+  });
+  const masked = maskSanitizerCalls(span.text, refs);
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${variable.replace(/\$/g, '\\$')}(?:[^A-Za-z0-9_$]|$)`);
+  return re.test(blankStringLiterals(masked));
+}
+
+/**
  * True when `next` is a bare-parameter seed and `existing` already credits the
  * same definition to a real source: the real source keeps the definition.
  */
@@ -1185,7 +1237,7 @@ function propagateThroughChains(
         viaName,
         span?.text ?? targetDef.expression ?? lineText?.(targetDef.line),
         sansAtTarget,
-      );
+      ) || (jsLike && lineText !== undefined && rawBesideNumericConversion(viaName, targetDef, sansAtTarget, lineText));
       // `x += escape(y)` cleans what is added, not what `x` held before.
       const keepsOld = viaName === targetDef.variable && isCompoundAssignmentTo(viaName, lineText?.(targetDef.line));
       const effectivelySanitized = sanitizeCheck.sanitized && !rawOperand && !keepsOld;
@@ -1498,6 +1550,8 @@ function isCleanedSeed(
  * `x += escape(y)` cleans what is added, not what `x` held, and in
  * `x = raw + escape(y); x += "…"` the raw operand stays raw. On a line with a
  * covering sanitizer only the values used outside its call are followed.
+ * With `anyAssignment` (#1792) the chain need not have a compound assignment:
+ * any chain that carries the raw value past the sanitizers counts.
  */
 export function rawValueReachesThroughCompound(
   startDefId: number,
@@ -1507,9 +1561,10 @@ export function rawValueReachesThroughCompound(
   defById: ReadonlyMap<number, DFGDef>,
   lineText: (line: number) => string | undefined,
   sanitizersByLine: ReadonlyMap<number, TaintSanitizer[]>,
+  anyAssignment = false,
 ): boolean {
   const seen = new Set<string>();
-  const stack: Array<{ id: number; compound: boolean }> = [{ id: startDefId, compound: false }];
+  const stack: Array<{ id: number; compound: boolean }> = [{ id: startDefId, compound: anyAssignment }];
   while (stack.length > 0 && seen.size < 256) {
     const { id, compound: before } = stack.pop()!;
     const key = `${id}|${before}`;
@@ -1866,6 +1921,7 @@ function checkSanitized(
       if (ctx.keepsRaw?.()) break;
       for (const san of sansAtLine) {
         if (HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(sinkType) && isHtmlContextEncoder(san)) continue;
+        if (ctx.rawPathExists && isJsNumericConversion(san) && ctx.rawPathExists()) continue;
         if (isKnownSinkType) {
           // H8 (#254 3.171.0): Set-backed lookup — O(1) after first call.
           if (sanitizerCoversSink(san, sinkType)) {
