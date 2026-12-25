@@ -100,7 +100,11 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
       for (const m of full.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*\(/g)) names.add(m[1]);
       // `profile = …` in a function hides the view `profile` of the file there.
       if (block.kind === 'def' && !blocks.some((b) => b.parent === block)) {
-        for (const m of text.matchAll(/^[ \t]+(\w+)[ \t]*=(?!=)/gm)) if (!/^[ \t]*global\b/m.test(text)) names.delete(m[1]);
+        // Whole statements only: `owner=owner(request)` on a row of its own can be an argument.
+        const own = statements.filter((s) => s.row > block.row && s.row <= block.to);
+        if (!own.some((s) => /^global\b/.test(s.text))) {
+          for (const s of own) names.delete(/^(\w+)\s*=(?!=)/.exec(s.text)?.[1] ?? '');
+        }
       }
       // Decorators anywhere in it, and what a class is built from.
       const signs = statements.some((s) => s.row >= block.from && s.row <= block.to && /^(?:@|class\b)/.test(s.text)

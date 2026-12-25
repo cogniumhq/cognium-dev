@@ -97,6 +97,7 @@ describe('CsrfProtectionDisabledPass', () => {
       ['the request among other values', '@csrf_exempt\ndef v(request):\n    r, n = request, 1\n    pay(r.user, n)'],
       ['the user on the next row', '@csrf_exempt\ndef v(request):\n    pay(request\n        .user)'],
       ['the cookie header by get', '@csrf_exempt\ndef v(request):\n    go(request.META.get("HTTP_COOKIE"))'],
+      ['a helper called in an argument of the same name', '@csrf_exempt\ndef v(request):\n    go(\n        owner=owner(request),\n    )\n\ndef owner(r):\n    return r.user'],
       ['a class, which is not read', '@csrf_exempt\nclass V(View):\n    pass'],
     ])('is critical for a view that uses the session: %s', (_name, code) => {
       const [finding] = run(code, 'python').findings;
