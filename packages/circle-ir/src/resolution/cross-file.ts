@@ -713,7 +713,7 @@ export class CrossFileResolver {
     } else if (lang === 'python') {
       resolved = this.resolvePythonImportedCall(call, fromFile);
       if (!resolved && this.isPythonImportedName(call, fromFile)) {
-        resolved = this.resolveByMethodName(call, fromFile, true);
+        resolved = this.resolveByMethodName(call, fromFile, 'function');
         if (!resolved) {
           this.unresolvedCalls.add(cacheKey);
           return undefined;
@@ -849,8 +849,24 @@ export class CrossFileResolver {
       return byName;
     }
 
+    // Python: the same. `upload.read(n)` is a method of that object, not the
+    // function `read` in the project's `setup.py`. Without an import (`import *`, a
+    // parameter) `files.load(name)` can still mean a module of that very name.
+    if (lang === 'python' && !this.isPythonModuleReceiver(fromFile, receiver)) {
+      return this.resolveByMethodName(call, fromFile, 'method')
+        ?? this.resolveByMethodName(call, fromFile, 'function', receiver.split('.').pop());
+    }
+
     // Fallback: search by method name
     return this.resolveByMethodName(call, fromFile);
+  }
+
+  /** Can `receiver` stand for a module: is it, or does it start with, a name the file imports? */
+  private isPythonModuleReceiver(file: string, receiver: string): boolean {
+    if (!/^\w+(?:\.\w+)*$/.test(receiver)) return false;
+    const names = (this.fileIRs.get(file)?.imports ?? []).map(i => i.alias ?? i.imported_name.split('.').pop());
+    const parts = receiver.split('.');
+    return names.includes(parts[0]) || names.includes(parts[parts.length - 1]);
   }
 
   /**
@@ -1641,10 +1657,11 @@ export class CrossFileResolver {
   }
 
   /**
-   * Resolve by searching all known methods; with `functionsOnly`, only among
-   * the functions a module declares outside a class.
+   * Resolve by searching all known methods; with `only`, among the functions a
+   * module declares outside a class, or among the methods of classes; with
+   * `module`, only in the Python module of that name.
    */
-  private resolveByMethodName(call: CallInfo, fromFile: string, functionsOnly = false): ResolvedCall | undefined {
+  private resolveByMethodName(call: CallInfo, fromFile: string, only?: 'function' | 'method', module?: string): ResolvedCall | undefined {
     // Get all possible FQNs for the method name
     const possibleFqns = this.symbolTable.getPossibleFqns(call.method_name);
 
@@ -1654,7 +1671,8 @@ export class CrossFileResolver {
 
     for (const fqn of possibleFqns) {
       const symbol = this.symbolTable.getSymbol(fqn);
-      if (functionsOnly && !symbol?.parentType?.endsWith('<module>')) continue;
+      if (only && only !== (symbol?.parentType?.endsWith('<module>') ? 'function' : 'method')) continue;
+      if (module !== undefined && symbol?.file.replace(/(?:\/__init__)?\.pyi?$/, '').split('/').pop() !== module) continue;
       if (symbol && symbol.kind === 'method' && this.languageFamily(symbol.file) === family) {
         return {
           call,
