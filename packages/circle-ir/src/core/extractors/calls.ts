@@ -6,6 +6,7 @@ import type { Node, Tree } from 'web-tree-sitter';
 import type { CallInfo, ArgumentInfo, CallResolution } from '../../types/index.js';
 import { findNodes, findAncestor, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
 import { jsxElementRendersAnchor } from './jsx-link-components.js';
+import { collectCFunctions, cEnclosingFunction, cInFileScopeStatement } from './c-functions.js';
 
 // Context for tracking types in the current file
 interface ResolutionContext {
@@ -4213,20 +4214,23 @@ function extractGoTypeLastSegment(typeNode: Node): string | null {
   return null;
 }
 
-/** C call extraction (#1728). */
+/**
+ * C call extraction (#1728): direct calls by name. Calls through a pointer,
+ * field, subscript or call result are left out, and so is the call shape of
+ * a pre-ISO definition header (`main() { ... }`, see c-functions.ts).
+ */
 function extractCCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
   const calls: CallInfo[] = [];
+  const nameByBodyId = new Map<number, string>();
   const functionNames = new Set<string>();
-  for (const func of getNodesFromCache(tree.rootNode, 'function_definition', cache)) {
-    const declarator = func.childForFieldName('declarator');
-    if (!declarator) continue;
-    const name = cCallFunctionNameFromDeclarator(declarator);
-    if (name) functionNames.add(name);
+  for (const fn of collectCFunctions(tree.rootNode, cache)) {
+    nameByBodyId.set(fn.body.id, fn.name);
+    functionNames.add(fn.name);
   }
 
   for (const callNode of getNodesFromCache(tree.rootNode, 'call_expression', cache)) {
     const funcNode = callNode.childForFieldName('function');
-    if (!funcNode) continue;
+    if (funcNode?.type !== 'identifier' || cInFileScopeStatement(callNode)) continue;
 
     const methodName = getNodeText(funcNode);
     const argsNode = callNode.childForFieldName('arguments');
@@ -4234,7 +4238,7 @@ function extractCCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
     if (argsNode) {
       for (let i = 0; i < argsNode.namedChildCount; i++) {
         const arg = argsNode.namedChild(i);
-        if (!arg) continue;
+        if (!arg || arg.type === 'comment') continue;
         const expression = getNodeText(arg);
         args.push({
           position: args.length,
@@ -4244,7 +4248,7 @@ function extractCCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
       }
     }
 
-    const localFn = funcNode.type === 'identifier' && functionNames.has(methodName);
+    const localFn = functionNames.has(methodName);
     calls.push({
       method_name: methodName,
       receiver: null,
@@ -4253,7 +4257,7 @@ function extractCCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
         line: callNode.startPosition.row + 1,
         column: callNode.startPosition.column,
       },
-      in_method: findCEnclosingFunction(callNode),
+      in_method: cEnclosingFunction(callNode, nameByBodyId),
       resolved: localFn,
       resolution: localFn
         ? { status: 'resolved', target: methodName }
@@ -4262,30 +4266,4 @@ function extractCCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
   }
 
   return calls;
-}
-
-function cCallFunctionNameFromDeclarator(declarator: Node): string | null {
-  if (declarator.type === 'identifier') {
-    return getNodeText(declarator);
-  }
-  const inner = declarator.childForFieldName('declarator');
-  if (inner) {
-    return cCallFunctionNameFromDeclarator(inner);
-  }
-  return null;
-}
-
-function findCEnclosingFunction(node: Node): string | null {
-  let current: Node | null = node.parent;
-  while (current) {
-    if (current.type === 'function_definition') {
-      const declarator = current.childForFieldName('declarator');
-      if (declarator) {
-        return cCallFunctionNameFromDeclarator(declarator);
-      }
-      return null;
-    }
-    current = current.parent;
-  }
-  return null;
 }

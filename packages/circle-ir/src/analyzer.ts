@@ -54,7 +54,7 @@
  *  – FeatureEnvyPass      — fires on legitimate delegation patterns (see pass file)
  */
 
-import type { CircleIR, TypeInfo, AnalysisResponse, Vulnerability, Enriched, ProjectAnalysis, ProjectMeta, ProjectProfile, ProjectProfileSummary, ProjectShape, ProjectEnv, SastFinding, TaintFlowInfo, TaintPath, TaintSink, TaintSource } from './types/index.js';
+import type { CircleIR, TypeInfo, AnalysisResponse, Vulnerability, Enriched, ProjectAnalysis, ProjectMeta, ProjectProfile, ProjectProfileSummary, ProjectShape, ProjectEnv, SastFinding, TaintFlowInfo, TaintPath, Taint, TaintSink, TaintSource } from './types/index.js';
 import type { TaintConfig } from './types/config.js';
 import {
   initParser,
@@ -73,7 +73,10 @@ import {
   extractRuntimeRegistrations,
   collectAllNodes,
   type SupportedLanguage,
+  type Node,
+  type NodeCache,
 } from './core/index.js';
+import { collectCFunctions } from './core/extractors/c-functions.js';
 import { enrichTsDeclarations, extractTsExports } from './core/extractors/ts-declaration-detail.js';
 import {
   analyzeTaint,
@@ -984,10 +987,7 @@ function getNodeTypesForLanguage(language: SupportedLanguage): Set<string> {
         'if_statement', 'for_statement', 'c_style_for_statement', 'while_statement',
       ]);
     case 'c':
-      return new Set([
-        'function_definition', 'call_expression', 'declaration', 'parameter_declaration',
-        'compound_statement', 'expression_statement', 'return_statement',
-      ]);
+      return new Set(['function_definition', 'call_expression']);
     case 'html':
     case 'vue':
       return new Set([
@@ -1169,6 +1169,30 @@ function parseStatusWithOmittedOverlongLines(
 }
 
 type ExtractedParseStatus = ReturnType<typeof extractParseStatus>;
+
+/**
+ * #1728 — drop the parse errors that a rebuilt pre-ISO C definition
+ * (`main() { ... }`, K&R parameters) accounts for. When no other error is
+ * left, the file parsed completely.
+ */
+function withoutRecoveredCErrors<S extends ExtractedParseStatus & { reason?: string }>(
+  status: S,
+  root: Node,
+  cache: NodeCache,
+): S {
+  if (!status.has_errors || status.reason !== undefined) return status;
+  const recovered = collectCFunctions(root, cache).flatMap(fn => (fn.recoveredError ? [fn.recoveredError] : []));
+  if (recovered.length === 0) return status;
+  const key = (line: number, column: number, endLine: number, endColumn: number): string =>
+    `${line}:${column}:${endLine}:${endColumn}`;
+  const spans = new Set(recovered.map(n => key(
+    n.startPosition.row + 1, n.startPosition.column, n.endPosition.row + 1, n.endPosition.column,
+  )));
+  const locations = status.error_locations.filter(l => !spans.has(key(l.line, l.column, l.end_line ?? l.line, l.end_column ?? l.column)));
+  const errorCount = status.error_count - (status.error_locations.length - locations.length);
+  if (errorCount > 0) return { ...status, error_count: errorCount, error_locations: locations };
+  return { ...status, state: 'complete', success: true, has_errors: false, error_count: 0, error_locations: [] };
+}
 
 /** cognium-dev#1307 — script-block JS/TS errors surface on the markup file status. */
 function mergeMarkupFileParseStatus(
@@ -1520,6 +1544,21 @@ async function analyzeFile(
   });
   phaseEnd('extractCalls', tCalls);
   checkDeadline('extractCalls');
+  // #1728: C emits its functions and direct calls only. No C taint rules,
+  // CFG or DFG exist yet, so the pass pipeline (whose unscoped patterns would
+  // match C calls by bare name) and the metrics do not run.
+  if (language === 'c') {
+    analysed = true;
+    return {
+      meta, types, calls,
+      cfg: { blocks: [], edges: [] },
+      dfg: { defs: [], uses: [] },
+      taint: { sources: [], sinks: [], sanitizers: [], flows: [] },
+      imports: [], exports: [], unresolved: [], enriched: {},
+      metrics: { file: filePath, metrics: [] },
+      parse_status: withoutRecoveredCErrors(parseStatus, tree.rootNode, nodeCache),
+    };
+  }
   const tImports = phaseStart();
   const imports = extractImports(tree, language, nodeCache);
   phaseEnd('extractImports', tImports);
@@ -2374,7 +2413,10 @@ export async function analyzeForAPI(
   const constPropResult = analyzeConstantPropagation(tree, code);
 
   const config = options.taintConfig ?? getDefaultConfig();
-  const taint = analyzeTaint(calls, types, config, undefined, language, code);
+  // #1728: no C taint rules exist yet; unscoped patterns would match C calls by bare name.
+  const taint: Taint = language === 'c'
+    ? { sources: [], sinks: [], sanitizers: [] }
+    : analyzeTaint(calls, types, config, undefined, language, code);
 
   // Filter sinks in dead code
   let filteredSinks = taint.sinks.filter(sink => !constPropResult.unreachableLines.has(sink.line));

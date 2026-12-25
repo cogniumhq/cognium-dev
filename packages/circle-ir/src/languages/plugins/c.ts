@@ -1,5 +1,6 @@
 /**
- * C language plugin (#1728).
+ * C language plugin (#1728). `analyze()` emits C functions and direct calls;
+ * there are no C taint rules yet. `.h` is not mapped: a header may be C++.
  */
 
 import type {
@@ -19,7 +20,7 @@ import { BaseLanguagePlugin } from './base.js';
 export class CPlugin extends BaseLanguagePlugin {
   readonly id = 'c' as const;
   readonly name = 'C';
-  readonly extensions = ['.c', '.h'];
+  readonly extensions = ['.c'];
   readonly wasmPath = 'tree-sitter-c.wasm';
 
   readonly nodeTypes: LanguageNodeTypes = {

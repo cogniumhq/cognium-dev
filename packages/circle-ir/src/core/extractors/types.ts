@@ -5,6 +5,7 @@
 import type { Node, Tree } from 'web-tree-sitter';
 import type { TypeInfo, MethodInfo, ParameterInfo, FieldInfo, SupportedLanguage } from '../../types/index.js';
 import { findNodes, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
+import { collectCFunctions } from './c-functions.js';
 
 /**
  * Detect language from tree structure.
@@ -989,15 +990,19 @@ function extractPythonFunctionInfo(node: Node): MethodInfo {
 }
 
 /**
- * Extract C types — module-level functions with bodies (#1728).
+ * Extract C types: functions with a body, as methods of the module type
+ * (#1728).
  */
 function extractCTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
-  const methods: MethodInfo[] = [];
-  const functions = getNodesFromCache(tree.rootNode, 'function_definition', cache);
-  for (const func of functions) {
-    if (!func.childForFieldName('body')) continue;
-    methods.push(extractCFunctionInfo(func));
-  }
+  const methods: MethodInfo[] = collectCFunctions(tree.rootNode, cache).map(fn => ({
+    name: fn.name,
+    return_type: null,
+    parameters: fn.parameters.map(p => ({ name: p.name, type: null, annotations: [], line: p.line })),
+    annotations: [],
+    modifiers: fn.isStatic ? ['static'] : [],
+    start_line: fn.start_line,
+    end_line: fn.end_line,
+  }));
 
   return [{
     name: '<module>',
@@ -1011,62 +1016,6 @@ function extractCTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
     start_line: 1,
     end_line: tree.rootNode.endPosition.row + 1,
   }];
-}
-
-function cFunctionNameFromDeclarator(declarator: Node): string | null {
-  if (declarator.type === 'identifier') {
-    return getNodeText(declarator);
-  }
-  const inner = declarator.childForFieldName('declarator');
-  if (inner) {
-    return cFunctionNameFromDeclarator(inner);
-  }
-  return null;
-}
-
-function extractCFunctionInfo(node: Node): MethodInfo {
-  const declarator = node.childForFieldName('declarator');
-  const name = declarator ? cFunctionNameFromDeclarator(declarator) ?? 'anonymous' : 'anonymous';
-  const parameters = declarator ? extractCParameters(declarator) : [];
-
-  const modifiers: string[] = [];
-  for (let i = 0; i < node.childCount; i++) {
-    const child = node.child(i);
-    if (child?.type === 'storage_class_specifier' && getNodeText(child) === 'static') {
-      modifiers.push('static');
-    }
-  }
-
-  return {
-    name,
-    return_type: null,
-    parameters,
-    annotations: [],
-    modifiers,
-    start_line: node.startPosition.row + 1,
-    end_line: node.endPosition.row + 1,
-  };
-}
-
-function extractCParameters(functionDeclarator: Node): ParameterInfo[] {
-  const paramsNode = functionDeclarator.childForFieldName('parameters');
-  if (!paramsNode) return [];
-
-  const parameters: ParameterInfo[] = [];
-  for (let i = 0; i < paramsNode.namedChildCount; i++) {
-    const param = paramsNode.namedChild(i);
-    if (!param || param.type !== 'parameter_declaration') continue;
-    const decl = param.childForFieldName('declarator');
-    const paramName = decl ? cFunctionNameFromDeclarator(decl) : null;
-    if (!paramName) continue;
-    parameters.push({
-      name: paramName,
-      type: null,
-      annotations: [],
-      line: param.startPosition.row + 1,
-    });
-  }
-  return parameters;
 }
 
 /**
