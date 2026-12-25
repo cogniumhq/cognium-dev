@@ -18,7 +18,7 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, propagateTaint, rawValueReachesThroughCompound, updateSanitizers } from '../taint-propagation.js';
+import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, jsOperandDroppedFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
@@ -34,6 +34,9 @@ import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPytho
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
+import { jsPointFreeSanitizers } from '../taint-matcher.js';
+import { jsCallbackMayStore } from '../js-operand-text.js';
+import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { innermostRangeByLine } from '../../graph/line-range-index.js';
 
@@ -791,7 +794,16 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     }
 
     // DFG-based taint propagation
-    const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code);
+    // #1773: a sanitizer passed by name (`ids.map(escapeHtml)`) counts as a call to it.
+    const jsCodeLines = (ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string'
+      ? ctx.code.split('\n') : undefined;
+    const pointFreeSanitizers = jsCodeLines
+      ? (callee: string, line: number) => jsPointFreeSanitizers(
+        callee, line, Math.max(0, (jsCodeLines[line - 1] ?? '').indexOf(callee)),
+        graph.ir.types, ctx.config.sanitizers, jsCodeLines, ctx.language as 'javascript' | 'typescript')
+      : undefined;
+    const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code, { pointFreeSanitizers });
+    const jsOperandDropped = jsCodeLines ? jsOperandDroppedFinder(graph, ctx.code, pointFreeSanitizers) : undefined;
     // cognium-dev#328 — scoped exemption from const-prop's `variable_not_tainted`
     // veto for self-derived reassignment (`x = f(x)`, `x += y`), the #287 shape.
     const isVetoed = makeConstPropVeto(constProp, graph, sources, ctx.code, ctx.language, sanitizers);
@@ -1162,7 +1174,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // scan each sink's call-argument expressions for that variable name as
     // an identifier-boundary match. This is language-agnostic but in practice
     // benefits Python the most because Java sources rarely set `variable`.
-    const exprScanFlows = detectExpressionScanFlows(calls, sources, sinks, sanitizers, constProp.unreachableLines, constProp.tainted, ctx.code, ctx.language, types) ?? [];
+    const exprScanFlows = detectExpressionScanFlows(calls, sources, sinks, sanitizers, constProp.unreachableLines, constProp.tainted, ctx.code, ctx.language, types, jsOperandDropped) ?? [];
     for (const f of exprScanFlows) {
       if (flowKeys.has(flowKey(f))) continue;
 
@@ -4163,6 +4175,7 @@ function detectExpressionScanFlows(
   code?: string,
   language?: string,
   types?: CircleIR['types'],
+  jsOperandDropped?: JsOperandDropped,
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
 
@@ -5563,6 +5576,12 @@ function detectExpressionScanFlows(
           } else if (aliasSanitizedFor.get(source.variable)?.has(sink.type)) {
             break;
           }
+
+          // #1773: the argument keeps none of this value's text for this sink
+          // (`q.length`, `q.split(',').map(Number)`). Checked before the line scan below, which is
+          // the slow part when many sources share the name.
+          const dropped = jsCallbackMayStore(expr) ? undefined : jsOperandDropped?.(expr, source.variable, sink.line);
+          if (dropped === 'all' || dropped?.has(sink.type)) continue;
 
           // Sprint 9 #58.3 / #56: between the alias derivation (or source)
           // line and sink.line, if the tainted variable is reassigned to a

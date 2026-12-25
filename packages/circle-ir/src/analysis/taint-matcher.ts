@@ -132,6 +132,32 @@ export function analyzeTaint(
 }
 
 /**
+ * The sanitizers a JS/TS function passed by name (`ids.map(escapeHtml)`)
+ * counts as: what a call to it at the same place would be credited, with the
+ * same pattern, no-op helper and HTML-context checks (#1773).
+ */
+export function jsPointFreeSanitizers(
+  callee: string,
+  line: number,
+  column: number,
+  types: TypeInfo[],
+  patterns: SanitizerPattern[],
+  sourceLines: string[],
+  language: SupportedLanguage,
+): TaintSanitizer[] {
+  const parts = callee.split('.');
+  const method = parts.pop();
+  if (!method) return [];
+  const call: CallInfo = {
+    method_name: method,
+    receiver: parts.length > 0 ? parts.join('.') : null,
+    arguments: [{ position: 0, expression: 'value', variable: 'value', literal: null, value: null }],
+    location: { line, column },
+  };
+  return findSanitizers([call], types, patterns, sourceLines, language);
+}
+
+/**
  * Bound-parameter call on an import-gated SQL sink (see `findSinks`).
  */
 function isBoundParameterCall(

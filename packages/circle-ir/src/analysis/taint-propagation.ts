@@ -16,6 +16,9 @@ import type {
   TaintSanitizer,
   SinkType,
 } from '../types/index.js';
+import { SINK_TYPES } from '../types/index.js';
+import { jsCallbackMayStore, jsOperandVerdict, jsValueIsCounted, maskJsLiterals } from './js-operand-text.js';
+import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
 import type { InPlaceUpdateSpan } from './dfg-walk.js';
@@ -152,6 +155,7 @@ export function propagateTaint(
   sanitizersArg?: TaintSanitizer[],
   /** Optional source text — used when DFG defs lack `expression` (Java locals). */
   sourceCode?: string,
+  options: PropagateTaintOptions = {},
 ): TaintPropagationResult {
   let graph: CodeGraph;
   let sources: TaintSource[];
@@ -205,6 +209,28 @@ export function propagateTaint(
     return raw !== undefined ? raw : undefined;
   };
 
+  // #1773: a callback on the way to the use may have stored the element
+  // elsewhere (`ids.map((x) => (seen.push(x), '?'))`); then the use's length
+  // or results are not proof that its text was dropped.
+  const storedCache = new Map<number, boolean>();
+  const callbackStoredOnTheWay = (defId: number): boolean => {
+    let v = storedCache.get(defId);
+    if (v === undefined) {
+      const walk = walkBackwardDefs(defId, graph.chainsByToDef, defById);
+      v = walk.hopCapReached || [...walk.visited].some(id => {
+        const def = defById.get(id);
+        if (!def) return false;
+        const span = defValueSpan(def, lineText);
+        return jsCallbackMayStore(span && !span.open ? span.text : lineText(def.line));
+      });
+      storedCache.set(defId, v);
+    }
+    return v;
+  };
+  const operandDropped = jsLike && typeof sourceCode === 'string'
+    ? jsOperandDroppedFinder(graph, sourceCode, options.pointFreeSanitizers)
+    : undefined;
+
   // Step 1: Identify initial tainted definitions (from sources)
   const rawInitialTaint = findInitialTaint(sources, callsByLine, defsByLine, graph.chainsByFromDef, jsLike, lineText);
 
@@ -243,6 +269,12 @@ export function propagateTaint(
     lineText,
     jsLike && sourceLines.length > 0 ? jsTemplateSpanFinder(sourceLines) : undefined,
     jsLike,
+    operandDropped
+      ? (def, via) => {
+        const value = jsAssignedValueText(def, lineText);
+        return value === undefined || jsCallbackMayStore(value) ? undefined : operandDropped(value, via, def.line);
+      }
+      : undefined,
   );
   // #589: variables that survived only an HTML-encoder hop (`survivesOnlyFor`)
   // are not general taint, so they stay out of the reported `taintedVars`; they
@@ -314,6 +346,10 @@ export function propagateTaint(
                   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${use.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`);
                   if (!re.test(arg.expression)) continue;
                 }
+                // #1773: the argument keeps none of this operand's text for this
+                // sink (`ids.map(() => '?').join(',')`, `ids.length`).
+                const dropped = operandDropped?.(expr, use.variable, sink.line);
+                if ((dropped === 'all' || dropped?.has(sink.type)) && !jsCallbackMayStore(expr) && !callbackStoredOnTheWay(use.def_id)) continue;
                 const taintInfo = taintByDefId.get(use.def_id);
                 // #589: taint that survived only an HTML-encoder hop is clean for
                 // every sink type except the ones it still reaches.
@@ -1068,6 +1104,8 @@ function propagateThroughChains(
   lineText?: (line: number) => string | undefined,
   templateSpan?: (def: DFGDef) => TemplateSpan | undefined,
   jsLike = false,
+  /** #1773: the sink types the value of `def` no longer carries `via` to. */
+  operandDropped?: (def: DFGDef, via: string) => 'all' | ReadonlySet<string> | undefined,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
   const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine);
@@ -1106,6 +1144,15 @@ function propagateThroughChains(
         const code = lineText(targetDef.line)?.trim();
         if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, targetDef.variable, chain.via)) continue;
       }
+
+      // #1773: `marks = ids.map(() => '?').join(',')` keeps none of `ids`;
+      // `cells = ids.map(escapeHtml)` keeps it only for the sinks `escapeHtml`
+      // does not clean.
+      const dropped = operandDropped?.(targetDef, chain.via || currentTaint.variable);
+      if (dropped === 'all') continue;
+      const pointFreeSurvivors = dropped
+        ? new Set([...(currentTaint.survivesOnlyFor ?? SINK_TYPES)].filter(t => !dropped.has(t)))
+        : undefined;
 
       // A def initialised by a template literal over several lines: the
       // sanitizers anywhere in the template count as on its line.
@@ -1157,9 +1204,13 @@ function propagateThroughChains(
           sourceType: currentTaint.sourceType,
           sourceLine: currentTaint.sourceLine,
           confidence: currentTaint.confidence * 0.95, // Decay confidence slightly
-          ...(encoderOnly
-            ? { survivesOnlyFor: HTML_CONTEXT_ENCODER_UNCOVERED_SINKS }
-            : currentTaint.survivesOnlyFor ? { survivesOnlyFor: currentTaint.survivesOnlyFor } : {}),
+          ...(pointFreeSurvivors
+            ? { survivesOnlyFor: encoderOnly
+              ? new Set([...pointFreeSurvivors].filter(t => HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(t)))
+              : pointFreeSurvivors }
+            : encoderOnly
+              ? { survivesOnlyFor: HTML_CONTEXT_ENCODER_UNCOVERED_SINKS }
+              : currentTaint.survivesOnlyFor ? { survivesOnlyFor: currentTaint.survivesOnlyFor } : {}),
           ...(jsonTransforms.length > 0 ? { jsonTransforms } : {}),
           ...(currentTaint.cleanedSeed ? { cleanedSeed: true } : {}),
         };
@@ -1564,6 +1615,192 @@ function isHtmlContextEncoder(san: TaintSanitizer): boolean {
 
 function sanitizersAreHtmlContextEncoders(sans: TaintSanitizer[] | undefined): boolean {
   return !!sans && sans.length > 0 && sans.every(isHtmlContextEncoder);
+}
+
+/** Optional inputs to `propagateTaint`. */
+export interface PropagateTaintOptions {
+  /**
+   * #1773: the sanitizers a JS/TS function passed by name on `line`
+   * (`ids.map(escapeHtml)`) counts as. Without it no such function is credited.
+   */
+  pointFreeSanitizers?: (callee: string, line: number) => readonly TaintSanitizer[];
+}
+
+/**
+ * #1773: the whole value a JS/TS `x = …` def assigns, over all its lines;
+ * undefined for any other def (`+=`, `push`, a loop variable, a pattern) or
+ * when the end of the value cannot be found.
+ */
+function jsAssignedValueText(def: DFGDef, lineText: (line: number) => string | undefined): string | undefined {
+  const line = lineText(def.line);
+  if (!line || def.column === undefined || !line.startsWith(def.variable, def.column)) return undefined;
+  if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
+  const span = defValueSpan(def, lineText);
+  if (!span || span.open) return undefined;
+  // A value that ends with its line goes on when the next line opens a bracket
+  // or a template: `const v = [a, b]` and `[0]` below it are one expression.
+  const last = def.line + span.text.split('\n').length - 1;
+  if ((lineText(last) ?? '').trimEnd().endsWith(span.text.slice(span.text.lastIndexOf('\n') + 1).trimEnd())) {
+    let next = last + 1;
+    while (lineText(next)?.trim() === '') next++;
+    if (/^\s*[[(`]/.test(lineText(next) ?? '')) return undefined;
+  }
+  // The span reader does not know regex literals, so a `;` or `,` inside one
+  // could end the value early: a value with a `/` outside strings is not judged.
+  const masked = maskJsLiterals(span.text);
+  return masked !== undefined && !masked.includes('/') ? span.text : undefined;
+}
+
+/**
+ * Names a JS/TS file binds in ways the data-flow graph has no definition for: a
+ * destructuring declaration or assignment, a loop variable, a `catch` binding.
+ * Every name inside a pattern is included, so the set can only be too large.
+ */
+function jsBindingsWithoutDef(code: string): Set<string> {
+  const MAX_PATTERN = 2000;
+  const names = new Set<string>();
+  const addAll = (text: string): void => {
+    for (const m of text.matchAll(/[A-Za-z_$][\w$]*/g)) names.add(m[0]);
+  };
+  for (const m of code.matchAll(/\b(?:const|let|var)\s*[{[]/g)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let i = open;
+    for (; i < code.length && i - open < MAX_PATTERN; i++) {
+      if (code[i] === '{' || code[i] === '[') depth++;
+      else if ((code[i] === '}' || code[i] === ']') && --depth === 0) break;
+    }
+    addAll(code.slice(open, i));
+  }
+  for (const m of code.matchAll(/[}\]]\s*=(?![=>])/g)) {
+    let depth = 0;
+    let i = m.index;
+    for (; i >= 0 && m.index - i < MAX_PATTERN; i--) {
+      if (code[i] === '}' || code[i] === ']') depth++;
+      else if ((code[i] === '{' || code[i] === '[') && --depth === 0) break;
+    }
+    addAll(code.slice(Math.max(i, 0), m.index));
+  }
+  for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s+(?:of|in)\b/g)) names.add(m[1]!);
+  for (const m of code.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) names.add(m[1]!);
+  return names;
+}
+
+/** The JS/TS bindings of a file that `jsOperandVerdict` asks about. */
+function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
+  const defined = new Set(graph.ir.dfg.defs.map(d => d.variable));
+  for (const imp of graph.ir.imports) defined.add(imp.alias ?? imp.imported_name);
+  const esc = (name: string) => name.replace(/\$/g, '\\$');
+  const binds = new Map<string, boolean>();
+  const fns = new Map<string, boolean>();
+  const definesFunction = (name: string): boolean => {
+    let v = fns.get(name);
+    if (v === undefined) {
+      const n = esc(name);
+      v = new RegExp(`\\bfunction[\\s*]+${n}\\s*\\(`).test(code) ||
+        new RegExp(`\\b${n}\\s*=\\s*(?:async\\s+)?(?:function\\b|\\([^()]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)`).test(code);
+      fns.set(name, v);
+    }
+    return v;
+  };
+  const lines = code.split('\n');
+  const lineText = (line: number): string | undefined => lines[line - 1];
+  const defsByName = new Map<string, DFGDef[]>();
+  for (const d of graph.ir.dfg.defs) {
+    const list = defsByName.get(d.variable);
+    if (list) list.push(d);
+    else defsByName.set(d.variable, [d]);
+  }
+  const undefinedBindings = jsBindingsWithoutDef(code);
+  const lineStarts = [0];
+  for (const l of lines) lineStarts.push(lineStarts[lineStarts.length - 1]! + l.length + 1);
+  /** True when every `name = …` in the text is a definition the graph has (`if ((v = req.query.q))` is not). */
+  const everyWriteHasDef = (name: string, defs: readonly DFGDef[]): boolean => {
+    const at = new Set(defs.map(d => (d.column === undefined ? -1 : lineStarts[d.line - 1]! + d.column)));
+    const writes = new RegExp(`(?<![\\w$.])${esc(name)}\\s*(?:\\|\\||&&|\\?\\?)?=(?![=>])`, 'g');
+    for (const m of code.matchAll(writes)) if (!at.has(m.index)) return false;
+    return true;
+  };
+  const counted = new Map<string, boolean>();
+  const scope: JsOperandScope = {
+    isCounted(name) {
+      let v = counted.get(name);
+      if (v === undefined) {
+        // A value that reads the name itself is judged without it.
+        counted.set(name, false);
+        const defs = defsByName.get(name) ?? [];
+        // Every definition of the name in the file, so `if (…) ids = ids.split(',')`
+        // after `let ids = req.query.ids` does not qualify.
+        let assigned = 0;
+        v = !undefinedBindings.has(name) && everyWriteHasDef(name, defs) && defs.every((d) => {
+          // `+=` and `push` leave an array or a string what it was; `||=` and
+          // `??=` can replace it.
+          const after = d.column === undefined ? undefined : lineText(d.line)?.slice(d.column + d.variable.length);
+          if (after !== undefined && /^\s*(?:\+=|\.\s*(?:push|unshift)\s*\()/.test(after)) return true;
+          assigned++;
+          const value = jsAssignedValueText(d, lineText);
+          return value !== undefined && jsValueIsCounted(value, scope.isCounted);
+        }) && assigned > 0;
+        counted.set(name, v);
+      }
+      return v;
+    },
+    binds(name) {
+      let v = binds.get(name);
+      if (v === undefined) {
+        const n = esc(name);
+        v = defined.has(name) || definesFunction(name) ||
+          new RegExp(`\\b(?:class|const|let|var)\\s+${n}\\b`).test(code) ||
+          new RegExp(`\\b(?:const|let|var)\\s*[{[][^}\\]=]*\\b${n}\\b`).test(code);
+        binds.set(name, v);
+      }
+      return v;
+    },
+    definesFunction,
+  };
+  return scope;
+}
+
+/** The sink types a JS/TS operand no longer reaches: all of them, a set, or none (undefined). */
+export type JsOperandDropped = (text: string | undefined, name: string, line: number) => 'all' | ReadonlySet<string> | undefined;
+
+/**
+ * #1773: for an operand `name` read in the JS/TS value `text` on `line`, the
+ * sink types it can no longer reach. 'all' when only constants or numbers
+ * derived from it are kept (`ids.map(() => '?')`, `ids.length`); the types a
+ * function passed by name cleans (`ids.map(escapeHtml)`); undefined when its
+ * text is kept.
+ */
+export function jsOperandDroppedFinder(
+  graph: CodeGraph,
+  code: string,
+  pointFreeSanitizers?: PropagateTaintOptions['pointFreeSanitizers'],
+): JsOperandDropped {
+  const scope = jsOperandScopeOf(graph, code);
+  const coverCache = new Map<string, ReadonlySet<string>>();
+  const pointFreeCover = (callee: string, line: number): ReadonlySet<string> => {
+    const key = `${line}:${callee}`;
+    let covered = coverCache.get(key);
+    if (!covered) {
+      const sans = pointFreeSanitizers?.(callee, line) ?? [];
+      covered = new Set(SINK_TYPES.filter(t => sans.some(san =>
+        !(HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(t) && isHtmlContextEncoder(san)) && sanitizerCoversSink(san, t))));
+      coverCache.set(key, covered);
+    }
+    return covered;
+  };
+  return (text, name, line) => {
+    if (!text) return undefined;
+    const verdict = jsOperandVerdict(text, name, scope);
+    if (verdict.kind === 'none') return 'all';
+    if (verdict.kind === 'raw') return undefined;
+    let covered: Set<string> | undefined;
+    for (const callee of verdict.callees) {
+      const c = pointFreeCover(callee, line);
+      covered = covered ? new Set([...covered].filter(t => c.has(t))) : new Set(c);
+    }
+    return covered && covered.size > 0 ? covered : undefined;
+  };
 }
 
 function checkSanitized(
