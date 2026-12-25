@@ -1872,15 +1872,6 @@ function csharpSimpleTypeName(type: string | null | undefined): string | undefin
   return simple && simple !== 'var' ? simple : undefined;
 }
 
-/**
- * True when a C# `ExecuteAsync` call is a GraphQL document execution, not
- * Dapper / ADO.NET SQL (#1662).
- *
- * Suppress when the receiver is typed as a GraphQL executor, or when the
- * file imports HotChocolate / GraphQL and no ADO.NET / Dapper type is
- * involved. A resolved ADO.NET receiver, or a file that also uses those
- * types, keeps the SQL sink so `conn.ExecuteAsync(sql + x)` still fires.
- */
 /** Classless `Execute*` SQL sinks whose arg 0 is never raw SQL text (#1715 S1). */
 const CSHARP_CLASSLESS_SQL_EXECUTE_METHODS = new Set([
   'Execute',
@@ -1905,12 +1896,22 @@ function isCSharpClasslessSqlExecuteOnDelegateArg(
   const arg0 = call.arguments.find((a) => a.position === 0);
   if (!arg0?.expression) return false;
   const expr = arg0.expression.trim();
-  if (expr.includes('=>')) return true;
-  if (/^delegate\b/.test(expr)) return true;
-  if (/^\s*async\s*\(/.test(expr) && expr.includes('{')) return true;
+  // Anchor at the head of the argument: SQL text can itself contain `=>`
+  // (Oracle named arguments, `ids.Select(i => …)` inside a concatenation).
+  if (/^(?:async\s+)?(?:static\s+)?(?:\([^()]*\)|[A-Za-z_]\w*)\s*=>/.test(expr)) return true;
+  if (/^(?:async\s+)?delegate\b/.test(expr)) return true;
   return false;
 }
 
+/**
+ * True when a C# `ExecuteAsync` call is a GraphQL document execution, not
+ * Dapper / ADO.NET SQL (#1662).
+ *
+ * Suppress when the receiver is typed as a GraphQL executor, or when the
+ * file imports HotChocolate / GraphQL and no ADO.NET / Dapper type is
+ * involved. A resolved ADO.NET receiver, or a file that also uses those
+ * types, keeps the SQL sink so `conn.ExecuteAsync(sql + x)` still fires.
+ */
 function isCSharpGraphQlExecuteAsync(
   call: CallInfo,
   pattern: SinkPattern,

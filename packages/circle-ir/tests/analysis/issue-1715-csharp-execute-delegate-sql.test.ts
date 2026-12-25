@@ -85,4 +85,27 @@ public class Svc {
     const r = await run(code);
     expect(sqlFlows(r).length).toBeGreaterThan(0);
   });
+
+  const dapper = (stmt: string) => `
+using Dapper;
+using System.Linq;
+using System.Data.SqlClient;
+
+public class Repo {
+  private readonly SqlConnection _c;
+  public Repo(SqlConnection c) { _c = c; }
+
+  public async Task Del(string id, string[] ids) {
+    ${stmt}
+  }
+}`;
+
+  it.each([
+    ['named-argument SQL text', `await _c.ExecuteAsync("CALL purge(p_id => '" + id + "')");`],
+    ['Select lambda inside concatenation', `await _c.ExecuteAsync("DELETE FROM t WHERE id IN (" + string.Join(",", ids.Select(i => i)) + ") OR id='" + id + "'");`],
+    ['PL/SQL block with named argument', `_c.Execute("BEGIN pkg.del(p => " + id + "); END;");`],
+  ])('Dapper Execute* whose SQL text contains => still fires: %s', async (_name, stmt) => {
+    const r = await run(dapper(stmt));
+    expect(sqlFlows(r).length).toBeGreaterThan(0);
+  });
 });
