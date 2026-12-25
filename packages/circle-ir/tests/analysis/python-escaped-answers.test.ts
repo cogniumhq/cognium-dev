@@ -32,6 +32,23 @@ describe('Django render shortcut', () => {
     expect(await xss(`${head}${VIEW}    return ${call}(request, "checks.html", ctx)\n`)).toEqual([]);
   });
 
+  it('does not report it under another module\'s star import', async () => {
+    expect(await xss(`from django.shortcuts import render\nfrom .models import *\n${VIEW}    return render(request, "checks.html", ctx)\n`)).toEqual([]);
+  });
+
+  it.each([
+    ['another shortcuts module', 'from app import shortcuts\nfrom django.shortcuts import redirect\n', 'shortcuts.render'],
+    ['a later import', 'from django.shortcuts import render\nfrom app.html import render\n', 'render'],
+    ['a later import under that name', 'from django.shortcuts import render\nfrom app.html import page as render\n', 'render'],
+    ['a function in the file', 'from django.shortcuts import render\ndef render(html):\n    return html\n', 'render'],
+    ['an assignment', 'from django.shortcuts import render\nrender = page.render\n', 'render'],
+    ['an import in a docstring', '"""\nfrom django.shortcuts import render\n"""\n', 'render'],
+    ['an import in a comment', '# from django.shortcuts import render\n', 'render'],
+  ])('keeps the finding with %s', async (_name, head, call) => {
+    const code = `${head}def hello(request):\n    name = request.GET["name"]\n    return ${call}(name)\n`;
+    expect(await xss(code)).toEqual([code.split('\n').length - 1]);
+  });
+
   it('keeps a function of that name from elsewhere', async () => {
     expect(await xss(`from app.html import render\n${VIEW}    return render(request, "checks.html", ctx)\n`)).toEqual([6]);
   });
@@ -58,6 +75,7 @@ describe('Python answers with a data content type', () => {
     "return HttpResponse('hello ' + name, content_type='text/plain; charset=utf-8')",
     'return Response("a," + name, mimetype="text/csv")',
     'return HttpResponse(\n        f"hello {name}",\n        content_type="text/plain",\n    )',
+    'return HttpResponse("hello " + name, content_type="text/plain")  # not HTML',
   ])('does not report %s', async (ret) => {
     expect(await xss(ANSWER(ret))).toEqual([]);
   });
@@ -67,6 +85,11 @@ describe('Python answers with a data content type', () => {
     'return HttpResponse(f"<b>{name}</b>", content_type="text/html")',
     'return HttpResponse(f"<b>{name}</b>", content_type="image/svg+xml")',
     'return HttpResponse(f"<b>{name}</b>", content_type=kind)',
+    'return HttpResponse(f"<b>{name}</b>", content_type="text/plain, text/html")',
+    'return HttpResponse(f"<b>{name}</b>", content_type="multipart/x-mixed-replace")',
+    'return HttpResponse(f"<b>{name}</b>", content_type="unknown/unknown")',
+    'return HttpResponse(name, content_type="text/plain") if raw else HttpResponse(f"<b>{name}</b>")',
+    'return Response(f"<b>{name}</b>", headers={"content-type": "text/html"}, media_type="text/plain")',
     'return HttpResponse(f"<b>{name}</b>", **{"content_type": "text/plain"})',
     'return HttpResponse(wrap(f"<b>{name}</b>", content_type="text/plain"))',
     'return HttpResponse(f"<b>{name}</b>",  # was: content_type="text/plain",\n    )',
@@ -105,10 +128,15 @@ def metrics(request):
 
   it.each([
     'return HttpResponse(output())',
+    'return HttpResponse(output(), content_type="text/plain") if raw else HttpResponse(output())',
     'if request.GET.get("html"):\n        return HttpResponse(output())\n    return HttpResponse(output(), content_type="text/plain")',
     'body = output()\n    return HttpResponse(body, content_type="text/plain")',
   ])('still reports it with %s', async (ret) => {
     expect(await xss(STREAM(ret))).toContain(8);
+  });
+
+  it('still reports a generator that a decorator can hand on', async () => {
+    expect(await xss(STREAM('return HttpResponse(output(), content_type="text/plain")').replace('    def output', '    @app.route("/x")\n    def output'))).toContain(9);
   });
 
   it('still reports a generator that other files can call', async () => {

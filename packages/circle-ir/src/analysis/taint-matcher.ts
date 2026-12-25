@@ -4,6 +4,7 @@
  * Matches method calls and annotations against taint configurations.
  */
 
+import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
@@ -3168,11 +3169,6 @@ function fileHasSafeJinjaEnvironment(sourceLines: string[] | undefined): boolean
   );
 }
 
-// `from django.shortcuts import get_object_or_404, render`, on one line or in
-// parentheses over several.
-const DJANGO_SHORTCUTS_IMPORT_RE =
-  /^[ \t]*from[ \t]+django\.shortcuts[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)/gm;
-
 /**
  * Django's `render(request, "page.html", context)` is not a template object's
  * `.render(...)`: its first argument is the request, not HTML, and the template
@@ -3188,13 +3184,8 @@ function isDjangoRenderShortcut(
   if (language !== 'python' || pattern.type !== 'xss' || pattern.class) return false;
   if (call.method_name !== 'render' || !sourceLines) return false;
   const receiver = (call.receiver ?? '').trim();
-  if (receiver !== '' && receiver !== 'shortcuts' && receiver !== 'django.shortcuts') return false;
-  const text = sourceLines.join('\n');
-  if (receiver !== '') return /\bdjango\b[^\n]*\bshortcuts\b/.test(text);
-  for (const m of text.matchAll(DJANGO_SHORTCUTS_IMPORT_RE)) {
-    const names = m[1].replace(/#[^\n]*/g, '').replace(/[()\\]/g, ' ').split(',');
-    if (names.some((name) => name.trim() === 'render' || name.trim() === '*')) return true;
-  }
+  if (receiver === '') return pythonNameIsOnly(sourceLines, 'render', 'django.shortcuts.render');
+  if (receiver === 'shortcuts') return pythonNameIsOnly(sourceLines, 'shortcuts', 'django.shortcuts');
   return false;
 }
 

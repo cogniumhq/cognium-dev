@@ -4992,7 +4992,11 @@ export function javaWikiTagInheritedContextReceiver(
   return isTagSuper(enclosing.extends);
 }
 
-/** The bracketed text that opens at `open`, without comments and up to six lines on; undefined when it does not close there. */
+/**
+ * The bracketed text that opens at `open`, without comments and up to six
+ * lines on. Undefined when it does not close there, or when anything but a
+ * comment follows on the line where it closes (`… if raw else HttpResponse(x)`).
+ */
 function pythonBracketText(lines: readonly string[], row: number, open: number): string | undefined {
   const text = lines.slice(row, row + 6).join('\n');
   let out = '';
@@ -5009,21 +5013,26 @@ function pythonBracketText(lines: readonly string[], row: number, open: number):
       continue;
     } else if (ch === '"' || ch === "'") quote = ch;
     else if (ch === '(' || ch === '[' || ch === '{') depth++;
-    else if ((ch === ')' || ch === ']' || ch === '}') && --depth === 0) return out.slice(1);
+    else if ((ch === ')' || ch === ']' || ch === '}') && --depth === 0) {
+      return /^[ \t]*(?:#|\n|$)/.test(text.slice(i + 1)) ? out.slice(1) : undefined;
+    }
     out += text[i] ?? '';
   }
   return undefined;
 }
 
 const PY_RESPONSE_CALL_RE = /^\s*return\s+(?:[A-Za-z_]\w*\.)*(?:HttpResponse|StreamingHttpResponse|Response|StreamingResponse|PlainTextResponse)\s*\(/;
-// HTML, XHTML and the XML types that can carry a script stay.
-const PY_SCRIPTABLE_TYPE_RE = /^\s*(?:text\/html|application\/xhtml\+xml|text\/xml|application\/xml|[\w.-]+\/[\w.-]+\+xml)\b/i;
+// Types a browser shows or saves and never runs. Anything else stays reported:
+// HTML, XML (SVG with it), an unknown type, or several in one text.
+const PY_DATA_TYPE_RE =
+  /^(?:text\/(?:plain|csv|tab-separated-values|calendar|markdown|event-stream)|application\/(?:json|x-ndjson|octet-stream|pdf|zip|gzip)|image\/(?:png|jpeg|gif|webp|avif|x-icon)|(?:audio|video|font)\/[\w-]+)(?: ?; ?[\w-]+=[\w.-]+)?$/i;
 
 /**
  * Does the `return` on this row answer with a literal content type a browser
  * does not run, as in `return HttpResponse(text, content_type="text/plain")`?
  * The type has to be an argument of the response call itself. A computed type,
- * a second one and `**options` say nothing, so they don't count.
+ * a second one, `headers` (which can carry another type) and `**options` say
+ * nothing, so they don't count.
  */
 function pythonAnswersPlainData(lines: readonly string[], row: number): boolean {
   const m = PY_RESPONSE_CALL_RE.exec(lines[row] ?? '');
@@ -5033,15 +5042,14 @@ function pythonAnswersPlainData(lines: readonly string[], row: number): boolean 
   const types: string[] = [];
   let computed = false;
   for (const arg of splitTopLevel(args, ',')) {
-    if (/^\s*\*\*/.test(arg)) return false;
+    if (/^\s*(?:\*\*|headers\s*=)/.test(arg)) return false;
     const kw = /^(?:content_type|mimetype|media_type)\s*=(?!=)/.exec(arg.trim());
     if (!kw) continue;
     const literal = /^(["'])([^"'\\]*)\1$/.exec(arg.trim().slice(kw[0].length).trim());
     if (literal) types.push(literal[2]);
     else computed = true;
   }
-  return !computed && types.length === 1 &&
-    /^\s*[\w.-]+\/[\w.+-]+/.test(types[0]) && !PY_SCRIPTABLE_TYPE_RE.test(types[0]);
+  return !computed && types.length === 1 && PY_DATA_TYPE_RE.test(types[0].trim());
 }
 
 /**
@@ -5060,7 +5068,10 @@ function pythonYieldsPlainData(lines: readonly string[], row: number): boolean {
     limit = at;
     if (/^\s*class\s/.test(text)) return false;
     const def = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(text);
-    if (def) defs.push(def[1]);
+    if (!def) continue;
+    // A decorator can hand the generator to others.
+    if (defs.length === 0 && /^\s*@/.test(lines[k - 1] ?? '')) return false;
+    defs.push(def[1]);
   }
   if (defs.length < 2) return false;
   const use = new RegExp(`\\b${defs[0]}\\b`);
