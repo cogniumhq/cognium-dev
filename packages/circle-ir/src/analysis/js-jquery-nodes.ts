@@ -95,7 +95,7 @@ export function jqueryTakesNodes(source: string): (method: string, line: number)
     if (args.length === 0) return true;
     if (args.length > 1 && !(args.length === 2 && isPlainSecond(args[1]))) return false;
     const { text, at } = args[0];
-    if (isFixedText(text) || text === 'document' || text === 'window') return true;
+    if (isFixedText(text) || /^(?:window|document(?:\.(?:body|head|documentElement|activeElement))?)$/.test(text)) return true;
     if (isSelector(text)) return true;
     return isElement(text, at);
   };
