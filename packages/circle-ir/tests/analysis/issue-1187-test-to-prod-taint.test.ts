@@ -5,8 +5,9 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyzeProject } from '../../src/analyzer.js';
 import { generateFindings } from '../../src/analysis/findings.js';
 import {
-  dropJsTestToProductionTaintPaths,
+  dropTestToProductionTaintPaths,
   isJsTsTestFilePath,
+  isPythonTestFilePath,
 } from '../../src/analysis/test-to-production-taint-gate.js';
 import type { TaintPath } from '../../src/types/index.js';
 
@@ -35,7 +36,46 @@ test('writes', () => {
     expect(isJsTsTestFilePath('src/lib/export.ts')).toBe(false);
   });
 
-  it('dropJsTestToProductionTaintPaths preserves prod→prod and drops test→prod', () => {
+  it('classifies Python test files by the names pytest collects', () => {
+    for (const f of ['app/tests/test_views.py', 'test_views.py', 'app/views_test.py', 'app/conftest.py']) {
+      expect(isPythonTestFilePath(f), f).toBe(true);
+    }
+    for (const f of ['app/views.py', 'app/tests/upload.py', 'app/latest_views.py', 'app/contest.py']) {
+      expect(isPythonTestFilePath(f), f).toBe(false);
+    }
+  });
+
+  it('drops a Python test source for an application sink, and keeps it from an application file', async () => {
+    const report = 'def write_report(name, body):\n    with open(name, "w") as f:\n        f.write(body)\n';
+    const caller = 'from flask import request\nfrom app.report import write_report\n\ndef test_it():\n    name = request.args.get("name")\n    write_report(name, "x")\n';
+    const sources = async (filePath: string, code = caller): Promise<string[]> => (await analyzeProject([
+      { filePath: 'app/report.py', code: report, language: 'python' },
+      { filePath, code, language: 'python' },
+    ])).taint_paths.map((p) => p.source.file);
+    expect(await sources('app/test_report.py', `import pytest\n${caller}`)).toEqual([]);
+    expect(await sources('app/conftest.py')).toEqual([]);
+    // No test library: `test_it` may be wired as a page by `add_url_rule`, or in another file.
+    expect(await sources('app/test_report.py')).toContain('app/test_report.py');
+    expect(await sources('app/ab_test.py', caller.replace('from flask', 'from app.web'))).toContain('app/ab_test.py');
+    expect(await sources('app/test_conn.py', 'from django.http import HttpResponse\nfrom app.report import write_report\n\ndef test_conn(req):\n    write_report(req.GET.get("n"), "x")\n')).toContain('app/test_conn.py');
+    expect(await sources('app/test_mail.py', 'from flask import request\nfrom app.report import write_report\n\nclass Mail(MethodView):\n    def post(self):\n        write_report(request.form.get("n"), "x")\n    def test(self):\n        pass\n')).toContain('app/test_mail.py');
+    expect(await sources('app/speed_test.py', `from unittest import mock\n${caller.replace('def test_it', '@app.route("/test")\ndef test_it')}`)).toContain('app/speed_test.py');
+    expect(await sources('app/make_report.py')).toContain('app/make_report.py');
+    // A handler can have a test's name.
+    expect(await sources('app/test_report.py', caller.replace('def test_it', '@app.route("/test")\ndef test_it'))).toContain('app/test_report.py');
+    expect(await sources('app/speed_test.py', caller.replace('test_it', 'speed'))).toContain('app/speed_test.py');
+    const script = 'import sys\nfrom app.report import write_report\n\ndef main():\n    name = input()\n    write_report(name, "x")\n';
+    expect(await sources('dev/make_report.py', script)).toContain('dev/make_report.py');
+    expect(await sources('dev/stress_test.py', script)).toEqual([]);
+    const load = 'import requests\nfrom app.report import write_report\n\ndef main():\n    r = requests.get("http://localhost/x")\n    write_report(r.json()["n"], "x")\n';
+    expect(await sources('dev/make_report.py', load)).toContain('dev/make_report.py');
+    expect(await sources('dev/stress_test.py', load)).toEqual([]);
+    expect(await sources('app/ab_test.py', `import requests\n${caller.replace('from flask', 'from app.web')}`)).toContain('app/ab_test.py');
+    expect(await sources('app/test_report.py', `import pytest\n${caller.replace('def test_it', '@app.route("/test")\ndef test_it')}`)).toEqual([]);
+    expect(await sources('app/test_report.py', `"""How to test this page:\nimport pytest\n"""\n${caller.replace('def test_it', '@app.route("/test")\ndef test_it')}`)).not.toEqual([]);
+  });
+
+  it('dropTestToProductionTaintPaths preserves prod→prod and drops test→prod', () => {
     const paths: TaintPath[] = [
       {
         id: 'a',
@@ -56,7 +96,7 @@ test('writes', () => {
         confidence: 1,
       },
     ];
-    const out = dropJsTestToProductionTaintPaths(paths);
+    const out = dropTestToProductionTaintPaths(paths);
     expect(out).toHaveLength(1);
     expect(out[0]!.id).toBe('b');
   });

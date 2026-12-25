@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **JS/TS: a minified file with a row for every statement is build output too.** A `*.min.js` file with short rows was read as written code. With at least 20 rows, 60 characters a row, next to no indented row and few rows with spaces around signs it is now minified.
+- **Python: a test file is no longer the source of a finding in application code.** In a project scan, a request built in `test_views.py` that reached a function of the application was reported there. As for JavaScript and TypeScript (#1187), such a path is dropped. A test file is one pytest collects by name (`test_*.py`, `*_test.py`, `conftest.py`); a folder called `tests` is not enough. A request counts as made up only where the file also imports a test library, because a page can be called `test_mail` too.
 
 ## [4.32.0] - 2026-12-26
 
