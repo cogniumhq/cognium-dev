@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710).
 
+### Tests
+
+- **Probe fixtures for #1709 S3 and S4.** Go and Rust secret-shaped pairs (`tests/fixtures/hardcoded-credential-go/`, `hardcoded-credential-rust/`): `hardcoded-credential` (CWE-798) fires on the literal constant and stays clean when the value comes from `os.Getenv` / `std::env::var`. An Express sibling-route pair (`tests/fixtures/missing-auth-middleware-express/`): `missing-auth-middleware` (CWE-862) fires only on the `delete` route that lacks the `requireAuth` its sibling routes use, and stays clean when every route has it. No engine change.
+
 ## [4.30.2] - 2026-12-24
 
 ### Fixed
