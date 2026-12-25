@@ -219,6 +219,8 @@ import { TlsVerifyDisabledPass } from './analysis/passes/tls-verify-disabled-pas
 import { ModuleSideEffectPass } from './analysis/passes/module-side-effect-pass.js';
 import { CacheNoVaryPass } from './analysis/passes/cache-no-vary-pass.js';
 import { JwtVerifyDisabledPass } from './analysis/passes/jwt-verify-disabled-pass.js';
+import { JwtMissingExpiryPass } from './analysis/passes/jwt-missing-expiry-pass.js';
+import { PlaintextPasswordEncoderPass } from './analysis/passes/plaintext-password-encoder-pass.js';
 import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-pass.js';
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
@@ -1765,6 +1767,8 @@ async function analyzeFile(
   if (!disabledPasses.has('module-side-effect'))    pipeline.add(new ModuleSideEffectPass());
   if (!disabledPasses.has('cache-no-vary'))         pipeline.add(new CacheNoVaryPass());
   if (!disabledPasses.has('jwt-verify-disabled'))   pipeline.add(new JwtVerifyDisabledPass());
+  if (!disabledPasses.has('jwt-missing-expiry'))    pipeline.add(new JwtMissingExpiryPass());
+  if (!disabledPasses.has('plaintext-password-encoder')) pipeline.add(new PlaintextPasswordEncoderPass());
   if (!disabledPasses.has('sensitive-data-in-log')) pipeline.add(new SensitiveDataInLogPass());
   if (!disabledPasses.has('redos-regex-literal'))   pipeline.add(new RedosRegexLiteralPass());
   if (!disabledPasses.has('hardcoded-secret-argument')) pipeline.add(new HardcodedSecretArgumentPass());
