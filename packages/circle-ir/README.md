@@ -14,7 +14,7 @@ A high-performance Static Application Security Testing (SAST) library for detect
 - **Taint Analysis**: Track data flow from sources (user input) to sinks (dangerous operations)
 - **Multi-language Support**: Java, JavaScript/TypeScript, Python, Go, Rust, Bash/Shell, HTML, and **C#/.NET (experimental)**
 - **Measured accuracy** (cognium-dev 4.12.0): OWASP BenchmarkJava 90.0% TPR / 3.0% FPR on all 2,740 cases, SecuriBench Micro 88.0% / 6.7%; see [Benchmark Results](#benchmark-results)
-- **36-Pass Pipeline**: 19 security taint passes + 17 reliability/performance/maintainability/architecture quality passes
+- **Pass Pipeline**: security taint passes plus reliability/performance/maintainability/architecture quality passes (see [docs/PASSES.md](docs/PASSES.md) for the registry and counts)
 - **Metrics Engine**: 24 software quality metrics (cyclomatic complexity, Halstead, CBO, RFC, LCOM, DIT, and 4 composite scores)
 - **Cross-File Analysis**: `analyzeProject()` surfaces taint flows that span multiple files
 - **Universal**: Works in Node.js and browsers with environment-agnostic core
