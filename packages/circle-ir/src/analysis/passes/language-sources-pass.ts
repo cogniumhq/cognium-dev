@@ -3187,6 +3187,11 @@ function destructuredObjectExpression(rhs: string): string {
  * be the input object itself (`await`, parentheses, a TypeScript `as` cast or
  * a `|| {}` / `?? {}` fallback around it are allowed), not a call that
  * receives it. The source sits on the line of the bound name.
+ *
+ * The request object itself (`req`, `request`, `ctx`) may be destructured
+ * too: `const { body, query: q } = req` binds `body` to `req.body` and `q`
+ * to `req.query`. A key with no pattern (`app`, `log`) and a `...rest` entry
+ * bind nothing.
  */
 function findJsDestructuredDeclarationSources(
   sourceCode: string,
@@ -3194,6 +3199,65 @@ function findJsDestructuredDeclarationSources(
   types: readonly TypeInfo[],
 ): TaintSource[] {
   const sources: TaintSource[] = [];
+  for (const d of jsDestructuringDeclarations(sourceCode)) {
+    const request = JS_REQUEST_OBJECT.test(d.object);
+    if (!request && !/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(d.object)) continue;
+    const hit = request ? undefined : patterns.find(p => p.pattern.test(d.object));
+    if (!request && !hit) continue;
+    for (const b of d.bindings) {
+      const read = request ? requestBagRead(d.object, b.key) : d.object;
+      const type = request ? patterns.find(p => read !== '' && p.pattern.test(read))?.type : hit?.type;
+      if (!type) continue;
+      const line = b.line;
+      if (sources.some(s => s.line === line && s.variable === b.name)) continue;
+      // The innermost function around the declaration, so the name is matched
+      // only to sinks in that function.
+      let owner: { name: string; span: number } | undefined;
+      for (const t of types) for (const m of t.methods) {
+        if (m.start_line > line || m.end_line < line) continue;
+        const span = m.end_line - m.start_line;
+        if (!owner || span < owner.span) owner = { name: m.name, span };
+      }
+      sources.push({
+        type,
+        location: `{ ${b.name} } = ${read}`,
+        severity: 'high',
+        line,
+        confidence: 1.0,
+        variable: b.name,
+        ...(owner ? { in_method: owner.name } : {}),
+      });
+    }
+  }
+  return sources;
+}
+
+/**
+ * #1782: the request object of a handler, destructured whole
+ * (`const { body, query: q } = req`). Each top-level key is read as
+ * `<object>.<key>` (`requestBagRead`) and matched to the request patterns, so
+ * only the bags they cover (`body`, `query`, …) bind a source.
+ */
+const JS_REQUEST_OBJECT = /^(?:req|request|ctx)$/;
+
+/** `req.body` for the key `body` of a pattern on `req`; '' for a `...rest` entry. */
+function requestBagRead(object: string, key: string | undefined): string {
+  return key ? `${object}.${key}` : '';
+}
+
+/**
+ * Every `const|let|var { … } = <rhs>` declaration: its line, the right-hand
+ * side (to the end of the line or the `;`), the object it reads
+ * (`destructuredObjectExpression`) and each name the pattern binds, with the
+ * line of that name and the top-level key it comes from.
+ */
+function jsDestructuringDeclarations(sourceCode: string): Array<{
+  line: number;
+  rhs: string;
+  object: string;
+  bindings: Array<{ name: string; line: number; key?: string }>;
+}> {
+  const out: Array<{ line: number; rhs: string; object: string; bindings: Array<{ name: string; line: number; key?: string }> }> = [];
   const lineStarts: number[] = [0];
   for (let i = 0; i < sourceCode.length; i++) if (sourceCode[i] === '\n') lineStarts.push(i + 1);
   const lineAt = (offset: number): number => {
@@ -3212,33 +3276,18 @@ function findJsDestructuredDeclarationSources(
     const eq = /^\s*(?::[^=;]*?)?=(?![>=])\s*/.exec(sourceCode.slice(close));
     if (!eq) continue;
     const rhs = (/^[^;\n]*/.exec(sourceCode.slice(close + eq[0].length))?.[0] ?? '').trim();
-    const object = destructuredObjectExpression(rhs);
-    if (!/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(object)) continue;
-    const hit = patterns.find(p => p.pattern.test(object));
-    if (!hit) continue;
-    for (const b of objectPatternBindings(sourceCode, open + 1, close - 1)) {
-      const line = lineAt(b.offset);
-      if (sources.some(s => s.line === line && s.variable === b.name)) continue;
-      // The innermost function around the declaration, so the name is matched
-      // only to sinks in that function.
-      let owner: { name: string; span: number } | undefined;
-      for (const t of types) for (const m of t.methods) {
-        if (m.start_line > line || m.end_line < line) continue;
-        const span = m.end_line - m.start_line;
-        if (!owner || span < owner.span) owner = { name: m.name, span };
-      }
-      sources.push({
-        type: hit.type,
-        location: `{ ${b.name} } = ${object}`,
-        severity: 'high',
-        line,
-        confidence: 1.0,
-        variable: b.name,
-        ...(owner ? { in_method: owner.name } : {}),
-      });
-    }
+    out.push({
+      line: lineAt(m.index!),
+      rhs,
+      object: destructuredObjectExpression(rhs),
+      bindings: objectPatternBindings(sourceCode, open + 1, close - 1).map(b => ({
+        name: b.name,
+        line: lineAt(b.offset),
+        ...(b.key !== undefined ? { key: b.key } : {}),
+      })),
+    });
   }
-  return sources;
+  return out;
 }
 
 /** Index just past the `}` matching the `{` at `open`, or -1. */
@@ -3402,8 +3451,13 @@ function graphqlPatternNames(param: string): string[] {
   return objectPatternBindings(t, 1, close - 1).map(b => b.name);
 }
 
-function objectPatternBindings(text: string, from: number, to: number): Array<{ name: string; offset: number }> {
-  const out: Array<{ name: string; offset: number }> = [];
+/**
+ * Every name an object pattern's entries between `from` and `to` bind, with
+ * the property `key` of the top-level entry it comes from (`{ body: { id } }`
+ * binds `id` under `body`; a `...rest` entry has no key).
+ */
+function objectPatternBindings(text: string, from: number, to: number): Array<{ name: string; offset: number; key?: string }> {
+  const out: Array<{ name: string; offset: number; key?: string }> = [];
   let depth = 0;
   let start = from;
   const entries: Array<[number, number]> = [];
@@ -3421,21 +3475,22 @@ function objectPatternBindings(text: string, from: number, to: number): Array<{ 
     if (body.trim() === '') continue;
     const rest = /^\.\.\.\s*([A-Za-z_$][\w$]*)\s*$/.exec(body.trimEnd());
     if (rest) { out.push({ name: rest[1]!, offset: at + body.indexOf(rest[1]!) }); continue; }
-    const keyed = /^(?:[A-Za-z_$][\w$]*|'[^']*'|"[^"]*")\s*:\s*/.exec(body);
+    const keyed = /^([A-Za-z_$][\w$]*|'[^']*'|"[^"]*")\s*:\s*/.exec(body);
     if (keyed) {
+      const key = keyed[1]!.replace(/^['"]|['"]$/g, '');
       const targetAt = at + keyed[0].length;
       const target = body.slice(keyed[0].length);
       if (target.startsWith('{')) {
         const end = matchBrace(text, targetAt);
-        if (end > 0) out.push(...objectPatternBindings(text, targetAt + 1, end - 1));
+        if (end > 0) out.push(...objectPatternBindings(text, targetAt + 1, end - 1).map(b => ({ ...b, key })));
         continue;
       }
       const id = /^([A-Za-z_$][\w$]*)\s*(?:=[\s\S]*)?$/.exec(target.trimEnd());
-      if (id) out.push({ name: id[1]!, offset: targetAt });
+      if (id) out.push({ name: id[1]!, offset: targetAt, key });
       continue;
     }
     const short = /^([A-Za-z_$][\w$]*)\s*(?:=[\s\S]*)?$/.exec(body.trimEnd());
-    if (short) out.push({ name: short[1]!, offset: at });
+    if (short) out.push({ name: short[1]!, offset: at, key: short[1]! });
   }
   return out;
 }
@@ -5102,12 +5157,21 @@ export function buildJavaScriptTaintedVars(
   sourceCode: string,
   language: string,
   seeds?: ReadonlyMap<string, number>,
-  /** Filled with the names that are tainted only through an array write or a loop variable (#1765). */
+  /**
+   * Filled with the names that are tainted only through an array write, a
+   * loop variable (#1765) or a destructuring declaration (#1782).
+   */
   viaContainer: Set<string> = new Set(),
 ): Map<string, number> {
   if (!['javascript', 'typescript'].includes(language)) return new Map();
   const tainted = new Map<string, number>(seeds ?? []);
   const lines = sourceCode.split('\n');
+  const destructurings = new Map<number, ReturnType<typeof jsDestructuringDeclarations>>();
+  for (const d of jsDestructuringDeclarations(sourceCode)) {
+    const at = destructurings.get(d.line) ?? [];
+    at.push(d);
+    destructurings.set(d.line, at);
+  }
   const lookupTables = constLookupTables(sourceCode, language);
 
   // Seed with WebSocket `.on('message', cb)` callback-param names (#213
@@ -5198,6 +5262,21 @@ export function buildJavaScriptTaintedVars(
         if (!tainted.has(lhs) && !isDirectSource && mentioned.every((v) => viaContainer.has(v))) viaContainer.add(lhs);
         else if (isDirectSource || mentioned.some((v) => !viaContainer.has(v))) viaContainer.delete(lhs);
         tainted.set(lhs, i + 1);
+      }
+    }
+    // #1782: `const { body } = req`, `const { name } = req.body` and
+    // `const { name } = body` with `body` tainted bind tainted names. Like the
+    // container names above, they keep sinks but do not start dropping them.
+    for (const d of destructurings.get(i + 1) ?? []) {
+      const request = JS_REQUEST_OBJECT.test(d.object);
+      const whole = !request && (
+        JS_TAINTED_PATTERNS.some((p) => p.pattern.test(d.rhs)) || [...tainted.keys()].some((v) => mentionsName(d.rhs, v)));
+      for (const b of d.bindings) {
+        if (tainted.has(b.name)) continue;
+        const read = requestBagRead(d.object, b.key);
+        if (!whole && !(request && read !== '' && JS_TAINTED_PATTERNS.some((p) => p.pattern.test(read)))) continue;
+        tainted.set(b.name, b.line);
+        viaContainer.add(b.name);
       }
     }
     // #1765: `parts.push(q)` / `parts.unshift(q)` puts `q` into `parts`, so a
