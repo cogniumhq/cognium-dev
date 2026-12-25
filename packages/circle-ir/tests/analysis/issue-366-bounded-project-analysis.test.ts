@@ -34,7 +34,7 @@
  * is the only interruption point available without worker threads. That is
  * sufficient precisely because no single file is pathological here.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { analyzeProject, initAnalyzer } from '../../src/analyzer.js';
 
 /** A small Java file that participates in cross-file resolution. */
@@ -88,6 +88,20 @@ describe('#366 analyzeProject is bounded', () => {
     expect(r.files.length).toBeGreaterThan(0);
     expect(r.meta).toBeDefined();
     expect(r.type_hierarchy).toBeDefined();
+  });
+
+  it('analyses the first file even when the budget was spent before it (#1788)', async () => {
+    // Every reading of the clock is 10 ms after the last, so a 1 ms budget is
+    // already spent when the first file is reached.
+    let now = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 10));
+    try {
+      const r = await analyzeProject(FILES, { perFileBudgetMs: 1 });
+      expect(r.files).toHaveLength(1);
+      expect(r.per_file_budget_exceeded).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('bounds the cross-file phase, leaving the per-file phase untouched', async () => {
