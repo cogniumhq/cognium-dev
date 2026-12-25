@@ -145,6 +145,70 @@ const JAVA_FACTORY_CHAINED_RE =
 
 const PY_LXML_PARSER_INSECURE_DEFAULT_RE = /\bresolve_entities\s*=\s*False\b/;
 
+/** `os.path.join(os.path.dirname(__file__), 'a', 'b')` with literal segments only. */
+const PY_JOIN_DIRNAME_FILE_RE =
+  /os\.path\.join\s*\(\s*os\.path\.dirname\s*\(\s*__file__\s*\)(?:\s*,\s*(?:'[^']*'|"[^"]*"))*\s*\)/;
+
+function isPythonLiteralPath(expr: string): boolean {
+  const t = expr.trim();
+  return (
+    (t.startsWith("'") && t.endsWith("'") && t.length >= 2) ||
+    (t.startsWith('"') && t.endsWith('"') && t.length >= 2)
+  );
+}
+
+function isPythonBundledJoinExpr(expr: string): boolean {
+  const t = expr.trim();
+  if (!PY_JOIN_DIRNAME_FILE_RE.test(t)) return false;
+  const open = t.indexOf('(');
+  const close = t.lastIndexOf(')');
+  if (open < 0 || close <= open) return false;
+  const inner = t.slice(open + 1, close);
+  const parts = inner.split(',').map((p) => p.trim());
+  if (parts.length < 2) return false;
+  if (!/^os\.path\.dirname\s*\(\s*__file__\s*\)$/.test(parts[0]!)) return false;
+  return parts.slice(1).every((p) => isPythonLiteralPath(p));
+}
+
+function findPythonVarInitExpr(
+  code: string,
+  callLine: number,
+  varName: string,
+): string | null {
+  const lines = code.split('\n');
+  const assignRe = new RegExp(
+    `^\\s*${varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*(.+)$`,
+  );
+  for (let i = callLine - 2; i >= 0; i--) {
+    const m = lines[i]?.match(assignRe);
+    if (m?.[1]) return m[1].replace(/\s*#.*$/, '').trim();
+  }
+  return null;
+}
+
+/** Parse input path is fixed at deploy time (module dir + literals, or a literal path). */
+function isPythonBundledResourcePath(code: string, call: CallInfo): boolean {
+  const arg = call.arguments[0];
+  if (!arg) return false;
+  let expr = (arg.expression ?? '').trim();
+  if (!expr && arg.literal != null) expr = arg.literal;
+  if (!expr && arg.variable) {
+    const traced = findPythonVarInitExpr(code, call.location.line, arg.variable);
+    if (traced) expr = traced;
+    else expr = arg.variable;
+  }
+  if (!expr) return false;
+  if (isPythonLiteralPath(expr)) return true;
+  if (isPythonBundledJoinExpr(expr)) return true;
+  if (/^[\w.]+$/.test(expr)) {
+    const traced = findPythonVarInitExpr(code, call.location.line, expr);
+    if (traced) {
+      return isPythonLiteralPath(traced) || isPythonBundledJoinExpr(traced);
+    }
+  }
+  return false;
+}
+
 interface Detection {
   pattern: string;
   api: string;
@@ -238,6 +302,7 @@ export class XmlEntityExpansionPass
       for (const call of graph.ir.calls) {
         const det = this.detectPythonCall(call);
         if (!det) continue;
+        if (isPythonBundledResourcePath(code, call)) continue;
         const line = call.location.line;
         findings.push({ line, language, ...det });
         ctx.addFinding({
