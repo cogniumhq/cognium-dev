@@ -91,6 +91,67 @@ export default app;
     expect(await flowsOf(listRoute('    parts.push(escapeHtml(x));'), 'escaped.js', 'xss')).toEqual([]);
   });
 
+  // One-line loops: the request is read in the loop header, on the push's own
+  // line. Only the call's arguments are what the line adds to the array.
+  const oneLine = (init: string, update: string, read: string) => `
+const express = require('express');
+const escapeHtml = require('escape-html');
+const DOMPurify = require('dompurify');
+const app = express();
+app.get('/one', (req, res) => {
+  ${init}
+  for (const p of String(req.query.q).split(',')) ${update};
+  res.send(${read});
+});
+`;
+
+  it.each([
+    ['escapeHtml(p)'],
+    ['DOMPurify.sanitize(p)'],
+    ['parseInt(p, 10)'],
+  ])('a one-line loop that pushes %s stays clean, like its += twin', async (value) => {
+    expect(await flowsOf(oneLine('const parts = [];', `parts.push(${value})`, "parts.join('')"), 'one-push.js', 'xss'))
+      .toEqual([]);
+    expect(await flowsOf(oneLine("let parts = '';", `parts += ${value}`, 'parts'), 'one-plus.js', 'xss'))
+      .toEqual([]);
+  });
+
+  it('a one-line loop that pushes the raw value reports', async () => {
+    const got = await flowsOf(oneLine('const parts = [];', 'parts.push(p)', "parts.join('')"), 'one-raw.js', 'xss');
+    expect(got.map((f) => f.sink_line)).toEqual([9]);
+  });
+
+  it('a push with a number and the raw value reports', async () => {
+    const got = await flowsOf(oneLine('const parts = [];', 'parts.push(p.length, p)', "parts.join('')"), 'one-mixed.js', 'xss');
+    expect(got.map((f) => f.sink_line)).toEqual([9]);
+  });
+
+  const lengths = (init: string, update: string, read: string) => `
+const express = require('express');
+const db = require('./db');
+const app = express();
+app.get('/lens', (req, res) => {
+  ${init}
+  for (const p of String(req.query.q).split(',')) {
+    ${update};
+  }
+  db.query('SELECT * FROM t LIMIT ' + ${read});
+  res.end();
+});
+`;
+
+  it('pushing only numbers stays clean, like its += twin', async () => {
+    expect(await flowsOf(lengths('const lens = [];', 'lens.push(p.length)', "lens.join(',')"), 'lens-push.js', 'sql_injection'))
+      .toEqual([]);
+    expect(await flowsOf(lengths("let lens = '';", 'lens += p.length', 'lens'), 'lens-plus.js', 'sql_injection'))
+      .toEqual([]);
+  });
+
+  it('pushing a number next to the raw value reports', async () => {
+    const got = await flowsOf(lengths('const lens = [];', 'lens.push(p.length, p)', "lens.join(',')"), 'lens-mixed.js', 'sql_injection');
+    expect(got.map((f) => f.sink_line)).toEqual([10]);
+  });
+
   it('constant loop data stays clean', async () => {
     const xp = await flowsOf(`
 import express, { Request, Response } from 'express';

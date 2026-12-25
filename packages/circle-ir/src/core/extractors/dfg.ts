@@ -1155,7 +1155,8 @@ function jsGlobalPropertyName(node: Node): string | null {
 
 /**
  * The receiver of a JS/TS `name.push(…)` / `name.unshift(…)` call with at least
- * one argument, when the receiver is a plain identifier; otherwise null.
+ * one argument that is not a number, when the receiver is a plain identifier;
+ * otherwise null.
  */
 function jsArrayAppendReceiver(node: Node): string | null {
   if (node.type !== 'call_expression') return null;
@@ -1168,6 +1169,8 @@ function jsArrayAppendReceiver(node: Node): string | null {
   if (method !== 'push' && method !== 'unshift') return null;
   const args = node.childForFieldName('arguments');
   if (!args || args.namedChildCount === 0) return null;
+  // Numbers carry no text, as for `+=` (`lens.push(p.length)`).
+  if (args.namedChildren.every(a => isNumberValue(a))) return null;
   return getNodeText(obj);
 }
 

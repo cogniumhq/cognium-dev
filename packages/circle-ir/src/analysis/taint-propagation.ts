@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
-import { isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
+import { appendedValueText, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
@@ -1272,7 +1272,7 @@ function isCleanedSeed(
   const sans = sanitizersByLine.get(seed.line);
   if (!sans) return false;
   const text = lineText(seed.line);
-  const rhs = text?.slice(text.indexOf('=') + 1);
+  const rhs = appendedValueText(defById.get(seed.defId), text) ?? text?.slice(text.indexOf('=') + 1);
   if (!rhs) return true;
   const sinkTypes = new Set(sans.flatMap(s => s.sanitizes));
   return !(chainsByToDef.get(seed.defId) ?? []).some(chain => {
@@ -1313,7 +1313,7 @@ export function rawValueReachesThroughCompound(
     const sans = (sanitizersByLine.get(def.line) ?? []).filter(s => sanitizerCoversSink(s, sinkType));
     let from = (chainsByToDef.get(id) ?? []).map(chain => defById.get(chain.from_def)).filter(d => d !== undefined);
     if (sans.length > 0) {
-      const rhs = text === undefined ? undefined : text.slice(text.indexOf('=') + 1);
+      const rhs = appendedValueText(def, text) ?? (text === undefined ? undefined : text.slice(text.indexOf('=') + 1));
       from = from.filter(d => d.variable === def.variable
         ? isCompound
         : rhs !== undefined && identifierOutsideSanitizerCallsInText(d.variable, rhs, sans, sinkType) === true);
