@@ -524,6 +524,9 @@ function withoutScriptExtension(file: string): string {
   return file.replace(/\.(?:d\.)?[cm]?[jt]sx?$/, '');
 }
 
+/** Languages whose files call each other's functions. */
+const JS_FAMILY: ReadonlySet<string> = new Set(['javascript', 'typescript', 'tsx', 'vue', 'html']);
+
 /**
  * Can the module specifier `spec`, imported in `fromFile`, name `file`? A
  * relative specifier must resolve to it (`./ping.service`, `./ping.service.js`,
@@ -708,6 +711,13 @@ export class CrossFileResolver {
       }
     } else if (lang === 'python') {
       resolved = this.resolvePythonImportedCall(call, fromFile);
+      if (!resolved && this.isPythonImportedName(call, fromFile)) {
+        resolved = this.resolveByMethodName(call, fromFile, true);
+        if (!resolved) {
+          this.unresolvedCalls.add(cacheKey);
+          return undefined;
+        }
+      }
     } else if (lang === 'go') {
       // A call on a value is the method of the value's static type, or no
       // project method at all; a plain or package-qualified call is a
@@ -982,6 +992,17 @@ export class CrossFileResolver {
       resolution: 'exact',
       moduleExport: true,
     };
+  }
+
+  /**
+   * Python: is the called name imported (`from django.shortcuts import render`)?
+   * Then the call is a function or a class, and no method of a project class
+   * that shares the name.
+   */
+  private isPythonImportedName(call: CallInfo, fromFile: string): boolean {
+    const ir = this.fileIRs.get(fromFile);
+    return !call.receiver && !!ir && !ir.types.some(t => t.methods.some(m => m.name === call.method_name))
+      && ir.imports.some(i => !i.is_wildcard && (i.alias ?? i.imported_name) === call.method_name);
   }
 
   /** Python project files by module name (file stem, or package directory for `__init__.py`). */
@@ -1611,16 +1632,29 @@ export class CrossFileResolver {
     return this.resolveByMethodName(call, fromFile);
   }
 
+  /** The language of a file; JavaScript, TypeScript and the scripts of a page or component count as one, and so do C and C++. */
+  private languageFamily(file: string): string | undefined {
+    const language = this.fileIRs.get(file)?.meta.language;
+    if (language === 'cpp') return 'c';
+    return language !== undefined && JS_FAMILY.has(language) ? 'javascript' : language;
+  }
+
   /**
-   * Resolve by searching all known methods
+   * Resolve by searching all known methods; with `functionsOnly`, only among
+   * the functions a module declares outside a class.
    */
-  private resolveByMethodName(call: CallInfo, fromFile: string): ResolvedCall | undefined {
+  private resolveByMethodName(call: CallInfo, fromFile: string, functionsOnly = false): ResolvedCall | undefined {
     // Get all possible FQNs for the method name
     const possibleFqns = this.symbolTable.getPossibleFqns(call.method_name);
 
+    // A name found so is never one in a file of another language: `$el.data('rows')`
+    // in a page script is not the Python method `Store.data`.
+    const family = this.languageFamily(fromFile);
+
     for (const fqn of possibleFqns) {
       const symbol = this.symbolTable.getSymbol(fqn);
-      if (symbol && symbol.kind === 'method') {
+      if (functionsOnly && !symbol?.parentType?.endsWith('<module>')) continue;
+      if (symbol && symbol.kind === 'method' && this.languageFamily(symbol.file) === family) {
         return {
           call,
           sourceFile: fromFile,
