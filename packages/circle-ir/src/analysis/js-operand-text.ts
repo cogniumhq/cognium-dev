@@ -811,7 +811,8 @@ export function jsAssignedValueText(def: JsValueAt, lineText: (line: number) => 
   const segments = span.text.split('\n');
   const last = def.line + segments.length - 1;
   const end = (segments.length === 1 ? span.column : 0) + segments[segments.length - 1]!.length;
-  if (CONTINUES_EXPRESSION.test(jsCodeAfter(lineText, last, end))) return undefined;
+  const after = jsCodeAfter(lineText, last, end);
+  if (after === undefined || CONTINUES_EXPRESSION.test(after)) return undefined;
   // The span reader does not know regex literals, so a `;` or `,` inside one
   // could end the value early: a value with a `/` outside strings is not judged.
   const masked = maskJsLiterals(span.text);
@@ -826,9 +827,10 @@ export function jsAssignedValueText(def: JsValueAt, lineText: (line: number) => 
 
 /**
  * The text from column `column` of `line` on, without leading spaces, line
- * breaks and comments (a few lines at most): what the code goes on with.
+ * breaks and comments (16 lines at most): what the code goes on with. Empty
+ * at the end of the file; undefined when the look-ahead ends first.
  */
-function jsCodeAfter(lineText: (line: number) => string | undefined, line: number, column: number): string {
+function jsCodeAfter(lineText: (line: number) => string | undefined, line: number, column: number): string | undefined {
   let s = (lineText(line) ?? '').slice(column);
   let inComment = false;
   for (let n = 0; n < 16; n++) {
@@ -849,5 +851,7 @@ function jsCodeAfter(lineText: (line: number) => string | undefined, line: numbe
     if (next === undefined) return '';
     s = next;
   }
-  return s;
+  // #1795: only comments and blank lines as far as the look-ahead goes; what
+  // follows them is not known.
+  return undefined;
 }
