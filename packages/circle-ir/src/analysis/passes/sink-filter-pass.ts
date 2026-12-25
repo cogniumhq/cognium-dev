@@ -16,6 +16,7 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
@@ -4777,6 +4778,12 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           !SERVER_SIGNAL_RE.test(ctx.code)) {
         filtered = filtered.filter(sink => sink.type !== 'ssrf');
       }
+    }
+
+    // Stage 15j5 — JS/TS: jQuery given elements, selectors or fixed markup.
+    if (['javascript', 'typescript', 'html'].includes(language) && filtered.some(sink => sink.type === 'xss')) {
+      const takesNodes = jqueryTakesNodes(ctx.code);
+      filtered = filtered.filter(sink => sink.type !== 'xss' || !takesNodes(sink.method ?? '', sink.line));
     }
 
     // Stage 15i — JS/TS ssrf: fixed-host URL template. (cognium-ai#279 R-6)
