@@ -11,14 +11,14 @@
  * Depends on: sink-filter, constant-propagation
  */
 
-import type { DFGDef, MethodInfo, TaintFlowInfo, TaintSanitizer } from '../../types/index.js';
+import type { CFGBlock, DFGDef, MethodInfo, TaintFlowInfo, TaintSanitizer } from '../../types/index.js';
 import type { CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, jsOperandDroppedFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers } from '../taint-propagation.js';
+import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
@@ -1360,6 +1360,14 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         sanitizersByLine.set(san.line, arr);
       }
       const codeLines = typeof ctx.code === 'string' ? ctx.code.split('\n') : undefined;
+      // #1792: one answer to "does the raw value reach this use" per file.
+      const jsRawReach = jsCodeLines
+        ? jsRawReachFinder(graph, line => jsCodeLines[line - 1], sanitizersByLine, jsOperandDropped)
+        : undefined;
+      // #1795: the sanitizers of a value over several lines count on its first line.
+      let walkSans: typeof sanitizersByLine | undefined;
+      const walkSanitizers = (): typeof sanitizersByLine =>
+        (walkSans ??= jsCodeLines ? withValueSpanSanitizers(graph, line => jsCodeLines[line - 1], sanitizersByLine) : sanitizersByLine);
       // True unless every def at `line` among `visited` is provably off this
       // flow: not a variable on its path, and a complete backward walk from it
       // never reaches `sourceLine`.
@@ -1480,9 +1488,22 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
               if (u.variable === sinkVar && u.def_id !== null && u.def_id !== undefined) starts.push(u.def_id);
             }
             everyChainCovered = starts.length > 0 && starts.every(id =>
-              !hasUncoveredChain(id, f.sink_type, f.source_line, graph, sanitizersByLine, codeLines));
+              !hasUncoveredChain(id, f.sink_type, f.source_line, graph, walkSanitizers(), codeLines));
           }
           return everyChainCovered;
+        };
+        // #1792: a JS/TS numeric conversion is credited unless a chain from a
+        // def that reaches the sink is found to carry the raw value past it.
+        let rawPastConversion: boolean | undefined;
+        const rawReachesPastConversion = (): boolean => {
+          if (rawPastConversion === undefined) {
+            const starts: number[] = [];
+            for (const u of usesAtSink) {
+              if (u.variable === sinkVar && u.def_id !== null && u.def_id !== undefined) starts.push(u.def_id);
+            }
+            rawPastConversion = jsRawReach !== undefined && jsRawReach(starts, f.sink_line, f.source_line, f.sink_type);
+          }
+          return rawPastConversion;
         };
         for (const use of usesAtSink) {
           if (use.variable !== sinkVar) continue;
@@ -1512,7 +1533,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             // Mirrors the identical bound applied in
             // `taint-propagation.ts::checkSanitized` site #2 (#249).
             if (line < f.source_line) continue;
-            const sansAtLine = sanitizersByLine.get(line);
+            const sansAtLine = walkSanitizers().get(line);
             if (!sansAtLine || sansAtLine.length === 0) continue;
             // cognium-dev#348: the walk visits every contributor of the sink
             // value. In `clean = a.replaceAll(..); msg = clean + b; log(msg)`
@@ -1525,6 +1546,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
               // (`mixed = shown + b`, then `copy = mixed`) must not let an
               // encoder on one operand drop unrestricted taint from another.
               if (isHtmlContextEncoderSanitizer(san) && !htmlEncoderCoversEveryChain()) continue;
+              if (isJsNumericConversion(san) && rawReachesPastConversion()) continue;
               return false;
             }
           }

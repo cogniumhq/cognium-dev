@@ -235,39 +235,52 @@ function parameterNames(text: string): string[] | undefined {
 }
 
 /**
- * True when the callback text `arg` returns only constants, or its own index:
- * `() => '?'`, `(_, i) => '$' + (i + 1)`, `function () { return '?'; }`.
+ * The parameter names and the returned expression (from masked text) of the
+ * callback text `arg`: `(x, i) => <expr>`, `x => { return <expr>; }`,
+ * `function (x) { return <expr>; }`. Undefined for any other shape, an
+ * `async` callback, or a body with more than one statement.
  */
-function isConstantCallback(arg: string, masked: string): boolean {
+function callbackReturn(arg: string, masked: string): { names: string[]; body: string } | undefined {
   let params: string;
   let body: string;
   const fn = /^\s*function\b/.test(masked);
   if (fn) {
     const open = masked.indexOf('(');
     const close = open < 0 ? -1 : closingBracket(masked, open);
-    if (close < 0) return false;
+    if (close < 0) return undefined;
     params = arg.slice(open, close + 1);
     body = masked.slice(close + 1).trim();
   } else {
     const arrow = masked.indexOf('=>');
-    if (arrow <= 0) return false;
+    if (arrow <= 0) return undefined;
     params = arg.slice(0, arrow);
-    if (/^\s*async\b/.test(params)) return false;
+    if (/^\s*async\b/.test(params)) return undefined;
     body = masked.slice(arrow + 2).trim();
   }
   const names = parameterNames(params);
-  if (!names) return false;
+  if (!names) return undefined;
   if (body.startsWith('{')) {
     // `{ return <expr>; }` and nothing else.
-    if (!body.endsWith('}')) return false;
+    if (!body.endsWith('}')) return undefined;
     const inner = body.slice(1, -1).trim();
-    if (!/^return\b/.test(inner)) return false;
+    if (!/^return\b/.test(inner)) return undefined;
     body = inner.slice('return'.length).trim();
     if (body.endsWith(';')) body = body.slice(0, -1).trim();
   } else if (fn) {
-    return false;
+    return undefined;
   }
-  if (body === '' || body.includes(';')) return false;
+  if (body === '' || body.includes(';')) return undefined;
+  return { names, body };
+}
+
+/**
+ * True when the callback text `arg` returns only constants, or its own index:
+ * `() => '?'`, `(_, i) => '$' + (i + 1)`, `function () { return '?'; }`.
+ */
+function isConstantCallback(arg: string, masked: string): boolean {
+  const cb = callbackReturn(arg, masked);
+  if (!cb) return false;
+  const { names, body } = cb;
   const index = names[1];
   // Every name the body reads is its index or a constant word; a name after a
   // `.` is a property (`'?'.repeat(2)`).
@@ -283,6 +296,26 @@ function isConstantCallback(arg: string, masked: string): boolean {
     return false;
   }
   return true;
+}
+
+/**
+ * #1792: true when the callback text `arg` returns its first parameter
+ * converted to a number: `(x) => parseInt(x, 10)`, `x => Number(x)`,
+ * `function (x) { return parseFloat(x); }`, `(x) => +x`, `(x) => x | 0`.
+ * Like `.map(Number)`, the result keeps none of the element's text. False
+ * when the conversion is a name the file binds.
+ */
+function isConvertingCallback(arg: string, masked: string, scope: JsOperandScope): boolean {
+  const cb = callbackReturn(arg, masked);
+  const param = cb?.names[0];
+  if (!cb || !param) return false;
+  const call = /^(Number\.parseInt|Number\.parseFloat|Number|parseInt|parseFloat)\s*\(([^()]*)\)$/.exec(cb.body);
+  if (call) {
+    if (scope.binds(call[1]!.split('.')[0]!)) return false;
+    const args = call[2]!.split(',').map(a => a.trim());
+    return args[0] === param && args.slice(1).every(a => /^\d+$/.test(a));
+  }
+  return jsValueIsConverted(cb.body);
 }
 
 /** True when `arg` is a single literal: a string, number, boolean or `null`. */
@@ -510,7 +543,7 @@ function chainVerdict(text: string, masked: string, name: string, from: number, 
           } else if (!scope.definesFunction(callee.split('.')[0]!)) {
             mapped = callee;
           }
-        } else if (isConstantCallback(argText, argMasked)) {
+        } else if (isConstantCallback(argText, argMasked) || isConvertingCallback(argText, argMasked, scope)) {
           return NONE;
         }
       } else if (member === 'fill' && single && isLiteral(argText)) {
@@ -811,7 +844,8 @@ export function jsAssignedValueText(def: JsValueAt, lineText: (line: number) => 
   const segments = span.text.split('\n');
   const last = def.line + segments.length - 1;
   const end = (segments.length === 1 ? span.column : 0) + segments[segments.length - 1]!.length;
-  if (CONTINUES_EXPRESSION.test(jsCodeAfter(lineText, last, end))) return undefined;
+  const after = jsCodeAfter(lineText, last, end);
+  if (after === undefined || CONTINUES_EXPRESSION.test(after)) return undefined;
   // The span reader does not know regex literals, so a `;` or `,` inside one
   // could end the value early: a value with a `/` outside strings is not judged.
   const masked = maskJsLiterals(span.text);
@@ -826,9 +860,10 @@ export function jsAssignedValueText(def: JsValueAt, lineText: (line: number) => 
 
 /**
  * The text from column `column` of `line` on, without leading spaces, line
- * breaks and comments (a few lines at most): what the code goes on with.
+ * breaks and comments (16 lines at most): what the code goes on with. Empty
+ * at the end of the file; undefined when the look-ahead ends first.
  */
-function jsCodeAfter(lineText: (line: number) => string | undefined, line: number, column: number): string {
+function jsCodeAfter(lineText: (line: number) => string | undefined, line: number, column: number): string | undefined {
   let s = (lineText(line) ?? '').slice(column);
   let inComment = false;
   for (let n = 0; n < 16; n++) {
@@ -849,5 +884,7 @@ function jsCodeAfter(lineText: (line: number) => string | undefined, line: numbe
     if (next === undefined) return '';
     s = next;
   }
-  return s;
+  // #1795: only comments and blank lines as far as the look-ahead goes; what
+  // follows them is not known.
+  return undefined;
 }

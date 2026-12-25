@@ -36,7 +36,8 @@ import { maskStringLiteralsForTokenScan } from './string-mask.js';
 import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
-import { jsAssignedValueText, jsValueIsConverted } from '../js-operand-text.js';
+import { jsAssignedValueText, jsValueIsConverted, maskJsLiterals, type JsValueAt } from '../js-operand-text.js';
+import { defValueSpan } from '../dfg-walk.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
@@ -3058,6 +3059,37 @@ function destructuredRequestPatterns(sourceCode: string): Array<{ pattern: RegEx
   return out;
 }
 
+/**
+ * #1795: the lines after the first of a JS/TS value assigned at `at` (the
+ * name written and its column), when the value goes on below its line and
+ * its end is found: `v = '<p>' +` then `req.query.b;`. Each line keeps its
+ * line break; comments are dropped and the test of a `test ? a : b` is
+ * blanked, as the value reader does. Empty for a value on one line, a value
+ * whose end is not found or that holds a `/`, a value with an object
+ * passed to a call, and a value that holds a function or a class
+ * (`handler = async (req, res) => { … }` is not the request data its body
+ * reads).
+ */
+function jsValueContinuation(at: JsValueAt, lineAt: (line: number) => string | undefined): string {
+  const span = defValueSpan(at, lineAt);
+  if (!span || span.open || span.endLine <= at.line) return '';
+  const rest = span.text.slice(span.text.indexOf('\n'));
+  // A `/` may open a regex literal the span reader took for a comment or a
+  // division, so its end is not certain.
+  const masked = maskJsLiterals(span.text);
+  if (masked === undefined || masked.includes('/') || /=>|\b(?:function|class)\b|\)\s*\{/.test(masked)) return '';
+  // An object passed to a call (`fetch(url, {` … `headers: { … } })`) is an
+  // argument, not the value: what it reads is not what the call returns.
+  let parens = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === '(') parens++;
+    else if (c === ')') parens--;
+    else if (c === '{' && parens > 0 && masked[i - 1] !== '$') return '';
+  }
+  return rest;
+}
+
 function findJavaScriptAssignmentSources(
   sourceCode: string,
   language: string,
@@ -3115,18 +3147,22 @@ function findJavaScriptAssignmentSources(
         // reads to this variable (`a = 1; b = req.query.t`).
         rhs = rhsOwnStmt.exec(rhs)?.[0] ?? rhs;
       }
+      const nameColumn = (assignmentMatch.index ?? 0) + (/^(?:(?:var|let|const)\s+)?/.exec(assignmentMatch[0])?.[0].length ?? 0);
+      const at = { variable: varName, line: lineNumber, column: nameColumn };
+      // #1795: a value that goes on below its line (`v = '<p>' +` then
+      // `req.query.b;`) is read over all its lines.
+      rhs += jsValueContinuation(at, jsLineAt);
       if (isConstTableLookup(rhs, lookupTables)) continue;
       // #992: `v = pick(req.query.x)` where the same-file `pick` returns no
       // parameter (a literal, or a literal slot of a local array) — the request
       // value goes in but never comes out.
-      const wholeCall = /^\s*([A-Za-z_$][\w$]*)\s*\(.*\)\s*;?\s*$/.exec(rhs);
+      const wholeCall = /^\s*([A-Za-z_$][\w$]*)\s*\([^]*\)\s*;?\s*$/.exec(rhs);
       if (wholeCall && jsHelperReturnsNoParam(sourceCode, wholeCall[1]!)) continue;
       // #1784: `v = +req.query.limit`, `v = req.query.n | 0`: only a number or
       // a boolean made of the request value. The whole value is judged, over
       // all its lines (`v = req.query.a == null` with `? '' : req.query.b`
       // below); when its end is not certain it is not converted.
-      const nameColumn = (assignmentMatch.index ?? 0) + (/^(?:(?:var|let|const)\s+)?/.exec(assignmentMatch[0])?.[0].length ?? 0);
-      const wholeValue = jsAssignedValueText({ variable: varName, line: lineNumber, column: nameColumn }, jsLineAt);
+      const wholeValue = jsAssignedValueText(at, jsLineAt);
       if (wholeValue !== undefined && jsValueIsConverted(wholeValue)) continue;
 
       for (const { pattern, type } of patterns) {
@@ -3138,7 +3174,7 @@ function findJavaScriptAssignmentSources(
           if (!alreadyExists) {
             sources.push({
               type,
-              location: `${varName} = ${rhs.trim().substring(0, 50)}${rhs.length > 50 ? '...' : ''}`,
+              location: `${varName} = ${rhs.trim().replace(/\s+/g, ' ').substring(0, 50)}${rhs.length > 50 ? '...' : ''}`,
               severity: 'high',
               line: lineNumber,
               confidence: 1.0,
