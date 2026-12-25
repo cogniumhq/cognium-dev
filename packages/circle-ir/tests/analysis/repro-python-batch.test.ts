@@ -21,7 +21,8 @@
  *   - #66.1a — `zipfile.ZipFile(tainted).extractall('/x')` → path_traversal.
  *
  * Phase C — Flask `send_from_directory` sink:
- *   - #66.2 — `send_from_directory('/dir', tainted)` → path_traversal.
+ *   - #66.2 — `send_from_directory(tainted, 'file')` → path_traversal. The second
+ *     argument is confined to the directory by Flask itself (`safe_join`).
  *
  * Phase D — Flask method/property sources:
  *   - #66.3a — `pickle.loads(request.get_data())` → deserialization.
@@ -117,13 +118,22 @@ def unzip():
   // Phase C — send_from_directory sink
   // ---------------------------------------------------------------------------
 
-  it('#66.2 — `send_from_directory(\'/dir\', tainted)` should fire path_traversal', async () => {
-    const code = `from flask import send_from_directory, request
+  it.each([
+    ["request.args.get('d',''), 'report.txt'", true],
+    ["directory=request.args.get('d',''), path='report.txt'", true],
+    ["path='report.txt', directory=request.args.get('d','')", true],
+    ["path=request.args.get('f',''), directory='/var/app/files'", false],
+    ["os.path.join('/var/app', request.args.get('d','')), 'report.txt'", true],
+    ["'/var/app/files', request.args.get('f','')", false],
+    ["directory='/var/app/files', path=request.args.get('f','')", false],
+  ])('#66.2 — `send_from_directory(%s)`', async (args, expected) => {
+    const code = `import os
+from flask import send_from_directory, request
 def download():
-    return send_from_directory('/var/app/files', request.args.get('f',''))
+    return send_from_directory(${args})
 `;
     const r = await analyze(code, 't66_2.py', 'python');
-    expect(hasFlow(r.taint.flows, 'path_traversal')).toBe(true);
+    expect(hasFlow(r.taint.flows, 'path_traversal')).toBe(expected);
   });
 
   // ---------------------------------------------------------------------------
