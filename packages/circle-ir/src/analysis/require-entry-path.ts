@@ -80,6 +80,7 @@ import type {
   TypeInfo,
 } from '../types/index.js';
 import { classifyEntryPointTier, isSupertypeLifecycleMethod } from './entry-point-detection.js';
+import { findJenkinsLifecycleMethods } from './jenkins-lifecycle-entries.js';
 
 // ---------------------------------------------------------------------------
 // Public rule id + constants
@@ -246,6 +247,13 @@ export function applyRequireEntryPath(
   // of profile / BFS. Otherwise, the polyglot expansion could over-drop
   // on languages where the classifier's positive signal is thin.
   const entryPointKeysByLanguage = countEntryPointKeysByLanguage(graph, entryPointKeys);
+
+  // Methods Jenkins calls on a plugin's steps and builders (#1757). Added
+  // after the count, so they keep flows and never cause a drop: a plugin
+  // whose only entry points are these still falls under the guard above.
+  for (const { file, type, method } of findJenkinsLifecycleMethods(fileAnalyses)) {
+    entryPointKeys.add(makeMethodKey(file, type.name, method.name, method.start_line));
+  }
 
   const profileResolver = makeProfileResolver(options.projectProfile);
   const byFile = new Map(fileAnalyses.map(fa => [fa.file, fa.analysis]));
