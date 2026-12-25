@@ -117,7 +117,9 @@ describe('route handler listing (#1671)', () => {
     const util = findRouteHandlers('scripts/Util.groovy', 'String formatAmount(BigDecimal x) {\n    return x.toPlainString()\n}');
     expect(util).toBeNull();
     // A Jenkins shared-library step reads `params`, not OFBiz `parameters`: not a handler.
-    expect(findRouteHandlers('vars/deployApp.groovy', 'def call(Map params) {\n    sh "deploy ${params.env}"\n}')).toBeNull();
+    expect(findRouteHandlers('scripts/deployApp.groovy', 'def call(Map params) {\n    sh "deploy ${params.env}"\n}')).toBeNull();
+    expect(isRouteSourceFile('vars/deployApp.groovy')).toBe(false);
+    expect(isRouteSourceFile('ci/shared/vars/notify.groovy')).toBe(false);
     expect(uncovered('grails-app/controllers/shop/ProductController.groovy', lines(
       'package shop',
       'class ProductController {',
@@ -281,6 +283,54 @@ describe('route handler listing (#1671)', () => {
     expect(f.handlers[0].snippet).toContain('9:         return users.findById(id).orElseThrow();');
   });
 
+  it('a method closing brace ends the decoration walk (Java, NestJS)', () => {
+    const java = lines(
+      'package com.acme.web;',
+      '@Controller',
+      'public class PageController {',
+      '    @GetMapping("/a")',
+      '    public String a(HttpServletRequest r) {',
+      '        return "a";',
+      '    }',
+      '    public String b(HttpServletRequest r) {',
+      '        return "b";',
+      '    }',
+      '    @Override',
+      '    public String c(Model m) {',
+      '        return "c";',
+      '    }',
+      '    /**',
+      '     * Steps: 1) read the id',
+      '     */',
+      '    @GetMapping("/d")',
+      '    public String d(@PathVariable Long id) {',
+      '        return "d";',
+      '    }',
+      '}',
+    );
+    const f = findRouteHandlers('src/main/java/com/acme/web/PageController.java', java)!;
+    expect(f.handlers.map((h) => h.line)).toEqual([4, 8, 12, 18]);
+    expect(f.handlers[1].snippet.split('\n')[0]).toBe('8:     public String b(HttpServletRequest r) {');
+    expect(f.handlers[2].snippet.split('\n')[0]).toBe('11:     @Override');
+    expect(f.handlers[3].snippet.split('\n')[0]).toBe('15:     /**');
+    const nest = lines(
+      "@Controller('notes')",
+      'export class NotesController {',
+      '  @Get()',
+      '  findAll() {',
+      '    return this.notes.all();',
+      '  }',
+      "  @Get(':id')",
+      '  findOne(@Param() p) {',
+      '    return this.notes.one(p.id);',
+      '  }',
+      '}',
+    );
+    const n = findRouteHandlers('src/notes.controller.ts', nest)!;
+    expect(n.handlers.map((h) => h.line)).toEqual([3, 7]);
+    expect(n.handlers[1].snippet.split('\n')[0]).toBe("7:   @Get(':id')");
+  });
+
   it('a multi-line route decorator above a Flask view keeps one handler with decorator and body', () => {
     const src = lines(
       'from flask import request',
@@ -406,11 +456,44 @@ describe('route handler listing (#1671)', () => {
       'def read_page():',
       "    return int(request.args.get('page', 1))",
       '',
+      "@app.route('/notes')",
       'def list_notes():',
       '    page = read_page()',
       '    return jsonify(notes(page))',
     );
-    expect(findRouteHandlers('api_views/helpers.py', helpers)).toBeNull();
+    // Only the decorated route is listed: read_page() is a helper the module calls.
+    expect(findRouteHandlers('api_views/helpers.py', helpers)!.handlers.map((h) => h.line)).toEqual([24]);
+    // A Connexion module (no route decorators): a view that calls another view keeps both listed.
+    const connexion = lines(
+      'from flask import request',
+      '',
+      'def get_note(note_id):',
+      "    fmt = request.args.get('fmt')",
+      '    return render(Note.query.get(note_id), fmt)',
+      '',
+      'def update_note(note_id):',
+      "    Note.query.get(note_id).text = request.get_json()['text']",
+      '    return get_note(note_id)',
+    );
+    expect(findRouteHandlers('api_views/notes.py', connexion)!.handlers.map((h) => h.line)).toEqual([3, 7]);
+    // A function named only in a docstring or a comment is not a called helper.
+    const mixed = lines(
+      'from flask import request',
+      '',
+      "@app.route('/health')",
+      'def health():',
+      '    """Liveness. See also delete_note() below."""',
+      "    return 'ok'",
+      '',
+      '# delete_note() is wired by add_url_rule',
+      'def delete_note(note_id):',
+      '    """',
+      '    Removes a note; compare delete_note() in the admin module.',
+      '    """',
+      "    Note.query.filter_by(id=note_id, owner=request.args['u']).delete()",
+      "    return '', 204",
+    );
+    expect(findRouteHandlers('app/notes.py', mixed)!.handlers.map((h) => h.line)).toEqual([3, 9]);
     // Without a flask / connexion request import, an undecorated function is not a view.
     expect(findRouteHandlers('lib/a.py', src.replace('from flask import jsonify, request', 'import json'))).toBeNull();
   });
@@ -420,6 +503,7 @@ describe('route handler listing (#1671)', () => {
     const cases: Array<[string, string]> = [
       ['app/api/a/route.ts', Array.from({ length: n }, (_, i) => `export const GET = h${i};`).join('\n')],
       ['app/api/b/route.ts', Array.from({ length: n }, (_, i) => `export { h${i} as GET };`).join('\n')],
+      ['app/api/c/route.ts', `async function h(req) {\n${Array.from({ length: n }, () => 'export const GET = h;').join('\n')}`],
       ['blank.js', `${'\n'.repeat(n)}module.exports.x = function (req, res) {}`],
       ['blank.py', `from flask import request\n${'\n'.repeat(n)}def v():\n    return request.json`],
       ['min.js', `app.get('/x', (req, res) => { ${'/* '.repeat(100_000)} });`],

@@ -84,6 +84,7 @@ const GRAPHENE_RESOLVER_RE = /^\s+(?:async\s+)?def\s+(?:mutate|mutate_and_get_pa
 const FLASK_FROM_IMPORT_RE = /^\s*from\s+(?:flask|connexion|quart)\s+import\b/;
 const CONNEXION_IMPORT_RE = /^\s*import\s+connexion\b/;
 const PY_TOP_DEF_RE = /^(?:async\s+)?def\s+(\w+)\s*\(\s*(\w*)/;
+const PY_ROUTE_DECORATOR_RE = /^\s*@[\w.]+\.(?:route|get|post|put|delete|patch|api_route)\(/;
 const PY_CLASS_RE = /^\s*class\s+\w+\s*\(([^)]*)\)/;
 const GRAPHENE_IMPORT_RE = /^\s*(?:import|from)\s+graphene\b/;
 /** A first parameter that names a wrapped callable: the function is a decorator, not a view. */
@@ -139,6 +140,7 @@ export function isRouteAuditSkippedPath(relPath: string): boolean {
     const root = roots[roots.length - 1];
     if (root?.index !== undefined) above = dir.slice(0, root.index + root[0].length);
   }
+  if (/\.groovy$/i.test(p) && /(?:^|\/)vars\//.test(dir)) return true; // Jenkins shared-library steps
   return NAME_SKIP_RE.test(above);
 }
 
@@ -174,6 +176,17 @@ function stripBlockComments(t: string): string {
 /** A Python line with string literals and the comment removed. */
 const pyCode = (t: string): string => t.replace(/\\./g, '').replace(/"[^"]*"|'[^']*'/g, '""').split('#')[0];
 const indentOf = (t: string): number => t.length - t.trimStart().length;
+
+/** Net `(` / `[` nesting of a line (braces excluded). */
+function bracketDelta(c: string): number {
+  let d = 0;
+  for (const ch of c) {
+    if (ch === '(' || ch === '[') d++;
+    else if (ch === ')' || ch === ']') d--;
+  }
+  return d;
+}
+const COMMENT_LINE_RE = /^\s*(?:\/\/|\/\*|\*|#(?!\[))/;
 
 function nestDelta(c: string): number {
   let d = 0;
@@ -285,7 +298,9 @@ function decorationStart(L: string[], m: number, py: boolean, max: number): numb
   let bal = 0;
   for (let b = m - 1; b >= 1 && b >= m - max; b--) {
     const t = L[b - 1];
-    const d = nestDelta(py ? pyCode(t) : braceCode(t));
+    // Only argument-list nesting counts: a method's closing `}` is not a continuation line,
+    // and a comment line (`* 1) read`) is a decoration whatever brackets it holds.
+    const d = COMMENT_LINE_RE.test(t) ? 0 : bracketDelta(py ? pyCode(t) : braceCode(t));
     if (bal < 0 || d < 0) {
       bal += d;
       if (bal < 0) continue; // inside an argument list that opens further up
@@ -350,8 +365,15 @@ export function findRouteHandlers(file: string, source: string): RouteFileFacts 
     return false;
   };
   let decls: Map<string, number> | undefined;
-  /** `[start, end]` of `ident`'s declaration in this file, or undefined. */
+  const shown = new Set<string>();
+  /**
+   * `[start, end]` of `ident`'s declaration in this file, or undefined. Shown
+   * once per file: a second alias of the same function (`GET` and `POST`)
+   * does not repeat its body.
+   */
   const declaration = (ident: string): [number, number] | undefined => {
+    if (shown.has(ident)) return undefined;
+    shown.add(ident);
     decls ??= declarationLines(L);
     const d = decls.get(ident);
     return d === undefined ? undefined : [d, braceEnd(L, d, d + MAX_HANDLER_BODY_LINES)];
@@ -481,7 +503,9 @@ function importsRequest(L: string[]): boolean {
 function collectPython(L: string[], add: (c: Candidate) => void, decorated: (m: number) => boolean): void {
   const graphene = L.some((l) => GRAPHENE_IMPORT_RE.test(l));
   const flask = importsRequest(L);
-  const called = flask ? calledNames(L) : new Set<string>();
+  // In a module that also registers routes with decorators, an undecorated function it calls is a helper.
+  // A Connexion module has no decorators, and one view may call another.
+  const called = flask && L.some((l) => PY_ROUTE_DECORATOR_RE.test(l)) ? calledNames(L) : new Set<string>();
   // Nearest preceding line with a smaller indent, as a monotonic stack: its class bases, or null.
   const stack: Array<{ indent: number; bases: string | null }> = [];
   for (let i = 1; i <= L.length; i++) {
@@ -506,13 +530,19 @@ function collectPython(L: string[], add: (c: Candidate) => void, decorated: (m: 
   }
 }
 
-/** Names called as plain functions (`name(`, not `obj.name(`) on lines that are not `def` lines. */
+/** Names called as plain functions (`name(`, not `obj.name(`) on code lines: not `def` lines, comments or docstrings. */
 function calledNames(L: string[]): Set<string> {
   const out = new Set<string>();
+  let quote: string | null = null;
   for (const l of L) {
+    const triples = l.match(/"{3}|'{3}/g) ?? [];
+    if (quote !== null || triples.length > 0) {
+      // Inside, opening or closing a triple-quoted string: no calls here.
+      for (const q of triples) quote = quote === null ? q : q === quote ? null : quote;
+      continue;
+    }
     if (PY_DEF_RE.test(l)) continue;
-    const c = pyCode(l);
-    for (const m of c.matchAll(CALL_NAME_RE)) out.add(m[1]);
+    for (const m of pyCode(l).matchAll(CALL_NAME_RE)) out.add(m[1]);
   }
   return out;
 }
