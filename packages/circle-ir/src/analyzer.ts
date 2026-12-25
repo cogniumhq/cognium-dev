@@ -374,9 +374,10 @@ export interface AnalyzerOptions {
    * the consumer's deadline is indistinguishable from a hang and has to be
    * killed from outside the process.
    *
-   * When the budget is spent, the remaining files are skipped, everything
-   * analysed so far is kept (including cross-file analysis over that subset),
-   * and `ProjectAnalysis.per_file_budget_exceeded` is set. Callers that need
+   * The first file is always analysed. When the budget is spent, the
+   * remaining files are skipped, everything analysed so far is kept (including
+   * cross-file analysis over that subset), and
+   * `ProjectAnalysis.per_file_budget_exceeded` is set. Callers that need
    * a complete result should raise the budget rather than treat truncation as
    * success — the flag exists so partial results are never mistaken for a
    * clean scan.
@@ -2754,6 +2755,7 @@ async function analyzeProjectKeepingTrees(
   // in-process analysis has them, and they are disposed after that phase.
   const treeFiles = !options.analyzeFile && !(options.disabledPasses ?? []).includes('cross-service-taint')
     ? crossServiceTreeFiles(files) : new Set<string>();
+  let startedFiles = 0;
   for (const { code, filePath, language } of files) {
     if (maxProjectFiles > 0 && fileAnalyses.length >= maxProjectFiles) {
       projectSizeBudgetExceeded = true;
@@ -2774,7 +2776,9 @@ async function analyzeProjectKeepingTrees(
       });
       break;
     }
-    if (perFileBudgetMs > 0 && Date.now() - perFileStart > perFileBudgetMs) {
+    // The first file always runs: the work before this loop may already have
+    // spent a small budget, and a scan of no files tells the caller nothing.
+    if (perFileBudgetMs > 0 && startedFiles > 0 && Date.now() - perFileStart > perFileBudgetMs) {
       perFileBudgetExceeded = true;
       logger.warn('analyzeProject: per-file budget exceeded, skipping remaining files', {
         analysed: fileAnalyses.length,
@@ -2783,6 +2787,7 @@ async function analyzeProjectKeepingTrees(
       });
       break;
     }
+    startedFiles++;
     let ir: CircleIR;
     const keep = treeFiles.has(filePath)
       ? (tree: Tree): boolean => { keptTrees.set(filePath, tree); return true; }
