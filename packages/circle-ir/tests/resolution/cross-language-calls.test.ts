@@ -34,8 +34,16 @@ describe('calls between files', () => {
     expect(await paths([['shop/admin.py', 'python', admin('somelib.shortcuts')], ['shop/widgets.py', 'python', widget]])).toEqual([]);
   });
 
-  it('still looks for a function imported from the project itself', async () => {
-    expect(await paths([['shop/admin.py', 'python', admin('shop.shortcuts')], ['shop/widgets.py', 'python', widget]]))
-      .toContain('shop/admin.py -> shop/widgets.py');
+  const view = (from: string): string =>
+    `from flask import request\nfrom ${from} import run_it\n\ndef page():\n    return run_it(request.args.get('q'))\n`;
+  const util = 'import os\n\ndef run_it(cmd):\n    os.system("ls " + cmd)\n';
+
+  it.each([
+    ['the scan starts inside the package', 'util.py', 'views.py', 'shop.util'],
+    ['src stands for the package', 'src/util.py', 'src/views.py', 'shop.util'],
+    ['the folder is written another way', 'my-shop/util.py', 'my-shop/views.py', 'my_shop.util'],
+    ['the package hands it on', 'util.py', 'views.py', 'shop'],
+  ])('follows a function of the project when %s', async (_what, target, caller, from) => {
+    expect(await paths([[target, 'python', util], [caller, 'python', view(from)]])).toContain(`${caller} -> ${target}`);
   });
 });

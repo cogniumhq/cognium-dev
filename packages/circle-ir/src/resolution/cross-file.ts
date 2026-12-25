@@ -664,7 +664,6 @@ export class CrossFileResolver {
   addFile(filePath: string, ir: CircleIR): void {
     this.projectTypeIndex = undefined;
     this.pythonFilesByModuleName = undefined;
-    this.pythonPathNames = undefined;
     this.pythonSinkReach.clear();
     this.injectedReceivers.delete(filePath);
     this.jsNewBindings.delete(filePath);
@@ -712,9 +711,12 @@ export class CrossFileResolver {
       }
     } else if (lang === 'python') {
       resolved = this.resolvePythonImportedCall(call, fromFile);
-      if (!resolved && this.isPythonLibraryFunction(call, fromFile)) {
-        this.unresolvedCalls.add(cacheKey);
-        return undefined;
+      if (!resolved && this.isPythonImportedName(call, fromFile)) {
+        resolved = this.resolveByMethodName(call, fromFile, true);
+        if (!resolved) {
+          this.unresolvedCalls.add(cacheKey);
+          return undefined;
+        }
       }
     } else if (lang === 'go') {
       // A call on a value is the method of the value's static type, or no
@@ -993,29 +995,17 @@ export class CrossFileResolver {
   }
 
   /**
-   * Python: is the called name imported from a package that is not part of the
-   * project (`from django.shortcuts import render`)? Then the call is no
-   * project method that shares the name. A package counts as part of the
-   * project when any Python file lies under its first name.
+   * Python: is the called name imported (`from django.shortcuts import render`)?
+   * Then the call is a function or a class, and no method of a project class
+   * that shares the name.
    */
-  private isPythonLibraryFunction(call: CallInfo, fromFile: string): boolean {
-    if (call.receiver) return false;
+  private isPythonImportedName(call: CallInfo, fromFile: string): boolean {
     const ir = this.fileIRs.get(fromFile);
-    if (!ir || ir.types.some(t => t.methods.some(m => m.name === call.method_name))) return false;
-    const from = ir.imports.filter(i => !i.is_wildcard && (i.alias ?? i.imported_name) === call.method_name).map(i => i.from_package);
-    return from.length > 0 && from.every(spec => {
-      const top = /^\w+/.exec(spec ?? '')?.[0];
-      if (!top) return false;
-      this.pythonPathNames ??= new Set([...this.fileIRs].flatMap(([file, other]) =>
-        other.meta.language === 'python' ? file.replace(/\.pyi?$/, '').split('/') : []));
-      return !this.pythonPathNames.has(top);
-    });
+    return !call.receiver && !!ir && !ir.types.some(t => t.methods.some(m => m.name === call.method_name))
+      && ir.imports.some(i => !i.is_wildcard && (i.alias ?? i.imported_name) === call.method_name);
   }
 
   /** Python project files by module name (file stem, or package directory for `__init__.py`). */
-  /** Every directory and module name on the paths of the project's Python files, built on first use. */
-  private pythonPathNames?: Set<string>;
-
   private pythonFilesByModuleName?: Map<string, string[]>;
 
   /**
@@ -1650,18 +1640,20 @@ export class CrossFileResolver {
   }
 
   /**
-   * Resolve by searching all known methods
+   * Resolve by searching all known methods; with `functionsOnly`, only among
+   * the functions a module declares outside a class.
    */
-  private resolveByMethodName(call: CallInfo, fromFile: string): ResolvedCall | undefined {
+  private resolveByMethodName(call: CallInfo, fromFile: string, functionsOnly = false): ResolvedCall | undefined {
     // Get all possible FQNs for the method name
     const possibleFqns = this.symbolTable.getPossibleFqns(call.method_name);
 
-    // A call never lands in a file of another language: `$el.data('rows')` in a
-    // page script is not the Python method `Store.data`.
+    // A name found so is never one in a file of another language: `$el.data('rows')`
+    // in a page script is not the Python method `Store.data`.
     const family = this.languageFamily(fromFile);
 
     for (const fqn of possibleFqns) {
       const symbol = this.symbolTable.getSymbol(fqn);
+      if (functionsOnly && !symbol?.parentType?.endsWith('<module>')) continue;
       if (symbol && symbol.kind === 'method' && this.languageFamily(symbol.file) === family) {
         return {
           call,
@@ -5111,7 +5103,6 @@ export class CrossFileResolver {
     this.jsDefaultExportNames.clear();
     this.pythonSinkReach.clear();
     this.pythonFilesByModuleName = undefined;
-    this.pythonPathNames = undefined;
     this.clearReachabilityCaches();
   }
 
