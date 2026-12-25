@@ -34,6 +34,7 @@ import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPytho
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
+import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
@@ -3694,10 +3695,9 @@ const MASKABLE_STRING_LANGUAGES = new Set(['python', 'javascript', 'typescript',
  *   eval "${lines[0]}"
  *
  * would lose `lines` and drop a true positive (`bash-read-sources.test.ts`).
- * Rust inline format captures (`format!("{x}")`) and C# interpolated strings
- * (`$"{x}"`) are the same hazard. Widening to those languages means teaching
- * this function their interpolation syntax first — deliberately left out of
- * #353, whose measured FP is Python and JS.
+ * Rust inline format captures (`format!("{x}")`) are the same hazard. C#
+ * interpolated strings (`$"{x}"`) were too; C# now has its own masker that
+ * knows their syntax (`csharp-string-mask.ts`, #1718).
  *
  * Exported for direct testing — the edge cases here (triple quotes, `{{`
  * escapes, nested braces, string prefixes) are far cheaper to cover against
@@ -3812,10 +3812,9 @@ function argsReferenceTaintedVar(
   expr: string,
   sources: ReadonlyArray<{ variable: string }>,
 ): boolean {
-  const codePart = expr
-    .replace(/\$@?"(?:[^"\\]|\\.)*"/g, (lit) =>
-      ' ' + [...lit.matchAll(/\{([^}]*)\}/g)].map(x => x[1]).join(' ') + ' ')
-    .replace(/@?"(?:[^"\\]|\\.)*"/g, ' ')
+  // #1718: the C# masker understands verbatim, raw and `$$` interpolated
+  // literals, which the old `$"…"` / `"…"` regex pair split apart.
+  const codePart = maskCSharpStringLiteralsForTokenScan(expr)
     // Comments are not code. A trailing `// pass `id` through` would otherwise
     // seed taint on the strength of prose. Literals are stripped first, so a
     // `//` inside a string (a URL, say) is already gone by this point.
@@ -4860,6 +4859,11 @@ function detectExpressionScanFlows(
     // (`if (p.StartInfo.FileName == tool)` is a comparison, not an assignment).
     // `StartInfo.Arguments` seeds too, but only behind a shell (or a non-constant
     // program), see `argumentsReachShell` below.
+    const constCommandTextLines = new Set(
+      calls
+        .filter(c => c.method_name === 'CommandText' && c.receiver && c.arguments[0]?.literal != null)
+        .map(c => `${c.receiver}@${c.location.line}`),
+    );
     const ctRe = /(\w+)\s*\.\s*(?:CommandText|StartInfo\s*\.\s*(?:FileName|(Arguments)))\s*(?:\+=|(?<![=!<>])=(?!=))\s*(.+)/;
     // cognium-dev#594: the same two writes on a local `ProcessStartInfo psi`
     // (`psi.FileName = …`, `psi.Arguments = …`), read back by `Process.Start(psi)`.
@@ -5091,6 +5095,14 @@ function detectExpressionScanFlows(
         }
         if (!m) continue;
         const [, obj, isArguments, rhs] = m;
+        // #1718: a CommandText the extractor proved constant (a literal, or an
+        // interpolation of constants / generated `@p{i}` placeholders) carries
+        // no value, whatever names its text or holes mention.
+        if (
+          !viaLocal &&
+          /\.\s*CommandText\s*(?:\+=|=)/.test(lines[i]) &&
+          constCommandTextLines.has(`${obj}@${i + 1}`)
+        ) continue;
         // A later plain-literal write of the same property in this method replaces
         // the tainted value before `Process.Start(psi)` reads it: do not credit it.
         if (viaLocal && psiOverwrittenByLiteral(obj, isArguments ? 'Arguments' : 'FileName', i)) continue;
@@ -5269,10 +5281,14 @@ function detectExpressionScanFlows(
         // (interpolations preserved). A name inside a literal is text, not a
         // use of the variable. Gated by language: see the helper's JSDoc —
         // Bash double quotes interpolate, so masking there loses real flows.
+        // C# has its own literal grammar (verbatim, raw, `$`/`$$` holes), so it
+        // gets its own masker (#1718).
         const scannable =
-          language !== undefined && MASKABLE_STRING_LANGUAGES.has(language)
-            ? maskStringLiteralsForTokenScan(expr)
-            : expr;
+          language === 'csharp'
+            ? maskCSharpStringLiteralsForTokenScan(expr)
+            : language !== undefined && MASKABLE_STRING_LANGUAGES.has(language)
+              ? maskStringLiteralsForTokenScan(expr)
+              : expr;
         const exprIdentMatches = scannable.match(/[\p{L}\p{N}_]+/gu);
         // Complex (attribute-path) sources must be checked against every arg
         // via the regex gate; simple sources are looked up by identifier token.
