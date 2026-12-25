@@ -23,8 +23,10 @@
  * Python: `logging.<level>(...)` and the logger receivers above, with
  * `debug`, `info`, `warning`, `warn`, `error`, `exception`, `critical`,
  * `fatal`, `log`. f-string substitutions (`f"{password!r}"`), `%` operands
- * (`"pw=%s" % password`), `"...".format(...)` arguments, keyword-argument
- * values and `str(x)` / `repr(x)` are followed. `print` is not a log call.
+ * (`"pw=%s" % password`), `"...".format(...)` arguments (positional or
+ * keyword), `extra=` values and `str(x)` / `repr(x)` are followed; other
+ * keyword arguments (`exc_info=`, `stack_info=`) are not. `print` is not a
+ * log call.
  *
  * Go: stdlib `log.Print*` / `Fatal*` / `Panic*`, `slog`, `logrus`
  * (including `WithField` / `WithFields`), zap (`Logger` / `SugaredLogger`
@@ -414,9 +416,10 @@ export function secretsLogged(expr: string, language = 'typescript', depth = 0):
   }
 
   if (language === 'python') {
-    // Keyword argument: `extra={"pw": password}`.
-    const kw = /^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)/.exec(e);
-    if (kw) return recurse(e.slice(kw[0].length));
+    // Keyword argument: only `extra={"pw": password}` reaches the log
+    // record; `exc_info=`, `stack_info=`, `stacklevel=` do not.
+    const kw = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/.exec(e);
+    if (kw) return kw[1] === 'extra' ? recurse(e.slice(kw[0].length)) : [];
     const pre = pythonPrefixLength(e);
     if (pre >= 0) {
       const litEnd = skipPythonString(e, pre);
@@ -436,7 +439,9 @@ export function secretsLogged(expr: string, language = 'typescript', depth = 0):
       // `"pw={}".format(password)`.
       if (rest.startsWith('.format(') && skipBalanced(rest, 7) === rest.length) {
         const args = splitTopLevel(rest.slice(8, -1), ',');
-        return args ? [...out, ...args.flatMap(recurse)] : out;
+        // `.format(pw=password)`: the keyword value is substituted too.
+        const value = (a: string): string => a.replace(/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)/, '');
+        return args ? [...out, ...args.flatMap((a) => recurse(value(a)))] : out;
       }
       // Fall through for `"a" + b`.
     }

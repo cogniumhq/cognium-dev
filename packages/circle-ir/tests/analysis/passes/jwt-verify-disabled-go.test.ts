@@ -29,10 +29,26 @@ describe('jwt-verify-disabled: Go (#1712)', () => {
     expect(expected.length).toBe(4);
     const f = jwtFindings(await analyze(code, 'vulnerable.go', 'go'));
     expect(f.map(x => x.line).sort((a, b) => a - b)).toEqual(expected);
+    const lines = code.split('\n');
     for (const x of f) {
       expect(x.cwe).toBe('CWE-347');
-      expect(x.severity).toBe('critical');
+      const src = lines[x.line - 1];
+      if (src.includes('ParseUnverified') || src.includes('UnsafeAllowNoneSignatureType')) {
+        // Verification really is off: critical.
+        expect(x.severity).toBe('critical');
+        expect(x.level).toBe('error');
+        expect(x.message).toContain('signature verification disabled');
+      } else {
+        // Unchecked key function: signature still verified, algorithm not pinned.
+        expect(x.severity).toBe('medium');
+        expect(x.level).toBe('warning');
+        expect(x.message).toContain('JWT signing algorithm not pinned');
+        expect(x.message).toContain('token.Method');
+        expect(x.message).toContain('WithValidMethods');
+        expect(x.message).not.toContain('verification disabled');
+      }
     }
+    expect(f.filter(x => x.severity === 'medium')).toHaveLength(1);
   });
 
   it('fixed.go: no finding', async () => {
@@ -67,6 +83,38 @@ describe('jwt-verify-disabled: Go (#1712)', () => {
 
   it('a key function passed by name is not inspected', async () => {
     const code = goFile('"github.com/golang-jwt/jwt/v5"', '\tjwt.Parse(raw, keyFunc)');
+    expect(jwtFindings(await analyze(code, 'a.go', 'go'))).toEqual([]);
+  });
+
+  it('a variadic opts... after the key function abstains', async () => {
+    const code = goFile('"github.com/golang-jwt/jwt/v5"',
+      '\tjwt.Parse(raw, func(t *jwt.Token) (interface{}, error) { return key, nil }, opts...)');
+    expect(jwtFindings(await analyze(code, 'a.go', 'go'))).toEqual([]);
+  });
+
+  it('a non-literal option variable abstains', async () => {
+    const code = goFile('"github.com/golang-jwt/jwt/v5"',
+      '\tjwt.Parse(raw, func(t *jwt.Token) (interface{}, error) { return key, nil }, pinOpt)');
+    expect(jwtFindings(await analyze(code, 'a.go', 'go'))).toEqual([]);
+  });
+
+  it('NewParser(opts...) abstains', async () => {
+    const code = goFile('"github.com/golang-jwt/jwt/v5"',
+      '\tjwt.NewParser(opts...).Parse(raw, func(t *jwt.Token) (interface{}, error) { return key, nil })');
+    expect(jwtFindings(await analyze(code, 'a.go', 'go'))).toEqual([]);
+  });
+
+  it('literal options without WithValidMethods still report (medium)', async () => {
+    const code = goFile('"github.com/golang-jwt/jwt/v5"',
+      '\tjwt.Parse(raw, func(t *jwt.Token) (interface{}, error) { return key, nil }, jwt.WithLeeway(5))');
+    const f = jwtFindings(await analyze(code, 'a.go', 'go'));
+    expect(f.map(x => [x.line, x.severity])).toEqual([[6, 'medium']]);
+  });
+
+  it('an oversized inline key function is not scanned', async () => {
+    const filler = '\t\t_ = 0\n'.repeat(700);
+    const code = goFile('"github.com/golang-jwt/jwt/v5"',
+      `\tjwt.Parse(raw, func(t *jwt.Token) (interface{}, error) {\n${filler}\t\treturn key, nil\n\t})`);
     expect(jwtFindings(await analyze(code, 'a.go', 'go'))).toEqual([]);
   });
 
