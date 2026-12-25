@@ -26,6 +26,15 @@ describe('calls between files', () => {
       .toContain('static/store.ts -> static/chart.js');
   });
 
+  it.each([
+    ['a page', 'static/chart.html', 'html', `<html><body><div id="box"></div><script>\n${script}</script></body></html>`],
+    ['a Vue component', 'static/Chart.vue', 'vue', `<template><div id="box"></div></template>\n<script>\n${script}</script>\n`],
+  ] as const)('still follows a call from the script of %s into a JavaScript file', async (_what, file, language, code) => {
+    const store = 'export class Store {\n  settings(name) {\n    const v = location.hash.slice(1);\n    return v;\n  }\n}\n';
+    expect(await paths([['static/store.js', 'javascript', store], [file, language as SupportedLanguage, code]]))
+      .toContain(`static/store.js -> ${file}`);
+  });
+
   const admin = (from: string): string =>
     `from ${from} import draw\n\ndef page(request):\n    q = request.GET.get('q')\n    return draw(request, q)\n`;
   const widget = `from django.utils.safestring import mark_safe\n\nclass Box:\n    def draw(self, name, value):\n        return mark_safe('<b>' + value + '</b>')\n`;
