@@ -63,13 +63,57 @@ export function pythonNameIsOnly(lines: readonly string[], name: string, target:
   if (new RegExp(`\\b(?:def|class|as|global|nonlocal)[ \\t]+${name}\\b`, 'm').test(rest)) return false;
   if (pythonForLoopBinds(rest, name)) return false;
   if (pythonDefOrLambdaBindsParameter(rest, name)) return false;
-  if (new RegExp(`^[ \\t]*(?:[\\w, \\t(]*,[ \\t]*)?${name}[ \\t]*(?:[,:][^\\n=()]*)?=(?!=)`, 'm').test(rest)) return false;
+  if (pythonAssignmentBinds(rest, name)) return false;
   if (new RegExp(`(?<![\\w.])${name}[ \\t]*:=`, 'm').test(rest)) return false;
   return true;
 }
 
 function pythonForLoopBinds(code: string, name: string): boolean {
   return new RegExp(`\\bfor\\b[^\\n]*\\b${name}\\b`).test(code);
+}
+
+/** Split a line on `=` only at parenthesis/bracket depth zero (not `==`, kwargs, or defaults). */
+function pythonSplitTopLevelAssign(line: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === '=') {
+      const prev = line[i - 1];
+      const next = line[i + 1];
+      if (prev === '=' || prev === '!' || prev === '<' || prev === '>' || next === '=') continue;
+      parts.push(line.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(line.slice(start));
+  return parts;
+}
+
+/** `name = v`, `x = name = v`, or a typed `name: T = v` on one statement line. */
+function pythonAssignmentBinds(code: string, name: string): boolean {
+  for (const line of code.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parts = pythonSplitTopLevelAssign(trimmed);
+    if (parts.length < 2) continue;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const lhs = parts[i]!.trim();
+      if (pythonAssignmentTargetName(lhs) === name) return true;
+    }
+  }
+  return false;
+}
+
+function pythonAssignmentTargetName(lhs: string): string | null {
+  const head = lhs.trim();
+  if (!head || head.startsWith('(')) return null;
+  const beforeAnnot = head.split(/[:=]/)[0].trim();
+  const tokens = beforeAnnot.split(/\s+/);
+  return tokens[tokens.length - 1] || null;
 }
 
 function pythonBalancedSlice(code: string, openIndex: number, openCh: string, closeCh: string): string | null {
