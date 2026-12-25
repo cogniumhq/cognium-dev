@@ -11,7 +11,8 @@
  *      `plugin` / `unknown` project profiles when the reverse-BFS
  *      conclusively returns no such chain — i.e. the finding lives on a
  *      method that no HTTP / RPC / lifecycle entry point in the scan can
- *      reach.
+ *      reach. A finding inside nested methods is dropped only when none of
+ *      them is reachable.
  *
  * # Why
  *
@@ -1041,53 +1042,65 @@ function classifyFinding(
     return { action: 'keep' };
   }
 
-  // Resolve containing method by (file, line-range) lookup.
-  const containing = findContainingMethod(finding, ir, graph);
-  if (!containing) {
+  // Resolve the containing methods by (file, line-range) lookup.
+  const containing = findContainingMethods(finding, ir, graph);
+  if (containing.length === 0) {
     // Sink lives in a field initializer, static block, or another
     // no-method context — cannot classify. Never drop.
     return { action: 'keep' };
   }
 
-  // Reverse BFS from the containing method.
-  const bfs = reverseBfsToEntryPoint(containing.key, graph, entryPointKeys);
-  if (bfs.status === 'hit') {
-    const entryPath = reconstructPath(bfs.entryKey!, containing.key, bfs.parent, graph, finding);
-    return {
-      action: 'annotate',
-      entryPath,
-      tier: 'tier1-entry-point',
-    };
+  // Reverse BFS from each containing method. Method ranges overlap when a
+  // function is defined inside another one, and either end can be the
+  // reachable one: a route handler inside an uncalled `def init(app):`
+  // (#1753), or a plain local function inside a route handler. The finding
+  // is unreachable only when no containing method is reached.
+  let bailedOut = false;
+  for (const method of containing) {
+    const bfs = reverseBfsToEntryPoint(method.key, graph, entryPointKeys);
+    if (bfs.status === 'hit') {
+      const entryPath = reconstructPath(bfs.entryKey!, method.key, bfs.parent, graph, finding);
+      return {
+        action: 'annotate',
+        entryPath,
+        tier: 'tier1-entry-point',
+      };
+    }
+    if (bfs.status === 'budget') bailedOut = true;
   }
 
-  if (bfs.status === 'budget') {
-    // Depth bailout — insufficient evidence, preserve.
-    return { action: 'keep' };
-  }
+  // Depth bailout — insufficient evidence, preserve.
+  if (bailedOut) return { action: 'keep' };
 
-  // bfs.status === 'miss' — no entry point reaches this method.
+  // Every BFS missed — no entry point reaches a containing method.
   if (!isHighOrCritical) return { action: 'keep' };
   if (!shouldDropUnderProfile(profile)) return { action: 'keep' };
 
   return { action: 'drop' };
 }
 
-function findContainingMethod(
+/**
+ * Every method whose line range contains the finding, in IR order. IR order
+ * says nothing about nesting: module functions come out outermost first, while
+ * a Python class is listed before the function it is defined in.
+ */
+function findContainingMethods(
   finding: SastFinding,
   ir: CircleIR,
   graph: ProjectMethodGraph,
-): MethodRecord | null {
+): MethodRecord[] {
   const line = finding.line;
+  const containing: MethodRecord[] = [];
   for (const type of ir.types ?? []) {
     for (const method of type.methods ?? []) {
       if (line >= method.start_line && line <= method.end_line) {
         const key = makeMethodKey(finding.file, type.name, method.name, method.start_line);
         const rec = graph.methodsByKey.get(key);
-        if (rec) return rec;
+        if (rec) containing.push(rec);
       }
     }
   }
-  return null;
+  return containing;
 }
 
 // ---------------------------------------------------------------------------
