@@ -83,6 +83,20 @@ describe('CsrfProtectionDisabledPass', () => {
       ['a class of the file that gets the request', '@csrf_exempt\ndef v(request):\n    return Saver(request).run()\n\nclass Saver:\n    def __init__(self, request):\n        self.user = request.user'],
       ['an admin decorator', '@csrf_exempt\n@admin_only\ndef v(request):\n    pass'],
       ['the cookie header', '@csrf_exempt\ndef v(request):\n    return go(request.META["HTTP_COOKIE"])'],
+      ['a decorator above over several lines', '@user_passes_test(\n    lambda u: u.is_staff,\n)\n@csrf_exempt\ndef v(request):\n    pass'],
+      ['a comment between decorators', '@login_required\n# why\n@csrf_exempt\ndef v(request):\n    pass'],
+      ['another method of a class exempted at dispatch', 'class V(View):\n    @csrf_exempt\n    def dispatch(self, request):\n        return super().dispatch(request)\n\n    def post(self, request):\n        pay(request.user)'],
+      ['a login mixin', 'class V(LoginRequiredMixin, View):\n    @csrf_exempt\n    def dispatch(self, request):\n        return super().dispatch(request)'],
+      ['a base class in the file', 'class Base(View):\n    def save(self):\n        pay(self.request.user)\n\nclass V(Base):\n    @csrf_exempt\n    def post(self, request):\n        self.save()'],
+      ['a decorator of the file', 'def guarded(f):\n    def inner(request):\n        if request.user.is_active:\n            return f(request)\n    return inner\n\n@guarded\n@csrf_exempt\ndef v(request):\n    pass'],
+      ['a login check in the list of addresses', '@csrf_exempt\ndef v(request):\n    pass\n\nurlpatterns = [path("v", login_required(v))]'],
+      ['a login check put around it later', '@csrf_exempt\ndef v(request):\n    pass\n\nv = user_passes_test(is_ok)(v)'],
+      ['a helper with brackets in its signature', '@csrf_exempt\ndef v(request):\n    return a(1, request)\n\ndef a(n: Dict[str, int] = (1, 2), r=None):\n    pay(r.user)'],
+      ['an object of a class of the file', '@csrf_exempt\ndef v(request):\n    return saver.run(request)\n\nclass Saver:\n    def run(self, r):\n        pay(r.user)\n\nsaver = Saver()'],
+      ['a helper given to another call', '@csrf_exempt\ndef v(request):\n    return sync_to_async(_s)(request)\n\ndef _s(r):\n    pay(r.user)'],
+      ['the request among other values', '@csrf_exempt\ndef v(request):\n    r, n = request, 1\n    pay(r.user, n)'],
+      ['the user on the next row', '@csrf_exempt\ndef v(request):\n    pay(request\n        .user)'],
+      ['the cookie header by get', '@csrf_exempt\ndef v(request):\n    go(request.META.get("HTTP_COOKIE"))'],
       ['a class, which is not read', '@csrf_exempt\nclass V(View):\n    pass'],
     ])('is critical for a view that uses the session: %s', (_name, code) => {
       const [finding] = run(code, 'python').findings;
@@ -94,6 +108,8 @@ describe('CsrfProtectionDisabledPass', () => {
       ['a webhook', '@csrf_exempt\n@require_POST\ndef v(request):\n    return save(request.body)'],
       ['a helper in the file', '@csrf_exempt\ndef v(request):\n    return _save(request)\n\ndef _save(request):\n    return keep(request.body)'],
       ['a comment about the session', '@csrf_exempt\ndef v(request):\n    # request.user is not set here\n    return save(request.body)'],
+      ['a class with nothing of a session', 'class Hook(View):\n    @csrf_exempt\n    def dispatch(self, request):\n        return super().dispatch(request)\n\n    def post(self, request):\n        return save(request.body)\n\nclass Page(LoginRequiredMixin, View):\n    def get(self, request):\n        return show(request.user)'],
+      ['a local value with the name of another view', '@csrf_exempt\ndef v(request):\n    profile = find(request.body)\n    profile.save()\n\ndef profile(request):\n    return show(request.user)'],
       ['a session in the next view', '@csrf_exempt\ndef v(request):\n    return 1\n\ndef w(request):\n    pay(request.user)'],
     ])('is medium for a view that does not: %s', (_name, code) => {
       const [finding] = run(code, 'python').findings;

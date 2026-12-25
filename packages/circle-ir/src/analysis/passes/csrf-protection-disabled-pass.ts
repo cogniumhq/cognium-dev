@@ -26,8 +26,7 @@
  * Issue: #86, Sprint 6.
  */
 
-import { pythonCodeOnly } from '../python-imported-name.js';
-import { balancedEnd, expressionAt } from './_source-text.js';
+import { djangoSessionUse } from '../django-session-use.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
 
@@ -40,75 +39,6 @@ const JAVA_CSRF_LAMBDA_DISABLE_RE =
 const JAVA_CSRF_METHODREF_RE = /\bcsrf\s*\(\s*[\w.]+::disable\s*\)/;
 // `.csrfTokenRepository(null)`.
 const JAVA_CSRF_NULL_REPO_RE = /\.csrfTokenRepository\s*\(\s*null\s*\)/;
-
-// `login_required`, `staff_member_required`, `require_login`, `superuser_only`, …
-const PY_LOGIN_DECORATOR_RE =
-  /^\s*@\s*(?:[\w.]+\.)?(?:method_decorator\s*\(\s*)?(?:permission_required|user_passes_test|require_user|user_required|auth_required|\w*(?:login|logged|staff|admin|superuser|session|authenticated)\w*)\b/i;
-
-/**
- * Does the view under the decorator on row `at` act on the browser's session:
- * a login decorator, or `request.user`, `.session` or `.COOKIES` in its body or
- * in a function of this file it hands the request to? A decorator or helper
- * from another file is not followed. True as well when the view can't be read,
- * so that the severity stays.
- */
-function djangoViewUsesSession(lines: readonly string[], at: number): boolean {
-  const code = pythonCodeOnly(lines.join('\n')).split('\n');
-  let first = at;
-  while (first > 0 && /^\s*@/.test(code[first - 1])) first--;
-  let def = at;
-  while (def < code.length && def < at + 40 && !/^\s*(?:async\s+)?(?:def|class)\s/.test(code[def])) def++;
-  for (let k = first; k < def; k++) if (PY_LOGIN_DECORATOR_RE.test(code[k])) return true;
-  const withStrings = pythonCodeOnly(lines.join('\n'), 'keep').split('\n');
-  return pythonFunctionUsesSession(withStrings, code, def, 0, new Set());
-}
-
-/** The same for the function on row `def`; the request is its parameter number or name `position`. */
-function pythonFunctionUsesSession(
-  withStrings: readonly string[],
-  code: readonly string[],
-  def: number,
-  position: number | string,
-  seen: Set<string>,
-): boolean {
-  const head = /^(\s*)(?:async\s+)?def\s+\w+\s*\(\s*(?:(?:self|cls)\s*,\s*)?([^)]*)/.exec(code.slice(def, def + 8).join(' '));
-  const parameters = head?.[2].split(',') ?? [];
-  const name = /^\s*(\w+)/.exec(typeof position === 'number' ? parameters[position] ?? '' : parameters.find((p) => p.trim().split(/\W/)[0] === position) ?? '')?.[1];
-  if (!head || !name) return true;
-  if (seen.has(`${def}:${name}`)) return false;
-  seen.add(`${def}:${name}`);
-  // The request itself under another name, or read by name, says nothing here.
-  const session = new RegExp(
-    `\\b(?:${name}|self\\.request)\\s*\\.\\s*(?:a?user|session|COOKIES|get_signed_cookie|META\\s*\\[\\s*["']HTTP_COOKIE)\\b|(?<!\\.)\\b(?:getattr|vars)\\s*\\(\\s*${name}\\b|=\\s*${name}\\s*$`,
-  );
-  const authCall = new RegExp(`\\b(?:a?get_user|a?login|a?logout|update_session_auth_hash)\\s*\\(\\s*${name}\\b`);
-  let inSignature = true;
-  let body = '';
-  for (let k = def; k < code.length; k++) {
-    const text = code[k];
-    if (!inSignature && text.trim() !== '' && /^\s*/.exec(text)![0].length <= head[1].length) break;
-    // With its strings: an f-string can read the session too.
-    if (session.test(withStrings[k]) || authCall.test(text)) return true;
-    if (!inSignature) body += `${text} `;
-    if (text.trimEnd().endsWith(':')) inSignature = false;
-  }
-  for (const call of body.matchAll(/(?<![\w.])(?:self\s*\.\s*)?([A-Za-z_]\w*)\s*\(/g)) {
-    const open = call.index + call[0].length;
-    const args = body.slice(open, balancedEnd(body, open - 1) - 1);
-    let count = 0;
-    for (let at = 0; at < args.length; count++) {
-      const arg = expressionAt(args, at);
-      at += arg.length + 1;
-      const given = /^(?:(\w+)\s*=\s*)?(\w+)$/.exec(arg.trim());
-      if (given?.[2] !== name) continue;
-      // What a class of this file does with the request is not read.
-      if (code.some((l) => new RegExp(`^\\s*class\\s+${call[1]}\\b`).test(l))) return true;
-      const own = code.findIndex((l) => new RegExp(`^\\s*(?:async\\s+)?def\\s+${call[1]}\\s*\\(`).test(l));
-      if (own >= 0 && pythonFunctionUsesSession(withStrings, code, own, given[1] ?? count, seen)) return true;
-    }
-  }
-  return false;
-}
 
 interface Detection {
   pattern: string;
@@ -210,11 +140,12 @@ export class CsrfProtectionDisabledPass
       const src = ctx.code ?? '';
       if (src) {
         const lines = src.split('\n');
+        let sessionUse: ((at: number) => boolean) | undefined;
         for (let i = 0; i < lines.length; i++) {
           const text = lines[i] ?? '';
           if (/^\s*@csrf_exempt\b/.test(text)) {
             const line = i + 1;
-            const usesSession = djangoViewUsesSession(lines, i);
+            const usesSession = (sessionUse ??= djangoSessionUse(src))(i);
             const det: Detection = { pattern: '@csrf_exempt', api: 'django.views.decorators.csrf' };
             findings.push({ line, language, ...det });
             ctx.addFinding({
