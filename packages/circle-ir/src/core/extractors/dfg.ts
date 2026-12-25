@@ -21,6 +21,15 @@ function jsColumn(node: Node, isJavaScript: boolean): { column?: number } {
   return isJavaScript || javaDefUseColumns ? { column: node.startPosition.column } : {};
 }
 
+/** `3`, `<anything>.length`, `Math.max(…)`, `Number(…)`: a number, whatever it was read from. */
+export function isNumberValue(node: Node | null): boolean {
+  if (node?.type === 'call_expression') {
+    return /^(?:Math\.\w+|(?:Number\.)?parse(?:Int|Float)|Number)$/.test(node.childForFieldName('function')?.text ?? '');
+  }
+  return node?.type === 'number'
+    || (node?.type === 'member_expression' && node.childForFieldName('property')?.text === 'length');
+}
+
 /**
  * Detect language from tree structure.
  */
@@ -505,12 +514,14 @@ let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
 const JAVA_OWN_BODY_NODES = ['lambda_expression', 'class_body', 'switch_expression'];
 const JS_OWN_BODY_NODES = ['arrow_function', 'function_expression', 'function', 'generator_function', 'class', 'class_body', 'method_definition'];
 
-function recordMultiLineValue(value: Node, defId: number, valueUses: DFGUse[], isJavaScript: boolean): void {
-  if (value.endPosition.row <= value.startPosition.row) return;
+function recordMultiLineValue(
+  value: Node, defId: number, valueUses: DFGUse[], isJavaScript: boolean, defLine = value.startPosition.row + 1,
+): void {
+  if (value.endPosition.row + 1 <= defLine) return;
   // A lambda, function, class or switch expression inside the value has its own
   // statements; their uses do not feed the value itself. Leave those alone.
   if ((isJavaScript ? JS_OWN_BODY_NODES : JAVA_OWN_BODY_NODES).some(t => findNodes(value, t).length > 0)) return;
-  const useIds = valueUses.filter(u => u.line > value.startPosition.row + 1).map(u => u.id);
+  const useIds = valueUses.filter(u => u.line > defLine).map(u => u.id);
   if (useIds.length > 0) multiLineValueLinks.push({ defId, useIds });
 }
 
@@ -1032,7 +1043,7 @@ function processExpression(
     }
   } else if (isJavaScript && expr.type === 'augmented_assignment_expression'
     && /^(?:\+|\?\?|\|\||&&)=$/.test(expr.childForFieldName('operator')?.text ?? '')
-    && !/^(?:[\d.]+|[\w$.]+\.length)$/.test(getNodeText(expr.childForFieldName('right') ?? expr))
+    && !isNumberValue(expr.childForFieldName('right'))
     && expr.childForFieldName('left')?.type === 'identifier') {
     // `sql += " AND id = " + id` reads the old value and the right side, then
     // writes the variable: the new value holds both. `*=` and the other
@@ -1063,7 +1074,7 @@ function processExpression(
     };
     defs.push(def);
     currentScope(scopeStack).set(name, def.id);
-    if (right) recordMultiLineValue(right, def.id, valueUses, isJavaScript);
+    if (right) recordMultiLineValue(right, def.id, valueUses, isJavaScript, def.line);
   } else if (expr.type === 'update_expression') {
     // ++i or i++ is both a use and a def
     const operand = expr.childForFieldName('operand') ?? expr.child(0) ?? expr.child(1);

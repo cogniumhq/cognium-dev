@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
-import { walkBackwardDefs } from './dfg-walk.js';
+import { isCompoundAssignmentTo, rawOldValueReaches, walkBackwardDefs } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
@@ -38,6 +38,8 @@ export interface SanitizerCheckCtx {
   defById: ReadonlyMap<number, DFGDef>;
   /** Max hops for the backward walk. Default 32. */
   maxHops?: number;
+  /** Whether raw input that a compound assignment kept still reaches the use. */
+  keepsRaw?: () => boolean;
 }
 
 /**
@@ -338,6 +340,10 @@ export function propagateTaint(
                       startDefId: use.def_id,
                       chainsByToDef: graph.chainsByToDef,
                       defById,
+                      keepsRaw: () => rawOldValueReaches(
+                        use.def_id as number, taintInfo.sourceLine, graph.chainsByToDef, defById, lineText,
+                        line => (sanitizersByLine.get(line) ?? []).some(s => sanitizerCoversSink(s, sink.type)),
+                      ),
                     }
                   );
                   // #1372: a JSON call earlier on this value's path, before a
@@ -971,7 +977,9 @@ function propagateThroughChains(
         span?.text ?? targetDef.expression ?? lineText?.(targetDef.line),
         sansAtTarget,
       );
-      const effectivelySanitized = sanitizeCheck.sanitized && !rawOperand;
+      // `x += escape(y)` cleans what is added, not what `x` held before.
+      const keepsOld = viaName === targetDef.variable && isCompoundAssignmentTo(viaName, lineText?.(targetDef.line));
+      const effectivelySanitized = sanitizeCheck.sanitized && !rawOperand && !keepsOld;
       // #589: a hop through a context-specific HTML encoder keeps the taint
       // alive for the sink types the encoder does not clean (`trust_boundary`).
       const encoderOnly = effectivelySanitized && sanitizersAreHtmlContextEncoders(sansAtTarget);
@@ -1328,6 +1336,7 @@ function checkSanitized(
       if (line < fromLine) continue; // upstream of the current taint's origin
       const sansAtLine = sanitizersByLine.get(line);
       if (!sansAtLine || sansAtLine.length === 0) continue;
+      if (ctx.keepsRaw?.()) break;
       for (const san of sansAtLine) {
         if (HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(sinkType) && isHtmlContextEncoder(san)) continue;
         if (isKnownSinkType) {

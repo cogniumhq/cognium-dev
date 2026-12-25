@@ -10,6 +10,7 @@ import type { ConstantValue, ConstantPropagatorResult, TaintedParameter, FieldTa
 import type { MethodReturnSummary } from '../../types/index.js';
 import { isKnown, createUnknown, getNodeText, getNodeLine } from './ast-utils.js';
 import { ExpressionEvaluator } from './evaluator.js';
+import { isNumberValue } from '../../core/extractors/dfg.js';
 import {
   TAINT_PATTERN_REGEX, SANITIZER_METHODS, PROPAGATOR_METHODS, ANTI_SANITIZER_METHODS,
   HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS,
@@ -2314,13 +2315,19 @@ export class ConstantPropagator {
       this.tainted.add(name);
       this.definitionNodes.set(name, right);
     }
-    if (tainted || !(isKnown(this.evaluateExpression(right)) || this.isSanitizerMethodCall(right))) {
+    const addsConstant = isKnown(this.evaluateExpression(right));
+    if (tainted || !(addsConstant || this.isSanitizerMethodCall(right))) {
       this.sanitizedVars.delete(name);
       this.sanitizedVarUncovered.delete(name);
     }
-    // Not "unknown": a tracked name that is not tainted counts as clean, and
-    // the JS sources are mostly not known here. The flow engine decides.
-    this.symbols.delete(name);
+    // A tracked name that is not tainted counts as clean. That holds after
+    // adding a constant or a number; for anything else forget the name, since
+    // the JS sources are mostly not known here and the flow engine decides.
+    if (addsConstant || isNumberValue(right)) {
+      if (this.symbols.has(name)) this.symbols.set(name, createUnknown(getNodeLine(node)));
+    } else {
+      this.symbols.delete(name);
+    }
   }
 
   private handleArrayElementAssignment(left: Node, right: Node, _node: Node): void {

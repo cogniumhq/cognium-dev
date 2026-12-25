@@ -118,3 +118,47 @@ export function walkBackwardDefs(
 
   return result;
 }
+
+/** Whether `text` has `name += …` (or `??=`, `||=`, `&&=`). */
+export function isCompoundAssignmentTo(name: string, text: string | undefined): boolean {
+  if (!text || !name) return false;
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
+    if (at > 0 && /[\w$.]/.test(text[at - 1])) continue;
+    if (/^\s*(?:\+|\?\?|\|\||&&)=/.test(text.slice(at + name.length))) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the value of `startDefId` still holds raw input from `sourceLine`
+ * because `x += escape(y)` cleaned what was added and not what `x` held:
+ * some chain back to the source passes every cleaning line through the old
+ * value of a compound assignment, at least one such line, and no other one.
+ */
+export function rawOldValueReaches(
+  startDefId: number,
+  sourceLine: number,
+  chainsByToDef: ReadonlyMap<number, DFGChain[]>,
+  defById: ReadonlyMap<number, DFGDef>,
+  lineText: (line: number) => string | undefined,
+  cleansLine: (line: number) => boolean,
+): boolean {
+  const seen = new Set<string>();
+  const stack: Array<{ id: number; kept: boolean }> = [{ id: startDefId, kept: false }];
+  while (stack.length > 0 && seen.size < 256) {
+    const { id, kept } = stack.pop()!;
+    const key = `${id}|${kept}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const def = defById.get(id);
+    if (!def) continue;
+    const cleaned = cleansLine(def.line);
+    if (!cleaned && kept && def.line === sourceLine) return true;
+    if (cleaned && !isCompoundAssignmentTo(def.variable, lineText(def.line))) continue;
+    for (const chain of chainsByToDef.get(id) ?? []) {
+      if (cleaned && defById.get(chain.from_def)?.variable !== def.variable) continue;
+      stack.push({ id: chain.from_def, kept: kept || cleaned });
+    }
+  }
+  return false;
+}

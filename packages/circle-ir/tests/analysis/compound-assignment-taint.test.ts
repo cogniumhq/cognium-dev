@@ -11,6 +11,7 @@ async function flowTypes(code: string, file: string, language: 'java' | 'go' | '
 
 const js = (body: string) => `app.get('/', (req, res) => {
   const id = req.query.id;
+  const c = req.query.c;
   ${body}
 });`;
 const java = (body: string) => `import javax.servlet.http.*;
@@ -40,6 +41,12 @@ describe('taint through a compound assignment', () => {
     ['inside a branch', 'let sql = "SELECT 1";\n  if (id) {\n    sql += ` AND id = ${id}`;\n  }\n  db.query(sql);', 'sql_injection'],
     ['plain text after it', 'let sql = "SELECT " + id;\n  sql += " LIMIT 1";\n  db.query(sql);', 'sql_injection'],
     ['page output', 'let h = "<b>";\n  h += id;\n  res.send(h);', 'xss'],
+    ['an escaped value added after a raw one', 'let h = "<p>" + id;\n  h += escapeHtml(c);\n  res.send(h);', 'xss'],
+    ['an escaped value added after a raw one was added', 'let h = "<p>";\n  h += id;\n  h += "-" + escapeHtml(c);\n  h += "</p>";\n  res.send(h);', 'xss'],
+    ['a number added after a raw value', 'let sql = "S " + id;\n  sql += parseInt(c, 10);\n  db.query(sql);', 'sql_injection'],
+    ['a base name added after a raw path', 'let p = "/x/" + id;\n  p += path.basename(c);\n  fs.readFile(p, cb);', 'path_traversal'],
+    ['a value on the next line', 'let sql = "S ";\n  sql +=\n    "WHERE a=" + id;\n  db.query(sql);', 'sql_injection'],
+    ['page output through ||=', 'let h = "";\n  h ||= id;\n  res.send(h);', 'xss'],
     ['page output, tainted first', 'let h = id;\n  h += "</b>";\n  res.send(h);', 'xss'],
   ])('JavaScript reports %s', async (_name, body, type) => {
     expect(await flowTypes(js(body), 'a.js', 'javascript')).toContain(type);
@@ -49,6 +56,11 @@ describe('taint through a compound assignment', () => {
     ['only constants added', 'let h = "<b>";\n  h += "x";\n  res.send(h);'],
     ['an escaped value added', 'let h = "<b>";\n  h += escapeHtml(id);\n  res.send(h);'],
     ['text added to an escaped value', 'let h = escapeHtml(id);\n  h += "</b>";\n  res.send(h);'],
+    ['two escaped values', 'let h = escapeHtml(id);\n  h += escapeHtml(c);\n  res.send(h);'],
+    ['the whole text escaped later, more escaped text after', 'let h = "<p>" + id;\n  h = escapeHtml(h);\n  h += escapeHtml(c);\n  res.send(h);'],
+    ['a length after a call added', 'let n = 0;\n  n += id.split(",").length;\n  res.send("<p>" + n);'],
+    ['a Math result added', 'let n = 0;\n  n += Math.max(0, id);\n  res.send("<p>" + n);'],
+    ['a score next to a configuration read', 'const f = config.get("x") ? 1 : 2;\n  let n = 0;\n  n += Math.max(0, f);\n  res.send("<p>" + n);'],
     ['a length added', 'let n = 0;\n  n += id.length;\n  res.send("<p>" + n);'],
     ['a product, which is a number', 'let n = 2;\n  n *= id;\n  res.send("<p>" + n);'],
     ['a number added', 'let h = "<b>";\n  h += parseInt(id, 10);\n  res.send(h);'],

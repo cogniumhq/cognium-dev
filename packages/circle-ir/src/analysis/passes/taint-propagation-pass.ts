@@ -23,7 +23,7 @@ import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '..
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
-import { walkBackwardDefs } from '../dfg-walk.js';
+import { rawOldValueReaches, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
@@ -1346,6 +1346,12 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             graph.defById,
             { maxHops: 32 }
           );
+          // `h += escape(c)` cleans what is added; raw text `h` held stays.
+          if (rawOldValueReaches(
+            sinkDefId, f.source_line, graph.chainsByToDef, graph.defById,
+            line => codeLines?.[line - 1],
+            line => (sanitizersByLine.get(line) ?? []).some(s => sanitizerCoversSink(s, f.sink_type)),
+          )) continue;
           for (const line of walk.lines) {
             if (line === f.sink_line) continue; // already checked above
             // cognium-dev #249 3.162.0 — bound sanitizer credit to lines
