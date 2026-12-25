@@ -16,6 +16,9 @@ import type {
   TaintSanitizer,
   SinkType,
 } from '../types/index.js';
+import { SINK_TYPES } from '../types/index.js';
+import { jsAssignedValue, jsOperandVerdict } from './js-operand-text.js';
+import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
 import type { InPlaceUpdateSpan } from './dfg-walk.js';
@@ -152,6 +155,7 @@ export function propagateTaint(
   sanitizersArg?: TaintSanitizer[],
   /** Optional source text — used when DFG defs lack `expression` (Java locals). */
   sourceCode?: string,
+  options: PropagateTaintOptions = {},
 ): TaintPropagationResult {
   let graph: CodeGraph;
   let sources: TaintSource[];
@@ -205,6 +209,10 @@ export function propagateTaint(
     return raw !== undefined ? raw : undefined;
   };
 
+  const operandDropped = jsLike && typeof sourceCode === 'string'
+    ? jsOperandDroppedFinder(graph, sourceCode, options.pointFreeSanitizers)
+    : undefined;
+
   // Step 1: Identify initial tainted definitions (from sources)
   const rawInitialTaint = findInitialTaint(sources, callsByLine, defsByLine, graph.chainsByFromDef, jsLike, lineText);
 
@@ -243,6 +251,9 @@ export function propagateTaint(
     lineText,
     jsLike && sourceLines.length > 0 ? jsTemplateSpanFinder(sourceLines) : undefined,
     jsLike,
+    operandDropped
+      ? (def, via) => operandDropped(jsAssignedValue(lineText(def.line) ?? '', def.variable), via, def.line)
+      : undefined,
   );
   // #589: variables that survived only an HTML-encoder hop (`survivesOnlyFor`)
   // are not general taint, so they stay out of the reported `taintedVars`; they
@@ -314,6 +325,10 @@ export function propagateTaint(
                   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${use.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`);
                   if (!re.test(arg.expression)) continue;
                 }
+                // #1773: the argument keeps none of this operand's text for this
+                // sink (`ids.map(() => '?').join(',')`, `ids.length`).
+                const dropped = operandDropped?.(expr, use.variable, sink.line);
+                if (dropped === 'all' || dropped?.has(sink.type)) continue;
                 const taintInfo = taintByDefId.get(use.def_id);
                 // #589: taint that survived only an HTML-encoder hop is clean for
                 // every sink type except the ones it still reaches.
@@ -1068,6 +1083,8 @@ function propagateThroughChains(
   lineText?: (line: number) => string | undefined,
   templateSpan?: (def: DFGDef) => TemplateSpan | undefined,
   jsLike = false,
+  /** #1773: the sink types the value of `def` no longer carries `via` to. */
+  operandDropped?: (def: DFGDef, via: string) => 'all' | ReadonlySet<string> | undefined,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
   const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine);
@@ -1106,6 +1123,15 @@ function propagateThroughChains(
         const code = lineText(targetDef.line)?.trim();
         if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, targetDef.variable, chain.via)) continue;
       }
+
+      // #1773: `marks = ids.map(() => '?').join(',')` keeps none of `ids`;
+      // `cells = ids.map(escapeHtml)` keeps it only for the sinks `escapeHtml`
+      // does not clean.
+      const dropped = operandDropped?.(targetDef, chain.via || currentTaint.variable);
+      if (dropped === 'all') continue;
+      const pointFreeSurvivors = dropped
+        ? new Set([...(currentTaint.survivesOnlyFor ?? SINK_TYPES)].filter(t => !dropped.has(t)))
+        : undefined;
 
       // A def initialised by a template literal over several lines: the
       // sanitizers anywhere in the template count as on its line.
@@ -1157,9 +1183,13 @@ function propagateThroughChains(
           sourceType: currentTaint.sourceType,
           sourceLine: currentTaint.sourceLine,
           confidence: currentTaint.confidence * 0.95, // Decay confidence slightly
-          ...(encoderOnly
-            ? { survivesOnlyFor: HTML_CONTEXT_ENCODER_UNCOVERED_SINKS }
-            : currentTaint.survivesOnlyFor ? { survivesOnlyFor: currentTaint.survivesOnlyFor } : {}),
+          ...(pointFreeSurvivors
+            ? { survivesOnlyFor: encoderOnly
+              ? new Set([...pointFreeSurvivors].filter(t => HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(t)))
+              : pointFreeSurvivors }
+            : encoderOnly
+              ? { survivesOnlyFor: HTML_CONTEXT_ENCODER_UNCOVERED_SINKS }
+              : currentTaint.survivesOnlyFor ? { survivesOnlyFor: currentTaint.survivesOnlyFor } : {}),
           ...(jsonTransforms.length > 0 ? { jsonTransforms } : {}),
           ...(currentTaint.cleanedSeed ? { cleanedSeed: true } : {}),
         };
@@ -1564,6 +1594,90 @@ function isHtmlContextEncoder(san: TaintSanitizer): boolean {
 
 function sanitizersAreHtmlContextEncoders(sans: TaintSanitizer[] | undefined): boolean {
   return !!sans && sans.length > 0 && sans.every(isHtmlContextEncoder);
+}
+
+/** Optional inputs to `propagateTaint`. */
+export interface PropagateTaintOptions {
+  /**
+   * #1773: the sanitizers a JS/TS function passed by name on `line`
+   * (`ids.map(escapeHtml)`) counts as. Without it no such function is credited.
+   */
+  pointFreeSanitizers?: (callee: string, line: number) => readonly TaintSanitizer[];
+}
+
+/** The JS/TS bindings of a file that `jsOperandVerdict` asks about. */
+function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
+  const defined = new Set(graph.ir.dfg.defs.map(d => d.variable));
+  for (const imp of graph.ir.imports) defined.add(imp.alias ?? imp.imported_name);
+  const esc = (name: string) => name.replace(/\$/g, '\\$');
+  const binds = new Map<string, boolean>();
+  const fns = new Map<string, boolean>();
+  const definesFunction = (name: string): boolean => {
+    let v = fns.get(name);
+    if (v === undefined) {
+      const n = esc(name);
+      v = new RegExp(`\\bfunction[\\s*]+${n}\\s*\\(`).test(code) ||
+        new RegExp(`\\b${n}\\s*=\\s*(?:async\\s+)?(?:function\\b|\\([^()]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)`).test(code);
+      fns.set(name, v);
+    }
+    return v;
+  };
+  return {
+    binds(name) {
+      let v = binds.get(name);
+      if (v === undefined) {
+        const n = esc(name);
+        v = defined.has(name) || definesFunction(name) ||
+          new RegExp(`\\b(?:class|const|let|var)\\s+${n}\\b`).test(code) ||
+          new RegExp(`\\b(?:const|let|var)\\s*[{[][^}\\]=]*\\b${n}\\b`).test(code);
+        binds.set(name, v);
+      }
+      return v;
+    },
+    definesFunction,
+  };
+}
+
+/** The sink types a JS/TS operand no longer reaches: all of them, a set, or none (undefined). */
+export type JsOperandDropped = (text: string | undefined, name: string, line: number) => 'all' | ReadonlySet<string> | undefined;
+
+/**
+ * #1773: for an operand `name` read in the JS/TS value `text` on `line`, the
+ * sink types it can no longer reach. 'all' when only constants or numbers
+ * derived from it are kept (`ids.map(() => '?')`, `ids.length`); the types a
+ * function passed by name cleans (`ids.map(escapeHtml)`); undefined when its
+ * text is kept.
+ */
+export function jsOperandDroppedFinder(
+  graph: CodeGraph,
+  code: string,
+  pointFreeSanitizers?: PropagateTaintOptions['pointFreeSanitizers'],
+): JsOperandDropped {
+  const scope = jsOperandScopeOf(graph, code);
+  const coverCache = new Map<string, ReadonlySet<string>>();
+  const pointFreeCover = (callee: string, line: number): ReadonlySet<string> => {
+    const key = `${line}:${callee}`;
+    let covered = coverCache.get(key);
+    if (!covered) {
+      const sans = pointFreeSanitizers?.(callee, line) ?? [];
+      covered = new Set(SINK_TYPES.filter(t => sans.some(san =>
+        !(HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(t) && isHtmlContextEncoder(san)) && sanitizerCoversSink(san, t))));
+      coverCache.set(key, covered);
+    }
+    return covered;
+  };
+  return (text, name, line) => {
+    if (!text) return undefined;
+    const verdict = jsOperandVerdict(text, name, scope);
+    if (verdict.kind === 'none') return 'all';
+    if (verdict.kind === 'raw') return undefined;
+    let covered: Set<string> | undefined;
+    for (const callee of verdict.callees) {
+      const c = pointFreeCover(callee, line);
+      covered = covered ? new Set([...covered].filter(t => c.has(t))) : new Set(c);
+    }
+    return covered && covered.size > 0 ? covered : undefined;
+  };
 }
 
 function checkSanitized(
