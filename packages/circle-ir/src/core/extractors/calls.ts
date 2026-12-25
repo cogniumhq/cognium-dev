@@ -595,7 +595,7 @@ function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
         position: 0,
         expression: rhsText,
         variable: right.type === 'identifier' ? rhsText : null,
-        literal: right.type === 'string_literal' ? rhsText : null,
+        literal: CSHARP_LITERAL_NODE_TYPES.has(right.type) ? rhsText : null,
         value: null,
       }],
       location: { line: asn.startPosition.row + 1, column: asn.startPosition.column },
