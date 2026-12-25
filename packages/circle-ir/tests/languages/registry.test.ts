@@ -13,6 +13,7 @@ import {
 } from '../../src/languages/registry.js';
 import type { LanguagePlugin, SupportedLanguage } from '../../src/languages/types.js';
 import { JavaScriptPlugin } from '../../src/languages/plugins/javascript.js';
+import { CPlugin } from '../../src/languages/plugins/c.js';
 
 describe('Language Registry', () => {
   // Create a mock plugin for testing
@@ -78,7 +79,7 @@ describe('Language Registry', () => {
 
     it('should register multiple plugins', () => {
       const javaPlugin = createMockPlugin('java', ['.java']);
-      const cPlugin = createMockPlugin('c', ['.c', '.h']);
+      const cPlugin = createMockPlugin('c', ['.c']);
 
       registerLanguage(javaPlugin);
       registerLanguage(cPlugin);
@@ -189,6 +190,16 @@ describe('Language Registry', () => {
       for (const file of ['a.js', 'b.jsx', 'c.mjs', 'd.cjs']) {
         expect(detectLanguage(`/src/${file}`)).toBe('javascript');
       }
+    });
+
+    // cognium-dev #1728: .c is C. A .h header may be C++, and .C (uppercase)
+    // is C++ by convention, so neither maps to C.
+    it('should map .c to c, but not .h or .C', () => {
+      registerLanguage(new CPlugin());
+
+      expect(detectLanguage('/src/app.c')).toBe('c');
+      expect(detectLanguage('/src/app.h')).not.toBe('c');
+      expect(detectLanguage('/src/app.C')).not.toBe('c');
     });
   });
 

@@ -6,6 +6,7 @@ import type { Node, Tree } from 'web-tree-sitter';
 import type { CallInfo, ArgumentInfo, CallResolution } from '../../types/index.js';
 import { findNodes, findAncestor, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
 import { jsxElementRendersAnchor } from './jsx-link-components.js';
+import { collectCFunctions, cEnclosingFunction, cInFileScopeStatement } from './c-functions.js';
 
 // Context for tracking types in the current file
 interface ResolutionContext {
@@ -130,6 +131,10 @@ export function extractCalls(
 
   if (detectedLanguage === 'bash') {
     return extractBashCalls(tree, cache);
+  }
+
+  if (detectedLanguage === 'c') {
+    return extractCCalls(tree, cache);
   }
 
   if (isRust) {
@@ -4207,4 +4212,58 @@ function extractGoTypeLastSegment(typeNode: Node): string | null {
     return getNodeText(typeNode);
   }
   return null;
+}
+
+/**
+ * C call extraction (#1728): direct calls by name. Calls through a pointer,
+ * field, subscript or call result are left out, and so is the call shape of
+ * a pre-ISO definition header (`main() { ... }`, see c-functions.ts).
+ */
+function extractCCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
+  const calls: CallInfo[] = [];
+  const nameByBodyId = new Map<number, string>();
+  const functionNames = new Set<string>();
+  for (const fn of collectCFunctions(tree.rootNode, cache)) {
+    nameByBodyId.set(fn.body.id, fn.name);
+    functionNames.add(fn.name);
+  }
+
+  for (const callNode of getNodesFromCache(tree.rootNode, 'call_expression', cache)) {
+    const funcNode = callNode.childForFieldName('function');
+    if (funcNode?.type !== 'identifier' || cInFileScopeStatement(callNode)) continue;
+
+    const methodName = getNodeText(funcNode);
+    const argsNode = callNode.childForFieldName('arguments');
+    const args: ArgumentInfo[] = [];
+    if (argsNode) {
+      for (let i = 0; i < argsNode.namedChildCount; i++) {
+        const arg = argsNode.namedChild(i);
+        if (!arg || arg.type === 'comment') continue;
+        const expression = getNodeText(arg);
+        args.push({
+          position: args.length,
+          expression,
+          value: expression,
+        });
+      }
+    }
+
+    const localFn = functionNames.has(methodName);
+    calls.push({
+      method_name: methodName,
+      receiver: null,
+      arguments: args,
+      location: {
+        line: callNode.startPosition.row + 1,
+        column: callNode.startPosition.column,
+      },
+      in_method: cEnclosingFunction(callNode, nameByBodyId),
+      resolved: localFn,
+      resolution: localFn
+        ? { status: 'resolved', target: methodName }
+        : undefined,
+    });
+  }
+
+  return calls;
 }

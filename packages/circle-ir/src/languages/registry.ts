@@ -49,8 +49,10 @@ class DefaultLanguageRegistry implements LanguageRegistry {
     const lastDot = filePath.lastIndexOf('.');
     if (lastDot === -1) return undefined;
 
-    const ext = filePath.substring(lastDot).toLowerCase();
-    return this.extensionMap.get(ext);
+    const rawExt = filePath.substring(lastDot);
+    // `.C` (uppercase) is C++ by convention, not C (#1728).
+    if (rawExt === '.C') return undefined;
+    return this.extensionMap.get(rawExt.toLowerCase());
   }
 
   getAll(): LanguagePlugin[] {

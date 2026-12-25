@@ -1,10 +1,8 @@
 /**
  * Parse-status for languages with no grammar (#1307).
  *
- * `c` and `cpp` are `SupportedLanguage` values whose analysis is not
- * implemented, so `analyze()` returns an empty IR whose `parse_status.state`
- * is `unsupported` unless the caller configured a grammar. The C grammar
- * itself ships as `tree-sitter-c.wasm` (#1656); C++ still has none.
+ * `cpp` has no bundled grammar. C ships `tree-sitter-c.wasm` (#1656) and
+ * parses via `analyze()` (#1728).
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
@@ -31,14 +29,21 @@ describe('parse_status for languages with no grammar (#1307)', () => {
     await initAnalyzer();
   });
 
-  it('has no bundled grammar for c and cpp', () => {
-    expect(hasGrammar('c')).toBe(false);
+  it('has bundled grammar for c but not cpp', () => {
+    expect(hasGrammar('c')).toBe(true);
     expect(hasGrammar('cpp')).toBe(false);
     expect(hasGrammar('java')).toBe(true);
   });
 
+  it('parses C instead of reporting unsupported', async () => {
+    const ir = await analyze(C_SOURCE, 'main.c', 'c');
+    expect(ir.parse_status?.state).toBe('complete');
+    expect(ir.meta.language).toBe('c');
+    expect(ir.types.length).toBeGreaterThan(0);
+    expect(ir.calls.some(c => c.method_name === 'system')).toBe(true);
+  });
+
   it.each([
-    ['main.c', 'c' as const, C_SOURCE],
     ['runner.cpp', 'cpp' as const, CPP_SOURCE],
   ])('reports %s as unsupported instead of throwing', async (file, language, code) => {
     const ir = await analyze(code, file, language);

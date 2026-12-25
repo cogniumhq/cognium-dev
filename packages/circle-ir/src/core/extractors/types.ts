@@ -5,6 +5,7 @@
 import type { Node, Tree } from 'web-tree-sitter';
 import type { TypeInfo, MethodInfo, ParameterInfo, FieldInfo, SupportedLanguage } from '../../types/index.js';
 import { findNodes, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
+import { collectCFunctions } from './c-functions.js';
 
 /**
  * Detect language from tree structure.
@@ -109,6 +110,9 @@ export function extractTypes(
   }
   if (effectiveLanguage === 'bash') {
     return extractBashTypes(tree, cache);
+  }
+  if (effectiveLanguage === 'c') {
+    return extractCTypes(tree, cache);
   }
   return extractJavaTypes(tree, cache, options);
 }
@@ -983,6 +987,35 @@ function extractPythonMethodInfo(node: Node): MethodInfo {
 function extractPythonFunctionInfo(node: Node): MethodInfo {
   // Same as method info extraction
   return extractPythonMethodInfo(node);
+}
+
+/**
+ * Extract C types: functions with a body, as methods of the module type
+ * (#1728).
+ */
+function extractCTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
+  const methods: MethodInfo[] = collectCFunctions(tree.rootNode, cache).map(fn => ({
+    name: fn.name,
+    return_type: null,
+    parameters: fn.parameters.map(p => ({ name: p.name, type: null, annotations: [], line: p.line })),
+    annotations: [],
+    modifiers: fn.isStatic ? ['static'] : [],
+    start_line: fn.start_line,
+    end_line: fn.end_line,
+  }));
+
+  return [{
+    name: '<module>',
+    kind: 'class',
+    package: null,
+    extends: null,
+    implements: [],
+    annotations: [],
+    methods,
+    fields: [],
+    start_line: 1,
+    end_line: tree.rootNode.endPosition.row + 1,
+  }];
 }
 
 /**
