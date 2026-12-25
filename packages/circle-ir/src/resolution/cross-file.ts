@@ -524,6 +524,9 @@ function withoutScriptExtension(file: string): string {
   return file.replace(/\.(?:d\.)?[cm]?[jt]sx?$/, '');
 }
 
+/** Languages whose files call each other's functions. */
+const JS_FAMILY: ReadonlySet<string> = new Set(['javascript', 'typescript', 'tsx', 'vue', 'html']);
+
 /**
  * Can the module specifier `spec`, imported in `fromFile`, name `file`? A
  * relative specifier must resolve to it (`./ping.service`, `./ping.service.js`,
@@ -661,6 +664,7 @@ export class CrossFileResolver {
   addFile(filePath: string, ir: CircleIR): void {
     this.projectTypeIndex = undefined;
     this.pythonFilesByModuleName = undefined;
+    this.pythonPathNames = undefined;
     this.pythonSinkReach.clear();
     this.injectedReceivers.delete(filePath);
     this.jsNewBindings.delete(filePath);
@@ -708,6 +712,10 @@ export class CrossFileResolver {
       }
     } else if (lang === 'python') {
       resolved = this.resolvePythonImportedCall(call, fromFile);
+      if (!resolved && this.isPythonLibraryFunction(call, fromFile)) {
+        this.unresolvedCalls.add(cacheKey);
+        return undefined;
+      }
     } else if (lang === 'go') {
       // A call on a value is the method of the value's static type, or no
       // project method at all; a plain or package-qualified call is a
@@ -984,7 +992,30 @@ export class CrossFileResolver {
     };
   }
 
+  /**
+   * Python: is the called name imported from a package that is not part of the
+   * project (`from django.shortcuts import render`)? Then the call is no
+   * project method that shares the name. A package counts as part of the
+   * project when any Python file lies under its first name.
+   */
+  private isPythonLibraryFunction(call: CallInfo, fromFile: string): boolean {
+    if (call.receiver) return false;
+    const ir = this.fileIRs.get(fromFile);
+    if (!ir || ir.types.some(t => t.methods.some(m => m.name === call.method_name))) return false;
+    const from = ir.imports.filter(i => !i.is_wildcard && (i.alias ?? i.imported_name) === call.method_name).map(i => i.from_package);
+    return from.length > 0 && from.every(spec => {
+      const top = /^\w+/.exec(spec ?? '')?.[0];
+      if (!top) return false;
+      this.pythonPathNames ??= new Set([...this.fileIRs].flatMap(([file, other]) =>
+        other.meta.language === 'python' ? file.replace(/\.pyi?$/, '').split('/') : []));
+      return !this.pythonPathNames.has(top);
+    });
+  }
+
   /** Python project files by module name (file stem, or package directory for `__init__.py`). */
+  /** Every directory and module name on the paths of the project's Python files, built on first use. */
+  private pythonPathNames?: Set<string>;
+
   private pythonFilesByModuleName?: Map<string, string[]>;
 
   /**
@@ -1611,6 +1642,13 @@ export class CrossFileResolver {
     return this.resolveByMethodName(call, fromFile);
   }
 
+  /** The language of a file; JavaScript, TypeScript and the scripts of a page or component count as one, and so do C and C++. */
+  private languageFamily(file: string): string | undefined {
+    const language = this.fileIRs.get(file)?.meta.language;
+    if (language === 'cpp') return 'c';
+    return language !== undefined && JS_FAMILY.has(language) ? 'javascript' : language;
+  }
+
   /**
    * Resolve by searching all known methods
    */
@@ -1618,9 +1656,13 @@ export class CrossFileResolver {
     // Get all possible FQNs for the method name
     const possibleFqns = this.symbolTable.getPossibleFqns(call.method_name);
 
+    // A call never lands in a file of another language: `$el.data('rows')` in a
+    // page script is not the Python method `Store.data`.
+    const family = this.languageFamily(fromFile);
+
     for (const fqn of possibleFqns) {
       const symbol = this.symbolTable.getSymbol(fqn);
-      if (symbol && symbol.kind === 'method') {
+      if (symbol && symbol.kind === 'method' && this.languageFamily(symbol.file) === family) {
         return {
           call,
           sourceFile: fromFile,
@@ -5069,6 +5111,7 @@ export class CrossFileResolver {
     this.jsDefaultExportNames.clear();
     this.pythonSinkReach.clear();
     this.pythonFilesByModuleName = undefined;
+    this.pythonPathNames = undefined;
     this.clearReachabilityCaches();
   }
 
