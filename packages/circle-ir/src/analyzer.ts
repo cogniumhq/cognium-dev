@@ -2978,8 +2978,13 @@ async function analyzeProjectKeepingTrees(
   // that ties the same records to the signed-in user elsewhere (CWE-639,
   // speculative: only with `includeSpeculative`; project-record-owner.ts).
   if (options.includeSpeculative === true && !disabledPasses.includes(RECORD_OWNER_PASS)) {
-    const ownerFindings = scanProjectRecordOwner(files);
-    if (ownerFindings.length > 0) projectAnalysis.resource_findings = [...(projectAnalysis.resource_findings ?? []), ...ownerFindings];
+    try {
+      const ownerFindings = scanProjectRecordOwner(files);
+      if (ownerFindings.length > 0) projectAnalysis.resource_findings = [...(projectAnalysis.resource_findings ?? []), ...ownerFindings];
+    } catch (err) {
+      // A speculative rule must not cost the project its other results.
+      logger.warn('missing-owner-check failed; its findings are left out', { error: err instanceof Error ? err.message : String(err) });
+    }
   }
   return projectAnalysis;
 }

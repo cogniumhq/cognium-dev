@@ -96,6 +96,75 @@ describe('missing-owner-check', () => {
     expect(run(app(LIST + SHOW, routes, { 'src/guards.js': guards }))).toEqual([]);
   });
 
+  it.each(['[order-id]', '[id]', 'c++', '(orders', 'a|b', 'order$'])('reads a route file named %s', (name) => {
+    const files = { [`src/routes/${name}.js`]: ROUTES, 'src/controllers/orders.js': LIST + SHOW };
+    expect(run(files)).toEqual(['src/controllers/orders.js:5']);
+    const main = `const r = require('./routes/${name}')\napp.use('/orders', adminOnly, r)\n`;
+    expect(run({ ...files, 'src/app.js': main })).toEqual([]);
+  });
+
+  const MINE = 'async (req, res, next) => {\n  const order = await Order.findById(req.params.id)\n  if (String(order.user) !== req.user.id) return res.status(404).end()\n  next()\n}\n';
+  it.each([
+    ['router.param with the check inline', "router.param('id', async (req, res, next, id) => {\n  const o = await Order.findById(id)\n  if (String(o.user) !== req.user.id) return res.status(404).end()\n  next()\n})\n"],
+    ['router.param with a named check', "router.param('id', ensureMine)\n"],
+    ['router.use with a named check', "router.use('/:id', requireLogin, ensureMine)\n"],
+    ['router.use with the check inline', `router.use('/:id', ${MINE})\n`],
+  ])('leaves a route guarded by %s', (_n, line) => {
+    const routes = ROUTES.replace("router.get('/',", `${line}router.get('/',`);
+    expect(run(app(LIST + SHOW, routes, { 'src/mine.js': `exports.ensureMine = ${MINE}` }))).toEqual([]);
+  });
+
+  it('reports a route whose router.param is for another parameter, or only loads the record', () => {
+    for (const line of ["router.param('other', ensureMine)\n", "router.param('id', (req, res, next, id) => { log(id); next() })\n"]) {
+      const routes = ROUTES.replace("router.get('/',", `${line}router.get('/',`);
+      expect(run(app(LIST + SHOW, routes, { 'src/mine.js': `exports.ensureMine = ${MINE}` })), line).toEqual(['src/controllers/orders.js:5']);
+    }
+  });
+
+  it.each([
+    ['the user from a helper', 'exports.show = async (req, res) => {\n  const uid = await getUserId(req)\n  const order = await Order.findById(req.params.id)\n  if (!order.belongsTo(uid)) return res.end()\n  res.json(order)\n}\n'],
+    ['the user in a filter built before', 'exports.show = async (req, res) => {\n  const { user } = req\n  const where = { _id: req.params.id, user }\n  res.json(await Order.findOne(where))\n}\n'],
+    ['a destructured request', 'exports.show = async ({ user, params }, res) => {\n  const order = await Order.findById(params.id)\n  check(order, user)\n  res.json(order)\n}\n'],
+    ['a secret from the request in the query', 'exports.show = async (req, res) => {\n  res.json(await Order.findOne({ _id: req.params.id, shareToken: req.query.key }))\n}\n'],
+  ])('leaves a handler with %s', (_n, code) => {
+    expect(run(app(LIST + code))).toEqual([]);
+  });
+
+  it('leaves a webhook that verifies a signature', () => {
+    const routes = "router.post('/:id/paid', verifySignature, orders.paid)\n";
+    const paid = 'exports.paid = async (req, res) => {\n  await Order.updateOne({ _id: req.params.id }, { paid: true })\n  res.end()\n}\n';
+    expect(run(app(LIST + paid, routes))).toEqual([]);
+    expect(run(app(LIST + paid, routes.replace('verifySignature', 'requireLogin')))).toEqual(['src/controllers/orders.js:5']);
+  });
+
+  it.each([
+    ['a namespace', "const posts = require('../controllers/posts')\nrouter.get('/:id', posts.show)\n"],
+    ['a named import', "import { show } from '../controllers/posts'\nrouter.get('/:id', show)\n"],
+  ])('is not silenced by a public route to a handler of the same name through %s', (_n, routes) => {
+    const posts = SHOW.replaceAll('Order', 'Post');
+    expect(run(app(LIST + SHOW, ROUTES, { 'src/routes/posts.js': routes, 'src/controllers/posts.js': posts }))).toEqual(['src/controllers/orders.js:5']);
+  });
+
+  it('leaves a handler whose name several files have when no route clearly means it', () => {
+    const files = {
+      'src/routes/posts.js': "const posts = require('../controllers')\nrouter.get('/:id', requireLogin, posts.v1.show)\n",
+      'src/controllers/posts.js': SHOW.replaceAll('Order', 'Post'),
+      'src/lib/orders.js': LIST + SHOW,
+    };
+    expect(run(files)).toEqual([]);
+  });
+
+  it('stays fast when all controllers share a handler name', () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 400; i++) {
+      files[`src/controllers/c${i}.js`] = (LIST + SHOW).replaceAll('Order', `Thing${i}x`);
+      files[`src/routes/r${i}.js`] = ROUTES.replace('controllers/orders', `controllers/c${i}`);
+    }
+    const start = Date.now();
+    expect(run(files)).toHaveLength(400);
+    expect(Date.now() - start).toBeLessThan(5000);
+  });
+
   it('leaves records the project lists for everyone, or never ties to a user', () => {
     expect(run(app(`${LIST}exports.all = async (req, res) => { res.json(await Order.find()) }\n${SHOW}`))).toEqual([]);
     expect(run(app(SHOW))).toEqual([]);
