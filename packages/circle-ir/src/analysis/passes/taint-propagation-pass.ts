@@ -11,7 +11,7 @@
  * Depends on: sink-filter, constant-propagation
  */
 
-import type { DFGDef, MethodInfo, TaintFlowInfo } from '../../types/index.js';
+import type { DFGDef, MethodInfo, TaintFlowInfo, TaintSanitizer } from '../../types/index.js';
 import type { CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
@@ -20,7 +20,7 @@ import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, jsOperandDroppedFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
-import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
+import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
@@ -38,7 +38,10 @@ import { jsPointFreeSanitizers } from '../taint-matcher.js';
 import { jsCallbackMayStore } from '../js-operand-text.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
+import { maskStringLiteralsForTokenScan, pythonFStringExprOnly } from './string-mask.js';
 import { innermostRangeByLine } from '../../graph/line-range-index.js';
+
+export { maskStringLiteralsForTokenScan };
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
@@ -190,86 +193,6 @@ function hasUncoveredChain(
  * that was also a real source. Returns undefined when nothing can be
  * resolved, so the caller keeps its earliest-source fallback.
  */
-/**
- * Keep only the f-string interpolation expression: cut before a top-level
- * `!conversion` or `:format_spec` (Python replacement_field grammar). A `!`
- * followed by `=` is the `!=` operator and is not a cut point. Depth
- * tracks `()[]{}`; string literals are skipped so a `:` inside a subscript
- * key does not truncate the expression.
- */
-function pythonFStringNestedFields(body: string): string {
-  // Format-spec / conversion tails only: a `{` here always opens a nested
-  // replacement field (Python 3.12+). Do NOT treat `{{` / `}}` as literal-brace
-  // escapes — `f"{label:{{fmt}}}"` parses as a nested FormattedValue whose
-  // expression is the set `{fmt}`. The top-level f-string skip stays in
-  // braceExprs so a literal `f"{{fmt}}"` still does not credit `fmt`. Each
-  // nested `{…}` is itself an expression (and may carry its own conversion /
-  // format-spec), so recurse through pythonFStringExprOnly.
-  let acc = '';
-  for (let j = 0; j < body.length; ) {
-    if (body[j] === '{') {
-      j++;
-      let depth = 1;
-      let inner = '';
-      while (j < body.length && depth > 0) {
-        if (body[j] === '{') depth++;
-        else if (body[j] === '}') {
-          depth--;
-          if (depth === 0) break;
-        }
-        inner += body[j];
-        j++;
-      }
-      j++;
-      acc += ' ' + pythonFStringExprOnly(inner) + ' ';
-      continue;
-    }
-    j++;
-  }
-  return acc;
-}
-
-/**
- * Keep the expression part of an f-string replacement field; drop literal
- * conversion / format-spec text, but retain nested `{…}` fields from the
- * discarded tail (format specs may contain nested replacement fields).
- */
-function pythonFStringExprOnly(inner: string): string {
-  let depth = 0;
-  let i = 0;
-  while (i < inner.length) {
-    const ch = inner[i];
-    if (ch === '"' || ch === "'") {
-      const triple = inner.startsWith(ch.repeat(3), i);
-      const delim = triple ? ch.repeat(3) : ch;
-      i += delim.length;
-      while (i < inner.length && !inner.startsWith(delim, i)) {
-        if (inner[i] === '\\') { i += 2; continue; }
-        i++;
-      }
-      i += delim.length;
-      continue;
-    }
-    if (ch === '(' || ch === '[' || ch === '{') { depth++; i++; continue; }
-    if (ch === ')' || ch === ']' || ch === '}') { depth--; i++; continue; }
-    if (depth === 0 && ch === '!') {
-      // `!=` is the comparison operator, not a `!conversion`; keep scanning.
-      let j = i + 1;
-      while (j < inner.length && (inner[j] === ' ' || inner[j] === '\t')) j++;
-      if (inner[j] === '=') { i = j + 1; continue; }
-      const expr = inner.slice(0, i);
-      const nested = pythonFStringNestedFields(inner.slice(i + 1));
-      return nested ? expr + nested : expr;
-    }
-    if (depth === 0 && ch === ':') {
-      const expr = inner.slice(0, i);
-      const nested = pythonFStringNestedFields(inner.slice(i + 1));
-      return nested ? expr + nested : expr;
-    }
-    i++;
-  }
-  return inner;
-}
 function resolvePythonDerivedAnchor<S extends { line: number }>(
   varName: string,
   derived: ReadonlyMap<string, number>,
@@ -283,7 +206,7 @@ function resolvePythonDerivedAnchor<S extends { line: number }>(
   if (originLine === undefined) return undefined;
   const text = codeLines[originLine - 1];
   if (!text) return undefined;
-  const eq = text.search(/(?<![=!<>+\-*/%&|^:])=(?!=)/);
+  const eq = text.search(/(?<![=!<>\-*/%&|^:])=(?!=)/);
   if (eq < 0) return undefined;
   // Drop a real trailing `#…` comment first (outside strings only), then lift
   // f-string `{…}` names. Format specs / conversion flags are cut inside
@@ -309,6 +232,135 @@ function resolvePythonDerivedAnchor<S extends { line: number }>(
     if (cand && (!best || cand.line < best.line)) best = cand;
   }
   return best;
+}
+
+/**
+ * Sink types each Python alias is sanitised for, read forward line by line:
+ * `cmd = "ping " + quote(host)` is covered, and stays so through
+ * `cmd += " " + quote(port)` but not through `cmd += port`. A name read outside
+ * a sanitiser call brings the coverage it has at that point, so a copy
+ * (`leaf = leaf_r`, #120) and a join of covered names are covered too.
+ *
+ * `aliases` maps a name to the line it became tainted. An alias is settled at
+ * the next `def` after that line. Lines `startLine` to `endLine` are read.
+ */
+function pythonAliasCoverage(
+  aliases: ReadonlyMap<string, number>,
+  sanitizers: readonly TaintSanitizer[],
+  codeLines: readonly string[],
+  startLine: number,
+  endLine: number,
+): Map<string, Set<string>> {
+  const covered = new Map<string, Set<string>>();
+  if (sanitizers.length === 0 || aliases.size === 0) return covered;
+  const sanitizersByLine = new Map<number, TaintSanitizer[]>();
+  for (const s of sanitizers) sanitizersByLine.set(s.line, [...(sanitizersByLine.get(s.line) ?? []), s]);
+
+  /** Tainted names so far with what they are sanitised for; `null` is not tainted. */
+  const state = new Map<string, Set<string> | null>();
+  const indentOf = new Map<string, number>();
+  const NONE: ReadonlySet<string> = new Set();
+  const settled = new Set<string>();
+
+  for (let line = startLine; line <= Math.min(endLine, codeLines.length); line++) {
+    const text = codeLines[line - 1]!;
+    if (/^\s*(?:async\s+)?def\s/.test(text)) {
+      for (const [name, origin] of aliases) if (origin < line) settled.add(name);
+      continue;
+    }
+    const m = /^\s*([\p{L}\p{N}_]+)\s*(\+?)=(?!=)\s*(.+)$/u.exec(text);
+    if (!m || !aliases.has(m[1]!) || settled.has(m[1]!)) continue;
+    const name = m[1]!;
+    const adds = m[2] === '+';
+    const indent = text.length - text.trimStart().length;
+    // The condition of `quote(x) if x else ""` is not part of the value.
+    const rhs = stripPythonTrailingComment(m[3]!).replace(/\bif\b.*?\belse\b/g, ' else ');
+    const lineSans = sanitizersByLine.get(line) ?? [];
+
+    /** Coverage of what `expr` reads; `null` when it reads nothing tainted. */
+    const read = (expr: string): ReadonlySet<string> | null => {
+      if (pythonReadsRequest(expr)) return NONE;
+      let all: Set<string> | null = null;
+      for (const n of new Set(maskStringLiteralsForTokenScan(expr).match(/[\p{L}\p{N}_]+/gu) ?? [])) {
+        if (n === name && !state.has(n)) continue;
+        const has = state.has(n) ? state.get(n)! : (aliases.get(n) ?? Infinity) <= line ? NONE : null;
+        if (has === null) continue;
+        if (all === null) all = new Set(has);
+        else for (const t of [...all]) if (!has.has(t)) all.delete(t);
+      }
+      return all;
+    };
+
+    const whole = read(rhs);
+    let value: Set<string> | null = whole === null ? null : new Set(whole);
+    for (const t of new Set<string>(lineSans.flatMap(s => s.sanitizes))) {
+      let rest = rhs;
+      for (const san of lineSans) {
+        // `shlex.quote()`, `Path(raw).resolve()`: the last name before `()`.
+        const method = /(\w+)\(\)$/.exec(san.method)?.[1];
+        if (method && sanitizerCoversSink(san, t)) rest = withoutPythonCalls(rest, method);
+      }
+      if (rest === rhs) continue;
+      const outside = read(rest);
+      if (outside === null || outside.has(t)) (value ??= new Set()).add(t);
+    }
+
+    if (adds) {
+      const old = state.get(name);
+      if (value === null) continue;
+      if (old) value = new Set([...value].filter(t => old.has(t)));
+    } else if (value === null && line > aliases.get(name)!) {
+      // `if not v: v = "x"`: the alias is still counted as tainted.
+      continue;
+    } else if (value !== null) {
+      // `if c: v = quote(w)` leaves the earlier `v` on the other path;
+      // `if c: v = quote(v)` is read as cleaning it.
+      const old = state.get(name);
+      const self = new RegExp(`(?<![\\p{L}\\p{N}_])${name}(?![\\p{L}\\p{N}_])`, 'u');
+      if (old && indent > (indentOf.get(name) ?? 0) && !self.test(maskStringLiteralsForTokenScan(rhs))) {
+        value = new Set([...value].filter(t => old.has(t)));
+      } else {
+        indentOf.set(name, indent);
+      }
+    }
+    state.set(name, value);
+    if (value && value.size > 0) covered.set(name, value);
+    else covered.delete(name);
+  }
+  return covered;
+}
+
+/**
+ * `expr` without its calls of `method`: the arguments and what the call is
+ * made on (`Path(raw).resolve()`) go with it.
+ */
+function withoutPythonCalls(expr: string, method: string): string {
+  let out = expr;
+  const call = new RegExp(`(?<![\\w])${method}\\s*\\(`);
+  for (let guard = 0; guard < 16; guard++) {
+    const m = call.exec(out);
+    if (!m) return out;
+    let end = m.index + m[0].length;
+    for (let depth = 1; end < out.length && depth > 0; end++) {
+      if (out[end] === '(') depth++;
+      else if (out[end] === ')') depth--;
+    }
+    let from = m.index;
+    while (out[from - 1] === '.') {
+      from--;
+      if (out[from - 1] === ')') {
+        let depth = 0;
+        do {
+          from--;
+          if (out[from] === ')') depth++;
+          else if (out[from] === '(') depth--;
+        } while (from > 0 && depth > 0);
+      }
+      while (from > 0 && /[\w]/.test(out[from - 1]!)) from--;
+    }
+    out = `${out.slice(0, from)} 0 ${out.slice(end)}`;
+  }
+  return out;
 }
 
 /** Drop a trailing `//…` comment, leaving `//` inside string literals alone. */
@@ -3791,151 +3843,6 @@ function pythonSiblingBranchAssignsNonLiteral(
 const MASKABLE_STRING_LANGUAGES = new Set(['python', 'javascript', 'typescript', 'java']);
 
 /**
- * Blank the *text* of string literals in a sink-argument expression before it
- * is tokenised into identifiers, while preserving interpolated expressions.
- *
- * cognium-dev#353 — `detectExpressionScanFlows` tokenises the raw argument
- * text and trusts a bare identifier match as proof that the source variable
- * occurs in that argument. A literal's contents are text, not identifiers, so
- *
- *   log.info("actor=%s", x)     // arg 0 is the literal "actor=%s"
- *
- * tokenised to `['actor', 's']` and reported a flow for a variable that is
- * never passed to the sink. Format strings routinely name the field they
- * interpolate, and those are exactly the names the corresponding variables
- * have, so this fires on ordinary logging code. Worse, it re-attributes a
- * sanitized flow to the raw source: `safe = strip(actor); log.info("actor=%s",
- * safe)` reports against `actor`, so a correct CWE-117 defence still shows a
- * finding.
- *
- * Interpolations must survive, because there the identifier IS a real use:
- *
- *   log.info(f"actor={actor}")      // python f-string   — keep `actor`
- *   console.log(`actor=${actor}`)   // JS template       — keep `actor`
- *
- * Concatenation, `%` and `.format()` shapes are unaffected either way: the
- * identifier sits outside the quotes in all of them.
- *
- * Interpolation bodies are masked recursively, so a quoted subscript inside
- * one (`f"{d['actor']}"`) does not smuggle the literal back in.
- *
- * LANGUAGE SCOPE — this is applied to Python, JS/TS and Java, and the caller
- * gates it (`MASKABLE_STRING_LANGUAGES`). In those, a plain quoted string
- * cannot interpolate, so blanking its text is sound. Java was added for
- * cognium-dev#915: `write("Parameter value: " + bar)` tokenised `value` and
- * linked an unrelated tainted loop local of that name to the sink (OWASP
- * BenchmarkTest01439). Java `"…"`, text blocks and char literals never
- * interpolate. Elsewhere it is
- * not, and the suite proved it: Bash double quotes DO interpolate, so
- *
- *   mapfile -t lines
- *   eval "${lines[0]}"
- *
- * would lose `lines` and drop a true positive (`bash-read-sources.test.ts`).
- * Rust inline format captures (`format!("{x}")`) are the same hazard. C#
- * interpolated strings (`$"{x}"`) were too; C# now has its own masker that
- * knows their syntax (`csharp-string-mask.ts`, #1718).
- *
- * Exported for direct testing — the edge cases here (triple quotes, `{{`
- * escapes, nested braces, string prefixes) are far cheaper to cover against
- * the function than through full analysis.
- */
-export function maskStringLiteralsForTokenScan(expr: string): string {
-  let out = '';
-  let i = 0;
-
-  /** Collect `{...}` interpolation bodies from an f-string body. */
-  const braceExprs = (body: string): string => {
-    let acc = '';
-    for (let j = 0; j < body.length; ) {
-      if (body[j] === '{' && body[j + 1] === '{') { j += 2; continue; }
-      if (body[j] === '}' && body[j + 1] === '}') { j += 2; continue; }
-      if (body[j] === '{') {
-        j++;
-        let depth = 1;
-        let inner = '';
-        while (j < body.length && depth > 0) {
-          if (body[j] === '{') depth++;
-          else if (body[j] === '}') {
-            depth--;
-            if (depth === 0) break;
-          }
-          inner += body[j];
-          j++;
-        }
-        j++;
-        acc += ' ' + maskStringLiteralsForTokenScan(pythonFStringExprOnly(inner)) + ' ';
-        continue;
-      }
-      j++;
-    }
-    return acc;
-  };
-
-  while (i < expr.length) {
-    const ch = expr[i];
-
-    // JS/TS template literal — keep `${...}` bodies, drop the rest.
-    if (ch === '`') {
-      i++;
-      let acc = '';
-      while (i < expr.length && expr[i] !== '`') {
-        if (expr[i] === '\\') { i += 2; continue; }
-        if (expr[i] === '$' && expr[i + 1] === '{') {
-          i += 2;
-          let depth = 1;
-          let inner = '';
-          while (i < expr.length && depth > 0) {
-            if (expr[i] === '{') depth++;
-            else if (expr[i] === '}') {
-              depth--;
-              if (depth === 0) break;
-            }
-            inner += expr[i];
-            i++;
-          }
-          i++;
-          acc += ' ' + maskStringLiteralsForTokenScan(inner) + ' ';
-          continue;
-        }
-        i++;
-      }
-      i++;
-      out += ' ' + acc + ' ';
-      continue;
-    }
-
-    if (ch === '"' || ch === "'") {
-      // A Python string prefix already sits in `out`; an `f` in it means the
-      // literal interpolates. Drop the prefix so it cannot become a token.
-      const pm = /[A-Za-z_][A-Za-z0-9_]*$/.exec(out);
-      const prefix = pm ? pm[0] : '';
-      const isPrefix = prefix.length > 0 && /^[rRbBuUfF]+$/.test(prefix);
-      const isF = isPrefix && /[fF]/.test(prefix);
-      if (isPrefix) out = out.slice(0, out.length - prefix.length) + ' ';
-
-      const triple = expr.startsWith(ch.repeat(3), i);
-      const delim = triple ? ch.repeat(3) : ch;
-      i += delim.length;
-      let body = '';
-      while (i < expr.length && !expr.startsWith(delim, i)) {
-        if (expr[i] === '\\') { body += ' '; i += 2; continue; }
-        body += expr[i];
-        i++;
-      }
-      i += delim.length;
-      out += isF ? ' ' + braceExprs(body) + ' ' : ' ';
-      continue;
-    }
-
-    out += ch;
-    i++;
-  }
-
-  return out;
-}
-
-/**
  * Does `expr` reference one of `sources`' variables in a CODE position?
  *
  * String-literal bodies are stripped first, so a tainted variable NAME that
@@ -4275,9 +4182,12 @@ function detectExpressionScanFlows(
   const aliasSanitizedFor = new Map<string, Set<string>>();
   // The same, for the Python per-function aliases below, keyed
   // `<function start line>:<alias>` because those aliases are local to one
-  // function. `handlerAliasScopes` lists each function that derived an alias.
+  // function, and so are the names bound to its own sources.
+  // `handlerAliasScopes` lists the functions for each name.
   const handlerAliasSanitizedFor = new Map<string, Set<string>>();
   const handlerAliasScopes = new Map<string, Array<{ start: number; end: number }>>();
+  /** The line each of those aliases became tainted, keyed the same way. */
+  const handlerAliasOrigin = new Map<string, number>();
   /** `<start>:<alias>` of the innermost function holding `line` that derived `variable`, if any. */
   const handlerAliasKeyAt = (line: number, variable: string): string | undefined => {
     let best: { start: number; end: number } | undefined;
@@ -4341,6 +4251,7 @@ function detectExpressionScanFlows(
           sourcesWithVar.push({
             ...(referenced ?? anchor),
             variable: varName,
+            literal_kill_line: originLine,
           });
         } else {
           sourcesWithVar.push({
@@ -4355,92 +4266,11 @@ function detectExpressionScanFlows(
         existingVars.add(varName);
       }
 
-      // cognium-dev #65 pt2: record per-alias sanitizer coverage.
-      // For each derived alias `lhs = ... sanitizer(taintedVar) ...`,
-      // pick up the sink types the sanitizer covers so flows of those
-      // types can be marked sanitized when emitted below.
+      // cognium-dev #65 pt2: the sink types each alias is sanitised for, so
+      // flows of those types are left out when emitted below.
       if (sanitizers && sanitizers.length > 0) {
-        const sanitizersByLine = new Map<number, typeof sanitizers>();
-        for (const s of sanitizers) {
-          const arr = sanitizersByLine.get(s.line) ?? [];
-          arr.push(s);
-          sanitizersByLine.set(s.line, arr);
-        }
-        const codeLines = code.split('\n');
-        for (const [varName, originLine] of derived) {
-          const lineSans = sanitizersByLine.get(originLine);
-          if (!lineSans || lineSans.length === 0) continue;
-          const lineText = codeLines[originLine - 1] ?? '';
-          const rhsMatch = lineText.match(/^\s*\w+\s*=\s*(.+)$/);
-          if (!rhsMatch) continue;
-          const rhs = rhsMatch[1];
-          for (const san of lineSans) {
-            // Extract the final method-name token before the trailing `()`.
-            // Handles:
-            //   `realpath()`                → realpath
-            //   `os.path.realpath()`        → realpath
-            //   `Path(raw).resolve()`       → resolve (chained constructor)
-            // Then verify by substring-matching `<name>(` in the RHS text,
-            // which is sufficient evidence that the sanitizer call is on
-            // this assignment's RHS.
-            const sanMatch = san.method.match(/(\w+)\(\)$/);
-            if (!sanMatch) continue;
-            const sanName = sanMatch[1];
-            if (!rhs.includes(`${sanName}(`)) continue;
-            let set = aliasSanitizedFor.get(varName);
-            if (!set) { set = new Set<string>(); aliasSanitizedFor.set(varName, set); }
-            for (const t of san.sanitizes) set.add(t);
-          }
-        }
-      }
-
-      // cognium-dev #120: inherit sanitizer coverage through pure alias
-      // copies. The block above only credits coverage when the sanitizer
-      // call is on the assignment's RHS itself, so a one-hop indirection
-      //   leaf_r = os.path.basename(request.args.get("f", ""))
-      //   leaf   = leaf_r
-      //   os.open(os.path.join(BASE, leaf), ...)
-      // leaves `leaf` without `path_traversal` coverage and the
-      // suppression check at sink-emission time misses, producing an FP.
-      // Scan for pure `lhs = upstreamIdentifier` lines and propagate
-      // `aliasSanitizedFor[upstream]` into `aliasSanitizedFor[lhs]` to a
-      // fixpoint so chains of arbitrary length are handled.
-      //
-      // Soundness gate: the chain copy at line L only counts when it is
-      // the LATEST origin of `lhs` per `derived`. If `lhs` is reassigned
-      // to a fresh (unsanitized) source on a later line, `derived.get(lhs)`
-      // points past L and we MUST NOT inherit — otherwise re-tainting
-      // would be incorrectly suppressed.
-      const aliasChains: Array<{ lhs: string; upstream: string; line: number }> = [];
-      {
-        const codeLines2 = code.split('\n');
-        for (let i = 0; i < codeLines2.length; i++) {
-          const ln = codeLines2[i];
-          if (ln.trimStart().startsWith('#')) continue;
-          const m = ln.match(/^\s*([\p{L}\p{N}_]+)\s*=\s*([\p{L}\p{N}_]+)\s*$/u);
-          if (!m) continue;
-          const lineNum = i + 1;
-          const lhs = m[1];
-          // Only keep chains where the copy is the LATEST origin of `lhs`.
-          if (derived.get(lhs) !== lineNum) continue;
-          aliasChains.push({ lhs, upstream: m[2], line: lineNum });
-        }
-      }
-      if (aliasChains.length > 0) {
-        let changed = true;
-        let guard = 0;
-        while (changed && guard < aliasChains.length + 2) {
-          changed = false;
-          guard++;
-          for (const { lhs, upstream } of aliasChains) {
-            const upCov = aliasSanitizedFor.get(upstream);
-            if (!upCov || upCov.size === 0) continue;
-            let downCov = aliasSanitizedFor.get(lhs);
-            if (!downCov) { downCov = new Set<string>(); aliasSanitizedFor.set(lhs, downCov); }
-            for (const t of upCov) {
-              if (!downCov.has(t)) { downCov.add(t); changed = true; }
-            }
-          }
+        for (const [varName, set] of pythonAliasCoverage(derived, sanitizers, codeLines, 1, codeLines.length)) {
+          aliasSanitizedFor.set(varName, set);
         }
       }
     }
@@ -4495,50 +4325,21 @@ function detectExpressionScanFlows(
         const local = new Map<string, number>();
         const shifted = new Map([...seedMap].map(([v, line]) => [v, line - offset] as const));
         for (const [v, line] of buildPythonTaintedVars(body, shifted)) local.set(v, line + offset);
-        const covered = new Map<string, Set<string>>();
-        const copies: Array<{ lhs: string; upstream: string }> = [];
+        for (const [varName, originLine] of new Map([...seedMap, ...local])) {
+          const key = `${m.start_line}:${varName}`;
+          handlerAliasOrigin.set(key, originLine);
+          const scopes = handlerAliasScopes.get(varName);
+          if (scopes) scopes.push({ start: m.start_line, end: m.end_line });
+          else handlerAliasScopes.set(varName, [{ start: m.start_line, end: m.end_line }]);
+          if (!seedMap.has(varName) && !have.has(key)) {
+            const anchor = resolvePythonDerivedAnchor(varName, local, seedByVar, codeLines, new Set()) ?? seeds[0];
+            sourcesWithVar.push({ ...anchor, variable: varName, in_method: m.name, literal_kill_line: originLine });
+            have.add(key);
+          }
+        }
         // Coverage is read for the seeds too (`leaf_r = basename(request…)`
         // is a source and sanitised), so a copy of one inherits it.
-        for (const [varName, originLine] of new Map([...seedMap, ...local])) {
-          if (!seedMap.has(varName)) {
-            const key = `${m.start_line}:${varName}`;
-            const scopes = handlerAliasScopes.get(varName);
-            if (scopes) scopes.push({ start: m.start_line, end: m.end_line });
-            else handlerAliasScopes.set(varName, [{ start: m.start_line, end: m.end_line }]);
-            if (!have.has(key)) {
-              const anchor = resolvePythonDerivedAnchor(varName, local, seedByVar, codeLines, new Set()) ?? seeds[0];
-              sourcesWithVar.push({ ...anchor, variable: varName, in_method: m.name });
-              have.add(key);
-            }
-          }
-          const lineText = codeLines[originLine - 1] ?? '';
-          // `leaf = leaf_r`: a pure copy inherits the upstream alias's coverage (#120).
-          const copy = lineText.match(/^\s*([\p{L}\p{N}_]+)\s*=\s*([\p{L}\p{N}_]+)\s*$/u);
-          if (copy && copy[1] === varName) copies.push({ lhs: varName, upstream: copy[2] });
-          // Sanitizer on the alias's own assignment (`cmd = "ping " + shlex.quote(host)`),
-          // as for the file-wide aliases above (#65 pt2), scoped to this handler.
-          if (!sanitizers) continue;
-          const rhs = lineText.slice(lineText.indexOf('=') + 1);
-          for (const san of sanitizers) {
-            if (san.line !== originLine || !san.method.endsWith('()')) continue;
-            // `shlex.quote()` → `quote`
-            const sanName = san.method.slice(0, -2).split('.').pop() ?? '';
-            if (!sanName || !rhs.includes(`${sanName}(`)) continue;
-            let set = covered.get(varName);
-            if (!set) { set = new Set<string>(); covered.set(varName, set); }
-            for (const t of san.sanitizes) set.add(t);
-          }
-        }
-        for (let changed = true, guard = 0; changed && guard < copies.length + 2; guard++) {
-          changed = false;
-          for (const { lhs, upstream } of copies) {
-            const up = covered.get(upstream);
-            if (!up || up.size === 0) continue;
-            let down = covered.get(lhs);
-            if (!down) { down = new Set<string>(); covered.set(lhs, down); }
-            for (const t of up) if (!down.has(t)) { down.add(t); changed = true; }
-          }
-        }
+        const covered = pythonAliasCoverage(new Map([...seedMap, ...local]), sanitizers ?? [], codeLines, m.start_line, m.end_line);
         for (const [varName, set] of covered) handlerAliasSanitizedFor.set(`${m.start_line}:${varName}`, set);
       }
     }
@@ -5591,12 +5392,19 @@ function detectExpressionScanFlows(
           // no longer reaches the sink — suppress the flow. Derived aliases
           // carry `literal_kill_line` so kill starts at the assignment that
           // created them (#753), while `source.line` stays on the anchor (#614).
+          // A Python alias is found by name across the file, so its line counts
+          // only for a sink below it; the sink's own function goes first.
+          let killFrom = source.literal_kill_line ?? source.line;
+          if (language === 'python') {
+            killFrom = (handlerKey !== undefined ? handlerAliasOrigin.get(handlerKey) : undefined) ?? killFrom;
+            if (killFrom > sink.line) killFrom = source.line;
+          }
           if (
             typeof code === 'string' &&
             isReassignedToLiteralBetween(
               code,
               source.variable,
-              source.literal_kill_line ?? source.line,
+              killFrom,
               sink.line,
               unreachableLines,
               language,
