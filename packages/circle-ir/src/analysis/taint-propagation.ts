@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { JS_REQUEST_PROPERTY_BAGS, jsCallbackMayStore, jsOperandVerdict, maskJsLiterals } from './js-operand-text.js';
+import { jsCallbackMayStore, jsOperandVerdict, jsValueIsCounted, maskJsLiterals } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -1643,6 +1643,41 @@ function jsAssignedValueText(def: DFGDef, lineText: (line: number) => string | u
   return masked !== undefined && !masked.includes('/') ? span.text : undefined;
 }
 
+/**
+ * Names a JS/TS file binds in ways the data-flow graph has no definition for: a
+ * destructuring declaration or assignment, a loop variable, a `catch` binding.
+ * Every name inside a pattern is included, so the set can only be too large.
+ */
+function jsBindingsWithoutDef(code: string): Set<string> {
+  const MAX_PATTERN = 2000;
+  const names = new Set<string>();
+  const addAll = (text: string): void => {
+    for (const m of text.matchAll(/[A-Za-z_$][\w$]*/g)) names.add(m[0]);
+  };
+  for (const m of code.matchAll(/\b(?:const|let|var)\s*[{[]/g)) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let i = open;
+    for (; i < code.length && i - open < MAX_PATTERN; i++) {
+      if (code[i] === '{' || code[i] === '[') depth++;
+      else if ((code[i] === '}' || code[i] === ']') && --depth === 0) break;
+    }
+    addAll(code.slice(open, i));
+  }
+  for (const m of code.matchAll(/[}\]]\s*=(?![=>])/g)) {
+    let depth = 0;
+    let i = m.index;
+    for (; i >= 0 && m.index - i < MAX_PATTERN; i--) {
+      if (code[i] === '}' || code[i] === ']') depth++;
+      else if ((code[i] === '{' || code[i] === '[') && --depth === 0) break;
+    }
+    addAll(code.slice(Math.max(i, 0), m.index));
+  }
+  for (const m of code.matchAll(/\bfor\s*(?:await\s*)?\(\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s+(?:of|in)\b/g)) names.add(m[1]!);
+  for (const m of code.matchAll(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/g)) names.add(m[1]!);
+  return names;
+}
+
 /** The JS/TS bindings of a file that `jsOperandVerdict` asks about. */
 function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
   const defined = new Set(graph.ir.dfg.defs.map(d => d.variable));
@@ -1660,21 +1695,33 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     }
     return v;
   };
-  const bagList = [...JS_REQUEST_PROPERTY_BAGS].join('|');
-  const bags = new Map<string, boolean>();
+  const lines = code.split('\n');
+  const lineText = (line: number): string | undefined => lines[line - 1];
+  const defsByName = new Map<string, DFGDef[]>();
+  for (const d of graph.ir.dfg.defs) {
+    const list = defsByName.get(d.variable);
+    if (list) list.push(d);
+    else defsByName.set(d.variable, [d]);
+  }
+  const undefinedBindings = jsBindingsWithoutDef(code);
+  const counted = new Map<string, boolean>();
   return {
-    isPropertyBag(name) {
-      let v = bags.get(name);
+    isCounted(name) {
+      let v = counted.get(name);
       if (v === undefined) {
-        const n = esc(name);
-        // `b = req.body`, `b = ctx.request.body || {}`, `{ body: b } = req`.
-        v = new RegExp(`\\b(?:${bagList})\\s*:\\s*${n}\\b`).test(code);
-        for (const m of code.matchAll(new RegExp(`(?<![\\w$.])${n}\\s*(?::[^=;\\n]*)?=\\s*(?:await\\s+)?([\\w$.?]+)`, 'g'))) {
-          if (v) break;
-          const path = m[1]!.split(/\??\./);
-          v = path.length > 1 && JS_REQUEST_PROPERTY_BAGS.has(path[path.length - 1]!);
-        }
-        bags.set(name, v);
+        // Every definition of the name in the file, so `if (…) ids = ids.split(',')`
+        // after `let ids = req.query.ids` does not qualify.
+        let assigned = 0;
+        v = !undefinedBindings.has(name) && (defsByName.get(name) ?? []).every((d) => {
+          // `+=` and `push` leave an array or a string what it was; `||=` and
+          // `??=` can replace it.
+          const after = d.column === undefined ? undefined : lineText(d.line)?.slice(d.column + d.variable.length);
+          if (after !== undefined && /^\s*(?:\+=|\.\s*(?:push|unshift)\s*\()/.test(after)) return true;
+          assigned++;
+          const value = jsAssignedValueText(d, lineText);
+          return value !== undefined && jsValueIsCounted(value);
+        }) && assigned > 0;
+        counted.set(name, v);
       }
       return v;
     },

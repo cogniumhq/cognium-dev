@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
-import { jsCallbackMayStore, jsOperandVerdict, maskJsLiterals } from '../../src/analysis/js-operand-text.js';
+import { jsCallbackMayStore, jsOperandVerdict, jsValueIsCounted, maskJsLiterals } from '../../src/analysis/js-operand-text.js';
 import { defValueSpan } from '../../src/analysis/dfg-walk.js';
 import type { DFGDef } from '../../src/types/index.js';
 
@@ -59,7 +59,7 @@ const CLEAN: Array<[string, Sink]> = [
   ["q.split(',').map(Number).join(',')", 'sql_injection'],
   ["ids.map(escapeHtml).join('')", 'xss'],
   ['ids.length', 'xss'],
-  ['q.length', 'sql_injection'],
+  ["q.split(',').length", 'sql_injection'],
   ["ids.fill('?').join(',')", 'sql_injection'],
   ["new Array(ids.length).fill('?').join(',')", 'sql_injection'],
   ["'?,'.repeat(ids.length).slice(0, -1)", 'sql_injection'],
@@ -186,6 +186,44 @@ ${body}
     });
   });
 
+  // `?q[length]=x` and `{"items":{"length":"x"}}` make the field an object
+  // whose `length` is client text.
+  describe('.length of a request field or its copy keeps reporting', () => {
+    const limit = (read: string) => `  db.query('SELECT * FROM t LIMIT ' + ${read}.length); res.end();`;
+    const cases: Array<[string, string]> = [
+      ['a local copy of a field', '  const q = req.query.q;\n' + limit('q')],
+      ['the field itself', limit('req.query.q')],
+      ['a nested body field', limit('req.body.items')],
+      ['a field with a default', "  const q = req.query.q || '';\n" + limit('q')],
+      ['a copy of a copy', '  const a = req.query;\n  const b = a;\n' + limit('b')],
+      ['a spread copy of the bag', '  const b = { ...req.query };\n' + limit('b')],
+      ['a destructured field', '  const { q } = req.query;\n' + limit('q')],
+      ['split only on one path', "  let ids = req.query.ids;\n  if (typeof ids === 'string') ids = ids.split(',');\n" + limit('ids')],
+      ['replaced by ||=', '  let ids = [];\n  ids ||= req.query.ids;\n  ids = [];\n  ids ||= req.query.ids;\n' + limit('ids')],
+      ['the same name destructured elsewhere', '  const { ids } = req.query;\n' + limit('ids') + "\n});\napp.get('/two', (req, res) => {\n  const ids = req.query.ids.split(',');\n  res.json(ids);"],
+    ];
+    for (const [name, body] of cases) {
+      it(name, async () => {
+        expect(await reports(handler(body), 'sql_injection')).toBe(true);
+      });
+    }
+
+    const counted: Array<[string, string]> = [
+      ['a split local', "  const ids = (req.query.ids || '').split(',');\n" + limit('ids')],
+      ['a split with a default list', "  const ids = req.query.ids?.split(',') || [];\n" + limit('ids')],
+      ['Array.from', '  const ids = Array.from(req.query.ids);\n' + limit('ids')],
+      ['String(…)', '  const s = String(req.query.q);\n' + limit('s')],
+      ['a string built with +', "  const s = '<p>' + req.query.q + '</p>';\n" + limit('s')],
+      ['a template', '  const s = `<p>${req.query.q}</p>`;\n' + limit('s')],
+      ['a list filled by push', '  const parts = [];\n  parts.push(req.query.q);\n' + limit('parts')],
+    ];
+    for (const [name, body] of counted) {
+      it(`${name} is a count`, async () => {
+        expect(await reports(handler(body), 'sql_injection')).toBe(false);
+      });
+    }
+  });
+
   describe('.length of a request property bag keeps reporting', () => {
     const cases: Array<[string, string, string]> = [
       ['req.query.length in SQL', 'sql_injection', "  db.query('SELECT * FROM t LIMIT ' + req.query.length); res.end();"],
@@ -215,8 +253,25 @@ ${body}
   });
 });
 
+describe('jsValueIsCounted', () => {
+  it('accepts arrays and strings by construction', () => {
+    for (const t of ["[a, b]", "'x'", '`x`', "q.split(',')", "(a || '').split(',')", "q?.split(',') ?? []", 'Array.from(q)',
+      'Object.keys(req.body)', 'String(q).trim()', "q.split(',').map((x) => x.id).filter(Boolean)", 'rows[0].name.trim()',
+      "'<p>' + q + '</p>'", "q + ''", '`<p>${q.a[`x`]}</p>`', "('a' + q)", "1 + q + 'x'", "'a' + q || 'b'"]) {
+      expect(jsValueIsCounted(t), t).toBe(true);
+    }
+  });
+
+  it('rejects everything else', () => {
+    for (const t of ['q', 'req.query.q', "req.query.q || ''", '{ ...req.query }', 'q.split(\',\')[0]', 'q.find(Boolean)', 'getIds(q)',
+      'split(q)', 'JSON.parse(q)', 'await load(q)', 'a ? [] : q', '[] || q', 'a + b', '1 + 2', "'a' + b || c", "'a' + b - 1", "'a' + b ? q : c", "'a' === b", '(q)', "(x) => 'a'", '`${q', "-'a'", "q.split(',').length", '', "'open"]) {
+      expect(jsValueIsCounted(t), t).toBe(false);
+    }
+  });
+});
+
 describe('jsOperandVerdict', () => {
-  const scope = { binds: (n: string) => n === 'bound', definesFunction: (n: string) => n === 'helper', isPropertyBag: (n: string) => n === 'bag' };
+  const scope = { binds: (n: string) => n === 'bound', definesFunction: (n: string) => n === 'helper', isCounted: (n: string) => n === 'ids' };
   const kind = (text: string, name = 'ids') => jsOperandVerdict(text, name, scope).kind;
 
   it('drops constants, numbers and lengths', () => {
@@ -224,17 +279,22 @@ describe('jsOperandVerdict', () => {
     expect(kind('ids.map(() => `${1}`)')).toBe('none');
     expect(kind('ids.length')).toBe('none');
     expect(kind('ids?.length')).toBe('none');
-    expect(kind('ids[0].length')).toBe('none');
+    expect(kind("q.split(',').length", 'q')).toBe('none');
+    expect(kind('q.trim()?.length', 'q')).toBe('none');
     expect(kind("ids.filter(Boolean).map(Number)")).toBe('none');
     expect(kind("ids.fill(null)")).toBe('none');
     expect(kind("ids.fill(0)")).toBe('none');
     expect(kind("`${ids.length}`")).toBe('none');
     expect(kind("x.ids + ids.length")).toBe('none');
-    expect(kind('req.body.items.length', 'req')).toBe('none');
-    expect(kind('req.query[0].length', 'req')).toBe('none');
   });
 
-  it('does not count the length of a request property bag', () => {
+  it('keeps the length of anything that may be a request object', () => {
+    expect(kind('q.length', 'q')).toBe('raw');
+    expect(kind('ids[0].length')).toBe('raw');
+    expect(kind('ids.items.length')).toBe('raw');
+    expect(kind('ids.find(Boolean).length')).toBe('raw');
+    expect(kind('req.body.items.length', 'req')).toBe('raw');
+    expect(kind('req.query[0].length', 'req')).toBe('raw');
     expect(kind('req.query.length', 'req')).toBe('raw');
     expect(kind('req?.body?.length', 'req')).toBe('raw');
     expect(kind('ctx.request.body.length', 'ctx')).toBe('raw');
@@ -268,7 +328,7 @@ describe('jsOperandVerdict', () => {
   });
 
   it('binds a shadowed coercion', () => {
-    const shadow = { binds: () => true, definesFunction: () => false, isPropertyBag: () => false };
+    const shadow = { binds: () => true, definesFunction: () => false, isCounted: () => false };
     expect(jsOperandVerdict('ids.map(Number)', 'ids', shadow).kind).toBe('raw');
   });
 });

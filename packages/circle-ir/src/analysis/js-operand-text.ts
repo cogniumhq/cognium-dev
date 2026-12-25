@@ -28,10 +28,12 @@ export interface JsOperandScope {
   /** True when the file defines a function named `name`. */
   definesFunction(name: string): boolean;
   /**
-   * True when `name` holds a request's own property bag (`const b = req.body`,
-   * `const { query } = req`), whose `length` is a field the client names.
+   * True when `name` can only hold an array or a string the code built itself
+   * (`const ids = q.split(',')`), so its `length` is a count. A request field
+   * does not qualify: `?q[length]=x` and `{"q":{"length":"x"}}` make it an
+   * object whose `length` is client text.
    */
-  isPropertyBag(name: string): boolean;
+  isCounted(name: string): boolean;
 }
 
 const RAW: JsOperandVerdict = { kind: 'raw' };
@@ -47,12 +49,19 @@ const CONSTANT_WORDS: ReadonlySet<string> = new Set(['undefined', 'null', 'true'
 const KEEPS_MAPPED: ReadonlySet<string> = new Set(['join', 'slice', 'filter', 'sort', 'reverse', 'toString']);
 
 /**
- * Request property bags: objects keyed by the client, so `.length` on one is
- * a field the client sets, not a count (`req.query.length`).
+ * Methods that return an array or a string. Called on a parsed request object
+ * they throw, because its fields are never functions, so the `length` of the
+ * result is always a count.
  */
-export const JS_REQUEST_PROPERTY_BAGS: ReadonlySet<string> = new Set([
-  'query', 'body', 'params', 'headers', 'cookies', 'signedCookies', 'payload', 'files', 'fields', 'form',
-  'queryStringParameters', 'multiValueQueryStringParameters', 'pathParameters', 'multiValueHeaders',
+const RETURNS_COUNTED: ReadonlySet<string> = new Set([
+  'split', 'map', 'filter', 'slice', 'concat', 'sort', 'reverse', 'flat', 'flatMap', 'fill', 'join',
+  'trim', 'trimStart', 'trimEnd', 'toString', 'toLowerCase', 'toUpperCase', 'replace', 'replaceAll',
+  'substring', 'substr', 'padStart', 'padEnd', 'repeat',
+]);
+
+/** Built-in calls that return an array or a string whatever they are given. */
+const COUNTED_CALLS: ReadonlySet<string> = new Set([
+  'Array.from', 'Array.of', 'Object.keys', 'Object.values', 'Object.entries', 'String',
 ]);
 
 /** Longest expression judged; a longer one is `raw`. */
@@ -247,6 +256,106 @@ function isLiteral(arg: string): boolean {
   return (q === '"' || q === "'") && t.length >= 2 && t[t.length - 1] === q && !t.slice(1, -1).includes(q);
 }
 
+/**
+ * True when the JS/TS value `text` is an array or a string by construction: a
+ * literal, a member chain that ends in a call returning one
+ * (`(req.query.ids || '').split(',')`), or a `+` with such an operand, which is
+ * always a string (`'<p>' + q`). Each side of a top-level `||` or `??` must
+ * qualify. False for anything else, including a plain request field.
+ */
+export function jsValueIsCounted(text: string): boolean {
+  if (text.length > MAX_EXPRESSION) return false;
+  const masked = maskJsLiterals(text);
+  return masked !== undefined && maskedValueIsCounted(masked);
+}
+
+function maskedValueIsCounted(masked: string): boolean {
+  let i = 0;
+  // Whether the current side of `||` / `??` has an array or string operand.
+  let sideCounted = false;
+  for (;;) {
+    const operand = readOperand(masked, skipSpace(masked, i));
+    if (!operand) return false;
+    sideCounted ||= operand.counted;
+    i = skipSpace(masked, operand.end);
+    if (i >= masked.length) return sideCounted;
+    const op = masked.slice(i, i + 2);
+    if (op === '||' || op === '??') {
+      if (!sideCounted) return false;
+      sideCounted = false;
+      i += 2;
+    } else if (op[0] === '+' && op !== '++' && op !== '+=') {
+      i += 1;
+    } else {
+      return false;
+    }
+  }
+}
+
+/** The end of the template literal opened at `open` in masked text, or -1. */
+function templateEnd(masked: string, open: number): number {
+  for (let i = open + 1; i < masked.length; i++) {
+    if (masked[i] === '`') return i;
+    if (masked[i] === '$' && masked[i + 1] === '{') {
+      i = closingBracket(masked, i + 1);
+      if (i < 0) return -1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * The operand at `start` in masked text and whether it is an array or a string
+ * by construction; undefined when it is not a literal, a name or a member chain.
+ */
+function readOperand(masked: string, start: number): { end: number; counted: boolean } | undefined {
+  let i = start;
+  let counted: boolean;
+  const c = masked[i];
+  if (c === '"' || c === "'" || c === '`') {
+    const close = c === '`' ? templateEnd(masked, i) : masked.indexOf(c, i + 1);
+    if (close < 0) return undefined;
+    i = close + 1;
+    counted = true;
+  } else if (c === '[' || c === '(') {
+    const close = closingBracket(masked, i);
+    if (close < 0) return undefined;
+    counted = c === '[' || maskedValueIsCounted(masked.slice(i + 1, close));
+    i = close + 1;
+  } else if (c !== undefined && c >= '0' && c <= '9') {
+    while (isIdentChar(masked[i])) i++;
+    counted = false;
+  } else {
+    const base = readIdentifier(masked, i);
+    if (!base || base === 'new' || base === 'await' || base === 'typeof' || base === 'void') return undefined;
+    i += base.length;
+    counted = false;
+  }
+  // The plain dotted name read so far, for `Array.from(…)`.
+  let path = masked.slice(start, i);
+  for (;;) {
+    let j = skipSpace(masked, i);
+    if (masked[j] === '?' && masked[j + 1] === '.') j += isIdentStart(masked[skipSpace(masked, j + 2)]) ? 1 : 2;
+    if (masked[j] === '.') {
+      const at = skipSpace(masked, j + 1);
+      const member = readIdentifier(masked, at);
+      if (!member) return undefined;
+      i = at + member.length;
+      path = `${path}.${member}`;
+      counted = false;
+    } else if (masked[j] === '(' || masked[j] === '[') {
+      const close = closingBracket(masked, j);
+      if (close < 0) return undefined;
+      counted = masked[j] === '(' &&
+        (COUNTED_CALLS.has(path) || (path.includes('.') && RETURNS_COUNTED.has(path.slice(path.lastIndexOf('.') + 1))));
+      path = '';
+      i = close + 1;
+    } else {
+      return { end: i, counted };
+    }
+  }
+}
+
 type StepVerdict = JsOperandVerdict | undefined;
 
 /**
@@ -257,9 +366,8 @@ type StepVerdict = JsOperandVerdict | undefined;
 function chainVerdict(text: string, masked: string, name: string, from: number, scope: JsOperandScope): StepVerdict {
   let i = from;
   let mapped: string | undefined;
-  // What the next step reads from: the operand itself, a named member, or
-  // something else (a call result or an index).
-  let receiverIsBag = JS_REQUEST_PROPERTY_BAGS.has(name) || scope.isPropertyBag(name);
+  // Whether what the next step reads from is an array or string by construction.
+  let counted = scope.isCounted(name);
   for (;;) {
     i = skipSpace(masked, i);
     const c = masked[i];
@@ -267,7 +375,7 @@ function chainVerdict(text: string, masked: string, name: string, from: number, 
       const close = closingBracket(masked, i);
       if (close < 0) return RAW;
       if (mapped) return RAW;
-      receiverIsBag = false;
+      counted = false;
       i = close + 1;
       continue;
     }
@@ -283,9 +391,9 @@ function chainVerdict(text: string, masked: string, name: string, from: number, 
       // After a function passed by name, keep only steps that keep its results.
       if (!KEEPS_MAPPED.has(member)) return RAW;
     } else if (member === 'length' && !isCall) {
-      return receiverIsBag ? RAW : NONE;
+      return counted ? NONE : RAW;
     }
-    receiverIsBag = !isCall && JS_REQUEST_PROPERTY_BAGS.has(member);
+    counted = isCall && RETURNS_COUNTED.has(member);
     if (!isCall) continue;
     const open = masked[next] === '(' ? next : next + 2;
     const close = closingBracket(masked, open);
