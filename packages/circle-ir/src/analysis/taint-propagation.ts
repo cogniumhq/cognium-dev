@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsCallbackMayStore, jsOperandVerdict, jsValueIsCounted, maskJsLiterals } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -238,6 +238,13 @@ export function propagateTaint(
   // result of a sanitizer call.  The source variable itself (tv.line ===
   // tv.sourceLine) is always tainted; next-line additions need an extra check.
   const filteredInitialTaint = rawInitialTaint.filter(tv => {
+    // #1784: `const v = +req.query.limit`, `v = req.query.n | 0`: the value
+    // is only a number or a boolean made of what it reads.
+    if (jsLike) {
+      const def = defById.get(tv.defId);
+      const value = def ? jsAssignedValueText(def, lineText) : undefined;
+      if (value !== undefined && jsValueIsConverted(value)) return false;
+    }
     if (tv.line === tv.sourceLine) return true;
     if (graph.taintBarrierDefIds.has(tv.defId)) return false;
     const sanCheck = checkSanitized(tv.sourceLine, tv.line, tv.sourceType, sanitizersByLine);
@@ -1627,31 +1634,6 @@ export interface PropagateTaintOptions {
 }
 
 /**
- * #1773: the whole value a JS/TS `x = …` def assigns, over all its lines;
- * undefined for any other def (`+=`, `push`, a loop variable, a pattern) or
- * when the end of the value cannot be found.
- */
-function jsAssignedValueText(def: DFGDef, lineText: (line: number) => string | undefined): string | undefined {
-  const line = lineText(def.line);
-  if (!line || def.column === undefined || !line.startsWith(def.variable, def.column)) return undefined;
-  if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
-  const span = defValueSpan(def, lineText);
-  if (!span || span.open) return undefined;
-  // A value that ends with its line goes on when the next line opens a bracket
-  // or a template: `const v = [a, b]` and `[0]` below it are one expression.
-  const last = def.line + span.text.split('\n').length - 1;
-  if ((lineText(last) ?? '').trimEnd().endsWith(span.text.slice(span.text.lastIndexOf('\n') + 1).trimEnd())) {
-    let next = last + 1;
-    while (lineText(next)?.trim() === '') next++;
-    if (/^\s*[[(`]/.test(lineText(next) ?? '')) return undefined;
-  }
-  // The span reader does not know regex literals, so a `;` or `,` inside one
-  // could end the value early: a value with a `/` outside strings is not judged.
-  const masked = maskJsLiterals(span.text);
-  return masked !== undefined && !masked.includes('/') ? span.text : undefined;
-}
-
-/**
  * Names a JS/TS file binds in ways the data-flow graph has no definition for: a
  * destructuring declaration or assignment, a loop variable, a `catch` binding.
  * Every name inside a pattern is included, so the set can only be too large.
@@ -1722,6 +1704,8 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     return true;
   };
   const counted = new Map<string, boolean>();
+  const mayHold = new Map<string, boolean>();
+  const requestRead = new Map<string, boolean>();
   const scope: JsOperandScope = {
     isCounted(name) {
       let v = counted.get(name);
@@ -1739,9 +1723,31 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
           if (after !== undefined && /^\s*(?:\+=|\.\s*(?:push|unshift)\s*\()/.test(after)) return true;
           assigned++;
           const value = jsAssignedValueText(d, lineText);
-          return value !== undefined && jsValueIsCounted(value, scope.isCounted);
+          return value !== undefined && jsValueIsCounted(value, scope);
         }) && assigned > 0;
         counted.set(name, v);
+      }
+      return v;
+    },
+    isRequestRead(name) {
+      let v = requestRead.get(name);
+      if (v === undefined) {
+        const defs = defsByName.get(name) ?? [];
+        v = defs.length > 0 && !undefinedBindings.has(name) && everyWriteHasDef(name, defs) && defs.every((d) => {
+          const value = jsAssignedValueText(d, lineText);
+          return value !== undefined && jsValueIsRequestRead(value);
+        });
+        requestRead.set(name, v);
+      }
+      return v;
+    },
+    mayHoldObject(name) {
+      let v = mayHold.get(name);
+      if (v === undefined) {
+        // Only a name the file binds; a global (`String`) is judged as before.
+        mayHold.set(name, false);
+        v = scope.binds(name) && !scope.isCounted(name) && !scope.isRequestRead(name);
+        mayHold.set(name, v);
       }
       return v;
     },

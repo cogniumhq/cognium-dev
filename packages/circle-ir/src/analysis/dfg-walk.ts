@@ -190,7 +190,7 @@ export function inPlaceUpdateSpan(
  * from other statements on its line.
  */
 export function defValueSpan(
-  def: DFGDef | undefined,
+  def: Pick<DFGDef, 'variable' | 'line' | 'column'> | undefined,
   lineAt: (line: number) => string | undefined,
 ): InPlaceUpdateSpan | undefined {
   return valueSpan(def, lineAt, ANY_DEF_VALUE);
@@ -201,7 +201,7 @@ const IN_PLACE_UPDATE = /^\s*(?:((?:\+|\?\?|\|\||&&)=)(?![=>])|\.\s*(?:push|unsh
 const ANY_DEF_VALUE = /^\s*(?:((?:\+|\?\?|\|\||&&)?=|\s(?:of|in)\s)(?![=>])|\.\s*(?:push|unshift)\s*\(|:[^=;()]+?(=)(?![=>]))/;
 
 function valueSpan(
-  def: DFGDef | undefined,
+  def: Pick<DFGDef, 'variable' | 'line' | 'column'> | undefined,
   lineAt: (line: number) => string | undefined,
   form: RegExp,
 ): InPlaceUpdateSpan | undefined {
