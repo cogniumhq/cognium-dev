@@ -265,8 +265,10 @@ export interface LanguageSourcesResult {
   /**
    * #1765: the names in `jsTaintedVars` that are there only through an array
    * write (`parts.push(q)`) or a loop variable, or through locals derived
-   * from those alone. When these are all the map holds, SinkFilterPass keeps
-   * XSS sinks as it does for an empty map.
+   * from those alone. #1799: also a name whose value reads request data only
+   * inside numeric conversions (`v = parseInt(req.query.v, 10)`), or only on
+   * the value's later lines. When these are all the map holds, SinkFilterPass
+   * keeps XSS sinks as it does for an empty map.
    */
   jsContainerTaintedVars?: Set<string>;
   /**
@@ -5332,7 +5334,8 @@ export function buildJavaScriptTaintedVars(
   seeds?: ReadonlyMap<string, number>,
   /**
    * Filled with the names that are tainted only through an array write, a
-   * loop variable (#1765) or a destructuring declaration (#1782).
+   * loop variable (#1765) or a destructuring declaration (#1782), through
+   * numeric conversions, or through a value's later lines (#1799).
    */
   viaContainer: Set<string> = new Set(),
 ): Map<string, number> {
@@ -5346,6 +5349,7 @@ export function buildJavaScriptTaintedVars(
     destructurings.set(d.line, at);
   }
   const lookupTables = constLookupTables(sourceCode, language);
+  const lineAt = (n: number): string | undefined => lines[n - 1];
 
   // Seed with WebSocket `.on('message', cb)` callback-param names (#213
   // second slice). Same event allowlist as findJavaScriptCallbackParamSources.
@@ -5423,17 +5427,32 @@ export function buildJavaScriptTaintedVars(
       // A template literal that opens here and closes on a later line
       // (`const html = \`` then `<p>${row.name}</p>` lines): read it whole.
       const continued = jsTemplateContinuation(lines, i, matchIndex + assignmentMatch[0].length);
+      let later = '';
       if (continued !== undefined) rhs = continued.trim();
       else {
         const semi = rhs.indexOf(';');
         if (semi >= 0) rhs = rhs.slice(0, semi).trim();
+        // #1799: a value that goes on below its line (`h = '<p>' +` then
+        // `req.query.b;`), read as the source scan reads it.
+        else later = jsValueContinuation({ variable: lhs, line: i + 1, column: matchIndex + (/^(?:(?:var|let|const)\s+)?/.exec(assignmentMatch[0])?.[0].length ?? 0) }, lineAt);
       }
-      if (isConstTableLookup(rhs, lookupTables)) continue; // #667
-      const isDirectSource = JS_TAINTED_PATTERNS.some((p) => p.pattern.test(rhs));
-      const mentioned = tainted.size > 0 ? [...tainted.keys()].filter((v) => mentionsName(rhs, v)) : [];
+      if (isConstTableLookup(rhs + later, lookupTables)) continue; // #667
+      const reads = (text: string): { direct: boolean; mentioned: string[] } => ({
+        direct: JS_TAINTED_PATTERNS.some((p) => p.pattern.test(text)),
+        mentioned: tainted.size > 0 ? [...tainted.keys()].filter((v) => mentionsName(text, v)) : [],
+      });
+      const first = reads(rhs);
+      const whole = later ? reads(rhs + later) : first;
+      const isDirectSource = whole.direct;
+      const mentioned = whole.mentioned;
       if (isDirectSource || mentioned.length > 0) {
-        if (!tainted.has(lhs) && !isDirectSource && mentioned.every((v) => viaContainer.has(v))) viaContainer.add(lhs);
-        else if (isDirectSource || mentioned.some((v) => !viaContainer.has(v))) viaContainer.delete(lhs);
+        // #1799: a name that holds request data only inside numeric
+        // conversions, or only on its value's later lines, keeps the sinks
+        // that name it but does not start dropping others.
+        const convertedOnly = jsReadsOnlyThroughConversions(rhs + later, mentioned);
+        const laterOnly = !first.direct && first.mentioned.length === 0;
+        if (!tainted.has(lhs) && (convertedOnly || laterOnly || (!isDirectSource && mentioned.every((v) => viaContainer.has(v))))) viaContainer.add(lhs);
+        else if (!convertedOnly && !laterOnly && (isDirectSource || mentioned.some((v) => !viaContainer.has(v)))) viaContainer.delete(lhs);
         tainted.set(lhs, i + 1);
       }
     }
@@ -5468,6 +5487,46 @@ export function buildJavaScriptTaintedVars(
   }
 
   return tainted;
+}
+
+/** Numeric conversions whose result holds no text of their argument. */
+const JS_NUMERIC_CONVERSIONS: ReadonlySet<string> = new Set([
+  'Number', 'parseInt', 'parseFloat', 'BigInt', 'Number.parseInt', 'Number.parseFloat',
+]);
+
+/**
+ * #1799: true when the JS/TS value `text` reads request data and the
+ * tainted names `mentioned` only inside numeric conversion calls
+ * (`parseInt(req.query.v, 10)`, `Number(a) + 1`). False for text with no
+ * such call and for text that cannot be read.
+ */
+function jsReadsOnlyThroughConversions(text: string, mentioned: readonly string[]): boolean {
+  const masked = maskJsLiterals(text);
+  if (masked === undefined) return false;
+  let out = '';
+  let from = 0;
+  let found = false;
+  for (let open = masked.indexOf('('); open >= 0; open = masked.indexOf('(', open + 1)) {
+    if (open < from) continue;
+    let k = open;
+    while (k > 0 && masked[k - 1] === ' ') k--;
+    let start = k;
+    while (start > 0 && /[\w$.]/.test(masked[start - 1])) start--;
+    if (!JS_NUMERIC_CONVERSIONS.has(masked.slice(start, k))) continue;
+    let depth = 0;
+    let close = -1;
+    for (let j = open; j < masked.length; j++) {
+      if (masked[j] === '(') depth++;
+      else if (masked[j] === ')' && --depth === 0) { close = j; break; }
+    }
+    if (close < 0) return false;
+    out += masked.slice(from, start) + '0';
+    from = close + 1;
+    found = true;
+  }
+  if (!found) return false;
+  out += masked.slice(from);
+  return !JS_TAINTED_PATTERNS.some((p) => p.pattern.test(out)) && !mentioned.some((v) => mentionsName(out, v));
 }
 
 /**

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS/TS: a numeric conversion of another value no longer hides an HTML flow (#1799).** With `const v = parseInt(req.query.v, 10)` anywhere in the handler, `h = '<p>' +` with `req.query.b;` on the next line, then `res.send(h)`, was not reported; nor was the same as a declaration or on a property target (`o.h = …`). Once a file has a tainted name, the HTML sink check keeps a sink only when its line names one. That name scan read an assignment one line at a time, so `h` was missing, and the converted `v` was enough to start dropping sinks. The scan now reads a value over its lines, as the source scan does since #1795. A name whose value reads request data only inside `Number`, `parseInt`, `parseFloat`, `BigInt` or `Number.parseInt` / `Number.parseFloat` calls, or only on the value's later lines, keeps the sinks that name it but no longer starts dropping others.
+
 ## [4.31.0] - 2026-12-25
 
 ### Added
