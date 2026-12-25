@@ -154,3 +154,78 @@ public class D {
 }`);
   });
 });
+
+describe('#1718 shadowing and rebinding keep the finding', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  const shell = (method: string) => `
+using System.Collections.Generic;
+using System.Data.SQLite;
+using System.Linq;
+
+public class D {
+    private SQLiteConnection _c;
+    private const string _table = "files";
+${method}
+    private void Fill(ref IEnumerable<string> xs) { }
+}`;
+
+  it('a local function reading the outer parameter that shadows the const field still fires', async () => {
+    await expectFires(shell(`
+    public void Read(string _table)
+    {
+        void Run()
+        {
+            using (SQLiteCommand command = _c.CreateCommand())
+            {
+                command.CommandText = $"SELECT a FROM {_table} WHERE path = @path";
+                using (var reader = command.ExecuteReader()) { }
+            }
+        }
+        Run();
+    }`));
+  });
+
+  it('a for-loop variable that shadows the const field still fires', async () => {
+    await expectFires(shell(`
+    public void Read(string path)
+    {
+        for (var _table = path; _table != null; _table = null)
+        {
+            using (SQLiteCommand command = _c.CreateCommand())
+            {
+                command.CommandText = $"SELECT a FROM {_table} WHERE path = @path";
+                using (var reader = command.ExecuteReader()) { }
+            }
+        }
+    }`));
+  });
+
+  it('a foreach variable that shadows the const field still fires', async () => {
+    await expectFires(shell(`
+    public void Read(string path, IEnumerable<string> paths)
+    {
+        foreach (var _table in paths)
+        {
+            using (SQLiteCommand command = _c.CreateCommand())
+            {
+                command.CommandText = $"SELECT a FROM {_table} WHERE path = @path";
+                using (var reader = command.ExecuteReader()) { }
+            }
+        }
+    }`));
+  });
+
+  it.each([
+    ['passed by ref after the index-only Select', '            Fill(ref names);'],
+    ['reassigned by tuple deconstruction', '            (names, _) = (paths, 1);'],
+    ['reassigned directly', '            names = paths;'],
+  ])('a placeholder list %s still fires', async (_name, rebind) => {
+    await expectFires(reader(
+      `$"SELECT a FROM files WHERE path IN ({string.Join(", ", names)})"`,
+      `            IEnumerable<string> names = paths.Select((_, i) => $"@p{i}");\n${rebind}`,
+    ));
+  });
+});

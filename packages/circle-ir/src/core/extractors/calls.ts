@@ -830,80 +830,147 @@ function csharpArgumentExpressions(inv: Node): Node[] {
 
 /**
  * The initializer of the one local `name` of the member enclosing `at`, when it
- * is declared once and never assigned again (and is not a parameter). Else null.
+ * is declared once, never written again (assignment, tuple deconstruction,
+ * compound assignment, `++` / `--`, `ref` / `out` argument), and nothing else in
+ * the member declares the name. Else null.
  */
 function csharpSingleAssignmentInitializer(at: Node, name: string): Node | null {
-  let member: Node | null = at.parent;
-  while (member && !CSHARP_MEMBER_SCOPE_TYPES.has(member.type)) member = member.parent;
+  const member = csharpEnclosingMember(at);
   if (!member) return null;
-  const params = member.childForFieldName('parameters');
-  if (params?.descendantsOfType('parameter').some(
-    (p) => p !== null && getNodeText(p.childForFieldName('name') ?? p) === name,
-  )) return null;
-  const decls = member.descendantsOfType('variable_declarator').filter(
-    (d): d is Node => d !== null && getNodeText(d.childForFieldName('name') ?? d.namedChildren[0] ?? d) === name,
-  );
-  if (decls.length !== 1) return null;
-  const reassigned = member.descendantsOfType('assignment_expression').some(
-    (a) => a !== null && getNodeText(a.childForFieldName('left') ?? a) === name,
-  );
-  if (reassigned) return null;
-  const decl = decls[0];
-  const nameNode = decl.childForFieldName('name') ?? decl.namedChildren[0];
+  const decls = csharpNameDeclarations(member, name);
+  if (decls.length !== 1 || decls[0].kind !== 'local') return null;
+  if (csharpNameWritten(member, name)) return null;
+  const decl = decls[0].declarator;
+  if (!decl) return null;
+  const nameNode = decl.childForFieldName('name');
   const init = decl.namedChildren[decl.namedChildCount - 1];
-  return init && init !== nameNode && init.id !== nameNode?.id ? init : null;
+  return init && nameNode && init.id !== nameNode.id ? init : null;
 }
-
-const CSHARP_MEMBER_SCOPE_TYPES: ReadonlySet<string> = new Set([
-  'method_declaration',
-  'constructor_declaration',
-  'local_function_statement',
-  'accessor_declaration',
-  'operator_declaration',
-  'conversion_operator_declaration',
-]);
 
 const CSHARP_TYPE_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'class_declaration',
   'struct_declaration',
   'record_declaration',
+  'record_struct_declaration',
   'interface_declaration',
 ]);
 
-/** Does `name`, read at `at`, resolve to a `const` local or field? */
-function isCSharpConstName(at: Node, name: string): boolean {
-  const declares = (decl: Node): boolean =>
-    decl.descendantsOfType('variable_declarator').some(
-      (d) => d !== null && getNodeText(d.childForFieldName('name') ?? d.namedChildren[0] ?? d) === name,
-    );
-  const isConst = (decl: Node): boolean =>
-    decl.children.some((c) => c !== null && c.type === 'modifier' && getNodeText(c) === 'const');
+/**
+ * Parents under which an identifier is a declaration that is never a `const`:
+ * parameters, `out var`, patterns, deconstruction, `catch`, `foreach` and query
+ * range variables. Over-inclusive on purpose: a use misread as a declaration
+ * only makes the caller treat the name as not constant.
+ */
+const CSHARP_NON_CONST_DECLARING_PARENTS: ReadonlySet<string> = new Set([
+  'parameter',
+  'implicit_parameter',
+  'declaration_expression',
+  'declaration_pattern',
+  'var_pattern',
+  'recursive_pattern',
+  'tuple_pattern',
+  'parenthesized_variable_designation',
+  'catch_declaration',
+  'foreach_statement',
+  'from_clause',
+  'let_clause',
+  'join_clause',
+  'join_into_clause',
+  'query_continuation',
+]);
 
-  let n: Node | null = at.parent;
-  // Lambda / anonymous-method parameters between the read and its member.
-  while (n && !CSHARP_MEMBER_SCOPE_TYPES.has(n.type) && !CSHARP_TYPE_SCOPE_TYPES.has(n.type)) {
-    if (n.type === 'lambda_expression' || n.type === 'anonymous_method_expression') {
-      const params = n.childForFieldName('parameters');
-      if (params && (getNodeText(params).match(/[\p{L}\p{N}_]+/gu) ?? []).some((t) => t === name)) return false;
+/** The member (method, property, field, …) of a type that holds `at`, or null at top level. */
+function csharpEnclosingMember(at: Node): Node | null {
+  let n: Node | null = at;
+  while (n?.parent) {
+    const p: Node = n.parent;
+    if (p.type === 'declaration_list' && p.parent && CSHARP_TYPE_SCOPE_TYPES.has(p.parent.type)) return n;
+    n = p;
+  }
+  return null;
+}
+
+interface CSharpNameDeclaration {
+  kind: 'const' | 'local' | 'other';
+  declarator?: Node;
+}
+
+/** Every declaration of `name` anywhere inside `root` (nested lambdas and local functions included). */
+function csharpNameDeclarations(root: Node, name: string): CSharpNameDeclaration[] {
+  const out: CSharpNameDeclaration[] = [];
+  for (const id of root.descendantsOfType(['identifier', 'implicit_parameter'])) {
+    if (!id || getNodeText(id) !== name) continue;
+    if (id.type === 'implicit_parameter') { out.push({ kind: 'other' }); continue; }
+    const parent = id.parent;
+    if (!parent) continue;
+    if (parent.type === 'variable_declarator' && parent.childForFieldName('name')?.id === id.id) {
+      const holder = parent.parent?.parent;
+      const isConst = holder?.type === 'local_declaration_statement' &&
+        holder.children.some((c) => c !== null && c.type === 'modifier' && getNodeText(c) === 'const');
+      out.push({ kind: isConst ? 'const' : holder?.type === 'local_declaration_statement' ? 'local' : 'other', declarator: parent });
+      continue;
     }
-    n = n.parent;
+    if (CSHARP_NON_CONST_DECLARING_PARENTS.has(parent.type)) out.push({ kind: 'other' });
   }
-  if (n && CSHARP_MEMBER_SCOPE_TYPES.has(n.type)) {
-    const params = n.childForFieldName('parameters');
-    if (params?.descendantsOfType('parameter').some(
-      (p) => p !== null && getNodeText(p.childForFieldName('name') ?? p) === name,
-    )) return false;
-    const locals = n.descendantsOfType('local_declaration_statement')
-      .filter((d): d is Node => d !== null && declares(d));
-    if (locals.length > 0) return locals.every(isConst);
-    while (n && !CSHARP_TYPE_SCOPE_TYPES.has(n.type)) n = n.parent;
+  return out;
+}
+
+/** Is `name` written anywhere in `root` after its declaration? */
+function csharpNameWritten(root: Node, name: string): boolean {
+  const mentions = (n: Node | null): boolean =>
+    n !== null && (
+      (n.type === 'identifier' && getNodeText(n) === name) ||
+      n.descendantsOfType('identifier').some((d) => d !== null && getNodeText(d) === name)
+    );
+  for (const asn of root.descendantsOfType('assignment_expression')) {
+    if (asn && mentions(asn.childForFieldName('left'))) return true;
   }
-  for (; n; n = n.parent) {
-    if (!CSHARP_TYPE_SCOPE_TYPES.has(n.type)) continue;
-    const body = n.childForFieldName('body');
-    const fields = (body?.namedChildren ?? [])
-      .filter((d): d is Node => d !== null && d.type === 'field_declaration' && declares(d));
-    if (fields.length > 0) return fields.every(isConst);
+  for (const un of root.descendantsOfType(['prefix_unary_expression', 'postfix_unary_expression'])) {
+    if (un && /\+\+|--/.test(getNodeText(un)) && mentions(un)) return true;
+  }
+  const byRef = new RegExp(`^(?:ref|out)\\s+${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+  for (const arg of root.descendantsOfType('argument')) {
+    if (arg && byRef.test(getNodeText(arg).trim())) return true;
+  }
+  return false;
+}
+
+/**
+ * Does `name`, read at `at`, resolve to a `const` local or field? Any other
+ * declaration of the name in the enclosing member (a parameter of it or of a
+ * nested lambda / local function, a `for` / `foreach` / `using` variable,
+ * `out var`, a pattern, a deconstruction, a `catch` variable) makes it not
+ * constant, as does a non-const field, property or primary-constructor
+ * parameter of the same name.
+ */
+function isCSharpConstName(at: Node, name: string): boolean {
+  const member = csharpEnclosingMember(at);
+  if (!member) return false;
+  const decls = csharpNameDeclarations(member, name);
+  if (decls.some((d) => d.kind !== 'const')) return false;
+  if (decls.length > 0) return true;
+  for (let t: Node | null = member.parent?.parent ?? null; t; t = t.parent) {
+    if (!CSHARP_TYPE_SCOPE_TYPES.has(t.type)) continue;
+    const primary = t.childForFieldName('parameters') ??
+      t.namedChildren.find((c) => c !== null && c.type === 'parameter_list') ?? null;
+    if (primary && csharpNameDeclarations(primary, name).length > 0) return false;
+    const body = t.childForFieldName('body');
+    let found = false;
+    let allConst = true;
+    for (const m of body?.namedChildren ?? []) {
+      if (!m) continue;
+      if (m.type === 'field_declaration') {
+        const declares = m.descendantsOfType('variable_declarator')
+          .some((d) => d !== null && getNodeText(d.childForFieldName('name') ?? d) === name);
+        if (!declares) continue;
+        found = true;
+        if (!m.children.some((c) => c !== null && c.type === 'modifier' && getNodeText(c) === 'const')) allConst = false;
+      } else if (getNodeText(m.childForFieldName('name') ?? m) === name && m.type !== 'method_declaration') {
+        found = true;
+        allConst = false;
+      }
+    }
+    if (found) return allConst;
   }
   return false;
 }

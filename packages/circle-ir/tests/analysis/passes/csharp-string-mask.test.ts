@@ -44,4 +44,23 @@ describe('maskCSharpStringLiteralsForTokenScan', () => {
     expect(mask('foo(bar, baz)')).toBe('foo(bar, baz)');
     expect(tokens('user@domain')).toEqual(['user', 'domain']);
   });
+
+  it('stays linear on a long run of $ with no quote', () => {
+    const input = '$'.repeat(100_000);
+    const t0 = performance.now();
+    expect(mask(input)).toBe(input);
+    expect(mask('x ' + '@$'.repeat(50_000) + ' y')).toContain('y');
+    expect(performance.now() - t0).toBeLessThan(200);
+  });
+
+  it('does not overflow on deeply nested interpolations', () => {
+    const depth = 3000;
+    const input = '$"{'.repeat(depth) + 'path' + '}"'.repeat(depth);
+    expect(() => mask(input)).not.toThrow();
+    expect(tokens(input)).toContain('path');
+  });
+
+  it('still masks a literal nested a few levels deep', () => {
+    expect(tokens('$"{F($"{G("text")}")}"')).toEqual(['F', 'G']);
+  });
 });

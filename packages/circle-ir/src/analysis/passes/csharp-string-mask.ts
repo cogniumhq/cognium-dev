@@ -24,19 +24,43 @@ interface ScannedLiteral {
 
 const CHAR_LITERAL = /^'(?:\\(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{1,4}|[^\n])|[^'\\\n])'/;
 
+/**
+ * Literals nested deeper than this inside interpolation holes are left as
+ * opaque text: no stack overflow on adversarial input, and the over-kept
+ * tokens can only add a match, never hide one.
+ */
+const MAX_NESTING = 64;
+
+/** Index just past the run of `$` / `@` prefix characters starting at `i`. */
+function prefixRunEnd(s: string, i: number): number {
+  let j = i;
+  while (s[j] === '$' || s[j] === '@') j++;
+  return j;
+}
+
 /** Replace literal text with spaces, keeping the code inside interpolation holes. */
 export function maskCSharpStringLiteralsForTokenScan(expr: string): string {
+  return maskAt(expr, 0);
+}
+
+function maskAt(expr: string, depth: number): string {
+  if (depth > MAX_NESTING) return expr;
   let out = '';
   let i = 0;
   while (i < expr.length) {
     const ch = expr[i];
     if (ch === '"' || ch === '$' || ch === '@') {
-      const lit = scanStringLiteral(expr, i);
+      const lit = scanStringLiteral(expr, i, depth);
       if (lit) {
-        out += ' ' + lit.holes.map(maskCSharpStringLiteralsForTokenScan).join(' ') + ' ';
+        out += ' ' + lit.holes.map((h) => maskAt(h, depth + 1)).join(' ') + ' ';
         i = lit.end;
         continue;
       }
+      // Not a literal: skip the whole prefix run so a long `$$$…` stays linear.
+      const end = ch === '"' ? i + 1 : prefixRunEnd(expr, i);
+      out += expr.slice(i, end);
+      i = end;
+      continue;
     } else if (ch === "'") {
       const m = CHAR_LITERAL.exec(expr.slice(i, i + 12));
       if (m) {
@@ -52,7 +76,8 @@ export function maskCSharpStringLiteralsForTokenScan(expr: string): string {
 }
 
 /** The literal starting at `start` (prefix included), or null when none starts there. */
-function scanStringLiteral(s: string, start: number): ScannedLiteral | null {
+function scanStringLiteral(s: string, start: number, depth: number): ScannedLiteral | null {
+  if (depth > MAX_NESTING) return null;
   let i = start;
   let dollars = 0;
   let verbatim = false;
@@ -65,13 +90,19 @@ function scanStringLiteral(s: string, start: number): ScannedLiteral | null {
   if (s[i] !== '"') return null;
   let quotes = 0;
   while (s[i + quotes] === '"') quotes++;
-  if (!verbatim && quotes >= 3) return scanRaw(s, i + quotes, quotes, dollars);
+  if (!verbatim && quotes >= 3) return scanRaw(s, i + quotes, quotes, dollars, depth);
   if (!verbatim && quotes === 2) return { end: i + 2, holes: [] };
-  return scanQuoted(s, i + 1, verbatim, dollars > 0);
+  return scanQuoted(s, i + 1, verbatim, dollars > 0, depth);
 }
 
 /** Regular or verbatim body starting after the opening quote. */
-function scanQuoted(s: string, from: number, verbatim: boolean, interpolated: boolean): ScannedLiteral {
+function scanQuoted(
+  s: string,
+  from: number,
+  verbatim: boolean,
+  interpolated: boolean,
+  depth: number,
+): ScannedLiteral {
   const holes: string[] = [];
   let i = from;
   while (i < s.length) {
@@ -88,7 +119,7 @@ function scanQuoted(s: string, from: number, verbatim: boolean, interpolated: bo
     }
     if (interpolated && c === '{') {
       if (s[i + 1] === '{') { i += 2; continue; }
-      const hole = scanHole(s, i + 1, 1);
+      const hole = scanHole(s, i + 1, 1, depth);
       holes.push(hole.text);
       i = hole.end;
       continue;
@@ -100,7 +131,7 @@ function scanQuoted(s: string, from: number, verbatim: boolean, interpolated: bo
 }
 
 /** Raw body starting after `quotes` opening quotes; `dollars` braces open a hole. */
-function scanRaw(s: string, from: number, quotes: number, dollars: number): ScannedLiteral {
+function scanRaw(s: string, from: number, quotes: number, dollars: number, depth: number): ScannedLiteral {
   const holes: string[] = [];
   let i = from;
   while (i < s.length) {
@@ -116,7 +147,7 @@ function scanRaw(s: string, from: number, quotes: number, dollars: number): Scan
       let run = 0;
       while (s[i + run] === '{') run++;
       if (run >= dollars) {
-        const hole = scanHole(s, i + run, dollars);
+        const hole = scanHole(s, i + run, dollars, depth);
         holes.push(hole.text);
         i = hole.end;
       } else {
@@ -130,14 +161,21 @@ function scanRaw(s: string, from: number, quotes: number, dollars: number): Scan
 }
 
 /** Hole body from `from` to the `}` run that closes it at brace depth 0. */
-function scanHole(s: string, from: number, closeBraces: number): { text: string; end: number } {
+function scanHole(
+  s: string,
+  from: number,
+  closeBraces: number,
+  nesting: number,
+): { text: string; end: number } {
   let depth = 0;
   let i = from;
   while (i < s.length) {
     const c = s[i];
     if (c === '"' || c === '$' || c === '@') {
-      const lit = scanStringLiteral(s, i);
+      const lit = scanStringLiteral(s, i, nesting + 1);
       if (lit) { i = lit.end; continue; }
+      i = c === '"' ? i + 1 : prefixRunEnd(s, i);
+      continue;
     } else if (c === "'") {
       const m = CHAR_LITERAL.exec(s.slice(i, i + 12));
       if (m) { i += m[0].length; continue; }
