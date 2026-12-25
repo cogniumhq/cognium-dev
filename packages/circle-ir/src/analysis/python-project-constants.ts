@@ -5,7 +5,10 @@
  * **Files the project writes** (cognium-dev#1774). `upload.save('data/in.xml')`
  * in one module makes `ET.parse('data/in.xml')` in another parse the upload.
  * Any write counts, whatever it writes: that the content is harmless cannot be
- * shown, and the same-file check does not ask either.
+ * shown, and the same-file check does not ask either. A test file does not
+ * count for other files: it does not run with the application, and what it
+ * writes is its own input (`tmp_path / 'in.xml'`). What it parses itself is
+ * still compared with what it writes.
  *
  * **Fixed path constants it imports** (cognium-dev#1758): `helpers.utils.RES_DIR`,
  * where `helpers/utils.py` says `RES_DIR = './helpers/resources'`. A constant
@@ -26,8 +29,8 @@
  *
  * Not seen: a module object handed on under another name by a third module,
  * code run by `exec`, and a write whose target resolves to neither a file name
- * nor a folder (`open(path, 'wb')` with `path` a parameter), or that an archive
- * or a framework makes.
+ * nor a folder (`open(path, 'wb')` with `path` a parameter), or that a
+ * framework makes.
  *
  * Only files that parse XML are looked at, so another project pays for a text
  * search and nothing else.
@@ -35,6 +38,7 @@
 
 import { disposeTree, parse, type SyntaxNode } from '../core/parser.js';
 import { logger } from '../utils/logger.js';
+import { isTestPath } from './path-classification.js';
 import { namesRuntimeFolder, PythonFixedPaths, pythonLiteralText, WRITER_WORDS, type PythonProjectFacts } from './python-fixed-path.js';
 
 /** By file path, for each file that has any: plain data, so it can be sent to a worker. */
@@ -50,15 +54,19 @@ const XML_PARSE_RE = /\b(?:etree|ET|ElementTree)\s*\.\s*parse\s*\(/;
 const WRITE_RES: readonly RegExp[] = [
   /\.\s*(?:save|write_text|write_bytes)\s*\(/,
   /\bshutil\b|\burlretrieve\b/,
+  /\b(?:extract|extractall|unpack_archive|to_xml)\s*\(/,
   /\bos\s*\.\s*(?:rename|replace)\b|\bfrom\s+os\s+import\b|\bimport\s+os\s+as\b/,
 ];
 const OPEN_RE = /\bopen\s*\(/;
 const WRITE_MODE_RE = /['"][rbtU]*[wax+][rwaxbtU+]*['"]|\bmode\b/;
+const XML_WRITE_RE = /\.\s*write\s*\(/;
+const XML_TEXT_RE = /\b(?:c?ElementTree|etree|getroottree)\b|\.(?:xml|xsd|xslt?|svg|rss|kml|gpx|plist|wsdl)\b/i;
 const PATH_REPLACE_RE = /\.\s*(?:rename|replace)\s*\(/;
 
 const mayWriteFiles = (code: string): boolean =>
   WRITE_RES.some(re => re.test(code)) ||
   (OPEN_RE.test(code) && WRITE_MODE_RE.test(code)) ||
+  (XML_WRITE_RE.test(code) && XML_TEXT_RE.test(code)) ||
   (/\bpathlib\b/.test(code) && PATH_REPLACE_RE.test(code));
 
 /** A module that can set its own names by a computed key. */
@@ -325,6 +333,30 @@ class ModuleIndex {
   }
 }
 
+/** Django's `tests.py` and pytest's `conftest.py`, which `isTestPath` does not know. */
+const PYTHON_TEST_FILE_RE = /(?:^|\/)(?:tests|conftest)\.py$/;
+
+/**
+ * Tells the project's test files. The folder all files share is left out: a
+ * project checked out under `test/` is not all tests. So are `testing/` and
+ * `spec/`, which `isTestPath` knows from other languages: in Python they are
+ * as often part of the application.
+ */
+function testFiles(files: ReadonlyArray<{ filePath: string }>): (filePath: string) => boolean {
+  let shared: string[] | undefined;
+  for (const { filePath } of files) {
+    const folders = pathSegments(filePath).slice(0, -1);
+    shared ??= folders;
+    const end = shared.findIndex((folder, i) => folders[i] !== folder);
+    if (end >= 0) shared = shared.slice(0, end);
+  }
+  const start = shared?.length ?? 0;
+  return filePath => {
+    const path = pathSegments(filePath).slice(start).filter(s => !/^(?:testing|spec)$/i.test(s)).join('/');
+    return isTestPath(path) || PYTHON_TEST_FILE_RE.test(path);
+  };
+}
+
 /** `make(key)`, computed once per key. */
 function memo<T>(make: (key: string) => T): (key: string) => T {
   const known = new Map<string, T>();
@@ -353,6 +385,7 @@ export async function pythonFixedImports(
   const code = (file: string): string => codeOf.get(file) ?? '';
   const facts = memo(file => readFacts(file, code(file)));
   const imports = memo(file => readImports(code(file)));
+  const isTest = memo(testFiles(files));
   const words = memo(file => new Set(code(file).match(/[\p{L}\p{N}_]+/gu)));
 
   // Is the module only ever read as `module.name` outside its own file?
@@ -382,6 +415,7 @@ export async function pythonFixedImports(
       .filter(([, value]) => value === text || value.startsWith(`${text}/`))
       .map(([second]) => second);
     for (const other of paths) {
+      if (isTest(other)) continue;
       const mentioned = words(other);
       if (!sameFolder.some(second => mentioned.has(second)) || !WRITER_WORDS.some(w => mentioned.has(w))) continue;
       if ((await facts(other)).writesFiles) return false;
@@ -415,18 +449,22 @@ export async function pythonFixedImports(
     return listed;
   };
 
-  const writes = new Set<string>();
-  for (const file of paths) {
-    if (!mayWriteFiles(code(file))) continue;
+  const writesOf = async (file: string): Promise<readonly string[]> => {
+    if (!mayWriteFiles(code(file))) return [];
     // A write into `conf.UPLOADS` needs its value, not that the folder is a bundled one.
-    const constants = await importedConstants(file, constant);
-    for (const path of await readWrites(file, code(file), constants)) writes.add(path);
+    return readWrites(file, code(file), await importedConstants(file, constant));
+  };
+
+  const all = new Set<string>();
+  for (const file of paths) {
+    if (!isTest(file)) for (const path of await writesOf(file)) all.add(path);
   }
 
-  const written = [...writes];
+  const written = [...all];
   for (const { filePath } of parsers) {
     const constants = await importedConstants(filePath, async (file, name) => await constant(file, name) && await bundled(file, name));
-    if (constants.size > 0 || written.length > 0) out.set(filePath, { constants, writes: written });
+    const writes = isTest(filePath) ? [...written, ...await writesOf(filePath)] : written;
+    if (constants.size > 0 || writes.length > 0) out.set(filePath, { constants, writes });
   }
   return out;
 }
