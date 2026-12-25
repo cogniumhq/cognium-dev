@@ -4122,6 +4122,49 @@ function declaredReceiverTypeExcludes(
 }
 
 /**
+ * C# CWE-502 formatter sink classes and the declared types that may still
+ * hold one. Every class here is sealed, so a receiver declared as any other
+ * type is not that class (cognium-dev#1717). `var` / `object` / `dynamic`
+ * and the BCL base types they implement stay open to the receiver-name
+ * heuristic.
+ */
+const CSHARP_SEALED_FORMATTER_SINK_SUPERTYPES: ReadonlyMap<string, ReadonlySet<string>> = (() => {
+  const open = ['var', 'object', 'Object', 'dynamic'];
+  return new Map<string, ReadonlySet<string>>([
+    ['BinaryFormatter', new Set([...open, 'IFormatter', 'IRemotingFormatter'])],
+    ['SoapFormatter', new Set([...open, 'IFormatter', 'IRemotingFormatter'])],
+    ['NetDataContractSerializer', new Set([...open, 'IFormatter', 'XmlObjectSerializer'])],
+    ['ObjectStateFormatter', new Set([...open, 'IFormatter', 'IStateFormatter', 'IStateFormatter2'])],
+    ['LosFormatter', new Set([...open, 'IStateFormatter', 'IStateFormatter2'])],
+  ]);
+})();
+
+/**
+ * C#: true when the receiver's resolved type rules out a sealed CWE-502
+ * formatter sink class. `SqlBigIntSerializer serializer` is not a
+ * `NetDataContractSerializer` and `BigIntDecoder formatter` is not a
+ * `BinaryFormatter`, whatever the variable is called. Unresolved receiver
+ * types return false so the receiver-name heuristic still decides.
+ */
+function csharpDeclaredTypeExcludesSealedSink(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language?: SupportedLanguage,
+): boolean {
+  if (language !== 'csharp' || !pattern.class) return false;
+  const openTypes = CSHARP_SEALED_FORMATTER_SINK_SUPERTYPES.get(pattern.class);
+  if (!openTypes) return false;
+  const declared = (call.receiver_type_fqn || call.receiver_type || '')
+    .replace(/<.*$/, '')
+    .replace(/(?:\[\]|\?)+$/, '')
+    .trim();
+  if (declared === '') return false;
+  const simple = declared.split('.').pop() ?? '';
+  if (simple === '' || simple === pattern.class) return false;
+  return !openTypes.has(simple);
+}
+
+/**
  * Check if a call matches a sink pattern.
  */
 function matchesSinkPattern(
@@ -4250,6 +4293,9 @@ function matchesSinkPattern(
       // (Spring `ResourceLoader`, `Object`, a same-file class that does not
       // extend ClassLoader): the receiver-name heuristic below must not turn
       // it into the sink class. Unresolved types still use the heuristic.
+      return false;
+    } else if (csharpDeclaredTypeExcludesSealedSink(call, pattern, language)) {
+      // C# sealed formatter sink, receiver resolved to another type (#1717).
       return false;
     } else if (jsAccessorReceiver(call.receiver, language) !== undefined
       && receiverMightBeClass(jsAccessorReceiver(call.receiver, language)!, pattern.class)) {
