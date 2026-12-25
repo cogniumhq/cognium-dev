@@ -553,6 +553,11 @@ public class CommandRunner {
 // framework-DI patterns where the source is bound onto a field by one class
 // and consumed by another class reading that field on an aliased instance.
 describe('Cross-instance field-binding taint paths (3.39.0)', () => {
+  // `@DataBoundConstructor` is an entry point, and nothing in these fixtures
+  // calls the method holding the sink, so `require-entry-path` leaves the path
+  // out (#1752). These cases are about resolving it.
+  const gateOff = { disabledPasses: ['require-entry-path'] };
+
   it('Jenkins ReadTrustedStep: ctor field bound + direct field-read sink', async () => {
     // File A binds `path` (DataBoundConstructor param) into `this.path`.
     // File B holds a ReadTrustedStep field, reads `step.path` directly, and
@@ -589,7 +594,7 @@ public class ExecutionImpl {
     const result = await analyzeProject([
       { filePath: 'src/com/example/ReadTrustedStep.java', code: stepFile, language: 'java' },
       { filePath: 'src/com/example/ExecutionImpl.java',   code: execFile, language: 'java' },
-    ]);
+    ], gateOff);
 
     const path = result.taint_paths.find(p =>
       p.sink.file.includes('ExecutionImpl') &&
@@ -635,7 +640,7 @@ public class ExecutionImpl {
     const result = await analyzeProject([
       { filePath: 'src/com/example/ReadTrustedStep.java', code: stepFile, language: 'java' },
       { filePath: 'src/com/example/ExecutionImpl.java',   code: execFile, language: 'java' },
-    ]);
+    ], gateOff);
 
     const path = result.taint_paths.find(p =>
       p.sink.file.includes('ExecutionImpl') &&
@@ -719,7 +724,7 @@ public class Loader {
     const result = await analyzeProject([
       { filePath: 'src/app/Config.java', code: configFile, language: 'java' },
       { filePath: 'src/app/Loader.java', code: userFile,   language: 'java' },
-    ]);
+    ], gateOff);
 
     const path = result.taint_paths.find(p =>
       p.sink.file.includes('Loader') &&

@@ -1281,6 +1281,13 @@ export interface ProjectAnalysis {
   files: FileAnalysis[];
   type_hierarchy: TypeHierarchy;
   cross_file_calls: CrossFileCall[];
+  /**
+   * Source-to-sink paths the project phase resolved, in one file or across
+   * files. The `require-entry-path` gate applies as it does to per-file flows:
+   * a path to a high/critical sink that no classified entry point reaches is
+   * left out (cognium-dev#1752). `disabledPasses: ['require-entry-path']`
+   * keeps it.
+   */
   taint_paths: TaintPath[];
   findings: Finding[];
   /**
@@ -1357,7 +1364,9 @@ export interface ProjectAnalysis {
   /**
    * How many high/critical security findings and taint flows the
    * `require-entry-path` gate removed because no classified entry point
-   * reaches them. Present only when at least one was removed. Disabling the
+   * reaches them. A removed `taint_paths` entry is counted only when no
+   * removed flow has the same sink file, line and type, so one defect is not
+   * counted twice. Present only when at least one was removed. Disabling the
    * gate (`disabledPasses: ['require-entry-path']`) keeps them.
    */
   entry_path_dropped?: number;
