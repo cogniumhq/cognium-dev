@@ -992,13 +992,17 @@ function sanitizersInSpan(byLine: Map<number, TaintSanitizer[]>, from: number, t
  * #1372: `JSON.stringify` / `JSON.parse` return the same strings they were
  * given, cleaned only for the sink types their rows name. A definition hop
  * through one keeps the taint; the sink check credits them per sink type.
+ *
+ * So does a leading `'`. It stops a spreadsheet from reading a cell as a
+ * formula, but `"'" + name + "'"` is also how a value is quoted by hand into
+ * SQL or a shell command.
  */
-function isJsonValueTransform(san: TaintSanitizer): boolean {
-  return /^JSON\.(?:parse|stringify)\b/.test(san.method ?? '');
+function isPartialValueTransform(san: TaintSanitizer): boolean {
+  return san.type === 'js_csv_formula_prefix' || /^JSON\.(?:parse|stringify)\b/.test(san.method ?? '');
 }
 
 function jsonTransformsAt(sans: TaintSanitizer[] | undefined): TaintSanitizer[] {
-  return sans ? sans.filter(isJsonValueTransform) : [];
+  return sans ? sans.filter(isPartialValueTransform) : [];
 }
 
 /** `tv` with `added` appended to the JSON calls its value passed through. */
@@ -1040,11 +1044,11 @@ function identifierOutsideJsonCalls(
 function withoutJsonValueTransforms(
   sanitizersByLine: Map<number, TaintSanitizer[]>,
 ): Map<number, TaintSanitizer[]> {
-  const hasJson = [...sanitizersByLine.values()].some(sans => sans.some(isJsonValueTransform));
+  const hasJson = [...sanitizersByLine.values()].some(sans => sans.some(isPartialValueTransform));
   if (!hasJson) return sanitizersByLine;
   const out = new Map<number, TaintSanitizer[]>();
   for (const [line, sans] of sanitizersByLine) {
-    const kept = sans.filter(s => !isJsonValueTransform(s));
+    const kept = sans.filter(s => !isPartialValueTransform(s));
     if (kept.length > 0) out.set(line, kept);
   }
   return out;
