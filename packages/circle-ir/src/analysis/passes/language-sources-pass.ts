@@ -31,6 +31,8 @@ import { javaCallArgument, javaCanonicalBaseLacksSeparator } from '../java-canon
 import { findGoStringsReplacerSanitizers } from '../go-strings-replacer.js';
 import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js';
 import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js';
+import { stripPythonTrailingComment } from '../branch-arms.js';
+import { maskStringLiteralsForTokenScan } from './string-mask.js';
 import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
@@ -4210,6 +4212,11 @@ export function computeDeadJavaBranchLines(lines: string[]): Set<number> {
   return dead;
 }
 
+/** Whether a Python expression reads the request itself (`request.args.get("q")`). */
+export function pythonReadsRequest(expr: string): boolean {
+  return PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(expr));
+}
+
 /**
  * Python forward-taint map: variable name → line it became tainted.
  *
@@ -4329,7 +4336,9 @@ export function buildPythonTaintedVars(
     const augAssign = line.match(/^\s*([\p{L}\p{N}_]+)\s*\+=\s*(.+)$/u);
     if (augAssign) {
       const [, augLhs, augRhs] = augAssign;
-      const rhsTainted = [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(augRhs));
+      const augNames = maskStringLiteralsForTokenScan(stripPythonTrailingComment(augRhs));
+      const rhsTainted = pythonReadsRequest(augRhs) ||
+        [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(augNames));
       if (rhsTainted || tainted.has(augLhs)) tainted.set(augLhs, tainted.get(augLhs) ?? (i + 1));
       continue;
     }
@@ -4429,7 +4438,11 @@ export function buildPythonTaintedVars(
 
     if (!propagatedFrom) {
       const isSafeEnvRead = /\bos\.environ\.get\s*\(/.test(rhs) || /\bos\.getenv\s*\(/.test(rhs);
-      if (!isSafeEnvRead) propagatedFrom = [...tainted.keys()].find(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(rhs));
+      if (!isSafeEnvRead) {
+        // `"WHERE id = ?"` names `id` only as text (#353).
+        const names = maskStringLiteralsForTokenScan(stripPythonTrailingComment(rhs));
+        propagatedFrom = [...tainted.keys()].find(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(names));
+      }
     }
 
     if (isDirectSource) {
