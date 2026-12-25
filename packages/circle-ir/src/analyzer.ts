@@ -232,6 +232,7 @@ import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middle
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { CsrfProtectionDisabledPass } from './analysis/passes/csrf-protection-disabled-pass.js';
+import { pythonFixedImports, type PythonFixedImports } from './analysis/python-project-constants.js';
 import { XmlEntityExpansionPass } from './analysis/passes/xml-entity-expansion-pass.js';
 import { MassAssignmentPass } from './analysis/passes/mass-assignment-pass.js';
 
@@ -596,6 +597,16 @@ export interface AnalyzerOptions {
    * name is a model only when its module path names models (`./models`).
    */
   jsOrmEvidence?: JsOrmEvidence;
+
+  /**
+   * Python: the fixed path constants each XML-parsing file imports from other
+   * project modules (`await pythonFixedImports(files)`). The
+   * `xml-entity-expansion` rule reads it to tell a file bundled with the
+   * application from an unknown path. `analyzeProject` sets it from its files
+   * when the caller leaves it unset; a caller that passes `analyzeFile` sets
+   * it itself. Omitted: an imported name is unknown, and the parse is reported.
+   */
+  pythonFixedImports?: PythonFixedImports;
 
   /**
    * Enable the Tier 1/2/3 entry-point classifier gate that suppresses
@@ -1829,7 +1840,7 @@ async function analyzeFile(
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
   if (!disabledPasses.has('csrf-samesite-none-session')) pipeline.add(new CsrfSameSiteNoneSessionPass());
-  if (!disabledPasses.has('xml-entity-expansion'))  pipeline.add(new XmlEntityExpansionPass(tree));
+  if (!disabledPasses.has('xml-entity-expansion'))  pipeline.add(new XmlEntityExpansionPass(tree, options.pythonFixedImports?.get(filePath)));
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
@@ -2726,6 +2737,10 @@ async function analyzeProjectKeepingTrees(
     ...(options.javaOpensResponseStream === undefined && javaProjectOpensResponseStream(files) ? { javaOpensResponseStream: true } : {}),
     // JS/TS: what each project module defines as an ORM model, repository or data source.
     ...(options.jsOrmEvidence === undefined ? { jsOrmEvidence: jsOrmEvidence(files) } : {}),
+    // Python: constants of other modules that build the path of a parsed XML file (#1758).
+    ...(options.pythonFixedImports === undefined && !options.analyzeFile && !(options.disabledPasses ?? []).includes('xml-entity-expansion')
+      ? { pythonFixedImports: await pythonFixedImports(files) }
+      : {}),
     // The Flask IDOR rule needs to know which models are owned, which another
     // module (`models.py`) usually declares.
     ...(options.includeSpeculative === true && options.pythonOwnedModels === undefined

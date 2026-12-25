@@ -17,6 +17,7 @@ export {
   type AnalyzerOptions,
 } from './analyzer.js';
 export { javaProjectOpensResponseStream } from './analysis/passes/sink-filter-pass.js';
+export { pythonFixedImports, type PythonFixedImports } from './analysis/python-project-constants.js';
 export { jsOrmEvidence, type JsOrmEvidence, type JsOrmModuleFacts } from './analysis/js-mass-assignment.js';
 export { pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
 export {
