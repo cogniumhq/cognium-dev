@@ -17,7 +17,8 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
-import { appendedValueText, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
+import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
+import type { InPlaceUpdateSpan } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
@@ -405,6 +406,80 @@ export function propagateTaint(
 /**
  * Find initial tainted definitions from sources.
  */
+/**
+ * The name a source reads first, from its location: `req` in
+ * `req.query in get_handler`, `readFileSync` in `readFileSync() in load`.
+ * Undefined when the location does not start with one.
+ */
+function sourceRootName(source: TaintSource): string | undefined {
+  return /^([A-Za-z_$][\w$]*)(?:[.[\]'"][\w$.[\]'"]*)?(?:\(\))? in [^\n]*$/.exec(source.location ?? '')?.[1];
+}
+
+/**
+ * #1754: `def` is a JS/TS in-place update (`x.push(…)`, `x += …`) on or just
+ * after the source's line whose own value does not carry the source:
+ * `for (const k of Object.keys(req.query)) { where.push('col = ?'); }` adds a
+ * constant. Such a def takes taint only through the values it reads.
+ *
+ * The value carries the source when it reads the source's root name, or a
+ * name that the source's line binds or reads and that is not itself seeded
+ * there: a destructured loop variable (`for (const [k, v] of
+ * Object.entries(req.query))`) or a callback parameter (`(err, data) => {`)
+ * has no seeded def, so the update is where its taint starts. `seeded` holds
+ * the names seeded on the source's line; taint reaches the update from those
+ * through the graph. False whenever the source's root name is unknown.
+ */
+function updateLacksSource(
+  def: DFGDef,
+  source: TaintSource,
+  lineText: (line: number) => string | undefined,
+  seeded: ReadonlySet<string>,
+): boolean {
+  const root = sourceRootName(source);
+  if (!root) return false;
+  const span = inPlaceUpdateSpan(def, lineText);
+  const sourceText = lineText(source.line);
+  if (!span || sourceText === undefined) return false;
+  const value = blankStringLiterals(span.text);
+  if (readsName(value, root)) return false;
+  // The source's line apart from this update's own text.
+  let rest = sourceText;
+  if (def.line === source.line && def.column !== undefined) {
+    const end = span.column + (span.text.split('\n', 1)[0] ?? '').length;
+    rest = rest.slice(0, def.column) + ' '.repeat(Math.max(0, end - def.column)) + rest.slice(end);
+  }
+  rest = blankStringLiterals(rest);
+  for (const name of readNames(value)) {
+    if (!seeded.has(name) && readsName(rest, name)) return false;
+  }
+  return true;
+}
+
+/** Whether `text` has `name` as a whole identifier, not after a `.`. */
+function readsName(text: string, name: string): boolean {
+  return new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(text);
+}
+
+/** The identifiers `text` reads: not property names after a `.`, and not names it calls. */
+function readNames(text: string): Set<string> {
+  const names = new Set<string>();
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (!/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$.]/.test(text[i - 1]))) {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < text.length && /[\w$]/.test(text[j])) j++;
+    let k = j;
+    while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k++;
+    if (text[k] !== '(') names.add(text.slice(i, j));
+    i = j;
+  }
+  return names;
+}
+
 /** Locations of sources that name exactly one parameter binding (#586, #587). */
 const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request) /;
 
@@ -638,6 +713,10 @@ function findInitialTaint(
 
     const consumedParams = jsLike ? paramsConsumedBySourceCall(source, defsOnLine, callsByLine.get(source.line)) : null;
 
+    // #1754: in-place updates on the source line are decided once the other
+    // seeds on the line are known.
+    const updatesOnLine: DFGDef[] = [];
+    const seededBefore = tainted.length;
     for (const def of defsOnLine) {
       if (seedable && !seedable.has(def.id)) continue;
       if (consumedParams?.has(def.variable)) continue;
@@ -671,6 +750,22 @@ function findInitialTaint(
       if (source.type === 'interprocedural_param' && def.kind !== 'param') {
         continue;
       }
+      if (jsLike && lineText && inPlaceUpdateSpan(def, lineText)) {
+        updatesOnLine.push(def);
+        continue;
+      }
+      tainted.push({
+        variable: def.variable,
+        defId: def.id,
+        line: def.line,
+        sourceType: source.type,
+        sourceLine: source.line,
+        confidence: source.confidence,
+      });
+    }
+    const seededOnLine = new Set(tainted.slice(seededBefore).map(t => t.variable));
+    for (const def of updatesOnLine) {
+      if (lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
       tainted.push({
         variable: def.variable,
         defId: def.id,
@@ -729,6 +824,7 @@ function findInitialTaint(
     for (const def of defsNextLine) {
       if (nextCatchNames?.has(def.variable)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
+      if (jsLike && lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
       if (openedParams && !openedParams.some(p =>
         new RegExp(`(?<![\\w$.])${p.replace(/\$/g, '\\$')}(?![\\w$])`).test(lineText?.(source.line + 1) ?? p))) continue;
       // Only include if there's a call on the source line
@@ -810,17 +906,28 @@ function yieldsToRealSource(existing: TaintedVariable | undefined, next: Tainted
     existing.sourceType !== 'interprocedural_param';
 }
 
-/** The template literal a JS/TS def is initialised with, when it runs past the def's line. */
+/**
+ * The value a JS/TS def is given, when the line alone does not show it: a
+ * template literal that runs past the def's line, or the value an in-place
+ * update adds (`x.push(…)`, `x += …`).
+ */
 interface TemplateSpan {
-  /** Line of the closing backtick. */
+  /** Line the value ends on. */
   endLine: number;
-  /** The initialiser text, all its lines. */
+  /** The value text, all its lines. */
   text: string;
+  /**
+   * An in-place update: only the sanitizers called in `text` clean it. The
+   * rest of its line (a loop header, a test, another statement) is not part
+   * of the value (#1754).
+   */
+  update?: true;
 }
 
 /**
  * `def` → the multi-line template literal it is initialised with
- * (`const html = \`` then markup lines with `${row.name}`), or undefined.
+ * (`const html = \`` then markup lines with `${row.name}`), or the value an
+ * in-place update adds, or undefined.
  */
 function jsTemplateSpanFinder(lines: readonly string[]): (def: DFGDef) => TemplateSpan | undefined {
   const cache = new Map<number, TemplateSpan | undefined>();
@@ -833,10 +940,38 @@ function jsTemplateSpanFinder(lines: readonly string[]): (def: DFGDef) => Templa
       const m = new RegExp(`^${esc}\\s*(?::[^=;]+?)?=(?![=>])\\s*`).exec(text.slice(def.column));
       const rhs = m ? jsTemplateContinuation(lines, def.line - 1, def.column + m[0].length) : undefined;
       if (rhs !== undefined) span = { endLine: def.line + (rhs.match(/\n/g)?.length ?? 0), text: rhs };
+      else {
+        const update = inPlaceUpdateSpan(def, line => lines[line - 1]);
+        if (update) span = { text: update.text, endLine: update.endLine, update: true };
+      }
     }
     cache.set(def.id, span);
     return span;
   };
+}
+
+/**
+ * Whether `san` is called in `text`. A sanitizer with no call name to look
+ * for (a guard, a type check) is taken as present, as the line-level credit
+ * did.
+ */
+function sanitizerCalledIn(san: TaintSanitizer, text: string): boolean {
+  const name = sanitizerMethodTail(san);
+  if (!/^\w+$/.test(name)) return true;
+  return new RegExp(`(?<![\\w$])${name}\\s*\\(`).test(text);
+}
+
+/** The sanitizers on the lines of an in-place update's value that it calls itself. */
+export function updateSanitizers(
+  byLine: ReadonlyMap<number, TaintSanitizer[]>,
+  line: number,
+  span: Pick<InPlaceUpdateSpan, 'text' | 'endLine'>,
+): TaintSanitizer[] {
+  const out: TaintSanitizer[] = [];
+  for (let l = line; l <= span.endLine; l++) {
+    for (const san of byLine.get(l) ?? []) if (sanitizerCalledIn(san, span.text)) out.push(san);
+  }
+  return out;
 }
 
 /** The sanitizers on lines `from`..`to`. */
@@ -963,8 +1098,11 @@ function propagateThroughChains(
 
       // A def initialised by a template literal over several lines: the
       // sanitizers anywhere in the template count as on its line.
+      // An in-place update (`x.push(…)`, `x += …`) is cleaned only by the
+      // sanitizers it calls, on whichever of its lines they are.
       const span = templateSpan?.(targetDef);
-      const spanSans = span ? sanitizersInSpan(hopSanitizersByLine, targetDef.line, span.endLine) : undefined;
+      const spanSans = span?.update ? updateSanitizers(hopSanitizersByLine, targetDef.line, span)
+        : span ? sanitizersInSpan(hopSanitizersByLine, targetDef.line, span.endLine) : undefined;
 
       // Check if there's a sanitizer between source and this def
       const sanitizeCheck = checkSanitized(
@@ -994,7 +1132,8 @@ function propagateThroughChains(
         // #1372: the hop keeps the taint through a JSON call; remember the call
         // so the sink check can credit it for its own sink types.
         const jsonAtTarget = jsonTransformsAt(
-          span ? sanitizersInSpan(sanitizersByLine, targetDef.line, span.endLine) : sanitizersByLine.get(targetDef.line),
+          span?.update ? updateSanitizers(sanitizersByLine, targetDef.line, span)
+            : span ? sanitizersInSpan(sanitizersByLine, targetDef.line, span.endLine) : sanitizersByLine.get(targetDef.line),
         );
         const jsonHop = jsonAtTarget.length > 0 &&
           !identifierOutsideJsonCalls(viaName, targetDef, span?.text ?? targetDef.expression ?? lineText?.(targetDef.line), jsonAtTarget)
@@ -1269,10 +1408,12 @@ function isCleanedSeed(
   lineText: (line: number) => string | undefined,
 ): boolean {
   if (seed.line !== seed.sourceLine) return false;
-  const sans = sanitizersByLine.get(seed.line);
-  if (!sans) return false;
+  const def = defById.get(seed.defId);
+  const span = inPlaceUpdateSpan(def, lineText);
+  const sans = span && def ? updateSanitizers(sanitizersByLine, def.line, span) : sanitizersByLine.get(seed.line);
+  if (!sans || sans.length === 0) return false;
   const text = lineText(seed.line);
-  const rhs = appendedValueText(defById.get(seed.defId), text) ?? text?.slice(text.indexOf('=') + 1);
+  const rhs = span?.text ?? text?.slice(text.indexOf('=') + 1);
   if (!rhs) return true;
   const sinkTypes = new Set(sans.flatMap(s => s.sanitizes));
   return !(chainsByToDef.get(seed.defId) ?? []).some(chain => {
@@ -1310,22 +1451,72 @@ export function rawValueReachesThroughCompound(
     const text = lineText(def.line);
     const isCompound = isCompoundDef(def, text);
     const compound = before || isCompound;
-    const sans = (sanitizersByLine.get(def.line) ?? []).filter(s => sanitizerCoversSink(s, sinkType));
+    // An in-place update is cleaned only by the sanitizers it calls (#1754).
+    const span = isCompound ? inPlaceUpdateSpan(def, lineText) : undefined;
+    let sans = (span ? updateSanitizers(sanitizersByLine, def.line, span) : sanitizersByLine.get(def.line) ?? [])
+      .filter(s => sanitizerCoversSink(s, sinkType));
+    // Nor is another def on the walk cleaned by a sanitizer that only another
+    // statement on its line calls: in `for (const p of …) { const s = escape(p);
+    // parts.push(p); }` the call cleans `s`, not the loop variable `p`.
+    const own = !span && sans.length > 0 ? defValueSpan(def, lineText) : undefined;
+    if (own) sans = sans.filter(san => sanitizerCalledIn(san, own.text));
+    else if (!span && sans.length > 0 && text !== undefined) {
+      const rest = textOutsideUpdates(text, def, defsOnLineOf(defById, def.line), lineText);
+      if (rest !== text) sans = sans.filter(san => sanitizerCalledIn(san, rest));
+    }
     let from = (chainsByToDef.get(id) ?? []).map(chain => defById.get(chain.from_def)).filter(d => d !== undefined);
     if (sans.length > 0) {
-      const rhs = appendedValueText(def, text) ?? (text === undefined ? undefined : text.slice(text.indexOf('=') + 1));
+      const rhs = (span ?? own)?.text ?? (text === undefined ? undefined : text.slice(text.indexOf('=') + 1));
       from = from.filter(d => d.variable === def.variable
         ? isCompound
         : rhs !== undefined && identifierOutsideSanitizerCallsInText(d.variable, rhs, sans, sinkType) === true);
       // `h = escape(h); h += "x";` on one line: the old value is the one the
-      // line itself wrote.
+      // line itself wrote. Other values the line adds are still followed.
       const sameLine = from.filter(d => d.id < id && d.line === def.line && d.variable === def.variable);
-      if (sameLine.length > 0) from = sameLine;
+      if (sameLine.length > 0) from = [...sameLine, ...from.filter(d => d.variable !== def.variable)];
     }
     if (def.line === sourceLine && compound && (sans.length === 0 || from.some(d => d.kind === 'param'))) return true;
     for (const d of from) stack.push({ id: d.id, compound });
   }
   return false;
+}
+
+const defsByLineCache = new WeakMap<ReadonlyMap<number, DFGDef>, Map<number, DFGDef[]>>();
+
+/** The defs on `line`, from an index built once per def map. */
+function defsOnLineOf(defById: ReadonlyMap<number, DFGDef>, line: number): DFGDef[] {
+  let byLine = defsByLineCache.get(defById);
+  if (!byLine) {
+    byLine = new Map();
+    for (const d of defById.values()) {
+      const arr = byLine.get(d.line);
+      if (arr) arr.push(d);
+      else byLine.set(d.line, [d]);
+    }
+    defsByLineCache.set(defById, byLine);
+  }
+  return byLine.get(line) ?? [];
+}
+
+/**
+ * `text`, the line of `def`, with every other in-place update on it blanked
+ * from its receiver to the end of its value on this line.
+ */
+function textOutsideUpdates(
+  text: string,
+  def: DFGDef,
+  defsOnLine: readonly DFGDef[],
+  lineText: (line: number) => string | undefined,
+): string {
+  let out = text;
+  for (const d of defsOnLine) {
+    if (d.id === def.id || d.column === undefined) continue;
+    const span = inPlaceUpdateSpan(d, lineText);
+    if (!span) continue;
+    const end = span.column + (span.text.split('\n', 1)[0] ?? '').length;
+    out = out.slice(0, d.column) + ' '.repeat(end - d.column) + out.slice(end);
+  }
+  return out;
 }
 
 /**

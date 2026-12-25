@@ -338,6 +338,15 @@ function insideJavaBody(node: Node): boolean {
  * Build DFG for JavaScript/TypeScript code.
  */
 function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
+  jsUpdateOwnUses = new Map();
+  try {
+    return buildJavaScriptDFGBody(tree, cache);
+  } finally {
+    jsUpdateOwnUses = new Map();
+  }
+}
+
+function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   const defs: DFGDef[] = [];
   const uses: DFGUse[] = [];
   let defIdCounter = 1;
@@ -509,6 +518,27 @@ function processBlock(
  * reaching definition.
  */
 let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
+
+/**
+ * JS/TS in-place updates (`x += …`, `x.push(…)`, `x.unshift(…)`): def id → the
+ * uses the update itself reads. `computeChains` links a use to every
+ * definition on its line; for these it keeps only the update's own uses, so
+ * in `if (!req.query.name) errors.push('name required');` the test's `req`
+ * does not feed `errors` (#1754).
+ */
+let jsUpdateOwnUses = new Map<number, Set<number>>();
+
+/**
+ * The uses an in-place update links to, or undefined to link every use on its
+ * line. When the update reads a name with no reaching definition (a binding
+ * the graph does not model, such as `for (const { name } of req.body.items)
+ * h += name;`), the line is all there is to go on, so every use stays linked.
+ */
+function restrictedOwnUses(defId: number, usesOnLine: readonly DFGUse[]): Set<number> | undefined {
+  const own = jsUpdateOwnUses.get(defId);
+  if (!own) return undefined;
+  return usesOnLine.some(u => own.has(u.id) && u.def_id === null) ? undefined : own;
+}
 
 /** Nodes inside a value that have their own statements: their uses do not feed the value itself. */
 const JAVA_OWN_BODY_NODES = ['lambda_expression', 'class_body', 'switch_expression'];
@@ -1081,6 +1111,7 @@ function processExpression(
     };
     defs.push(def);
     currentScope(scopeStack).set(name, def.id);
+    jsUpdateOwnUses.set(def.id, new Set(valueUses.map(u => u.id)));
     if (right) recordMultiLineValue(right, def.id, valueUses, isJavaScript, def.line);
   } else if (isJavaScript && jsArrayAppendReceiver(expr) !== null &&
              findReachingDef(jsArrayAppendReceiver(expr)!, scopeStack) !== null) {
@@ -1091,13 +1122,17 @@ function processExpression(
     const callUses = extractUses(expr, useId, scopeStack, isJavaScript);
     uses.push(...callUses.uses);
     useId = callUses.nextId;
+    const line = expr.startPosition.row + 1;
     defs.push({
       id: defId,
       variable: name,
-      line: expr.startPosition.row + 1,
+      line,
       ...jsColumn(expr, isJavaScript),
       kind: 'local',
     });
+    jsUpdateOwnUses.set(defId, new Set(callUses.uses.map(u => u.id)));
+    // Arguments written on the lines after `arr.push(` feed the array too.
+    recordMultiLineValue(expr, defId, callUses.uses, isJavaScript, line);
     currentScope(scopeStack).set(name, defId++);
   } else if (expr.type === 'update_expression') {
     // ++i or i++ is both a use and a def
@@ -2008,7 +2043,9 @@ function computeChains(defs: DFGDef[], uses: DFGUse[]): DFGChain[] {
     if (def.kind === 'local') {
       const usesOnLine = usesByLine.get(def.line) ?? [];
 
+      const own = restrictedOwnUses(def.id, usesOnLine);
       for (const use of usesOnLine) {
+        if (own && !own.has(use.id)) continue;
         // If this use has a reaching def, create a chain
         if (use.def_id !== null && use.def_id !== def.id) {
           const key = `${use.def_id}\0${def.id}\0${use.variable}`;

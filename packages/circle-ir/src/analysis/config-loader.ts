@@ -3769,9 +3769,10 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   // Node.js / JavaScript Sanitizers
   // =========================================================================
 
-  // XSS - encoding/escaping
-  { method: 'encodeURIComponent', removes: ['xss', 'ssrf', 'path_traversal'] },
-  { method: 'encodeURI', removes: ['xss', 'ssrf'] },
+  // XSS - encoding/escaping. Both percent-encode CR and LF, so neither leaves a
+  // line break for a header value (`crlf`, #1754).
+  { method: 'encodeURIComponent', removes: ['xss', 'ssrf', 'path_traversal', 'crlf'] },
+  { method: 'encodeURI', removes: ['xss', 'ssrf', 'crlf'] },
   { method: 'escape', removes: ['xss'] },
   { method: 'sanitize', removes: ['xss', 'sql_injection', 'nosql_injection'] },
 

@@ -139,27 +139,154 @@ export function isCompoundDef(def: DFGDef, text: string | undefined): boolean {
     && isCompoundAssignmentTo(def.variable, text.slice(def.column).split(';', 1)[0]);
 }
 
+/** The value a JS/TS def is given or an in-place update adds, and the line it ends on. */
+export interface InPlaceUpdateSpan {
+  /**
+   * The arguments of `x.push(…)` / `x.unshift(…)`, or the right side of
+   * `x += …` (or of `x = …`, or the `of` / `in` operand of a loop variable,
+   * for `defValueSpan`), all its lines. The test of a `test ? a : b` value is
+   * blanked: it picks the value and is not part of it.
+   */
+  text: string;
+  /** 0-based column on the def's line where the value starts. */
+  column: number;
+  /** The line the value ends on. */
+  endLine: number;
+}
+
+/** A line that goes on with the value before it: `+ b`, `? a : b`, `.trim()`. */
+const CONTINUES_VALUE = /^\s*(?:\+(?!\+)|-(?!-)|[*%?:.]|&&|\|\||\?\?)/;
+/** A value that ends in an operator, or nothing yet: the next line holds the rest. */
+function isOpenValue(text: string): boolean {
+  const t = text.trimEnd();
+  if (t === '') return true;
+  const last = t[t.length - 1];
+  // `i++` / `i--` end a value.
+  if (last === '+' || last === '-') return t[t.length - 2] !== last;
+  return '*/%&|^?:,=('.includes(last);
+}
+
 /**
- * The argument text of the `x.push(…)` / `x.unshift(…)` call that writes `def`
- * on `text`, its line, or undefined when `def` is not written by such a call.
- * This is the value the line adds to `x`; a loop header or a test before the
- * call on the same line is not part of it.
+ * The value that the JS/TS in-place update writing `def` adds to it: the
+ * arguments of `x.push(…)` / `x.unshift(…)`, or the right side of `x += …`
+ * (`??=`, `||=`, `&&=`), read from `def.column` on its line and onto the lines
+ * after it while the value is still open. A loop header, a test or another
+ * statement on the same line is not part of it. Undefined when `def` is not
+ * written by such an update.
  */
-export function appendedValueText(def: DFGDef | undefined, text: string | undefined): string | undefined {
-  if (!def || def.column === undefined || !text || !text.startsWith(def.variable, def.column)) return undefined;
-  const m = /^\s*\.\s*(?:push|unshift)\s*\(/.exec(text.slice(def.column + def.variable.length));
+export function inPlaceUpdateSpan(
+  def: DFGDef | undefined,
+  lineAt: (line: number) => string | undefined,
+): InPlaceUpdateSpan | undefined {
+  return valueSpan(def, lineAt, IN_PLACE_UPDATE);
+}
+
+/**
+ * Like `inPlaceUpdateSpan`, and also the value of a JS/TS `x = …` (with an
+ * optional type annotation) and the operand of a `for (const x of …)` /
+ * `for (const x in …)` loop variable: the value `def` itself is given, apart
+ * from other statements on its line.
+ */
+export function defValueSpan(
+  def: DFGDef | undefined,
+  lineAt: (line: number) => string | undefined,
+): InPlaceUpdateSpan | undefined {
+  return valueSpan(def, lineAt, ANY_DEF_VALUE);
+}
+
+// Group 1: an assignment-like form, which ends at `;` or `,`.
+const IN_PLACE_UPDATE = /^\s*(?:((?:\+|\?\?|\|\||&&)=)(?![=>])|\.\s*(?:push|unshift)\s*\()/;
+const ANY_DEF_VALUE = /^\s*(?:((?:\+|\?\?|\|\||&&)?=|\s(?:of|in)\s)(?![=>])|\.\s*(?:push|unshift)\s*\(|:[^=;()]+?(=)(?![=>]))/;
+
+function valueSpan(
+  def: DFGDef | undefined,
+  lineAt: (line: number) => string | undefined,
+  form: RegExp,
+): InPlaceUpdateSpan | undefined {
+  if (!def || def.column === undefined) return undefined;
+  let s = lineAt(def.line);
+  if (!s || !s.startsWith(def.variable, def.column)) return undefined;
+  const from = def.column + def.variable.length;
+  const m = form.exec(s.slice(from));
   if (!m) return undefined;
-  const open = def.column + def.variable.length + m[0].length;
-  let depth = 1;
+  // `+=` ends at `;` or `,`; a call ends at its `)`. Either ends at the closer
+  // of the block or call it sits in.
+  const assigns = m[1] !== undefined || m[2] !== undefined;
+  let line = def.line;
+  const column = from + m[0].length;
+  let i = column;
+  let depth = 0;
   let quote: string | null = null;
-  for (let i = open; i < text.length; i++) {
-    const c = text[i];
+  let text = '';
+  for (let lines = 0; lines < 64; lines++) {
+    let start = i;
+    for (; i < s.length; i++) {
+      const c = s[i];
+      if (quote) {
+        if (c === '\\') i++;
+        else if (c === quote) quote = null;
+      } else if (c === '"' || c === "'" || c === '`') quote = c;
+      else if (c === '/' && s[i + 1] === '/') {
+        text += s.slice(start, i);
+        start = i = s.length;
+      } else if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') {
+        if (depth-- === 0) return { text: withoutTernaryTest(text + s.slice(start, i)), column, endLine: line };
+      } else if (assigns && depth === 0 && (c === ';' || c === ',')) {
+        return { text: withoutTernaryTest(text + s.slice(start, i)), column, endLine: line };
+      }
+    }
+    text += s.slice(start);
+    // Only a template literal runs past the end of its line.
+    if (quote !== '`') quote = null;
+    const next = lineAt(line + 1);
+    if (next === undefined) break;
+    if (assigns && depth === 0 && quote === null && !isOpenValue(text) && !CONTINUES_VALUE.test(next)) break;
+    text += '\n';
+    s = next;
+    line++;
+    i = 0;
+  }
+  return { text: withoutTernaryTest(text), column, endLine: line };
+}
+
+/**
+ * `value` with the test of each top-level `test ? a : b` blanked. Each
+ * argument of a call (split at top-level commas) is judged on its own, so in
+ * `raw, b ? escape(b) : ''` only `b ` is blanked. Line breaks are kept.
+ */
+function withoutTernaryTest(value: string): string {
+  let out = value;
+  let depth = 0;
+  let quote: string | null = null;
+  let start = 0;
+  let question = -1;
+  let blanked = false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value[i];
     if (quote) {
       if (c === '\\') i++;
       else if (c === quote) quote = null;
     } else if (c === '"' || c === "'" || c === '`') quote = c;
-    else if (c === '(') depth++;
-    else if (c === ')' && --depth === 0) return text.slice(open, i);
+    else if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth !== 0) continue;
+    else if (c === ',') {
+      start = i + 1;
+      question = -1;
+      blanked = false;
+    } else if (c === '?') {
+      // `?.` and `??` are not the conditional operator.
+      if (value[i + 1] === '?' || (value[i + 1] === '.' && !/\d/.test(value[i + 2] ?? ''))) {
+        i++;
+        continue;
+      }
+      if (question < 0 && !blanked) question = i;
+    } else if (c === ':' && question >= 0) {
+      out = out.slice(0, start) + out.slice(start, question).replace(/[^\n]/g, ' ') + out.slice(question);
+      question = -1;
+      blanked = true;
+    }
   }
-  return text.slice(open);
+  return out;
 }
