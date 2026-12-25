@@ -95,17 +95,18 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
     if (!known) {
       const text = code.slice(block.from, block.to + 1).join('\n');
       const full = withStrings.slice(block.from, block.to + 1).join('\n');
-      const names = new Set<string>();
-      for (const m of text.matchAll(/(?<![\w.])[A-Za-z_]\w*/g)) names.add(m[0]);
-      for (const m of full.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*\(/g)) names.add(m[1]);
       // `profile = …` in a function hides the view `profile` of the file there.
+      const hidden = new Set<string>();
       if (block.kind === 'def' && !blocks.some((b) => b.parent === block)) {
         // Whole statements only: `owner=owner(request)` on a row of its own can be an argument.
-        const own = statements.filter((s) => s.row > block.row && s.row <= block.to);
-        if (!own.some((s) => /^global\b/.test(s.text))) {
-          for (const s of own) names.delete(/^(\w+)\s*=(?!=)/.exec(s.text)?.[1] ?? '');
+        const own = statements.filter((st) => st.row > block.row && st.row <= block.to);
+        if (!own.some((st) => /^global\b/.test(st.text))) {
+          for (const st of own) hidden.add(/^(\w+)\s*=(?!=)/.exec(st.text)?.[1] ?? '');
         }
       }
+      const names = new Set<string>();
+      for (const m of text.matchAll(/(?<![\w.])[A-Za-z_]\w*/g)) if (!hidden.has(m[0])) names.add(m[0]);
+      for (const m of full.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*\(/g)) if (!hidden.has(m[1])) names.add(m[1]);
       // Decorators anywhere in it, and what a class is built from.
       const signs = statements.some((s) => s.row >= block.from && s.row <= block.to && /^(?:@|class\b)/.test(s.text)
         && LOGIN_NAME_RE.test(s.text.replace(/^class\s+\w+/, '')));
@@ -122,8 +123,8 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
     while (view.parent) { view = view.parent; names.push(view.name); }
     if (names.some((n) => wrapped.has(n))) return true;
     const seen = new Set<Block>([view]);
-    for (const block of seen) {
-      const { session, names: used } = factsOf(block);
+    for (const part of seen) {
+      const { session, names: used } = factsOf(part);
       if (session) return true;
       for (const name of used) for (const next of named.get(name) ?? []) seen.add(next);
     }
