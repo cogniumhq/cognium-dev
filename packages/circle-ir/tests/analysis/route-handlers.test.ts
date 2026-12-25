@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   findRouteHandlers, findAuthConfigLines, buildRouteAuditBatches, isRouteSourceFile, isRouteConfigFile,
+  MAX_HANDLER_BODY_LINES,
 } from '../../src/index.js';
 
 describe('findRouteHandlers', () => {
@@ -70,12 +71,16 @@ describe('findRouteHandlers', () => {
     expect(findRouteHandlers('util.ts', 'export function f() {}')).toBeNull();
   });
 
-  it('keeps a handler snippet within the next handler and 40 lines', () => {
+  it('ends a handler snippet at the end of the handler, within the next handler and the hard cap', () => {
     const body = Array.from({ length: 60 }, (_, i) => `  x${i}();`);
     const src = ["app.get('/a', (req, res) => {", ...body, '});', "app.get('/b', h);"].join('\n');
     const f = findRouteHandlers('a.js', src)!;
-    expect(f.handlers[0].snippet.split('\n')).toHaveLength(41);
+    expect(f.handlers[0].snippet.split('\n')).toHaveLength(62);
+    expect(f.handlers[0].snippet.split('\n')[61]).toBe('62: });');
     expect(f.handlers[1].line).toBe(63);
+    const long = Array.from({ length: 400 }, (_, i) => `  y${i}();`);
+    const big = findRouteHandlers('b.js', ["app.get('/c', (req, res) => {", ...long, '});'].join('\n'))!;
+    expect(big.handlers[0].snippet.split('\n')).toHaveLength(MAX_HANDLER_BODY_LINES + 1);
   });
 });
 

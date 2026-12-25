@@ -3606,7 +3606,9 @@ function collectJavaScriptSubscribeCallbackParams(
   const out: Array<{ name: string; line: number }> = [];
   const seen = new Set<string>();
   const pushParam = (name: string, subscribeLineIdx: number) => {
-    const id = name.trim().replace(/[,):].*/, '');
+    // A parameter, or the start of a one-line arrow (`d=>show(d)`). An argument
+    // that is no parameter (`this.onData`, `a.b.bind(a)`) names no value.
+    const id = /^([\p{L}\p{N}_$]+)(?!\s*[.(\p{L}\p{N}_$])/u.exec(name.trim())?.[1];
     if (!id || id === 'err' || id === 'error') return;
     const line = subscribeCallbackParamUseLine(lines, subscribeLineIdx, id);
     if (seen.has(`${line}:${id}`)) return;
@@ -3614,7 +3616,7 @@ function collectJavaScriptSubscribeCallbackParams(
     out.push({ name: id, line });
   };
   const splitDestructuring = (paramList: string): string[] => {
-    const t = paramList.trim();
+    const t = paramList.trim().replace(/^\.{3}\s*/, '');
     if (t.startsWith('[') || t.startsWith('{')) {
       return (t.match(/[\p{L}\p{N}_$]+/gu) ?? []).filter(
         id => !['err', 'error'].includes(id),
@@ -3623,6 +3625,10 @@ function collectJavaScriptSubscribeCallbackParams(
     const simple = t.replace(/[,):].*/, '').trim();
     return simple ? [simple] : [];
   };
+  // `bus.subscribe('orders', (data) => …)`: the value is the callback's parameter, never the topic.
+  // A plain name is no topic here: `subscribe(onNext, (e) => …)` passes the error callback second.
+  const TOPIC_ARG_RE =
+    /\.subscribe\s*\(\s*(?:'[^']*'|"[^"]*"|`[^`]*`|(?:[\w$]+\.)*[A-Z][A-Z0-9_]*)\s*,\s*/;
   const SUBSCRIBE_CB_RE =
     /\.subscribe\s*\(\s*(?:async\s+)?(?:function\s*\*?\s*(?:\w+\s*)?\(\s*([^)]*)|(?:\(\s*([^)]*)\s*\)|([^,\s]+))\s*(?:[,):]|=>|$))/;
   const SUBSCRIBE_NEXT_RE =
@@ -3633,9 +3639,19 @@ function collectJavaScriptSubscribeCallbackParams(
     const trimmed = line.trimStart();
     if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
     const isObserverSubscribe = /\.subscribe\s*\(\s*\{/.test(line);
-    const direct = isObserverSubscribe ? null : line.match(SUBSCRIBE_CB_RE);
+    const topic = isObserverSubscribe ? null : TOPIC_ARG_RE.exec(line);
+    let callText = line;
+    if (topic) {
+      const rest = line.slice(topic.index + topic[0].length);
+      const callback = rest.trim() === '' ? (lines[i + 1] ?? '').trim() : rest;
+      // A name passed on (`subscribe('orders', handler)`) is a function, not a value.
+      callText = /^(?:async\b|function\b|\(|[\w$]+\s*=>)/.test(callback) ? `.subscribe(${callback}` : '';
+    }
+    const direct = isObserverSubscribe ? null : callText.match(SUBSCRIBE_CB_RE);
     if (direct) {
       const paramList = direct[1] ?? direct[2] ?? direct[3] ?? '';
+      // `subscribe(...handlers)` spreads an argument; only `(...rows) =>` names a parameter.
+      if (direct[3]?.startsWith('...')) continue;
       for (const name of splitDestructuring(paramList)) pushParam(name, i);
       continue;
     }
@@ -4987,6 +5003,15 @@ function findPythonReflectionInvocationSinks(
   return sinks;
 }
 
+/** Whether `text` uses `name` as a whole identifier; `name` may hold a `$`. */
+function mentionsName(text: string, name: string): boolean {
+  if (name === '') return false;
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) {
+    if (!/[\w$]/.test(text.charAt(at - 1)) && !/[\w$]/.test(text.charAt(at + name.length))) return true;
+  }
+  return false;
+}
+
 /**
  * cognium-dev#358 — the assignment RHS on this line, if it is provably built
  * from string literals alone. See `isProvablyLiteralExpression`.
@@ -5143,7 +5168,7 @@ export function buildJavaScriptTaintedVars(
       if (isConstTableLookup(rhs, lookupTables)) continue; // #667
       const isDirectSource = JS_TAINTED_PATTERNS.some((p) => p.pattern.test(rhs));
       const isTaintedPropagation =
-        tainted.size > 0 && [...tainted.keys()].some((v) => new RegExp(`\\b${v}\\b`).test(rhs));
+        tainted.size > 0 && [...tainted.keys()].some((v) => mentionsName(rhs, v));
       if (isDirectSource || isTaintedPropagation) tainted.set(lhs, i + 1);
     }
   }
