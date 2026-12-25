@@ -35,6 +35,7 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
+import { innermostRangeByLine } from '../../graph/line-range-index.js';
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
@@ -2926,7 +2927,7 @@ function csharpMethodScopedAliases(
   fieldNames: ReadonlySet<string>,
 ): Array<{ variable: string; line: number; carried: boolean }> {
   const lines = code.split('\n');
-  const methodOf = (line: number): number => {
+  const scanMethodOf = (line: number): number => {
     let best = -1;
     let span = Infinity;
     methods.forEach((m, i) => {
@@ -2937,6 +2938,13 @@ function csharpMethodScopedAliases(
     });
     return best;
   };
+  // The loop below asks for the method of every line on every round; a scan
+  // of all methods each time was O(rounds × lines × methods) (cognium-dev#1719).
+  const methodByLine = innermostRangeByLine(methods, lines.length);
+  const methodOf = (line: number): number =>
+    methodByLine && Number.isInteger(line) && line >= 1 && line <= lines.length
+      ? methodByLine[line]
+      : scanMethodOf(line);
   const declRe =
     /^\s*(?:public|private|protected|internal|static|readonly|const|\s)*\s*(?:[A-Za-z_][\w.]*(?:\s*<[^>]*>)?(?:\s*\[\s*\])*\??)\s+([A-Za-z_]\w*)\s*=\s*(.+?);\s*$/;
   const assignRe = /^\s*(?:this\s*\.\s*)?([A-Za-z_]\w*)\s*=\s*(.+?);\s*$/;
@@ -2962,58 +2970,87 @@ function csharpMethodScopedAliases(
     else localsOf(methodOf(seed.line)).add(seed.variable);
   }
 
+  // What each line says depends only on its text, so it is parsed on the
+  // first round and reused on the later ones (cognium-dev#1719).
+  type ParsedLine = {
+    m: number;
+    /** Identifiers of a `return …;` value, or null when the line is no return. */
+    returnIdents: string[] | null;
+    /** The derivation `lhs = rhs;` on the line, or null. */
+    decl: { lhs: string; isField: boolean; idents: string[]; calls: string[] } | null;
+  };
+  const parsed: Array<ParsedLine | null | undefined> = new Array(lines.length);
+  const parseLine = (i: number): ParsedLine | null => {
+    let text = lines[i];
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith('//') || trimmed.startsWith('*')) return null;
+    // A statement wrapped over several lines (`string q = "…" + user +` /
+    // `"…" + pass;`) is one assignment: join it up to its `;` so the names
+    // on the continuation lines count (cognium-dev#513).
+    if (/^\s*(?:[\w.<>\[\]?]+\s+)?[A-Za-z_]\w*\s*=(?!=)/.test(text) && !/;\s*(?:\/\/.*)?$/.test(text)) {
+      for (let j = i + 1; j < lines.length && j <= i + 12; j++) {
+        // trimEnd: a CRLF file leaves `\r` on each line, which `.` will not cross.
+        text = text.trimEnd() + ' ' + lines[j].trim();
+        if (/;\s*(?:\/\/.*)?$/.test(lines[j])) break;
+      }
+    }
+    const m = methodOf(i + 1);
+
+    const ret = returnRe.exec(text);
+    const returnIdents = ret ? (codeOf(ret[1]).match(/[\p{L}\p{N}_]+/gu) ?? []) : null;
+
+    let d = declRe.exec(text) ?? assignRe.exec(text);
+    if (!d && text.includes('{')) {
+      const inner = text.slice(text.indexOf('{') + 1, text.lastIndexOf('}'));
+      for (const stmt of inner.split(';')) {
+        const trimmedStmt = stmt.trim();
+        if (!trimmedStmt) continue;
+        d = declRe.exec(`${trimmedStmt};`) ?? assignRe.exec(`${trimmedStmt};`);
+        if (d) break;
+      }
+    }
+    let decl: ParsedLine['decl'] = null;
+    if (d && !KEYWORDS.has(d[1])) {
+      const [, lhs, rhs] = d;
+      const rhsCode = codeOf(rhs);
+      decl = {
+        lhs,
+        isField: fieldNames.has(lhs) && !declRe.test(text),
+        idents: rhsCode.match(/[\p{L}\p{N}_]+/gu) ?? [],
+        calls: [...rhsCode.matchAll(/([\p{L}_][\p{L}\p{N}_]*)\s*\(/gu)].map(c => c[1]),
+      };
+    }
+    return { m, returnIdents, decl };
+  };
+
   const out: Array<{ variable: string; line: number; carried: boolean }> = [];
   let changed = true;
   for (let guard = 0; changed && guard < lines.length + 2; guard++) {
     changed = false;
     for (let i = 0; i < lines.length; i++) {
-      let text = lines[i];
-      const trimmed = text.trimStart();
-      if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
-      // A statement wrapped over several lines (`string q = "…" + user +` /
-      // `"…" + pass;`) is one assignment: join it up to its `;` so the names
-      // on the continuation lines count (cognium-dev#513).
-      if (/^\s*(?:[\w.<>\[\]?]+\s+)?[A-Za-z_]\w*\s*=(?!=)/.test(text) && !/;\s*(?:\/\/.*)?$/.test(text)) {
-        for (let j = i + 1; j < lines.length && j <= i + 12; j++) {
-          // trimEnd: a CRLF file leaves `\r` on each line, which `.` will not cross.
-          text = text.trimEnd() + ' ' + lines[j].trim();
-          if (/;\s*(?:\/\/.*)?$/.test(lines[j])) break;
-        }
+      let p = parsed[i];
+      if (p === undefined) {
+        p = parseLine(i);
+        parsed[i] = p;
       }
-      const m = methodOf(i + 1);
+      if (p === null) continue;
+      const { m } = p;
       const here = localsOf(m);
 
-      const ret = returnRe.exec(text);
-      if (ret && m !== -1 && !returnsTainted.has(methods[m].name)) {
-        const idents = codeOf(ret[1]).match(/[\p{L}\p{N}_]+/gu) ?? [];
-        if (idents.some(t => here.has(t) || taintedFields.has(t))) {
+      if (p.returnIdents && m !== -1 && !returnsTainted.has(methods[m].name)) {
+        if (p.returnIdents.some(t => here.has(t) || taintedFields.has(t))) {
           returnsTainted.add(methods[m].name);
           changed = true;
         }
         continue;
       }
 
-      let d = declRe.exec(text) ?? assignRe.exec(text);
-      if (!d && text.includes('{')) {
-        const inner = text.slice(text.indexOf('{') + 1, text.lastIndexOf('}'));
-        for (const stmt of inner.split(';')) {
-          const trimmedStmt = stmt.trim();
-          if (!trimmedStmt) continue;
-          d = declRe.exec(`${trimmedStmt};`) ?? assignRe.exec(`${trimmedStmt};`);
-          if (d) break;
-        }
-      }
-      if (!d) continue;
-      const [, lhs, rhs] = d;
-      if (KEYWORDS.has(lhs)) continue;
-      const isField = fieldNames.has(lhs) && !declRe.test(text);
+      if (!p.decl) continue;
+      const { lhs, isField, idents, calls } = p.decl;
       if (isField ? taintedFields.has(lhs) : here.has(lhs)) continue;
-
-      const rhsCode = codeOf(rhs);
-      const idents = rhsCode.match(/[\p{L}\p{N}_]+/gu) ?? [];
       const viaLocal = idents.some(t => here.has(t));
       const viaField = idents.some(t => taintedFields.has(t) && !here.has(t));
-      const viaCall = [...rhsCode.matchAll(/([\p{L}_][\p{L}\p{N}_]*)\s*\(/gu)].some(c => returnsTainted.has(c[1]));
+      const viaCall = calls.some(c => returnsTainted.has(c));
       if (!viaLocal && !viaField && !viaCall) continue;
 
       if (isField) taintedFields.add(lhs);

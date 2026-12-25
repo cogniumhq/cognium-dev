@@ -1,6 +1,7 @@
 import type { MetricValue } from '../../../types/index.js';
 import type { MetricPass, MetricContext } from '../metric-pass.js';
 import { countExtraDecisions } from '../extra-decisions.js';
+import { CfgRangeIndex } from '../../../graph/line-range-index.js';
 
 /**
  * Complexity Metrics Pass
@@ -18,8 +19,9 @@ export class ComplexityMetricsPass implements MetricPass {
     const { ir } = ctx;
     const results: MetricValue[] = [];
 
-    // Build a set of CFG block IDs for fast lookup
-    const allBlockIds = new Set(ir.cfg.blocks.map(b => b.id));
+    // One sort per file instead of a scan over every block and edge per
+    // method, which was O(methods × CFG size) (cognium-dev#1719).
+    const cfg = new CfgRangeIndex(ir.cfg.blocks, ir.cfg.edges);
 
     let wmcTotal = 0;
 
@@ -27,23 +29,9 @@ export class ComplexityMetricsPass implements MetricPass {
       for (const method of type.methods) {
         const { start_line, end_line } = method;
 
-        // Filter blocks that belong to this method's line range
-        const methodBlockIds = new Set<number>();
-        for (const block of ir.cfg.blocks) {
-          if (block.start_line >= start_line && block.end_line <= end_line && allBlockIds.has(block.id)) {
-            methodBlockIds.add(block.id);
-          }
-        }
-
-        // Count in-range edges (both endpoints must be in-range blocks)
-        let edgeCount = 0;
-        for (const edge of ir.cfg.edges) {
-          if (methodBlockIds.has(edge.from) && methodBlockIds.has(edge.to)) {
-            edgeCount++;
-          }
-        }
-
-        const nodeCount = methodBlockIds.size;
+        // Blocks inside this method's line range, and the edges whose two
+        // endpoints are both among them.
+        const { nodes: nodeCount, edges: edgeCount } = cfg.countInRange(start_line, end_line);
         // v(G) = E - N + 2, min 1. Short-circuit operators and ternary /
         // conditional expressions are extra decision points the CFG does
         // not emit as blocks.

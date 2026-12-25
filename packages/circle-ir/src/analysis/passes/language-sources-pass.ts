@@ -5504,6 +5504,12 @@ export function buildJavaTaintedVars(
     }
   };
 
+  const parsedStatements: Array<{
+    statement: string;
+    declMatch: RegExpExecArray | null;
+    assignMatch: RegExpExecArray | null;
+  } | undefined> = new Array(lines.length);
+
   let changed = true;
   let guard = 0;
   while (changed && guard < lines.length + 2) {
@@ -5594,20 +5600,30 @@ export function buildJavaTaintedVars(
         continue;
       }
 
-      let statement = line;
-      let declMatch = declRe.exec(statement);
-      let assignMatch = !declMatch ? assignRe.exec(statement) : null;
-      if (!declMatch && !assignMatch) {
-        // cognium-dev#753: `label = String.format("%s.tar",\n  picked);` — a
-        // statement whose call argument list wraps over several lines reads like
-        // the same statement on one line.
-        const joined = joinWrappedJavaStatement(lines, i);
-        if (joined !== null) {
-          statement = joined;
-          declMatch = declRe.exec(statement);
-          assignMatch = !declMatch ? assignRe.exec(statement) : null;
+      // The statement and its assignment match depend only on the line text,
+      // so they are computed on the first round and reused on the later ones
+      // (cognium-dev#1719: the declaration regex on every line of every round
+      // dominated large files).
+      let parsedStmt = parsedStatements[i];
+      if (parsedStmt === undefined) {
+        let statement = line;
+        let declMatch = declRe.exec(statement);
+        let assignMatch = !declMatch ? assignRe.exec(statement) : null;
+        if (!declMatch && !assignMatch) {
+          // cognium-dev#753: `label = String.format("%s.tar",\n  picked);` — a
+          // statement whose call argument list wraps over several lines reads like
+          // the same statement on one line.
+          const joined = joinWrappedJavaStatement(lines, i);
+          if (joined !== null) {
+            statement = joined;
+            declMatch = declRe.exec(statement);
+            assignMatch = !declMatch ? assignRe.exec(statement) : null;
+          }
         }
+        parsedStmt = { statement, declMatch, assignMatch };
+        parsedStatements[i] = parsedStmt;
       }
+      const { statement, declMatch, assignMatch } = parsedStmt;
 
       const thisFieldMatch = thisFieldAssignRe.exec(statement.trim());
       if (thisFieldMatch) {

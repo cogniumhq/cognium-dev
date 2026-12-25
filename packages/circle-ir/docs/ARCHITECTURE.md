@@ -1769,6 +1769,39 @@ FPs primarily from: correlated predicates, custom sanitizers, strong updates.
 - IRIS + GPT-4: 45.8% (55/120)
 - CodeQL: 22.5% (27/120)
 
+### C# `analyze()` throughput (cognium-dev#1719)
+
+CPU time of `analyze(src, file, 'csharp')` per file, from `process.cpuUsage()`
+around each call, one Node 22 process, files in path order. Reproduce with
+`bench/csharp-throughput.mjs` (see `bench/README.md`). Measured 2026-12-25 on a
+2-CPU host shared with other jobs. Re-runs of the same files moved the totals
+by up to about 30%, so the before and after columns come from one interleaved
+run: each file went through both builds back to back. Compare a new number with
+these only when it comes from the same corpus and method.
+
+| Corpus | Files | LOC | CPU s before | CPU s after | LOC per CPU s after |
+|---|---:|---:|---:|---:|---:|
+| dotnet/runtime `System.Text.Json/src` + `System.Linq/src` | 400 | 86,831 | 8.3 | 7.1 | **12,200** (mean 18 ms, median 8, p95 68 per file) |
+| Heavy files: roslyn compiler sources over 100 KB, early azure-sdk-for-net packages (`api/*.net10.0.cs` listings over 100 KB, other files over 150 KB) | 72 | 376,258 | 83.7 | 52.0 | 7,200 |
+| Azure `ApiManagement` API listing (`net10.0.cs`, one file) | 1 | 11,220 | 9.0 | 2.8 | 4,000 |
+| roslyn `NullableReferenceTypesTests.cs` (one file) | 1 | 162,407 | 37.7 | 22.0 | 7,400 |
+
+"Before" is `main` at aa714fab. The outputs are identical: `analyze()` gave the
+same JSON before and after on 537 C# files (the 400 runtime files, the 72
+heavy files, the 5 largest roslyn C# test files and a random sample of 60
+ordinary roslyn and azure files), 304 OWASP BenchmarkJava test cases and 54
+TypeScript files.
+
+What was slow: generated listings and model factories have thousands of
+members with tiny bodies, and god-class, the complexity and cohesion metrics
+and the variable-shadowing scope graph scanned every CFG block or DFG def once
+per method (O(methods × file)). On long files, the C# method-scoped alias
+expansion and the Java/C# derived-variable expansion re-ran their line regexes
+and a scan of every method on each fixpoint round, and the C# sanitizer credit
+scanned every method once per statement. Each of these now indexes by line
+(`src/graph/line-range-index.ts`) or parses a line once.
+`tests/analysis/issue-1719-csharp-throughput.test.ts` guards the listing shape.
+
 ---
 
 ## Future Directions

@@ -1016,6 +1016,13 @@ function getNodeTypesForLanguage(language: SupportedLanguage): Set<string> {
         // buildCSharpCFG method-like containers
         'destructor_declaration', 'operator_declaration',
         'local_function_statement', 'accessor_declaration',
+        // Read at tree-root scope by extractCSharpTypes (record/struct),
+        // extractCSharpCalls and buildCSharpReceiverTypeMap (invocation,
+        // assignment, cast, parameter, variable_declaration). Each one missing
+        // here cost an extra full-tree walk per C# file (cognium-dev#1719).
+        'record_declaration', 'struct_declaration', 'parameter',
+        'variable_declaration', 'invocation_expression',
+        'assignment_expression', 'cast_expression',
       ]);
     default:
       // Java default. `method_declaration` / `constructor_declaration` /
