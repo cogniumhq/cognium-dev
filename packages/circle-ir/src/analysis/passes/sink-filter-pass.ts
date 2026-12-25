@@ -19,7 +19,7 @@
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
-import { balancedEnd, expressionAt } from './_source-text.js';
+import { balancedEnd, expressionAt, skipLiteral } from './_source-text.js';
 import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonNameValues } from '../python-name-values.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
@@ -3312,30 +3312,49 @@ export interface SinkFilterResult {
 }
 
 /**
- * cognium-dev #284 — does a redirect argument begin with a same-origin literal
- * whose concatenation point is inside the query string?
+ * cognium-dev #284 — does a redirect argument begin with a literal that keeps
+ * the browser on this site, whatever follows it?
  *
- * Matches  `redirect('/landing?from=' + x)`  and  `redirect(`/a?b=${x}`)`.
+ * Matches  `redirect('/landing?from=' + x)`, `` push(`/g/${x}/r`) `` and
+ * `` push({ path: `/g/${x}` }) ``: the browser reads one slash and a letter as
+ * a path, and `..` in what follows stays inside the site.
  * Rejects  `'//' + x` (protocol-relative), `'/' + x` (x may start with `/`),
  * and any absolute prefix (`'https://…' + x`).
  */
-function hasSameOriginLiteralPrefix(lineText: string): boolean {
-  // First quoted literal that opens the redirect argument list.
-  const m = lineText.match(/\(\s*(['"`])([^'"`]*)\1\s*(?:\+|,|\))/);
-  const prefix = m?.[2];
-  if (prefix === undefined) {
-    // Template literal with an interpolation: `` `/a?b=${x}` ``.
-    const t = lineText.match(/\(\s*`([^`$]*)\$\{/);
-    if (!t) return false;
-    return isSameOriginQueryPrefix(t[1]);
-  }
-  return isSameOriginQueryPrefix(prefix);
+function hasSameOriginLiteralPrefix(text: string, method: string | undefined): boolean {
+  if (!method) return false;
+  // Every redirect on the first row, and only what opens its own argument list.
+  const row = text.split('\n', 1)[0].length;
+  const calls = [...text.matchAll(new RegExp(`(?<![\\w$])${method.replace(/[^\w]/g, '\\$&')}\\s*\\(\\s*(?:\\{\\s*path\\s*:\\s*)?`, 'g'))]
+    .filter(call => call.index <= row);
+  return calls.length > 0 && calls.every(call => {
+    const from = call.index + call[0].length;
+    const target = expressionAt(text, from);
+    // A quoted literal, or a template with an interpolation: `` `/a?b=${x}` ``.
+    const prefix = /^(?:(['"`])([^'"`$]*)\1|`([^`$]*)\$\{)/.exec(target);
+    if (!prefix || !isSameOriginPrefix(prefix[2] ?? prefix[3])) return false;
+    // `'/g/' + x` begins with the literal; `` `/g/${x}`.slice(2) `` and `'/g/' + x ? y : ''` do not.
+    if (!/^\s*[,)}]/.test(text.slice(from + target.length))) return false;
+    const rest = target.slice(skipLiteral(target, 0)).trim();
+    return rest === '' || (rest.startsWith('+') && !/\?(?!\.)|\|\||&&|(?<![\w.])(?:if|or|and)(?!\w)/.test(outsideOfBrackets(rest)));
+  });
 }
 
-function isSameOriginQueryPrefix(prefix: string): boolean {
-  if (!prefix.startsWith('/')) return false;   // absolute or relative-no-slash
-  if (prefix.startsWith('//')) return false;   // protocol-relative
-  return prefix.includes('?');                 // taint lands in the query
+/** `code` with its literals and the insides of its brackets left out. */
+function outsideOfBrackets(code: string): string {
+  let out = '';
+  for (let i = 0; i < code.length;) {
+    const ch = code[i];
+    const end = ch === '"' || ch === "'" || ch === '`' ? skipLiteral(code, i) : ch === '(' || ch === '[' || ch === '{' ? balancedEnd(code, i) : 0;
+    out += end ? ' ' : ch;
+    i = end || i + 1;
+  }
+  return out;
+}
+
+function isSameOriginPrefix(prefix: string): boolean {
+  if (!prefix.startsWith('/') || prefix.startsWith('//')) return false;
+  return /^\/[\w~-]/.test(prefix) || prefix.includes('?'); // or the taint lands in the query
 }
 
 /**
@@ -4089,7 +4108,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // `crlf` is intentionally NOT dropped: a raw newline in a query value
         // still splits the response header, which is the ticket's expected
         // verdict for this shape ("crlf only").
-        if (sink.type === 'open_redirect' && hasSameOriginLiteralPrefix(sinkLineText)) {
+        if (sink.type === 'open_redirect' && hasSameOriginLiteralPrefix(sourceLines.slice(sink.line - 1, sink.line + 5).join('\n'), sink.method)) {
           return false;
         }
         // 8d. Express/Koa `res.cookie(name, value, [opts])` is CRLF-safe by
