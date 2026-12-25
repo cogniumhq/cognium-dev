@@ -14,6 +14,7 @@ export const GENERATED_PASS_REGISTRY: readonly PassRegistryEntry[] = [
   {"number":"9","rule_id":"xpath-injection","category":"security","cwe":["CWE-643"],"level":"error","status":"shipped","description":"User input in XPath expression"},
   {"number":"10","rule_id":"nosql-injection","category":"security","cwe":["CWE-943"],"level":"error","status":"shipped","description":"User input in NoSQL query"},
   {"number":"11","rule_id":"code-injection","category":"security","cwe":["CWE-94"],"level":"error","status":"shipped","description":"User input in eval/exec/ScriptEngine"},
+  {"number":"11a","rule_id":"template-injection","category":"security","cwe":["CWE-1336"],"level":"error","status":"shipped","description":"User input used as the source of a server-side template (Go template.Parse, Jinja2, Mako, Django, Handlebars, EJS, Pug, Nunjucks, doT, Velocity, FreeMarker)"},
   {"number":"12","rule_id":"open-redirect","category":"security","cwe":["CWE-601"],"level":"error","status":"shipped","description":"User input controls HTTP redirect target"},
   {"number":"13","rule_id":"log-injection","category":"security","cwe":["CWE-117"],"level":"error","status":"shipped","description":"User input written to log without sanitization"},
   {"number":"14","rule_id":"trust-boundary","category":"security","cwe":["CWE-501"],"level":"error","status":"shipped","description":"Tainted data crosses trust boundary (e.g"},
