@@ -12,6 +12,8 @@
  *     - `response.getWriter().write(e.toString())`
  *     - `response.getWriter().println(e.getMessage())`
  *     - `new ResponseEntity<>(e.getStackTrace(), …)`
+ *     - `ExceptionUtils.getStackTrace(e)` / `Throwables.getStackTraceAsString(e)`
+ *       in what a web handler returns or puts in the model
  *
  *   Python:
  *     - `return traceback.format_exc()` from a handler-like function
@@ -222,6 +224,66 @@ function detectPythonTracebackReturn(ctx: PassContext): Array<{ line: number; ap
   return out;
 }
 
+/** Library calls that turn an exception into its full stack trace as text. */
+const JAVA_TRACE_TEXT_RE =
+  /\b(?:ExceptionUtils\s*\.\s*(?:getStackTrace|getFullStackTrace)|Throwables\s*\.\s*getStackTraceAsString)\s*\(/;
+const JAVA_HANDLER_ANNOTATION_RE = /^@?(?:\w+Mapping|GET|POST|PUT|DELETE|PATCH|ExceptionHandler|ResponseBody)\b/;
+const JAVA_TO_CLIENT_RE = /\breturn\b|\.\s*(?:addAttribute|addObject|addFlashAttribute)\s*\(/;
+
+/** The variable a Java statement assigns to: `String t = …` gives `t`. */
+function assignedName(statement: string): string | undefined {
+  const eq = statement.indexOf('=');
+  if (eq < 0 || statement[eq + 1] === '=' || '!<>'.includes(statement[eq - 1] ?? '')) return undefined;
+  return statement.slice(0, eq).split(/\W+/).filter(Boolean).pop();
+}
+
+/**
+ * Detect Java: a web handler (`@GetMapping`, `@POST`, `@ExceptionHandler`, …)
+ * whose answer holds the stack trace as text, directly or through a local
+ * variable. A trace that only goes to a logger is not reported.
+ */
+function detectJavaTraceInResponse(ctx: PassContext): Array<{ line: number; api: string }> {
+  const out: Array<{ line: number; api: string }> = [];
+  if (!JAVA_TRACE_TEXT_RE.test(ctx.code)) return out;
+  const lines = ctx.code.split('\n');
+  for (const method of ctx.graph.ir.types.flatMap((t) => t.methods)) {
+    if (!method.annotations.some((a) => JAVA_HANDLER_ANNOTATION_RE.test(a))) continue;
+    // Statement by statement, each with the line it starts on.
+    let text = '';
+    let start = method.start_line;
+    const traced = new Map<string, number>();
+    for (let n = method.start_line; n <= method.end_line; n++) {
+      const line = (lines[n - 1] ?? '').split('//', 1)[0]!;
+      if (text.trim() === '') { text = ''; start = n; }
+      text += `${line}\n`;
+      if (!/[;{}]\s*$/.test(line)) continue;
+      if (JAVA_TRACE_TEXT_RE.test(text)) {
+        if (JAVA_TO_CLIENT_RE.test(text)) {
+          out.push({ line: start, api: 'stack trace text in the response' });
+        } else {
+          const assigned = assignedName(text);
+          if (assigned) traced.set(assigned, start);
+        }
+      } else if (JAVA_TO_CLIENT_RE.test(text)) {
+        const words = new Set(text.replace(/"(?:\\.|[^"\\])*"/g, '""').match(/\w+/g) ?? []);
+        for (const [name, from] of traced) {
+          if (!words.has(name)) continue;
+          out.push({ line: from, api: 'stack trace text in the response' });
+          traced.delete(name);
+        }
+      } else if (traced.size > 0) {
+        // `result = failed().output(trace).build()`: the trace goes on in `result`.
+        const target = assignedName(text);
+        const value = new Set(text.slice(text.indexOf('=') + 1).match(/\w+/g) ?? []);
+        const from = [...traced].find(([name]) => value.has(name))?.[1];
+        if (target && from !== undefined) traced.set(target, from);
+      }
+      text = '';
+    }
+  }
+  return out;
+}
+
 export class InfoDisclosureStacktracePass implements AnalysisPass<InfoDisclosureStacktraceResult> {
   readonly name = 'info-disclosure-stacktrace';
   readonly category = 'security' as const;
@@ -236,6 +298,13 @@ export class InfoDisclosureStacktracePass implements AnalysisPass<InfoDisclosure
 
     if (language === 'python') {
       for (const f of detectPythonTracebackReturn(ctx)) {
+        findings.push({ line: f.line, api: f.api, language });
+        ctx.addFinding(this.makeFinding(file, f.line, f.api));
+      }
+    }
+
+    if (language === 'java') {
+      for (const f of detectJavaTraceInResponse(ctx)) {
         findings.push({ line: f.line, api: f.api, language });
         ctx.addFinding(this.makeFinding(file, f.line, f.api));
       }

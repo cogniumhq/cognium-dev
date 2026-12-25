@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`jwt-missing-expiry` (CWE-613), a signed token that never expires.** JS/TS `jsonwebtoken` `sign` with neither an `expiresIn` option nor an `exp` claim, and Java jjwt `Jwts.builder()…compact()` without `setExpiration` / `expiration`. Silent when the options or the claims cannot be read in the file, when the file checks `maxAge`, and in test code.
+- **`plaintext-password-encoder` (CWE-256), Spring Security set up with `NoOpPasswordEncoder`.** Passwords are then stored and compared as typed. Silent for a named entry of a delegating encoder's map and in test code.
+- **`info-disclosure-stacktrace` (CWE-209): Java web handlers that answer with the stack trace as text.** `ExceptionUtils.getStackTrace(e)` or `Throwables.getStackTraceAsString(e)` in what the handler returns or adds to the model, directly or through local variables.
+
 ### Fixed
 
 - **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710). Python `response.set_cookie(...)` with `secure` and `httponly` left out (Flask and Django default both to `False`) is covered by fixtures: it emits both findings, and the same call with both flags `True` emits neither (#1710 S3).
