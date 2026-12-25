@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsCallbackMayStore, jsOperandVerdict, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
+import { jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -238,6 +238,13 @@ export function propagateTaint(
   // result of a sanitizer call.  The source variable itself (tv.line ===
   // tv.sourceLine) is always tainted; next-line additions need an extra check.
   const filteredInitialTaint = rawInitialTaint.filter(tv => {
+    // #1784: `const v = +req.query.limit`, `v = req.query.n | 0`: the value
+    // is only a number or a boolean made of what it reads.
+    if (jsLike) {
+      const def = defById.get(tv.defId);
+      const value = def ? jsAssignedValueText(def, lineText) : undefined;
+      if (value !== undefined && jsValueIsConverted(value)) return false;
+    }
     if (tv.line === tv.sourceLine) return true;
     if (graph.taintBarrierDefIds.has(tv.defId)) return false;
     const sanCheck = checkSanitized(tv.sourceLine, tv.line, tv.sourceType, sanitizersByLine);

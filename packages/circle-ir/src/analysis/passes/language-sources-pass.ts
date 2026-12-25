@@ -34,6 +34,7 @@ import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js'
 import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
+import { jsValueIsConverted } from '../js-operand-text.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
@@ -3117,6 +3118,9 @@ function findJavaScriptAssignmentSources(
       // value goes in but never comes out.
       const wholeCall = /^\s*([A-Za-z_$][\w$]*)\s*\(.*\)\s*;?\s*$/.exec(rhs);
       if (wholeCall && jsHelperReturnsNoParam(sourceCode, wholeCall[1]!)) continue;
+      // #1784: `v = +req.query.limit`, `v = req.query.n | 0`: only a number or
+      // a boolean made of the request value.
+      if (jsValueIsConverted(rhs)) continue;
 
       for (const { pattern, type } of patterns) {
         if (pattern.test(rhs)) {

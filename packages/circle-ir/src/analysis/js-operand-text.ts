@@ -544,6 +544,11 @@ export function jsOperandVerdict(text: string, name: string, scope: JsOperandSco
       continue;
     }
     seen = true;
+    // #1784: `+name`, `name | 0`, `name > 10`: only a number or a boolean.
+    if (convertedAt(masked, from, end)) {
+      from = masked.indexOf(name, end);
+      continue;
+    }
     const v = chainVerdict(text, masked, name, end, scope);
     if (!v || v.kind === 'raw') return RAW;
     if (v.kind === 'mapped') callees.push(...v.callees);
@@ -551,6 +556,148 @@ export function jsOperandVerdict(text: string, name: string, scope: JsOperandSco
   }
   if (!seen) return RAW;
   return callees.length > 0 ? { kind: 'mapped', callees } : NONE;
+}
+
+/**
+ * The end of the member chain that starts at `from` in masked text
+ * (`.a`, `?.b`, `(…)`, `?.(…)`, `[…]`), or -1 when a bracket does not close.
+ */
+function chainEnd(masked: string, from: number): number {
+  let i = from;
+  for (;;) {
+    let j = skipSpace(masked, i);
+    if (masked[j] === '?' && masked[j + 1] === '.') j += 2;
+    else if (masked[j] === '.' && masked[j + 1] !== '.') j += 1;
+    else if (masked[j] !== '(' && masked[j] !== '[') return i;
+    j = skipSpace(masked, j);
+    if (masked[j] === '(' || masked[j] === '[') {
+      const close = closingBracket(masked, j);
+      if (close < 0) return -1;
+      i = close + 1;
+      continue;
+    }
+    const member = readIdentifier(masked, j);
+    if (!member) return i;
+    i = j + member.length;
+  }
+}
+
+/** Binary operators whose result is a number or a boolean, longest first. */
+const CONVERTING_BINARY = ['>>>', '===', '!==', '>>', '<<', '<=', '>=', '==', '!=', '<', '>', '|', '&', '^'];
+
+/** The converting binary operator that starts at `i` in masked text, if any. */
+function convertingOperatorAt(masked: string, i: number): string | undefined {
+  for (const op of CONVERTING_BINARY) {
+    if (!masked.startsWith(op, i)) continue;
+    const next = masked[i + op.length];
+    // `||`, `&&`, `|=`, `>>=`, `<<=`, `=>`: not this operator.
+    if (next === '=' && !op.endsWith('=')) return undefined;
+    if ((op === '|' || op === '&') && next === op) return undefined;
+    return op;
+  }
+  return undefined;
+}
+
+/** The converting binary operator that ends just before `end` in masked text, if any. */
+function convertingOperatorBefore(masked: string, end: number): string | undefined {
+  for (const op of CONVERTING_BINARY) {
+    const at = end - op.length;
+    if (at < 0 || !masked.startsWith(op, at)) continue;
+    const prev = masked[at - 1];
+    // `a = x` is an assignment, `a => x` an arrow, `a || x` a logical or.
+    if (op === '|' || op === '&' || op === '^' || op === '<' || op === '>') {
+      if (prev === op && (op === '|' || op === '&')) return undefined;
+    }
+    if (op === '>' && prev === '=') return undefined;
+    if (op === '>' && /<\s*[A-Za-z_$][\w$.]*(?:\s*\[\s*\])*\s*$/.test(masked.slice(0, at))) return undefined; // `<T>x`
+    return convertingOperatorAt(masked, at) === op ? op : undefined;
+  }
+  return undefined;
+}
+
+/** Characters after which a `+`, `-` or `!` is a prefix operator. */
+const BEFORE_PREFIX = '([{,;=?:+-*/%&|^!~<>';
+
+/** Tokens after which a whole operand starts: `(`, `,`, `=`, `?`, `:`, `&&`, `||`, `??`, … */
+function startsOperand(masked: string, k: number): boolean {
+  if (k < 0) return true;
+  const c = masked[k]!;
+  if ('([{,;?:'.includes(c)) return true;
+  if (c === '=') return masked[k - 1] !== '=' && masked[k - 1] !== '!' && masked[k - 1] !== '<' && masked[k - 1] !== '>';
+  if (c === '>' && masked[k - 1] === '=') return true; // `=>`
+  if ((c === '&' || c === '|' || c === '?') && masked[k - 1] === c) return true;
+  return /\breturn$/.test(masked.slice(Math.max(0, k - 6), k + 1));
+}
+
+/** Tokens before which a whole operand ends: `)`, `,`, `;`, `?`, `:`, `&&`, `||`, `??`, the end. */
+function endsOperand(masked: string, i: number): boolean {
+  if (i >= masked.length) return true;
+  const c = masked[i]!;
+  if (')]},;:'.includes(c)) return true;
+  if (c === '?') return masked[i + 1] !== '.';
+  return (c === '&' || c === '|') && masked[i + 1] === c;
+}
+
+function prevNonSpace(masked: string, i: number): number {
+  let k = i - 1;
+  while (k >= 0 && /\s/.test(masked[k]!)) k--;
+  return k;
+}
+
+/**
+ * #1784: true when the operand at `from`..`end` in masked text, with its
+ * member chain, is converted whole to a number or a boolean: the operand of a
+ * prefix `+`, `-`, `~` or `!` (`+name`, `'a' + +name`), or a whole side of
+ * `|`, `&`, `^`, a shift or a comparison (`name | 0`, `name > 10`). Not
+ * `a + name` (concatenation), `name || 0`, or `'a' + name | 0`, whose
+ * conversion covers more than the operand.
+ */
+function convertedAt(masked: string, from: number, end: number): boolean {
+  const operandEnd = chainEnd(masked, end);
+  if (operandEnd < 0) return false;
+  const k = prevNonSpace(masked, from);
+  const c = masked[k];
+  if (c === '~' || (c === '!' && masked[k + 1] !== '=')) return true;
+  if ((c === '+' || c === '-') && masked[k - 1] !== c) {
+    const before = prevNonSpace(masked, k);
+    if (before < 0 || BEFORE_PREFIX.includes(masked[before]!) || /\b(?:return|typeof|void|case)$/.test(masked.slice(0, before + 1))) {
+      return true;
+    }
+  }
+  const after = skipSpace(masked, operandEnd);
+  if (convertingOperatorAt(masked, after) && startsOperand(masked, k)) return true;
+  return endsOperand(masked, after) && convertingOperatorBefore(masked, k + 1) !== undefined;
+}
+
+/**
+ * #1784: true when the JS/TS value `text` holds only numbers and booleans
+ * made of its operands: every name it reads (not a property after a `.`) is
+ * converted whole (`+req.query.limit`, `req.query.n | 0`). False for any
+ * text that cannot be read.
+ */
+export function jsValueIsConverted(text: string): boolean {
+  if (text.length > MAX_EXPRESSION) return false;
+  const masked = maskJsLiterals(text.trimEnd().replace(/;$/, ''));
+  if (masked === undefined || masked.includes(';')) return false;
+  let names = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === '/' ) return false; // a regex literal or a division: not judged
+    if (ch !== undefined && ch >= '0' && ch <= '9' && !isIdentChar(masked[i - 1])) {
+      while (isIdentChar(masked[i + 1]) || masked[i + 1] === '.') i++;
+      continue;
+    }
+    if (!isIdentStart(ch) || isIdentChar(masked[i - 1])) continue;
+    const word = readIdentifier(masked, i)!;
+    const k = prevNonSpace(masked, i);
+    if (masked[k] === '.' && masked[k - 1] !== '.') { i += word.length - 1; continue; }
+    if (CONSTANT_WORDS.has(word)) { i += word.length - 1; continue; }
+    const end = i + word.length;
+    if (!convertedAt(masked, i, end)) return false;
+    names++;
+    i = chainEnd(masked, end) - 1;
+  }
+  return names > 0;
 }
 
 /** Calls that store their argument in the object they are called on. */
