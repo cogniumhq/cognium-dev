@@ -17,7 +17,8 @@ import type { SyntaxNode } from '../core/parser.js';
 
 /**
  * Marks in a path text. They are private-use characters, so no source text
- * holds them. `UNKNOWN` stands for a part that could not be resolved. The
+ * holds them. `UNKNOWN` stands for a part that could not be resolved, and
+ * `ANY_BELOW` as the last segment for any file at any depth. The
  * directory of a module stands between `DIR_OPEN` and `DIR_CLOSE`, its slashes
  * replaced, so that it is one path segment and says which module is meant.
  */
@@ -25,6 +26,7 @@ const UNKNOWN = '\uE000';
 const DIR_OPEN = '\uE001';
 const DIR_CLOSE = '\uE002';
 const DIR_SLASH = '\uE003';
+const ANY_BELOW = '\uE004';
 const MODULE_DIR_RE = new RegExp(`${DIR_OPEN}[^${DIR_OPEN}${DIR_CLOSE}]*${DIR_CLOSE}`, 'g');
 
 /** `os.path` functions that return their argument, spelled another way. */
@@ -88,12 +90,27 @@ const WRITES_UNKNOWN: ReadonlySet<string> = new Set([
   'download_fileobj',
 ]);
 
+/** Of those, the ones that unpack an archive, whose member names nobody knows. */
+const UNPACKS: ReadonlySet<string> = new Set(['extract', 'extractall', 'unpack_archive']);
+const ARCHIVE_MODULE_RE = /\b(?:zipfile|tarfile|py7zr|rarfile)\b/;
+const DATA_FRAME_MODULE_RE = /\b(?:geo)?pandas\b/;
+
+/** What a call by this qualified name returns. */
+const RETURNS_TREE_RE = /(?:^|\.)(?:c?ElementTree|etree)\.(?:ElementTree|parse)$/;
+const RETURNS_ARCHIVE_RE = /^(?:zipfile\.(?:Py)?ZipFile|tarfile\.(?:open|TarFile)(?:\.\w+)?|py7zr\.SevenZipFile|rarfile\.RarFile)$/;
+const RETURNS_HANDLE_RE = /^(?:open|(?:io|codecs|gzip|bz2|lzma)\.open|io\.(?:BytesIO|StringIO)|tempfile\.\w+)$/;
+
+/** A string that is the path of an XML document and not text about one. */
+const XML_PATH_RE = /^[^\s<>]+\.(?:xml|xsd|xslt?|svg|rss|kml|gpx|plist|wsdl)$/i;
+
 /** A file whose text has none of these words writes no file that `PythonFixedPaths` recognises. */
 export const WRITER_WORDS: readonly string[] = [
   'open',
   'save',
+  'write',
   'write_text',
   'write_bytes',
+  'to_xml',
   ...[...WRITES_SECOND_ARG].map(name => name.slice(name.lastIndexOf('.') + 1)),
   ...WRITES_UNKNOWN,
 ];
@@ -170,6 +187,12 @@ function joinPaths(left: string, right: string): string {
   return left.endsWith('/') ? left + right : `${left}/${right}`;
 }
 
+/** `unpack_archive` for a call of `unpack` after `from shutil import unpack_archive as unpack`. */
+function calledName(fn: SyntaxNode, qualified: string | null): string {
+  if (qualified?.startsWith('shutil.')) return qualified.slice('shutil.'.length);
+  return fn.type === 'attribute' ? fn.childForFieldName('attribute')?.text ?? '' : fn.text;
+}
+
 /** The directory of `path`; of the current directory or a module's, the one above. */
 function parentOf(path: string): string {
   const cut = path.lastIndexOf('/');
@@ -223,6 +246,55 @@ function mayBeSame(a: Location, b: Location): boolean {
   return sameEnd(known(a), known(b));
 }
 
+/** What is known of a folder whose path has an unknown part, on the side of it that can be compared. */
+interface PartlyKnownFolder {
+  /** `data/` and `job-` of `f'data/job-{id}'`; undefined when the path starts unknown. */
+  start?: { folder: string; name: string };
+  /** `-out` and `['xml']` of `f'{root}-out/xml'`. */
+  end: { name: string; segments: string[] };
+}
+
+function partlyKnown(folder: string): PartlyKnownFolder {
+  const known = folder.slice(0, folder.indexOf(UNKNOWN));
+  const cut = known.lastIndexOf('/') + 1;
+  const [name, ...rest] = folder.slice(folder.lastIndexOf(UNKNOWN) + 1).split('/');
+  const up = rest.lastIndexOf('..');
+  return {
+    ...(known === '' ? {} : { start: { folder: known.slice(0, cut), name: known.slice(cut) } }),
+    end: { name: up < 0 ? name : '', segments: rest.slice(up + 1).filter(s => s !== '' && s !== '.') },
+  };
+}
+
+/** A folder that holds a module, or one above it: the program may well run there. */
+const CODE_FOLDER_RE = /^\uE001[^\uE002]*\uE002(?:\/\.\.)*\/*$/;
+
+/**
+ * May an archive unpacked into `folder` hold the file at `target`? Its members
+ * can lie at any depth, so every folder above the target counts.
+ */
+function mayUnpackTo(folder: string, target: Location): boolean {
+  // The folders above the target, the nearest last.
+  const above = target.segments.slice(0, -1).map((_s, i) => target.segments.slice(0, i + 1));
+  if (folder.includes(UNKNOWN)) {
+    const { start, end } = partlyKnown(folder);
+    if (!start) {
+      return above.some(segments => sameEnd(end.segments, segments) &&
+        (segments[segments.length - 1 - end.segments.length] ?? end.name).endsWith(end.name));
+    }
+    const from = locate(start.folder);
+    return above.some(segments => mayBeSame(from, { ...target, segments: segments.slice(0, -1) }) &&
+      segments[segments.length - 1].startsWith(start.name));
+  }
+  const from = locate(folder);
+  // A program that names a file by its absolute path does not look for it where it runs.
+  if (from.from === 'cwd' && target.from === '/' && from.segments.every(s => s === '..')) return false;
+  if (above.some(segments => mayBeSame(from, { ...target, segments }))) return true;
+  if (from.from !== target.from && target.from === 'cwd' && CODE_FOLDER_RE.test(folder)) return true;
+  // The working directory, the file system root or the like holds all that is not further up.
+  const ups = target.segments.filter(s => s === '..').length;
+  return from.segments.every(s => s === '..') && (from.from !== target.from || ups <= from.segments.length);
+}
+
 /**
  * May a write to `written` (from `writtenPaths`) reach the file at `path`?
  *
@@ -232,6 +304,7 @@ function mayBeSame(a: Location, b: Location): boolean {
  */
 function mayReach(written: string, path: string): boolean {
   const target = locate(path);
+  if (written.endsWith(ANY_BELOW)) return mayUnpackTo(written.slice(0, -1), target);
   if (!written.includes(UNKNOWN)) return mayBeSame(locate(written), target);
   const file = target.segments[target.segments.length - 1] ?? '';
   const cut = written.lastIndexOf('/');
@@ -248,6 +321,12 @@ function mayReach(written: string, path: string): boolean {
 
 /** Is enough of the path known for `mayReach` to compare: the file name, or the folder it is in? */
 function saysWhere(written: string): boolean {
+  if (written.endsWith(ANY_BELOW)) {
+    if (!written.includes(UNKNOWN)) return true;
+    const { start, end } = partlyKnown(written.slice(0, -1));
+    if (!start) return end.name !== '' || end.segments.length > 0;
+    return start.name !== '' || start.folder.startsWith(DIR_OPEN) || locate(start.folder).segments.some(s => s !== '..');
+  }
   const cut = written.lastIndexOf('/');
   const name = written.slice(cut + 1);
   if (name === '') return false;
@@ -267,6 +346,10 @@ export class PythonFixedPaths {
   private readonly scopes = new Map<number, Scope>();
   private readonly redeclared = new Set<string>();
   private readonly calls: SyntaxNode[] = [];
+  /** Does the module import something that reads archives? */
+  private readsArchives = false;
+  /** Or something that has data frames? */
+  private hasDataFrames = false;
   /** Did the path resolved last use a constant of another module? */
   private usedImport = false;
 
@@ -280,6 +363,10 @@ export class PythonFixedPaths {
     const stack: SyntaxNode[] = [root];
     for (let node = stack.pop(); node; node = stack.pop()) {
       if (node.type === 'call') this.calls.push(node);
+      if (node.type === 'import_statement' || node.type === 'import_from_statement') {
+        this.readsArchives ||= ARCHIVE_MODULE_RE.test(node.text);
+        this.hasDataFrames ||= DATA_FRAME_MODULE_RE.test(node.text);
+      }
       // `global x` / `nonlocal x`: a function elsewhere may rebind the name.
       if (node.type === 'global_statement' || node.type === 'nonlocal_statement') {
         for (const name of identifiersIn(node)) this.redeclared.add(name);
@@ -612,7 +699,7 @@ export class PythonFixedPaths {
     const { positional, keywords } = args;
     const name = this.qualifiedName(fn);
     const object = fn.type === 'attribute' ? fn.childForFieldName('object') : null;
-    const method = fn.type === 'attribute' ? fn.childForFieldName('attribute')?.text ?? '' : fn.text;
+    const method = calledName(fn, name);
     const text = (node: SyntaxNode | null | undefined): string => (node ? this.pathText(node) : UNKNOWN);
 
     if (name && WRITES_SECOND_ARG.has(name)) {
@@ -621,6 +708,22 @@ export class PythonFixedPaths {
       const source = text(positional[0] ?? keywords.get('src')).split('/').pop() ?? '';
       return [target, joinPaths(target, source.includes(UNKNOWN) ? UNKNOWN : source)];
     }
+    if (UNPACKS.has(method)) {
+      // `extractall` is a method of the archive; `column.str.extractall(pattern)` is a text search.
+      if (method !== 'unpack_archive' && (!object || object.childForFieldName('attribute')?.text === 'str')) return [];
+      const folder = method === 'extractall' ? positional[0] : positional[1];
+      const given = folder ?? keywords.get('path') ?? keywords.get('extract_dir');
+      const member = method === 'extract' ? positional[0] ?? keywords.get('member') : undefined;
+      // `tag.extract()` and `tldextract.extract(url)` unpack nothing.
+      if (method === 'extract' && (!member || (!given && !this.readsArchives))) return [];
+      // Without a folder, the archive is unpacked into the working directory,
+      // where any relative path of the program starts.
+      const into = given && given.type !== 'none' ? text(given) : '';
+      const name = member ? text(member) : UNKNOWN;
+      return [joinPaths(into, name.includes(UNKNOWN) ? ANY_BELOW : name.replace(/^\/+/, ''))];
+    }
+    const xml = this.xmlTarget(call);
+    if (xml) return [text(xml)];
     if (method === 'write_text' || method === 'write_bytes') return [text(object)];
     if (method === 'save') return [text(positional[0] ?? keywords.get('dst'))];
     // `Path(tmp).replace(target)`; `str.replace` takes two arguments.
@@ -631,13 +734,61 @@ export class PythonFixedPaths {
     return object ? [text(object), text(positional.length > 1 ? first : null)] : [text(first)];
   }
 
+  /**
+   * The path in `tree.write(path)` and `frame.to_xml(path)`. `write` is also
+   * what a file object has, so its receiver must be an `ElementTree` or its
+   * argument the path of an XML file; `archive.write(path)` reads the file.
+   * `to_xml(parent)` is also a common name for a method that builds an element.
+   */
+  private xmlTarget(call: SyntaxNode): SyntaxNode | null {
+    const fn = call.childForFieldName('function');
+    const object = fn?.type === 'attribute' ? fn.childForFieldName('object') : null;
+    const method = object ? fn?.childForFieldName('attribute')?.text : undefined;
+    if (!object || (method !== 'write' && method !== 'to_xml')) return null;
+    const args = callArguments(call);
+    const target = args?.positional[0] ??
+      (method === 'write' ? args?.keywords.get('file_or_filename') ?? args?.keywords.get('file') : args?.keywords.get('path_or_buffer'));
+    if (!target) return null;
+    if (method === 'write') {
+      const receiver = this.kindOf(object);
+      if (receiver !== 'tree' && (receiver !== null || !XML_PATH_RE.test(this.pathText(target)))) return null;
+    } else if (!this.hasDataFrames && this.pathText(target) === UNKNOWN) {
+      return null;
+    }
+    return this.kindOf(target) === 'handle' ? null : target;
+  }
+
+  /** What `node` evaluates to, as far as writing goes, directly or through a name bound once. */
+  private kindOf(node: SyntaxNode, active: ReadonlySet<number> = new Set()): 'tree' | 'archive' | 'handle' | null {
+    if (active.has(node.id)) return null;
+    const seen = new Set(active).add(node.id);
+    if (node.type === 'parenthesized_expression') {
+      const inner = namedChildren(node);
+      return inner.length === 1 ? this.kindOf(inner[0], seen) : null;
+    }
+    if (node.type === 'identifier') {
+      const binding = this.resolve(node.text, node);
+      if (binding !== 'unbound' && binding?.value) return this.kindOf(binding.value, seen);
+    }
+    if (node.type !== 'call') return /^sys\.(?:stdout|stderr)\b/.test(this.qualifiedName(node) ?? '') ? 'handle' : null;
+    const fn = node.childForFieldName('function');
+    const name = fn ? this.qualifiedName(fn) : null;
+    if (name === null) {
+      const method = fn?.type === 'attribute' ? fn.childForFieldName('attribute')?.text : undefined;
+      return method === 'getroottree' ? 'tree' : method === 'open' ? 'handle' : null;
+    }
+    if (RETURNS_TREE_RE.test(name)) return 'tree';
+    if (RETURNS_ARCHIVE_RE.test(name)) return 'archive';
+    return RETURNS_HANDLE_RE.test(name) ? 'handle' : null;
+  }
+
   /** What `call` writes to: null when it writes no file, `'unknown'` when it may write any. */
   private writeTarget(call: SyntaxNode): SyntaxNode | 'unknown' | null {
     const fn = call.childForFieldName('function');
     if (!fn) return null;
     const args = callArguments(call);
     const name = this.qualifiedName(fn);
-    const method = fn.type === 'attribute' ? fn.childForFieldName('attribute')?.text ?? '' : fn.text;
+    const method = calledName(fn, name);
     const object = fn.type === 'attribute' ? fn.childForFieldName('object') : null;
 
     if (WRITES_UNKNOWN.has(method)) return 'unknown';
@@ -645,6 +796,7 @@ export class PythonFixedPaths {
     if (method === 'write_text' || method === 'write_bytes') return object ?? 'unknown';
     // `upload.save(path)`; a bare `record.save()` names no file.
     if (method === 'save') return args ? args.positional[0] ?? null : 'unknown';
+    if (method === 'write' || method === 'to_xml') return this.xmlTarget(call);
     if (method !== 'open') return null;
 
     if (!args) return 'unknown';
