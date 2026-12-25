@@ -978,6 +978,80 @@ export function isJsNumericConversion(san: TaintSanitizer): boolean {
 const JS_NUMERIC_CONVERSIONS: ReadonlySet<string> = new Set(['Number', 'parseInt', 'parseFloat', 'BigInt']);
 
 /**
+ * #1797: a numeric conversion on `valueText` coerces bare `name`, not only a
+ * member read such as `name.__input.value` (dat.gui `parseFloat(n.__input.value)`
+ * must not let receiver `n` bypass numeric credit on the source line).
+ */
+function jsNumericConversionCoercesBareIdentifier(
+  name: string,
+  valueText: string,
+  sans: readonly TaintSanitizer[],
+): boolean {
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
+  const numeric = sans.filter(isJsNumericConversion);
+  if (numeric.length === 0) return false;
+  const escaped = name.replace(/\$/g, '\\$');
+  for (const ref of callRefsOf(numeric)) {
+    const needles = ref.receiver
+      ? [`${ref.receiver}.${ref.methodName}`, ref.methodName]
+      : [ref.methodName];
+    for (const needle of needles) {
+      const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
+      for (let guard = 0; guard < 8; guard++) {
+        const m = re.exec(valueText);
+        if (!m) break;
+        const open = m.index + m[0].length - 1;
+        const arg = readBalancedArg(valueText, open);
+        if (arg === null) break;
+        const trimmed = blankStringLiterals(arg).trim();
+        if (trimmed === name) return true;
+        if (new RegExp(`^${escaped}\\.`).test(trimmed)) continue;
+        if (readsName(trimmed, name)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * True when some numeric conversion on `valueText` reads `name` only as a
+ * member root (`parseFloat(n.__input.value)`), not when conversions omit `name`
+ * entirely (`Number(req.params.id)` beside `const id = …`).
+ */
+function jsNumericConversionMentionsOnlyMemberOf(
+  name: string,
+  valueText: string,
+  sans: readonly TaintSanitizer[],
+): boolean {
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
+  const numeric = sans.filter(isJsNumericConversion);
+  if (numeric.length === 0) return false;
+  const escaped = name.replace(/\$/g, '\\$');
+  let memberMention = false;
+  for (const ref of callRefsOf(numeric)) {
+    const needles = ref.receiver
+      ? [`${ref.receiver}.${ref.methodName}`, ref.methodName]
+      : [ref.methodName];
+    for (const needle of needles) {
+      const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
+      for (let guard = 0; guard < 8; guard++) {
+        const m = re.exec(valueText);
+        if (!m) break;
+        const open = m.index + m[0].length - 1;
+        const arg = readBalancedArg(valueText, open);
+        if (arg === null) break;
+        const trimmed = blankStringLiterals(arg).trim();
+        if (trimmed === name || (readsName(trimmed, name) && !new RegExp(`^${escaped}\\.`).test(trimmed))) {
+          return false;
+        }
+        if (new RegExp(`^${escaped}\\.`).test(trimmed)) memberMention = true;
+      }
+    }
+  }
+  return memberMention;
+}
+
+/**
  * #1792: true when every sanitizer on `def`'s line is a JS/TS numeric
  * conversion and `variable` enters the value `def` is given outside those
  * calls: `s = a + Number(a)`, or `s = a` beside `n = Number(a)` on one line.
@@ -1076,7 +1150,30 @@ export function jsRawReachFinder(
         kept.push(pred);
       }
       if (def.line === sourceLine) {
-        result = sans.length === 0 || kept.some(p => p.kind === 'param');
+        const lineTextAtSource = lineText(sourceLine) ?? '';
+        const lineNumeric = (sanitizersByLine.get(sourceLine) ?? []).filter(isJsNumericConversion);
+        const memberOnlyNumericOnLine =
+          lineNumeric.length > 0
+          && /^[A-Za-z_$][\w$]*$/.test(def.variable)
+          && !jsNumericConversionCoercesBareIdentifier(def.variable, lineTextAtSource, lineNumeric)
+          && jsNumericConversionMentionsOnlyMemberOf(def.variable, lineTextAtSource, lineNumeric);
+        if (
+          value
+          && sans.length > 0
+          && sans.every(isJsNumericConversion)
+          && !jsNumericConversionCoercesBareIdentifier(def.variable, value.text, sans)
+          && jsNumericConversionMentionsOnlyMemberOf(def.variable, value.text, sans)
+        ) {
+          result = false;
+        } else if (memberOnlyNumericOnLine && sans.length === 0) {
+          // #1797: `var n=this` beside `parseFloat(n.__input.value)` on one
+          // minified line — per-def `sans` is empty but the line conversion
+          // must not unblock unrelated `n` uses via `sans.length===0` or params
+          // from sibling scopes on the same line.
+          result = false;
+        } else {
+          result = sans.length === 0 || kept.some(p => p.kind === 'param');
+        }
       } else {
         result = kept.some(p => raw(p.id, sourceLine, sinkType, budget, onPath));
       }

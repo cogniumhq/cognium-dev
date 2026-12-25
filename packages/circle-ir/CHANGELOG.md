@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS/TS: a numeric conversion on a member of `n` no longer leaves bare `n` raw beside it (#1797).** After #1792, `parseFloat(n.__input.value)` on the same line as `var n = this` made `jsRawReach` treat receiver `n` as still raw, so juice-shop `dat.gui.min.js` gained a spurious `prototype_pollution` `18←17` while keeping the expected `75←17`. Member-only conversions on the source line now block that shortcut; assignments such as `const id = Number(req.params.id)` are unchanged.
+
 ## [4.31.0] - 2026-12-25
 
 ### Added
