@@ -35,6 +35,7 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
+import { jsCallbackMayStore } from '../js-operand-text.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { innermostRangeByLine } from '../../graph/line-range-index.js';
@@ -5603,7 +5604,7 @@ function detectExpressionScanFlows(
 
           // #1773: the argument keeps none of this value's text for this sink
           // (`q.length`, `q.split(',').map(Number)`).
-          const dropped = jsOperandDropped?.(expr, source.variable, sink.line);
+          const dropped = jsCallbackMayStore(expr) ? undefined : jsOperandDropped?.(expr, source.variable, sink.line);
           if (dropped === 'all' || dropped?.has(sink.type)) continue;
 
           const argScanMultiplier =

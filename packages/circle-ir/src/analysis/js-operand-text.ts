@@ -27,6 +27,11 @@ export interface JsOperandScope {
   binds(name: string): boolean;
   /** True when the file defines a function named `name`. */
   definesFunction(name: string): boolean;
+  /**
+   * True when `name` holds a request's own property bag (`const b = req.body`,
+   * `const { query } = req`), whose `length` is a field the client names.
+   */
+  isPropertyBag(name: string): boolean;
 }
 
 const RAW: JsOperandVerdict = { kind: 'raw' };
@@ -40,6 +45,15 @@ const CONSTANT_WORDS: ReadonlySet<string> = new Set(['undefined', 'null', 'true'
 
 /** Array steps after a function passed by name that keep only what it returned. */
 const KEEPS_MAPPED: ReadonlySet<string> = new Set(['join', 'slice', 'filter', 'sort', 'reverse', 'toString']);
+
+/**
+ * Request property bags: objects keyed by the client, so `.length` on one is
+ * a field the client sets, not a count (`req.query.length`).
+ */
+export const JS_REQUEST_PROPERTY_BAGS: ReadonlySet<string> = new Set([
+  'query', 'body', 'params', 'headers', 'cookies', 'signedCookies', 'payload', 'files', 'fields', 'form',
+  'queryStringParameters', 'multiValueQueryStringParameters', 'pathParameters', 'multiValueHeaders',
+]);
 
 /** Longest expression judged; a longer one is `raw`. */
 const MAX_EXPRESSION = 4000;
@@ -134,18 +148,6 @@ function topLevelCommas(masked: string): number[] {
     else if (c === ',' && depth === 0) out.push(i);
   }
   return out;
-}
-
-/** True when masked text has a `;` outside brackets. */
-function topLevelSemicolon(masked: string): boolean {
-  let depth = 0;
-  for (let i = 0; i < masked.length; i++) {
-    const c = masked[i];
-    if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') depth--;
-    else if (c === ';' && depth === 0) return true;
-  }
-  return false;
 }
 
 function skipSpace(text: string, i: number): number {
@@ -252,9 +254,12 @@ type StepVerdict = JsOperandVerdict | undefined;
  * follows it (`.split(',').map(Number).join(',')`). Undefined when no step in
  * the chain drops its text.
  */
-function chainVerdict(text: string, masked: string, from: number, scope: JsOperandScope): StepVerdict {
+function chainVerdict(text: string, masked: string, name: string, from: number, scope: JsOperandScope): StepVerdict {
   let i = from;
   let mapped: string | undefined;
+  // What the next step reads from: the operand itself, a named member, or
+  // something else (a call result or an index).
+  let receiverIsBag = JS_REQUEST_PROPERTY_BAGS.has(name) || scope.isPropertyBag(name);
   for (;;) {
     i = skipSpace(masked, i);
     const c = masked[i];
@@ -262,6 +267,7 @@ function chainVerdict(text: string, masked: string, from: number, scope: JsOpera
       const close = closingBracket(masked, i);
       if (close < 0) return RAW;
       if (mapped) return RAW;
+      receiverIsBag = false;
       i = close + 1;
       continue;
     }
@@ -277,8 +283,9 @@ function chainVerdict(text: string, masked: string, from: number, scope: JsOpera
       // After a function passed by name, keep only steps that keep its results.
       if (!KEEPS_MAPPED.has(member)) return RAW;
     } else if (member === 'length' && !isCall) {
-      return NONE;
+      return receiverIsBag ? RAW : NONE;
     }
+    receiverIsBag = !isCall && JS_REQUEST_PROPERTY_BAGS.has(member);
     if (!isCall) continue;
     const open = masked[next] === '(' ? next : next + 2;
     const close = closingBracket(masked, open);
@@ -332,7 +339,7 @@ export function jsOperandVerdict(text: string, name: string, scope: JsOperandSco
       continue;
     }
     seen = true;
-    const v = chainVerdict(text, masked, end, scope);
+    const v = chainVerdict(text, masked, name, end, scope);
     if (!v || v.kind === 'raw') return RAW;
     if (v.kind === 'mapped') callees.push(...v.callees);
     from = masked.indexOf(name, end);
@@ -341,30 +348,35 @@ export function jsOperandVerdict(text: string, name: string, scope: JsOperandSco
   return callees.length > 0 ? { kind: 'mapped', callees } : NONE;
 }
 
+/** Calls that store their argument in the object they are called on. */
+const STORING_METHODS: ReadonlySet<string> = new Set(['push', 'unshift', 'add', 'set', 'splice', 'append', 'concat', 'assign']);
+
 /**
- * The value assigned to `name` on a JS/TS line that is a single assignment or
- * single-name declaration (`const marks = …;`), or undefined.
+ * True when a callback in the JS/TS value `text` may store what it is given
+ * somewhere else (`ids.map((x) => (seen.push(x), '?'))`): the value then says
+ * nothing about where the element went, so its length or results are not
+ * proof that the text was dropped. Undefined text, or text that cannot be
+ * read, counts as storing.
  */
-export function jsAssignedValue(line: string, name: string): string | undefined {
-  let t = line.trim();
-  if (t.endsWith(';')) t = t.slice(0, -1).trimEnd();
-  const decl = /^(?:const|let|var)\s+/.exec(t);
-  if (decl) t = t.slice(decl[0].length);
-  if (!t.startsWith(name)) return undefined;
-  let i = name.length;
-  if (isIdentChar(t[i])) return undefined;
-  i = skipSpace(t, i);
-  // A TypeScript annotation: `const nums: number[] = …`.
-  if (decl && t[i] === ':') {
-    const eq = t.indexOf('=', i);
-    if (eq < 0) return undefined;
-    i = eq;
+export function jsCallbackMayStore(text: string | undefined): boolean {
+  if (text === undefined) return true;
+  const masked = maskJsLiterals(text);
+  if (masked === undefined) return true;
+  if (!masked.includes('=>') && !/\bfunction\b/.test(masked)) return false;
+  for (let i = 0; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === '=') {
+      const before = masked[i - 1];
+      const after = masked[i + 1];
+      // `==`, `===`, `!=`, `<=`, `>=` and `=>` do not store.
+      if (after === '=' || after === '>' || before === '=' || before === '!' || before === '<' || before === '>') continue;
+      return true;
+    }
+    if (c === '.' && isIdentStart(masked[i + 1])) {
+      const member = readIdentifier(masked, i + 1)!;
+      if (STORING_METHODS.has(member) && masked[skipSpace(masked, i + 1 + member.length)] === '(') return true;
+    }
   }
-  if (t[i] !== '=' || t[i + 1] === '=' || t[i + 1] === '>') return undefined;
-  const value = t.slice(i + 1).trim();
-  const masked = maskJsLiterals(value);
-  if (masked === undefined || value === '') return undefined;
-  // One statement and one declarator only.
-  if (topLevelCommas(masked).length > 0 || topLevelSemicolon(masked)) return undefined;
-  return value;
+  return false;
 }
+

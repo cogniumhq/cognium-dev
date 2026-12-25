@@ -6,7 +6,9 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
-import { jsAssignedValue, jsOperandVerdict, maskJsLiterals } from '../../src/analysis/js-operand-text.js';
+import { jsCallbackMayStore, jsOperandVerdict, maskJsLiterals } from '../../src/analysis/js-operand-text.js';
+import { defValueSpan } from '../../src/analysis/dfg-walk.js';
+import type { DFGDef } from '../../src/types/index.js';
 
 const route = (body: string, pre = ''): string => `const express = require('express');
 const escapeHtml = require('escape-html');
@@ -118,7 +120,7 @@ describe('#1773 an operand used only through a safe operation is not raw', () =>
 
   describe('keeps reporting', () => {
     for (const [value, sink, pre, inlineOnly] of RAW) {
-      for (const [form, code] of forms(value, sink, pre).filter(([f]) => f === 'inline' || (!inlineOnly && f === 'through a local'))) {
+      for (const [form, code] of forms(value, sink, pre).filter(([f]) => !inlineOnly || f.startsWith('inline'))) {
         it(`${value} (${sink})${pre ? ` with ${pre.trim()}` : ''}, ${form}`, async () => {
           expect(await reports(code, sink)).toBe(true);
         });
@@ -141,8 +143,80 @@ h((x) => x);
   });
 });
 
+describe('#1773 review: the whole value is read, and a property bag is not counted', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  const handler = (body: string): string => `const express = require('express');
+const { exec } = require('child_process');
+const db = require('./db');
+const app = express();
+app.post('/r', async (req, res) => {
+${body}
+});
+`;
+  const ids = "  const ids = String(req.query.ids).split(',');\n";
+
+  describe('a value over several lines keeps reporting', () => {
+    const cases: Array<[string, string, string]> = [
+      ['+ continued on the next line', 'xss', ids + "  const html = '<p>' + ids.length + ' items: ' +\n    ids.join(', ') + '</p>';\n  res.send(html);"],
+      ['+ continued by a leading operator', 'xss', ids + "  const html = '<p>' + ids.length\n    + ids.join(', ');\n  res.send(html);"],
+      ['a call whose raw argument is on the next line', 'xss', ids + "  const html = wrap(ids.length,\n    ids.join(', '));\n  res.send(html);"],
+      ['a SQL string over two lines', 'sql_injection', ids + "  const sql = 'SELECT ' + ids.length + ' AS n, * FROM t WHERE id IN (' +\n    ids.join(',') + ')';\n  db.query(sql); res.end();"],
+      ['a placeholder list, then a raw operand on the next line', 'sql_injection', ids + "  const sql = 'SELECT * FROM t WHERE a IN (' + ids.map(() => '?').join(',') + ') OR b = ' +\n    ids[0];\n  db.query(sql, ids); res.end();"],
+      ['an array literal over two lines', 'xss', ids + "  const cells = [ids.length,\n    ids[0]];\n  res.send(cells.join(''));"],
+      ['a ternary over three lines', 'xss', ids + "  const out = ids.length > 1\n    ? ids.join('<br>')\n    : ids[0];\n  res.send(out);"],
+      ['a template over two lines', 'xss', ids + "  const html = `<p>${ids.length}\n${ids.join(', ')}</p>`;\n  res.send(html);"],
+      ['a regex literal with a ; inside the value', 'xss', ids + "  const html = ids.length + /;/.source + ids.join(', ');\n  res.send(html);"],
+      ['a regex literal with a quote inside the value', 'xss', ids + "  const html = ids.length + String(/'/) + ids.join(', ');\n  res.send(html);"],
+      ['a callback that stores the element, then .length', 'xss', ids + "  const seen = [];\n  const marks = ids.map((x) => (seen.push(x), '?'));\n  res.send(seen.join('') + marks.length);"],
+      ['a callback that stores the element, inline', 'xss', ids + "  const seen = [];\n  res.send(seen.join('') + ids.map((x) => (seen.push(x), '?')).length);"],
+      ['a sink argument over two lines', 'xss', ids + "  res.send('<p>' + ids.length + ' items: ' +\n    ids.join(', ') + '</p>');"],
+    ];
+    for (const [name, sink, body] of cases) {
+      it(name, async () => {
+        expect(await reports(handler(body), sink)).toBe(true);
+      });
+    }
+
+    it('a placeholder chain over several lines stays clean', async () => {
+      const body = ids + "  const marks = ids\n    .map(() => '?')\n    .join(',');\n  db.query('SELECT * FROM t WHERE id IN (' + marks + ')', ids); res.end();";
+      expect(await reports(handler(body), 'sql_injection')).toBe(false);
+    });
+  });
+
+  describe('.length of a request property bag keeps reporting', () => {
+    const cases: Array<[string, string, string]> = [
+      ['req.query.length in SQL', 'sql_injection', "  db.query('SELECT * FROM t LIMIT ' + req.query.length); res.end();"],
+      ['req.query.length in HTML', 'xss', "  res.send('<p>' + req.query.length + '</p>');"],
+      ['req.headers.length', 'xss', "  res.send('<p>' + req.headers.length + '</p>');"],
+      ['req.cookies.length', 'sql_injection', "  db.query('SELECT * FROM t LIMIT ' + req.cookies.length); res.end();"],
+      ['an alias of req.body', 'sql_injection', "  const b = req.body;\n  db.query('SELECT * FROM t LIMIT ' + b.length); res.end();"],
+      ['an alias of req.body with a default', 'sql_injection', "  const b = req.body || {};\n  db.query('SELECT * FROM t LIMIT ' + b.length); res.end();"],
+      ['an alias of req.params', 'command_injection', "  const p = req.params;\n  exec('head -n ' + p.length + ' /var/log/app.log', () => res.end());"],
+      ['a local holding the bag field', 'sql_injection', "  const n = req.query.length;\n  db.query('SELECT * FROM t LIMIT ' + n); res.end();"],
+    ];
+    for (const [name, sink, body] of cases) {
+      it(name, async () => {
+        expect(await reports(handler(body), sink)).toBe(true);
+      });
+    }
+
+    // `const { body } = req` is not a source on main even when `body` is sent
+    // raw, so the destructured bags are checked as handler parameters.
+    for (const [pattern, read] of [['{ body }', 'body'], ['{ query: qs }', 'qs']]) {
+      it(`a destructured parameter ${pattern}`, async () => {
+        const code = handler("  db.query('SELECT * FROM t LIMIT ' + READ.length); res.end();".replace('READ', read))
+          .replace('async (req, res)', `async (${pattern}, res)`);
+        expect(await reports(code, 'sql_injection')).toBe(true);
+      });
+    }
+  });
+});
+
 describe('jsOperandVerdict', () => {
-  const scope = { binds: (n: string) => n === 'bound', definesFunction: (n: string) => n === 'helper' };
+  const scope = { binds: (n: string) => n === 'bound', definesFunction: (n: string) => n === 'helper', isPropertyBag: (n: string) => n === 'bag' };
   const kind = (text: string, name = 'ids') => jsOperandVerdict(text, name, scope).kind;
 
   it('drops constants, numbers and lengths', () => {
@@ -156,6 +230,16 @@ describe('jsOperandVerdict', () => {
     expect(kind("ids.fill(0)")).toBe('none');
     expect(kind("`${ids.length}`")).toBe('none');
     expect(kind("x.ids + ids.length")).toBe('none');
+    expect(kind('req.body.items.length', 'req')).toBe('none');
+    expect(kind('req.query[0].length', 'req')).toBe('none');
+  });
+
+  it('does not count the length of a request property bag', () => {
+    expect(kind('req.query.length', 'req')).toBe('raw');
+    expect(kind('req?.body?.length', 'req')).toBe('raw');
+    expect(kind('ctx.request.body.length', 'ctx')).toBe('raw');
+    expect(kind('bag.length', 'bag')).toBe('raw');
+    expect(kind('headers.length', 'headers')).toBe('raw');
   });
 
   it('keeps text', () => {
@@ -184,12 +268,29 @@ describe('jsOperandVerdict', () => {
   });
 
   it('binds a shadowed coercion', () => {
-    const shadow = { binds: () => true, definesFunction: () => false };
+    const shadow = { binds: () => true, definesFunction: () => false, isPropertyBag: () => false };
     expect(jsOperandVerdict('ids.map(Number)', 'ids', shadow).kind).toBe('raw');
   });
 });
 
-describe('maskJsLiterals and jsAssignedValue', () => {
+describe('jsCallbackMayStore', () => {
+  it('finds a callback that stores what it is given', () => {
+    expect(jsCallbackMayStore("ids.map((x) => (seen.push(x), '?'))")).toBe(true);
+    expect(jsCallbackMayStore('ids.map(function (x) { out[x] = 1; return 1; })')).toBe(true);
+    expect(jsCallbackMayStore('ids.forEach((x) => m.set(x, 1))')).toBe(true);
+    expect(jsCallbackMayStore(undefined)).toBe(true);
+    expect(jsCallbackMayStore("'open")).toBe(true);
+  });
+
+  it('passes a callback that only computes', () => {
+    expect(jsCallbackMayStore("ids.map(() => '?').join(',')")).toBe(false);
+    expect(jsCallbackMayStore('ids.filter((x) => x === y || x >= 2 || x != z)')).toBe(false);
+    expect(jsCallbackMayStore('a = b')).toBe(false);
+    expect(jsCallbackMayStore("ids.push('x')")).toBe(false);
+  });
+});
+
+describe('maskJsLiterals and defValueSpan', () => {
   it('masks literal text and keeps template code', () => {
     expect(maskJsLiterals("a + 'b;c' + `x${y}z`")).toBe("a + '   ' + ` ${y} `");
     expect(maskJsLiterals("'open")).toBeUndefined();
@@ -197,17 +298,15 @@ describe('maskJsLiterals and jsAssignedValue', () => {
     expect(maskJsLiterals('"a\\"b"')).toBe('"    "');
   });
 
-  it('reads a single assignment', () => {
-    expect(jsAssignedValue("  const v = ids.map(() => '?');", 'v')).toBe("ids.map(() => '?')");
-    expect(jsAssignedValue('let v: string[] = a;', 'v')).toBe('a');
-    expect(jsAssignedValue('v = a', 'v')).toBe('a');
-    expect(jsAssignedValue('v += a;', 'v')).toBeUndefined();
-    expect(jsAssignedValue('v == a;', 'v')).toBeUndefined();
-    expect(jsAssignedValue('const v = a, w = b;', 'v')).toBeUndefined();
-    expect(jsAssignedValue('const v = a; f();', 'v')).toBeUndefined();
-    expect(jsAssignedValue('const vv = a;', 'v')).toBeUndefined();
-    expect(jsAssignedValue('const w = a;', 'v')).toBeUndefined();
-    expect(jsAssignedValue('const v: T;', 'v')).toBeUndefined();
-    expect(jsAssignedValue("const v = 'x", 'v')).toBeUndefined();
+  const def = { id: 1, variable: 'v', line: 1, column: 6, kind: 'local' } as DFGDef;
+  const span = (lines: string[]) => defValueSpan(def, (n) => lines[n - 1]);
+
+  it('reads the whole value, and says when its end is not found', () => {
+    expect(span(['const v = a +', '  b;'])).toMatchObject({ text: ' a +\n  b', endLine: 2 });
+    expect(span(['const v = a;'])?.open).toBeUndefined();
+    expect(span(['const v = a'])?.open).toBeUndefined();
+    expect(span(['const v = a +'])?.open).toBe(true);
+    expect(span(['const v = f(a,'])?.open).toBe(true);
+    expect(span(['const v = [', ...Array.from({ length: 70 }, () => '  a,')])?.open).toBe(true);
   });
 });

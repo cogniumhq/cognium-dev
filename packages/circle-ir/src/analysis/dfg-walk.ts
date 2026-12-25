@@ -152,6 +152,8 @@ export interface InPlaceUpdateSpan {
   column: number;
   /** The line the value ends on. */
   endLine: number;
+  /** Set when the end of the value could not be found (unclosed, or too long to follow). */
+  open?: true;
 }
 
 /** A line that goes on with the value before it: `+ b`, `? a : b`, `.trim()`. */
@@ -218,6 +220,7 @@ function valueSpan(
   let depth = 0;
   let quote: string | null = null;
   let text = '';
+  let eof = false;
   for (let lines = 0; lines < 64; lines++) {
     let start = i;
     for (; i < s.length; i++) {
@@ -240,14 +243,18 @@ function valueSpan(
     // Only a template literal runs past the end of its line.
     if (quote !== '`') quote = null;
     const next = lineAt(line + 1);
-    if (next === undefined) break;
-    if (assigns && depth === 0 && quote === null && !isOpenValue(text) && !CONTINUES_VALUE.test(next)) break;
+    if (next === undefined) { eof = true; break; }
+    if (assigns && depth === 0 && quote === null && !isOpenValue(text) && !CONTINUES_VALUE.test(next)) {
+      return { text: withoutTernaryTest(text), column, endLine: line };
+    }
     text += '\n';
     s = next;
     line++;
     i = 0;
   }
-  return { text: withoutTernaryTest(text), column, endLine: line };
+  // The file ended inside the value, or it ran past the line limit.
+  const ended = eof && assigns && depth === 0 && quote === null && !isOpenValue(text);
+  return { text: withoutTernaryTest(text), column, endLine: line, ...(ended ? {} : { open: true as const }) };
 }
 
 /**

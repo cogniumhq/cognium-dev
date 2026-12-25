@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsAssignedValue, jsOperandVerdict } from './js-operand-text.js';
+import { JS_REQUEST_PROPERTY_BAGS, jsCallbackMayStore, jsOperandVerdict, maskJsLiterals } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -209,6 +209,24 @@ export function propagateTaint(
     return raw !== undefined ? raw : undefined;
   };
 
+  // #1773: a callback on the way to the use may have stored the element
+  // elsewhere (`ids.map((x) => (seen.push(x), '?'))`); then the use's length
+  // or results are not proof that its text was dropped.
+  const storedCache = new Map<number, boolean>();
+  const callbackStoredOnTheWay = (defId: number): boolean => {
+    let v = storedCache.get(defId);
+    if (v === undefined) {
+      const walk = walkBackwardDefs(defId, graph.chainsByToDef, defById);
+      v = walk.hopCapReached || [...walk.visited].some(id => {
+        const def = defById.get(id);
+        if (!def) return false;
+        const span = defValueSpan(def, lineText);
+        return jsCallbackMayStore(span && !span.open ? span.text : lineText(def.line));
+      });
+      storedCache.set(defId, v);
+    }
+    return v;
+  };
   const operandDropped = jsLike && typeof sourceCode === 'string'
     ? jsOperandDroppedFinder(graph, sourceCode, options.pointFreeSanitizers)
     : undefined;
@@ -252,7 +270,10 @@ export function propagateTaint(
     jsLike && sourceLines.length > 0 ? jsTemplateSpanFinder(sourceLines) : undefined,
     jsLike,
     operandDropped
-      ? (def, via) => operandDropped(jsAssignedValue(lineText(def.line) ?? '', def.variable), via, def.line)
+      ? (def, via) => {
+        const value = jsAssignedValueText(def, lineText);
+        return value === undefined || jsCallbackMayStore(value) ? undefined : operandDropped(value, via, def.line);
+      }
       : undefined,
   );
   // #589: variables that survived only an HTML-encoder hop (`survivesOnlyFor`)
@@ -328,7 +349,7 @@ export function propagateTaint(
                 // #1773: the argument keeps none of this operand's text for this
                 // sink (`ids.map(() => '?').join(',')`, `ids.length`).
                 const dropped = operandDropped?.(expr, use.variable, sink.line);
-                if (dropped === 'all' || dropped?.has(sink.type)) continue;
+                if ((dropped === 'all' || dropped?.has(sink.type)) && !jsCallbackMayStore(expr) && !callbackStoredOnTheWay(use.def_id)) continue;
                 const taintInfo = taintByDefId.get(use.def_id);
                 // #589: taint that survived only an HTML-encoder hop is clean for
                 // every sink type except the ones it still reaches.
@@ -1605,6 +1626,23 @@ export interface PropagateTaintOptions {
   pointFreeSanitizers?: (callee: string, line: number) => readonly TaintSanitizer[];
 }
 
+/**
+ * #1773: the whole value a JS/TS `x = …` def assigns, over all its lines;
+ * undefined for any other def (`+=`, `push`, a loop variable, a pattern) or
+ * when the end of the value cannot be found.
+ */
+function jsAssignedValueText(def: DFGDef, lineText: (line: number) => string | undefined): string | undefined {
+  const line = lineText(def.line);
+  if (!line || def.column === undefined || !line.startsWith(def.variable, def.column)) return undefined;
+  if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
+  const span = defValueSpan(def, lineText);
+  if (!span || span.open) return undefined;
+  // The span reader does not know regex literals, so a `;` or `,` inside one
+  // could end the value early: a value with a `/` outside strings is not judged.
+  const masked = maskJsLiterals(span.text);
+  return masked !== undefined && !masked.includes('/') ? span.text : undefined;
+}
+
 /** The JS/TS bindings of a file that `jsOperandVerdict` asks about. */
 function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
   const defined = new Set(graph.ir.dfg.defs.map(d => d.variable));
@@ -1622,7 +1660,24 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     }
     return v;
   };
+  const bagList = [...JS_REQUEST_PROPERTY_BAGS].join('|');
+  const bags = new Map<string, boolean>();
   return {
+    isPropertyBag(name) {
+      let v = bags.get(name);
+      if (v === undefined) {
+        const n = esc(name);
+        // `b = req.body`, `b = ctx.request.body || {}`, `{ body: b } = req`.
+        v = new RegExp(`\\b(?:${bagList})\\s*:\\s*${n}\\b`).test(code);
+        for (const m of code.matchAll(new RegExp(`(?<![\\w$.])${n}\\s*(?::[^=;\\n]*)?=\\s*(?:await\\s+)?([\\w$.?]+)`, 'g'))) {
+          if (v) break;
+          const path = m[1]!.split(/\??\./);
+          v = path.length > 1 && JS_REQUEST_PROPERTY_BAGS.has(path[path.length - 1]!);
+        }
+        bags.set(name, v);
+      }
+      return v;
+    },
     binds(name) {
       let v = binds.get(name);
       if (v === undefined) {
