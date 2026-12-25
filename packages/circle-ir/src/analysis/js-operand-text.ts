@@ -21,12 +21,8 @@ export type JsOperandVerdict =
   /** Its text reaches the value only through these functions passed by name. */
   | { kind: 'mapped'; callees: string[] };
 
-/** Facts about the file the verdict depends on. */
-export interface JsOperandScope {
-  /** True when the file binds `name` itself (a local, parameter, function, class or import). */
-  binds(name: string): boolean;
-  /** True when the file defines a function named `name`. */
-  definesFunction(name: string): boolean;
+/** Facts about the names of a file that decide whether a value is counted. */
+export interface JsNameFacts {
   /**
    * True when `name` can only hold an array or a string the code built itself
    * (`const ids = q.split(',')`), so its `length` is a count. A request field
@@ -34,6 +30,23 @@ export interface JsOperandScope {
    * object whose `length` is client text.
    */
   isCounted(name: string): boolean;
+  /** True when every definition of `name` is a plain request read (`const q = req.query.q`). */
+  isRequestRead(name: string): boolean;
+  /**
+   * True when `name` is a local, parameter or import that may hold an object
+   * of any kind: it is neither counted nor only ever a request read. A call on
+   * it then says nothing about what it returns
+   * (`const m = mapper.for(req.body); m.map()`).
+   */
+  mayHoldObject(name: string): boolean;
+}
+
+/** Facts about the file the verdict depends on. */
+export interface JsOperandScope extends JsNameFacts {
+  /** True when the file binds `name` itself (a local, parameter, function, class or import). */
+  binds(name: string): boolean;
+  /** True when the file defines a function named `name`. */
+  definesFunction(name: string): boolean;
 }
 
 const RAW: JsOperandVerdict = { kind: 'raw' };
@@ -65,8 +78,23 @@ const COUNTED_CALLS: ReadonlySet<string> = new Set([
   'Array.from', 'Array.of', 'Object.keys', 'Object.values', 'Object.entries', 'String',
 ]);
 
-/** The request members a handler reads client values from (`req.query.ids`). */
-const REQUEST_VALUE = /^(?:(?:req|request)|ctx(?:\.request)?)\.(?:query|body|params|headers|cookies)\b/;
+/**
+ * The request members a handler reads client values from (`req.query.ids`).
+ * Koa's `ctx.body` is the response body and `ctx.cookies` an object with
+ * methods, so neither is one.
+ */
+const REQUEST_VALUE = /^(?:(?:req|request|ctx\.request)\.(?:query|body|params|headers|cookies)|ctx\.(?:query|params|headers))\b/;
+
+/**
+ * True when the JS/TS value `text` is a read of a request member and nothing
+ * else: `req.query.q`, `req.body.items[0]`, `req.query.q || ''`.
+ */
+export function jsValueIsRequestRead(text: string): boolean {
+  const t = text.trim();
+  const m = /^[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*|\[\s*(?:'[^']*'|"[^"]*"|\d+)\s*\])*/.exec(t);
+  if (!m || !REQUEST_VALUE.test(m[0].replace(/\s+/g, '').replace(/\?\./g, '.'))) return false;
+  return /^(?:\s*(?:\|\||\?\?)\s*(?:'[^']*'|"[^"]*"|-?\d+(?:\.\d+)?))?\s*$/.test(t.slice(m[0].length));
+}
 
 /** Built-ins an argument may name without passing any data. */
 const PLAIN_ARGUMENTS: ReadonlySet<string> = new Set(['Boolean', 'Number', 'String', 'parseInt', 'parseFloat', ...CONSTANT_WORDS]);
@@ -270,10 +298,15 @@ function isLiteral(arg: string): boolean {
  * always a string (`'<p>' + q`). Each side of a top-level `||` or `??` must
  * qualify. False for anything else, including a plain request field.
  */
-export function jsValueIsCounted(text: string, nameIsCounted: (name: string) => boolean = () => false): boolean {
+export function jsValueIsCounted(text: string, facts: Partial<JsNameFacts> = {}): boolean {
   if (text.length > MAX_EXPRESSION) return false;
   const masked = maskJsLiterals(text);
-  return masked !== undefined && maskedValueIsCounted(masked, nameIsCounted);
+  const no = (): boolean => false;
+  return masked !== undefined && maskedValueIsCounted(masked, {
+    isCounted: facts.isCounted ?? no,
+    isRequestRead: facts.isRequestRead ?? no,
+    mayHoldObject: facts.mayHoldObject ?? no,
+  });
 }
 
 /**
@@ -293,12 +326,12 @@ function passesNoData(args: string): boolean {
   return true;
 }
 
-function maskedValueIsCounted(masked: string, nameIsCounted: (name: string) => boolean): boolean {
+function maskedValueIsCounted(masked: string, names: JsNameFacts): boolean {
   let i = 0;
   // Whether the current side of `||` / `??` has an array or string operand.
   let sideCounted = false;
   for (;;) {
-    const operand = readOperand(masked, skipSpace(masked, i), nameIsCounted);
+    const operand = readOperand(masked, skipSpace(masked, i), names);
     if (!operand) return false;
     sideCounted ||= operand.counted;
     i = skipSpace(masked, operand.end);
@@ -335,10 +368,18 @@ function templateEnd(masked: string, open: number): number {
 function readOperand(
   masked: string,
   start: number,
-  nameIsCounted: (name: string) => boolean,
+  names: JsNameFacts,
 ): { end: number; counted: boolean } | undefined {
   let i = start;
   let counted: boolean;
+  // A call passing no data counts only on a receiver that cannot be a library
+  // object: not on a local that may hold one (`m.map()` after
+  // `m = mapper.for(req.body)`).
+  let noDataCounts = true;
+  // Whether the operand is a local holding a request read, so a method of what
+  // is read from it before any call returns an array or a string (or throws),
+  // as for `req.query.ids.split(',')`.
+  let requestRoot = false;
   const c = masked[i];
   if (c === '"' || c === "'" || c === '`') {
     const close = c === '`' ? templateEnd(masked, i) : masked.indexOf(c, i + 1);
@@ -348,7 +389,7 @@ function readOperand(
   } else if (c === '[' || c === '(') {
     const close = closingBracket(masked, i);
     if (close < 0) return undefined;
-    counted = c === '[' || maskedValueIsCounted(masked.slice(i + 1, close), nameIsCounted);
+    counted = c === '[' || maskedValueIsCounted(masked.slice(i + 1, close), names);
     i = close + 1;
   } else if (c !== undefined && c >= '0' && c <= '9') {
     while (isIdentChar(masked[i])) i++;
@@ -357,7 +398,9 @@ function readOperand(
     const base = readIdentifier(masked, i);
     if (!base || base === 'new' || base === 'await' || base === 'typeof' || base === 'void') return undefined;
     i += base.length;
-    counted = nameIsCounted(base);
+    counted = names.isCounted(base);
+    requestRoot = !counted && names.isRequestRead(base);
+    noDataCounts = counted || requestRoot || !names.mayHoldObject(base);
   }
   // The plain dotted name read so far, for `Array.from(…)`.
   let path = masked.slice(start, i);
@@ -365,6 +408,10 @@ function readOperand(
   // whether an earlier call was given data that its result may hold.
   let receiverCounted = false;
   let holdsData = false;
+  // Whether `counted` rests only on a call that passed no data to a receiver
+  // of unknown kind (`lib.map(String)`): the result may then be a library
+  // object, so it does not make a later call's result counted.
+  let weak = false;
   for (;;) {
     let j = skipSpace(masked, i);
     if (masked[j] === '?' && masked[j + 1] === '.') j += isIdentStart(masked[skipSpace(masked, j + 2)]) ? 1 : 2;
@@ -374,19 +421,25 @@ function readOperand(
       if (!member) return undefined;
       i = at + member.length;
       path = `${path}.${member}`;
-      receiverCounted = counted;
+      receiverCounted = counted && !weak;
       counted = false;
+      weak = false;
     } else if (masked[j] === '(' || masked[j] === '[') {
       const close = closingBracket(masked, j);
       if (close < 0) return undefined;
       if (masked[j] === '(') {
         const dot = path.lastIndexOf('.');
         const noData = passesNoData(masked.slice(j + 1, close));
-        counted = COUNTED_CALLS.has(path) || (dot >= 0 && RETURNS_COUNTED.has(path.slice(dot + 1)) &&
-          (receiverCounted || REQUEST_VALUE.test(path) || (noData && !holdsData)));
+        const returnsCounted = dot >= 0 && RETURNS_COUNTED.has(path.slice(dot + 1));
+        const fromRequest = REQUEST_VALUE.test(path) || (requestRoot && path.includes('.') && !path.startsWith('.'));
+        const strong: boolean = COUNTED_CALLS.has(path) || (returnsCounted && (receiverCounted || fromRequest));
+        const byNoData: boolean = returnsCounted && noData && !holdsData && noDataCounts;
+        counted = strong || byNoData;
+        weak = !strong && byNoData;
         holdsData ||= !noData;
       } else {
         counted = false;
+        weak = false;
       }
       receiverCounted = false;
       path = '';
@@ -409,6 +462,9 @@ function chainVerdict(text: string, masked: string, name: string, from: number, 
   let mapped: string | undefined;
   // Whether what the next step reads from is an array or string by construction.
   let counted = scope.isCounted(name);
+  // A call on a local that may hold a library object (`m.map()` after
+  // `m = mapper.for(req.body)`) says nothing about what it returns.
+  const knownKind = counted || !scope.mayHoldObject(name);
   for (;;) {
     i = skipSpace(masked, i);
     const c = masked[i];
@@ -434,7 +490,7 @@ function chainVerdict(text: string, masked: string, name: string, from: number, 
     } else if (member === 'length' && !isCall) {
       return counted ? NONE : RAW;
     }
-    counted = isCall && RETURNS_COUNTED.has(member);
+    counted = isCall && RETURNS_COUNTED.has(member) && (knownKind || counted);
     if (!isCall) continue;
     const open = masked[next] === '(' ? next : next + 2;
     const close = closingBracket(masked, open);

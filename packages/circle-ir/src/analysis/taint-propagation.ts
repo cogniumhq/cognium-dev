@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsCallbackMayStore, jsOperandVerdict, jsValueIsCounted, maskJsLiterals } from './js-operand-text.js';
+import { jsCallbackMayStore, jsOperandVerdict, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -1637,18 +1637,45 @@ function jsAssignedValueText(def: DFGDef, lineText: (line: number) => string | u
   if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
   const span = defValueSpan(def, lineText);
   if (!span || span.open) return undefined;
-  // A value that ends with its line goes on when the next line opens a bracket
-  // or a template: `const v = [a, b]` and `[0]` below it are one expression.
-  const last = def.line + span.text.split('\n').length - 1;
-  if ((lineText(last) ?? '').trimEnd().endsWith(span.text.slice(span.text.lastIndexOf('\n') + 1).trimEnd())) {
-    let next = last + 1;
-    while (lineText(next)?.trim() === '') next++;
-    if (/^\s*[[(`]/.test(lineText(next) ?? '')) return undefined;
-  }
+  // A value that ends with its line goes on when the next code opens a bracket
+  // or a template: `const v = [a, b]` and `[0]` below it are one expression,
+  // with comments between them or not.
+  const segments = span.text.split('\n');
+  const last = def.line + segments.length - 1;
+  const end = (segments.length === 1 ? span.column : 0) + segments[segments.length - 1]!.length;
+  if (/^[[(`]/.test(jsCodeAfter(lineText, last, end))) return undefined;
   // The span reader does not know regex literals, so a `;` or `,` inside one
   // could end the value early: a value with a `/` outside strings is not judged.
   const masked = maskJsLiterals(span.text);
   return masked !== undefined && !masked.includes('/') ? span.text : undefined;
+}
+
+/**
+ * The text from column `column` of `line` on, without leading spaces, line
+ * breaks and comments (a few lines at most): what the code goes on with.
+ */
+function jsCodeAfter(lineText: (line: number) => string | undefined, line: number, column: number): string {
+  let s = (lineText(line) ?? '').slice(column);
+  let inComment = false;
+  for (let n = 0; n < 16; n++) {
+    for (;;) {
+      if (inComment) {
+        const close = s.indexOf('*/');
+        if (close < 0) { s = ''; break; }
+        s = s.slice(close + 2);
+        inComment = false;
+      }
+      s = s.trimStart();
+      if (s.startsWith('//')) s = '';
+      else if (s.startsWith('/*')) { s = s.slice(2); inComment = true; continue; }
+      break;
+    }
+    if (s !== '') return s;
+    const next = lineText(line + n + 1);
+    if (next === undefined) return '';
+    s = next;
+  }
+  return s;
 }
 
 /**
@@ -1722,6 +1749,8 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     return true;
   };
   const counted = new Map<string, boolean>();
+  const mayHold = new Map<string, boolean>();
+  const requestRead = new Map<string, boolean>();
   const scope: JsOperandScope = {
     isCounted(name) {
       let v = counted.get(name);
@@ -1739,9 +1768,31 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
           if (after !== undefined && /^\s*(?:\+=|\.\s*(?:push|unshift)\s*\()/.test(after)) return true;
           assigned++;
           const value = jsAssignedValueText(d, lineText);
-          return value !== undefined && jsValueIsCounted(value, scope.isCounted);
+          return value !== undefined && jsValueIsCounted(value, scope);
         }) && assigned > 0;
         counted.set(name, v);
+      }
+      return v;
+    },
+    isRequestRead(name) {
+      let v = requestRead.get(name);
+      if (v === undefined) {
+        const defs = defsByName.get(name) ?? [];
+        v = defs.length > 0 && !undefinedBindings.has(name) && everyWriteHasDef(name, defs) && defs.every((d) => {
+          const value = jsAssignedValueText(d, lineText);
+          return value !== undefined && jsValueIsRequestRead(value);
+        });
+        requestRead.set(name, v);
+      }
+      return v;
+    },
+    mayHoldObject(name) {
+      let v = mayHold.get(name);
+      if (v === undefined) {
+        // Only a name the file binds; a global (`String`) is judged as before.
+        mayHold.set(name, false);
+        v = scope.binds(name) && !scope.isCounted(name) && !scope.isRequestRead(name);
+        mayHold.set(name, v);
       }
       return v;
     },
