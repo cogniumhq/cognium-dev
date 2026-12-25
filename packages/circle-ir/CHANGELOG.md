@@ -7,9 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **Python: a view parameter named `render` beside Django's shortcut keeps XSS when the signature is typed (#1800).** `pythonNameIsOnly` scanned the parameter list with a pattern that stopped at `:`, so `def hello(request: object, render)` was treated as Django's `render` only and `return render(name)` was not reported.
+## [4.31.0] - 2026-12-25
 
 ### Added
 
@@ -26,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Python: a view parameter named `render` beside Django's shortcut keeps XSS when the signature is typed (#1800).** `pythonNameIsOnly` scanned the parameter list with a pattern that stopped at `:`, so `def hello(request: object, render)` was treated as Django's `render` only and `return render(name)` was not reported.
 - **JS/TS: a request value on a later line of an assignment is a source (#1795).** `v = '<p>' +` with `req.query.b;` below it was not reported, nor `+ req.query.b` on the next line, a ternary over three lines, `v =` alone on its line, a template literal over two lines, the same shapes on a property target (`o.v = …`), or a two-line initialiser outside a route handler. The assignment scan read one line at a time. It now reads the whole value over its lines and puts the source on the assignment's line, as for the one-line form. A value that holds a function or a class (`handler = async (req, res) => { … }`), or an object passed to a call (`fetch(url, {` … `})`), is not read past its line, and a value converted or sanitized as a whole stays clean. The whole-value reader also gave up after 16 lines of comments and took the value as complete, which dropped a source whose `?` came later; it now leaves such a value unjudged.
 - **JS/TS: `Number()`, `parseInt()` and `parseFloat()` clean only the value they return (#1792).** In `const n = Number(a); const s = a + n;` the raw `a` still reached `db.query`, and so did `v` after `if (c) { v = Number(v); }`, but neither was reported: the conversion was credited as a sanitizer on its line for every value whose chain passed it. A JS/TS numeric conversion (`Number`, `parseInt`, `parseFloat`, `BigInt`, `Number.parseInt`) is now credited only when no chain from the use back to the source carries the raw value past it, and a raw operand beside it on its own line (`s = a + Number(a)`, `const n = Number(a), s = a`) stays tainted. A def that the control-flow graph shows replaced on every path does not reach the use, so a conversion in both arms of an if / else stays clean, as do `const n = Number(a)` used alone and `v = Number(v)`. Other sanitizers are unchanged.
 - **Python: text built up in steps keeps its taint.** A literal at the start (`q = "SELECT …"`) counted as the last word on the name even when request text came after it, so `q = "S "; q += id`, `q = "S "; q = q + id` and the same inside an `if` or a loop gave no flow. The literal now counts only when it comes after the line that brought the request text in. `q += request.args.get("z")` is read as a source too.
