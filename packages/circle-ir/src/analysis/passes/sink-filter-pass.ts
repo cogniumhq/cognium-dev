@@ -3518,11 +3518,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    *   their XSS sinks for the response-data rule to decide.
    * @param jsChecked JS/TS: is the call at this row and column given only
    *   values that were checked above it (`jsCheckedValues`)?
+   * @param jsLookalike JS/TS: does the call at this row and column only share
+   *   its name with a sink of this type (`jsLookalikeCalls`)?
    */
   constructor(
     private readonly javaOpensResponseStream = false,
     private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
     private readonly jsChecked?: (row: number, column: number | undefined, method: string, command: boolean) => boolean,
+    private readonly jsLookalike?: (type: string, method: string, row: number, column: number | undefined) => boolean,
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -4830,6 +4833,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         const target = call?.arguments.find(a => a.position === 0)?.expression ?? '';
         return !isNamedRoute(target, starts[sink.line - 1]! + (sink.callColumn ?? 0));
       });
+    }
+
+    // Stage 15j4 — JS/TS: library and language calls that share a name with a sink.
+    if (this.jsLookalike) {
+      const isLookalike = this.jsLookalike;
+      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'command_injection', 'xss'].includes(sink.type)
+        || !isLookalike(sink.type, sink.method ?? '', sink.line - 1, sink.callColumn));
     }
 
     // Stage 15i — JS/TS ssrf: fixed-host URL template. (cognium-ai#279 R-6)

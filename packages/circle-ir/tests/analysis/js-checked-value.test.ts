@@ -182,6 +182,7 @@ describe('a value checked before it is used', () => {
     ['exec(" " + name);'], ['exec(` ${name} -v`);'], ['spawn("sh", ["-c", name]);'], ['spawn("/bin/bash", ["-c", name]);'], ['spawnSync("sh", ["-c", name]);'],
     ['execFile("bash", ["-c", name]);'], ['exec("sh -c " + name);'], ['exec(`sh -c ${name}`);'], ['exec("env " + name);'], ['exec("npx " + name);'],
     ['exec(`ls; ${name}`);'], ['exec(`ls && ${name}`);'], ['exec(`ls | ${name}`);'], ['exec("ls $(" + name + ")");'], ['exec(`cat x\n${name}`);'],
+    ['spawn("ls", [";", name], { shell: true });'], ['spawn("ls", [name], { ...{ shell: true } });'],
   ])('keeps the finding when a pattern leaves the program open: %s', async (run) => {
     expect(await reported(name + plain + run, cp)).toBe(true);
     expect(await reported(name + check + run, cp)).toBe(false);
@@ -190,6 +191,7 @@ describe('a value checked before it is used', () => {
   it('accepts a checked argument of a fixed program', async () => {
     expect(await reported(`${name}${plain}exec(\`ls \${name}\`);`, cp)).toBe(false);
     expect(await reported(`${name}${plain}spawn("ls", [name]);`, cp)).toBe(false);
+    expect(await reported(`${name}${plain}spawn("ls", [name], { cwd: "/srv" });`, cp)).toBe(false);
   });
 
   it.each([

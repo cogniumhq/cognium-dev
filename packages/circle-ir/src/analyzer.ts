@@ -121,7 +121,9 @@ import {
 import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows, reactBlocksJavascriptUrls } from './analysis/jsx-url-attribute-gate.js';
 import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
+import { lazyJsBindings } from './analysis/js-bindings.js';
 import { jsCheckedValues } from './analysis/js-checked-value.js';
+import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
 import { findFlaskAuthzFlows, pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
@@ -1659,10 +1661,12 @@ async function analyzeFile(
   // filter sees the added sinks. Java-only; no-op on other languages.
   if (!disabledPasses.has('mybatis-annotation-sql-sink'))
     pipeline.add(new MyBatisAnnotationSqlSinkPass());
+  const jsNames = language === 'javascript' || language === 'typescript' ? lazyJsBindings(tree.rootNode) : undefined;
   pipeline.add(new SinkFilterPass(
     options.javaOpensResponseStream === true,
-    language === 'javascript' || language === 'typescript' ? jsResponseDataSinkLines(tree.rootNode, code) : undefined,
-    language === 'javascript' || language === 'typescript' ? jsCheckedValues(tree.rootNode) : undefined,
+    jsNames && jsResponseDataSinkLines(tree.rootNode, code),
+    jsNames && jsCheckedValues(jsNames),
+    jsNames && jsLookalikeCalls(tree.rootNode, jsNames),
   ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
   // with the curated <Class>#<method> registry (configs/sink-semantics.json).
