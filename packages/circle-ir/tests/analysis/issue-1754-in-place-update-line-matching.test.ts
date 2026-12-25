@@ -120,6 +120,38 @@ describe('#1754 in-place updates are judged by the value they add', () => {
     }
   });
 
+  describe('4: encodeURIComponent into res.redirect', () => {
+    const sink = "res.redirect('/go?to=' + READ);";
+    for (const form of FORMS) {
+      it(`${form}: is clean for crlf`, async () => {
+        const code = route(form, '  ADD(encodeURIComponent(String(req.query.next)));', sink);
+        expect(await reports(code, 'crlf')).toBe(false);
+      });
+    }
+
+    it('an encoded local is clean for crlf, as the inline call already was', async () => {
+      const code = `const express = require('express');
+const app = express();
+app.get('/r', (req, res) => {
+  const to = encodeURIComponent(String(req.query.next));
+  res.redirect('/go?to=' + to);
+});
+`;
+      expect(await reports(code, 'crlf')).toBe(false);
+    });
+
+    it('a local that is not encoded still reports crlf', async () => {
+      const code = `const express = require('express');
+const app = express();
+app.get('/r', (req, res) => {
+  const to = String(req.query.next);
+  res.redirect('/go?to=' + to);
+});
+`;
+      expect(await reports(code, 'crlf')).toBe(true);
+    });
+  });
+
   describe('5: one escaped and one raw addition on the same line', () => {
     for (const form of FORMS) {
       it(`${form}: reports in a one-line loop`, async () => {
