@@ -339,10 +339,12 @@ function insideJavaBody(node: Node): boolean {
  */
 function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
   jsUpdateOwnUses = new Map();
+  jsPatternBindings = collectJsPatternBindings(tree.rootNode);
   try {
     return buildJavaScriptDFGBody(tree, cache);
   } finally {
     jsUpdateOwnUses = new Map();
+    jsPatternBindings = new Map();
   }
 }
 
@@ -529,15 +531,68 @@ let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
 let jsUpdateOwnUses = new Map<number, Set<number>>();
 
 /**
- * The uses an in-place update links to, or undefined to link every use on its
- * line. When the update reads a name with no reaching definition (a binding
- * the graph does not model, such as `for (const { name } of req.body.items)
- * h += name;`), the line is all there is to go on, so every use stays linked.
+ * JS/TS: line → the names a destructuring pattern on that line binds
+ * (`for (const [k, v] of …)`, `const { a } = …`, `({ name }) => …`). The graph
+ * makes no definition for these.
  */
-function restrictedOwnUses(defId: number, usesOnLine: readonly DFGUse[]): Set<number> | undefined {
+let jsPatternBindings = new Map<number, Set<string>>();
+
+/** Parents under which an identifier in a pattern is a name the pattern binds. */
+const JS_PATTERN_BINDING_PARENTS = new Set([
+  'array_pattern', 'object_pattern', 'pair_pattern', 'rest_pattern', 'assignment_pattern', 'object_assignment_pattern',
+]);
+
+function collectJsPatternBindings(root: Node): Map<number, Set<string>> {
+  const out = new Map<number, Set<string>>();
+  const add = (n: Node) => {
+    const line = n.startPosition.row + 1;
+    const names = out.get(line) ?? new Set<string>();
+    names.add(getNodeText(n));
+    out.set(line, names);
+  };
+  for (const type of ['object_pattern', 'array_pattern']) {
+    for (const pattern of findNodes(root, type)) {
+      walkTree(pattern, (n) => {
+        const parent = n.parent;
+        if (!parent || !JS_PATTERN_BINDING_PARENTS.has(parent.type)) return;
+        if (n.type === 'shorthand_property_identifier_pattern') add(n);
+        else if (n.type === 'identifier') {
+          // `{ key: name }` binds `name`; `a = DEFAULT` binds `a`, not `DEFAULT`.
+          if (parent.type === 'pair_pattern' && parent.childForFieldName('value')?.id !== n.id) return;
+          if ((parent.type === 'assignment_pattern' || parent.type === 'object_assignment_pattern')
+            && parent.childForFieldName('left')?.id !== n.id) return;
+          add(n);
+        }
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * The uses an in-place update links to, or undefined to link every use on its
+ * line. Every use stays linked when the update reads a name the same line
+ * binds without a link to its value:
+ * - a destructuring pattern's name (`for (const { name } of req.body.items)
+ *   h += name;`), which has no definition;
+ * - a callback parameter (`items.forEach(({ name }) => { h += name; })`),
+ *   whose value comes from the call on the line.
+ * A name with no definition for another reason (a global, an undeclared
+ * constant, a called function) keeps the update to its own uses (#1766).
+ */
+function restrictedOwnUses(
+  defId: number,
+  usesOnLine: readonly DFGUse[],
+  defById: ReadonlyMap<number, DFGDef>,
+): Set<number> | undefined {
   const own = jsUpdateOwnUses.get(defId);
   if (!own) return undefined;
-  return usesOnLine.some(u => own.has(u.id) && u.def_id === null) ? undefined : own;
+  const lineBound = (u: DFGUse): boolean => {
+    if (u.def_id === null) return jsPatternBindings.get(u.line)?.has(u.variable) ?? false;
+    const d = defById.get(u.def_id);
+    return d?.kind === 'param' && d.line === u.line;
+  };
+  return usesOnLine.some(u => own.has(u.id) && lineBound(u)) ? undefined : own;
 }
 
 /** Nodes inside a value that have their own statements: their uses do not feed the value itself. */
@@ -2043,7 +2098,7 @@ function computeChains(defs: DFGDef[], uses: DFGUse[]): DFGChain[] {
     if (def.kind === 'local') {
       const usesOnLine = usesByLine.get(def.line) ?? [];
 
-      const own = restrictedOwnUses(def.id, usesOnLine);
+      const own = restrictedOwnUses(def.id, usesOnLine, defById);
       for (const use of usesOnLine) {
         if (own && !own.has(use.id)) continue;
         // If this use has a reaching def, create a chain
