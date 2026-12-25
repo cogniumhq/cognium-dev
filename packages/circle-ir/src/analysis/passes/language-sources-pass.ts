@@ -244,6 +244,13 @@ export interface LanguageSourcesResult {
    */
   jsTaintedVars: Map<string, number>;
   /**
+   * #1765: the names in `jsTaintedVars` that are there only through an array
+   * write (`parts.push(q)`) or a loop variable, or through locals derived
+   * from those alone. When these are all the map holds, SinkFilterPass keeps
+   * XSS sinks as it does for an empty map.
+   */
+  jsContainerTaintedVars?: Set<string>;
+  /**
    * Subscribe callback params (+ callee params seeded from `.subscribe` forwarding)
    * for InterproceduralPass only — not the full jsTaintedVars map (#1381).
    */
@@ -423,7 +430,8 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       }
     }
 
-    const jsTaintedVars = buildJavaScriptTaintedVars(code, language);
+    const jsContainerTaintedVars = new Set<string>();
+    const jsTaintedVars = buildJavaScriptTaintedVars(code, language, undefined, jsContainerTaintedVars);
     const storedSeeds = new Map<string, number>();
     for (const s of additionalSources) {
       if (s.variable && (s.type === 'db_input' || s.type === 'network_input') && isJsStoredContentSource(s)) {
@@ -965,6 +973,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       pyTaintedVars,
       pySanitizedVars,
       jsTaintedVars,
+      jsContainerTaintedVars,
       jsSubscribeInterproceduralVars,
       ...(jsStoredContentVars ? { jsStoredContentVars } : {}),
     };
@@ -5093,6 +5102,8 @@ export function buildJavaScriptTaintedVars(
   sourceCode: string,
   language: string,
   seeds?: ReadonlyMap<string, number>,
+  /** Filled with the names that are tainted only through an array write or a loop variable (#1765). */
+  viaContainer: Set<string> = new Set(),
 ): Map<string, number> {
   if (!['javascript', 'typescript'].includes(language)) return new Map();
   const tainted = new Map<string, number>(seeds ?? []);
@@ -5147,6 +5158,21 @@ export function buildJavaScriptTaintedVars(
     const line = lines[i];
     const trimmed = line.trimStart();
     if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+    // #1765: a loop variable takes its values from what it iterates:
+    // `for (const p of items)` with `items` tainted. Read before the
+    // assignments on the line, which may use it (`… of items) h += p;`).
+    const loop = jsForOfHeaderRe.exec(line);
+    if (loop && !isInsideStringLiteral(line, loop.index)) {
+      const iterated = line.slice(loop.index + loop[0].length);
+      if (JS_TAINTED_PATTERNS.some((p) => p.pattern.test(iterated)) || [...tainted.keys()].some((v) => mentionsName(iterated, v))) {
+        for (const name of loop[1].match(/[A-Za-z_$][\w$]*/g) ?? []) {
+          if (!tainted.has(name)) {
+            tainted.set(name, i + 1);
+            viaContainer.add(name);
+          }
+        }
+      }
+    }
     assignmentRe.lastIndex = 0;
     for (const assignmentMatch of line.matchAll(assignmentRe)) {
       const matchIndex = assignmentMatch.index ?? 0;
@@ -5167,13 +5193,65 @@ export function buildJavaScriptTaintedVars(
       }
       if (isConstTableLookup(rhs, lookupTables)) continue; // #667
       const isDirectSource = JS_TAINTED_PATTERNS.some((p) => p.pattern.test(rhs));
-      const isTaintedPropagation =
-        tainted.size > 0 && [...tainted.keys()].some((v) => mentionsName(rhs, v));
-      if (isDirectSource || isTaintedPropagation) tainted.set(lhs, i + 1);
+      const mentioned = tainted.size > 0 ? [...tainted.keys()].filter((v) => mentionsName(rhs, v)) : [];
+      if (isDirectSource || mentioned.length > 0) {
+        if (!tainted.has(lhs) && !isDirectSource && mentioned.every((v) => viaContainer.has(v))) viaContainer.add(lhs);
+        else if (isDirectSource || mentioned.some((v) => !viaContainer.has(v))) viaContainer.delete(lhs);
+        tainted.set(lhs, i + 1);
+      }
+    }
+    // #1765: `parts.push(q)` / `parts.unshift(q)` puts `q` into `parts`, so a
+    // later `res.send(parts.join(''))` reads it, as `h += q` does for `h`.
+    jsArrayAppendRe.lastIndex = 0;
+    for (const m of line.matchAll(jsArrayAppendRe)) {
+      const at = m.index ?? 0;
+      if (isInsideStringLiteral(line, at)) continue;
+      const args = jsCallArguments(lines, i, at + m[0].length);
+      if (JS_TAINTED_PATTERNS.some((p) => p.pattern.test(args)) || [...tainted.keys()].some((v) => mentionsName(args, v))) {
+        if (!tainted.has(m[1])) {
+          tainted.set(m[1], i + 1);
+          viaContainer.add(m[1]);
+        }
+      }
     }
   }
 
   return tainted;
+}
+
+/**
+ * `for (const p of ` / `for (let [k, v] in `: group 1 is the binding (a name,
+ * or a destructuring pattern whose names are all bound).
+ */
+const jsForOfHeaderRe = /\bfor\s*(?:await\s*)?\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*|\[[^\]]*\]|\{[^}]*\})\s+(?:of|in)\s/;
+
+/** `name.push(` / `name.unshift(` on a plain identifier. */
+const jsArrayAppendRe = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(?:push|unshift)\s*\(/g;
+
+/**
+ * The argument text of the call whose `(` ends just before `from` on line
+ * `start`, read onto the next lines while the parentheses stay open (up to
+ * a few lines). String literals are skipped when counting parentheses.
+ */
+function jsCallArguments(lines: readonly string[], start: number, from: number): string {
+  let depth = 1;
+  let quote: string | null = null;
+  let out = '';
+  for (let n = start; n < lines.length && n < start + 8; n++) {
+    const line = lines[n] ?? '';
+    for (let i = n === start ? from : 0; i < line.length; i++) {
+      const c = line[i];
+      if (quote) {
+        if (c === '\\') i++;
+        else if (c === quote) quote = null;
+      } else if (c === '"' || c === "'" || c === '`') quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')' && --depth === 0) return out + line.slice(n === start ? from : 0, i);
+    }
+    out += line.slice(n === start ? from : 0) + '\n';
+    if (quote !== '`') quote = null;
+  }
+  return out;
 }
 
 /**
