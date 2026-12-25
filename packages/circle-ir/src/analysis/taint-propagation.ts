@@ -139,6 +139,11 @@ function concatOutsideStrings(expression: string): boolean {
   return expression.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, ' ').includes('+');
 }
 
+/** `concatOutsideStrings` for JS/TS, where a template literal is a string too. */
+function jsConcatOutsideStrings(expression: string): boolean {
+  return concatOutsideStrings(expression.replace(/`(?:\\.|[^`\\])*`/g, ' '));
+}
+
 export function propagateTaint(
   graphOrDfg: CodeGraph | DFG,
   callsOrSources: CallInfo[] | TaintSource[],
@@ -283,9 +288,11 @@ export function propagateTaint(
         // cognium-dev#563: a JS/TS template literal names its first
         // interpolated identifier as `arg.variable`; a sanitized first value
         // (`${n}` from `parseInt`) must not hide a raw `${to}` after it.
+        // #1770: a JS/TS `+` names the first bare identifier operand, so in
+        // `parts.join('') + tail` it is `tail`, and `parts` was never checked.
         const compoundConcat = !!arg.variable && expr !== arg.variable && (
           (javaConcat && concatOutsideStrings(expr)) ||
-          (jsLike && templateInterpolationCount(expr) > 1));
+          (jsLike && (templateInterpolationCount(expr) > 1 || jsConcatOutsideStrings(expr))));
         // A `global.x` read names `global` as its variable; the use the DFG
         // records for it is `global.x` (#1372).
         const candidateUses = arg.variable && !compoundConcat
