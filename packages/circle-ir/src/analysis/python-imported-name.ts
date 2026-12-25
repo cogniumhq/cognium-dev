@@ -72,17 +72,36 @@ function pythonForLoopBinds(code: string, name: string): boolean {
   return new RegExp(`\\bfor\\b[^\\n]*\\b${name}\\b`).test(code);
 }
 
+/** Split a line on `=` only at parenthesis/bracket depth zero (not `==`, kwargs, or defaults). */
+function pythonSplitTopLevelAssign(line: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === '=') {
+      const prev = line[i - 1];
+      const next = line[i + 1];
+      if (prev === '=' || prev === '!' || prev === '<' || prev === '>' || next === '=') continue;
+      parts.push(line.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(line.slice(start));
+  return parts;
+}
+
 /** `name = v`, `x = name = v`, or a typed `name: T = v` on one statement line. */
 function pythonAssignmentBinds(code: string, name: string): boolean {
-  const bare = new RegExp(`^[ \\t]*(?:[\\w, \\t(]*,[ \\t]*)?${name}[ \\t]*(?:[,:][^\\n=()]*)?=(?!=)`, 'm');
-  if (bare.test(code)) return true;
   for (const line of code.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    const parts = trimmed.split(/(?<![=!><])=(?!=)/);
-    if (parts.length < 3) continue;
+    const parts = pythonSplitTopLevelAssign(trimmed);
+    if (parts.length < 2) continue;
     for (let i = 0; i < parts.length - 1; i++) {
-      const lhs = parts[i].trim();
+      const lhs = parts[i]!.trim();
       if (pythonAssignmentTargetName(lhs) === name) return true;
     }
   }

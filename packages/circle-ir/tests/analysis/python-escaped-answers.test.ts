@@ -36,6 +36,20 @@ describe('Django render shortcut', () => {
     expect(await xss(`from django.shortcuts import render\nfrom .models import *\n${VIEW}    return render(request, "checks.html", ctx)\n`)).toEqual([]);
   });
 
+  it('does not report the shortcut when a call uses render= as a keyword', async () => {
+    expect(await xss(`from django.shortcuts import render
+helper(flag=True, render=False)
+${VIEW}    return render(request, "checks.html", ctx)
+`)).toEqual([]);
+  });
+
+  it('does not report the shortcut when dict() passes render= as a keyword', async () => {
+    expect(await xss(`from django.shortcuts import render
+opts = dict(debug=False, render=engine)
+${VIEW}    return render(request, "checks.html", ctx)
+`)).toEqual([]);
+  });
+
   it.each([
     ['another shortcuts module', 'from app import shortcuts\nfrom django.shortcuts import redirect\n', 'shortcuts.render'],
     ['a later import', 'from django.shortcuts import render\nfrom app.html import render\n', 'render'],
