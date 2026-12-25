@@ -122,6 +122,42 @@ describe('cognium-dev#1716 — HTTP client receivers keep the SSRF sink', () => 
     expect(r.flows).toBeGreaterThan(0);
   });
 
+  it('an untyped var local does not take a same-named type from another method', async () => {
+    // `SmtpClient client` in Notify() must not type the factory-made `client`
+    // in Get(); the local stays unresolved and keeps the sink.
+    const code = `using System.Net.Http; using System.Net.Mail; using Microsoft.AspNetCore.Mvc;
+[ApiController]
+public class ItemsController : ControllerBase {
+  private readonly IHttpClientFactory _f;
+  public void Notify() {
+    SmtpClient client = new SmtpClient("smtp.example");
+    client.Send("a@example", "b@example", "s", "b");
+  }
+  [HttpGet]
+  public async Task<IActionResult> Get([FromQuery] string id) {
+    var client = _f.CreateClient("x");
+    var t = await client.GetStringAsync(id);
+    return Ok();
+  }
+}`;
+    const r = await analyze(code, 'ItemsController.cs', 'csharp');
+    const call = r.calls.find((c) => c.method_name === 'GetStringAsync');
+    expect(call?.receiver_type ?? null).toBeNull();
+    expect((r.taint?.flows ?? []).some((f) => f.sink_type === 'ssrf')).toBe(true);
+  });
+
+  it('a var local is not typed from a `new` nested inside its initializer', async () => {
+    const code = controller(
+      'IHttpClientFactory _f',
+      '    var client = _f.CreateClient(new ClientOptions());\n    var t = await client.GetStringAsync(id);',
+      'using System.Net.Http; ',
+    );
+    const r = await analyze(code, 'ItemsController.cs', 'csharp');
+    const call = r.calls.find((c) => c.method_name === 'GetStringAsync');
+    expect(call?.receiver_type ?? null).toBeNull();
+    expect((r.taint?.flows ?? []).some((f) => f.sink_type === 'ssrf')).toBe(true);
+  });
+
   it('a local HttpClient created with var keeps the sink', async () => {
     const r = await ssrf(controller(
       'ILogger _log',
