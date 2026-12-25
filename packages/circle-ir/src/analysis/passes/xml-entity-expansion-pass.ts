@@ -61,7 +61,7 @@
 import type { Tree } from 'web-tree-sitter';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo, TypeInfo } from '../../types/index.js';
-import { PythonFixedPaths, pythonLiteralText } from '../python-fixed-path.js';
+import { PythonFixedPaths, pythonLiteralText, type PythonProjectFacts } from '../python-fixed-path.js';
 import { formatXxeFix, xxeParserFix } from '../xxe-remediation.js';
 
 const JAVA_FACTORIES = new Set<string>([
@@ -175,8 +175,8 @@ export class XmlEntityExpansionPass
   /** `tree`: the file's AST. Without it, a fixed Python path is not recognised and is reported. */
   constructor(
     private readonly tree?: Tree,
-    /** Fixed constants the file imports from other project modules (`AnalyzerOptions.pythonFixedImports`). */
-    private readonly fixedImports?: ReadonlyMap<string, string>,
+    /** What the rest of the project says about this file's paths (`AnalyzerOptions.pythonFixedImports`). */
+    private readonly project?: PythonProjectFacts,
   ) {}
 
   run(ctx: PassContext): XmlEntityExpansionResult {
@@ -254,7 +254,7 @@ export class XmlEntityExpansionPass
         if (!det) continue;
         // A binding inside a syntax error could go unseen, so such a file proves nothing.
         if (this.tree && !this.tree.rootNode.hasError) {
-          paths ??= new PythonFixedPaths(this.tree.rootNode, this.fixedImports);
+          paths ??= new PythonFixedPaths(this.tree.rootNode, file, this.project);
           if (this.parsesBundledXml(paths, call)) continue;
         }
         const line = call.location.line;

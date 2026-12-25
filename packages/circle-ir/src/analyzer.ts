@@ -600,11 +600,13 @@ export interface AnalyzerOptions {
 
   /**
    * Python: the fixed path constants each XML-parsing file imports from other
-   * project modules (`await pythonFixedImports(files)`). The
-   * `xml-entity-expansion` rule reads it to tell a file bundled with the
-   * application from an unknown path. `analyzeProject` sets it from its files
+   * project modules, and the files the project's code writes
+   * (`await pythonFixedImports(files)`). The `xml-entity-expansion` rule reads
+   * it to tell a file bundled with the application from an unknown path, or
+   * from one another module saves an upload to. `analyzeProject` sets it from its files
    * when the caller leaves it unset; a caller that passes `analyzeFile` sets
-   * it itself. Omitted: an imported name is unknown, and the parse is reported.
+   * it itself. Omitted: an imported name is unknown, and the parse is reported;
+   * a write in another file is not seen.
    */
   pythonFixedImports?: PythonFixedImports;
 

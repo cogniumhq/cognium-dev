@@ -15,12 +15,20 @@
 
 import type { SyntaxNode } from '../core/parser.js';
 
-/** Stands for the module's own location in a resolved path. */
-const MODULE_FILE = '<module>';
+/**
+ * Marks in a path text. They are private-use characters, so no source text
+ * holds them. `UNKNOWN` stands for a part that could not be resolved. The
+ * directory of a module stands between `DIR_OPEN` and `DIR_CLOSE`, its slashes
+ * replaced, so that it is one path segment and says which module is meant.
+ */
+const UNKNOWN = '\uE000';
+const DIR_OPEN = '\uE001';
+const DIR_CLOSE = '\uE002';
+const DIR_SLASH = '\uE003';
+const MODULE_DIR_RE = new RegExp(`${DIR_OPEN}[^${DIR_OPEN}${DIR_CLOSE}]*${DIR_CLOSE}`, 'g');
 
-/** `os.path` functions whose result depends only on their arguments and the install location. */
-const OS_PATH_HELPERS: ReadonlySet<string> = new Set([
-  'os.path.dirname',
+/** `os.path` functions that return their argument, spelled another way. */
+const OS_PATH_SAME: ReadonlySet<string> = new Set([
   'os.path.abspath',
   'os.path.realpath',
   'os.path.normpath',
@@ -53,7 +61,7 @@ const RUNTIME_FOLDER_RE = /^(?:uploads?|uploaded|media|te?mp|te?mp(?:dir|files?)
 
 /** Does `MEDIA_ROOT`, `uploadDir` or `./var/cache/xml` name such a folder? `templates` does not. */
 export function namesRuntimeFolder(text: string): boolean {
-  return text.replace(/([a-z\d])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/).some(w => RUNTIME_FOLDER_RE.test(w));
+  return text.replace(MODULE_DIR_RE, '').replace(/([a-z\d])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/).some(w => RUNTIME_FOLDER_RE.test(w));
 }
 
 /** Functions that write the file named by their second argument. */
@@ -67,6 +75,9 @@ const WRITES_SECOND_ARG: ReadonlySet<string> = new Set([
   'urllib.request.urlretrieve',
 ]);
 
+/** Of those, the ones that accept a directory and keep the source's file name. */
+const WRITES_INTO_DIRECTORY: ReadonlySet<string> = new Set(['shutil.copy', 'shutil.copy2', 'shutil.move']);
+
 /** Methods that write files whose names this check does not resolve. */
 const WRITES_UNKNOWN: ReadonlySet<string> = new Set([
   'extract',
@@ -76,6 +87,16 @@ const WRITES_UNKNOWN: ReadonlySet<string> = new Set([
   'download_file',
   'download_fileobj',
 ]);
+
+/** A file whose text has none of these words writes no file that `PythonFixedPaths` recognises. */
+export const WRITER_WORDS: readonly string[] = [
+  'open',
+  'save',
+  'write_text',
+  'write_bytes',
+  ...[...WRITES_SECOND_ARG].map(name => name.slice(name.lastIndexOf('.') + 1)),
+  ...WRITES_UNKNOWN,
+];
 
 const SCOPE_TYPES: ReadonlySet<string> = new Set([
   'module',
@@ -141,6 +162,106 @@ export function pythonLiteralText(node: SyntaxNode): string | null {
   return parts.filter(p => p.type === 'string_content').map(p => p.text).join('');
 }
 
+const isAbsolute = (path: string): boolean => path.startsWith('/') || path.startsWith(DIR_OPEN);
+
+function joinPaths(left: string, right: string): string {
+  // An absolute part discards what stands before it.
+  if (left === '' || (isAbsolute(right) && !left.includes(UNKNOWN))) return right;
+  return left.endsWith('/') ? left + right : `${left}/${right}`;
+}
+
+/** The directory of `path`; of the current directory or a module's, the one above. */
+function parentOf(path: string): string {
+  const cut = path.lastIndexOf('/');
+  const name = path.slice(cut + 1);
+  if (name.includes(UNKNOWN)) return UNKNOWN;
+  if (path === '') return '..';
+  if (name === '..' || name === '.' || name.endsWith(DIR_CLOSE)) return `${path}/..`;
+  return cut === 0 ? '/' : path.slice(0, Math.max(cut, 0));
+}
+
+/** Where a path starts, and its segments with `.` and `..` worked out as far as they can be. */
+interface Location {
+  /** The file system root, the root of the scan, or the directory the program runs in. */
+  from: '/' | 'scan' | 'cwd';
+  segments: string[];
+}
+
+function locate(path: string): Location {
+  let text = path;
+  let relative: Location['from'] = 'cwd';
+  if (path.startsWith(DIR_OPEN)) {
+    const [folder, rest] = path.slice(1).split(DIR_CLOSE);
+    text = folder === '' ? rest.replace(/^\//, '') : folder.split(DIR_SLASH).join('/') + rest;
+    relative = 'scan';
+  }
+  const from = /^(?:\/|[A-Za-z]:\/)/.test(text) ? '/' : relative;
+  const segments: string[] = [];
+  for (const segment of text.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment !== '..' || segments.length === 0 || segments[segments.length - 1] === '..') segments.push(segment);
+    else segments.pop();
+  }
+  return { from, segments };
+}
+
+/** Do two lists of path segments agree on the end they share? */
+function sameEnd(a: readonly string[], b: readonly string[]): boolean {
+  const n = Math.min(a.length, b.length);
+  return n === 0 || a.slice(-n).every((segment, i) => segment === b[b.length - n + i]);
+}
+
+/**
+ * May two locations be the same? Paths with the same start are compared in
+ * full. `data/in.xml`, relative to the unknown directory the program runs in,
+ * and `app/data/in.xml`, found from a module, can only be the same file when
+ * one ends with the other.
+ */
+function mayBeSame(a: Location, b: Location): boolean {
+  if (a.from === b.from) return a.segments.join('/') === b.segments.join('/');
+  const known = (l: Location): string[] => l.segments.filter(s => s !== '..');
+  return sameEnd(known(a), known(b));
+}
+
+/**
+ * May a write to `written` (from `writtenPaths`) reach the file at `path`?
+ *
+ * Whole paths are compared when `written` is fully resolved. Otherwise the
+ * known part decides: for `f'{folder}/in.xml'` what follows the unknown part,
+ * and for `f'data/{name}.xml'` the folder and what is known of the name.
+ */
+function mayReach(written: string, path: string): boolean {
+  const target = locate(path);
+  if (!written.includes(UNKNOWN)) return mayBeSame(locate(written), target);
+  const file = target.segments[target.segments.length - 1] ?? '';
+  const cut = written.lastIndexOf('/');
+  const name = written.slice(cut + 1);
+  if (name.includes(UNKNOWN)) {
+    const folder = locate(written.slice(0, cut + 1));
+    return mayBeSame(folder, { ...target, segments: target.segments.slice(0, -1) }) &&
+      file.startsWith(name.slice(0, name.indexOf(UNKNOWN))) &&
+      file.endsWith(name.slice(name.lastIndexOf(UNKNOWN) + 1));
+  }
+  const tail = written.slice(written.lastIndexOf(UNKNOWN) + 1).split('/').slice(1);
+  return tail.includes('..') ? name === file : sameEnd(tail.filter(s => s !== '' && s !== '.'), target.segments);
+}
+
+/** Is enough of the path known for `mayReach` to compare: the file name, or the folder it is in? */
+function saysWhere(written: string): boolean {
+  const cut = written.lastIndexOf('/');
+  const name = written.slice(cut + 1);
+  if (name === '') return false;
+  return !name.includes(UNKNOWN) || (cut < 0 ? !name.startsWith(UNKNOWN) : !written.slice(0, cut).includes(UNKNOWN));
+}
+
+/** What a project scan knows that one file cannot show (`python-project-constants.ts`). */
+export interface PythonProjectFacts {
+  /** Fixed constants of other project modules, by the qualified name this file imports them under. */
+  constants: ReadonlyMap<string, string>;
+  /** Files the project's Python code writes, as `writtenPaths` gives them. */
+  writes: readonly string[];
+}
+
 /** Resolves fixed paths in one parsed Python file. */
 export class PythonFixedPaths {
   private readonly scopes = new Map<number, Scope>();
@@ -149,8 +270,13 @@ export class PythonFixedPaths {
   /** Did the path resolved last use a constant of another module? */
   private usedImport = false;
 
-  /** `imports`: fixed constants of other project modules, by the qualified name this file imports them under. */
-  constructor(private readonly root: SyntaxNode, private readonly imports?: ReadonlyMap<string, string>) {
+  /** The module's own path: `__file__`. */
+  private readonly moduleFile: string;
+
+  constructor(private readonly root: SyntaxNode, filePath: string, private readonly project?: PythonProjectFacts) {
+    const file = filePath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').split('/');
+    const name = file.pop() ?? '';
+    this.moduleFile = `${DIR_OPEN}${file.join(DIR_SLASH)}${DIR_CLOSE}/${name}`;
     const stack: SyntaxNode[] = [root];
     for (let node = stack.pop(); node; node = stack.pop()) {
       if (node.type === 'call') this.calls.push(node);
@@ -178,8 +304,8 @@ export class PythonFixedPaths {
 
   /**
    * True when the first argument of `call` is a file bundled with the code, by
-   * path or as a handle opened for reading, and nothing in this file may write
-   * to that file.
+   * path or as a handle opened for reading, and nothing in this file, or in the
+   * project files the caller read, may write to that file.
    */
   opensBundledFile(call: SyntaxNode): boolean {
     const source = callArguments(call)?.positional[0];
@@ -188,7 +314,22 @@ export class PythonFixedPaths {
     if (!path || NOT_BUNDLED_RE.test(path)) return false;
     // `settings.BASE_DIR + '/media/in.xml'`: another module may well write there.
     if (this.usedImport && namesRuntimeFolder(path)) return false;
-    return !this.calls.some(other => this.mayWrite(other, path));
+    return !this.calls.some(other => this.mayWrite(other, path)) &&
+      !this.project?.writes.some(written => mayReach(written, path));
+  }
+
+  /**
+   * The files this module's calls write, for `PythonProjectFacts.writes`: a
+   * path text whose unresolved parts are marked. A write whose target says
+   * neither the file name nor the folder is left out: it could be any file, and
+   * would make every parse in the project report.
+   */
+  writtenPaths(): string[] {
+    const out = new Set<string>();
+    for (const call of this.calls) {
+      for (const path of this.targetsOf(call)) if (saysWhere(path)) out.add(path);
+    }
+    return [...out];
   }
 
   /** Names this module binds once, at its top level, to a fixed path or string. */
@@ -227,42 +368,39 @@ export class PythonFixedPaths {
     return this.writeTarget(node) === null ? this.fixedPath(args.positional[0]) : null;
   }
 
-  /** The path `node` evaluates to, with the module's location as a placeholder; null when not provably fixed. */
-  private fixedPath(node: SyntaxNode, active: ReadonlySet<number> = new Set()): string | null {
-    if (active.has(node.id)) return null;
+  /** The path `node` evaluates to; null when not provably fixed. */
+  private fixedPath(node: SyntaxNode): string | null {
+    const path = this.pathText(node);
+    return path.includes(UNKNOWN) ? null : path;
+  }
+
+  /** The path `node` evaluates to, with `UNKNOWN` for each part that is not provably fixed. */
+  private pathText(node: SyntaxNode, active: ReadonlySet<number> = new Set()): string {
+    if (active.has(node.id)) return UNKNOWN;
     const seen = new Set(active).add(node.id);
-    const path = (n: SyntaxNode | null | undefined) => (n ? this.fixedPath(n, seen) : null);
-    const join = (nodes: SyntaxNode[]): string | null => {
-      const parts = nodes.map(path);
-      if (parts.length === 0 || !parts.every((p): p is string => p !== null)) return null;
-      // An absolute part discards what stands before it.
-      return parts.reduce((left, right) => (right.startsWith('/') ? right : `${left}/${right}`));
-    };
+    const path = (n: SyntaxNode | null | undefined): string => (n ? this.pathText(n, seen) : UNKNOWN);
+    const join = (nodes: SyntaxNode[]): string => (nodes.length > 0 ? nodes.map(path).reduce(joinPaths) : UNKNOWN);
 
     switch (node.type) {
       case 'identifier': {
         const binding = this.resolve(node.text, node);
-        if (binding === 'unbound') return node.text === '__file__' ? MODULE_FILE : null;
+        if (binding === 'unbound') return node.text === '__file__' ? this.moduleFile : UNKNOWN;
         if (binding?.imported) return this.importedConstant(binding.imported);
         return path(binding?.value);
       }
       case 'parenthesized_expression': {
         const inner = namedChildren(node);
-        return inner.length === 1 ? path(inner[0]) : null;
+        return inner.length === 1 ? path(inner[0]) : UNKNOWN;
       }
-      case 'concatenated_string': {
-        const parts = namedChildren(node).map(path);
-        return parts.every((p): p is string => p !== null) ? parts.join('') : null;
-      }
+      case 'concatenated_string':
+        return namedChildren(node).map(path).join('');
       case 'string': {
         let text = '';
         for (const part of namedChildren(node)) {
           if (part.type === 'string_content') text += part.text;
           if (part.type !== 'interpolation') continue;
           const inner = namedChildren(part);
-          const value = inner.length === 1 ? path(inner[0]) : null;
-          if (value === null) return null;
-          text += value;
+          text += inner.length === 1 ? path(inner[0]) : UNKNOWN;
         }
         return text;
       }
@@ -270,53 +408,52 @@ export class PythonFixedPaths {
         const left = node.childForFieldName('left');
         const right = node.childForFieldName('right');
         const operator = node.childForFieldName('operator')?.type;
-        if (!left || !right) return null;
+        if (!left || !right) return UNKNOWN;
         if (operator === '/') return join([left, right]);
-        if (operator !== '+') return null;
-        const [a, b] = [path(left), path(right)];
-        return a !== null && b !== null ? a + b : null;
+        return operator === '+' ? path(left) + path(right) : UNKNOWN;
       }
       case 'attribute': {
-        if (node.childForFieldName('attribute')?.text === 'parent') return path(node.childForFieldName('object'));
+        if (node.childForFieldName('attribute')?.text === 'parent') return parentOf(path(node.childForFieldName('object')));
         // `helpers.utils.RES_DIR`
-        const name = this.imports ? this.qualifiedName(node) : null;
-        return name ? this.importedConstant(name) : null;
+        const name = this.project ? this.qualifiedName(node) : null;
+        return name ? this.importedConstant(name) : UNKNOWN;
       }
       case 'subscript': {
         // `Path(__file__).parents[1]`
         const value = node.childForFieldName('value');
         const index = node.childForFieldName('subscript');
-        return value?.type === 'attribute' &&
-          value.childForFieldName('attribute')?.text === 'parents' &&
-          index?.type === 'integer'
-          ? path(value.childForFieldName('object'))
-          : null;
+        if (value?.type !== 'attribute' || value.childForFieldName('attribute')?.text !== 'parents') return UNKNOWN;
+        if (index?.type !== 'integer') return UNKNOWN;
+        let text = path(value.childForFieldName('object'));
+        for (let up = Math.min(Number(index.text) || 0, 64); up >= 0; up--) text = parentOf(text);
+        return text;
       }
       case 'call': {
         const args = callArguments(node);
         const fn = node.childForFieldName('function');
-        if (!args || !fn || args.keywords.size > 0) return null;
+        if (!args || !fn || args.keywords.size > 0) return UNKNOWN;
         const { positional } = args;
         const name = this.qualifiedName(fn);
         if (name === 'os.path.join' || (name && PATHLIB_CLASSES.has(name))) return join(positional);
-        if (name && (name === 'str' || OS_PATH_HELPERS.has(name))) {
-          return positional.length === 1 ? path(positional[0]) : null;
+        if (name === 'os.path.dirname') return positional.length === 1 ? parentOf(path(positional[0])) : UNKNOWN;
+        if (name && (name === 'str' || OS_PATH_SAME.has(name))) {
+          return positional.length === 1 ? path(positional[0]) : UNKNOWN;
         }
-        if (name || fn.type !== 'attribute') return null;
+        if (name || fn.type !== 'attribute') return UNKNOWN;
         const object = fn.childForFieldName('object');
         const method = fn.childForFieldName('attribute')?.text ?? '';
-        if (!object) return null;
+        if (!object) return UNKNOWN;
         if (method === 'joinpath') return join([object, ...positional]);
-        return PATHLIB_SAME_PATH.has(method) && positional.length === 0 ? path(object) : null;
+        return PATHLIB_SAME_PATH.has(method) && positional.length === 0 ? path(object) : UNKNOWN;
       }
       default:
-        return null;
+        return UNKNOWN;
     }
   }
 
-  private importedConstant(name: string): string | null {
-    const text = this.imports?.get(name);
-    if (text === undefined) return null;
+  private importedConstant(name: string): string {
+    const text = this.project?.constants.get(name);
+    if (text === undefined) return UNKNOWN;
     this.usedImport = true;
     return text;
   }
@@ -465,6 +602,33 @@ export class PythonFixedPaths {
     if (target === null) return false;
     const file = target === 'unknown' ? undefined : this.fixedPath(target)?.split('/').pop();
     return !file || !/\.\w+$/.test(file) || file === path.split('/').pop();
+  }
+
+  /** The paths `call` may write, for other files to compare with; unlike `writeTarget`, reads keywords. */
+  private targetsOf(call: SyntaxNode): string[] {
+    const fn = call.childForFieldName('function');
+    const args = callArguments(call);
+    if (!fn || !args) return [];
+    const { positional, keywords } = args;
+    const name = this.qualifiedName(fn);
+    const object = fn.type === 'attribute' ? fn.childForFieldName('object') : null;
+    const method = fn.type === 'attribute' ? fn.childForFieldName('attribute')?.text ?? '' : fn.text;
+    const text = (node: SyntaxNode | null | undefined): string => (node ? this.pathText(node) : UNKNOWN);
+
+    if (name && WRITES_SECOND_ARG.has(name)) {
+      const target = text(positional[1] ?? keywords.get('dst') ?? keywords.get('filename'));
+      if (!WRITES_INTO_DIRECTORY.has(name) || target.includes(UNKNOWN)) return [target];
+      const source = text(positional[0] ?? keywords.get('src')).split('/').pop() ?? '';
+      return [target, joinPaths(target, source.includes(UNKNOWN) ? UNKNOWN : source)];
+    }
+    if (method === 'write_text' || method === 'write_bytes') return [text(object)];
+    if (method === 'save') return [text(positional[0] ?? keywords.get('dst'))];
+    // `Path(tmp).replace(target)`; `str.replace` takes two arguments.
+    if (object && (method === 'rename' || method === 'replace')) return positional.length === 1 ? [text(positional[0])] : [];
+    if (method !== 'open' || this.writeTarget(call) === null) return [];
+    // `open(path, 'w')`, `Path(path).open('w')`, `aiofiles.open(path, 'w')`.
+    const first = positional[0] ?? keywords.get('file');
+    return object ? [text(object), text(positional.length > 1 ? first : null)] : [text(first)];
   }
 
   /** What `call` writes to: null when it writes no file, `'unknown'` when it may write any. */
