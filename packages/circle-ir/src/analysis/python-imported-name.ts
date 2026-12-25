@@ -72,13 +72,40 @@ function pythonForLoopBinds(code: string, name: string): boolean {
   return new RegExp(`\\bfor\\b[^\\n]*\\b${name}\\b`).test(code);
 }
 
-/** Parameter named `name` in a def or lambda, including typed signatures. */
-function pythonDefOrLambdaBindsParameter(code: string, name: string): boolean {
-  for (const m of code.matchAll(/\bdef\s+\w+\s*\(([^)]*)\)/g)) {
-    if (pythonParamListContains(m[1], name)) return true;
+function pythonBalancedSlice(code: string, openIndex: number, openCh: string, closeCh: string): string | null {
+  if (code[openIndex] !== openCh) return null;
+  let depth = 0;
+  for (let i = openIndex; i < code.length; i++) {
+    const ch = code[i];
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return code.slice(openIndex + 1, i);
+    }
   }
-  for (const m of code.matchAll(/\blambda\s+([^:]*):/g)) {
-    if (pythonParamListContains(m[1], name)) return true;
+  return null;
+}
+
+/** Parameter named `name` in a def or lambda, including typed signatures and nested parens in defaults. */
+function pythonDefOrLambdaBindsParameter(code: string, name: string): boolean {
+  for (const m of code.matchAll(/\bdef\s+\w+\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const params = pythonBalancedSlice(code, openIdx, '(', ')');
+    if (params !== null && pythonParamListContains(params, name)) return true;
+  }
+  for (const m of code.matchAll(/\blambda[ \t]+/g)) {
+    let i = m.index! + m[0].length;
+    const start = i;
+    let depth = 0;
+    for (; i < code.length; i++) {
+      const ch = code[i];
+      if (ch === '(' || ch === '[' || ch === '{') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}') depth--;
+      else if (ch === ':' && depth === 0) {
+        if (pythonParamListContains(code.slice(start, i), name)) return true;
+        break;
+      }
+    }
   }
   return false;
 }

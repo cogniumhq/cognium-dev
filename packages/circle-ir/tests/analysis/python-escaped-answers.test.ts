@@ -61,6 +61,22 @@ def hello(request: object, render):
 `)).toEqual([4]);
   });
 
+  it('keeps XSS when a typed default contains parentheses (#1800)', async () => {
+    expect(await xss(`from django.shortcuts import render
+def hello(request: object, render=str()):
+    name = request.GET["name"]
+    return render(name)
+`)).toEqual([4]);
+  });
+
+  it('keeps XSS when an earlier typed default contains parentheses (#1800)', async () => {
+    expect(await xss(`from django.shortcuts import render
+def hello(timeout: int = int(1), render):
+    name = request.GET["name"]
+    return render(name)
+`)).toEqual([4]);
+  });
+
   it('keeps HTML built by hand in a view that also uses the shortcut', async () => {
     expect(await xss(`from django.http import HttpResponse
 from django.shortcuts import render
