@@ -1625,8 +1625,9 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // Template output sinks. `output` is classless (Java template engines /
   // Velocity), but Rust `std::process::Command::…output()` is process
   // execution, not HTML — it already fires the CWE-78 command_injection sink,
-  // so exclude Rust here to drop the spurious xss (cognium-dev#146).
-  { method: 'output', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], exclude_languages: ['rust'] },
+  // so exclude Rust here to drop the spurious xss (cognium-dev#146). In Python a
+  // bare `output(...)` is a function of the program's own.
+  { method: 'output', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], exclude_languages: ['rust', 'python'] },
   { method: 'setOutput', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   { method: 'writeAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0, 1] },
   // AntiSamy specific (SAX filters)

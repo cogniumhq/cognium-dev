@@ -5028,6 +5028,101 @@ export function javaWikiTagInheritedContextReceiver(
   return isTagSuper(enclosing.extends);
 }
 
+/**
+ * The bracketed text that opens at `open`, without comments and up to six
+ * lines on. Undefined when it does not close there, or when anything but a
+ * comment follows on the line where it closes (`… if raw else HttpResponse(x)`).
+ */
+function pythonBracketText(lines: readonly string[], row: number, open: number): string | undefined {
+  const text = lines.slice(row, row + 6).join('\n');
+  let out = '';
+  let depth = 0;
+  let quote = '';
+  for (let i = open; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\n') return undefined; // a triple-quoted text: not read
+      if (ch === '\\') out += text[i++];
+      else if (ch === quote) quote = '';
+    } else if (ch === '#') {
+      while (i + 1 < text.length && text[i + 1] !== '\n') i++;
+      continue;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if ((ch === ')' || ch === ']' || ch === '}') && --depth === 0) {
+      return /^[ \t]*(?:#|\n|$)/.test(text.slice(i + 1)) ? out.slice(1) : undefined;
+    }
+    out += text[i] ?? '';
+  }
+  return undefined;
+}
+
+const PY_RESPONSE_CALL_RE = /^\s*return\s+(?:[A-Za-z_]\w*\.)*(?:HttpResponse|StreamingHttpResponse|Response|StreamingResponse|PlainTextResponse)\s*\(/;
+// Types a browser shows or saves and never runs. Anything else stays reported:
+// HTML, XML (SVG with it), an unknown type, or several in one text.
+const PY_DATA_TYPE_RE =
+  /^(?:text\/(?:plain|csv|tab-separated-values|calendar|markdown|event-stream)|application\/(?:json|x-ndjson|octet-stream|pdf|zip|gzip)|image\/(?:png|jpeg|gif|webp|avif|x-icon)|(?:audio|video|font)\/[\w-]+)(?: ?; ?[\w-]+=[\w.-]+)?$/i;
+
+/**
+ * Does the `return` on this row answer with a literal content type a browser
+ * does not run, as in `return HttpResponse(text, content_type="text/plain")`?
+ * The type has to be an argument of the response call itself. A computed type,
+ * a second one, `headers` (which can carry another type) and `**options` say
+ * nothing, so they don't count.
+ */
+function pythonAnswersPlainData(lines: readonly string[], row: number): boolean {
+  const m = PY_RESPONSE_CALL_RE.exec(lines[row] ?? '');
+  if (!m) return false;
+  const args = pythonBracketText(lines, row, m[0].length - 1);
+  if (args === undefined) return false;
+  const types: string[] = [];
+  let computed = false;
+  for (const arg of splitTopLevel(args, ',')) {
+    if (/^\s*(?:\*\*|headers\s*=)/.test(arg)) return false;
+    const kw = /^(?:content_type|mimetype|media_type)\s*=(?!=)/.exec(arg.trim());
+    if (!kw) continue;
+    const literal = /^(["'])([^"'\\]*)\1$/.exec(arg.trim().slice(kw[0].length).trim());
+    if (literal) types.push(literal[2]);
+    else computed = true;
+  }
+  return !computed && types.length === 1 && PY_DATA_TYPE_RE.test(types[0].trim());
+}
+
+/**
+ * Is the `yield` on this row part of a generator that only fills answers with
+ * such a type? The generator has to be local to the view, so that nothing else
+ * can call it, and every use of its name has to be in one of those answers.
+ */
+function pythonYieldsPlainData(lines: readonly string[], row: number): boolean {
+  const defs: string[] = [];
+  let limit = /^\s*/.exec(lines[row])![0].length;
+  for (let k = row - 1; k >= 0 && limit > 0 && defs.length < 2; k--) {
+    const text = lines[k];
+    if (!text.trim() || text.trimStart().startsWith('#')) continue;
+    const at = /^\s*/.exec(text)![0].length;
+    if (at >= limit) continue;
+    limit = at;
+    if (/^\s*class\s/.test(text)) return false;
+    const def = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(text);
+    if (!def) continue;
+    // A decorator can hand the generator to others.
+    if (defs.length === 0 && /^\s*@/.test(lines[k - 1] ?? '')) return false;
+    defs.push(def[1]);
+  }
+  if (defs.length < 2) return false;
+  const use = new RegExp(`\\b${defs[0]}\\b`);
+  const own = new RegExp(`^\\s*(?:async\\s+)?def\\s+${defs[0]}\\s*\\(`);
+  let definitions = 0;
+  let answers = 0;
+  for (let k = 0; k < lines.length; k++) {
+    if (!use.test(lines[k]) || lines[k].trimStart().startsWith('#')) continue;
+    if (own.test(lines[k])) definitions++;
+    else if (pythonAnswersPlainData(lines, k)) answers++;
+    else return false;
+  }
+  return definitions === 1 && answers > 0;
+}
+
 export function findPythonReturnXSSSinks(
   sourceCode: string,
   taintedVars: Map<string, number>
@@ -5049,6 +5144,7 @@ export function findPythonReturnXSSSinks(
     if (!looksLikeHTML) continue;
     // #147 — Jinja2 safe render-context: skip safe literal-template shapes.
     if (isSafeJinjaReturnExpr(expr)) continue;
+    if (/^\s*yield\b/.test(line) ? pythonYieldsPlainData(lines, i) : pythonAnswersPlainData(lines, i)) continue;
     sinks.push({ sinkLine: i + 1 });
   }
 
@@ -13237,6 +13333,7 @@ export function findPythonFlaskStringConcatXssFindings(
 
       if (!hasTaintedVar && !inlineSource) continue;
       if (escapeWrapRe.test(expr)) continue;
+      if (/^yield\b/.test(trimmed) ? pythonYieldsPlainData(lines, li) : pythonAnswersPlainData(lines, li)) continue;
 
       const buildsHtml =
         (/['"`]\s*\+/.test(expr) || /\+\s*['"`]/.test(expr)) ||

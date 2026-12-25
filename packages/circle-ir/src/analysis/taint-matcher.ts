@@ -4,6 +4,7 @@
  * Matches method calls and annotations against taint configurations.
  */
 
+import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
@@ -3168,6 +3169,26 @@ function fileHasSafeJinjaEnvironment(sourceLines: string[] | undefined): boolean
   );
 }
 
+/**
+ * Django's `render(request, "page.html", context)` is not a template object's
+ * `.render(...)`: its first argument is the request, not HTML, and the template
+ * escapes the context values. The `render` row reads argument 0, so every view
+ * that had read the request, or was handed it, was reported.
+ */
+function isDjangoRenderShortcut(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+  sourceLines?: string[],
+): boolean {
+  if (language !== 'python' || pattern.type !== 'xss' || pattern.class) return false;
+  if (call.method_name !== 'render' || !sourceLines) return false;
+  const receiver = (call.receiver ?? '').trim();
+  if (receiver === '') return pythonNameIsOnly(sourceLines, 'render', 'django.shortcuts.render');
+  if (receiver === 'shortcuts') return pythonNameIsOnly(sourceLines, 'shortcuts', 'django.shortcuts');
+  return false;
+}
+
 function isSafeJinjaRenderCall(
   call: CallInfo,
   pattern: SinkPattern,
@@ -3686,6 +3707,10 @@ function findSinks(
         // auto-escapes context values by default. Tainted-template-source
         // variants (concat, identifier, function call) keep the sink.
         if (isSafeJinjaRenderCall(call, pattern, language, sourceLines)) {
+          continue;
+        }
+
+        if (isDjangoRenderShortcut(call, pattern, language, sourceLines)) {
           continue;
         }
 
