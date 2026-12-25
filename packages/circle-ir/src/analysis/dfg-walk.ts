@@ -251,13 +251,17 @@ function valueSpan(
 }
 
 /**
- * `value` with the test of a top-level `test ? a : b` blanked, or `value`
- * when it is not one. Line breaks are kept.
+ * `value` with the test of each top-level `test ? a : b` blanked. Each
+ * argument of a call (split at top-level commas) is judged on its own, so in
+ * `raw, b ? escape(b) : ''` only `b ` is blanked. Line breaks are kept.
  */
 function withoutTernaryTest(value: string): string {
+  let out = value;
   let depth = 0;
   let quote: string | null = null;
+  let start = 0;
   let question = -1;
+  let blanked = false;
   for (let i = 0; i < value.length; i++) {
     const c = value[i];
     if (quote) {
@@ -266,16 +270,23 @@ function withoutTernaryTest(value: string): string {
     } else if (c === '"' || c === "'" || c === '`') quote = c;
     else if (c === '(' || c === '[' || c === '{') depth++;
     else if (c === ')' || c === ']' || c === '}') depth--;
-    else if (depth === 0 && c === '?') {
+    else if (depth !== 0) continue;
+    else if (c === ',') {
+      start = i + 1;
+      question = -1;
+      blanked = false;
+    } else if (c === '?') {
       // `?.` and `??` are not the conditional operator.
       if (value[i + 1] === '?' || (value[i + 1] === '.' && !/\d/.test(value[i + 2] ?? ''))) {
         i++;
         continue;
       }
-      if (question < 0) question = i;
-    } else if (depth === 0 && c === ':' && question >= 0) {
-      return value.slice(0, question).replace(/[^\n]/g, ' ') + value.slice(question);
+      if (question < 0 && !blanked) question = i;
+    } else if (c === ':' && question >= 0) {
+      out = out.slice(0, start) + out.slice(start, question).replace(/[^\n]/g, ' ') + out.slice(question);
+      question = -1;
+      blanked = true;
     }
   }
-  return value;
+  return out;
 }

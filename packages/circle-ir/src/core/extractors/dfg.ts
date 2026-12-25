@@ -528,6 +528,18 @@ let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
  */
 let jsUpdateOwnUses = new Map<number, Set<number>>();
 
+/**
+ * The uses an in-place update links to, or undefined to link every use on its
+ * line. When the update reads a name with no reaching definition (a binding
+ * the graph does not model, such as `for (const { name } of req.body.items)
+ * h += name;`), the line is all there is to go on, so every use stays linked.
+ */
+function restrictedOwnUses(defId: number, usesOnLine: readonly DFGUse[]): Set<number> | undefined {
+  const own = jsUpdateOwnUses.get(defId);
+  if (!own) return undefined;
+  return usesOnLine.some(u => own.has(u.id) && u.def_id === null) ? undefined : own;
+}
+
 /** Nodes inside a value that have their own statements: their uses do not feed the value itself. */
 const JAVA_OWN_BODY_NODES = ['lambda_expression', 'class_body', 'switch_expression'];
 const JS_OWN_BODY_NODES = ['arrow_function', 'function_expression', 'function', 'generator_function', 'class', 'class_body', 'method_definition'];
@@ -2031,7 +2043,7 @@ function computeChains(defs: DFGDef[], uses: DFGUse[]): DFGChain[] {
     if (def.kind === 'local') {
       const usesOnLine = usesByLine.get(def.line) ?? [];
 
-      const own = jsUpdateOwnUses.get(def.id);
+      const own = restrictedOwnUses(def.id, usesOnLine);
       for (const use of usesOnLine) {
         if (own && !own.has(use.id)) continue;
         // If this use has a reaching def, create a chain

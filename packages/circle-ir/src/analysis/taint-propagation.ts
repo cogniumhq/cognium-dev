@@ -417,20 +417,67 @@ function sourceRootName(source: TaintSource): string | undefined {
 
 /**
  * #1754: `def` is a JS/TS in-place update (`x.push(…)`, `x += …`) on or just
- * after the source's line whose own value does not read the source:
+ * after the source's line whose own value does not carry the source:
  * `for (const k of Object.keys(req.query)) { where.push('col = ?'); }` adds a
  * constant. Such a def takes taint only through the values it reads.
+ *
+ * The value carries the source when it reads the source's root name, or a
+ * name that the source's line binds or reads and that is not itself seeded
+ * there: a destructured loop variable (`for (const [k, v] of
+ * Object.entries(req.query))`) or a callback parameter (`(err, data) => {`)
+ * has no seeded def, so the update is where its taint starts. `seeded` holds
+ * the names seeded on the source's line; taint reaches the update from those
+ * through the graph. False whenever the source's root name is unknown.
  */
 function updateLacksSource(
   def: DFGDef,
   source: TaintSource,
   lineText: (line: number) => string | undefined,
+  seeded: ReadonlySet<string>,
 ): boolean {
   const root = sourceRootName(source);
   if (!root) return false;
   const span = inPlaceUpdateSpan(def, lineText);
-  if (!span) return false;
-  return !new RegExp(`(?<![\\w$.])${root.replace(/\$/g, '\\$')}(?![\\w$])`).test(blankStringLiterals(span.text));
+  const sourceText = lineText(source.line);
+  if (!span || sourceText === undefined) return false;
+  const value = blankStringLiterals(span.text);
+  if (readsName(value, root)) return false;
+  // The source's line apart from this update's own text.
+  let rest = sourceText;
+  if (def.line === source.line && def.column !== undefined) {
+    const end = span.column + (span.text.split('\n', 1)[0] ?? '').length;
+    rest = rest.slice(0, def.column) + ' '.repeat(Math.max(0, end - def.column)) + rest.slice(end);
+  }
+  rest = blankStringLiterals(rest);
+  for (const name of readNames(value)) {
+    if (!seeded.has(name) && readsName(rest, name)) return false;
+  }
+  return true;
+}
+
+/** Whether `text` has `name` as a whole identifier, not after a `.`. */
+function readsName(text: string, name: string): boolean {
+  return new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(text);
+}
+
+/** The identifiers `text` reads: not property names after a `.`, and not names it calls. */
+function readNames(text: string): Set<string> {
+  const names = new Set<string>();
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (!/[A-Za-z_$]/.test(c) || (i > 0 && /[\w$.]/.test(text[i - 1]))) {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < text.length && /[\w$]/.test(text[j])) j++;
+    let k = j;
+    while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k++;
+    if (text[k] !== '(') names.add(text.slice(i, j));
+    i = j;
+  }
+  return names;
 }
 
 /** Locations of sources that name exactly one parameter binding (#586, #587). */
@@ -666,10 +713,13 @@ function findInitialTaint(
 
     const consumedParams = jsLike ? paramsConsumedBySourceCall(source, defsOnLine, callsByLine.get(source.line)) : null;
 
+    // #1754: in-place updates on the source line are decided once the other
+    // seeds on the line are known.
+    const updatesOnLine: DFGDef[] = [];
+    const seededBefore = tainted.length;
     for (const def of defsOnLine) {
       if (seedable && !seedable.has(def.id)) continue;
       if (consumedParams?.has(def.variable)) continue;
-      if (jsLike && lineText && updateLacksSource(def, source, lineText)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
       // cognium-dev #308 (from cognium-ai#326 / #289): an
       // `interprocedural_param` source names exactly one parameter
@@ -700,6 +750,22 @@ function findInitialTaint(
       if (source.type === 'interprocedural_param' && def.kind !== 'param') {
         continue;
       }
+      if (jsLike && lineText && inPlaceUpdateSpan(def, lineText)) {
+        updatesOnLine.push(def);
+        continue;
+      }
+      tainted.push({
+        variable: def.variable,
+        defId: def.id,
+        line: def.line,
+        sourceType: source.type,
+        sourceLine: source.line,
+        confidence: source.confidence,
+      });
+    }
+    const seededOnLine = new Set(tainted.slice(seededBefore).map(t => t.variable));
+    for (const def of updatesOnLine) {
+      if (lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
       tainted.push({
         variable: def.variable,
         defId: def.id,
@@ -758,12 +824,9 @@ function findInitialTaint(
     for (const def of defsNextLine) {
       if (nextCatchNames?.has(def.variable)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
-      if (jsLike && lineText && updateLacksSource(def, source, lineText)) continue;
-      // An in-place update reads only what its own value names (#1754).
-      const nextText = (jsLike && lineText ? inPlaceUpdateSpan(def, lineText)?.text : undefined)
-        ?? lineText?.(source.line + 1);
+      if (jsLike && lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
       if (openedParams && !openedParams.some(p =>
-        new RegExp(`(?<![\\w$.])${p.replace(/\$/g, '\\$')}(?![\\w$])`).test(nextText ?? p))) continue;
+        new RegExp(`(?<![\\w$.])${p.replace(/\$/g, '\\$')}(?![\\w$])`).test(lineText?.(source.line + 1) ?? p))) continue;
       // Only include if there's a call on the source line
       const callsOnSourceLine = callsByLine.get(source.line) ?? [];
       if (callsOnSourceLine.length > 0) {

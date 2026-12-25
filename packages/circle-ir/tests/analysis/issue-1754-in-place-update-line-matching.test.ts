@@ -23,7 +23,7 @@ const route = (form: Form, body: string, sink = 'res.send(READ);'): string => {
   const init = form === 'push' ? 'const parts = [];' : "let parts = '';";
   const read = form === 'push' ? "parts.join('')" : 'parts';
   const add = (v: string) => (form === 'push' ? `parts.push(${v})` : `parts += ${v}`);
-  const code = body.replace(/ADD\(((?:[^()]|\([^()]*\))*)\)/g, (_m, v: string) => add(v));
+  const code = body.replace(/ADD\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g, (_m, v: string) => add(v));
   return `const express = require('express');
 const escapeHtml = require('escape-html');
 const db = require('./db');
@@ -213,6 +213,95 @@ app.get('/r', (req, res) => {
       it(`${form}: a raw value read only by the test stays clean`, async () => {
         const body = "  for (const p of String(req.query.q).split(',')) ADD(p === 'a' ? escapeHtml(p) : 'x');";
         expect(await reports(route(form, body))).toBe(false);
+      });
+    }
+  });
+
+  describe('names the source line binds without a seeded def', () => {
+    for (const form of FORMS) {
+      it(`${form}: a destructured [k, v] loop variable on the next line reports`, async () => {
+        const body = `  for (const [k, v] of Object.entries(req.query)) {
+    ADD(k + '=' + v);
+  }`;
+        expect(await reports(route(form, body))).toBe(true);
+      });
+
+      it(`${form}: a destructured [k, v] loop variable in a one-line loop reports`, async () => {
+        const body = "  for (const [k, v] of Object.entries(req.query)) ADD(k + '=' + v);";
+        expect(await reports(route(form, body))).toBe(true);
+      });
+
+      it(`${form}: a destructured { name } loop variable reports`, async () => {
+        expect(await reports(route(form, '  for (const { name } of req.body.items) ADD(name);'))).toBe(true);
+      });
+
+      it(`${form}: a for-in key reports`, async () => {
+        expect(await reports(route(form, '  for (const k in req.query) ADD(k);'))).toBe(true);
+      });
+    }
+
+    // The callback shapes are `+=` only: the graph makes no def for `push` on
+    // an array declared outside the callback (it has no reaching def in the
+    // callback's own scope), on main as well.
+    for (const [label, opener] of [
+      ['an arrow callback', "fs.readFile('/etc/app.conf', 'utf8', (err, data) => {"],
+      ['a function callback', "fs.readFile('/etc/app.conf', 'utf8', function (err, data) {"],
+    ] as const) {
+      it(`plus: ${label} parameter added on the next line reaches exec`, async () => {
+        const code = `const fs = require('fs');
+const { exec } = require('child_process');
+function run() {
+  let cmd = 'cat ';
+  ${opener}
+    cmd += data;
+    exec(cmd);
+  });
+}
+`;
+        expect(await reports(code, 'command_injection')).toBe(true);
+      });
+    }
+
+    it('plus: a callback parameter inside an Express handler reaches res.send', async () => {
+      const code = `const express = require('express');
+const fs = require('fs');
+const app = express();
+app.get('/f', (req, res) => {
+  let html = '<pre>';
+  fs.readFile('/var/data/notes.txt', 'utf8', (err, data) => {
+    html += data;
+    res.send(html);
+  });
+});
+`;
+      expect(await reports(code)).toBe(true);
+    });
+  });
+
+  describe('a conditional after a raw value in the same update', () => {
+    it('push: a raw argument before a conditional argument reports', async () => {
+      const body = "  ADD(req.query.q, req.query.b ? escapeHtml(req.query.b) : '');";
+      expect(await reports(route('push', body))).toBe(true);
+    });
+
+    it('push: the same in a one-line loop reports', async () => {
+      const body = "  for (const p of String(req.query.q).split(',')) ADD('<td>' + p + '</td>', p ? escapeHtml(p) : '');";
+      expect(await reports(route('push', body))).toBe(true);
+    });
+
+    it('plus: a raw value before a parenthesised conditional reports', async () => {
+      const body = "  ADD(req.query.q + (req.query.b ? escapeHtml(req.query.b) : ''));";
+      expect(await reports(route('plus', body))).toBe(true);
+    });
+
+    it('plus: the same in a one-line loop reports', async () => {
+      const body = "  for (const p of String(req.query.q).split(',')) ADD(p + (p ? escapeHtml(p) : ''));";
+      expect(await reports(route('plus', body))).toBe(true);
+    });
+
+    for (const form of FORMS) {
+      it(`${form}: a conditional whose test reads the request and whose values are clean stays clean`, async () => {
+        expect(await reports(route(form, "  ADD(req.query.raw ? escapeHtml(req.query.q) : '');"))).toBe(false);
       });
     }
   });
