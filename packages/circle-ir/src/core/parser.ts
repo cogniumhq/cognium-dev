@@ -520,12 +520,10 @@ export function isInitialized(): boolean {
 
 /**
  * `SupportedLanguage` values `analyze()` does not parse by default (#1307).
- * `tree-sitter-c.wasm` ships so callers can load and parse C (#1656); C
- * analysis is not implemented, so `c` stays in this set and `analyze()`
- * reports the file unsupported unless the caller configured a grammar.
- * `cpp` has no bundled grammar.
+ * `cpp` has no bundled grammar. C ships `tree-sitter-c.wasm` (#1656) and is
+ * parsed by `analyze()` (#1728).
  */
-const LANGUAGES_WITHOUT_BUNDLED_GRAMMAR: ReadonlySet<SupportedLanguage> = new Set<SupportedLanguage>(['c', 'cpp']);
+const LANGUAGES_WITHOUT_BUNDLED_GRAMMAR: ReadonlySet<SupportedLanguage> = new Set<SupportedLanguage>(['cpp']);
 
 /**
  * Whether `analyze()` will parse `language` by default: a grammar ships in

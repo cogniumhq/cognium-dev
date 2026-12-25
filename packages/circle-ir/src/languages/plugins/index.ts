@@ -13,6 +13,7 @@ export { HtmlPlugin } from './html.js';
 export { VuePlugin } from './vue.js';
 export { GoPlugin } from './go.js';
 export { CSharpPlugin } from './csharp.js';
+export { CPlugin } from './c.js';
 
 import { registerLanguage } from '../registry.js';
 import type { LanguagePlugin } from '../types.js';
@@ -25,6 +26,7 @@ import { HtmlPlugin } from './html.js';
 import { VuePlugin } from './vue.js';
 import { GoPlugin } from './go.js';
 import { CSharpPlugin } from './csharp.js';
+import { CPlugin } from './c.js';
 
 /**
  * Fresh instances of every built-in language plugin, unregistered. The single
@@ -43,6 +45,7 @@ export function createBuiltinPlugins(): LanguagePlugin[] {
     new VuePlugin(),
     new GoPlugin(),
     new CSharpPlugin(),
+    new CPlugin(),
   ];
 }
 

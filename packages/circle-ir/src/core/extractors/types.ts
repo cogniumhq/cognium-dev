@@ -110,6 +110,9 @@ export function extractTypes(
   if (effectiveLanguage === 'bash') {
     return extractBashTypes(tree, cache);
   }
+  if (effectiveLanguage === 'c') {
+    return extractCTypes(tree, cache);
+  }
   return extractJavaTypes(tree, cache, options);
 }
 
@@ -983,6 +986,87 @@ function extractPythonMethodInfo(node: Node): MethodInfo {
 function extractPythonFunctionInfo(node: Node): MethodInfo {
   // Same as method info extraction
   return extractPythonMethodInfo(node);
+}
+
+/**
+ * Extract C types — module-level functions with bodies (#1728).
+ */
+function extractCTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
+  const methods: MethodInfo[] = [];
+  const functions = getNodesFromCache(tree.rootNode, 'function_definition', cache);
+  for (const func of functions) {
+    if (!func.childForFieldName('body')) continue;
+    methods.push(extractCFunctionInfo(func));
+  }
+
+  return [{
+    name: '<module>',
+    kind: 'class',
+    package: null,
+    extends: null,
+    implements: [],
+    annotations: [],
+    methods,
+    fields: [],
+    start_line: 1,
+    end_line: tree.rootNode.endPosition.row + 1,
+  }];
+}
+
+function cFunctionNameFromDeclarator(declarator: Node): string | null {
+  if (declarator.type === 'identifier') {
+    return getNodeText(declarator);
+  }
+  const inner = declarator.childForFieldName('declarator');
+  if (inner) {
+    return cFunctionNameFromDeclarator(inner);
+  }
+  return null;
+}
+
+function extractCFunctionInfo(node: Node): MethodInfo {
+  const declarator = node.childForFieldName('declarator');
+  const name = declarator ? cFunctionNameFromDeclarator(declarator) ?? 'anonymous' : 'anonymous';
+  const parameters = declarator ? extractCParameters(declarator) : [];
+
+  const modifiers: string[] = [];
+  for (let i = 0; i < node.childCount; i++) {
+    const child = node.child(i);
+    if (child?.type === 'storage_class_specifier' && getNodeText(child) === 'static') {
+      modifiers.push('static');
+    }
+  }
+
+  return {
+    name,
+    return_type: null,
+    parameters,
+    annotations: [],
+    modifiers,
+    start_line: node.startPosition.row + 1,
+    end_line: node.endPosition.row + 1,
+  };
+}
+
+function extractCParameters(functionDeclarator: Node): ParameterInfo[] {
+  const paramsNode = functionDeclarator.childForFieldName('parameters');
+  if (!paramsNode) return [];
+
+  const parameters: ParameterInfo[] = [];
+  for (let i = 0; i < paramsNode.namedChildCount; i++) {
+    const param = paramsNode.namedChild(i);
+    if (!param || param.type !== 'parameter_declaration') continue;
+    const decl = param.childForFieldName('declarator');
+    const paramName = decl ? cFunctionNameFromDeclarator(decl) : null;
+    if (!paramName) continue;
+    parameters.push({
+      name: paramName,
+      type: null,
+      annotations: [],
+      line: param.startPosition.row + 1,
+    });
+  }
+  return parameters;
 }
 
 /**

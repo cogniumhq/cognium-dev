@@ -132,6 +132,10 @@ export function extractCalls(
     return extractBashCalls(tree, cache);
   }
 
+  if (detectedLanguage === 'c') {
+    return extractCCalls(tree, cache);
+  }
+
   if (isRust) {
     return extractRustCalls(tree, cache);
   }
@@ -4205,6 +4209,83 @@ function extractGoTypeLastSegment(typeNode: Node): string | null {
   }
   if (typeNode.type === 'type_identifier' || typeNode.type === 'identifier') {
     return getNodeText(typeNode);
+  }
+  return null;
+}
+
+/** C call extraction (#1728). */
+function extractCCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
+  const calls: CallInfo[] = [];
+  const functionNames = new Set<string>();
+  for (const func of getNodesFromCache(tree.rootNode, 'function_definition', cache)) {
+    const declarator = func.childForFieldName('declarator');
+    if (!declarator) continue;
+    const name = cCallFunctionNameFromDeclarator(declarator);
+    if (name) functionNames.add(name);
+  }
+
+  for (const callNode of getNodesFromCache(tree.rootNode, 'call_expression', cache)) {
+    const funcNode = callNode.childForFieldName('function');
+    if (!funcNode) continue;
+
+    const methodName = getNodeText(funcNode);
+    const argsNode = callNode.childForFieldName('arguments');
+    const args: ArgumentInfo[] = [];
+    if (argsNode) {
+      for (let i = 0; i < argsNode.namedChildCount; i++) {
+        const arg = argsNode.namedChild(i);
+        if (!arg) continue;
+        const expression = getNodeText(arg);
+        args.push({
+          position: args.length,
+          expression,
+          value: expression,
+        });
+      }
+    }
+
+    const localFn = funcNode.type === 'identifier' && functionNames.has(methodName);
+    calls.push({
+      method_name: methodName,
+      receiver: null,
+      arguments: args,
+      location: {
+        line: callNode.startPosition.row + 1,
+        column: callNode.startPosition.column,
+      },
+      in_method: findCEnclosingFunction(callNode),
+      resolved: localFn,
+      resolution: localFn
+        ? { status: 'resolved', target: methodName }
+        : undefined,
+    });
+  }
+
+  return calls;
+}
+
+function cCallFunctionNameFromDeclarator(declarator: Node): string | null {
+  if (declarator.type === 'identifier') {
+    return getNodeText(declarator);
+  }
+  const inner = declarator.childForFieldName('declarator');
+  if (inner) {
+    return cCallFunctionNameFromDeclarator(inner);
+  }
+  return null;
+}
+
+function findCEnclosingFunction(node: Node): string | null {
+  let current: Node | null = node.parent;
+  while (current) {
+    if (current.type === 'function_definition') {
+      const declarator = current.childForFieldName('declarator');
+      if (declarator) {
+        return cCallFunctionNameFromDeclarator(declarator);
+      }
+      return null;
+    }
+    current = current.parent;
   }
   return null;
 }

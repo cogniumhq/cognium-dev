@@ -983,6 +983,11 @@ function getNodeTypesForLanguage(language: SupportedLanguage): Set<string> {
         'command', 'function_definition', 'variable_assignment', 'declaration_command',
         'if_statement', 'for_statement', 'c_style_for_statement', 'while_statement',
       ]);
+    case 'c':
+      return new Set([
+        'function_definition', 'call_expression', 'declaration', 'parameter_declaration',
+        'compound_statement', 'expression_statement', 'return_statement',
+      ]);
     case 'html':
     case 'vue':
       return new Set([
@@ -1403,9 +1408,7 @@ async function analyzeFile(
     }
   };
 
-  // #1307: C and C++ analysis is not implemented. Report the file as
-  // unsupported unless the caller configured a grammar. The C grammar ships
-  // as `tree-sitter-c.wasm` so callers can load and parse C (#1656).
+  // #1307: C++ has no bundled grammar. C ships `tree-sitter-c.wasm` (#1656/#1728).
   if (!hasGrammar(parseGrammar)) {
     return unsupportedLanguageIR(code, filePath, language);
   }
