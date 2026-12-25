@@ -1872,6 +1872,37 @@ function csharpSimpleTypeName(type: string | null | undefined): string | undefin
   return simple && simple !== 'var' ? simple : undefined;
 }
 
+/** Classless `Execute*` SQL sinks whose arg 0 is never raw SQL text (#1715 S1). */
+const CSHARP_CLASSLESS_SQL_EXECUTE_METHODS = new Set([
+  'Execute',
+  'ExecuteAsync',
+  'ExecuteScalar',
+  'ExecuteScalarAsync',
+]);
+
+/**
+ * Polly / EF execution-strategy / generic-helper `Execute*` passes a lambda or
+ * delegate as arg 0, not SQL. The classless registry row still matches on name
+ * alone (#1715).
+ */
+function isCSharpClasslessSqlExecuteOnDelegateArg(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+): boolean {
+  if (language !== 'csharp') return false;
+  if (pattern.type !== 'sql_injection' || pattern.class) return false;
+  if (!CSHARP_CLASSLESS_SQL_EXECUTE_METHODS.has(call.method_name)) return false;
+  const arg0 = call.arguments.find((a) => a.position === 0);
+  if (!arg0?.expression) return false;
+  const expr = arg0.expression.trim();
+  // Anchor at the head of the argument: SQL text can itself contain `=>`
+  // (Oracle named arguments, `ids.Select(i => …)` inside a concatenation).
+  if (/^(?:async\s+)?(?:static\s+)?(?:\([^()]*\)|[A-Za-z_]\w*)\s*=>/.test(expr)) return true;
+  if (/^(?:async\s+)?delegate\b/.test(expr)) return true;
+  return false;
+}
+
 /**
  * True when a C# `ExecuteAsync` call is a GraphQL document execution, not
  * Dapper / ADO.NET SQL (#1662).
@@ -3208,6 +3239,10 @@ function findSinks(
         // document, not SQL. The classless Dapper `ExecuteAsync` sink would
         // otherwise match (#1662).
         if (isCSharpGraphQlExecuteAsync(call, pattern, language, sourceLines)) {
+          continue;
+        }
+
+        if (isCSharpClasslessSqlExecuteOnDelegateArg(call, pattern, language)) {
           continue;
         }
 
