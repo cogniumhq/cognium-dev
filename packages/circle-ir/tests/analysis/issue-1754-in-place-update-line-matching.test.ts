@@ -1,0 +1,187 @@
+/**
+ * cognium-dev#1754: JS/TS `+=` and `push` / `unshift` matched sanitizers and
+ * sources by line, not by the value the update adds.
+ *
+ * - The graph linked every use on an update's line to it, so the test of
+ *   `if (!req.query.name) errors.push('…')` fed `errors`.
+ * - Every def on a source line was seeded, so a constant pushed in a loop
+ *   whose header reads the request was tainted.
+ * - A sanitizer was credited to the update when it sat on the update's line,
+ *   wherever on the line it was, and not when the update's value went on to
+ *   the next lines.
+ *
+ * Each shape runs in both forms. `ADD(v)` becomes `parts.push(v)` or
+ * `parts += v`.
+ */
+import { describe, it, expect, beforeAll } from 'vitest';
+import { initAnalyzer, analyze } from '../../src/analyzer.js';
+
+type Form = 'push' | 'plus';
+const FORMS: Form[] = ['push', 'plus'];
+
+const route = (form: Form, body: string, sink = 'res.send(READ);'): string => {
+  const init = form === 'push' ? 'const parts = [];' : "let parts = '';";
+  const read = form === 'push' ? "parts.join('')" : 'parts';
+  const add = (v: string) => (form === 'push' ? `parts.push(${v})` : `parts += ${v}`);
+  const code = body.replace(/ADD\(((?:[^()]|\([^()]*\))*)\)/g, (_m, v: string) => add(v));
+  return `const express = require('express');
+const escapeHtml = require('escape-html');
+const db = require('./db');
+const app = express();
+app.get('/r', (req, res) => {
+  ${init}
+${code}
+  ${sink.replace('READ', read)}
+});
+`;
+};
+
+const flows = async (code: string, sinkType: string) =>
+  ((await analyze(code, 'r.js', 'javascript')).taint.flows ?? []).filter((f) => f.sink_type === sinkType);
+
+const reports = async (code: string, sinkType = 'xss') => (await flows(code, sinkType)).length > 0;
+
+describe('#1754 in-place updates are judged by the value they add', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  describe('1: an escaped value on the lines after the update', () => {
+    for (const form of FORMS) {
+      it(`${form}: is clean`, async () => {
+        const body = form === 'push'
+          ? `  for (const p of String(req.query.q).split(',')) {
+    parts.push(
+      escapeHtml(p)
+    );
+  }`
+          : `  for (const p of String(req.query.q).split(',')) {
+    parts +=
+      escapeHtml(p);
+  }`;
+        expect(await reports(route(form, body))).toBe(false);
+      });
+
+      it(`${form}: a raw value in the same place still reports`, async () => {
+        const body = form === 'push'
+          ? `  for (const p of String(req.query.q).split(',')) {
+    parts.push(
+      p
+    );
+  }`
+          : `  for (const p of String(req.query.q).split(',')) {
+    parts +=
+      p;
+  }`;
+        expect(await reports(route(form, body))).toBe(true);
+      });
+    }
+
+    it('a raw value beside the escaped one on the next lines still reports', async () => {
+      const body = `  for (const p of String(req.query.q).split(',')) {
+    parts.push(
+      escapeHtml(p),
+      p
+    );
+  }`;
+      expect(await reports(route('push', body))).toBe(true);
+    });
+  });
+
+  describe('2: a constant added on the same line as a test of the request', () => {
+    for (const form of FORMS) {
+      it(`${form}: is clean`, async () => {
+        expect(await reports(route(form, "  if (!req.query.name) ADD('name required');"))).toBe(false);
+      });
+
+      it(`${form}: a request value added in the same shape still reports`, async () => {
+        expect(await reports(route(form, "  if (!req.query.name) ADD('name required: ' + req.query.alt);"))).toBe(true);
+      });
+    }
+  });
+
+  describe('3: a constant added in a loop whose header reads the request', () => {
+    const sink = "db.query('SELECT * FROM t WHERE ' + READ);";
+    for (const form of FORMS) {
+      it(`${form}: is clean`, async () => {
+        const code = route(form, "  for (const k of Object.keys(req.query)) { ADD('col = ?'); }", sink);
+        expect(await reports(code, 'sql_injection')).toBe(false);
+      });
+
+      it(`${form}: the loop variable added in the same shape still reports`, async () => {
+        const code = route(form, "  for (const k of Object.keys(req.query)) { ADD(k + ' = ?'); }", sink);
+        expect(await reports(code, 'sql_injection')).toBe(true);
+      });
+
+      it(`${form}: the request read in the update itself still reports`, async () => {
+        const code = route(form, "  for (const k of Object.keys(req.query)) { ADD(req.query[k]); }", sink);
+        expect(await reports(code, 'sql_injection')).toBe(true);
+      });
+    }
+  });
+
+  describe('5: one escaped and one raw addition on the same line', () => {
+    for (const form of FORMS) {
+      it(`${form}: reports in a one-line loop`, async () => {
+        const body = "  for (const p of String(req.query.q).split(',')) { ADD(escapeHtml(p)); ADD(p); }";
+        expect(await reports(route(form, body))).toBe(true);
+      });
+
+      it(`${form}: reports on a body line`, async () => {
+        const body = `  for (const p of String(req.query.q).split(',')) {
+    ADD(escapeHtml(p)); ADD(p);
+  }`;
+        expect(await reports(route(form, body))).toBe(true);
+      });
+
+      it(`${form}: two escaped additions stay clean`, async () => {
+        const body = "  for (const p of String(req.query.q).split(',')) { ADD(escapeHtml(p)); ADD(escapeHtml(p + '!')); }";
+        expect(await reports(route(form, body))).toBe(false);
+      });
+    }
+  });
+
+  describe('6: an unused escaped copy beside a raw addition', () => {
+    for (const form of FORMS) {
+      it(`${form}: reports on a body line`, async () => {
+        const body = `  for (const p of String(req.query.q).split(',')) {
+    const s = escapeHtml(p); ADD(p);
+  }`;
+        expect(await reports(route(form, body))).toBe(true);
+      });
+
+      it(`${form}: reports in a one-line loop`, async () => {
+        const body = "  for (const p of String(req.query.q).split(',')) { const s = escapeHtml(p); ADD(p); }";
+        expect(await reports(route(form, body))).toBe(true);
+      });
+
+      it(`${form}: adding the escaped copy stays clean`, async () => {
+        const body = `  for (const p of String(req.query.q).split(',')) {
+    const s = escapeHtml(p); ADD(s);
+  }`;
+        expect(await reports(route(form, body))).toBe(false);
+      });
+    }
+  });
+
+  describe('7: a conditional with one raw branch', () => {
+    for (const form of FORMS) {
+      it(`${form}: reports on a body line`, async () => {
+        const body = `  for (const p of String(req.query.q).split(',')) {
+    ADD(p === 'a' ? escapeHtml(p) : p);
+  }`;
+        expect(await reports(route(form, body))).toBe(true);
+      });
+
+      it(`${form}: reports in a one-line loop`, async () => {
+        const body = "  for (const p of String(req.query.q).split(',')) ADD(p === 'a' ? escapeHtml(p) : p);";
+        expect(await reports(route(form, body))).toBe(true);
+      });
+
+      it(`${form}: a raw value read only by the test stays clean`, async () => {
+        const body = "  for (const p of String(req.query.q).split(',')) ADD(p === 'a' ? escapeHtml(p) : 'x');";
+        expect(await reports(route(form, body))).toBe(false);
+      });
+    }
+  });
+});

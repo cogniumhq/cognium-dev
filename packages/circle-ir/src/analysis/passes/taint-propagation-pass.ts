@@ -18,12 +18,12 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, propagateTaint, rawValueReachesThroughCompound } from '../taint-propagation.js';
+import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, propagateTaint, rawValueReachesThroughCompound, updateSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
-import { appendedValueText, isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
+import { inPlaceUpdateSpan, isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
@@ -112,14 +112,16 @@ function hasUncoveredChain(
   const rawPreds = (defId: number, line: number): number[] | undefined => {
     const preds = graph.chainsByToDef.get(defId) ?? [];
     if (line < sourceLine) return undefined;
-    const sans = (sanitizersByLine.get(line) ?? []).filter(s => sanitizerCoversSink(s, sinkType));
-    if (sans.length === 0) return undefined;
     const def = graph.defById.get(defId);
+    // `arr.push(…)`, `s += …`: what the update adds is its own value, and only
+    // the sanitizers it calls clean it.
+    const span = inPlaceUpdateSpan(def, l => codeLines?.[l - 1]);
+    const sans = (span ? updateSanitizers(sanitizersByLine, line, span) : sanitizersByLine.get(line) ?? [])
+      .filter(s => sanitizerCoversSink(s, sinkType));
+    if (sans.length === 0) return undefined;
     const text = codeLines?.[line - 1];
-    // `arr.push(…)`: what the line adds is the call's arguments.
-    const appended = appendedValueText(def, text);
-    let rhs = appended ?? text;
-    if (text && def && appended === undefined) {
+    let rhs = span?.text ?? text;
+    if (text && def && span === undefined) {
       const v = def.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const m = new RegExp(`(?:^|[^\\w$.])${v}\\s*=(?!=)`).exec(text);
       if (m) rhs = text.slice(m.index + m[0].length);
