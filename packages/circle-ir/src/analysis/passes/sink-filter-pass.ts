@@ -19,6 +19,7 @@
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
+import { jsCheckedValues } from '../js-checked-value.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
@@ -4674,6 +4675,24 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           return root !== undefined
             && !jsExpressionReadsTaint(root, options.text, options.startLine, options.endLine, constProp.tainted, executableSources);
         });
+      });
+    }
+
+    // Stage 15f5 — JS/TS: every argument that matters is built from values a
+    // check above in the same block has pinned (`if (!files.includes(name)) return`,
+    // `if (!NAME_RE.test(name)) return`) and from values the program sets itself.
+    if (['javascript', 'typescript'].includes(language)
+        && filtered.some(sink => sink.type === 'path_traversal' || sink.type === 'command_injection')) {
+      const checked = jsCheckedValues(ctx.code);
+      const starts = [0];
+      for (const text of ctx.code.split('\n')) starts.push(starts[starts.length - 1]! + text.length + 1);
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'path_traversal' && sink.type !== 'command_injection') return true;
+        const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        const args = call?.arguments.map(a => a.expression ?? '') ?? [];
+        return args.length === 0 || args.some(a => a === '')
+          || !checked(args.map(a => `(${a})`).join(','), starts[sink.line - 1]! + (sink.callColumn ?? 0));
       });
     }
 
