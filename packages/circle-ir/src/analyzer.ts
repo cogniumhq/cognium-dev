@@ -198,6 +198,7 @@ import { ScanSecretsPass } from './analysis/passes/scan-secrets-pass.js';
 import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver-taint-format-pass.js';
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
 import { scanProjectResources, scanProjectLoginRateLimit } from './analysis/project-resources.js';
+import { scanProjectRecordOwner, RECORD_OWNER_PASS } from './analysis/project-record-owner.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion, springVersionVerdict } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
@@ -2976,6 +2977,18 @@ async function analyzeProjectKeepingTrees(
       deriveProjectRoot(files.map(f => f.filePath)),
     );
     if (loginFindings.length > 0) projectAnalysis.resource_findings = [...(projectAnalysis.resource_findings ?? []), ...loginFindings];
+  }
+  // A record loaded by an id from the request with no owner check, in a project
+  // that ties the same records to the signed-in user elsewhere (CWE-639,
+  // speculative: only with `includeSpeculative`; project-record-owner.ts).
+  if (options.includeSpeculative === true && !disabledPasses.includes(RECORD_OWNER_PASS)) {
+    try {
+      const ownerFindings = scanProjectRecordOwner(files);
+      if (ownerFindings.length > 0) projectAnalysis.resource_findings = [...(projectAnalysis.resource_findings ?? []), ...ownerFindings];
+    } catch (err) {
+      // A speculative rule must not cost the project its other results.
+      logger.warn('missing-owner-check failed; its findings are left out', { error: err instanceof Error ? err.message : String(err) });
+    }
   }
   return projectAnalysis;
 }
