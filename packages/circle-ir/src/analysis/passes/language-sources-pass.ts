@@ -3616,7 +3616,7 @@ function collectJavaScriptSubscribeCallbackParams(
     out.push({ name: id, line });
   };
   const splitDestructuring = (paramList: string): string[] => {
-    const t = paramList.trim();
+    const t = paramList.trim().replace(/^\.{3}\s*/, '');
     if (t.startsWith('[') || t.startsWith('{')) {
       return (t.match(/[\p{L}\p{N}_$]+/gu) ?? []).filter(
         id => !['err', 'error'].includes(id),
@@ -3625,6 +3625,10 @@ function collectJavaScriptSubscribeCallbackParams(
     const simple = t.replace(/[,):].*/, '').trim();
     return simple ? [simple] : [];
   };
+  // `bus.subscribe('orders', (data) => …)`: the value is the callback's parameter, never the topic.
+  // A plain name is no topic here: `subscribe(onNext, (e) => …)` passes the error callback second.
+  const TOPIC_ARG_RE =
+    /\.subscribe\s*\(\s*(?:'[^']*'|"[^"]*"|`[^`]*`|(?:[\w$]+\.)*[A-Z][A-Z0-9_]*)\s*,\s*/;
   const SUBSCRIBE_CB_RE =
     /\.subscribe\s*\(\s*(?:async\s+)?(?:function\s*\*?\s*(?:\w+\s*)?\(\s*([^)]*)|(?:\(\s*([^)]*)\s*\)|([^,\s]+))\s*(?:[,):]|=>|$))/;
   const SUBSCRIBE_NEXT_RE =
@@ -3635,9 +3639,19 @@ function collectJavaScriptSubscribeCallbackParams(
     const trimmed = line.trimStart();
     if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
     const isObserverSubscribe = /\.subscribe\s*\(\s*\{/.test(line);
-    const direct = isObserverSubscribe ? null : line.match(SUBSCRIBE_CB_RE);
+    const topic = isObserverSubscribe ? null : TOPIC_ARG_RE.exec(line);
+    let callText = line;
+    if (topic) {
+      const rest = line.slice(topic.index + topic[0].length);
+      const callback = rest.trim() === '' ? (lines[i + 1] ?? '').trim() : rest;
+      // A name passed on (`subscribe('orders', handler)`) is a function, not a value.
+      callText = /^(?:async\b|function\b|\(|[\w$]+\s*=>)/.test(callback) ? `.subscribe(${callback}` : '';
+    }
+    const direct = isObserverSubscribe ? null : callText.match(SUBSCRIBE_CB_RE);
     if (direct) {
       const paramList = direct[1] ?? direct[2] ?? direct[3] ?? '';
+      // `subscribe(...handlers)` spreads an argument; only `(...rows) =>` names a parameter.
+      if (direct[3]?.startsWith('...')) continue;
       for (const name of splitDestructuring(paramList)) pushParam(name, i);
       continue;
     }

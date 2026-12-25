@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **JS/TS: a line such as `x.subscribe(a.b.bind(a))` no longer loses every finding of its file.** The argument was kept as a variable name and put into a pattern unescaped, the pattern did not compile, and the analysis of the file stopped. Only the callback's parameters are names now. As a result, a topic name or a method reference passed to `.subscribe(` (`subscribe("orders", …)`, `subscribe(this.onData)`) is no longer a source of untrusted data; a few flows that started from one go away.
+- **JS/TS: a line such as `x.subscribe(a.b.bind(a))` no longer loses every finding of its file.** The argument was kept as a variable name and put into a pattern unescaped, the pattern did not compile, and the analysis of the file stopped. Only the callback's parameters are names now. In `subscribe("orders", (data) => …)` that is `data`, the message; it used to be the topic, so `data.html` written to the page was missed. As a result, a topic name or a method reference passed to `.subscribe(` (`subscribe(this.onData)`) is no longer a source of untrusted data; a few flows that started from one go away.
 - **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710).
 
 ## [4.30.2] - 2026-12-24

@@ -13,7 +13,7 @@ describe('subscribe callback names', () => {
   const names = (arg: string): string[] =>
     [...buildJavaScriptTaintedVars(`x.subscribe(${arg});\nconst y = ${arg.includes('=>') ? '1' : `[${arg}]`};`, 'typescript').keys()];
 
-  it.each(['a.b.bind(a)', 'this.onData', 'handle(x)', 'this.items[0].run(q)', '"orders", handler'])('takes no name from %s', (arg) => {
+  it.each(['a.b.bind(a)', 'this.onData', 'handle(x)', 'this.items[0].run(q)', '"orders", handler', '...handlers'])('takes no name from %s', (arg) => {
     expect(names(arg)).toEqual([]);
   });
 
@@ -22,6 +22,12 @@ describe('subscribe callback names', () => {
     ['row=>show(row)', ['row']],
     ['(row: Row) => show(row)', ['row']],
     ['({ name, id }) => show(name)', ['name', 'id']],
+    ['(...rows) => show(rows)', ['rows']],
+    ["'orders', (data) => show(data)", ['data']],
+    ['`orders.${id}`, async ({ body }) => show(body)', ['body']],
+    ['Topics.ORDERS, async (msg) => show(msg)', ['msg']],
+    ["'orders',\n  (data) => show(data)", ['data']],
+    ["'orders', (err) => log(err)", []],
   ])('takes the parameters of %s', (arg, expected) => {
     expect(names(arg)).toEqual(expected);
   });
@@ -29,6 +35,15 @@ describe('subscribe callback names', () => {
   it('follows a name with a dollar sign', () => {
     const vars = buildJavaScriptTaintedVars('x.subscribe($row => {\n  const text = $row.name;\n  const other = my$row;\n});', 'typescript');
     expect([...vars.keys()]).toEqual(['$row', 'text']);
+  });
+
+  it.each([
+    ['a rest parameter', "x.get().subscribe((...rows) => {\n  const h = rows[0].html;\n  document.getElementById('a').innerHTML = h;\n});"],
+    ['a callback after a topic', "bus.subscribe('orders', (data) => {\n  document.getElementById('a').innerHTML = data;\n});"],
+    ['a field of a message', "bus.subscribe('orders', (data) => {\n  document.getElementById('a').innerHTML = data.html;\n});"],
+  ])('reports the page write from %s', async (_name, code) => {
+    const { taint } = await analyze(code, 'src/a.ts', 'typescript');
+    expect(taint.flows?.map((f) => f.sink_type)).toEqual(['xss']);
   });
 
   it('still reports the other findings of the file', async () => {
