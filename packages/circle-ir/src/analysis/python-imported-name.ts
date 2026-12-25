@@ -1,7 +1,7 @@
 /** What a name stands for in a Python file, read from its imports. */
 
 /** The source with comments and the text of all strings blanked, offsets kept. */
-function pythonCodeOnly(source: string): string {
+export function pythonCodeOnly(source: string): string {
   const out: string[] = [];
   let from = 0;
   for (let i = 0; i < source.length; i++) {

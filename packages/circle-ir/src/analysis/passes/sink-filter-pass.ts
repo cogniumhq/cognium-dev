@@ -16,6 +16,7 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
 import type {
@@ -5251,6 +5252,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           sink => !(CREDITED.has(sink.type) && guardedLines.has(sink.line)),
         );
       }
+    }
+
+    // Stage 20 — Python open_redirect: `redirect(url_for('items.edit', id=x))` stays
+    // in the application, whatever fills the route.
+    if (language === 'python' && filtered.some(sink => sink.type === 'open_redirect')) {
+      const isOwnAddress = pythonOwnAddressRedirects(ctx.code);
+      filtered = filtered.filter(sink => sink.type !== 'open_redirect' || !isOwnAddress(sink.method ?? '', sink.line));
     }
 
     return { sources, sinks: filtered, sanitizers };
