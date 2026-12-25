@@ -54,13 +54,13 @@ function hasDeclKeyword(lineText: string, language: string): boolean {
 }
 
 /**
- * True when `def` comes from a JS/TS `x += value` (`||=`, `??=`, …). Such a
- * line changes a variable that exists; it neither declares nor leaks one, and
- * it reads the old value.
+ * True when `def` comes from a JS/TS `x += value` (`||=`, `??=`, …) or from
+ * `x.push(value)` / `x.unshift(value)`. Such a line changes a variable that
+ * exists; it neither declares nor leaks one, and it reads the old value.
  */
 export function isCompoundAssignmentDef(def: DFGDef, lineText: string): boolean {
   return def.column !== undefined
-    && /^[\w$]+\s*(?:[-+*/%&|^]|\*\*|<<|>>>?|&&|\|\||\?\?)=(?!=)/.test(lineText.slice(def.column));
+    && /^[\w$]+\s*(?:(?:[-+*/%&|^]|\*\*|<<|>>>?|&&|\|\||\?\?)=(?!=)|\.\s*(?:push|unshift)\s*\()/.test(lineText.slice(def.column));
 }
 
 // ---------------------------------------------------------------------------
@@ -93,7 +93,7 @@ export interface ScopeEntry {
 // ---------------------------------------------------------------------------
 
 export class ScopeGraph {
-  /** One entry per DFGDef in the IR, in original order; `x += value` has none. */
+  /** One entry per DFGDef in the IR, in original order; `x += value` and `x.push(value)` have none. */
   readonly entries: ScopeEntry[];
   private byLine: LineRangeIndex<ScopeEntry> | null = null;
 

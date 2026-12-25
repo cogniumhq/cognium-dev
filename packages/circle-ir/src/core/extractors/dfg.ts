@@ -1082,6 +1082,23 @@ function processExpression(
     defs.push(def);
     currentScope(scopeStack).set(name, def.id);
     if (right) recordMultiLineValue(right, def.id, valueUses, isJavaScript, def.line);
+  } else if (isJavaScript && jsArrayAppendReceiver(expr) !== null &&
+             findReachingDef(jsArrayAppendReceiver(expr)!, scopeStack) !== null) {
+    // JS/TS `arr.push(v)` / `arr.unshift(v)` on a local or parameter: the array
+    // now holds `v`, so a later `arr.join('')` reads it. Recorded as a def of
+    // `arr` at the receiver, which reads the array and every argument.
+    const name = jsArrayAppendReceiver(expr)!;
+    const callUses = extractUses(expr, useId, scopeStack, isJavaScript);
+    uses.push(...callUses.uses);
+    useId = callUses.nextId;
+    defs.push({
+      id: defId,
+      variable: name,
+      line: expr.startPosition.row + 1,
+      ...jsColumn(expr, isJavaScript),
+      kind: 'local',
+    });
+    currentScope(scopeStack).set(name, defId++);
   } else if (expr.type === 'update_expression') {
     // ++i or i++ is both a use and a def
     const operand = expr.childForFieldName('operand') ?? expr.child(0) ?? expr.child(1);
@@ -1134,6 +1151,24 @@ function jsGlobalPropertyName(node: Node): string | null {
   const objName = getNodeText(obj);
   if (objName !== 'global' && objName !== 'globalThis') return null;
   return `${objName}.${getNodeText(prop)}`;
+}
+
+/**
+ * The receiver of a JS/TS `name.push(…)` / `name.unshift(…)` call with at least
+ * one argument, when the receiver is a plain identifier; otherwise null.
+ */
+function jsArrayAppendReceiver(node: Node): string | null {
+  if (node.type !== 'call_expression') return null;
+  const fn = node.childForFieldName('function');
+  if (fn?.type !== 'member_expression') return null;
+  const obj = fn.childForFieldName('object');
+  const prop = fn.childForFieldName('property');
+  if (obj?.type !== 'identifier' || prop?.type !== 'property_identifier') return null;
+  const method = getNodeText(prop);
+  if (method !== 'push' && method !== 'unshift') return null;
+  const args = node.childForFieldName('arguments');
+  if (!args || args.namedChildCount === 0) return null;
+  return getNodeText(obj);
 }
 
 /**
