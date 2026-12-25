@@ -74,6 +74,8 @@ const CONTROLLER_CLASS_RE = /\bclass\s+\w*(?:Controller|Resource|Endpoint)\b|@(?
 const PUBLIC_METHOD_RE = /^\s*public\s+(?:(?:static|final|synchronized)\s+)*(?:<[^<>()]{0,80}>\s+)?[\w.$]+(?:<[^()]{0,120}>)?(?:\[\])*\s+\w+\s*\(/;
 const WEB_PARAM_RE = /\b(?:HttpServletRequest|HttpServletResponse|HttpSession|Model|ModelMap|RedirectAttributes|ServerWebExchange)\b|@(?:PathVariable|RequestParam|RequestBody|ModelAttribute)\b/;
 const SPRING_CONTROLLER_RE = /@(?:Rest)?Controller\b/;
+/** Controller methods that Spring calls around handlers, never for a route. */
+const NON_HANDLER_ANNOTATION_RE = /@(?:ExceptionHandler|InitBinder|ModelAttribute)\b/;
 // Python.
 const PY_DEF_RE = /^\s*(?:async\s+)?(?:def|class)\b/;
 const PY_CLASS_VERB_RE = /^\s+(?:async\s+)?def\s+(?:get|post|put|delete|patch)\s*\(\s*self\b/;
@@ -81,12 +83,19 @@ const PY_HANDLER_BASE_RE = /Handler\b|\bMethodView\b|\bResource\b/;
 const GRAPHENE_RESOLVER_RE = /^\s+(?:async\s+)?def\s+(?:mutate|mutate_and_get_payload|resolve_\w+)\s*\(/;
 const FLASK_FROM_IMPORT_RE = /^\s*from\s+(?:flask|connexion|quart)\s+import\b/;
 const CONNEXION_IMPORT_RE = /^\s*import\s+connexion\b/;
-const PY_TOP_DEF_RE = /^(?:async\s+)?def\s+\w+\s*\(/;
+const PY_TOP_DEF_RE = /^(?:async\s+)?def\s+(\w+)\s*\(\s*(\w*)/;
+const PY_CLASS_RE = /^\s*class\s+\w+\s*\(([^)]*)\)/;
+const GRAPHENE_IMPORT_RE = /^\s*(?:import|from)\s+graphene\b/;
+/** A first parameter that names a wrapped callable: the function is a decorator, not a view. */
+const CALLABLE_PARAM_RE = /^(?:f|fn|func|function|view|view_func|wrapped)$/;
+const CALL_NAME_RE = /(?<![\w.])([A-Za-z_]\w*)\s*\(/g;
+const INNER_DEF_RE = /^\s+(?:async\s+)?def\s+(\w+)/;
+const RETURN_NAME_RE = /^\s+return\s+(\w+)\s*$/;
 const FLASK_REQUEST_READ_RE = /\b(?:connexion\.)?request\.(?:get_json|json|args|form|values|files|data|get_data)\b/;
 // Groovy: Grails controller actions and OFBiz-style service scripts.
 const GRAILS_ACTION_RE = /^\s+(?:public\s+)?def\s+\w+\s*(?:\(|=\s*\{)/;
 const GROOVY_TOP_FN_RE = /^(?:def|void|Map|List|String|Object|boolean|Boolean|Long|Integer)\s+\w+\s*\(/;
-const GROOVY_PARAMS_RE = /\bparam(?:eter)?s\s*(?:\.|\[)/;
+const OFBIZ_PARAMETERS_RE = /\bparameters\s*(?:\.|\[)/;
 // JSP: a scriptlet that reads the request or session.
 const JSP_REQUEST_RE = /\b(?:request|session)\.\w/;
 
@@ -147,7 +156,21 @@ const numbered = (lines: string[], n: number): string => `${n}: ${lines[n - 1].s
 
 /** A brace-language line with string literals and comments removed. */
 const braceCode = (t: string): string =>
-  t.replace(/\\./g, '').replace(/"[^"]*"|'[^']*'|`[^`]*`/g, '""').replace(/\/\*.*?\*\//g, '').split('//')[0];
+  stripBlockComments(t.replace(/\\./g, '').replace(/"[^"]*"|'[^']*'|`[^`]*`/g, '""')).split('//')[0];
+
+/** `t` without its single-line block comments (an unclosed one runs to the end of the line). */
+function stripBlockComments(t: string): string {
+  let out = '';
+  let i = 0;
+  for (;;) {
+    const k = t.indexOf('/*', i);
+    if (k < 0) return out + t.slice(i);
+    out += t.slice(i, k);
+    const e = t.indexOf('*/', k + 2);
+    if (e < 0) return out;
+    i = e + 2;
+  }
+}
 /** A Python line with string literals and the comment removed. */
 const pyCode = (t: string): string => t.replace(/\\./g, '').replace(/"[^"]*"|'[^']*'/g, '""').split('#')[0];
 const indentOf = (t: string): number => t.length - t.trimStart().length;
@@ -211,7 +234,7 @@ function pyEnd(L: string[], s: number, limit: number): number {
   const ind = indentOf(L[d - 1]);
   let n = d;
   let paren = 0;
-  for (; n < last; n++) {
+  for (const sigLast = Math.min(last, d + 50); n < sigLast; n++) {
     paren += nestDelta(pyCode(L[n - 1]));
     if (paren <= 0) break;
   }
@@ -226,21 +249,6 @@ function pyEnd(L: string[], s: number, limit: number): number {
   return end;
 }
 
-/** Base-class list of the Python class whose body holds line `i`, or null. */
-function pyClassBases(L: string[], i: number): string | null {
-  const ind = indentOf(L[i - 1]);
-  for (let b = i - 1; b >= 1; b--) {
-    const t = L[b - 1];
-    const trimmed = t.trim();
-    if (trimmed === '' || trimmed.startsWith('#')) continue;
-    if (indentOf(t) < ind) {
-      const m = /^\s*class\s+\w+\s*\(([^)]*)\)/.exec(t);
-      return m ? m[1] : null;
-    }
-  }
-  return null;
-}
-
 interface Candidate {
   line: number;
   /** First snippet line when it is not the decorations above `line`. */
@@ -253,12 +261,42 @@ interface Candidate {
 
 type Lang = 'py' | 'jsp' | 'brace';
 
-/** Line of `ident`'s function or variable declaration in the file, or 0. */
-function findDeclaration(L: string[], ident: string): number {
-  const id = ident.replace(/\$/g, '\\$');
-  const re = new RegExp(String.raw`^\s*(?:export\s+)?(?:(?:async\s+)?function\s*\*?\s*${id}\s*[(<]|(?:const|let|var)\s+${id}\s*[:=])`);
-  for (let n = 1; n <= L.length; n++) if (re.test(L[n - 1])) return n;
-  return 0;
+const DECLARATION_RE = /^\s*(?:export\s+)?(?:(?:async\s+)?function(?:\s*\*)?\s*([A-Za-z_$][\w$]*)\s*[(<]|(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*[:=])/;
+
+/** Line of each top-level-looking function / variable declaration name in the file (first one wins), built once per file. */
+function declarationLines(L: string[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (let n = 1; n <= L.length; n++) {
+    const m = DECLARATION_RE.exec(L[n - 1]);
+    const name = m?.[1] ?? m?.[2];
+    if (name !== undefined && !out.has(name)) out.set(name, n);
+  }
+  return out;
+}
+
+/**
+ * First line of the decorations above line `m`: annotation / decorator /
+ * comment lines, including the continuation lines of a multi-line
+ * annotation argument list (`@ApiOperation(value = "x",` / `notes = "y")`).
+ * At most `max` lines up.
+ */
+function decorationStart(L: string[], m: number, py: boolean, max: number): number {
+  let a = m;
+  let bal = 0;
+  for (let b = m - 1; b >= 1 && b >= m - max; b--) {
+    const t = L[b - 1];
+    const d = nestDelta(py ? pyCode(t) : braceCode(t));
+    if (bal < 0 || d < 0) {
+      bal += d;
+      if (bal < 0) continue; // inside an argument list that opens further up
+      bal = 0;
+      if (DECORATION_RE.test(t)) { a = b; continue; }
+      break;
+    }
+    if (!DECORATION_RE.test(t)) break;
+    a = b;
+  }
+  return a;
 }
 
 /** JSP: one handler per page, at the first scriptlet that reads `request.` / `session.`, showing the code lines. */
@@ -308,8 +346,15 @@ export function findRouteHandlers(file: string, source: string): RouteFileFacts 
   const add = (c: Candidate): void => { if (!cands.has(c.line)) cands.set(c.line, c); };
   /** True when line `m` is the declaration under an already listed decorator / annotation. */
   const decorated = (m: number): boolean => {
-    for (let b = m - 1; b >= 1 && b > m - 10 && DECORATION_RE.test(L[b - 1]); b--) if (cands.has(b)) return true;
+    for (let b = decorationStart(L, m, lang === 'py', 20); b < m; b++) if (cands.has(b)) return true;
     return false;
+  };
+  let decls: Map<string, number> | undefined;
+  /** `[start, end]` of `ident`'s declaration in this file, or undefined. */
+  const declaration = (ident: string): [number, number] | undefined => {
+    decls ??= declarationLines(L);
+    const d = decls.get(ident);
+    return d === undefined ? undefined : [d, braceEnd(L, d, d + MAX_HANDLER_BODY_LINES)];
   };
 
   if (lang === 'jsp') {
@@ -323,18 +368,20 @@ export function findRouteHandlers(file: string, source: string): RouteFileFacts 
       if (HANDLER_RES.some((re) => re.test(l))) {
         if (CLASS_LEVEL_RE.test(l) && L.slice(i, i + 3).some((x) => /\bclass\b/.test(x))) { classLevel.push(i); continue; }
         const alias = NEXT_ALIAS_RE.exec(l);
-        const d = alias ? findDeclaration(L, alias[1]) : 0;
-        add(d > 0 ? { line: i, extra: [d, braceEnd(L, d, d + MAX_HANDLER_BODY_LINES)] } : { line: i });
+        const extra = alias ? declaration(alias[1]) : undefined;
+        add(extra ? { line: i, extra } : { line: i });
       } else if (useServer && SERVER_ACTION_RE.test(l)) {
         add({ line: i });
       }
     }
 
-    if (JS_EXT_RE.test(relPath)) collectJs(L, add);
+    if (JS_EXT_RE.test(relPath)) collectJs(L, add, declaration);
     if (lang === 'py') collectPython(L, add, decorated);
     if (/\.java$/i.test(relPath) && CONTROLLER_CLASS_RE.test(source)) {
       for (let i = 1; i <= L.length; i++) {
         if (!PUBLIC_METHOD_RE.test(L[i - 1]) || decorated(i)) continue;
+        const above = L.slice(decorationStart(L, i, false, 20) - 1, i - 1).join('\n');
+        if (NON_HANDLER_ANNOTATION_RE.test(above)) continue;
         const sig = L.slice(i - 1, i + 5).join(' ');
         const cut = sig.search(/[{;]/);
         if (cut < 0 || sig[cut] === ';') continue;
@@ -348,7 +395,7 @@ export function findRouteHandlers(file: string, source: string): RouteFileFacts 
         if (grails ? GRAILS_ACTION_RE.test(l) : GROOVY_TOP_FN_RE.test(l)) {
           if (decorated(i)) continue;
           const e = braceEnd(L, i, Math.min(L.length, i + MAX_HANDLER_BODY_LINES));
-          if (grails || GROOVY_PARAMS_RE.test(L.slice(i - 1, e).join('\n'))) add({ line: i });
+          if (grails || OFBIZ_PARAMETERS_RE.test(L.slice(i - 1, e).join('\n'))) add({ line: i });
         }
       }
     }
@@ -365,7 +412,7 @@ export function findRouteHandlers(file: string, source: string): RouteFileFacts 
       ns = c.lines;
     } else {
       let a = c.start ?? s;
-      if (c.start === undefined) while (a > 1 && a > s - 8 && DECORATION_RE.test(L[a - 2])) a--;
+      if (c.start === undefined) a = decorationStart(L, s, lang === 'py', 12);
       const last = Math.min(L.length, k + 1 < cs.length ? cs[k + 1].line - 1 : L.length, s + MAX_HANDLER_BODY_LINES);
       const e = Math.max(s, lang === 'py' ? pyEnd(L, s, last) : braceEnd(L, s, last));
       const set = new Set<number>();
@@ -385,7 +432,7 @@ export function findRouteHandlers(file: string, source: string): RouteFileFacts 
 }
 
 /** JS/TS: Express route chains, exported `(req, res)` handlers and handler factories, Next.js export lists. */
-function collectJs(L: string[], add: (c: Candidate) => void): void {
+function collectJs(L: string[], add: (c: Candidate) => void, declaration: (ident: string) => [number, number] | undefined): void {
   const exported = L.some((l) => HAS_EXPORT_RE.test(l));
   let chain = 0;
   let depth = 0;
@@ -409,8 +456,8 @@ function collectJs(L: string[], add: (c: Candidate) => void): void {
     const list = NEXT_EXPORT_LIST_RE.exec(l);
     if (list) {
       const m = /(?<![\w$])([A-Za-z_$][\w$]*)\s+as\s+(?:GET|POST|PUT|DELETE|PATCH)\b/.exec(list[1]);
-      const d = m ? findDeclaration(L, m[1]) : 0;
-      if (d > 0) add({ line: i, extra: [d, braceEnd(L, d, d + MAX_HANDLER_BODY_LINES)] });
+      const extra = m ? declaration(m[1]) : undefined;
+      if (extra) add({ line: i, extra });
     }
   }
 }
@@ -432,21 +479,54 @@ function importsRequest(L: string[]): boolean {
 
 /** Python: Tornado / MethodView verb methods, graphene resolvers, undecorated Flask / Connexion views. */
 function collectPython(L: string[], add: (c: Candidate) => void, decorated: (m: number) => boolean): void {
-  const src = L.join('\n');
-  const graphene = /\bgraphene\b/.test(src);
+  const graphene = L.some((l) => GRAPHENE_IMPORT_RE.test(l));
   const flask = importsRequest(L);
+  const called = flask ? calledNames(L) : new Set<string>();
+  // Nearest preceding line with a smaller indent, as a monotonic stack: its class bases, or null.
+  const stack: Array<{ indent: number; bases: string | null }> = [];
   for (let i = 1; i <= L.length; i++) {
     const l = L[i - 1];
+    const trimmed = l.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
+    const ind = indentOf(l);
+    while (stack.length > 0 && stack[stack.length - 1].indent >= ind) stack.pop();
+    const parentBases = stack.length > 0 ? stack[stack.length - 1].bases : null;
+    stack.push({ indent: ind, bases: PY_CLASS_RE.exec(l)?.[1] ?? null });
     if (PY_CLASS_VERB_RE.test(l)) {
-      const bases = pyClassBases(L, i);
-      if (bases !== null && PY_HANDLER_BASE_RE.test(bases)) add({ line: i });
+      if (parentBases !== null && PY_HANDLER_BASE_RE.test(parentBases)) add({ line: i });
     } else if (graphene && GRAPHENE_RESOLVER_RE.test(l)) {
       add({ line: i });
-    } else if (flask && PY_TOP_DEF_RE.test(l) && !decorated(i)) {
-      const e = pyEnd(L, i, L.length);
-      if (FLASK_REQUEST_READ_RE.test(L.slice(i, e).join('\n'))) add({ line: i });
+    } else if (flask && !decorated(i)) {
+      const def = PY_TOP_DEF_RE.exec(l);
+      if (!def || def[1].startsWith('_') || CALLABLE_PARAM_RE.test(def[2]) || called.has(def[1])) continue;
+      const body = L.slice(i, pyEnd(L, i, L.length));
+      if (!FLASK_REQUEST_READ_RE.test(body.join('\n')) || returnsInnerFunction(body)) continue;
+      add({ line: i });
     }
   }
+}
+
+/** Names called as plain functions (`name(`, not `obj.name(`) on lines that are not `def` lines. */
+function calledNames(L: string[]): Set<string> {
+  const out = new Set<string>();
+  for (const l of L) {
+    if (PY_DEF_RE.test(l)) continue;
+    const c = pyCode(l);
+    for (const m of c.matchAll(CALL_NAME_RE)) out.add(m[1]);
+  }
+  return out;
+}
+
+/** True for a decorator definition: the body defines an inner function and returns it. */
+function returnsInnerFunction(body: string[]): boolean {
+  const inner = new Set<string>();
+  for (const l of body) {
+    const d = INNER_DEF_RE.exec(l);
+    if (d) inner.add(d[1]);
+    const r = RETURN_NAME_RE.exec(l);
+    if (r && inner.has(r[1])) return true;
+  }
+  return false;
 }
 
 /** The project-wide auth configuration lines of one file (`file:line: text`). */

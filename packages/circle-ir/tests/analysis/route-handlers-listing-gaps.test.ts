@@ -116,6 +116,8 @@ describe('route handler listing (#1671)', () => {
     ))).toEqual([]);
     const util = findRouteHandlers('scripts/Util.groovy', 'String formatAmount(BigDecimal x) {\n    return x.toPlainString()\n}');
     expect(util).toBeNull();
+    // A Jenkins shared-library step reads `params`, not OFBiz `parameters`: not a handler.
+    expect(findRouteHandlers('vars/deployApp.groovy', 'def call(Map params) {\n    sh "deploy ${params.env}"\n}')).toBeNull();
     expect(uncovered('grails-app/controllers/shop/ProductController.groovy', lines(
       'package shop',
       'class ProductController {',
@@ -238,6 +240,64 @@ describe('route handler listing (#1671)', () => {
     expect(findRouteHandlers('core/OrderService.java', src.replace('BaseOrderHistoryController', 'OrderService'))).toBeNull();
   });
 
+  it('I1: @ExceptionHandler / @InitBinder / @ModelAttribute methods are not listed', () => {
+    const src = lines(
+      'package com.store.web;',
+      '@Controller',
+      'public class CheckoutController {',
+      '    @ExceptionHandler(IllegalStateException.class)',
+      '    public String onError(HttpServletRequest request, Model model) {',
+      '        return "error";',
+      '    }',
+      '    @InitBinder',
+      '    public void bind(WebDataBinder binder, HttpServletRequest request) {',
+      '    }',
+      '    @ModelAttribute("cart")',
+      '    public Cart cart(HttpSession session) {',
+      '        return carts.of(session);',
+      '    }',
+      '}',
+    );
+    expect(findRouteHandlers('src/main/java/com/store/web/CheckoutController.java', src)).toBeNull();
+  });
+
+  it('a multi-line annotation above a mapped method keeps one handler with mapping and body', () => {
+    const src = lines(
+      'package com.acme.users;',
+      '@RestController',
+      'public class UserController {',
+      '    @GetMapping("/users/{id}")',
+      '    @PreAuthorize("isAuthenticated()")',
+      '    @ApiOperation(value = "Fetch a user",',
+      '        notes = "by id")',
+      '    public User get(@PathVariable Long id, HttpServletRequest request) {',
+      '        return users.findById(id).orElseThrow();',
+      '    }',
+      '}',
+    );
+    const f = findRouteHandlers('src/main/java/com/acme/users/UserController.java', src)!;
+    expect(f.handlers.map((h) => h.line)).toEqual([4]);
+    expect(f.handlers[0].snippet).toContain('4:     @GetMapping("/users/{id}")');
+    expect(f.handlers[0].snippet).toContain('9:         return users.findById(id).orElseThrow();');
+  });
+
+  it('a multi-line route decorator above a Flask view keeps one handler with decorator and body', () => {
+    const src = lines(
+      'from flask import request',
+      '',
+      "@app.route('/notes',",
+      "           methods=['POST'])",
+      '@login_required',
+      'def create_note():',
+      "    db.add(Note(text=request.form['text']))",
+      "    return 'ok'",
+    );
+    const f = findRouteHandlers('app/notes.py', src)!;
+    expect(f.handlers.map((h) => h.line)).toEqual([3]);
+    expect(f.handlers[0].snippet).toContain("3: @app.route('/notes',");
+    expect(f.handlers[0].snippet).toContain("7:     db.add(Note(text=request.form['text']))");
+  });
+
   it('J1: an async view taking request is listed', () => {
     expect(uncovered('notes/views.py', lines(
       'from aiohttp import web',
@@ -321,7 +381,54 @@ describe('route handler listing (#1671)', () => {
     );
     expect(uncovered('api_views/accounts.py', src)).toEqual([]);
     expect(findRouteHandlers('api_views/accounts.py', src)!.handlers.map((h) => h.line)).toEqual([4]);
+    // Decorator definitions, private helpers and helpers called in the module are not views.
+    const helpers = lines(
+      'from functools import wraps',
+      'from flask import request, abort',
+      '',
+      'def login_required(f):',
+      '    @wraps(f)',
+      '    def wrapper(*args, **kwargs):',
+      "        if not request.headers.get('Authorization'):",
+      '            abort(401)',
+      '        return f(*args, **kwargs)',
+      '    return wrapper',
+      '',
+      'def require_token(handler):',
+      '    def check(*a):',
+      "        token = request.args.get('t')",
+      '        return handler(*a)',
+      '    return check',
+      '',
+      'def _payload():',
+      '    return request.get_json()',
+      '',
+      'def read_page():',
+      "    return int(request.args.get('page', 1))",
+      '',
+      'def list_notes():',
+      '    page = read_page()',
+      '    return jsonify(notes(page))',
+    );
+    expect(findRouteHandlers('api_views/helpers.py', helpers)).toBeNull();
     // Without a flask / connexion request import, an undecorated function is not a view.
     expect(findRouteHandlers('lib/a.py', src.replace('from flask import jsonify, request', 'import json'))).toBeNull();
+  });
+
+  it('stays fast on large generated files', () => {
+    const n = 19_000;
+    const cases: Array<[string, string]> = [
+      ['app/api/a/route.ts', Array.from({ length: n }, (_, i) => `export const GET = h${i};`).join('\n')],
+      ['app/api/b/route.ts', Array.from({ length: n }, (_, i) => `export { h${i} as GET };`).join('\n')],
+      ['blank.js', `${'\n'.repeat(n)}module.exports.x = function (req, res) {}`],
+      ['blank.py', `from flask import request\n${'\n'.repeat(n)}def v():\n    return request.json`],
+      ['min.js', `app.get('/x', (req, res) => { ${'/* '.repeat(100_000)} });`],
+      ['handlers.py', `class H(tornado.web.RequestHandler):\n${Array.from({ length: 9000 }, () => '    def get(self):\n        pass').join('\n')}`],
+    ];
+    for (const [file, src] of cases) {
+      const t = Date.now();
+      findRouteHandlers(file, src);
+      expect(Date.now() - t, file).toBeLessThan(2000);
+    }
   });
 });
