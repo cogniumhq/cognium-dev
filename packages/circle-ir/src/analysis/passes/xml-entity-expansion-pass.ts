@@ -173,7 +173,11 @@ export class XmlEntityExpansionPass
   readonly category = 'security' as const;
 
   /** `tree`: the file's AST. Without it, a fixed Python path is not recognised and is reported. */
-  constructor(private readonly tree?: Tree) {}
+  constructor(
+    private readonly tree?: Tree,
+    /** Fixed constants the file imports from other project modules (`AnalyzerOptions.pythonFixedImports`). */
+    private readonly fixedImports?: ReadonlyMap<string, string>,
+  ) {}
 
   run(ctx: PassContext): XmlEntityExpansionResult {
     const { graph, language } = ctx;
@@ -250,7 +254,7 @@ export class XmlEntityExpansionPass
         if (!det) continue;
         // A binding inside a syntax error could go unseen, so such a file proves nothing.
         if (this.tree && !this.tree.rootNode.hasError) {
-          paths ??= new PythonFixedPaths(this.tree.rootNode);
+          paths ??= new PythonFixedPaths(this.tree.rootNode, this.fixedImports);
           if (this.parsesBundledXml(paths, call)) continue;
         }
         const line = call.location.line;
@@ -423,7 +427,7 @@ export class XmlEntityExpansionPass
    * Is the XML this Python call parses fixed when the application ships? Then
    * no attacker supplies the entities, and there is nothing to report (#1758).
    *
-   * `parse` takes a path (see `PythonFixedPaths`). `fromstring` / `XML` take
+   * `parse` takes a path or a file handle (see `PythonFixedPaths`). `fromstring` / `XML` take
    * the document itself, so only a literal written in the call counts, and one
    * that declares a DTD is still reported: lxml may load what the DTD names.
    */

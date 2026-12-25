@@ -68,6 +68,18 @@ def load(rows):
     with open('export.csv', 'w') as out:
         out.write(rows)
     return X.parse('data/menu.xml')`],
+  ['a file object opened on a literal path', `def load():\n    return X.parse(open('menu.xml', 'rb'))`],
+  ['a handle in a variable', `
+def load():
+    path = os.path.join(os.path.dirname(__file__), 'menu.xml')
+    f = open(path, 'rb')
+    return X.parse(f)`],
+  ['a with statement', `
+MENU = Path(__file__).parent / 'menu.xml'
+
+def load():
+    with open(MENU, mode='r', encoding='utf-8') as f:
+        return X.parse(f)`],
   ['a literal document', `def load():\n    return X.fromstring('<menu><item/></menu>')`],
 ];
 
@@ -150,7 +162,47 @@ class Loader:
 
     def load(self):
         return X.parse(self.path)`],
-  ['a file object', `def load():\n    return X.parse(open('menu.xml', 'rb'))`],
+  ['a file object opened on a parameter', `def load(path):\n    return X.parse(open(path, 'rb'))`],
+  ['a handle opened on a request value', `
+def load():
+    with open(os.path.join('data', request.args['file'])) as f:
+        return X.parse(f)`],
+  ['a handle rebound before the parse', `
+def load(path):
+    f = open('menu.xml')
+    f = open(path)
+    return X.parse(f)`],
+  ['a handle rebound by a second with statement', `
+def load(path):
+    with open('menu.xml') as f:
+        f.read()
+    with open(path) as f:
+        return X.parse(f)`],
+  ['a handle that is a parameter', `def load(f):\n    return X.parse(f)`],
+  ['a handle opened for update', `
+def load(body):
+    with open('menu.xml', 'r+') as f:
+        f.write(body)
+        f.seek(0)
+        return X.parse(f)`],
+  ['a handle opened in an unknown mode', `def load(mode):\n    return X.parse(open('menu.xml', mode))`],
+  ['a handle from a custom opener', `def load(pick):\n    return X.parse(open('menu.xml', opener=pick))`],
+  ['a handle from an open the file defines', `
+def open(path):
+    return request.files[path]
+
+def load():
+    return X.parse(open('menu.xml'))`],
+  ['a handle on a file the module writes', `
+def load(body):
+    with open('menu.xml', 'wb') as out:
+        out.write(body)
+    with open('menu.xml', 'rb') as f:
+        return X.parse(f)`],
+  ['the target of another context manager', `
+def load(fetch):
+    with fetch('menu.xml') as f:
+        return X.parse(f)`],
   ['a path helper the file redefines', `
 def dirname(path):
     return request.args.get('dir')
