@@ -19,6 +19,8 @@
  * never a silently dropped finding.
  */
 
+import { innermostRangeByLine } from '../../graph/line-range-index.js';
+
 /**
  * `Regex.Replace(x, "[^<allowlist>]", "")` — an allowlist character strip
  * (cognium-dev#272, the LDAP-strip cluster).
@@ -267,8 +269,20 @@ export class CSharpCredit {
     this.lines = code.split(/\r?\n/);
   }
 
+  /** `methodAt` answers by line, built on first use (cognium-dev#1719). */
+  private methodByLine: Int32Array | null | undefined;
+
   /** The innermost method containing `line`, or null. */
   private methodAt(line: number): CsMethodRange | null {
+    // `fieldWrites` asks once per statement of every method; a scan of all
+    // methods each time was O(lines × methods).
+    if (this.methodByLine === undefined) {
+      this.methodByLine = innermostRangeByLine(this.methods, this.lines.length);
+    }
+    if (this.methodByLine && Number.isInteger(line) && line >= 1 && line <= this.lines.length) {
+      const i = this.methodByLine[line];
+      return i === -1 ? null : this.methods[i];
+    }
     let best: CsMethodRange | null = null;
     for (const m of this.methods) {
       if (line < m.start_line || line > m.end_line) continue;

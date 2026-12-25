@@ -1,5 +1,6 @@
 import type { MetricValue } from '../../../types/index.js';
 import type { MetricPass, MetricContext } from '../metric-pass.js';
+import { LineRangeIndex } from '../../../graph/line-range-index.js';
 
 /**
  * Cohesion Metrics Pass (CK Suite)
@@ -27,6 +28,11 @@ export class CohesionMetricsPass implements MetricPass {
 
     let lcomSum = 0;
 
+    // Indexed once per file: a scan of every def and use per method was
+    // O(methods × DFG size) (cognium-dev#1719).
+    let defs: LineRangeIndex<{ variable: string; line: number }> | null = null;
+    let uses: LineRangeIndex<{ variable: string; line: number }> | null = null;
+
     for (const type of ir.types) {
       // Instance (non-static) field names
       const instanceFields = new Set(
@@ -49,21 +55,20 @@ export class CohesionMetricsPass implements MetricPass {
         continue;
       }
 
+      defs ??= new LineRangeIndex(ir.dfg.defs, d => d.line);
+      uses ??= new LineRangeIndex(ir.dfg.uses, u => u.line);
+      const defIndex = defs;
+      const useIndex = uses;
+
       // Build field-access set per method
       const methodFields: Array<Set<string>> = type.methods.map(method => {
         const { start_line, end_line } = method;
         const accessed = new Set<string>();
-
-        for (const def of ir.dfg.defs) {
-          if (def.line >= start_line && def.line <= end_line && instanceFields.has(def.variable)) {
-            accessed.add(def.variable);
-          }
-        }
-        for (const use of ir.dfg.uses) {
-          if (use.line >= start_line && use.line <= end_line && instanceFields.has(use.variable)) {
-            accessed.add(use.variable);
-          }
-        }
+        const collect = (ref: { variable: string }): void => {
+          if (instanceFields.has(ref.variable)) accessed.add(ref.variable);
+        };
+        defIndex.forEachInRange(start_line, end_line, collect);
+        useIndex.forEachInRange(start_line, end_line, collect);
         return accessed;
       });
 

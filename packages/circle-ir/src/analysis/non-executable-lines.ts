@@ -25,6 +25,19 @@
  * overhead.
  */
 
+// Callers check every source of a file against the same text; split it once
+// per file instead of once per source (cognium-dev#1719).
+let cachedSource: string | null = null;
+let cachedLines: string[] = [];
+
+function splitSourceLines(sourceCode: string): string[] {
+  if (sourceCode !== cachedSource) {
+    cachedSource = sourceCode;
+    cachedLines = sourceCode.split('\n');
+  }
+  return cachedLines;
+}
+
 /**
  * Return true when the given 1-based line number in `sourceCode` cannot
  * host a runtime taint source under the given language.
@@ -40,7 +53,7 @@ export function isNonExecutableSourceLine(
   language: string,
 ): boolean {
   if (!sourceCode || line < 1) return false;
-  const lines = sourceCode.split('\n');
+  const lines = splitSourceLines(sourceCode);
   if (line > lines.length) return false;
   const raw = lines[line - 1] ?? '';
   const trimmed = raw.trim();

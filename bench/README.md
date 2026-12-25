@@ -147,3 +147,21 @@ rule, the pins and licences, and the commands are in
     node bench/stable-ids/run.mjs verify
     CORPUS_ROOT=<dir> node bench/stable-ids/run.mjs fetch
     CORPUS_ROOT=<dir> node bench/stable-ids/run.mjs score
+
+## C# `analyze()` throughput (`bench/csharp-throughput.mjs`)
+
+CPU time of `analyze(src, file, 'csharp')` per file over every `.cs` file under
+the given directories, one process, files in path order. Prints file count,
+LOC, total CPU seconds, mean / median / p95 milliseconds per file, LOC per CPU
+second and the five slowest files.
+
+    git clone --depth 1 --filter=blob:none --sparse https://github.com/dotnet/runtime.git
+    git -C runtime sparse-checkout set src/libraries/System.Text.Json/src src/libraries/System.Linq/src
+    CIRCLE_IR=$PWD/packages/circle-ir/dist/index.js node bench/csharp-throughput.mjs \
+      runtime/src/libraries/System.Text.Json/src runtime/src/libraries/System.Linq/src
+
+`WARMUP=n` analyzes the first n files without counting them. The recorded
+baseline and how it was taken are in `packages/circle-ir/docs/ARCHITECTURE.md`
+("C# `analyze()` throughput"). CPU time is less sensitive to other load than
+wall time, but not immune: on a busy host compare two builds file by file in
+one run rather than against an old number.

@@ -19,6 +19,7 @@
 
 import type { DFGDef } from '../types/index.js';
 import type { CodeGraph } from './code-graph.js';
+import { LineRangeIndex } from './line-range-index.js';
 
 // ---------------------------------------------------------------------------
 // Per-language declaration keyword patterns
@@ -84,6 +85,7 @@ export interface ScopeEntry {
 export class ScopeGraph {
   /** One entry per DFGDef in the IR, in original order. */
   readonly entries: ScopeEntry[];
+  private byLine: LineRangeIndex<ScopeEntry> | null = null;
 
   constructor(graph: CodeGraph, code: string, language: string) {
     const codeLines = code.split('\n');
@@ -104,7 +106,10 @@ export class ScopeGraph {
    * [start, end] (both are 1-based source line numbers).
    */
   defsInMethod(start: number, end: number): ScopeEntry[] {
-    return this.entries.filter(e => e.def.line >= start && e.def.line <= end);
+    // Indexed on first use: callers ask once per method, and a filter over
+    // every entry each time was O(methods × defs) (cognium-dev#1719).
+    this.byLine ??= new LineRangeIndex(this.entries, e => e.def.line);
+    return this.byLine.inRange(start, end);
   }
 
   /**

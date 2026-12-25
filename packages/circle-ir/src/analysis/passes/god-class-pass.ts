@@ -31,6 +31,7 @@
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
+import { CfgRangeIndex, LineRangeIndex } from '../../graph/line-range-index.js';
 
 const WMC_THRESHOLD  = 47;
 const LCOM2_THRESHOLD = 0.8;
@@ -54,6 +55,13 @@ export interface GodClassResult {
   }>;
 }
 
+interface FileIndexes {
+  cfg: CfgRangeIndex;
+  defs: LineRangeIndex<{ variable: string; line: number }>;
+  uses: LineRangeIndex<{ variable: string; line: number }>;
+  calls: LineRangeIndex<{ receiver_type?: string | null; location: { line: number } }>;
+}
+
 export class GodClassPass implements AnalysisPass<GodClassResult> {
   readonly name = 'god-class';
   readonly category = 'architecture' as const;
@@ -68,13 +76,24 @@ export class GodClassPass implements AnalysisPass<GodClassResult> {
     const file = graph.ir.meta.file;
     const godClasses: GodClassResult['godClasses'] = [];
 
+    // Built lazily, once per file: every class queries them by line range, and
+    // a scan per method was O(methods × blocks) (cognium-dev#1719).
+    let indexes: FileIndexes | null = null;
+
     for (const type of graph.ir.types) {
       if (type.kind !== 'class') continue;
       if (type.methods.length < 2) continue;
 
-      const wmc  = this.computeWMC(graph.ir.cfg.blocks, graph.ir.cfg.edges, type);
-      const lcom2 = this.computeLCOM2(graph.ir.dfg, type);
-      const cbo   = this.computeCBO(graph.ir.calls, type);
+      indexes ??= {
+        cfg: new CfgRangeIndex(graph.ir.cfg.blocks, graph.ir.cfg.edges),
+        defs: new LineRangeIndex(graph.ir.dfg.defs, d => d.line),
+        uses: new LineRangeIndex(graph.ir.dfg.uses, u => u.line),
+        calls: new LineRangeIndex(graph.ir.calls, c => c.location.line),
+      };
+
+      const wmc  = this.computeWMC(indexes.cfg, type);
+      const lcom2 = this.computeLCOM2(indexes, type);
+      const cbo   = this.computeCBO(indexes.calls, type);
 
       const violations = [
         wmc  > WMC_THRESHOLD,
@@ -112,33 +131,21 @@ export class GodClassPass implements AnalysisPass<GodClassResult> {
 
   /** Compute WMC = Σ v(G) for all methods. v(G) = edges − nodes + 2. */
   private computeWMC(
-    blocks: Array<{ id: number; start_line: number; end_line: number }>,
-    edges: Array<{ from: number; to: number }>,
+    cfg: CfgRangeIndex,
     type: { methods: Array<{ start_line: number; end_line: number }> },
   ): number {
     let wmc = 0;
 
     for (const method of type.methods) {
-      // Find CFG blocks within this method's line range
-      const methodBlockIds = new Set(
-        blocks
-          .filter(b => b.start_line >= method.start_line && b.end_line <= method.end_line)
-          .map(b => b.id),
-      );
+      // CFG blocks within this method's line range, and the edges between them
+      const { nodes: n, edges: e } = cfg.countInRange(method.start_line, method.end_line);
 
-      if (methodBlockIds.size === 0) {
+      if (n === 0) {
         // No CFG data — fallback complexity of 1
         wmc += 1;
         continue;
       }
 
-      // Count edges between blocks within this method
-      const methodEdges = edges.filter(
-        e => methodBlockIds.has(e.from) && methodBlockIds.has(e.to),
-      );
-
-      const n = methodBlockIds.size;
-      const e = methodEdges.length;
       const vG = Math.max(1, e - n + 2);
       wmc += vG;
     }
@@ -151,7 +158,10 @@ export class GodClassPass implements AnalysisPass<GodClassResult> {
    * Uses DFG variable names intersected with declared field names.
    */
   private computeLCOM2(
-    dfg: { defs: Array<{ variable: string; line: number }>; uses: Array<{ variable: string; line: number }> },
+    dfg: {
+      defs: LineRangeIndex<{ variable: string; line: number }>;
+      uses: LineRangeIndex<{ variable: string; line: number }>;
+    },
     type: {
       fields: Array<{ name: string }>;
       methods: Array<{ start_line: number; end_line: number }>;
@@ -169,16 +179,11 @@ export class GodClassPass implements AnalysisPass<GodClassResult> {
       const start = method.start_line;
       const end = method.end_line;
 
-      for (const def of dfg.defs) {
-        if (def.line >= start && def.line <= end && fieldNames.has(def.variable)) {
-          accessed.add(def.variable);
-        }
-      }
-      for (const use of dfg.uses) {
-        if (use.line >= start && use.line <= end && fieldNames.has(use.variable)) {
-          accessed.add(use.variable);
-        }
-      }
+      const collect = (ref: { variable: string }): void => {
+        if (fieldNames.has(ref.variable)) accessed.add(ref.variable);
+      };
+      dfg.defs.forEachInRange(start, end, collect);
+      dfg.uses.forEachInRange(start, end, collect);
       return accessed;
     });
 
@@ -206,7 +211,7 @@ export class GodClassPass implements AnalysisPass<GodClassResult> {
    * Sources: call receiver_type, method parameter types, field types.
    */
   private computeCBO(
-    calls: Array<{ receiver_type?: string | null; location: { line: number } }>,
+    calls: LineRangeIndex<{ receiver_type?: string | null; location: { line: number } }>,
     type: {
       name: string;
       fields: Array<{ type: string | null }>;
@@ -246,12 +251,7 @@ export class GodClassPass implements AnalysisPass<GodClassResult> {
       (mx, m) => Math.max(mx, m.end_line), 0,
     );
 
-    for (const call of calls) {
-      const ln = call.location.line;
-      if (ln >= classStart && ln <= classEnd) {
-        addType(call.receiver_type ?? null);
-      }
-    }
+    calls.forEachInRange(classStart, classEnd, call => addType(call.receiver_type ?? null));
 
     return externalTypes.size;
   }
