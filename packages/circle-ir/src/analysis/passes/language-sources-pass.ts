@@ -5105,7 +5105,7 @@ function pythonYieldsPlainData(lines: readonly string[], row: number): boolean {
     if (/^\s*class\s/.test(text)) return false;
     const def = /^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(text);
     if (!def) continue;
-  // A decorator can hand the generator to others (skip blank lines and comments above the def).
+    // A decorator can hand the generator to others (skip blank lines and comments above the def).
     if (defs.length === 0) {
       let above = k - 1;
       while (above >= 0 && (!lines[above].trim() || lines[above].trimStart().startsWith('#'))) above--;
