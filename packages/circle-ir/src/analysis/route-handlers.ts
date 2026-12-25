@@ -65,9 +65,9 @@ const EXPORTED_HANDLER_RES: RegExp[] = [
   new RegExp(String.raw`^\s*export\s+(?:const|let)\s+[\w$]+\s*(?::[^=]*)?=\s*` + FN_HEAD + REQ_RES),
 ];
 const RETURNED_HANDLER_RE = new RegExp(String.raw`^\s*return\s+` + FN_HEAD + REQ_RES);
-const HAS_EXPORT_RE = /^\s*(?:export\s|module\.exports\b|exports\.)/m;
+const HAS_EXPORT_RE = /^\s*(?:export\s|module\.exports\b|exports\.)/;
 // Next.js: `export const POST = handler` / `export { handler as POST }`.
-const NEXT_ALIAS_RE = /^\s*export\s+const\s+(?:GET|POST|PUT|DELETE|PATCH)\s*=\s*([A-Za-z_$][\w$]*)\s*;?\s*(?:\/\/.*)?$/;
+const NEXT_ALIAS_RE = /^\s*export\s+const\s+(?:GET|POST|PUT|DELETE|PATCH)\s*=\s*([A-Za-z_$][\w$]*)\s*(?:;\s*)?(?:\/\/.*)?$/;
 const NEXT_EXPORT_LIST_RE = /^\s*export\s*\{([^}]*)\}/;
 // Java: controller methods without a mapping annotation (mapped in a subclass or by convention).
 const CONTROLLER_CLASS_RE = /\bclass\s+\w*(?:Controller|Resource|Endpoint)\b|@(?:Rest)?Controller\b/;
@@ -77,9 +77,10 @@ const SPRING_CONTROLLER_RE = /@(?:Rest)?Controller\b/;
 // Python.
 const PY_DEF_RE = /^\s*(?:async\s+)?(?:def|class)\b/;
 const PY_CLASS_VERB_RE = /^\s+(?:async\s+)?def\s+(?:get|post|put|delete|patch)\s*\(\s*self\b/;
-const PY_HANDLER_BASE_RE = /\w*Handler\b|\bMethodView\b|\bResource\b/;
+const PY_HANDLER_BASE_RE = /Handler\b|\bMethodView\b|\bResource\b/;
 const GRAPHENE_RESOLVER_RE = /^\s+(?:async\s+)?def\s+(?:mutate|mutate_and_get_payload|resolve_\w+)\s*\(/;
-const FLASK_REQUEST_IMPORT_RE = /^\s*from\s+(?:flask|connexion|quart)\s+import\s+(?:\([^)]*?\brequest\b|[^\n#]*?\brequest\b)|^\s*import\s+connexion\b/m;
+const FLASK_FROM_IMPORT_RE = /^\s*from\s+(?:flask|connexion|quart)\s+import\b/;
+const CONNEXION_IMPORT_RE = /^\s*import\s+connexion\b/;
 const PY_TOP_DEF_RE = /^(?:async\s+)?def\s+\w+\s*\(/;
 const FLASK_REQUEST_READ_RE = /\b(?:connexion\.)?request\.(?:get_json|json|args|form|values|files|data|get_data)\b/;
 // Groovy: Grails controller actions and OFBiz-style service scripts.
@@ -146,9 +147,9 @@ const numbered = (lines: string[], n: number): string => `${n}: ${lines[n - 1].s
 
 /** A brace-language line with string literals and comments removed. */
 const braceCode = (t: string): string =>
-  t.replace(/\\./g, '').replace(/"[^"]*"|'[^']*'|`[^`]*`/g, '""').replace(/\/\*.*?\*\//g, '').replace(/\/\/.*$/, '');
+  t.replace(/\\./g, '').replace(/"[^"]*"|'[^']*'|`[^`]*`/g, '""').replace(/\/\*.*?\*\//g, '').split('//')[0];
 /** A Python line with string literals and the comment removed. */
-const pyCode = (t: string): string => t.replace(/\\./g, '').replace(/"[^"]*"|'[^']*'/g, '""').replace(/#.*$/, '');
+const pyCode = (t: string): string => t.replace(/\\./g, '').replace(/"[^"]*"|'[^']*'/g, '""').split('#')[0];
 const indentOf = (t: string): number => t.length - t.trimStart().length;
 
 function nestDelta(c: string): number {
@@ -385,7 +386,7 @@ export function findRouteHandlers(file: string, source: string): RouteFileFacts 
 
 /** JS/TS: Express route chains, exported `(req, res)` handlers and handler factories, Next.js export lists. */
 function collectJs(L: string[], add: (c: Candidate) => void): void {
-  const exported = HAS_EXPORT_RE.test(L.join('\n'));
+  const exported = L.some((l) => HAS_EXPORT_RE.test(l));
   let chain = 0;
   let depth = 0;
   for (let i = 1; i <= L.length; i++) {
@@ -407,18 +408,33 @@ function collectJs(L: string[], add: (c: Candidate) => void): void {
     if (EXPORTED_HANDLER_RES.some((re) => re.test(l)) || (exported && RETURNED_HANDLER_RE.test(l))) add({ line: i });
     const list = NEXT_EXPORT_LIST_RE.exec(l);
     if (list) {
-      const m = /([A-Za-z_$][\w$]*)\s+as\s+(?:GET|POST|PUT|DELETE|PATCH)\b/.exec(list[1]);
+      const m = /(?<![\w$])([A-Za-z_$][\w$]*)\s+as\s+(?:GET|POST|PUT|DELETE|PATCH)\b/.exec(list[1]);
       const d = m ? findDeclaration(L, m[1]) : 0;
       if (d > 0) add({ line: i, extra: [d, braceEnd(L, d, d + MAX_HANDLER_BODY_LINES)] });
     }
   }
 }
 
+/** True when the module imports `request` from flask / connexion / quart (single-line or parenthesised import). */
+function importsRequest(L: string[]): boolean {
+  for (let i = 0; i < L.length; i++) {
+    if (CONNEXION_IMPORT_RE.test(L[i])) return true;
+    if (!FLASK_FROM_IMPORT_RE.test(L[i])) continue;
+    let names = pyCode(L[i]);
+    names = names.slice(names.indexOf('import') + 6);
+    if (names.includes('(')) {
+      for (let j = i + 1; j < L.length && j <= i + 30 && !names.includes(')'); j++) names += ` ${pyCode(L[j])}`;
+    }
+    if (/\brequest\b/.test(names)) return true;
+  }
+  return false;
+}
+
 /** Python: Tornado / MethodView verb methods, graphene resolvers, undecorated Flask / Connexion views. */
 function collectPython(L: string[], add: (c: Candidate) => void, decorated: (m: number) => boolean): void {
   const src = L.join('\n');
   const graphene = /\bgraphene\b/.test(src);
-  const flask = FLASK_REQUEST_IMPORT_RE.test(src);
+  const flask = importsRequest(L);
   for (let i = 1; i <= L.length; i++) {
     const l = L[i - 1];
     if (PY_CLASS_VERB_RE.test(l)) {
