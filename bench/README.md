@@ -78,7 +78,9 @@ supported CWEs.
 `require-entry-path` is disabled because every Juliet `_01` file has a `main()`,
 which counts as an entry point, and `main` reaches `bad()` only through
 reflection in the harness base class. With the gate on, the CLI drops every
-`bad()` flow, so it measures the harness rather than the engine.
+`bad()` flow, so it measures the harness rather than the engine. The gate also
+removes the matching entries from `taint_paths`, so a scorer that reads paths
+needs it disabled too.
 
 ### SecuriBench Micro: 123 annotated cases
 

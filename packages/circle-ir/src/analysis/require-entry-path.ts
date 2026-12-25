@@ -13,6 +13,9 @@
  *      method that no HTTP / RPC / lifecycle entry point in the scan can
  *      reach. A finding inside nested methods is dropped only when none of
  *      them is reachable.
+ *   3. Names the project taint paths that report the same defect as a
+ *      dropped flow, so `analyzeProject` can leave them out of
+ *      `taint_paths` (cognium-dev#1752).
  *
  * # Why
  *
@@ -191,6 +194,13 @@ export interface ApplyRequireEntryPathOptions {
    * outside any method cannot be classified, and keeps the flow.
    */
   crossFileTaintPaths?: ReadonlyArray<TaintPath>;
+  /**
+   * Collects the members of `crossFileTaintPaths` the gate drops: those whose
+   * per-file flow (same sink file and line, sink type, source line and source
+   * type) is or would be dropped (cognium-dev#1752). The list itself is not
+   * changed, so the caller can still use the full one before it removes them.
+   */
+  droppedTaintPaths?: Set<TaintPath>;
 }
 
 /**
@@ -202,7 +212,8 @@ export interface ApplyRequireEntryPathOptions {
  * with the same values).
  *
  * Returns how many findings and taint flows were dropped, so a caller
- * can report the gate's effect instead of leaving it invisible.
+ * can report the gate's effect instead of leaving it invisible. A path put in
+ * `droppedTaintPaths` is counted only when no dropped flow has its sink.
  */
 export function applyRequireEntryPath(
   fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
@@ -245,6 +256,39 @@ export function applyRequireEntryPath(
     if (list) list.push(tp);
     else pathsBySink.set(key, [tp]);
   }
+
+  /**
+   * Whether the gate drops `flow`, reported in `fa`. `mirrored` is the path
+   * the flow stands for, when the question is asked for a path: its own
+   * source decides, not that of another path with the same lines and types.
+   */
+  const dropsFlow = (
+    fa: { file: string; analysis: CircleIR },
+    flow: FlowEnds,
+    mirrored?: TaintPath,
+  ): boolean => {
+    // Low/medium sink severity — never a drop candidate under the H+C
+    // predicate.
+    const pseudo = flowToPseudoFinding(fa.file, flow);
+    if (!pseudo) return false;
+    // A write into the page runs in the browser, where opening the page
+    // is the entry: no route or `main` of the scan leads to it.
+    if (flow.sink_type === 'xss' && isBrowserSink(fa.analysis, flow.sink_line)) return false;
+    // A JS/TS flow mirrored from a cross-file path is decided at the
+    // path's source (see `crossFileTaintPaths`).
+    const origin = (mirrored && crossFileOrigin(fa, flow, [mirrored], byFile))
+      ?? crossFileOrigin(fa, flow, pathsBySink.get(`${fa.file}:${flow.sink_line}`), byFile);
+    const decision = classifyFinding(
+      origin ? { ...pseudo, file: origin.file, line: origin.line } : pseudo,
+      origin ? origin.analysis : fa.analysis,
+      graph,
+      entryPointKeys,
+      entryPointKeysByLanguage,
+      profileResolver(origin ? origin.file : fa.file),
+    );
+    return decision.action === 'drop';
+  };
+  const droppedFlowSinks = new Set<string>();
 
   for (const fa of fileAnalyses) {
     const profile = profileResolver(fa.file);
@@ -301,47 +345,47 @@ export function applyRequireEntryPath(
     if (flows && flows.length > 0) {
       const keptFlows: TaintFlowInfo[] = [];
       for (const flow of flows) {
-        const pseudo = flowToPseudoFinding(fa.file, flow);
-        if (!pseudo) {
-          // Low/medium sink severity — never a drop candidate under
-          // the H+C predicate. Preserve unchanged.
+        if (!dropsFlow(fa, flow)) {
           keptFlows.push(flow);
           continue;
         }
-        // A write into the page runs in the browser, where opening the page
-        // is the entry: no route or `main` of the scan leads to it.
-        if (flow.sink_type === 'xss' && isBrowserSink(fa.analysis, flow.sink_line)) {
-          keptFlows.push(flow);
-          continue;
-        }
-        // A JS/TS flow mirrored from a cross-file path is decided at the
-        // path's source (see `crossFileTaintPaths`).
-        const origin = crossFileOrigin(fa, flow, pathsBySink.get(`${fa.file}:${flow.sink_line}`), byFile);
-        const decision = origin
-          ? classifyFinding(
-            { ...pseudo, file: origin.file, line: origin.line },
-            origin.analysis,
-            graph,
-            entryPointKeys,
-            entryPointKeysByLanguage,
-            profileResolver(origin.file),
-          )
-          : classifyFinding(
-            pseudo,
-            fa.analysis,
-            graph,
-            entryPointKeys,
-            entryPointKeysByLanguage,
-            profile,
-          );
-        if (decision.action !== 'drop') keptFlows.push(flow);
-        else dropped++;
+        dropped++;
+        droppedFlowSinks.add(sinkKey(fa.file, flow.sink_line, flow.sink_type));
       }
       fa.analysis.taint.flows = keptFlows;
     }
   }
+
+  // --------------------------------------------------------------------
+  // Channel 3 — the project's taint paths (cognium-dev#1752). Consumers
+  // report each one as a finding, so a path follows its per-file flow. It is
+  // decided here and not by looking for a dropped flow: a same-file path may
+  // have no flow with its source line, and of two paths that differ only in
+  // their source file one is mirrored.
+  // --------------------------------------------------------------------
+  const droppedPaths = options.droppedTaintPaths;
+  if (droppedPaths) {
+    for (const tp of options.crossFileTaintPaths ?? []) {
+      const analysis = byFile.get(tp.sink.file);
+      if (!analysis) continue;
+      const ends: FlowEnds = {
+        source_line: tp.source.line,
+        source_type: tp.source.type,
+        sink_line: tp.sink.line,
+        sink_type: tp.sink.type,
+      };
+      if (!dropsFlow({ file: tp.sink.file, analysis }, ends, tp)) continue;
+      droppedPaths.add(tp);
+      if (!droppedFlowSinks.has(sinkKey(tp.sink.file, tp.sink.line, tp.sink.type))) dropped++;
+    }
+  }
   return dropped;
 }
+
+/** The ends of a taint flow: all the gate reads of one. */
+type FlowEnds = Pick<TaintFlowInfo, 'source_line' | 'source_type' | 'sink_line' | 'sink_type'>;
+
+const sinkKey = (file: string, line: number, type: SinkType): string => `${file}:${line}:${type}`;
 
 /** Sink methods and properties that exist only in a browser page. */
 const BROWSER_SINKS: ReadonlySet<string> = new Set([
@@ -362,7 +406,7 @@ function isBrowserSink(ir: CircleIR, line: number): boolean {
  */
 function crossFileOrigin(
   fa: { file: string; analysis: CircleIR },
-  flow: TaintFlowInfo,
+  flow: FlowEnds,
   /** The cross-file paths whose sink is at the flow's sink line in `fa`. */
   paths: ReadonlyArray<TaintPath> | undefined,
   byFile: ReadonlyMap<string, CircleIR>,
@@ -430,7 +474,7 @@ const SINK_HC_SEVERITY: Partial<Record<SinkType, 'high' | 'critical'>> = {
  */
 function flowToPseudoFinding(
   file: string,
-  flow: TaintFlowInfo,
+  flow: FlowEnds,
 ): SastFinding | null {
   const severity = SINK_HC_SEVERITY[flow.sink_type];
   if (!severity) return null;
@@ -463,26 +507,52 @@ interface MethodRecord {
 
 interface CallEdge {
   callerKey: string;
-  calleeKey: string;
+  /** Position in call order: decides between two calls from one method. */
+  order: number;
   callSiteLine: number;
   code: string;
+}
+
+/** The calls to one dispatch target. */
+interface TargetCalls {
+  /** The first call of each calling method, sorted by caller key. */
+  calls: CallEdge[];
+  /** The first of `calls` made by an entry point; undefined until looked up. */
+  entryCall?: CallEdge | null;
 }
 
 interface ProjectMethodGraph {
   /** Method key → record. */
   methodsByKey: Map<string, MethodRecord>;
-  /** Method simple name → candidate method keys (dispatch fallback). */
+  /** Method simple name → candidate method keys. */
   methodsByName: Map<string, string[]>;
-  /** Callee key → incoming call edges (reverse adjacency for BFS). */
-  callersOf: Map<string, CallEdge[]>;
+  /**
+   * Incoming calls by dispatch target: `Type#name` for a call on a receiver
+   * of a type that declares the method, `*#name` for one whose receiver does
+   * not tell. A call is stored once however many methods it may run;
+   * `dispatchTargetsOf` gives the targets that run a method.
+   */
+  callersOf: Map<string, TargetCalls>;
+  /**
+   * The targets whose calls may run the method: any receiver, its own type,
+   * and each type its own derives from.
+   */
+  dispatchTargetsOf: (method: MethodRecord) => string[];
 }
 
-function buildProjectMethodGraph(
+const dispatchTarget = (typeName: string, methodName: string): string => `${typeName}#${methodName}`;
+/** Stands for the type of a call whose receiver does not tell. */
+const ANY_TYPE = '*';
+
+/** Exported for tests, which check how the number of edges grows. */
+export function buildProjectMethodGraph(
   fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
 ): ProjectMethodGraph {
   const methodsByKey = new Map<string, MethodRecord>();
   const methodsByName = new Map<string, string[]>();
-  const callersOf = new Map<string, CallEdge[]>();
+  const callersOf = new Map<string, TargetCalls>();
+  /** The `Type#name` targets the project declares. */
+  const declared = new Set<string>();
 
   // Pass 1 — index every method.
   for (const fa of fileAnalyses) {
@@ -498,6 +568,7 @@ function buildProjectMethodGraph(
           enclosingType: type,
           language,
         });
+        declared.add(dispatchTarget(type.name, method.name));
         const bucket = methodsByName.get(method.name);
         if (bucket) bucket.push(key);
         else methodsByName.set(method.name, [key]);
@@ -505,7 +576,8 @@ function buildProjectMethodGraph(
     }
   }
 
-  // Pass 2 — index every call and resolve callee(s) into edges.
+  // Pass 2 — index every call by its dispatch target.
+  let order = 0;
   for (const fa of fileAnalyses) {
     const calls = fa.analysis.calls ?? [];
     for (const call of calls) {
@@ -513,29 +585,36 @@ function buildProjectMethodGraph(
       const callerKey = resolveCallerKey(fa, call.in_method, call.location.line);
       if (!callerKey) continue;
 
-      const calleeKeys = resolveCalleeKeys(call, methodsByKey, methodsByName);
-      if (calleeKeys.length === 0) continue;
+      const target = resolveDispatchTarget(call, methodsByName, declared);
+      if (!target) continue;
 
       const code = call.receiver
         ? `${call.receiver}.${call.method_name}(...)`
         : `${call.method_name}(...)`;
 
-      for (const calleeKey of calleeKeys) {
-        const edge: CallEdge = {
-          callerKey,
-          calleeKey,
-          callSiteLine: call.location.line,
-          code,
-        };
-        const bucket = callersOf.get(calleeKey);
-        if (bucket) bucket.push(edge);
-        else callersOf.set(calleeKey, [edge]);
-      }
+      const edge: CallEdge = { callerKey, order: order++, callSiteLine: call.location.line, code };
+      const bucket = callersOf.get(target);
+      if (bucket) bucket.calls.push(edge);
+      else callersOf.set(target, { calls: [edge] });
     }
   }
+  // Deterministic ordering — sort by caller key for reproducibility.
+  for (const target of callersOf.values()) {
+    target.calls = target.calls
+      .sort(byCaller)
+      .filter((edge, i, all) => i === 0 || edge.callerKey !== all[i - 1].callerKey);
+  }
 
-  return { methodsByKey, methodsByName, callersOf };
+  const supertypesOf = makeSupertypeResolver(fileAnalyses);
+  const dispatchTargetsOf = ({ className, method }: MethodRecord): string[] =>
+    [...new Set([ANY_TYPE, className, ...supertypesOf(className)])]
+      .map(typeName => dispatchTarget(typeName, method.name));
+
+  return { methodsByKey, methodsByName, callersOf, dispatchTargetsOf };
 }
+
+const byCaller = (a: CallEdge, b: CallEdge): number =>
+  a.callerKey.localeCompare(b.callerKey) || a.order - b.order;
 
 function makeMethodKey(
   file: string,
@@ -565,31 +644,59 @@ function resolveCallerKey(
   return null;
 }
 
-function resolveCalleeKeys(
+/**
+ * The dispatch target of a call, or null when no project method has its name.
+ *
+ * A receiver type that declares the method cuts the fan-out on common names
+ * like `execute` / `run` / `handle` from ~50 to ~1. Such a call also runs the
+ * overrides in the type's project subtypes (`store.find(q)` on an `ItemStore`
+ * runs `JpaItemStore.find`), which `dispatchTargetsOf` accounts for
+ * (cognium-dev#1752).
+ *
+ * Fallback — name-only. Duplicates fan out the BFS but the visit budget
+ * bounds it. Wrong callees do not corrupt correctness: a spurious edge only
+ * expands the reachable set, never contracts it, and this helper only DROPS
+ * on empty-reachable.
+ */
+function resolveDispatchTarget(
   call: { method_name: string; receiver_type?: string | null },
-  methodsByKey: Map<string, MethodRecord>,
-  methodsByName: Map<string, string[]>,
-): string[] {
-  const candidates = methodsByName.get(call.method_name);
-  if (!candidates || candidates.length === 0) return [];
-
-  // Prefer receiver-type match when we have it — cuts the fan-out on
-  // common names like `execute` / `run` / `handle` from ~50 to ~1.
+  methodsByName: ReadonlyMap<string, string[]>,
+  declared: ReadonlySet<string>,
+): string | null {
+  if (!methodsByName.has(call.method_name)) return null;
   if (call.receiver_type) {
     const simple = call.receiver_type.replace(/<.*$/, '').trim();
-    const matches: string[] = [];
-    for (const key of candidates) {
-      const rec = methodsByKey.get(key);
-      if (rec?.className === simple) matches.push(key);
-    }
-    if (matches.length > 0) return matches;
+    const target = dispatchTarget(simple, call.method_name);
+    if (declared.has(target)) return target;
   }
+  return dispatchTarget(ANY_TYPE, call.method_name);
+}
 
-  // Fallback — name-only. Duplicates fan out the BFS but the visit
-  // budget bounds it. Wrong callees do not corrupt correctness: a
-  // spurious edge only expands the reachable set, never contracts it,
-  // and this helper only DROPS on empty-reachable.
-  return candidates;
+/** Simple names of the types a project type derives from, at any depth. */
+function makeSupertypeResolver(
+  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
+): (typeName: string) => ReadonlySet<string> {
+  const direct = new Map<string, Set<string>>();
+  for (const fa of fileAnalyses) {
+    for (const type of fa.analysis.types ?? []) {
+      for (const sup of [type.extends, ...(type.implements ?? [])]) {
+        if (!sup) continue;
+        const names = direct.get(type.name);
+        if (names) names.add(simpleName(sup));
+        else direct.set(type.name, new Set([simpleName(sup)]));
+      }
+    }
+  }
+  const resolved = new Map<string, ReadonlySet<string>>();
+  return typeName => {
+    const known = resolved.get(typeName);
+    if (known) return known;
+    const all = new Set(direct.get(typeName));
+    // A Set visits the members added while it is iterated.
+    for (const sup of all) for (const next of direct.get(sup) ?? []) all.add(next);
+    resolved.set(typeName, all);
+    return all;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,7 +1217,13 @@ function findContainingMethods(
 interface BfsResult {
   status: 'hit' | 'miss' | 'budget';
   entryKey: string | null;
-  parent: Map<string, CallEdge>;
+  parent: Map<string, BfsStep>;
+}
+
+/** The call a visited method was reached by, and the method it runs. */
+interface BfsStep {
+  edge: CallEdge;
+  calleeKey: string;
 }
 
 function reverseBfsToEntryPoint(
@@ -1118,8 +1231,10 @@ function reverseBfsToEntryPoint(
   graph: ProjectMethodGraph,
   entryPointKeys: Set<string>,
 ): BfsResult {
-  const parent = new Map<string, CallEdge>();
+  const parent = new Map<string, BfsStep>();
   const visited = new Set<string>([startKey]);
+  // Targets already followed: every caller of theirs is in `visited`.
+  const followed = new Set<string>();
   const queue: string[] = [startKey];
 
   // Corner case: the sink method is itself an entry point.
@@ -1132,16 +1247,27 @@ function reverseBfsToEntryPoint(
       return { status: 'budget', entryKey: null, parent };
     }
     const current = queue.shift()!;
-    const incoming = graph.callersOf.get(current) ?? [];
-    // Deterministic ordering — sort by caller key for reproducibility.
-    incoming.sort((a, b) => a.callerKey.localeCompare(b.callerKey));
+    const targets = targetsToFollow(current, graph, followed);
+
+    // Decide from the targets where that is possible, so a finding does not
+    // cost a walk over every caller of a widely called method.
+    const entryCall = targets
+      .map(target => entryCallOf(target, entryPointKeys))
+      .filter(edge => edge !== null)
+      .sort(byCaller)[0];
+    if (entryCall) {
+      parent.set(entryCall.callerKey, { edge: entryCall, calleeKey: current });
+      return { status: 'hit', entryKey: entryCall.callerKey, parent };
+    }
+    if (targets.some(target => target.calls.length > MAX_VISITED_METHODS)) {
+      return { status: 'budget', entryKey: null, parent };
+    }
+
+    const incoming = targets.length === 1 ? targets[0].calls : targets.flatMap(t => t.calls).sort(byCaller);
     for (const edge of incoming) {
       if (visited.has(edge.callerKey)) continue;
       visited.add(edge.callerKey);
-      parent.set(edge.callerKey, edge);
-      if (entryPointKeys.has(edge.callerKey)) {
-        return { status: 'hit', entryKey: edge.callerKey, parent };
-      }
+      parent.set(edge.callerKey, { edge, calleeKey: current });
       queue.push(edge.callerKey);
     }
   }
@@ -1149,16 +1275,37 @@ function reverseBfsToEntryPoint(
   return { status: 'miss', entryKey: null, parent };
 }
 
+/** The called targets that run a method and are not in `followed`, which they join. */
+function targetsToFollow(key: string, graph: ProjectMethodGraph, followed: Set<string>): TargetCalls[] {
+  const rec = graph.methodsByKey.get(key);
+  if (!rec) return [];
+  const targets: TargetCalls[] = [];
+  for (const name of graph.dispatchTargetsOf(rec)) {
+    const target = graph.callersOf.get(name);
+    if (!target || followed.has(name)) continue;
+    followed.add(name);
+    targets.push(target);
+  }
+  return targets;
+}
+
+function entryCallOf(target: TargetCalls, entryPointKeys: ReadonlySet<string>): CallEdge | null {
+  if (target.entryCall === undefined) {
+    target.entryCall = target.calls.find(edge => entryPointKeys.has(edge.callerKey)) ?? null;
+  }
+  return target.entryCall;
+}
+
 function reconstructPath(
   entryKey: string,
   sinkKey: string,
-  parent: Map<string, CallEdge>,
+  parent: Map<string, BfsStep>,
   graph: ProjectMethodGraph,
   finding: SastFinding,
 ): TaintHop[] {
   // Walk from entry down to sink by iteratively following the parent
-  // map forward. `parent.get(x)` yields the edge whose `callerKey === x`
-  // (i.e. the call FROM x to its callee on the path).
+  // map forward. `parent.get(x)` yields the call FROM x and its callee on
+  // the path.
   const hops: TaintHop[] = [];
   let cursor = entryKey;
   const guard = new Set<string>();
@@ -1166,16 +1313,16 @@ function reconstructPath(
     if (guard.has(cursor)) break; // paranoia — should never cycle
     guard.add(cursor);
     const rec = graph.methodsByKey.get(cursor);
-    const edge = parent.get(cursor);
-    if (!rec || !edge) break;
+    const step = parent.get(cursor);
+    if (!rec || !step) break;
     hops.push({
       file: rec.file,
       method: `${rec.className}.${rec.method.name}`,
-      line: edge.callSiteLine,
-      code: edge.code,
+      line: step.edge.callSiteLine,
+      code: step.edge.code,
       variable: '',
     });
-    cursor = edge.calleeKey;
+    cursor = step.calleeKey;
   }
 
   // Terminal hop — the sink method itself, at the finding's line.

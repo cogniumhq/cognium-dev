@@ -2944,10 +2944,13 @@ async function analyzeProjectKeepingTrees(
   // that ARE reachable get annotated with `entryPath[]`. Runs BEFORE
   // ProjectMeta assembly so downstream consumers see the gated stream.
   // No-op when the caller disabled the rule via `disabledPasses`.
+  // The taint paths it drops are only collected here: 3.7 needs the full list.
+  const entryPathDroppedPaths = new Set<TaintPath>();
   const entryPathDropped = applyRequireEntryPath(fileAnalyses, {
     projectProfile: options.projectProfile,
     disabledPasses: options.disabledPasses,
     crossFileTaintPaths: crossFileResult.taintPaths,
+    droppedTaintPaths: entryPathDroppedPaths,
   });
 
   // 3.6 (#636 / #614) — constant-caller gate. Drops a C#/Java parameter-seeded sink flow
@@ -2958,6 +2961,12 @@ async function analyzeProjectKeepingTrees(
   //       same source follows into another file, to a real sink, is the same
   //       defect told twice: drop the escape (explained-escape-gate.ts).
   crossFileResult.taintPaths = dropEscapesExplainedByTaintPaths(fileAnalyses, crossFileResult.taintPaths);
+
+  // 3.8 (#1752) — remove the taint paths 3.5 dropped. After 3.7, so a dropped
+  //       path still explains its escape and the escape does not come back.
+  if (entryPathDroppedPaths.size > 0) {
+    crossFileResult.taintPaths = crossFileResult.taintPaths.filter(p => !entryPathDroppedPaths.has(p));
+  }
 
   // 4. Assemble ProjectMeta
   const filePaths = files.map(f => f.filePath);
