@@ -286,7 +286,7 @@ function pythonAliasCoverage(
         const has = state.has(n) ? state.get(n)! : (aliases.get(n) ?? Infinity) <= line ? NONE : null;
         if (has === null) continue;
         if (all === null) all = new Set(has);
-        else for (const t of [...all]) if (!has.has(t)) all.delete(t);
+        else all = new Set([...all].filter((t: string) => has.has(t)));
       }
       return all;
     };
@@ -324,9 +324,8 @@ function pythonAliasCoverage(
       }
     }
     state.set(name, value);
-    if (value && value.size > 0) covered.set(name, value);
-    else covered.delete(name);
   }
+  for (const [name, value] of state) if (value && value.size > 0) covered.set(name, value);
   return covered;
 }
 
