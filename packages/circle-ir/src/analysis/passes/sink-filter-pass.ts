@@ -4859,8 +4859,11 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       if (supertestNames.size > 0) {
         filtered = filtered.filter(sink => {
           if (sink.type !== 'ssrf' || sink.method !== 'request') return true;
-          const callee = (sink.code ?? '').match(/^([A-Za-z_$][\w$]*)\s*\(/);
-          if (callee && supertestNames.has(callee[1]!)) return false;
+          // `sink.code` is the statement's first line: `await request(app)`,
+          // `const res = await request(app).get('/x')`.
+          for (const m of (sink.code ?? '').matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g)) {
+            if (supertestNames.has(m[1]!)) return false;
+          }
           return true;
         });
       }

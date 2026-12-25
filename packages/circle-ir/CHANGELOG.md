@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **JS/TS: `sql_injection` is no longer reported on `get`, `all`, `run`, `each` and `exec` of things that are no database.** Any call with a dotted receiver of unknown type counted as sqlite3 (`this.http.get(url)`, `this.cache.get(key)`, `cookies.get(name)`, `app.route('/x').get(handler)`, `Model.findOne(q).exec(cb)`). It now takes one more sign: the receiver names a SQL handle (`req.db`, `this.userDb`, `ctx.sqlite`), or the first argument is SQL text or is named like a query. Receivers whose type is resolved are unchanged.
+- **JS/TS: `send(body)` on a request is no `ssrf` sink.** The address goes to `request(url)`, `post(url)` or `open(method, url)`, which are unchanged. supertest's `request(app)` is also recognised inside a statement (`const res = await request(app)…`).
+- **JS/TS: the web `new File(bits, name)` is no `path_traversal` sink.** It opens no path; the row is for `java.io.File`.
 - **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710). Python `response.set_cookie(...)` with `secure` and `httponly` left out (Flask and Django default both to `False`) is covered by fixtures: it emits both findings, and the same call with both flags `True` emits neither (#1710 S3).
 
 ### Tests
