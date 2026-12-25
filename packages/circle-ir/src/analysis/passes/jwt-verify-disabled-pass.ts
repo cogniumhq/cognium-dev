@@ -19,6 +19,18 @@
  *   Java (jjwt 0.x):
  *     - `Jwts.parser().setSigningKey(...).parse(...)` — `parse` returns Jwt<?,?>
  *       without enforcing the signature; `parseClaimsJws()` is the safe form
+ *   Go (golang-jwt/jwt, dgrijalva/jwt-go, form3tech-oss/jwt-go — the file
+ *   must import one of them):
+ *     - `jwt.ParseUnverified(...)` / `parser.ParseUnverified(...)` /
+ *       `jwt.NewParser().ParseUnverified(...)` — claims read without any
+ *       signature check
+ *     - `jwt.Parse` / `jwt.ParseWithClaims` (or the same methods on a
+ *       parser) whose key function is an inline `func` literal that returns
+ *       `jwt.UnsafeAllowNoneSignatureType` (accepts `alg: none`), or that
+ *       returns a key without ever reading the token's signing method
+ *       (`t.Method`, `t.Header["alg"]`) when no `jwt.WithValidMethods(...)`
+ *       option pins the algorithm. A key function passed by name is not
+ *       inspected (its body is elsewhere).
  *
  * Aligned with: CWE-347, OWASP API Security Top 10 (API2:2023 broken auth),
  * Bandit B701 (jinja2_autoescape is unrelated — JWT has no direct Bandit rule
@@ -83,6 +95,26 @@ function isJsonWebTokenVerify(call: CallInfo, imports: readonly ImportInfo[]): b
 const CS_REQUIRE_SIGNED_FALSE_RE = /\bRequireSignedTokens\s*=\s*false\b/;
 const CS_SIGNATURE_VALIDATOR_BYPASS_RE =
   /\bSignatureValidator\s*=\s*[^;]*=>\s*new\s+JwtSecurityToken\b/;
+
+// Go JWT libraries whose package name is `jwt` and that share the
+// `Parse` / `ParseWithClaims` / `ParseUnverified` API.
+const GO_JWT_PACKAGE_RE = /^github\.com\/(?:golang-jwt\/jwt|dgrijalva\/jwt-go|form3tech-oss\/jwt-go)(?:\/v\d+)?$/;
+
+/** Local names a Go file binds to a golang-jwt-compatible package (`jwt` unless aliased). */
+function goJwtBindings(imports: readonly ImportInfo[]): Set<string> {
+  const names = new Set<string>();
+  for (const imp of imports) {
+    const pkg = imp.from_package ?? '';
+    if (!GO_JWT_PACKAGE_RE.test(pkg)) continue;
+    names.add(imp.alias && imp.alias !== '_' && imp.alias !== '.' ? imp.alias : 'jwt');
+  }
+  return names;
+}
+
+/** True when an inline Go key function's body reads the token's algorithm. */
+function goKeyFuncChecksMethod(body: string): boolean {
+  return /\.\s*Method\b/.test(body) || /\bHeader\s*\[\s*"alg"\s*\]/.test(body) || /\bAlg\s*\(\s*\)/.test(body);
+}
 
 interface Detection {
   pattern: string;
@@ -238,6 +270,41 @@ export class JwtVerifyDisabledPass
       return out;
     }
 
+    if (language === 'go') {
+      const binds = goJwtBindings(imports);
+      if (binds.size === 0) return out;
+      const root = receiver.trim().split(/[.(]/)[0];
+      // ParseUnverified on the package or on any parser value: the file imports
+      // a golang-jwt-compatible package and no other Go library uses this name.
+      if (method === 'ParseUnverified') {
+        out.push({ pattern: 'ParseUnverified()', api: `${receiver || 'jwt'}.ParseUnverified` });
+        return out;
+      }
+      if (method !== 'Parse' && method !== 'ParseWithClaims') return out;
+      // Package call (`jwt.Parse`) or a parser built from the package
+      // (`jwt.NewParser(...).Parse`). A bare `parser.Parse` is left alone:
+      // `Parse` is too common a method name to anchor on the import alone.
+      if (!binds.has(root)) return out;
+      const keyPos = method === 'Parse' ? 1 : 2;
+      const keyArg = call.arguments.find((a) => a.position === keyPos);
+      const keyExpr = (keyArg?.expression ?? '').trim();
+      if (!/^func\s*\(/.test(keyExpr)) return out;
+      const api = `${receiver}.${method}`;
+      if (/\bUnsafeAllowNoneSignatureType\b/.test(keyExpr)) {
+        out.push({ pattern: 'key function returns UnsafeAllowNoneSignatureType', api });
+        return out;
+      }
+      if (goKeyFuncChecksMethod(keyExpr)) return out;
+      const pinned = /\bWithValidMethods\s*\(/.test(receiver) ||
+        call.arguments.some((a) => a.position > keyPos && /\bWithValidMethods\s*\(/.test(a.expression ?? ''));
+      if (pinned) return out;
+      // Only a key function that can hand back a key counts (not one that
+      // always returns `nil, err`).
+      if (!/\breturn\s+(?!nil\s*,)[^\n;}]+,/.test(keyExpr)) return out;
+      out.push({ pattern: 'key function does not check the signing method', api });
+      return out;
+    }
+
     return out;
   }
 
@@ -261,6 +328,15 @@ export class JwtVerifyDisabledPass
         'For auth0/java-jwt: use `JWT.require(Algorithm.HMAC256(secret))` or ' +
         'an RSA algorithm. For jjwt: call `parseClaimsJws(token)` (signature ' +
         'enforced) rather than `parse(token)` (signature ignored).'
+      );
+    }
+    if (language === 'go') {
+      return (
+        'Parse with `jwt.Parse` / `ParseWithClaims` (never `ParseUnverified` ' +
+        'for a token you then trust), and pin the algorithm: pass ' +
+        '`jwt.WithValidMethods([]string{"HS256"})` or check `t.Method` in the ' +
+        'key function before returning the key. Never return ' +
+        '`jwt.UnsafeAllowNoneSignatureType`.'
       );
     }
     if (language === 'csharp') {
