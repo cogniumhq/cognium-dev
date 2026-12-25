@@ -1,10 +1,15 @@
 /**
- * Fixed path constants a Python file imports from another module of the same
- * project (cognium-dev#1758): `helpers.utils.RES_DIR`, where `helpers/utils.py`
- * says `RES_DIR = './helpers/resources'`.
+ * What a Python file that parses XML needs to know from the rest of its project
+ * to tell a file bundled with the code (`python-fixed-path.ts`).
  *
- * One file cannot prove such a name, so this runs over the project's files and
- * hands each file the constants it may rely on. A constant is listed only when
+ * **Files the project writes** (cognium-dev#1774). `upload.save('data/in.xml')`
+ * in one module makes `ET.parse('data/in.xml')` in another parse the upload.
+ * Any write counts, whatever it writes: that the content is harmless cannot be
+ * shown, and the same-file check does not ask either.
+ *
+ * **Fixed path constants it imports** (cognium-dev#1758): `helpers.utils.RES_DIR`,
+ * where `helpers/utils.py` says `RES_DIR = './helpers/resources'`. A constant
+ * is listed only when
  *
  *   - the import names exactly one project module, by a path that importing
  *     file can use;
@@ -20,8 +25,9 @@
  *     `vars(utils).update(…)` sets any constant without spelling its name.
  *
  * Not seen: a module object handed on under another name by a third module,
- * code run by `exec`, and a write below the folder that uses neither this
- * constant nor another one its module gives the same folder.
+ * code run by `exec`, and a write whose target resolves to neither a file name
+ * nor a folder (`open(path, 'wb')` with `path` a parameter), or that an archive
+ * or a framework makes.
  *
  * Only files that parse XML are looked at, so another project pays for a text
  * search and nothing else.
@@ -29,13 +35,31 @@
 
 import { disposeTree, parse, type SyntaxNode } from '../core/parser.js';
 import { logger } from '../utils/logger.js';
-import { namesRuntimeFolder, PythonFixedPaths, pythonLiteralText } from './python-fixed-path.js';
+import { namesRuntimeFolder, PythonFixedPaths, pythonLiteralText, WRITER_WORDS, type PythonProjectFacts } from './python-fixed-path.js';
 
-/** By file path: qualified name as that file imports it (`helpers.utils.RES_DIR`) → the text it stands for. */
-export type PythonFixedImports = ReadonlyMap<string, ReadonlyMap<string, string>>;
+/** By file path, for each file that has any: plain data, so it can be sent to a worker. */
+export type PythonFixedImports = ReadonlyMap<string, PythonProjectFacts>;
 
 /** The `parse` calls the `xml-entity-expansion` rule looks at. */
 const XML_PARSE_RE = /\b(?:etree|ET|ElementTree)\s*\.\s*parse\s*\(/;
+
+/**
+ * Text of a file that may write one: only these are parsed for their writes.
+ * `open` needs a mode, and `replace` alone is nearly always `str.replace`.
+ */
+const WRITE_RES: readonly RegExp[] = [
+  /\.\s*(?:save|write_text|write_bytes)\s*\(/,
+  /\bshutil\b|\burlretrieve\b/,
+  /\bos\s*\.\s*(?:rename|replace)\b|\bfrom\s+os\s+import\b|\bimport\s+os\s+as\b/,
+];
+const OPEN_RE = /\bopen\s*\(/;
+const WRITE_MODE_RE = /['"][rbtU]*[wax+][rwaxbtU+]*['"]|\bmode\b/;
+const PATH_REPLACE_RE = /\.\s*(?:rename|replace)\s*\(/;
+
+const mayWriteFiles = (code: string): boolean =>
+  WRITE_RES.some(re => re.test(code)) ||
+  (OPEN_RE.test(code) && WRITE_MODE_RE.test(code)) ||
+  (/\bpathlib\b/.test(code) && PATH_REPLACE_RE.test(code));
 
 /** A module that can set its own names by a computed key. */
 const DYNAMIC_NAMES_RE = /\b(?:globals|vars|locals|exec|setattr)\s*\(|\b__dict__\b|\bsys\s*\.\s*modules\b/;
@@ -61,7 +85,7 @@ async function readFacts(filePath: string, code: string): Promise<FileFacts> {
   try {
     tree = await parse(code, 'python');
     if (tree.rootNode.hasError) return UNKNOWN_FACTS;
-    const paths = new PythonFixedPaths(tree.rootNode);
+    const paths = new PythonFixedPaths(tree.rootNode, filePath);
     return {
       constants: DYNAMIC_NAMES_RE.test(code) ? new Map() : paths.moduleConstants(),
       mayBind: namesItMayBind(tree.rootNode),
@@ -70,6 +94,20 @@ async function readFacts(filePath: string, code: string): Promise<FileFacts> {
   } catch (err) {
     logger.debug('pythonFixedImports: file not read', { file: filePath, message: String(err) });
     return UNKNOWN_FACTS;
+  } finally {
+    disposeTree(tree);
+  }
+}
+
+/** The files one module writes. Read even around a syntax error: a write missed is an upload missed. */
+async function readWrites(filePath: string, code: string, constants: ReadonlyMap<string, string>): Promise<string[]> {
+  let tree: Awaited<ReturnType<typeof parse>> | undefined;
+  try {
+    tree = await parse(code, 'python');
+    return new PythonFixedPaths(tree.rootNode, filePath, { constants, writes: [] }).writtenPaths();
+  } catch (err) {
+    logger.debug('pythonFixedImports: writes not read', { file: filePath, message: String(err) });
+    return [];
   } finally {
     disposeTree(tree);
   }
@@ -103,6 +141,22 @@ function namesItMayBind(root: SyntaxNode): Set<string> {
     }
   }
   return names;
+}
+
+/**
+ * Can the text of a file rule out that it sets `name` on a module? Saves a
+ * parse: an attribute followed by an operator, a dot or the end of an f-string
+ * hole is read (`utils.DIR + '/x'`), and a name in a string stands before its
+ * closing quote.
+ */
+function onlyReads(code: string, name: string): boolean {
+  for (let at = code.indexOf(name); at >= 0; at = code.indexOf(name, at + 1)) {
+    const next = code.slice(at + name.length, at + name.length + 40);
+    if (/^['"]/.test(next)) return false;
+    const attribute = /\.[ \t]*$/.test(code.slice(Math.max(0, at - 40), at)) || /[\\\s]/.test(code[at - 1] ?? '');
+    if (attribute && !/^[ \t]*(?:[+/](?![=/])|[.}])/.test(next)) return false;
+  }
+  return true;
 }
 
 /** One name an import statement binds, and the module or member it stands for. */
@@ -281,13 +335,14 @@ function memo<T>(make: (key: string) => T): (key: string) => T {
 }
 
 /**
- * For `AnalyzerOptions.pythonFixedImports`: the fixed constants each
- * XML-parsing Python file imports from the project's other modules.
+ * For `AnalyzerOptions.pythonFixedImports`: for each XML-parsing Python file,
+ * the fixed constants it imports from the project's other modules, and the
+ * files the project writes.
  */
 export async function pythonFixedImports(
   files: ReadonlyArray<{ filePath: string; code: string; language: string }>,
 ): Promise<PythonFixedImports> {
-  const out = new Map<string, Map<string, string>>();
+  const out = new Map<string, PythonProjectFacts>();
   const python = files.filter(f => f.language === 'python');
   const parsers = python.filter(f => XML_PARSE_RE.test(f.code));
   if (parsers.length === 0) return out;
@@ -306,40 +361,72 @@ export async function pythonFixedImports(
     return !paths.some(other => other !== file && mayHoldModule(other, imports(other), target));
   });
 
-  /** Does no project file set the constant from outside, or write files with its folder at hand? */
-  const settle = async (file: string, name: string, constants: ReadonlyMap<string, string>): Promise<boolean> => {
-    const text = constants.get(name) ?? '';
-    if (namesRuntimeFolder(name) || namesRuntimeFolder(text) || !isClosed(file)) return false;
-    // `UPLOADS = RES_DIR`: a write through the second name reaches the same folder.
-    const sameFolder = [...constants].filter(([, value]) => value === text || value.startsWith(`${text}/`));
+  /** Does no project file set the constant from outside? */
+  const isConstant = async (file: string, name: string): Promise<boolean> => {
+    if (!isClosed(file)) return false;
     for (const other of paths) {
-      const mentioned = words(other);
-      const named = mentioned.has(name);
-      if (!named && !sameFolder.some(([second]) => mentioned.has(second))) continue;
-      const { mayBind, writesFiles } = await facts(other);
-      if (writesFiles || (named && (mayBind === 'any' || mayBind.has(name)))) return false;
+      if (!words(other).has(name) || onlyReads(code(other), name)) continue;
+      const { mayBind } = await facts(other);
+      if (mayBind === 'any' || mayBind.has(name)) return false;
     }
     return true;
   };
-  const settledIn = memo(() => new Map<string, boolean>());
 
-  for (const { filePath } of parsers) {
+  /** Is the constant a folder of bundled files: not a run-time folder, and no file that names it writes files? */
+  const isBundled = async (file: string, name: string): Promise<boolean> => {
+    const { constants } = await facts(file);
+    const text = constants.get(name) ?? '';
+    if (namesRuntimeFolder(name) || namesRuntimeFolder(text)) return false;
+    // `UPLOADS = RES_DIR`: a write through the second name reaches the same folder.
+    const sameFolder = [...constants]
+      .filter(([, value]) => value === text || value.startsWith(`${text}/`))
+      .map(([second]) => second);
+    for (const other of paths) {
+      const mentioned = words(other);
+      if (!sameFolder.some(second => mentioned.has(second)) || !WRITER_WORDS.some(w => mentioned.has(w))) continue;
+      if ((await facts(other)).writesFiles) return false;
+    }
+    return true;
+  };
+
+  /** The answers of `test`, once per constant. */
+  const perConstant = (test: (file: string, name: string) => Promise<boolean>) => {
+    const inFile = memo(file => memo(name => test(file, name)));
+    return (file: string, name: string): Promise<boolean> => inFile(file)(name);
+  };
+  const constant = perConstant(isConstant);
+  const bundled = perConstant(isBundled);
+
+  /** The constants `filePath` imports and mentions that pass `accept`, by the name it imports them under. */
+  const importedConstants = async (
+    filePath: string,
+    accept: (file: string, name: string) => Promise<boolean>,
+  ): Promise<Map<string, string>> => {
     const listed = new Map<string, string>();
     for (const spec of imports(filePath).modules) {
       const module = index.resolve(filePath, spec);
       if (!module || module.file === filePath) continue;
       const leaf = spec.split('.').pop() ?? '';
       if (module.packages.some(p => words(p).has(leaf))) continue;
-      const { constants } = await facts(module.file);
-      const settled = settledIn(module.file);
-      for (const [name, text] of constants) {
-        if (!words(filePath).has(name)) continue;
-        const ok = settled.get(name) ?? await settle(module.file, name, constants);
-        settled.set(name, ok);
-        if (ok) listed.set(`${spec}.${name}`, text);
+      for (const [name, text] of (await facts(module.file)).constants) {
+        if (words(filePath).has(name) && await accept(module.file, name)) listed.set(`${spec}.${name}`, text);
       }
     }
-    if (listed.size > 0) out.set(filePath, listed);
+    return listed;
+  };
+
+  const writes = new Set<string>();
+  for (const file of paths) {
+    if (!mayWriteFiles(code(file))) continue;
+    // A write into `conf.UPLOADS` needs its value, not that the folder is a bundled one.
+    const constants = await importedConstants(file, constant);
+    for (const path of await readWrites(file, code(file), constants)) writes.add(path);
+  }
+
+  const written = [...writes];
+  for (const { filePath } of parsers) {
+    const constants = await importedConstants(filePath, async (file, name) => await constant(file, name) && await bundled(file, name));
+    if (constants.size > 0 || written.length > 0) out.set(filePath, { constants, writes: written });
   }
   return out;
 }
