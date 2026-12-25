@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { getEmittedCwes } from '../../src/analysis/emitted-cwes.js';
+import { getModelledCwes } from '../../src/analysis/modelled-cwes.js';
 /**
  * Template-engine sinks are reported as `template_injection` (CWE-1336).
  *
@@ -332,5 +336,31 @@ describe('template_injection follows the code-injection rules', () => {
     expect(sanitizerCoversSink(parseInt, 'template_injection')).toBe(true);
     const htmlEscape = { type: 'html', method: 'escapeHtml', line: 1, sanitizes: ['xss'] } as Parameters<typeof sanitizerCoversSink>[0];
     expect(sanitizerCoversSink(htmlEscape, 'template_injection')).toBe(false);
+  });
+});
+
+describe('template_injection: fixture pairs emit CWE-1336 on vulnerable and none on fixed (#1711)', () => {
+  const fixtureDir = join(__dirname, "../fixtures/template-injection");
+  beforeAll(async () => { await initAnalyzer(); });
+
+  it('emitted and modelled CWE registries both include CWE-1336', () => {
+    expect(getEmittedCwes().fromShippedPasses).toContain('CWE-1336');
+    expect(getModelledCwes().sinkCwes).toContain('CWE-1336');
+  });
+
+  it.each([
+    ['javascript', 'vulnerable.js', 'fixed.js'],
+    ['python', 'vulnerable.py', 'fixed.py'],
+    ['java', 'Vulnerable.java', 'Fixed.java'],
+  ] as const)('%s fixture pair: vulnerable fires CWE-1336, fixed is clean', async (lang, vulnFile, fixedFile) => {
+    const vulnCode = readFileSync(join(fixtureDir, vulnFile), "utf8");
+    const fixedCode = readFileSync(join(fixtureDir, fixedFile), "utf8");
+    const vulnIr = await scan(vulnCode, vulnFile, lang);
+    const fixedIr = await scan(fixedCode, fixedFile, lang);
+    const vulnFlows = (vulnIr.taint.flows ?? []).filter(f => f.sink_type === 'template_injection');
+    expect(vulnFlows.length).toBeGreaterThanOrEqual(1);
+    const cweSinks = vulnIr.taint.sinks.filter(s => s.type === 'template_injection' && s.cwe === 'CWE-1336');
+    expect(cweSinks.length).toBeGreaterThanOrEqual(1);
+    expect(flowLines(fixedIr, 'template_injection')).toEqual([]);
   });
 });
