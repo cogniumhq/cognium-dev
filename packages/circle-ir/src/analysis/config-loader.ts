@@ -654,7 +654,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
 
   // aiohttp sources
   { method: 'json', class: 'Request', type: 'http_body', severity: 'high', return_tainted: true },
-  { method: 'post', class: 'Request', type: 'http_param', severity: 'high', return_tainted: true },
+  // In JS/TS `this.requests.post(url, body)` sends a request; it reads none.
+  { method: 'post', class: 'Request', type: 'http_param', severity: 'high', return_tainted: true, languages: ['python'] },
   { method: 'text', class: 'Request', type: 'http_body', severity: 'high', return_tainted: true },
   { property: 'query', object: 'request', type: 'http_param', severity: 'high', property_tainted: true },
   { property: 'match_info', object: 'request', type: 'http_path', severity: 'high', property_tainted: true },
@@ -1361,7 +1362,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // this over-matched ASP.NET `ControllerBase.File(stream|bytes, contentType)` —
   // a result helper that returns a file, not a path sink (cognium-ai#326 B).
   // Excluded for JS/TS too: the web `File(bits, name)` wraps bytes in memory and opens no path.
-  { method: 'File', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0, 1], exclude_languages: ['csharp', 'javascript', 'typescript'] },
+  { method: 'File', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0, 1], exclude_languages: ['csharp', 'javascript', 'typescript', 'python'] },
   { method: 'FileInputStream', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'FileOutputStream', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'FileReader', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
@@ -1504,8 +1505,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'createResource', class: 'ResourceHandlerImpl', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'handleResourceRequest', class: 'ResourceHandlerImpl', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'libraryExists', class: 'ResourceHandlerImpl', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
-  { method: 'validate', class: 'ResourceValidationUtils', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
-  { method: 'isValidLibraryName', class: 'ResourceValidationUtils', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
+  { method: 'validate', class: 'ResourceValidationUtils', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'isValidLibraryName', class: 'ResourceValidationUtils', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
   // Spark framework resource handling
   { method: 'ClassPathResource', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'getPath', class: 'ClassPathResource', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
@@ -2127,8 +2128,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'setPassword', class: 'PerfectoCredentials', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   { method: 'setCloudName', class: 'PerfectoCredentials', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   // MyFaces resource validation
-  { method: 'isValidResourceName', class: 'ResourceValidationUtils', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'isValidLibraryName', class: 'ResourceValidationUtils', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  { method: 'isValidResourceName', class: 'ResourceValidationUtils', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'isValidLibraryName', class: 'ResourceValidationUtils', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
 
   // Additional Command Injection patterns (Jenkins)
   { method: 'child', class: 'FilePath', type: 'command_injection', cwe: 'CWE-78', severity: 'critical', arg_positions: [0] },

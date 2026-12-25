@@ -36,4 +36,13 @@ describe('Python module functions', () => {
     const store = 'import os\n\ndef load(name):\n    return name\n\nclass Store:\n    def load(self, name):\n        with open(os.path.join("data", name)) as f:\n            return f.readline()\n';
     expect(await paths('\ndef view(store):\n    name = request.args.get("name")\n    return store.load(name)\n', store)).toContain(FLOW);
   });
+
+  it('are reached through a name that a star import brings', async () => {
+    const found = await analyzeProject([
+      { filePath: 'app/views.py', language: 'python', code: 'from flask import request\nfrom app.all import *\n\ndef view():\n    name = request.args.get("name")\n    return fs.load(name)\n' },
+      { filePath: 'app/all.py', language: 'python', code: 'import app.files as fs\n' },
+      { filePath: 'app/files.py', language: 'python', code: files },
+    ]);
+    expect(found.taint_paths.map((p) => `${p.source.file} -> ${p.sink.file}`)).toContain(FLOW);
+  });
 });

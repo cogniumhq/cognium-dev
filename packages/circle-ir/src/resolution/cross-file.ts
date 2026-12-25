@@ -861,12 +861,12 @@ export class CrossFileResolver {
     return this.resolveByMethodName(call, fromFile);
   }
 
-  /** Can `receiver` stand for a module: is it, or does it start with, a name the file imports? */
+  /** Can `receiver` stand for a module: is it, or does it start with, a name the file imports? A star import can bring any name. */
   private isPythonModuleReceiver(file: string, receiver: string): boolean {
     if (!/^\w+(?:\.\w+)*$/.test(receiver)) return false;
     const names = (this.fileIRs.get(file)?.imports ?? []).map(i => i.alias ?? i.imported_name.split('.').pop());
     const parts = receiver.split('.');
-    return names.includes(parts[0]) || names.includes(parts[parts.length - 1]);
+    return names.includes('*') || names.includes(parts[0]) || names.includes(parts[parts.length - 1]);
   }
 
   /**

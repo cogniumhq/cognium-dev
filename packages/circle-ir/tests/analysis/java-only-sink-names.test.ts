@@ -48,4 +48,15 @@ app.post('/f', (req, res) => {
     const code = 'from flask import request\n\ndef save(field, form):\n    name = request.form.get("name")\n    if name in request.form and not field.validate(name):\n        return None\n';
     expect(await sinks(code, 'app.py', 'python')).toEqual([]);
   });
+
+  it('Python: an upload parameter of a FastAPI route', async () => {
+    const code = 'from fastapi import File, UploadFile\n\ndef save(name: str, image: UploadFile = File(...), icon: bytes = File(name)):\n    return 1\n';
+    expect(await sinks(code, 'app.py', 'python')).toEqual([]);
+  });
+
+  it('TypeScript: a request a client sends is no request parameter', async () => {
+    const code = 'class Api {\n  save(url: string, data: object) {\n    return this.requests.post(url, data);\n  }\n}\n';
+    const sources = (await analyze(code, 'api.ts', 'typescript')).taint.sources.map((s) => s.type);
+    expect(sources).not.toContain('http_param');
+  });
 });
