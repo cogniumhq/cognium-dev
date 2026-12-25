@@ -23,6 +23,10 @@ describe('JS/TS sinks matched by a common method name', () => {
     'return this.zone.run(() => this.open(id));',
     "app.route('/db/:id').get(id);",
     'return this.model.findOne({ id }).exec((err, row) => res.json(row));',
+    'return this.tmdb.get(id);',
+    'const q = "/items/" + id;\n    return this.http.get(q);',
+    'let q = "SELECT 1";\n    q = "/items/" + id;\n    return this.http.get(q);',
+    'const key = `item:${id}`;\n    const text = "SELECT * FROM t";\n    return this.store.get(key);',
   ])('is no SQL call: %s', async (body) => {
     expect(await flows(body)).not.toContain('sql_injection');
   });
@@ -35,6 +39,12 @@ describe('JS/TS sinks matched by a common method name', () => {
     'return this.handle.run(`DELETE FROM t WHERE id = ${id}`);',
     'const sql = "SELECT * FROM t WHERE id = " + id;\n    return this.handle.all(sql);',
     'const userQuery = "SELECT * FROM t WHERE id = " + id;\n    return this.handle.each(userQuery, cb);',
+    'const q = "SELECT * FROM t WHERE id = " + id;\n    return this.store.all(q);',
+    'const text = `\n      SELECT *\n      FROM t WHERE id = ${id}`;\n    return this.store.all(text);',
+    'let cmd: string = "DELETE FROM t WHERE 1 = 1";\n    cmd += " AND id = " + id;\n    return this.store.run(cmd);',
+    'return this.store.run("TRUNCATE TABLE t_" + id);',
+    'return this.store.all("SELECT* FROM t WHERE id = " + id);',
+    'return this.mydb.run(id);',
   ])('is still a SQL call: %s', async (body) => {
     expect(await flows(body)).toContain('sql_injection');
   });

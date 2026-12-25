@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
-import { walkBackwardDefs } from './dfg-walk.js';
+import { isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
@@ -38,6 +38,8 @@ export interface SanitizerCheckCtx {
   defById: ReadonlyMap<number, DFGDef>;
   /** Max hops for the backward walk. Default 32. */
   maxHops?: number;
+  /** Whether raw input that a compound assignment kept still reaches the use. */
+  keepsRaw?: () => boolean;
 }
 
 /**
@@ -57,6 +59,12 @@ export interface TaintedVariable {
    * those sinks may report it.
    */
   survivesOnlyFor?: ReadonlySet<string>;
+  /**
+   * The source was read on a line that also has a sanitizer
+   * (`h += escape(req.query.b)`). A raw value that reaches the same definition
+   * wins over it, or the escaped source would hide the raw one.
+   */
+  cleanedSeed?: boolean;
   /**
    * #1372: the `JSON.stringify` / `JSON.parse` calls the value passed through
    * on its way to this definition. A hop through one keeps the taint, so the
@@ -214,7 +222,8 @@ export function propagateTaint(
   const initialTaint = [
     ...filteredInitialTaint.filter(tv => tv.sourceType !== 'interprocedural_param'),
     ...filteredInitialTaint.filter(tv => tv.sourceType === 'interprocedural_param'),
-  ].map(tv => withJsonTransforms(tv, jsonTransformsAt(sanitizersByLine.get(tv.line))));
+  ].map(tv => withJsonTransforms(tv, jsonTransformsAt(sanitizersByLine.get(tv.line))))
+    .map(tv => isCleanedSeed(tv, graph.chainsByToDef, defById, sanitizersByLine, lineText) ? { ...tv, cleanedSeed: true } : tv);
   taintedVars.push(...initialTaint);
 
   // Step 2: Propagate taint through def-use chains
@@ -338,6 +347,9 @@ export function propagateTaint(
                       startDefId: use.def_id,
                       chainsByToDef: graph.chainsByToDef,
                       defById,
+                      keepsRaw: () => rawValueReachesThroughCompound(
+                        use.def_id as number, taintInfo.sourceLine, sink.type, graph.chainsByToDef, defById, lineText, sanitizersByLine,
+                      ),
                     }
                   );
                   // #1372: a JSON call earlier on this value's path, before a
@@ -971,7 +983,9 @@ function propagateThroughChains(
         span?.text ?? targetDef.expression ?? lineText?.(targetDef.line),
         sansAtTarget,
       );
-      const effectivelySanitized = sanitizeCheck.sanitized && !rawOperand;
+      // `x += escape(y)` cleans what is added, not what `x` held before.
+      const keepsOld = viaName === targetDef.variable && isCompoundAssignmentTo(viaName, lineText?.(targetDef.line));
+      const effectivelySanitized = sanitizeCheck.sanitized && !rawOperand && !keepsOld;
       // #589: a hop through a context-specific HTML encoder keeps the taint
       // alive for the sink types the encoder does not clean (`trust_boundary`).
       const encoderOnly = effectivelySanitized && sanitizersAreHtmlContextEncoders(sansAtTarget);
@@ -997,6 +1011,7 @@ function propagateThroughChains(
             ? { survivesOnlyFor: HTML_CONTEXT_ENCODER_UNCOVERED_SINKS }
             : currentTaint.survivesOnlyFor ? { survivesOnlyFor: currentTaint.survivesOnlyFor } : {}),
           ...(jsonTransforms.length > 0 ? { jsonTransforms } : {}),
+          ...(currentTaint.cleanedSeed ? { cleanedSeed: true } : {}),
         };
 
         const existing = taintInfoByDefId.get(targetDef.id);
@@ -1008,7 +1023,10 @@ function propagateThroughChains(
           const widensEncoder = !!existing?.survivesOnlyFor && !newTaint.survivesOnlyFor;
           const widensJson = !!existing?.jsonTransforms && !newTaint.jsonTransforms &&
             (!newTaint.survivesOnlyFor || !!existing.survivesOnlyFor);
-          if (!widensEncoder && !widensJson) continue;
+          // See `cleanedSeed`: the raw value `h` held must win.
+          const widensOld = !!existing?.cleanedSeed && !newTaint.cleanedSeed && !newTaint.survivesOnlyFor &&
+            (!!existing.jsonTransforms || !newTaint.jsonTransforms);
+          if (!widensEncoder && !widensJson && !widensOld) continue;
           const idx = propagated.findIndex(t => t.defId === targetDef.id);
           if (idx >= 0) propagated[idx] = newTaint;
           else propagated.push(newTaint);
@@ -1227,7 +1245,7 @@ export function identifierOutsideSanitizerCallsInText(
   sanitizers: TaintSanitizer[],
   sinkType: string,
 ): boolean | null {
-  const refs = sanitizerCallRefs(sanitizers, sinkType);
+  const refs = sanitizerCallRefsForTextMask(sanitizers, sinkType);
   if (refs.length === 0) return null;
   const masked = maskSanitizerCalls(text, refs);
   if (masked === text) return null;
@@ -1236,6 +1254,78 @@ export function identifierOutsideSanitizerCallsInText(
     `(?:^|[^A-Za-z0-9_$])${variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
   );
   return re.test(blankStringLiterals(masked));
+}
+
+/**
+ * Whether the source on `seed`'s own line is read inside a sanitizer call:
+ * `h += escape(req.query.b)`, and not `h += req.query.b + escape(…)`, where
+ * the request is also used outside the call.
+ */
+function isCleanedSeed(
+  seed: TaintedVariable,
+  chainsByToDef: ReadonlyMap<number, DFGChain[]>,
+  defById: ReadonlyMap<number, DFGDef>,
+  sanitizersByLine: ReadonlyMap<number, TaintSanitizer[]>,
+  lineText: (line: number) => string | undefined,
+): boolean {
+  if (seed.line !== seed.sourceLine) return false;
+  const sans = sanitizersByLine.get(seed.line);
+  if (!sans) return false;
+  const text = lineText(seed.line);
+  const rhs = text?.slice(text.indexOf('=') + 1);
+  if (!rhs) return true;
+  const sinkTypes = new Set(sans.flatMap(s => s.sanitizes));
+  return !(chainsByToDef.get(seed.defId) ?? []).some(chain => {
+    const from = defById.get(chain.from_def);
+    return from?.kind === 'param'
+      && [...sinkTypes].some(type => identifierOutsideSanitizerCallsInText(from.variable, rhs, sans, type) === true);
+  });
+}
+
+/**
+ * Whether raw input from `sourceLine` still reaches `startDefId` past the
+ * sanitizers on the way, through a chain that has a compound assignment:
+ * `x += escape(y)` cleans what is added, not what `x` held, and in
+ * `x = raw + escape(y); x += "…"` the raw operand stays raw. On a line with a
+ * covering sanitizer only the values used outside its call are followed.
+ */
+export function rawValueReachesThroughCompound(
+  startDefId: number,
+  sourceLine: number,
+  sinkType: string,
+  chainsByToDef: ReadonlyMap<number, DFGChain[]>,
+  defById: ReadonlyMap<number, DFGDef>,
+  lineText: (line: number) => string | undefined,
+  sanitizersByLine: ReadonlyMap<number, TaintSanitizer[]>,
+): boolean {
+  const seen = new Set<string>();
+  const stack: Array<{ id: number; compound: boolean }> = [{ id: startDefId, compound: false }];
+  while (stack.length > 0 && seen.size < 256) {
+    const { id, compound: before } = stack.pop()!;
+    const key = `${id}|${before}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const def = defById.get(id);
+    if (!def) continue;
+    const text = lineText(def.line);
+    const isCompound = isCompoundDef(def, text);
+    const compound = before || isCompound;
+    const sans = (sanitizersByLine.get(def.line) ?? []).filter(s => sanitizerCoversSink(s, sinkType));
+    let from = (chainsByToDef.get(id) ?? []).map(chain => defById.get(chain.from_def)).filter(d => d !== undefined);
+    if (sans.length > 0) {
+      const rhs = text === undefined ? undefined : text.slice(text.indexOf('=') + 1);
+      from = from.filter(d => d.variable === def.variable
+        ? isCompound
+        : rhs !== undefined && identifierOutsideSanitizerCallsInText(d.variable, rhs, sans, sinkType) === true);
+      // `h = escape(h); h += "x";` on one line: the old value is the one the
+      // line itself wrote.
+      const sameLine = from.filter(d => d.id < id && d.line === def.line && d.variable === def.variable);
+      if (sameLine.length > 0) from = sameLine;
+    }
+    if (def.line === sourceLine && compound && (sans.length === 0 || from.some(d => d.kind === 'param'))) return true;
+    for (const d of from) stack.push({ id: d.id, compound });
+  }
+  return false;
 }
 
 /**
@@ -1328,6 +1418,7 @@ function checkSanitized(
       if (line < fromLine) continue; // upstream of the current taint's origin
       const sansAtLine = sanitizersByLine.get(line);
       if (!sansAtLine || sansAtLine.length === 0) continue;
+      if (ctx.keepsRaw?.()) break;
       for (const san of sansAtLine) {
         if (HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(sinkType) && isHtmlContextEncoder(san)) continue;
         if (isKnownSinkType) {

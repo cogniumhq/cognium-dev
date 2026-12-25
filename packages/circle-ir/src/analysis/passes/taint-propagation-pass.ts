@@ -18,12 +18,12 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, propagateTaint } from '../taint-propagation.js';
+import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, propagateTaint, rawValueReachesThroughCompound } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
-import { walkBackwardDefs } from '../dfg-walk.js';
+import { isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
@@ -105,12 +105,15 @@ function hasUncoveredChain(
 ): boolean {
   const visited = new Set<number>();
   let budget = 256;
-  const covered = (defId: number, line: number): boolean => {
-    if (line < sourceLine) return false;
-    const sans = (sanitizersByLine.get(line) ?? []).filter(s => sanitizerCoversSink(s, sinkType));
-    if (sans.length === 0) return false;
+  /**
+   * The predecessor defs whose value enters `defId` outside the covering
+   * sanitizer on its line; undefined when there is no such sanitizer.
+   */
+  const rawPreds = (defId: number, line: number): number[] | undefined => {
     const preds = graph.chainsByToDef.get(defId) ?? [];
-    if (preds.length === 0) return true;
+    if (line < sourceLine) return undefined;
+    const sans = (sanitizersByLine.get(line) ?? []).filter(s => sanitizerCoversSink(s, sinkType));
+    if (sans.length === 0) return undefined;
     const def = graph.defById.get(defId);
     const text = codeLines?.[line - 1];
     let rhs = text;
@@ -119,19 +122,23 @@ function hasUncoveredChain(
       const m = new RegExp(`(?:^|[^\\w$.])${v}\\s*=(?!=)`).exec(text);
       if (m) rhs = text.slice(m.index + m[0].length);
     }
+    const raw: number[] = [];
     for (const chain of preds) {
       const predVar = graph.defById.get(chain.from_def)?.variable ?? chain.via;
       const outside = rhs ? identifierOutsideSanitizerCallsInText(predVar, rhs, sans, sinkType) : null;
       // No sanitizer call found in the text: fall back to the single-chain
       // credit (one predecessor that the sanitizer line consumes).
       if (outside === null) {
-        if (preds.length > 1) return false;
+        if (preds.length > 1) return preds.map(p => p.from_def);
         continue;
       }
-      if (outside) return false;
+      if (outside) raw.push(chain.from_def);
     }
-    return true;
+    return raw;
   };
+  let sawSource = false;
+  let sawCovered = false;
+  let offFlow = false;
   const stack: number[] = [startDefId];
   while (stack.length > 0) {
     if (--budget < 0) return true;
@@ -140,13 +147,31 @@ function hasUncoveredChain(
     visited.add(id);
     const def = graph.defById.get(id);
     if (!def) return true;
-    if (covered(id, def.line)) continue;
-    if (def.line <= sourceLine) return true;
-    const preds = graph.chainsByToDef.get(id) ?? [];
-    if (preds.length === 0) return true;
-    for (const chain of preds) stack.push(chain.from_def);
+    const raw = rawPreds(id, def.line);
+    if (def.line === sourceLine) sawSource = true;
+    if (raw?.length === 0) {
+      sawCovered = true;
+      continue;
+    }
+    // `h += escape(req.query.b)`: the source on this line is escaped, and what
+    // `h` held before it did not come from this source.
+    if (raw && def.line === sourceLine && isCompoundAssignmentTo(def.variable, codeLines?.[def.line - 1])
+      && raw.every(p => graph.defById.get(p)?.variable === def.variable)) {
+      sawCovered = true;
+      continue;
+    }
+    if (def.line === sourceLine) return true;
+    const preds = raw ?? (graph.chainsByToDef.get(id) ?? []).map(chain => chain.from_def);
+    // A constant, or a value from before the source, does not carry it.
+    if (def.line < sourceLine || preds.length === 0) {
+      offFlow = true;
+      continue;
+    }
+    stack.push(...preds);
   }
-  return false;
+  // A value that is not from this flow counts only when the walk found
+  // neither the source nor its sanitizer.
+  return offFlow && !sawSource && !sawCovered;
 }
 
 /**
@@ -1348,6 +1373,11 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             graph.defById,
             { maxHops: 32 }
           );
+          // `h += escape(c)` cleans what is added; raw text `h` held stays.
+          if (rawValueReachesThroughCompound(
+            sinkDefId, f.source_line, f.sink_type, graph.chainsByToDef, graph.defById,
+            line => codeLines?.[line - 1], sanitizersByLine,
+          )) continue;
           for (const line of walk.lines) {
             if (line === f.sink_line) continue; // already checked above
             // cognium-dev #249 3.162.0 — bound sanitizer credit to lines

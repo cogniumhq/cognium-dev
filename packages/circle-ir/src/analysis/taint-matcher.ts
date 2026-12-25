@@ -2498,10 +2498,18 @@ const SQL_HANDLE_WORDS = new Set([
   'db', 'dbs', 'database', 'databases', 'dbh', 'sql', 'sqlite', 'sqlite3', 'libsql', 'duckdb', 'd1', 'mysql', 'pg',
   'postgres', 'postgresql', 'mariadb', 'conn', 'connection', 'connections', 'pool', 'tx', 'trx', 'txn', 'transaction',
 ]);
+/** Stores and services whose names end in `db` and that take no SQL. */
+const NOT_SQL_DB_WORDS = new Set([
+  'tmdb', 'imdb', 'tvdb', 'omdb', 'igdb', 'lmdb', 'leveldb', 'rocksdb', 'indexeddb', 'mongodb', 'pouchdb', 'couchdb',
+  'dynamodb', 'documentdb', 'nedb', 'lowdb', 'rxdb', 'arangodb', 'rethinkdb', 'chromadb', 'vectordb', 'geoipdb',
+]);
+function isSqlHandleWord(word: string): boolean {
+  return SQL_HANDLE_WORDS.has(word) || (word.endsWith('db') && !NOT_SQL_DB_WORDS.has(word));
+}
 /** Words in an argument's names that say it holds a query: `sql`, `userQuery`, `insertStmt`. */
 const SQL_TEXT_WORDS = new Set(['sql', 'query', 'stmt', 'statement', 'ddl', 'dml']);
 const SQL_TEXT_RE =
-  /(?:^|['"`(\s])(?:select\s|insert\s+(?:or\s+\w+\s+)?into\s|update\s+\S+\s+set\s|delete\s+from\s|replace\s+into\s|with\s+\w+\s+as\s*\(|create\s+(?:temp\s+|unique\s+|virtual\s+)?(?:table|index|view|trigger)\s|drop\s+(?:table|index|view)\s|alter\s+table\s|pragma\s|attach\s+)/i;
+  /(?:^|['"`(\s])(?:select[\s*]|insert\s+(?:or\s+\w+\s+)?into\s|update\s+\S+\s+set\s|delete\s+from\s|replace\s+into\s|with\s+\w+\s+as\s*\(|create\s+(?:temp\s+|unique\s+|virtual\s+)?(?:table|index|view|trigger)\s|drop\s+(?:table|index|view)\s|(?:alter|truncate)\s+table\s|pragma\s|attach\s+)/i;
 
 /** The words of every identifier in `text`, string and template text left out: `this.userDb` → this, user, db. */
 function identifierWords(text: string): string[] {
@@ -2516,18 +2524,37 @@ function identifierWords(text: string): string[] {
 }
 
 /**
+ * Whether the variable `name` was last given SQL text above `line`:
+ * `const q = "SELECT …" + id`, also when the text starts on the next line.
+ */
+function variableHoldsSqlText(name: string, line: number, sourceLines: readonly string[] | undefined): boolean {
+  if (!sourceLines || !/^[A-Za-z_$][\w$]*$/.test(name)) return false;
+  const assigned = new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}\\s*(?::[^=]*)?=(?![=>])(.*)`);
+  for (let i = Math.min(line, sourceLines.length) - 1; i >= 0; i--) {
+    if (!sourceLines[i].includes(name)) continue;
+    const m = assigned.exec(sourceLines[i]);
+    if (!m) continue;
+    let text = m[1];
+    for (let j = i + 1; j <= i + 3 && j < sourceLines.length && !text.trimEnd().endsWith(';'); j++) text += `\n${sourceLines[j]}`;
+    return SQL_TEXT_RE.test(text);
+  }
+  return false;
+}
+
+/**
  * `get`, `all`, `run`, `each` and `exec` are sqlite3 methods and also ordinary
  * names (`this.http.get(url)`, `cookies.get(name)`, `zone.run(fn)`,
  * `app.route('/x').get(handler)`). When only the method name points at SQL, ask
- * for one more sign: the receiver names a SQL handle, or argument 0 is SQL text
- * or is named like a query.
+ * for one more sign: the receiver names a SQL handle, or argument 0 is SQL text,
+ * a variable that was given SQL text, or is named like a query.
  */
-function genericCallLooksLikeSql(call: CallInfo): boolean {
-  if (identifierWords(call.receiver ?? '').some((w) => SQL_HANDLE_WORDS.has(w))) return true;
+function genericCallLooksLikeSql(call: CallInfo, sourceLines?: readonly string[]): boolean {
+  if (identifierWords(call.receiver ?? '').some(isSqlHandleWord)) return true;
   const arg = call.arguments.find((a) => a.position === 0)?.expression ?? '';
   // `req.query.id` is a URL parameter, not a query.
   const names = arg.replace(/\bquery\s*(?:\?\.|\.|\[)/g, ' ');
-  return SQL_TEXT_RE.test(arg) || identifierWords(names).some((w) => SQL_TEXT_WORDS.has(w));
+  return SQL_TEXT_RE.test(arg) || identifierWords(names).some((w) => SQL_TEXT_WORDS.has(w))
+    || variableHoldsSqlText(arg.trim(), call.location.line, sourceLines);
 }
 const GENERIC_SQLITE_METHODS = new Set(['get', 'all', 'run', 'each', 'exec']);
 
@@ -3224,7 +3251,7 @@ function findSinks(
     let runs = calls.some(
       (c) =>
         inBody(c.location.line) &&
-        sqlPatterns.some((p) => matchesSinkPattern(c, p, typeHierarchy, language)),
+        sqlPatterns.some((p) => matchesSinkPattern(c, p, typeHierarchy, language, sourceLines)),
     );
     if (!runs && sourceLines) {
       const body = sourceLines.slice(method.start_line - 1, method.end_line).join('\n');
@@ -3237,7 +3264,7 @@ function findSinks(
   for (const call of calls) {
     for (const pattern of patternsForLanguage) {
       const patternMatches =
-        matchesSinkPattern(call, pattern, typeHierarchy, language, csharpAliases) ||
+        matchesSinkPattern(call, pattern, typeHierarchy, language, sourceLines, csharpAliases) ||
         (jsBindings !== undefined && jsModuleBindingMatches(call, pattern, jsBindings)) ||
         (pattern.type === 'cache_poisoning' &&
           pattern.class === 'Map' &&
@@ -4221,6 +4248,7 @@ function matchesSinkPattern(
   pattern: SinkPattern,
   typeHierarchy?: TypeHierarchyResolver,
   language?: SupportedLanguage,
+  sourceLines?: readonly string[],
   csharpAliases?: ReadonlyMap<string, string>,
 ): boolean {
   // Language scoping: when the pattern declares a language list, only match
@@ -4383,7 +4411,7 @@ function matchesSinkPattern(
         !call.receiver_type &&
         !call.receiver_type_fqn &&
         call.receiver.includes('.') &&
-        (!GENERIC_SQLITE_METHODS.has(pattern.method) || genericCallLooksLikeSql(call))
+        (!GENERIC_SQLITE_METHODS.has(pattern.method) || genericCallLooksLikeSql(call, sourceLines))
       ) {
         return true;
       }

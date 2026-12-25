@@ -118,3 +118,20 @@ export function walkBackwardDefs(
 
   return result;
 }
+
+/** Whether `text` has `name += …` (or `??=`, `||=`, `&&=`). */
+export function isCompoundAssignmentTo(name: string, text: string | undefined): boolean {
+  if (!text || !name) return false;
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
+    if (at > 0 && /[\w$.]/.test(text[at - 1])) continue;
+    if (/^\s*(?:\+|\?\?|\|\||&&)=/.test(text.slice(at + name.length))) return true;
+  }
+  return false;
+}
+
+/** Whether `def` is written by `x += …` (or `??=`, `||=`, `&&=`) on `text`, its line. */
+export function isCompoundDef(def: DFGDef, text: string | undefined): boolean {
+  if (def.column === undefined || !text) return isCompoundAssignmentTo(def.variable, text);
+  return text.startsWith(def.variable, def.column)
+    && isCompoundAssignmentTo(def.variable, text.slice(def.column).split(';', 1)[0]);
+}

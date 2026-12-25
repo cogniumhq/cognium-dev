@@ -10,6 +10,7 @@ import type { ConstantValue, ConstantPropagatorResult, TaintedParameter, FieldTa
 import type { MethodReturnSummary } from '../../types/index.js';
 import { isKnown, createUnknown, getNodeText, getNodeLine } from './ast-utils.js';
 import { ExpressionEvaluator } from './evaluator.js';
+import { isNumberValue } from '../../core/extractors/dfg.js';
 import {
   TAINT_PATTERN_REGEX, SANITIZER_METHODS, PROPAGATOR_METHODS, ANTI_SANITIZER_METHODS,
   HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS,
@@ -1505,6 +1506,7 @@ export class ConstantPropagator {
         return false;
 
       case 'assignment_expression':
+      case 'augmented_assignment_expression':
         this.handleAssignment(node);
         return false;
 
@@ -1824,7 +1826,7 @@ export class ConstantPropagator {
           }
         }
       }
-    } else if (node.type === 'assignment_expression' || node.type === 'update_expression') {
+    } else if (node.type === 'assignment_expression' || node.type === 'augmented_assignment_expression' || node.type === 'update_expression') {
       // Find the variable being assigned/updated
       const leftNode = node.childForFieldName('left') || node.childForFieldName('operand');
       if (leftNode && leftNode.type === 'identifier') {
@@ -1936,7 +1938,7 @@ export class ConstantPropagator {
           }
         }
       }
-    } else if (node.type === 'assignment_expression' || node.type === 'update_expression') {
+    } else if (node.type === 'assignment_expression' || node.type === 'augmented_assignment_expression' || node.type === 'update_expression') {
       // Find the variable being assigned/updated
       const leftNode = node.childForFieldName('left') || node.childForFieldName('operand');
       if (leftNode) {
@@ -2118,6 +2120,9 @@ export class ConstantPropagator {
         ? right.children.filter((c) => c.type !== ',' && c.type !== 'comment')
         : [right];
     const line = getNodeLine(node);
+    // `q += "…"` adds to what `q` holds: neither a constant nor cleaned by it.
+    const operator = node.childForFieldName('operator')?.text ?? '=';
+    const adds = operator !== '=' && operator !== ':=';
 
     for (let i = 0; i < names.length; i++) {
       const varName = names[i]!;
@@ -2134,7 +2139,7 @@ export class ConstantPropagator {
         this.symbols.set(scopedName, createUnknown(line));
         continue;
       }
-      if (!value || !this.isGoKnownCleanRhs(value) || this.goUnknownVars.has(scopedName)) {
+      if (adds || !value || !this.isGoKnownCleanRhs(value) || this.goUnknownVars.has(scopedName)) {
         // Unknown value: forget what we knew, and do not trust a later clean
         // assignment either, since const-prop's symbols are not flow-sensitive
         // and a sink between the two would be vetoed. In a conditional branch
@@ -2143,7 +2148,7 @@ export class ConstantPropagator {
         this.symbols.delete(scopedName);
         this.sanitizedVars.delete(scopedName);
         this.sanitizedVarUncovered.delete(scopedName);
-        if (!this.inConditionalBranch) {
+        if (!this.inConditionalBranch && !adds) {
           this.tainted.delete(scopedName);
           this.definitionNodes.delete(scopedName);
         }
@@ -2184,6 +2189,30 @@ export class ConstantPropagator {
 
     if (!left || !right) return;
 
+    // JS/TS `x += value` (and `||=`, `??=`, …): `x` keeps what it held and
+    // takes `value` in, so it is no longer the constant it was, stays tainted,
+    // and stays sanitized only when a constant or a sanitizer's result is added.
+    if (node.type === 'augmented_assignment_expression') {
+      if (left.type !== 'identifier') return;
+      const name = this.getScopedName(getNodeText(left, this.source));
+      const addsConstant = isKnown(this.evaluateExpression(right));
+      const addsTaint = this.isTaintedExpression(right);
+      if (addsTaint) {
+        this.tainted.add(name);
+        this.definitionNodes.set(name, right);
+      }
+      if (addsTaint || !(addsConstant || this.isSanitizerMethodCall(right))) {
+        this.sanitizedVars.delete(name);
+        this.sanitizedVarUncovered.delete(name);
+      }
+      // A tracked name that is not tainted counts as clean. That holds after
+      // adding a constant or a number; for anything else forget the name, since
+      // the JS sources are mostly not known here and the flow engine decides.
+      if (!addsConstant && !isNumberValue(right)) this.symbols.delete(name);
+      else if (this.symbols.has(name)) this.symbols.set(name, createUnknown(getNodeLine(node)));
+      return;
+    }
+
     // Handle chained assignments like o1 = o2 = o3 = value
     // Process the right side first if it's also an assignment
     if (right.type === 'assignment_expression') {
@@ -2200,6 +2229,13 @@ export class ConstantPropagator {
     // Only scope simple variable names, not field access like this.field
     const scopedName = varName.includes('.') ? varName : this.getScopedName(varName);
     const line = getNodeLine(node);
+
+    // `x += "…"` adds to what `x` holds, so taint that is there stays.
+    const operator = node.childForFieldName('operator')?.text ?? '=';
+    if (operator !== '=' && this.tainted.has(scopedName) && !this.isTaintedExpression(right)) {
+      this.symbols.set(scopedName, createUnknown(line));
+      return;
+    }
 
     // Track iterator assignments: iter = collection.iterator()
     this.trackIteratorAssignment(scopedName, right);
