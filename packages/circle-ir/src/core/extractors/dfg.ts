@@ -987,6 +987,13 @@ function processExpression(
     const right = expr.childForFieldName('right');
     let assignedValueUses: DFGUse[] = [];
 
+    // `x += y` also reads the old `x`.
+    if (left?.type === 'identifier' && expr.childForFieldName('operator')?.text === '+=') {
+      const oldValue = extractUses(left, useId, scopeStack, isJavaScript);
+      uses.push(...oldValue.uses);
+      useId = oldValue.nextId;
+    }
+
     // Process right side first - may contain nested assignments
     if (right) {
       if (right.type === 'assignment_expression') {

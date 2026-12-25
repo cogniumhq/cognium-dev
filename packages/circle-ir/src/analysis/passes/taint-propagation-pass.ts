@@ -18,12 +18,12 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, propagateTaint } from '../taint-propagation.js';
+import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, propagateTaint, rawValueReachesThroughCompound } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
-import { isCompoundAssignmentTo, rawOldValueReaches, walkBackwardDefs } from '../dfg-walk.js';
+import { isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
@@ -134,6 +134,9 @@ function hasUncoveredChain(
     }
     return raw;
   };
+  let sawSource = false;
+  let sawCovered = false;
+  let offFlow = false;
   const stack: number[] = [startDefId];
   while (stack.length > 0) {
     if (--budget < 0) return true;
@@ -143,17 +146,30 @@ function hasUncoveredChain(
     const def = graph.defById.get(id);
     if (!def) return true;
     const raw = rawPreds(id, def.line);
-    if (raw?.length === 0) continue;
+    if (def.line === sourceLine) sawSource = true;
+    if (raw?.length === 0) {
+      sawCovered = true;
+      continue;
+    }
     // `h += escape(req.query.b)`: the source on this line is escaped, and what
     // `h` held before it did not come from this source.
     if (raw && def.line === sourceLine && isCompoundAssignmentTo(def.variable, codeLines?.[def.line - 1])
-      && raw.every(p => graph.defById.get(p)?.variable === def.variable)) continue;
-    if (def.line <= sourceLine) return true;
+      && raw.every(p => graph.defById.get(p)?.variable === def.variable)) {
+      sawCovered = true;
+      continue;
+    }
+    if (def.line === sourceLine) return true;
     const preds = raw ?? (graph.chainsByToDef.get(id) ?? []).map(chain => chain.from_def);
-    if (preds.length === 0) return true;
+    // A constant, or a value from before the source, does not carry it.
+    if (def.line < sourceLine || preds.length === 0) {
+      offFlow = true;
+      continue;
+    }
     stack.push(...preds);
   }
-  return false;
+  // A value that is not from this flow counts only when the walk found
+  // neither the source nor its sanitizer.
+  return offFlow && !sawSource && !sawCovered;
 }
 
 /**
@@ -1356,10 +1372,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             { maxHops: 32 }
           );
           // `h += escape(c)` cleans what is added; raw text `h` held stays.
-          if (rawOldValueReaches(
-            sinkDefId, f.source_line, graph.chainsByToDef, graph.defById,
-            line => codeLines?.[line - 1],
-            line => (sanitizersByLine.get(line) ?? []).some(s => sanitizerCoversSink(s, f.sink_type)),
+          if (rawValueReachesThroughCompound(
+            sinkDefId, f.source_line, f.sink_type, graph.chainsByToDef, graph.defById,
+            line => codeLines?.[line - 1], sanitizersByLine,
           )) continue;
           for (const line of walk.lines) {
             if (line === f.sink_line) continue; // already checked above

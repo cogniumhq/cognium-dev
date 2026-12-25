@@ -104,6 +104,48 @@ describe('taint through a compound assignment', () => {
     expect(await flowTypes(go(body), 'a.go', 'go')).not.toContain('sql_injection');
   });
 
+  /** One page handler per language; its last line writes `h`. */
+  const page = {
+    javascript: (body: string) => `app.get('/', (req, res) => {\n${body}\nres.send(h);\n});`,
+    java: (body: string) => `import javax.servlet.http.*;
+class A extends HttpServlet {
+  void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+${body}
+    response.getWriter().println(h);
+  }
+}`,
+    go: (body: string) => `package main
+import ("fmt"; "html"; "net/http")
+func p(w http.ResponseWriter, r *http.Request) {
+${body}
+	fmt.Fprint(w, h)
+}`,
+  };
+  const file = { javascript: 'a.js', java: 'A.java', go: 'a.go' };
+  const jEsc = (arg: string) => `StringEscapeUtils.escapeHtml4(${arg})`;
+  const jReq = (name: string) => `request.getParameter("${name}")`;
+
+  it.each([
+    ['go', 'a raw variable added to an escaped value', 'h := html.EscapeString(r.URL.Query().Get("a"))\nb := r.URL.Query().Get("b")\nh += b'],
+    ['go', 'raw and escaped input on one line, text after it', 'h := r.URL.Query().Get("b") + html.EscapeString(r.URL.Query().Get("a"))\nh += "<p>"'],
+    ['java', 'raw input, text after it', `String h = "<p>" + ${jReq('a')};\nh += "</p>";`],
+    ['java', 'raw and escaped input on one line, text after it', `String h = ${jEsc(jReq('a'))} + ${jReq('b')};\nh += "</p>";`],
+    ['java', 'raw input added next to escaped input', `String h = ${jReq('a')};\nh = ${jEsc('h')};\nh += ${jReq('b')} + ${jEsc(jReq('c'))};`],
+    ['javascript', 'raw input, a constant after it', 'const footer = "</b>";\nlet h = req.query.q;\nh += footer;'],
+  ] as const)('%s page output: %s', async (language, _name, body) => {
+    expect(await flowTypes(page[language](body), file[language], language)).toContain('xss');
+  });
+
+  it.each([
+    ['go', 'escaped input, text after it', 'h := html.EscapeString(r.URL.Query().Get("a"))\nh += "<p>"'],
+    ['go', 'escaped input added to escaped input', 'h := html.EscapeString(r.URL.Query().Get("a"))\nh += html.EscapeString(r.URL.Query().Get("b"))'],
+    ['java', 'text, escaped input, text after it', `String h = "<p>" + ${jEsc(jReq('a'))};\nh += "</p>";`],
+    ['java', 'an encoder object, text after it', `String h = "<p>" + ESAPI.encoder().encodeForHTML(${jReq('a')});\nh += "</p>";`],
+    ['javascript', 'escaped input, a constant after it', 'const footer = "</b>";\nlet h = escapeHtml(req.query.q);\nh += footer;'],
+  ] as const)('%s page output stays silent: %s', async (language, _name, body) => {
+    expect(await flowTypes(page[language](body), file[language], language)).not.toContain('xss');
+  });
+
   it('a compound assignment is no unused, shadowing or leaked variable', async () => {
     const code = `let cache;
 function load() { cache ??= read(); return cache; }

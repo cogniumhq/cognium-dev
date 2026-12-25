@@ -129,47 +129,9 @@ export function isCompoundAssignmentTo(name: string, text: string | undefined): 
   return false;
 }
 
-function isCompoundDef(def: DFGDef, text: string | undefined): boolean {
+/** Whether `def` is written by `x += …` (or `??=`, `||=`, `&&=`) on `text`, its line. */
+export function isCompoundDef(def: DFGDef, text: string | undefined): boolean {
   if (def.column === undefined || !text) return isCompoundAssignmentTo(def.variable, text);
   return text.startsWith(def.variable, def.column)
     && isCompoundAssignmentTo(def.variable, text.slice(def.column).split(';', 1)[0]);
-}
-
-/**
- * Whether the value of `startDefId` still holds raw input from `sourceLine`
- * because `x += escape(y)` cleaned what was added and not what `x` held:
- * some chain back to the source passes every cleaning line through the old
- * value of a compound assignment, at least one such line, and no other one.
- */
-export function rawOldValueReaches(
-  startDefId: number,
-  sourceLine: number,
-  chainsByToDef: ReadonlyMap<number, DFGChain[]>,
-  defById: ReadonlyMap<number, DFGDef>,
-  lineText: (line: number) => string | undefined,
-  cleansLine: (line: number) => boolean,
-): boolean {
-  const seen = new Set<string>();
-  const stack: Array<{ id: number; kept: boolean }> = [{ id: startDefId, kept: false }];
-  while (stack.length > 0 && seen.size < 256) {
-    const { id, kept } = stack.pop()!;
-    const key = `${id}|${kept}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const def = defById.get(id);
-    if (!def) continue;
-    const cleaned = cleansLine(def.line);
-    if (!cleaned && kept && def.line === sourceLine) return true;
-    if (cleaned && !isCompoundDef(def, lineText(def.line))) continue;
-    let from = (chainsByToDef.get(id) ?? []).map(chain => chain.from_def);
-    if (cleaned) {
-      from = from.filter(f => defById.get(f)?.variable === def.variable);
-      // `h = escape(h); h += "x";` on one line: the old value is the one the
-      // line itself wrote.
-      const sameLine = from.filter(f => f < id && defById.get(f)?.line === def.line);
-      if (sameLine.length > 0) from = sameLine;
-    }
-    for (const f of from) stack.push({ id: f, kept: kept || cleaned });
-  }
-  return false;
 }
