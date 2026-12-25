@@ -99,6 +99,48 @@ def upload(path):
     expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
   });
 
+  it('still flags ET.parse when join is concatenated with a dynamic suffix', async () => {
+    const code = `
+import os
+import xml.etree.ElementTree as ET
+
+def load(name):
+    return ET.parse(
+        os.path.join(os.path.dirname(__file__), 'templates') + '/' + name
+    )
+`;
+    const r = await analyze(code, 'load.py', 'python');
+    expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still flags ET.parse when join is concatenated with a dynamic prefix', async () => {
+    const code = `
+import os
+import xml.etree.ElementTree as ET
+
+def load(base):
+    return ET.parse(base + os.path.join(os.path.dirname(__file__), 'a.xml'))
+`;
+    const r = await analyze(code, 'load.py', 'python');
+    expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still flags ET.parse when a tainted assign precedes a bundled join on the same variable', async () => {
+    const code = `
+import os
+import xml.etree.ElementTree as ET
+from flask import request
+
+def load(c):
+    path = request.args['p']
+    if c:
+        path = os.path.join(os.path.dirname(__file__), 'a.xml')
+    return ET.parse(path)
+`;
+    const r = await analyze(code, 'app.py', 'python');
+    expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
+  });
+
   it('still flags ET.parse when the parameter name is unknown (no bundled assign in scope)', async () => {
     const code = `
 import xml.etree.ElementTree as ET

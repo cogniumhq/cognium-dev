@@ -146,10 +146,6 @@ const JAVA_FACTORY_CHAINED_RE =
 
 const PY_LXML_PARSER_INSECURE_DEFAULT_RE = /\bresolve_entities\s*=\s*False\b/;
 
-/** `os.path.join(os.path.dirname(__file__), 'a', 'b')` with literal segments only. */
-const PY_JOIN_DIRNAME_FILE_RE =
-  /os\.path\.join\s*\(\s*os\.path\.dirname\s*\(\s*__file__\s*\)(?:\s*,\s*(?:'[^']*'|"[^"]*"))*\s*\)/;
-
 /** Single quoted string token only (no concatenation or surrounding ops). */
 function isPythonWholeStringLiteral(expr: string): boolean {
   const t = expr.trim();
@@ -168,14 +164,30 @@ function isPythonWholeStringLiteral(expr: string): boolean {
   return false;
 }
 
+function splitPythonTopLevelCommas(s: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (ch === ',' && depth === 0) {
+      parts.push(s.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start).trim());
+  return parts;
+}
+
+/** Whole expression is only `os.path.join(os.path.dirname(__file__), literal, …)`. */
 function isPythonBundledJoinExpr(expr: string): boolean {
   const t = expr.trim();
-  if (!PY_JOIN_DIRNAME_FILE_RE.test(t)) return false;
-  const open = t.indexOf('(');
-  const close = t.lastIndexOf(')');
-  if (open < 0 || close <= open) return false;
-  const inner = t.slice(open + 1, close);
-  const parts = inner.split(',').map((p) => p.trim());
+  if (t.includes('+')) return false;
+  const m = /^os\.path\.join\s*\((.*)\)\s*$/s.exec(t);
+  if (!m?.[1]) return false;
+  const parts = splitPythonTopLevelCommas(m[1]);
   if (parts.length < 2) return false;
   if (!/^os\.path\.dirname\s*\(\s*__file__\s*\)$/.test(parts[0]!)) return false;
   return parts.slice(1).every((p) => isPythonWholeStringLiteral(p));
@@ -193,23 +205,45 @@ function innermostMethodRange(
   return range;
 }
 
-function findPythonVarInitExpr(
+function pythonVarSimpleAssignRhsInFunction(
+  lines: string[],
+  range: [number, number],
+  varName: string,
+): { rhs: string[]; hasOtherWrite: boolean } {
+  const esc = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const simpleRe = new RegExp(`^\\s*${esc}\\s*=\\s*(.+)$`);
+  const augRe = new RegExp(`^\\s*${esc}\\s*[+\\-*/%]=`);
+  const forRe = new RegExp(`^\\s*for\\s+${esc}\\b`);
+  const rhs: string[] = [];
+  let hasOtherWrite = false;
+  for (let i = range[0] - 1; i < range[1]; i++) {
+    const line = lines[i] ?? '';
+    if (forRe.test(line) || augRe.test(line)) {
+      hasOtherWrite = true;
+      continue;
+    }
+    const m = line.match(simpleRe);
+    if (m?.[1]) rhs.push(stripPythonTrailingComment(m[1]).trim());
+  }
+  return { rhs, hasOtherWrite };
+}
+
+/** Skip only when `name` has a single simple `name = …` and it is a bundled join. */
+function isPythonVarOnlyBundledJoin(
   code: string,
   callLine: number,
   varName: string,
   methodRanges: Array<[number, number]>,
-): string | null {
+): boolean {
   const range = innermostMethodRange(callLine, methodRanges);
-  if (!range) return null;
-  const lines = code.split('\n');
-  const assignRe = new RegExp(
-    `^\\s*${varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*(.+)$`,
+  if (!range) return false;
+  const { rhs, hasOtherWrite } = pythonVarSimpleAssignRhsInFunction(
+    code.split('\n'),
+    range,
+    varName,
   );
-  for (let i = callLine - 2; i >= range[0] - 1; i--) {
-    const m = lines[i]?.match(assignRe);
-    if (m?.[1]) return stripPythonTrailingComment(m[1]).trim();
-  }
-  return null;
+  if (hasOtherWrite || rhs.length !== 1) return false;
+  return isPythonBundledJoinExpr(rhs[0]!);
 }
 
 /** `ET.parse` path fixed at deploy time via `os.path.join(dirname(__file__), …)`. */
@@ -224,25 +258,22 @@ function isPythonBundledResourcePath(
   let expr = (arg.expression ?? '').trim();
   if (!expr && arg.literal != null) expr = arg.literal;
   if (!expr && arg.variable) {
-    const traced = findPythonVarInitExpr(
+    return isPythonVarOnlyBundledJoin(
       code,
       call.location.line,
       arg.variable,
       methodRanges,
     );
-    if (traced) expr = traced;
-    else return false;
   }
   if (!expr) return false;
   if (isPythonBundledJoinExpr(expr)) return true;
   if (/^[\w.]+$/.test(expr)) {
-    const traced = findPythonVarInitExpr(
+    return isPythonVarOnlyBundledJoin(
       code,
       call.location.line,
       expr,
       methodRanges,
     );
-    if (traced) return isPythonBundledJoinExpr(traced);
   }
   return false;
 }
