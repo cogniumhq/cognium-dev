@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710).
+- **`insecure-cookie`: CWE-614 and CWE-1004 are separate findings again.** A missing `Secure` flag emits `insecure-cookie` (CWE-614) only; a missing `HttpOnly` flag emits `insecure-cookie-httponly` (CWE-1004) only. Messages no longer name both CWEs when a single flag is missing (#1710). Python `response.set_cookie(...)` with `secure` and `httponly` left out (Flask and Django default both to `False`) is covered by fixtures: it emits both findings, and the same call with both flags `True` emits neither (#1710 S3).
 
 ### Tests
 
