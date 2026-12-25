@@ -3714,7 +3714,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
     // Stage 7 — JavaScript XSS FP reduction
     if (['javascript', 'typescript'].includes(language)) {
-      const { jsTaintedVars } = langSources;
+      const { jsTaintedVars, jsContainerTaintedVars } = langSources;
+      // #1765: names tainted only through an array write or a loop variable
+      // keep more sinks; alone they do not start dropping them.
+      const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
       const sourceLines = ctx.code.split('\n');
 
       filtered = filtered.filter(sink => {
@@ -3786,7 +3789,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (this.jsResponseDataLines.has(sink.line)) return true;
 
         // 6d. If known tainted vars exist, require one on this line to keep the sink
-        if (jsTaintedVars.size > 0) {
+        if (dropsUntainted) {
           if ([...jsTaintedVars.keys()].some(v => new RegExp(`\\b${v}\\b`).test(sinkLineText))) return true;
           if (JS_TAINTED_PATTERNS.some(p => p.pattern.test(sinkLineText))) return true;
           return false;
