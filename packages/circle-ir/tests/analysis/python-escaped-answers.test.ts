@@ -139,6 +139,13 @@ def metrics(request):
     expect(await xss(STREAM('return HttpResponse(output(), content_type="text/plain")').replace('    def output', '    @app.route("/x")\n    def output'))).toContain(9);
   });
 
+  it('still reports a generator when a comment sits between decorator and def (#1802)', async () => {
+    expect(await xss(STREAM('return HttpResponse(output(), content_type="text/plain")').replace(
+      '    def output',
+      '    @app.route("/x")\n    # handoff\n    def output',
+    ))).toContain(10);
+  });
+
   it('still reports a generator that other files can call', async () => {
     expect(await xss(`from django.http import HttpResponse
 def output(request):
