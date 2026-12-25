@@ -3168,6 +3168,36 @@ function fileHasSafeJinjaEnvironment(sourceLines: string[] | undefined): boolean
   );
 }
 
+// `from django.shortcuts import get_object_or_404, render`, on one line or in
+// parentheses over several.
+const DJANGO_SHORTCUTS_IMPORT_RE =
+  /^[ \t]*from[ \t]+django\.shortcuts[ \t]+import[ \t]+(\([^)]*\)|[^\n#]*)/gm;
+
+/**
+ * Django's `render(request, "page.html", context)` is not a template object's
+ * `.render(...)`: its first argument is the request, not HTML, and the template
+ * escapes the context values. The `render` row reads argument 0, so every view
+ * that had read the request, or was handed it, was reported.
+ */
+function isDjangoRenderShortcut(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+  sourceLines?: string[],
+): boolean {
+  if (language !== 'python' || pattern.type !== 'xss' || pattern.class) return false;
+  if (call.method_name !== 'render' || !sourceLines) return false;
+  const receiver = (call.receiver ?? '').trim();
+  if (receiver !== '' && receiver !== 'shortcuts' && receiver !== 'django.shortcuts') return false;
+  const text = sourceLines.join('\n');
+  if (receiver !== '') return /\bdjango\b[^\n]*\bshortcuts\b/.test(text);
+  for (const m of text.matchAll(DJANGO_SHORTCUTS_IMPORT_RE)) {
+    const names = m[1].replace(/#[^\n]*/g, '').replace(/[()\\]/g, ' ').split(',');
+    if (names.some((name) => name.trim() === 'render' || name.trim() === '*')) return true;
+  }
+  return false;
+}
+
 function isSafeJinjaRenderCall(
   call: CallInfo,
   pattern: SinkPattern,
@@ -3686,6 +3716,10 @@ function findSinks(
         // auto-escapes context values by default. Tainted-template-source
         // variants (concat, identifier, function call) keep the sink.
         if (isSafeJinjaRenderCall(call, pattern, language, sourceLines)) {
+          continue;
+        }
+
+        if (isDjangoRenderShortcut(call, pattern, language, sourceLines)) {
           continue;
         }
 

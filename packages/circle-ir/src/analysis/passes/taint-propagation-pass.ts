@@ -38,7 +38,7 @@ import { jsPointFreeSanitizers } from '../taint-matcher.js';
 import { jsCallbackMayStore } from '../js-operand-text.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
-import { maskStringLiteralsForTokenScan, pythonFStringExprOnly } from './string-mask.js';
+import { maskStringLiteralsForTokenScan } from './string-mask.js';
 import { innermostRangeByLine } from '../../graph/line-range-index.js';
 
 export { maskStringLiteralsForTokenScan };
