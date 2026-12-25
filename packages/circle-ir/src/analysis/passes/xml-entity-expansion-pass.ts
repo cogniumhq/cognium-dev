@@ -56,6 +56,7 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo, TypeInfo } from '../../types/index.js';
+import { stripPythonTrailingComment } from '../branch-arms.js';
 import { formatXxeFix, xxeParserFix } from '../xxe-remediation.js';
 
 const JAVA_FACTORIES = new Set<string>([
@@ -149,12 +150,22 @@ const PY_LXML_PARSER_INSECURE_DEFAULT_RE = /\bresolve_entities\s*=\s*False\b/;
 const PY_JOIN_DIRNAME_FILE_RE =
   /os\.path\.join\s*\(\s*os\.path\.dirname\s*\(\s*__file__\s*\)(?:\s*,\s*(?:'[^']*'|"[^"]*"))*\s*\)/;
 
-function isPythonLiteralPath(expr: string): boolean {
+/** Single quoted string token only (no concatenation or surrounding ops). */
+function isPythonWholeStringLiteral(expr: string): boolean {
   const t = expr.trim();
-  return (
-    (t.startsWith("'") && t.endsWith("'") && t.length >= 2) ||
-    (t.startsWith('"') && t.endsWith('"') && t.length >= 2)
-  );
+  if (t.length < 2) return false;
+  const q = t[0];
+  if ((q !== "'" && q !== '"') || t[t.length - 1] !== q) return false;
+  let i = 1;
+  while (i < t.length) {
+    if (t[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (t[i] === q) return i === t.length - 1;
+    i++;
+  }
+  return false;
 }
 
 function isPythonBundledJoinExpr(expr: string): boolean {
@@ -167,44 +178,71 @@ function isPythonBundledJoinExpr(expr: string): boolean {
   const parts = inner.split(',').map((p) => p.trim());
   if (parts.length < 2) return false;
   if (!/^os\.path\.dirname\s*\(\s*__file__\s*\)$/.test(parts[0]!)) return false;
-  return parts.slice(1).every((p) => isPythonLiteralPath(p));
+  return parts.slice(1).every((p) => isPythonWholeStringLiteral(p));
+}
+
+function innermostMethodRange(
+  line: number,
+  methodRanges: Array<[number, number]>,
+): [number, number] | null {
+  let range: [number, number] | null = null;
+  for (const r of methodRanges) {
+    if (line < r[0] || line > r[1]) continue;
+    if (!range || r[1] - r[0] < range[1] - range[0]) range = r;
+  }
+  return range;
 }
 
 function findPythonVarInitExpr(
   code: string,
   callLine: number,
   varName: string,
+  methodRanges: Array<[number, number]>,
 ): string | null {
+  const range = innermostMethodRange(callLine, methodRanges);
+  if (!range) return null;
   const lines = code.split('\n');
   const assignRe = new RegExp(
     `^\\s*${varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*(.+)$`,
   );
-  for (let i = callLine - 2; i >= 0; i--) {
+  for (let i = callLine - 2; i >= range[0] - 1; i--) {
     const m = lines[i]?.match(assignRe);
-    if (m?.[1]) return m[1].replace(/\s*#.*$/, '').trim();
+    if (m?.[1]) return stripPythonTrailingComment(m[1]).trim();
   }
   return null;
 }
 
-/** Parse input path is fixed at deploy time (module dir + literals, or a literal path). */
-function isPythonBundledResourcePath(code: string, call: CallInfo): boolean {
+/** `ET.parse` path fixed at deploy time via `os.path.join(dirname(__file__), …)`. */
+function isPythonBundledResourcePath(
+  code: string,
+  call: CallInfo,
+  methodRanges: Array<[number, number]>,
+): boolean {
+  if (call.method_name !== 'parse') return false;
   const arg = call.arguments[0];
   if (!arg) return false;
   let expr = (arg.expression ?? '').trim();
   if (!expr && arg.literal != null) expr = arg.literal;
   if (!expr && arg.variable) {
-    const traced = findPythonVarInitExpr(code, call.location.line, arg.variable);
+    const traced = findPythonVarInitExpr(
+      code,
+      call.location.line,
+      arg.variable,
+      methodRanges,
+    );
     if (traced) expr = traced;
-    else expr = arg.variable;
+    else return false;
   }
   if (!expr) return false;
-  if (isPythonLiteralPath(expr)) return true;
   if (isPythonBundledJoinExpr(expr)) return true;
   if (/^[\w.]+$/.test(expr)) {
-    const traced = findPythonVarInitExpr(code, call.location.line, expr);
-    if (traced) {
-      return isPythonLiteralPath(traced) || isPythonBundledJoinExpr(traced);
-    }
+    const traced = findPythonVarInitExpr(
+      code,
+      call.location.line,
+      expr,
+      methodRanges,
+    );
+    if (traced) return isPythonBundledJoinExpr(traced);
   }
   return false;
 }
@@ -298,11 +336,12 @@ export class XmlEntityExpansionPass
       const safeInFile = PY_LXML_PARSER_INSECURE_DEFAULT_RE.test(code) ||
                         /\bdefusedxml\b/.test(code);
       if (safeInFile) return { findings };
+      const methodRanges = this.methodRanges(graph.ir.types);
 
       for (const call of graph.ir.calls) {
         const det = this.detectPythonCall(call);
         if (!det) continue;
-        if (isPythonBundledResourcePath(code, call)) continue;
+        if (isPythonBundledResourcePath(code, call, methodRanges)) continue;
         const line = call.location.line;
         findings.push({ line, language, ...det });
         ctx.addFinding({

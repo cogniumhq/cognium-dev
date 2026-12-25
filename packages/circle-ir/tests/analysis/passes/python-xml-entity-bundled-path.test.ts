@@ -48,4 +48,65 @@ def upload():
     const r = await analyze(code, 'upload.py', 'python');
     expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
   });
+
+  it('still flags ET.parse of a concatenated request path', async () => {
+    const code = `
+import xml.etree.ElementTree as ET
+from flask import request
+
+def load():
+    return ET.parse("data/" + request.args["name"] + ".xml")
+`;
+    const r = await analyze(code, 'load.py', 'python');
+    expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still flags ET.fromstring of XML text', async () => {
+    const code = `
+import xml.etree.ElementTree as ET
+
+def load():
+    return ET.fromstring("<root><item>ok</item></root>")
+`;
+    const r = await analyze(code, 'load.py', 'python');
+    expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still flags lxml.etree.fromstring of XML text', async () => {
+    const code = `
+from lxml import etree
+
+def load():
+    return etree.fromstring("<root/>")
+`;
+    const r = await analyze(code, 'load.py', 'python');
+    expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still flags ET.parse of a function parameter after a bundled path in another function', async () => {
+    const code = `
+import os
+import xml.etree.ElementTree as ET
+
+def bundled():
+    path = os.path.join(os.path.dirname(__file__), 'data', 'employees.xml')
+    return path
+
+def upload(path):
+    return ET.parse(path).getroot()
+`;
+    const r = await analyze(code, 'app.py', 'python');
+    expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still flags ET.parse when the parameter name is unknown (no bundled assign in scope)', async () => {
+    const code = `
+import xml.etree.ElementTree as ET
+
+def upload(path):
+    return ET.parse(path).getroot()
+`;
+    const r = await analyze(code, 'upload.py', 'python');
+    expect(countXmlEntity(r.findings)).toBeGreaterThanOrEqual(1);
+  });
 });
