@@ -129,6 +129,12 @@ export function isCompoundAssignmentTo(name: string, text: string | undefined): 
   return false;
 }
 
+function isCompoundDef(def: DFGDef, text: string | undefined): boolean {
+  if (def.column === undefined || !text) return isCompoundAssignmentTo(def.variable, text);
+  return text.startsWith(def.variable, def.column)
+    && isCompoundAssignmentTo(def.variable, text.slice(def.column).split(';', 1)[0]);
+}
+
 /**
  * Whether the value of `startDefId` still holds raw input from `sourceLine`
  * because `x += escape(y)` cleaned what was added and not what `x` held:
@@ -154,11 +160,16 @@ export function rawOldValueReaches(
     if (!def) continue;
     const cleaned = cleansLine(def.line);
     if (!cleaned && kept && def.line === sourceLine) return true;
-    if (cleaned && !isCompoundAssignmentTo(def.variable, lineText(def.line))) continue;
-    for (const chain of chainsByToDef.get(id) ?? []) {
-      if (cleaned && defById.get(chain.from_def)?.variable !== def.variable) continue;
-      stack.push({ id: chain.from_def, kept: kept || cleaned });
+    if (cleaned && !isCompoundDef(def, lineText(def.line))) continue;
+    let from = (chainsByToDef.get(id) ?? []).map(chain => chain.from_def);
+    if (cleaned) {
+      from = from.filter(f => defById.get(f)?.variable === def.variable);
+      // `h = escape(h); h += "x";` on one line: the old value is the one the
+      // line itself wrote.
+      const sameLine = from.filter(f => f < id && defById.get(f)?.line === def.line);
+      if (sameLine.length > 0) from = sameLine;
     }
+    for (const f of from) stack.push({ id: f, kept: kept || cleaned });
   }
   return false;
 }

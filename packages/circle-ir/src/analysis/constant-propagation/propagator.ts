@@ -1506,11 +1506,8 @@ export class ConstantPropagator {
         return false;
 
       case 'assignment_expression':
-        this.handleAssignment(node);
-        return false;
-
       case 'augmented_assignment_expression':
-        this.handleJsCompoundAssignment(node);
+        this.handleAssignment(node);
         return false;
 
       case 'short_var_declaration':
@@ -2192,6 +2189,30 @@ export class ConstantPropagator {
 
     if (!left || !right) return;
 
+    // JS/TS `x += value` (and `||=`, `??=`, …): `x` keeps what it held and
+    // takes `value` in, so it is no longer the constant it was, stays tainted,
+    // and stays sanitized only when a constant or a sanitizer's result is added.
+    if (node.type === 'augmented_assignment_expression') {
+      if (left.type !== 'identifier') return;
+      const name = this.getScopedName(getNodeText(left, this.source));
+      const addsConstant = isKnown(this.evaluateExpression(right));
+      const addsTaint = this.isTaintedExpression(right);
+      if (addsTaint) {
+        this.tainted.add(name);
+        this.definitionNodes.set(name, right);
+      }
+      if (addsTaint || !(addsConstant || this.isSanitizerMethodCall(right))) {
+        this.sanitizedVars.delete(name);
+        this.sanitizedVarUncovered.delete(name);
+      }
+      // A tracked name that is not tainted counts as clean. That holds after
+      // adding a constant or a number; for anything else forget the name, since
+      // the JS sources are mostly not known here and the flow engine decides.
+      if (!addsConstant && !isNumberValue(right)) this.symbols.delete(name);
+      else if (this.symbols.has(name)) this.symbols.set(name, createUnknown(getNodeLine(node)));
+      return;
+    }
+
     // Handle chained assignments like o1 = o2 = o3 = value
     // Process the right side first if it's also an assignment
     if (right.type === 'assignment_expression') {
@@ -2297,36 +2318,6 @@ export class ConstantPropagator {
         this.sanitizedVars.delete(scopedName);
         this.sanitizedVarUncovered.delete(scopedName);
       }
-    }
-  }
-
-  /**
-   * JS/TS `x += value` (and `||=`, `??=`, …): `x` keeps what it held and takes
-   * `value` in, so it is no longer the constant it was, stays tainted, and
-   * stays sanitized only when a constant or a sanitizer's result is added.
-   */
-  private handleJsCompoundAssignment(node: Node): void {
-    const left = node.childForFieldName('left');
-    const right = node.childForFieldName('right');
-    if (!left || !right || left.type !== 'identifier') return;
-    const name = this.getScopedName(getNodeText(left, this.source));
-    const tainted = this.isTaintedExpression(right);
-    if (tainted) {
-      this.tainted.add(name);
-      this.definitionNodes.set(name, right);
-    }
-    const addsConstant = isKnown(this.evaluateExpression(right));
-    if (tainted || !(addsConstant || this.isSanitizerMethodCall(right))) {
-      this.sanitizedVars.delete(name);
-      this.sanitizedVarUncovered.delete(name);
-    }
-    // A tracked name that is not tainted counts as clean. That holds after
-    // adding a constant or a number; for anything else forget the name, since
-    // the JS sources are mostly not known here and the flow engine decides.
-    if (addsConstant || isNumberValue(right)) {
-      if (this.symbols.has(name)) this.symbols.set(name, createUnknown(getNodeLine(node)));
-    } else {
-      this.symbols.delete(name);
     }
   }
 

@@ -60,6 +60,12 @@ export interface TaintedVariable {
    */
   survivesOnlyFor?: ReadonlySet<string>;
   /**
+   * The source was read on a line that also has a sanitizer
+   * (`h += escape(req.query.b)`). A raw value that reaches the same definition
+   * wins over it, or the escaped source would hide the raw one.
+   */
+  cleanedSeed?: boolean;
+  /**
    * #1372: the `JSON.stringify` / `JSON.parse` calls the value passed through
    * on its way to this definition. A hop through one keeps the taint, so the
    * sink check credits these for the sink types their rows name, even when
@@ -216,7 +222,8 @@ export function propagateTaint(
   const initialTaint = [
     ...filteredInitialTaint.filter(tv => tv.sourceType !== 'interprocedural_param'),
     ...filteredInitialTaint.filter(tv => tv.sourceType === 'interprocedural_param'),
-  ].map(tv => withJsonTransforms(tv, jsonTransformsAt(sanitizersByLine.get(tv.line))));
+  ].map(tv => withJsonTransforms(tv, jsonTransformsAt(sanitizersByLine.get(tv.line))))
+    .map(tv => tv.line === tv.sourceLine && sanitizersByLine.has(tv.line) ? { ...tv, cleanedSeed: true } : tv);
   taintedVars.push(...initialTaint);
 
   // Step 2: Propagate taint through def-use chains
@@ -1005,6 +1012,7 @@ function propagateThroughChains(
             ? { survivesOnlyFor: HTML_CONTEXT_ENCODER_UNCOVERED_SINKS }
             : currentTaint.survivesOnlyFor ? { survivesOnlyFor: currentTaint.survivesOnlyFor } : {}),
           ...(jsonTransforms.length > 0 ? { jsonTransforms } : {}),
+          ...(currentTaint.cleanedSeed ? { cleanedSeed: true } : {}),
         };
 
         const existing = taintInfoByDefId.get(targetDef.id);
@@ -1016,7 +1024,10 @@ function propagateThroughChains(
           const widensEncoder = !!existing?.survivesOnlyFor && !newTaint.survivesOnlyFor;
           const widensJson = !!existing?.jsonTransforms && !newTaint.jsonTransforms &&
             (!newTaint.survivesOnlyFor || !!existing.survivesOnlyFor);
-          if (!widensEncoder && !widensJson) continue;
+          // See `cleanedSeed`: the raw value `h` held must win.
+          const widensOld = jsLike && !!existing?.cleanedSeed && !newTaint.cleanedSeed && !newTaint.survivesOnlyFor &&
+            (!!existing.jsonTransforms || !newTaint.jsonTransforms);
+          if (!widensEncoder && !widensJson && !widensOld) continue;
           const idx = propagated.findIndex(t => t.defId === targetDef.id);
           if (idx >= 0) propagated[idx] = newTaint;
           else propagated.push(newTaint);

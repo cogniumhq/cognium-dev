@@ -23,7 +23,7 @@ import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '..
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
-import { rawOldValueReaches, walkBackwardDefs } from '../dfg-walk.js';
+import { isCompoundAssignmentTo, rawOldValueReaches, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
@@ -103,12 +103,15 @@ function hasUncoveredChain(
 ): boolean {
   const visited = new Set<number>();
   let budget = 256;
-  const covered = (defId: number, line: number): boolean => {
-    if (line < sourceLine) return false;
-    const sans = (sanitizersByLine.get(line) ?? []).filter(s => sanitizerCoversSink(s, sinkType));
-    if (sans.length === 0) return false;
+  /**
+   * The predecessor defs whose value enters `defId` outside the covering
+   * sanitizer on its line; undefined when there is no such sanitizer.
+   */
+  const rawPreds = (defId: number, line: number): number[] | undefined => {
     const preds = graph.chainsByToDef.get(defId) ?? [];
-    if (preds.length === 0) return true;
+    if (line < sourceLine) return undefined;
+    const sans = (sanitizersByLine.get(line) ?? []).filter(s => sanitizerCoversSink(s, sinkType));
+    if (sans.length === 0) return undefined;
     const def = graph.defById.get(defId);
     const text = codeLines?.[line - 1];
     let rhs = text;
@@ -117,18 +120,19 @@ function hasUncoveredChain(
       const m = new RegExp(`(?:^|[^\\w$.])${v}\\s*=(?!=)`).exec(text);
       if (m) rhs = text.slice(m.index + m[0].length);
     }
+    const raw: number[] = [];
     for (const chain of preds) {
       const predVar = graph.defById.get(chain.from_def)?.variable ?? chain.via;
       const outside = rhs ? identifierOutsideSanitizerCallsInText(predVar, rhs, sans, sinkType) : null;
       // No sanitizer call found in the text: fall back to the single-chain
       // credit (one predecessor that the sanitizer line consumes).
       if (outside === null) {
-        if (preds.length > 1) return false;
+        if (preds.length > 1) return preds.map(p => p.from_def);
         continue;
       }
-      if (outside) return false;
+      if (outside) raw.push(chain.from_def);
     }
-    return true;
+    return raw;
   };
   const stack: number[] = [startDefId];
   while (stack.length > 0) {
@@ -138,11 +142,16 @@ function hasUncoveredChain(
     visited.add(id);
     const def = graph.defById.get(id);
     if (!def) return true;
-    if (covered(id, def.line)) continue;
+    const raw = rawPreds(id, def.line);
+    if (raw?.length === 0) continue;
+    // `h += escape(req.query.b)`: the source on this line is escaped, and what
+    // `h` held before it did not come from this source.
+    if (raw && def.line === sourceLine && isCompoundAssignmentTo(def.variable, codeLines?.[def.line - 1])
+      && raw.every(p => graph.defById.get(p)?.variable === def.variable)) continue;
     if (def.line <= sourceLine) return true;
-    const preds = graph.chainsByToDef.get(id) ?? [];
+    const preds = raw ?? (graph.chainsByToDef.get(id) ?? []).map(chain => chain.from_def);
     if (preds.length === 0) return true;
-    for (const chain of preds) stack.push(chain.from_def);
+    stack.push(...preds);
   }
   return false;
 }
