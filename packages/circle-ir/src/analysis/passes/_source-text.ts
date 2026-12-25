@@ -27,9 +27,14 @@ export function identifierWords(name: string): string[] {
   return words;
 }
 
+/** Named as build output: `*.min.js` / `*-min.js`. */
+export function hasMinifiedName(file: string): boolean {
+  return /[.-]min\.[cm]?js$/i.test(file);
+}
+
 /** Build output: named `*.min.js` / `*-min.js`, or with one very long line. */
 export function isMinified(file: string, code: string): boolean {
-  if (/[.-]min\.[cm]?js$/i.test(file)) return true;
+  if (hasMinifiedName(file)) return true;
   if (code.length < 5000) return false;
   let start = 0;
   let long = 0;

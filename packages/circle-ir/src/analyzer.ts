@@ -231,6 +231,7 @@ import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
+import { hasMinifiedName } from './analysis/passes/_source-text.js';
 import { CsrfProtectionDisabledPass } from './analysis/passes/csrf-protection-disabled-pass.js';
 import { pythonFixedImports, type PythonFixedImports } from './analysis/python-project-constants.js';
 import { XmlEntityExpansionPass } from './analysis/passes/xml-entity-expansion-pass.js';
@@ -2070,13 +2071,29 @@ async function analyzeFile(
     : coalescedFindings;
   const dedupedFindings = dropFindingsWithFlow(dedupeFindingsByRuleFileLine(versionGatedFindings), taint.flows ?? []);
 
+  // Minified JavaScript is build output, mostly a library somebody else wrote.
+  // Its short names collide, so matches by name are noise, and nobody can fix
+  // a line of it. It yields no taint; only credentials in it are reported.
+  // Decided by the file name: a long line may be data in hand-written code.
+  const minified = (language === 'javascript' || language === 'typescript') && hasMinifiedName(filePath);
+  if (minified) {
+    meta.minified = true;
+    taint.sources = [];
+    taint.sinks = [];
+    taint.sanitizers = [];
+    taint.flows = [];
+  }
+  const reportedFindings = minified
+    ? dedupedFindings.filter(f => f.rule_id.startsWith('hardcoded-credential'))
+    : dedupedFindings;
+
   // #142 defensive per-file finding cap. If a file produces more than
   // `cap` findings, drop the individual results and emit a single
   // `saturated-file` advisory in their place. Default cap = 1000;
   // `perFileFindingCap: 0` disables.
   const cappedFindings = applyPerFileFindingCap(
     filePath,
-    dedupedFindings,
+    reportedFindings,
     options.perFileFindingCap ?? DEFAULT_PER_FILE_FINDING_CAP,
   );
 
