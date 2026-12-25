@@ -130,4 +130,32 @@ describe('Java PrintStream and logger receivers are not xss sinks', () => {
     expect(xssAt(report.analysis)).toEqual([]);
     expect(r.taint_paths.filter(p => p.sink.type === 'xss')).toHaveLength(0);
   });
+
+  // Jenkins' `TaskListener.getLogger()` returns the build log's `PrintStream`.
+  // Chained, the receiver is a call result the IR leaves untyped.
+  it('drops a print chained off getLogger()', async () => {
+    const code = servlet(
+      ['    listener.getLogger().println("Library " + p);', '    listener.getLogger().print(p);'],
+      ['  private hudson.model.TaskListener listener;'],
+    );
+    const r = await analyze(code, 'T.java', 'java');
+    expect(xssAt(r)).toEqual([]);
+    expect(r.taint.flows.filter(f => f.sink_type === 'xss')).toHaveLength(0);
+  });
+
+  it('still reports a print chained off getWriter()', async () => {
+    const code = servlet(['    resp.getWriter().println("Library " + p);']);
+    const r = await analyze(code, 'T.java', 'java');
+    expect(xssAt(r)).toContain(6);
+    expect(r.taint.flows.some(f => f.sink_type === 'xss' && f.sink_line === 6)).toBe(true);
+  });
+
+  it("keeps a print chained off getLogger() in a file that opens the response's output stream", async () => {
+    const code = servlet(
+      ['    listener = new StreamTaskListener(resp.getOutputStream());', '    listener.getLogger().println(p);'],
+      ['  private hudson.model.TaskListener listener;'],
+    );
+    const r = await analyze(code, 'T.java', 'java');
+    expect(xssAt(r)).toContain(8);
+  });
 });

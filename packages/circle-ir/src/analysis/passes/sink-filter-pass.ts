@@ -306,6 +306,14 @@ const JAVA_NON_HTML_PRINT_RECEIVERS: ReadonlySet<string> = new Set([
 ]);
 const JAVA_RESPONSE_OUTPUT_STREAM_RE = /\bgetOutputStream\s*\(/;
 
+// Stage 15e, third shape — the print chained off a no-argument `getLogger()`:
+// `listener.getLogger().println(x)`. Jenkins' `TaskListener.getLogger()`
+// returns the build log's `PrintStream`. The IR leaves a call-result receiver
+// untyped, so the sink has no class and the set above never sees it. It gets
+// the same response-stream guard as the variable form.
+const JAVA_GET_LOGGER_PRINT_RE =
+  /\bgetLogger\s*\(\s*\)\s*\.\s*(?:println|print|printf|write|append|format)\s*\(/;
+
 /**
  * True when any Java file in `files` calls `getOutputStream()`, so a
  * `PrintStream` anywhere in the project may write to a servlet response.
@@ -4550,7 +4558,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // A sink WITH a resolved class carries the receiver's type. It is dropped
     // only when that type is a PrintStream or a logger and neither the file
     // nor any other Java file of the project opens the response's output
-    // stream (JAVA_NON_HTML_PRINT_RECEIVERS).
+    // stream (JAVA_NON_HTML_PRINT_RECEIVERS). A print chained off
+    // `getLogger()` has no resolved class and follows the same rule
+    // (JAVA_GET_LOGGER_PRINT_RE).
     if (language === 'java') {
       const sourceLines = ctx.code.split('\n');
       const writesResponseStream = this.javaOpensResponseStream
@@ -4560,7 +4570,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (sink.class !== undefined) {
           return writesResponseStream || !JAVA_NON_HTML_PRINT_RECEIVERS.has(sink.class);
         }
-        return !JAVA_STDOUT_PRINT_RE.test(sourceLines[sink.line - 1] ?? '');
+        const sinkLine = sourceLines[sink.line - 1] ?? '';
+        if (JAVA_STDOUT_PRINT_RE.test(sinkLine)) return false;
+        return writesResponseStream || !JAVA_GET_LOGGER_PRINT_RE.test(sinkLine);
       });
     }
 
