@@ -6,6 +6,7 @@
 
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
+import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
 import { SHELL_OPTION_ON } from './js-spawn-argv.js';
 import { jsHelperReturnsNoParam, jsHelperReturnsNumber } from './js-helper-return.js';
 import type { ArgumentInfo, CallInfo, TypeInfo, ImportInfo, TaintSource, TaintSink, TaintSanitizer, Taint, SourceType, SinkType, SupportedLanguage } from '../types/index.js';
@@ -3263,6 +3264,13 @@ function findSinks(
         // Skip `serde_json::from_*` parses whose declared target is
         // `serde_json::Value` — a data-only parse, not CWE-502. #674.
         if (isRustSerdeJsonValueParse(call, pattern, language, sourceLines)) {
+          continue;
+        }
+
+        // Skip C# HTTP-verb SSRF sinks on a receiver whose declared type is
+        // not an HTTP client (IDistributedCache, UserManager, repositories).
+        // cognium-dev#1716.
+        if (isCSharpNonHttpSsrfReceiver(call, pattern, language)) {
           continue;
         }
 

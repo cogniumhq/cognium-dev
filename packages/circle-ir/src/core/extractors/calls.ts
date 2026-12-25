@@ -269,24 +269,34 @@ function buildCSharpReceiverTypeMap(tree: Tree, cache?: NodeCache, scope?: Node)
       if (nameNode?.type !== 'identifier') continue;
       let t = declaredType && declaredType !== 'var' ? declaredType : null;
       if (!t) {
-        const oce = findFirstDescendant(decl, 'object_creation_expression');
-        const oceType = oce?.childForFieldName('type');
+        // `var x = new T(…)` only: the creation must BE the initializer.
+        // `var c = f.Create(new Options())` is not an `Options` (#1716).
+        const init = csharpDeclaratorInitializer(decl);
+        const oceType = init?.type === 'object_creation_expression' ? init.childForFieldName('type') : null;
         if (oceType) t = getNodeText(oceType);
       }
       if (t && t !== 'var') map.set(getNodeText(nameNode), simple(t));
+      // cognium-dev#1716: inside a method scope, record an untyped `var` local
+      // as '' so the receiver lookup does not fall back to a same-named
+      // declaration elsewhere in the file (`SmtpClient client` in another
+      // method). The file-wide map never records it.
+      else if (scope) map.set(getNodeText(nameNode), '');
     }
   }
   return map;
 }
 
-/** First descendant of `node` with the given type (pre-order). */
-function findFirstDescendant(node: Node, type: string): Node | null {
-  for (let i = 0; i < node.childCount; i++) {
-    const c = node.child(i);
-    if (!c) continue;
-    if (c.type === type) return c;
-    const found = findFirstDescendant(c, type);
-    if (found) return found;
+/**
+ * Initializer expression of a C# `variable_declarator` (`x = <expr>`), or null.
+ * Unwraps `equals_value_clause` for grammar versions that emit one.
+ */
+function csharpDeclaratorInitializer(decl: Node): Node | null {
+  const nameNode = decl.childForFieldName('name');
+  for (let i = decl.namedChildCount - 1; i >= 0; i--) {
+    const c = decl.namedChild(i);
+    if (!c || (nameNode && c.id === nameNode.id) || c.type === 'bracketed_argument_list') continue;
+    if (c.type === 'equals_value_clause') return c.namedChild(0);
+    return c;
   }
   return null;
 }
@@ -384,7 +394,11 @@ function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
       scoped = buildCSharpReceiverTypeMap(tree, cache, n);
       methodTypeMaps.set(n.id, scoped);
     }
-    return scoped.get(name) ?? typeMap.get(name);
+    // '' marks an untyped `var` local of this method: unresolved, with no
+    // fall-back to a same-named declaration elsewhere in the file (#1716).
+    const local = scoped.get(name);
+    if (local !== undefined) return local || undefined;
+    return typeMap.get(name);
   };
 
   const invocations = getNodesFromCache(tree.rootNode, 'invocation_expression', cache);
