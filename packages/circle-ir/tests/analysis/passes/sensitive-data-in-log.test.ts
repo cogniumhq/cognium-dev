@@ -1,6 +1,7 @@
 /**
  * `sensitive-data-in-log` (CWE-532) — secret-named values written to a log
- * call on JavaScript / TypeScript.
+ * call on JavaScript / TypeScript (Java / Python / Go: see
+ * sensitive-data-in-log-langs.test.ts).
  *
  * Fixtures in `tests/fixtures/sensitive-data-in-log/`:
  *   - vulnerable.ts  — every `// FLAG` line gives exactly one finding
@@ -27,6 +28,7 @@ describe('sensitive-data-in-log: name matching', () => {
     'password', 'passwd', 'newPassword', 'DB_PASSWORD', 'clientSecret', 'CLIENT_SECRET', 'webhookSecret',
     'JWT_SECRET', 'apiKey', 'api_key', 'stripeApiKey', 'accessToken', 'refresh_token', 'idToken',
     'sessionToken', 'bearerToken', 'privateKey', 'signingKey', 'authorization', 'secret', 'passphrase',
+    'ssn', 'SSN', 'socialSecurityNumber', 'creditCardNumber', 'credit_card', 'cardNumber', 'cvv',
   ])('%s is a secret name', (n) => {
     expect(isSecretName(n)).toBe(true);
   });
@@ -35,6 +37,7 @@ describe('sensitive-data-in-log: name matching', () => {
     'token', 'pageToken', 'nextPageToken', 'tokenCount', 'csrfToken', 'passwordHash', 'passwordResetUrl',
     'secretName', 'apiKeyId', 'isSecret', 'hasPassword', 'showPassword', 'requirePassword', 'HAS_API_KEY',
     'credential', 'credentials', 'cookie', 'pwd', 'key', 'accessTokenExpiresAt', 'length',
+    'ssnLast4', 'hasSsn', 'cardNumberMasked', 'creditCardType', 'passwordPolicy',
   ])('%s is not a secret name', (n) => {
     expect(isSecretName(n)).toBe(false);
   });
@@ -136,9 +139,9 @@ describe('sensitive-data-in-log: fixtures', () => {
     expect(f.map(x => x.line)).toEqual([2]);
   });
 
-  it('other languages are out of scope', async () => {
+  it('Python is covered too (#1712; Java / Go in sensitive-data-in-log-langs.test.ts)', async () => {
     const code = "import logging\npassword = input()\nlogging.info(password)\n";
-    expect(logFindings(await analyze(code, 'a.py', 'python'))).toEqual([]);
+    expect(logFindings(await analyze(code, 'a.py', 'python')).map(x => x.line)).toEqual([3]);
   });
 
   it('can be disabled', async () => {
