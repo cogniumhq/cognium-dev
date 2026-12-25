@@ -3210,6 +3210,8 @@ function findSinks(
 
   // Use a map to deduplicate by location+line+cwe
   const sinkMap = new Map<string, TaintSink>();
+  const csharpAliases =
+    language === 'csharp' && sourceLines ? csharpUsingAliases(sourceLines) : undefined;
 
   // #1715 S2: does an own C# method's body run SQL (a SQL sink call, a
   // `CommandText` write, or a command constructor)? Cached per method.
@@ -3235,7 +3237,7 @@ function findSinks(
   for (const call of calls) {
     for (const pattern of patternsForLanguage) {
       const patternMatches =
-        matchesSinkPattern(call, pattern, typeHierarchy, language) ||
+        matchesSinkPattern(call, pattern, typeHierarchy, language, csharpAliases) ||
         (jsBindings !== undefined && jsModuleBindingMatches(call, pattern, jsBindings)) ||
         (pattern.type === 'cache_poisoning' &&
           pattern.class === 'Map' &&
@@ -4139,29 +4141,76 @@ const CSHARP_SEALED_FORMATTER_SINK_SUPERTYPES: ReadonlyMap<string, ReadonlySet<s
   ]);
 })();
 
+/** `List<int>[]?` → `List`: drop generic arguments and trailing `[]` / `?`. */
+function csharpBareTypeName(type: string): string {
+  const lt = type.indexOf('<');
+  let bare = (lt >= 0 ? type.slice(0, lt) : type).trim();
+  for (;;) {
+    if (bare.endsWith('?')) bare = bare.slice(0, -1).trimEnd();
+    else if (bare.endsWith('[]')) bare = bare.slice(0, -2).trimEnd();
+    else return bare;
+  }
+}
+
+function isCsharpIdentifier(name: string): boolean {
+  if (name === '') return false;
+  for (let i = 0; i < name.length; i++) {
+    const ch = name[i]!;
+    const alpha = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_';
+    if (!alpha && !(i > 0 && ch >= '0' && ch <= '9')) return false;
+  }
+  return true;
+}
+
 /**
- * C#: true when the receiver's resolved type rules out a sealed CWE-502
- * formatter sink class. `SqlBigIntSerializer serializer` is not a
- * `NetDataContractSerializer` and `BigIntDecoder formatter` is not a
- * `BinaryFormatter`, whatever the variable is called. Unresolved receiver
- * types return false so the receiver-name heuristic still decides.
+ * C# file-level type aliases: `using BF = System.Runtime.Serialization
+ * .Formatters.Binary.BinaryFormatter;` (optionally `global using`) maps
+ * `BF` to the qualified type. `using (…)` statements and `using var x = …;`
+ * declarations are not aliases and are skipped.
  */
-function csharpDeclaredTypeExcludesSealedSink(
+function csharpUsingAliases(sourceLines: readonly string[]): ReadonlyMap<string, string> {
+  const aliases = new Map<string, string>();
+  for (const line of sourceLines) {
+    let t = line.trim();
+    if (t.startsWith('global ')) t = t.slice(7).trimStart();
+    if (!t.startsWith('using ')) continue;
+    const rest = t.slice(6);
+    const eq = rest.indexOf('=');
+    const semi = rest.indexOf(';');
+    if (eq < 0 || semi < eq) continue;
+    const alias = rest.slice(0, eq).trim();
+    const target = rest.slice(eq + 1, semi).trim();
+    if (isCsharpIdentifier(alias) && target !== '') aliases.set(alias, target);
+  }
+  return aliases;
+}
+
+/**
+ * C#: what the receiver's resolved type says about a sealed CWE-502
+ * formatter sink class. `'exclude'` when it is another type
+ * (`SqlBigIntSerializer serializer` is not a `NetDataContractSerializer`,
+ * `BigIntDecoder formatter` is not a `BinaryFormatter`, whatever the
+ * variable is called); `'match'` when a `using` alias names the sink class;
+ * undefined when the type is unresolved or open, so the receiver-name
+ * heuristic still decides.
+ */
+function csharpSealedSinkVerdict(
   call: CallInfo,
   pattern: SinkPattern,
   language?: SupportedLanguage,
-): boolean {
-  if (language !== 'csharp' || !pattern.class) return false;
+  csharpAliases?: ReadonlyMap<string, string>,
+): 'exclude' | 'match' | undefined {
+  if (language !== 'csharp' || !pattern.class) return undefined;
   const openTypes = CSHARP_SEALED_FORMATTER_SINK_SUPERTYPES.get(pattern.class);
-  if (!openTypes) return false;
-  const declared = (call.receiver_type_fqn || call.receiver_type || '')
-    .replace(/<.*$/, '')
-    .replace(/(?:\[\]|\?)+$/, '')
-    .trim();
-  if (declared === '') return false;
+  if (!openTypes) return undefined;
+  let declared = csharpBareTypeName(call.receiver_type_fqn || call.receiver_type || '');
+  const aliased = csharpAliases?.get(declared);
+  if (aliased !== undefined) declared = csharpBareTypeName(aliased);
+  if (declared === '') return undefined;
   const simple = declared.split('.').pop() ?? '';
-  if (simple === '' || simple === pattern.class) return false;
-  return !openTypes.has(simple);
+  if (simple === '') return undefined;
+  if (simple === pattern.class) return aliased !== undefined ? 'match' : undefined;
+  return openTypes.has(simple) ? undefined : 'exclude';
 }
 
 /**
@@ -4172,6 +4221,7 @@ function matchesSinkPattern(
   pattern: SinkPattern,
   typeHierarchy?: TypeHierarchyResolver,
   language?: SupportedLanguage,
+  csharpAliases?: ReadonlyMap<string, string>,
 ): boolean {
   // Language scoping: when the pattern declares a language list, only match
   // calls from a file in that language. Prevents cross-language name collisions
@@ -4237,8 +4287,11 @@ function matchesSinkPattern(
       pattern.arg_positions.length === 0 ||
       pattern.arg_positions.every((pos) => pos < (call.arguments?.length ?? 0));
 
+    const csharpSealed = csharpSealedSinkVerdict(call, pattern, language, csharpAliases);
     if (call.receiver_type && call.receiver_type === pattern.class) {
       // Resolved type matches — accept directly.
+    } else if (csharpSealed === 'match') {
+      // C# `using` alias of the sealed formatter sink class (#1717).
     } else if (
       call.receiver_type &&
       typeHierarchy &&
@@ -4294,7 +4347,7 @@ function matchesSinkPattern(
       // extend ClassLoader): the receiver-name heuristic below must not turn
       // it into the sink class. Unresolved types still use the heuristic.
       return false;
-    } else if (csharpDeclaredTypeExcludesSealedSink(call, pattern, language)) {
+    } else if (csharpSealed === 'exclude') {
       // C# sealed formatter sink, receiver resolved to another type (#1717).
       return false;
     } else if (jsAccessorReceiver(call.receiver, language) !== undefined

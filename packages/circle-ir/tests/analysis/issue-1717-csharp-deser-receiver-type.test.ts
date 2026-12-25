@@ -122,4 +122,96 @@ public class Loader {
     const r = await analyze(code, 'Loader.cs', 'csharp');
     expect(deserSinks(r).map((s) => s.line)).toEqual([9]);
   });
+
+  it('a using alias of BinaryFormatter still fires', async () => {
+    const code = `
+using System.IO;
+using BF = System.Runtime.Serialization.Formatters.Binary.BinaryFormatter;
+public class Loader {
+    public static object Read(Stream s)
+    {
+        BF formatter = new BF();
+        return formatter.Deserialize(s);
+    }
+}
+`;
+    const r = await analyze(code, 'Loader.cs', 'csharp');
+    expect(deserSinks(r).map((s) => s.line)).toEqual([8]);
+  });
+
+  it('a using alias of BinaryFormatter fires whatever the variable is called', async () => {
+    const code = `
+using System.IO;
+using BF = System.Runtime.Serialization.Formatters.Binary.BinaryFormatter;
+public class Loader {
+    public static object Read(Stream s)
+    {
+        BF b = new BF();
+        return b.Deserialize(s);
+    }
+}
+`;
+    const r = await analyze(code, 'Loader.cs', 'csharp');
+    expect(deserSinks(r).map((s) => s.line)).toEqual([8]);
+  });
+
+  it('a using alias of an unrelated type stays clean', async () => {
+    const code = `
+using System.IO;
+using Codec = Acme.Encoding.BigIntDecoder;
+public class Loader {
+    public static object Read(Stream s)
+    {
+        Codec formatter = new Codec();
+        return formatter.Deserialize(s);
+    }
+}
+`;
+    const r = await analyze(code, 'Loader.cs', 'csharp');
+    expect(deserSinks(r)).toHaveLength(0);
+  });
+});
+
+describe('depends on #1726 calls.ts fix', () => {
+  beforeAll(async () => { await initAnalyzer(); });
+
+  it('var formatter = GetFormatter(new Config()) returning BinaryFormatter fires', async () => {
+    const code = `
+using System.IO;
+using System.Runtime.Serialization.Formatters.Binary;
+public class Config { }
+public class Loader {
+    private static BinaryFormatter GetFormatter(Config c) { return new BinaryFormatter(); }
+    public static object Read(Stream stream)
+    {
+        var formatter = GetFormatter(new Config());
+        return formatter.Deserialize(stream);
+    }
+}
+`;
+    const r = await analyze(code, 'Loader.cs', 'csharp');
+    expect(deserSinks(r).map((s) => s.line)).toEqual([10]);
+  });
+
+  it('var formatter = CreateFormatter() fires when another method has a DateFormatter formatter local', async () => {
+    const code = `
+using System.IO;
+using System.Runtime.Serialization.Formatters.Binary;
+public class Loader {
+    private static BinaryFormatter CreateFormatter() { return new BinaryFormatter(); }
+    public static string Stamp()
+    {
+        DateFormatter formatter = new DateFormatter();
+        return formatter.Format();
+    }
+    public static object Read(Stream s)
+    {
+        var formatter = CreateFormatter();
+        return formatter.Deserialize(s);
+    }
+}
+`;
+    const r = await analyze(code, 'Loader.cs', 'csharp');
+    expect(deserSinks(r).map((s) => s.line)).toEqual([14]);
+  });
 });
