@@ -1,8 +1,8 @@
 // CWE-862 probe fixture (#1709 S4): sibling routes of one resource use requireAuth,
 // the delete route does not.
-const express = require('express');
-const { requireAuth } = require('./auth');
-const notes = require('./notes-controller');
+import express from 'express';
+import { requireAuth } from './auth.js';
+import * as notes from './notes-controller.js';
 
 const router = express.Router();
 
@@ -11,4 +11,4 @@ router.put('/notes/:id', requireAuth, notes.update);
 // FLAG
 router.delete('/notes/:id', notes.remove);
 
-module.exports = router;
+export default router;
