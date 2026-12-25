@@ -12,6 +12,9 @@
  * assigned to a local.
  */
 
+import type { DFGDef } from '../types/index.js';
+import { defValueSpan } from './dfg-walk.js';
+
 /** How an operand reaches the value of an expression. */
 export type JsOperandVerdict =
   /** Its text can reach the value (or the expression could not be read). */
@@ -21,12 +24,8 @@ export type JsOperandVerdict =
   /** Its text reaches the value only through these functions passed by name. */
   | { kind: 'mapped'; callees: string[] };
 
-/** Facts about the file the verdict depends on. */
-export interface JsOperandScope {
-  /** True when the file binds `name` itself (a local, parameter, function, class or import). */
-  binds(name: string): boolean;
-  /** True when the file defines a function named `name`. */
-  definesFunction(name: string): boolean;
+/** Facts about the names of a file that decide whether a value is counted. */
+export interface JsNameFacts {
   /**
    * True when `name` can only hold an array or a string the code built itself
    * (`const ids = q.split(',')`), so its `length` is a count. A request field
@@ -34,6 +33,23 @@ export interface JsOperandScope {
    * object whose `length` is client text.
    */
   isCounted(name: string): boolean;
+  /** True when every definition of `name` is a plain request read (`const q = req.query.q`). */
+  isRequestRead(name: string): boolean;
+  /**
+   * True when `name` is a local, parameter or import that may hold an object
+   * of any kind: it is neither counted nor only ever a request read. A call on
+   * it then says nothing about what it returns
+   * (`const m = mapper.for(req.body); m.map()`).
+   */
+  mayHoldObject(name: string): boolean;
+}
+
+/** Facts about the file the verdict depends on. */
+export interface JsOperandScope extends JsNameFacts {
+  /** True when the file binds `name` itself (a local, parameter, function, class or import). */
+  binds(name: string): boolean;
+  /** True when the file defines a function named `name`. */
+  definesFunction(name: string): boolean;
 }
 
 const RAW: JsOperandVerdict = { kind: 'raw' };
@@ -65,8 +81,23 @@ const COUNTED_CALLS: ReadonlySet<string> = new Set([
   'Array.from', 'Array.of', 'Object.keys', 'Object.values', 'Object.entries', 'String',
 ]);
 
-/** The request members a handler reads client values from (`req.query.ids`). */
-const REQUEST_VALUE = /^(?:(?:req|request)|ctx(?:\.request)?)\.(?:query|body|params|headers|cookies)\b/;
+/**
+ * The request members a handler reads client values from (`req.query.ids`).
+ * Koa's `ctx.body` is the response body and `ctx.cookies` an object with
+ * methods, so neither is one.
+ */
+const REQUEST_VALUE = /^(?:(?:req|request|ctx\.request)\.(?:query|body|params|headers|cookies)|ctx\.(?:query|params|headers))\b/;
+
+/**
+ * True when the JS/TS value `text` is a read of a request member and nothing
+ * else: `req.query.q`, `req.body.items[0]`, `req.query.q || ''`.
+ */
+export function jsValueIsRequestRead(text: string): boolean {
+  const t = text.trim();
+  const m = /^[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*|\[\s*(?:'[^']*'|"[^"]*"|\d+)\s*\])*/.exec(t);
+  if (!m || !REQUEST_VALUE.test(m[0].replace(/\s+/g, '').replace(/\?\./g, '.'))) return false;
+  return /^(?:\s*(?:\|\||\?\?)\s*(?:'[^']*'|"[^"]*"|-?\d+(?:\.\d+)?))?\s*$/.test(t.slice(m[0].length));
+}
 
 /** Built-ins an argument may name without passing any data. */
 const PLAIN_ARGUMENTS: ReadonlySet<string> = new Set(['Boolean', 'Number', 'String', 'parseInt', 'parseFloat', ...CONSTANT_WORDS]);
@@ -270,10 +301,15 @@ function isLiteral(arg: string): boolean {
  * always a string (`'<p>' + q`). Each side of a top-level `||` or `??` must
  * qualify. False for anything else, including a plain request field.
  */
-export function jsValueIsCounted(text: string, nameIsCounted: (name: string) => boolean = () => false): boolean {
+export function jsValueIsCounted(text: string, facts: Partial<JsNameFacts> = {}): boolean {
   if (text.length > MAX_EXPRESSION) return false;
   const masked = maskJsLiterals(text);
-  return masked !== undefined && maskedValueIsCounted(masked, nameIsCounted);
+  const no = (): boolean => false;
+  return masked !== undefined && maskedValueIsCounted(masked, {
+    isCounted: facts.isCounted ?? no,
+    isRequestRead: facts.isRequestRead ?? no,
+    mayHoldObject: facts.mayHoldObject ?? no,
+  });
 }
 
 /**
@@ -293,12 +329,12 @@ function passesNoData(args: string): boolean {
   return true;
 }
 
-function maskedValueIsCounted(masked: string, nameIsCounted: (name: string) => boolean): boolean {
+function maskedValueIsCounted(masked: string, names: JsNameFacts): boolean {
   let i = 0;
   // Whether the current side of `||` / `??` has an array or string operand.
   let sideCounted = false;
   for (;;) {
-    const operand = readOperand(masked, skipSpace(masked, i), nameIsCounted);
+    const operand = readOperand(masked, skipSpace(masked, i), names);
     if (!operand) return false;
     sideCounted ||= operand.counted;
     i = skipSpace(masked, operand.end);
@@ -335,10 +371,18 @@ function templateEnd(masked: string, open: number): number {
 function readOperand(
   masked: string,
   start: number,
-  nameIsCounted: (name: string) => boolean,
+  names: JsNameFacts,
 ): { end: number; counted: boolean } | undefined {
   let i = start;
   let counted: boolean;
+  // A call passing no data counts only on a receiver that cannot be a library
+  // object: not on a local that may hold one (`m.map()` after
+  // `m = mapper.for(req.body)`).
+  let noDataCounts = true;
+  // Whether the operand is a local holding a request read, so a method of what
+  // is read from it before any call returns an array or a string (or throws),
+  // as for `req.query.ids.split(',')`.
+  let requestRoot = false;
   const c = masked[i];
   if (c === '"' || c === "'" || c === '`') {
     const close = c === '`' ? templateEnd(masked, i) : masked.indexOf(c, i + 1);
@@ -348,7 +392,7 @@ function readOperand(
   } else if (c === '[' || c === '(') {
     const close = closingBracket(masked, i);
     if (close < 0) return undefined;
-    counted = c === '[' || maskedValueIsCounted(masked.slice(i + 1, close), nameIsCounted);
+    counted = c === '[' || maskedValueIsCounted(masked.slice(i + 1, close), names);
     i = close + 1;
   } else if (c !== undefined && c >= '0' && c <= '9') {
     while (isIdentChar(masked[i])) i++;
@@ -357,7 +401,9 @@ function readOperand(
     const base = readIdentifier(masked, i);
     if (!base || base === 'new' || base === 'await' || base === 'typeof' || base === 'void') return undefined;
     i += base.length;
-    counted = nameIsCounted(base);
+    counted = names.isCounted(base);
+    requestRoot = !counted && names.isRequestRead(base);
+    noDataCounts = counted || requestRoot || !names.mayHoldObject(base);
   }
   // The plain dotted name read so far, for `Array.from(…)`.
   let path = masked.slice(start, i);
@@ -365,6 +411,10 @@ function readOperand(
   // whether an earlier call was given data that its result may hold.
   let receiverCounted = false;
   let holdsData = false;
+  // Whether `counted` rests only on a call that passed no data to a receiver
+  // of unknown kind (`lib.map(String)`): the result may then be a library
+  // object, so it does not make a later call's result counted.
+  let weak = false;
   for (;;) {
     let j = skipSpace(masked, i);
     if (masked[j] === '?' && masked[j + 1] === '.') j += isIdentStart(masked[skipSpace(masked, j + 2)]) ? 1 : 2;
@@ -374,19 +424,25 @@ function readOperand(
       if (!member) return undefined;
       i = at + member.length;
       path = `${path}.${member}`;
-      receiverCounted = counted;
+      receiverCounted = counted && !weak;
       counted = false;
+      weak = false;
     } else if (masked[j] === '(' || masked[j] === '[') {
       const close = closingBracket(masked, j);
       if (close < 0) return undefined;
       if (masked[j] === '(') {
         const dot = path.lastIndexOf('.');
         const noData = passesNoData(masked.slice(j + 1, close));
-        counted = COUNTED_CALLS.has(path) || (dot >= 0 && RETURNS_COUNTED.has(path.slice(dot + 1)) &&
-          (receiverCounted || REQUEST_VALUE.test(path) || (noData && !holdsData)));
+        const returnsCounted = dot >= 0 && RETURNS_COUNTED.has(path.slice(dot + 1));
+        const fromRequest = REQUEST_VALUE.test(path) || (requestRoot && path.includes('.') && !path.startsWith('.'));
+        const strong: boolean = COUNTED_CALLS.has(path) || (returnsCounted && (receiverCounted || fromRequest));
+        const byNoData: boolean = returnsCounted && noData && !holdsData && noDataCounts;
+        counted = strong || byNoData;
+        weak = !strong && byNoData;
         holdsData ||= !noData;
       } else {
         counted = false;
+        weak = false;
       }
       receiverCounted = false;
       path = '';
@@ -409,6 +465,9 @@ function chainVerdict(text: string, masked: string, name: string, from: number, 
   let mapped: string | undefined;
   // Whether what the next step reads from is an array or string by construction.
   let counted = scope.isCounted(name);
+  // A call on a local that may hold a library object (`m.map()` after
+  // `m = mapper.for(req.body)`) says nothing about what it returns.
+  const knownKind = counted || !scope.mayHoldObject(name);
   for (;;) {
     i = skipSpace(masked, i);
     const c = masked[i];
@@ -434,7 +493,7 @@ function chainVerdict(text: string, masked: string, name: string, from: number, 
     } else if (member === 'length' && !isCall) {
       return counted ? NONE : RAW;
     }
-    counted = isCall && RETURNS_COUNTED.has(member);
+    counted = isCall && RETURNS_COUNTED.has(member) && (knownKind || counted);
     if (!isCall) continue;
     const open = masked[next] === '(' ? next : next + 2;
     const close = closingBracket(masked, open);
@@ -488,6 +547,11 @@ export function jsOperandVerdict(text: string, name: string, scope: JsOperandSco
       continue;
     }
     seen = true;
+    // #1784: `+name`, `name | 0`, `name > 10`: only a number or a boolean.
+    if (convertedAt(masked, from, end)) {
+      from = masked.indexOf(name, end);
+      continue;
+    }
     const v = chainVerdict(text, masked, name, end, scope);
     if (!v || v.kind === 'raw') return RAW;
     if (v.kind === 'mapped') callees.push(...v.callees);
@@ -495,6 +559,199 @@ export function jsOperandVerdict(text: string, name: string, scope: JsOperandSco
   }
   if (!seen) return RAW;
   return callees.length > 0 ? { kind: 'mapped', callees } : NONE;
+}
+
+/**
+ * The end of the member chain that starts at `from` in masked text
+ * (`.a`, `?.b`, `(…)`, `?.(…)`, `[…]`), or -1 when a bracket does not close.
+ */
+function chainEnd(masked: string, from: number): number {
+  let i = from;
+  for (;;) {
+    let j = skipSpace(masked, i);
+    if (masked[j] === '?' && masked[j + 1] === '.') j += 2;
+    else if (masked[j] === '.' && masked[j + 1] !== '.') j += 1;
+    else if (masked[j] !== '(' && masked[j] !== '[') return i;
+    j = skipSpace(masked, j);
+    if (masked[j] === '(' || masked[j] === '[') {
+      const close = closingBracket(masked, j);
+      if (close < 0) return -1;
+      i = close + 1;
+      continue;
+    }
+    const member = readIdentifier(masked, j);
+    if (!member) return i;
+    i = j + member.length;
+  }
+}
+
+/** Binary operators whose result is a number or a boolean, longest first. */
+const CONVERTING_BINARY = ['>>>', '===', '!==', '>>', '<<', '<=', '>=', '==', '!=', '<', '>', '|', '&', '^'];
+
+/** The converting binary operator that starts at `i` in masked text, if any. */
+function convertingOperatorAt(masked: string, i: number): string | undefined {
+  for (const op of CONVERTING_BINARY) {
+    if (!masked.startsWith(op, i)) continue;
+    const next = masked[i + op.length];
+    // `||`, `&&`, `|=`, `>>=`, `<<=`, `=>`: not this operator.
+    if (next === '=' && !op.endsWith('=')) return undefined;
+    if ((op === '|' || op === '&') && next === op) return undefined;
+    return op;
+  }
+  return undefined;
+}
+
+/** The converting binary operator that ends at index `k` (inclusive) in masked text, if any. */
+function convertingOperatorEndingAt(masked: string, k: number): string | undefined {
+  for (const op of CONVERTING_BINARY) {
+    const at = k + 1 - op.length;
+    if (at < 0 || !masked.startsWith(op, at)) continue;
+    const prev = masked[at - 1];
+    // A longer operator or token around it: `||`, `&&`, `=>`, `>>=`, `a = x`.
+    if (prev === op[0] && (op === '|' || op === '&' || op === '<' || op === '>')) return undefined;
+    if (op === '>' && prev === '=') return undefined;
+    if (op === '==' && (prev === '<' || prev === '>')) return undefined;
+    return convertingOperatorAt(masked, at) === op ? op : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Words after which an expression starts, so a `+` or `-` after one is a
+ * prefix operator. `this`, `super` and other names end an operand instead.
+ */
+const EXPRESSION_KEYWORDS: ReadonlySet<string> = new Set([
+  'return', 'typeof', 'void', 'delete', 'await', 'yield', 'throw', 'case', 'in', 'instanceof', 'else', 'do',
+]);
+
+/**
+ * True when the token ending at `k` in masked text provably cannot end an
+ * operand, so a `+` or `-` after it is a prefix operator: the start, an
+ * opening bracket, `,`, `;`, a ternary `?` or `:`, an operator that is not
+ * part of a postfix `++` / `--` or a TypeScript non-null `!`, or a keyword
+ * such as `return` (not after `.` or `#`, where it is a member name; `of` is
+ * left out, as it may name a variable). `<` and `>` alone could close a type
+ * argument or a cast, so they do not count, nor does `>>` when the text holds
+ * a `<` (`as Array<Array<string>> + name`), or `<<` when it holds a `>`.
+ */
+function cannotEndOperand(masked: string, k: number): boolean {
+  if (k < 0) return true;
+  const c = masked[k]!;
+  if ('([{,;:'.includes(c)) return true;
+  if (c === '?') return masked[k + 1] !== '.';
+  if ('*%&|^~='.includes(c)) return true;
+  if (c === '+' || c === '-') return masked[k - 1] !== c;
+  if (c === '>') return masked[k - 1] === '=' || (masked[k - 1] === '>' && !masked.includes('<'));
+  if (c === '<') return masked[k - 1] === '<' && !masked.includes('>');
+  if (isIdentChar(c)) {
+    let j = k;
+    while (j > 0 && isIdentChar(masked[j - 1])) j--;
+    return !isIdentChar(masked[j - 1]) && masked[j - 1] !== '#' && masked[prevNonSpace(masked, j)] !== '.' && EXPRESSION_KEYWORDS.has(masked.slice(j, k + 1));
+  }
+  return false;
+}
+
+/** Tokens after which a whole operand starts: `(`, `,`, `=`, `?`, `:`, `&&`, `||`, `??`, … */
+function startsOperand(masked: string, k: number): boolean {
+  if (k < 0) return true;
+  const c = masked[k]!;
+  if ('([{,;:'.includes(c)) return true;
+  if (c === '?') return masked[k + 1] !== '.';
+  if (c === '=') return masked[k - 1] !== '=' && masked[k - 1] !== '!' && masked[k - 1] !== '<' && masked[k - 1] !== '>';
+  if (c === '>' && masked[k - 1] === '=') return true; // `=>`
+  if ((c === '&' || c === '|') && masked[k - 1] === c) return true;
+  return /\breturn$/.test(masked.slice(Math.max(0, k - 6), k + 1));
+}
+
+/** Tokens before which a whole operand ends: `)`, `,`, `;`, `?`, `:`, `&&`, `||`, `??`, the end. */
+function endsOperand(masked: string, i: number): boolean {
+  if (i >= masked.length) return true;
+  const c = masked[i]!;
+  if (')]},;:'.includes(c)) return true;
+  if (c === '?') return masked[i + 1] !== '.';
+  return (c === '&' || c === '|') && masked[i + 1] === c;
+}
+
+function prevNonSpace(masked: string, i: number): number {
+  let k = i - 1;
+  while (k >= 0 && /\s/.test(masked[k]!)) k--;
+  return k;
+}
+
+/**
+ * True when a comparison or shift in masked text could be read as anything
+ * else: the text holds a `<` or `>` besides the operator's own (a cast
+ * `<T>x`, a type argument `f<T>(x)`, an arrow `=>`).
+ */
+function angleOperatorIsAmbiguous(masked: string, op: string): boolean {
+  if (!/[<>]/.test(op)) return false;
+  const own = op.replace(/[^<>]/g, '').length;
+  return masked.replace(/[^<>]/g, '').length !== own;
+}
+
+/** A TypeScript keyword after which type operators follow (not a member name). */
+const TYPE_OPERATOR_KEYWORD = /(?<![\w$.#])(?:as|satisfies|keyof)(?![\w$])/;
+
+/**
+ * #1784: true when the operand at `from`..`end` in masked text, with its
+ * member chain, is converted whole to a number or a boolean: the operand of a
+ * prefix `+`, `-`, `~` or `!` (`+name`, `'a' + +name`), or a whole side of
+ * `|`, `&`, `^`, a shift or a comparison (`name | 0`, `name > 10`). Not
+ * `a + name` (concatenation), `i++ + name`, `cfg.title! + name`,
+ * `name || 0`, or `'a' + name | 0`, whose conversion covers more than the
+ * operand. Text with a `/` (a comment, a regex literal or a division) is
+ * not judged.
+ */
+function convertedAt(masked: string, from: number, end: number): boolean {
+  if (masked.includes('/')) return false;
+  const operandEnd = chainEnd(masked, end);
+  if (operandEnd < 0) return false;
+  const k = prevNonSpace(masked, from);
+  const c = masked[k];
+  // `~` and `!` directly before a name can only be prefix operators.
+  if (c === '~' || (c === '!' && masked[k + 1] !== '=')) return true;
+  if ((c === '+' || c === '-') && masked[k - 1] !== c && cannotEndOperand(masked, prevNonSpace(masked, k))) return true;
+  // After a TypeScript `as` or `satisfies`, `|` and `&` may join a union or
+  // intersection type and `<` / `>` may be type brackets: no binary operator
+  // is taken for a conversion.
+  if (TYPE_OPERATOR_KEYWORD.test(masked)) return false;
+  const after = skipSpace(masked, operandEnd);
+  const left = convertingOperatorAt(masked, after);
+  if (left && startsOperand(masked, k) && !angleOperatorIsAmbiguous(masked, left)) return true;
+  if (!endsOperand(masked, after) || c === undefined) return false;
+  const right = convertingOperatorEndingAt(masked, k);
+  return right !== undefined && !angleOperatorIsAmbiguous(masked, right);
+}
+
+/**
+ * #1784: true when the JS/TS value `text` holds only numbers and booleans
+ * made of its operands: every name it reads (not a property after a `.`) is
+ * converted whole (`+req.query.limit`, `req.query.n | 0`). False for any
+ * text that cannot be read.
+ */
+export function jsValueIsConverted(text: string): boolean {
+  if (text.length > MAX_EXPRESSION) return false;
+  const masked = maskJsLiterals(text.trimEnd().replace(/;$/, ''));
+  if (masked === undefined || masked.includes(';')) return false;
+  let names = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === '/' ) return false; // a regex literal or a division: not judged
+    if (ch !== undefined && ch >= '0' && ch <= '9' && !isIdentChar(masked[i - 1])) {
+      while (isIdentChar(masked[i + 1]) || masked[i + 1] === '.') i++;
+      continue;
+    }
+    if (!isIdentStart(ch) || isIdentChar(masked[i - 1])) continue;
+    const word = readIdentifier(masked, i)!;
+    const k = prevNonSpace(masked, i);
+    if (masked[k] === '.' && masked[k - 1] !== '.') { i += word.length - 1; continue; }
+    if (CONSTANT_WORDS.has(word)) { i += word.length - 1; continue; }
+    const end = i + word.length;
+    if (!convertedAt(masked, i, end)) return false;
+    names++;
+    i = chainEnd(masked, end) - 1;
+  }
+  return names > 0;
 }
 
 /** Calls that store their argument in the object they are called on. */
@@ -529,3 +786,68 @@ export function jsCallbackMayStore(text: string | undefined): boolean {
   return false;
 }
 
+/** Where a JS/TS value is assigned: the name written and its 0-based column on `line`. */
+export type JsValueAt = Pick<DFGDef, 'variable' | 'line' | 'column'>;
+
+/** Code that goes on with the expression before it. */
+const CONTINUES_EXPRESSION = /^(?:[[(`?:.+\-*\/%&|^<>=!,~]|(?:in|instanceof|as|satisfies)\b)/;
+
+/**
+ * #1773: the whole value a JS/TS `x = …` def assigns, over all its lines;
+ * undefined for any other def (`+=`, `push`, a loop variable, a pattern) or
+ * when the end of the value cannot be found.
+ */
+export function jsAssignedValueText(def: JsValueAt, lineText: (line: number) => string | undefined): string | undefined {
+  const line = lineText(def.line);
+  if (!line || def.column === undefined || !line.startsWith(def.variable, def.column)) return undefined;
+  if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
+  const span = defValueSpan(def, lineText);
+  if (!span || span.open) return undefined;
+  // A value that ends with its line goes on when the next code opens a bracket
+  // or a template, or starts with an operator, `?`, `:` or `.`: `const v =
+  // [a, b]` and `[0]` below it are one expression, and so are `v = a > 1`
+  // and `? b : c` below it, with comments between them or not. The value is
+  // then not judged.
+  const segments = span.text.split('\n');
+  const last = def.line + segments.length - 1;
+  const end = (segments.length === 1 ? span.column : 0) + segments[segments.length - 1]!.length;
+  if (CONTINUES_EXPRESSION.test(jsCodeAfter(lineText, last, end))) return undefined;
+  // The span reader does not know regex literals, so a `;` or `,` inside one
+  // could end the value early: a value with a `/` outside strings is not judged.
+  const masked = maskJsLiterals(span.text);
+  if (masked === undefined || masked.includes('/')) return undefined;
+  // A value that ends in an operator goes on below, though the span reader
+  // stopped (`const v = req.query.a >` with `1 ? b : c` on the next line).
+  const tail = masked.trimEnd();
+  if (/[-+*%&|^<>=!~?:,.([{]$/.test(tail) && !/(?:\+\+|--)$/.test(tail)) return undefined;
+  if (/(?<![\w$.#])(?:in|instanceof|typeof|void|delete|await|new|as|satisfies|keyof|yield|return)$/.test(tail)) return undefined;
+  return span.text;
+}
+
+/**
+ * The text from column `column` of `line` on, without leading spaces, line
+ * breaks and comments (a few lines at most): what the code goes on with.
+ */
+function jsCodeAfter(lineText: (line: number) => string | undefined, line: number, column: number): string {
+  let s = (lineText(line) ?? '').slice(column);
+  let inComment = false;
+  for (let n = 0; n < 16; n++) {
+    for (;;) {
+      if (inComment) {
+        const close = s.indexOf('*/');
+        if (close < 0) { s = ''; break; }
+        s = s.slice(close + 2);
+        inComment = false;
+      }
+      s = s.trimStart();
+      if (s.startsWith('//')) s = '';
+      else if (s.startsWith('/*')) { s = s.slice(2); inComment = true; continue; }
+      break;
+    }
+    if (s !== '') return s;
+    const next = lineText(line + n + 1);
+    if (next === undefined) return '';
+    s = next;
+  }
+  return s;
+}

@@ -267,20 +267,35 @@ describe('jsValueIsCounted', () => {
     for (const t of ["[a, b]", "'x'", '`x`', "q.split(',')", "(a || '').split(',')", "q?.split(',') ?? []", 'Array.from(q)',
       'Object.keys(req.body)', 'String(q).trim()', "q.split(',').map((x) => x.id).filter(Boolean)", 'rows[0].name.trim()', 'req.body.ids.map((x) => x.id)', 'q.slice(0, 10)',
       "'<p>' + q + '</p>'", "q + ''", '`<p>${q.a[`x`]}</p>`', "('a' + q)", "1 + q + 'x'", "'a' + q || 'b'"]) {
-      expect(jsValueIsCounted(t), t).toBe(true);
+      expect(jsValueIsCounted(t, { isRequestRead: (n) => n === 'q' }), t).toBe(true);
     }
+  });
+
+  it('does not chain a call that passes data onto a receiver of unknown kind (#1787)', () => {
+    expect(jsValueIsCounted("q.split(',').map((x) => x.id)")).toBe(false);
+    expect(jsValueIsCounted('lib.map(String).concat(q)')).toBe(false);
+    expect(jsValueIsCounted("q.split(',').map((x) => x.id)", { isRequestRead: (n) => n === 'q' })).toBe(true);
+    expect(jsValueIsCounted("q.split(',')")).toBe(true);
+    expect(jsValueIsCounted("m.split(',')", { mayHoldObject: (n) => n === 'm' })).toBe(false);
+    expect(jsValueIsCounted("m.split(',')", { mayHoldObject: (n) => n === 'm', isRequestRead: (n) => n === 'm' })).toBe(true);
   });
 
   it('rejects everything else', () => {
     for (const t of ['q', 'req.query.q', "req.query.q || ''", '{ ...req.query }', 'q.split(\',\')[0]', 'q.find(Boolean)', 'getIds(q)',
       'split(q)', 'mapper.map(q)', 'R.map(clean, q)', 'this.repo.filter(q)', 'lib.map?.(q)', 'lib.wrap(q).trim()', 'ctx.mapper.map(q)', '`${q}`[0]', 'JSON.parse(q)', 'await load(q)', 'a ? [] : q', '[] || q', 'a + b', '1 + 2', "'a' + b || c", "'a' + b - 1", "'a' + b ? q : c", "'a' === b", '(q)', "(x) => 'a'", '`${q', "-'a'", "q.split(',').length", '', "'open"]) {
-      expect(jsValueIsCounted(t), t).toBe(false);
+      expect(jsValueIsCounted(t, { isRequestRead: (n) => n === 'q' }), t).toBe(false);
     }
   });
 });
 
 describe('jsOperandVerdict', () => {
-  const scope = { binds: (n: string) => n === 'bound', definesFunction: (n: string) => n === 'helper', isCounted: (n: string) => n === 'ids' };
+  const scope = {
+    binds: (n: string) => n === 'bound',
+    definesFunction: (n: string) => n === 'helper',
+    isCounted: (n: string) => n === 'ids',
+    isRequestRead: () => false,
+    mayHoldObject: (n: string) => n === 'm',
+  };
   const kind = (text: string, name = 'ids') => jsOperandVerdict(text, name, scope).kind;
 
   it('drops constants, numbers and lengths', () => {
@@ -309,6 +324,9 @@ describe('jsOperandVerdict', () => {
     expect(kind('ctx.request.body.length', 'ctx')).toBe('raw');
     expect(kind('bag.length', 'bag')).toBe('raw');
     expect(kind('headers.length', 'headers')).toBe('raw');
+    // #1787: a local that may hold a library object.
+    expect(kind("m.split(',').length", 'm')).toBe('raw');
+    expect(kind('m.map().length', 'm')).toBe('raw');
   });
 
   it('keeps text', () => {
@@ -337,7 +355,7 @@ describe('jsOperandVerdict', () => {
   });
 
   it('binds a shadowed coercion', () => {
-    const shadow = { binds: () => true, definesFunction: () => false, isCounted: () => false };
+    const shadow = { binds: () => true, definesFunction: () => false, isCounted: () => false, isRequestRead: () => false, mayHoldObject: () => false };
     expect(jsOperandVerdict('ids.map(Number)', 'ids', shadow).kind).toBe('raw');
   });
 });

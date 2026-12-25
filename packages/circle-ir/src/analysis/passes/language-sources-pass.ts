@@ -36,6 +36,7 @@ import { maskStringLiteralsForTokenScan } from './string-mask.js';
 import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
+import { jsAssignedValueText, jsValueIsConverted } from '../js-operand-text.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
@@ -64,23 +65,39 @@ const JS_DOM_XSS_SINKS = [
   { pattern: /style\.textContent\s*=(?!=)/, type: 'xss' as const, cwe: 'CWE-79', severity: 'high' as const },
 ];
 
+/**
+ * #1786: the members of a JS/TS handler's request object (`req`, `request`,
+ * Koa's `ctx`) that hold client data, with the source type of each. One list
+ * for the member read (`req.hostname`, through `JS_TAINTED_PATTERNS`) and the
+ * destructured one (`const { hostname } = req`), so the two cannot drift
+ * apart. The members and types are those of the property sources in
+ * `DEFAULT_SOURCES` (locked by a test). Members that are not client data
+ * (`req.app`, `ctx.body`, `ctx.state`) are not listed.
+ */
+export const JS_REQUEST_MEMBERS: ReadonlyMap<string, ReadonlyMap<string, SourceType>> = new Map([
+  ['req', new Map<string, SourceType>([
+    ['query', 'http_param'], ['params', 'http_param'], ['body', 'http_body'], ['headers', 'http_header'],
+    ['cookies', 'http_cookie'], ['url', 'http_path'], ['path', 'http_path'], ['originalUrl', 'http_path'],
+    ['file', 'file_input'], ['files', 'file_input'], ['hostname', 'http_header'], ['ip', 'http_header'],
+    ['ips', 'http_header'], ['protocol', 'http_header'], ['baseUrl', 'http_path'], ['nextUrl', 'http_body'],
+  ])],
+  ['request', new Map<string, SourceType>([
+    ['query', 'http_param'], ['params', 'http_param'], ['body', 'http_body'], ['headers', 'http_header'],
+    ['cookies', 'http_cookie'], ['files', 'file_input'], ['path', 'http_path'], ['nextUrl', 'http_body'],
+  ])],
+  ['ctx', new Map<string, SourceType>([
+    ['query', 'http_param'], ['params', 'http_param'], ['request', 'http_body'], ['headers', 'http_header'],
+  ])],
+]);
+
+/** The source type of `object.member` when it is a request member of `JS_REQUEST_MEMBERS`. */
+export function jsRequestMemberType(object: string, member: string | undefined): SourceType | undefined {
+  return member === undefined ? undefined : JS_REQUEST_MEMBERS.get(object)?.get(member);
+}
+
 export const JS_TAINTED_PATTERNS = [
-  { pattern: /\breq\.query\b/, type: 'http_param' as const },
-  { pattern: /\breq\.params\b/, type: 'http_param' as const },
-  { pattern: /\breq\.body\b/, type: 'http_body' as const },
-  { pattern: /\breq\.headers\b/, type: 'http_header' as const },
-  { pattern: /\breq\.cookies\b/, type: 'http_cookie' as const },
-  { pattern: /\breq\.url\b/, type: 'http_path' as const },
-  { pattern: /\breq\.path\b/, type: 'http_path' as const },
-  { pattern: /\breq\.originalUrl\b/, type: 'http_path' as const },
-  { pattern: /\breq\.files?\b/, type: 'file_input' as const },
-  { pattern: /\brequest\.query\b/, type: 'http_param' as const },
-  { pattern: /\brequest\.params\b/, type: 'http_param' as const },
-  { pattern: /\brequest\.body\b/, type: 'http_body' as const },
-  { pattern: /\brequest\.headers\b/, type: 'http_header' as const },
-  { pattern: /\bctx\.query\b/, type: 'http_param' as const },
-  { pattern: /\bctx\.params\b/, type: 'http_param' as const },
-  { pattern: /\bctx\.request\b/, type: 'http_body' as const },
+  ...[...JS_REQUEST_MEMBERS].flatMap(([object, members]) =>
+    [...members].map(([member, type]) => ({ pattern: new RegExp(`\\b${object}\\.${member}\\b`), type }))),
   { pattern: /\bprocess\.env\b/, type: 'env_input' as const },
   { pattern: /\bprocess\.argv\b/, type: 'io_input' as const },
   { pattern: /\blocation\.search\b/, type: 'http_param' as const },
@@ -151,7 +168,6 @@ export const JS_TAINTED_PATTERNS = [
   //   Angular:            route.snapshot.params
   //                       route.snapshot.queryParams
   //                       route.paramMap.get(...)
-  { pattern: /\breq(?:uest)?\.nextUrl\b/, type: 'http_body' as const },
   { pattern: /\.searchParams\s*\.\s*get\b/, type: 'http_param' as const },
   { pattern: /\bevent\.params\b/, type: 'http_path' as const },
   { pattern: /\bevent\.url\b/, type: 'http_body' as const },
@@ -3083,6 +3099,7 @@ function findJavaScriptAssignmentSources(
   // not the annotation, so the source's own definition is found on the line.
   const assignmentRe = /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+)?(\w+)\s*=)\s*/g;
   const rhsOwnStmt = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^;}"'`])*/;
+  const jsLineAt = (n: number): string | undefined => lines[n - 1];
   for (let lineNum = 0; lineNum < lines.length; lineNum++) {
     const line = lines[lineNum];
     const lineNumber = lineNum + 1;
@@ -3104,6 +3121,13 @@ function findJavaScriptAssignmentSources(
       // value goes in but never comes out.
       const wholeCall = /^\s*([A-Za-z_$][\w$]*)\s*\(.*\)\s*;?\s*$/.exec(rhs);
       if (wholeCall && jsHelperReturnsNoParam(sourceCode, wholeCall[1]!)) continue;
+      // #1784: `v = +req.query.limit`, `v = req.query.n | 0`: only a number or
+      // a boolean made of the request value. The whole value is judged, over
+      // all its lines (`v = req.query.a == null` with `? '' : req.query.b`
+      // below); when its end is not certain it is not converted.
+      const nameColumn = (assignmentMatch.index ?? 0) + (/^(?:(?:var|let|const)\s+)?/.exec(assignmentMatch[0])?.[0].length ?? 0);
+      const wholeValue = jsAssignedValueText({ variable: varName, line: lineNumber, column: nameColumn }, jsLineAt);
+      if (wholeValue !== undefined && jsValueIsConverted(wholeValue)) continue;
 
       for (const { pattern, type } of patterns) {
         if (pattern.test(rhs)) {
@@ -3208,7 +3232,7 @@ function findJsDestructuredDeclarationSources(
     if (!request && !hit) continue;
     for (const b of d.bindings) {
       const read = request ? requestBagRead(d.object, b.key) : d.object;
-      const type = request ? patterns.find(p => read !== '' && p.pattern.test(read))?.type : hit?.type;
+      const type = request ? jsRequestMemberType(d.object, b.key) : hit?.type;
       if (!type) continue;
       const line = b.line;
       if (sources.some(s => s.line === line && s.variable === b.name)) continue;
@@ -3236,9 +3260,9 @@ function findJsDestructuredDeclarationSources(
 
 /**
  * #1782: the request object of a handler, destructured whole
- * (`const { body, query: q } = req`). Each top-level key is read as
- * `<object>.<key>` (`requestBagRead`) and matched to the request patterns, so
- * only the bags they cover (`body`, `query`, …) bind a source.
+ * (`const { body, query: q } = req`). Each top-level key is looked up in
+ * `JS_REQUEST_MEMBERS` (#1786), so only the members that hold client data
+ * (`body`, `query`, `hostname`, …) bind a source.
  */
 const JS_REQUEST_OBJECT = /^(?:req|request|ctx)$/;
 
@@ -5286,8 +5310,7 @@ export function buildJavaScriptTaintedVars(
         JS_TAINTED_PATTERNS.some((p) => p.pattern.test(d.rhs)) || [...tainted.keys()].some((v) => mentionsName(d.rhs, v)));
       for (const b of d.bindings) {
         if (tainted.has(b.name)) continue;
-        const read = requestBagRead(d.object, b.key);
-        if (!whole && !(request && read !== '' && JS_TAINTED_PATTERNS.some((p) => p.pattern.test(read)))) continue;
+        if (!whole && !(request && jsRequestMemberType(d.object, b.key))) continue;
         tainted.set(b.name, b.line);
         viaContainer.add(b.name);
       }
