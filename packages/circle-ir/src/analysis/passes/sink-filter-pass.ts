@@ -304,7 +304,8 @@ const JAVA_STDOUT_PRINT_RE =
 const JAVA_NON_HTML_PRINT_RECEIVERS: ReadonlySet<string> = new Set([
   'PrintStream', 'Logger', 'Log',
 ]);
-const JAVA_RESPONSE_OUTPUT_STREAM_RE = /\bgetOutputStream\s*\(/;
+// `getCompressedOutputStream(req)` is Stapler's gzip form of the same stream.
+const JAVA_RESPONSE_OUTPUT_STREAM_RE = /\bget(?:Compressed)?OutputStream\s*\(/;
 
 // Stage 15e, third shape — the print chained off a no-argument `getLogger()`:
 // `listener.getLogger().println(x)`. Jenkins' `TaskListener.getLogger()`
@@ -4550,8 +4551,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     //      resolve to their class and never reach this branch;
     //   3. only when the sink's own line actually prints via System.out/err.
     //
-    // Known limitation of (3): a single line carrying BOTH a System.out print
-    // and an unresolved real writer print would lose the latter. The sink
+    // Known limitation of (3): a single line carrying BOTH a System.out (or
+    // `getLogger()`) print and an unresolved real writer print would lose the latter. The sink
     // carries no column, and every other stage here judges on line text, so
     // this follows the existing convention rather than inventing a new one.
     //

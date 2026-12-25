@@ -150,9 +150,10 @@ describe('Java PrintStream and logger receivers are not xss sinks', () => {
     expect(r.taint.flows.some(f => f.sink_type === 'xss' && f.sink_line === 6)).toBe(true);
   });
 
-  it("keeps a print chained off getLogger() in a file that opens the response's output stream", async () => {
+  it.each(['resp.getOutputStream()', 'resp.getCompressedOutputStream(req)'])(
+    'keeps a print chained off getLogger() in a file that calls %s', async (stream) => {
     const code = servlet(
-      ['    listener = new StreamTaskListener(resp.getOutputStream());', '    listener.getLogger().println(p);'],
+      [`    listener = new StreamTaskListener(${stream});`, '    listener.getLogger().println(p);'],
       ['  private hudson.model.TaskListener listener;'],
     );
     const r = await analyze(code, 'T.java', 'java');
