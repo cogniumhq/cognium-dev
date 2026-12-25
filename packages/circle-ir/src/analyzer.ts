@@ -203,6 +203,9 @@ import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
 import { WeakCryptoPass } from './analysis/passes/weak-crypto-pass.js';
 import { WeakRandomPass } from './analysis/passes/weak-random-pass.js';
+import { PredictableSecretPass } from './analysis/passes/predictable-secret-pass.js';
+import { HardcodedCredentialValuePass } from './analysis/passes/hardcoded-credential-value-pass.js';
+import { DomUnescapedHtmlPass, dropFindingsWithFlow } from './analysis/passes/dom-unescaped-html-pass.js';
 import { WeakPasswordHashPass } from './analysis/passes/weak-password-hash-pass.js';
 import { WeakPasswordEncodingPass } from './analysis/passes/weak-password-encoding-pass.js';
 import { InfoDisclosureStacktracePass } from './analysis/passes/info-disclosure-stacktrace-pass.js';
@@ -1753,6 +1756,8 @@ async function analyzeFile(
   if (!disabledPasses.has('insecure-cookie'))       pipeline.add(new InsecureCookiePass());
   if (!disabledPasses.has('weak-hash'))             pipeline.add(new WeakHashPass());
   if (!disabledPasses.has('weak-crypto'))           pipeline.add(new WeakCryptoPass());
+  // Before `weak-random`, which skips the lines reported here.
+  if (!disabledPasses.has('predictable-secret'))    pipeline.add(new PredictableSecretPass());
   if (!disabledPasses.has('weak-random'))           pipeline.add(new WeakRandomPass());
   if (!disabledPasses.has('weak-password-hash'))    pipeline.add(new WeakPasswordHashPass());
   if (!disabledPasses.has('weak-password-encoding')) pipeline.add(new WeakPasswordEncodingPass());
@@ -1767,6 +1772,9 @@ async function analyzeFile(
   if (!disabledPasses.has('sensitive-data-in-log')) pipeline.add(new SensitiveDataInLogPass());
   if (!disabledPasses.has('redos-regex-literal'))   pipeline.add(new RedosRegexLiteralPass());
   if (!disabledPasses.has('hardcoded-secret-argument')) pipeline.add(new HardcodedSecretArgumentPass());
+  // After the other CWE-798 layers: it skips a line they already reported.
+  if (!disabledPasses.has('hardcoded-credential-value')) pipeline.add(new HardcodedCredentialValuePass());
+  if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
@@ -1996,7 +2004,7 @@ async function analyzeFile(
     && springVersionVerdict(pipelineResources) === 'fixed'
     ? coalescedFindings.filter(f => f.rule_id !== 'spring4shell')
     : coalescedFindings;
-  const dedupedFindings = dedupeFindingsByRuleFileLine(versionGatedFindings);
+  const dedupedFindings = dropFindingsWithFlow(dedupeFindingsByRuleFileLine(versionGatedFindings), taint.flows ?? []);
 
   // #142 defensive per-file finding cap. If a file produces more than
   // `cap` findings, drop the individual results and emit a single

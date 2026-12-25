@@ -56,7 +56,7 @@ const MAX_SESSION_SECONDS = 8 * 3600;
 // only targets the `hardcoded-credential` rule.
 // ---------------------------------------------------------------------------
 
-function applyDemoDowngrade(
+export function applyDemoDowngrade(
   demoPath: boolean,
   severity: Severity,
   level: SarifLevel,

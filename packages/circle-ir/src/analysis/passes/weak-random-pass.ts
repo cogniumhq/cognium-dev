@@ -34,6 +34,7 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
+import { maskComments } from './_source-text.js';
 
 // Java
 const JAVA_RANDOM_METHODS = new Set([
@@ -73,12 +74,18 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     const { graph, language } = ctx;
     const file = graph.ir.meta.file;
     const findings: WeakRandomResult['findings'] = [];
+    // `predictable-secret` runs first and reports the uses that make a secret.
+    const reported = new Set<number>();
+    for (const f of ctx.getFindings?.() ?? []) {
+      if (f.file === file && f.rule_id === 'predictable-secret') reported.add(f.line);
+    }
 
     for (const call of graph.ir.calls) {
       const api = this.detect(call, language, ctx);
       if (!api) continue;
 
       const line = call.location.line;
+      if (reported.has(line)) continue;
       findings.push({ line, language, api });
 
       ctx.addFinding({
@@ -104,7 +111,7 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     return { findings };
   }
 
-  private fixFor(language: string): string {
+  fixFor(language: string): string {
     switch (language) {
       case 'java':
         return 'Use `java.security.SecureRandom`. Example: ' +
@@ -125,7 +132,7 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     }
   }
 
-  private detect(call: CallInfo, language: string, ctx: PassContext): string | null {
+  detect(call: CallInfo, language: string, ctx: PassContext): string | null {
     const method = call.method_name;
     const receiver = call.receiver ?? '';
 
@@ -150,6 +157,8 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
           // are unaffected.
           return null;
         }
+        // `Random rng = new SecureRandom()`: the declared type is the weak one, the object is not.
+        if (rt === 'Random' && receiverIsSecureRandom(receiver, call.location.line, ctx.code)) return null;
         if (rt === 'Random' || rt === 'SplittableRandom' || rt === 'ThreadLocalRandom') {
           return `${rt}.${method}`;
         }
@@ -268,4 +277,41 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     // Only flag when math/rand owns the bare `rand` symbol.
     return mathRandUnaliased && !cryptoRandUnaliased;
   }
+}
+
+const shared = new WeakRandomPass();
+
+let lastMasked: { code: string; lines: readonly string[] } | null = null;
+
+/** The lines of a file without its comments, kept for the next call in the same file. */
+function maskedLines(code: string): readonly string[] {
+  if (lastMasked?.code !== code) lastMasked = { code, lines: maskComments(code).split('\n') };
+  return lastMasked.lines;
+}
+
+/** Whether the last value given to `receiver` before `line` (or else the first one after it) is a `SecureRandom`. */
+function receiverIsSecureRandom(receiver: string, line: number, code: string): boolean {
+  const name = receiver.replace(/^this\./, '');
+  if (!/^\w+$/.test(name) || !code.includes('SecureRandom')) return false;
+  const assigned = new RegExp(`\\b${name}\\s{0,20}=\\s{0,20}(?!=)`);
+  let secure: boolean | null = null;
+  const lines = maskedLines(code);
+  for (let i = 0; i < lines.length; i++) {
+    if (i >= line && secure !== null) break;
+    const m = assigned.exec(lines[i]);
+    if (!m) continue;
+    const value = lines[i].slice(m.index + m[0].length) || (lines[i + 1] ?? '').trim();
+    secure = /^(?:new\s+)?(?:java\.security\.)?SecureRandom\b/.test(value);
+  }
+  return secure === true;
+}
+
+/** The non-cryptographic generator a call uses (`Math.random`, `new Random`, …), or null. */
+export function detectWeakRandom(call: CallInfo, language: string, ctx: PassContext): string | null {
+  return shared.detect(call, language, ctx);
+}
+
+/** The fix text for a language. */
+export function weakRandomFix(language: string): string {
+  return shared.fixFor(language);
 }

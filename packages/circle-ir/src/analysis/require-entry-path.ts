@@ -307,6 +307,12 @@ export function applyRequireEntryPath(
           keptFlows.push(flow);
           continue;
         }
+        // A write into the page runs in the browser, where opening the page
+        // is the entry: no route or `main` of the scan leads to it.
+        if (flow.sink_type === 'xss' && isBrowserSink(fa.analysis, flow.sink_line)) {
+          keptFlows.push(flow);
+          continue;
+        }
         // A JS/TS flow mirrored from a cross-file path is decided at the
         // path's source (see `crossFileTaintPaths`).
         const origin = crossFileOrigin(fa, flow, pathsBySink.get(`${fa.file}:${flow.sink_line}`), byFile);
@@ -334,6 +340,18 @@ export function applyRequireEntryPath(
     }
   }
   return dropped;
+}
+
+/** Sink methods and properties that exist only in a browser page. */
+const BROWSER_SINKS: ReadonlySet<string> = new Set([
+  'innerHTML', 'outerHTML', 'insertAdjacentHTML', 'bypassSecurityTrustHtml', 'bypassSecurityTrustScript',
+]);
+
+/** Whether the `xss` sink on `line` of a JS/TS file is one of a browser page. */
+function isBrowserSink(ir: CircleIR, line: number): boolean {
+  const language = (ir.meta.language ?? '').toLowerCase();
+  if (language !== 'javascript' && language !== 'typescript') return false;
+  return (ir.taint?.sinks ?? []).some((s) => s.line === line && s.type === 'xss' && s.method !== undefined && BROWSER_SINKS.has(s.method));
 }
 
 /**

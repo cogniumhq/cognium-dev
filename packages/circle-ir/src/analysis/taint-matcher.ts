@@ -9,7 +9,7 @@ import { runsArgvAsCommand } from './arg-executing-programs.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
 import { SHELL_OPTION_ON } from './js-spawn-argv.js';
 import { jsHelperReturnsNoParam, jsHelperReturnsNumber } from './js-helper-return.js';
-import type { ArgumentInfo, CallInfo, TypeInfo, ImportInfo, TaintSource, TaintSink, TaintSanitizer, Taint, SourceType, SinkType, SupportedLanguage } from '../types/index.js';
+import type { ArgumentInfo, CallInfo, MethodInfo, TypeInfo, ImportInfo, TaintSource, TaintSink, TaintSanitizer, Taint, SourceType, SinkType, SupportedLanguage } from '../types/index.js';
 import { javaWikiTagInheritedContextReceiver } from './passes/language-sources-pass.js';
 import { isJavaNonTextParamType } from './java-param-types.js';
 import { DOM_ASSIGNMENT_SINK_METHODS, isProvablyLiteralExpression } from './literal-expression.js';
@@ -1905,6 +1905,69 @@ function isCSharpClasslessSqlExecuteOnDelegateArg(
 }
 
 /**
+ * A receiverless (or `this.`) classless `Execute*` call that names a method
+ * declared on an enclosing type in the same file binds to that method, not to
+ * the ADO.NET / Dapper sink: C# resolves an unqualified call to the type's own
+ * members first, and a Dapper extension method always needs a receiver
+ * (csredis `ExecuteScalar(key, handler)`, FluentFTP `Execute("MKD " + path)`,
+ * #1715 S2).
+ *
+ * Skipped only when every own overload the arguments fit is not itself a SQL
+ * wrapper: an own `Execute(string sql)` that runs `sql` through Dapper, a
+ * `CommandText` write or a command constructor is still the injection point
+ * at the call site.
+ */
+function isCSharpClasslessSqlExecuteOnOwnMethod(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+  types: TypeInfo[] | undefined,
+  ownMethodRunsSql: (method: MethodInfo) => boolean,
+): boolean {
+  if (language !== 'csharp' || !types || types.length === 0) return false;
+  if (pattern.type !== 'sql_injection' || pattern.class) return false;
+  if (!CSHARP_CLASSLESS_SQL_EXECUTE_METHODS.has(call.method_name)) return false;
+  const receiver = call.receiver?.trim();
+  if (receiver && receiver !== 'this') return false;
+  // The extractor prepends the receiver to ADO.NET-named `Execute*` calls
+  // (#271) at position 0 without shifting the written ones; for
+  // `this.ExecuteScalar(…)` it is not a written argument.
+  const args = receiver === 'this' && call.arguments.length > 1 && call.arguments[0]?.expression === 'this' &&
+    call.arguments[1]?.position === 0
+    ? call.arguments.slice(1)
+    : call.arguments;
+  const line = call.location.line;
+  const overloads = types
+    .filter((t) => t.start_line <= line && line <= t.end_line)
+    .flatMap((t) => t.methods.filter((m) => m.name === call.method_name))
+    .filter((m) => csharpOverloadAccepts(m, args));
+  return overloads.length > 0 && overloads.every((m) => !ownMethodRunsSql(m));
+}
+
+const CSHARP_DELEGATE_PARAM_TYPE = /^(?:System\.)?(?:Func|Action|Predicate|Expression)\b|(?:Delegate|Handler|Callback)\b/;
+const CSHARP_DELEGATE_ARG_HEAD = /^(?:async\s+)?(?:static\s+)?(?:(?:\([^()]*\)|[A-Za-z_]\w*)\s*=>|delegate\b)/;
+
+/**
+ * Could `method` be the overload `args` bind to? Argument count, and a lambda /
+ * delegate argument only where the parameter is a delegate type (and a
+ * non-lambda argument only where it is not, when the type is known).
+ */
+function csharpOverloadAccepts(method: MethodInfo, args: ArgumentInfo[]): boolean {
+  const params = method.parameters;
+  const last = params[params.length - 1];
+  const variadic = last?.type ? /\[\]$/.test(last.type.trim()) : false;
+  if (args.length > params.length && !variadic) return false;
+  for (const arg of args) {
+    const param = params[arg.position];
+    if (!param?.type) continue;
+    const argIsDelegate = CSHARP_DELEGATE_ARG_HEAD.test((arg.expression ?? '').trim());
+    const paramIsDelegate = CSHARP_DELEGATE_PARAM_TYPE.test(param.type.trim());
+    if (argIsDelegate !== paramIsDelegate) return false;
+  }
+  return true;
+}
+
+/**
  * True when a C# `ExecuteAsync` call is a GraphQL document execution, not
  * Dapper / ADO.NET SQL (#1662).
  *
@@ -2429,6 +2492,44 @@ function isNavigationReceiverName(receiver: string | null | undefined): boolean 
   const last = r.slice(r.lastIndexOf('.') + 1).replace(/\(\)$/, '');
   return /router|history|navigat|^nav$/i.test(last);
 }
+
+/** Words in a receiver that name a SQL handle: `this.userDb`, `ctx.sqlite`, `req.app.pool`. */
+const SQL_HANDLE_WORDS = new Set([
+  'db', 'dbs', 'database', 'databases', 'dbh', 'sql', 'sqlite', 'sqlite3', 'libsql', 'duckdb', 'd1', 'mysql', 'pg',
+  'postgres', 'postgresql', 'mariadb', 'conn', 'connection', 'connections', 'pool', 'tx', 'trx', 'txn', 'transaction',
+]);
+/** Words in an argument's names that say it holds a query: `sql`, `userQuery`, `insertStmt`. */
+const SQL_TEXT_WORDS = new Set(['sql', 'query', 'stmt', 'statement', 'ddl', 'dml']);
+const SQL_TEXT_RE =
+  /(?:^|['"`(\s])(?:select\s|insert\s+(?:or\s+\w+\s+)?into\s|update\s+\S+\s+set\s|delete\s+from\s|replace\s+into\s|with\s+\w+\s+as\s*\(|create\s+(?:temp\s+|unique\s+|virtual\s+)?(?:table|index|view|trigger)\s|drop\s+(?:table|index|view)\s|alter\s+table\s|pragma\s|attach\s+)/i;
+
+/** The words of every identifier in `text`, string and template text left out: `this.userDb` → this, user, db. */
+function identifierWords(text: string): string[] {
+  return text
+    .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, ' ')
+    .replace(/`(?:\\.|[^`\\])*`/g, (t) => [...t.matchAll(/\$\{([^}]*)\}/g)].map((x) => x[1]).join(' '))
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/**
+ * `get`, `all`, `run`, `each` and `exec` are sqlite3 methods and also ordinary
+ * names (`this.http.get(url)`, `cookies.get(name)`, `zone.run(fn)`,
+ * `app.route('/x').get(handler)`). When only the method name points at SQL, ask
+ * for one more sign: the receiver names a SQL handle, or argument 0 is SQL text
+ * or is named like a query.
+ */
+function genericCallLooksLikeSql(call: CallInfo): boolean {
+  if (identifierWords(call.receiver ?? '').some((w) => SQL_HANDLE_WORDS.has(w))) return true;
+  const arg = call.arguments.find((a) => a.position === 0)?.expression ?? '';
+  // `req.query.id` is a URL parameter, not a query.
+  const names = arg.replace(/\bquery\s*(?:\?\.|\.|\[)/g, ' ');
+  return SQL_TEXT_RE.test(arg) || identifierWords(names).some((w) => SQL_TEXT_WORDS.has(w));
+}
+const GENERIC_SQLITE_METHODS = new Set(['get', 'all', 'run', 'each', 'exec']);
 
 /**
  * cognium-dev#985 — JS/TS `Connection.get` carries `allow_unresolved_receiver`,
@@ -3110,6 +3211,27 @@ function findSinks(
   // Use a map to deduplicate by location+line+cwe
   const sinkMap = new Map<string, TaintSink>();
 
+  // #1715 S2: does an own C# method's body run SQL (a SQL sink call, a
+  // `CommandText` write, or a command constructor)? Cached per method.
+  const sqlPatterns = patternsForLanguage.filter((p) => p.type === 'sql_injection');
+  const ownSqlCache = new Map<number, boolean>();
+  const ownMethodRunsSql = (method: MethodInfo): boolean => {
+    const cached = ownSqlCache.get(method.start_line);
+    if (cached !== undefined) return cached;
+    const inBody = (l: number) => method.start_line <= l && l <= method.end_line;
+    let runs = calls.some(
+      (c) =>
+        inBody(c.location.line) &&
+        sqlPatterns.some((p) => matchesSinkPattern(c, p, typeHierarchy, language)),
+    );
+    if (!runs && sourceLines) {
+      const body = sourceLines.slice(method.start_line - 1, method.end_line).join('\n');
+      runs = /\.\s*CommandText\s*(?:\+=|=(?!=))|\bnew\s+[\w.]*Command\s*\(/.test(body);
+    }
+    ownSqlCache.set(method.start_line, runs);
+    return runs;
+  };
+
   for (const call of calls) {
     for (const pattern of patternsForLanguage) {
       const patternMatches =
@@ -3251,6 +3373,10 @@ function findSinks(
         }
 
         if (isCSharpClasslessSqlExecuteOnDelegateArg(call, pattern, language)) {
+          continue;
+        }
+
+        if (isCSharpClasslessSqlExecuteOnOwnMethod(call, pattern, language, types, ownMethodRunsSql)) {
           continue;
         }
 
@@ -4157,7 +4283,8 @@ function matchesSinkPattern(
         pattern.allow_unresolved_receiver &&
         !call.receiver_type &&
         !call.receiver_type_fqn &&
-        call.receiver.includes('.')
+        call.receiver.includes('.') &&
+        (!GENERIC_SQLITE_METHODS.has(pattern.method) || genericCallLooksLikeSql(call))
       ) {
         return true;
       }
