@@ -550,7 +550,7 @@ function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
           position: 0,
           expression: rhsText,
           variable: right.type === 'identifier' ? rhsText : null,
-          literal: CSHARP_LITERAL_NODE_TYPES.has(right.type) ? rhsText : null,
+          literal: csharpLiteralText(right),
           value: null,
         }],
         location: { line: asn.startPosition.row + 1, column: asn.startPosition.column },
@@ -609,7 +609,7 @@ function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
         position: 0,
         expression: rhsText,
         variable: right.type === 'identifier' ? rhsText : null,
-        literal: CSHARP_LITERAL_NODE_TYPES.has(right.type) ? rhsText : null,
+        literal: csharpLiteralText(right),
         value: null,
       }],
       location: { line: asn.startPosition.row + 1, column: asn.startPosition.column },
@@ -645,7 +645,7 @@ function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
         position: 0,
         expression: valueText,
         variable: valueNode.type === 'identifier' ? valueText : null,
-        literal: CSHARP_LITERAL_NODE_TYPES.has(valueNode.type) ? valueText : null,
+        literal: csharpLiteralText(valueNode),
         value: null,
       }],
       location: { line: cast.startPosition.row + 1, column: cast.startPosition.column },
@@ -681,7 +681,7 @@ function extractCSharpArguments(argsNode: Node): ArgumentInfo[] {
       position: position++,
       expression: text,
       variable: expr?.type === 'identifier' ? text : null,
-      literal: expr && CSHARP_LITERAL_NODE_TYPES.has(expr.type) ? text : null,
+      literal: csharpLiteralText(expr),
       value: null,
     });
   }
@@ -702,7 +702,8 @@ function extractCSharpArguments(argsNode: Node): ArgumentInfo[] {
  * always wrong; widening this removes false positives only.
  *
  * `interpolated_string_expression` is deliberately ABSENT: `$"SELECT {input}"`
- * interpolates and is the genuine C# injection shape.
+ * interpolates and is the genuine C# injection shape. `csharpLiteralText`
+ * accepts one only when every hole is a compile-time constant (#1718).
  */
 const CSHARP_LITERAL_NODE_TYPES: ReadonlySet<string> = new Set([
   'string_literal',
@@ -714,6 +715,265 @@ const CSHARP_LITERAL_NODE_TYPES: ReadonlySet<string> = new Set([
   'boolean_literal',
   'null_literal',
 ]);
+
+/**
+ * The argument's text when it is a compile-time constant: a literal node, or an
+ * interpolated string whose every hole is one (cognium-dev#1718). Otherwise null.
+ */
+function csharpLiteralText(node: Node | null): string | null {
+  if (!node) return null;
+  if (CSHARP_LITERAL_NODE_TYPES.has(node.type)) return getNodeText(node);
+  if (node.type === 'interpolated_string_expression' && csharpInterpolationHolesAllConst(node)) {
+    return getNodeText(node);
+  }
+  return null;
+}
+
+/**
+ * `$"… FROM {Table} WHERE path = @path"` with `Table` a `const string` is as
+ * constant as the plain literal: C# folds it at compile time. A hole is
+ * constant when it is a literal, a nested all-constant interpolation, or a name
+ * that resolves to a `const` local of the enclosing member or a `const` field
+ * of an enclosing type, and is not shadowed by a parameter or a non-const local.
+ */
+function csharpInterpolationHolesAllConst(str: Node): boolean {
+  for (const hole of str.namedChildren) {
+    if (!hole || hole.type !== 'interpolation') continue;
+    const expr = hole.namedChildren.find(
+      (c) =>
+        c !== null &&
+        c.type !== 'interpolation_brace' &&
+        c.type !== 'interpolation_alignment_clause' &&
+        c.type !== 'interpolation_format_clause',
+    );
+    if (!expr) return false;
+    if (CSHARP_LITERAL_NODE_TYPES.has(expr.type)) continue;
+    if (expr.type === 'interpolated_string_expression' && csharpInterpolationHolesAllConst(expr)) continue;
+    if (expr.type === 'identifier' && isCSharpConstName(str, getNodeText(expr))) continue;
+    if (isCSharpPlaceholderListJoin(expr, str)) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * `string.Join(", ", names)` where `names` is `xs.Select((_, i) => $"@p{i}")`
+ * (inline, or a local assigned once): the joined text is `@p0, @p1, …`, a list
+ * of generated parameter placeholders built from the index alone, so no element
+ * of `xs` reaches the SQL (cognium-dev#1718).
+ */
+function isCSharpPlaceholderListJoin(expr: Node, at: Node): boolean {
+  if (expr.type !== 'invocation_expression') return false;
+  const fn = expr.childForFieldName('function');
+  if (fn?.type !== 'member_access_expression') return false;
+  const owner = fn.childForFieldName('expression');
+  if (!owner || !/^(?:System\.)?[Ss]tring$/.test(getNodeText(owner))) return false;
+  if (getNodeText(fn.childForFieldName('name') ?? fn) !== 'Join') return false;
+  const args = csharpArgumentExpressions(expr);
+  if (args.length !== 2 || !CSHARP_LITERAL_NODE_TYPES.has(args[0].type)) return false;
+  let list: Node | null = args[1];
+  if (list.type === 'identifier') list = csharpSingleAssignmentInitializer(at, getNodeText(list));
+  // `.ToArray()` / `.ToList()` keep the elements as they are.
+  while (list?.type === 'invocation_expression') {
+    const f = list.childForFieldName('function');
+    const name = f?.type === 'member_access_expression' ? getNodeText(f.childForFieldName('name') ?? f) : '';
+    if ((name !== 'ToArray' && name !== 'ToList') || csharpArgumentExpressions(list).length !== 0) break;
+    list = f?.childForFieldName('expression') ?? null;
+  }
+  return list !== null && isCSharpIndexOnlySelect(list);
+}
+
+/** `xs.Select((_, i) => $"@p{i}")`: a two-parameter lambda whose body uses only the index. */
+function isCSharpIndexOnlySelect(node: Node): boolean {
+  if (node.type !== 'invocation_expression') return false;
+  const fn = node.childForFieldName('function');
+  if (fn?.type !== 'member_access_expression' || getNodeText(fn.childForFieldName('name') ?? fn) !== 'Select') {
+    return false;
+  }
+  const args = csharpArgumentExpressions(node);
+  if (args.length !== 1 || args[0].type !== 'lambda_expression') return false;
+  const lambda = args[0];
+  const params = lambda.childForFieldName('parameters');
+  const paramNodes = params?.type === 'parameter_list'
+    ? params.namedChildren.filter((p): p is Node => p !== null && p.type === 'parameter')
+    : [];
+  if (paramNodes.length !== 2) return false;
+  const index = getNodeText(paramNodes[1].childForFieldName('name') ?? paramNodes[1]);
+  const body = lambda.childForFieldName('body');
+  if (body?.type !== 'interpolated_string_expression') return false;
+  for (const hole of body.namedChildren) {
+    if (!hole || hole.type !== 'interpolation') continue;
+    const e = hole.namedChildren.find(
+      (c) => c !== null && c.type !== 'interpolation_brace' && c.type !== 'interpolation_format_clause',
+    );
+    if (!e) return false;
+    if (CSHARP_LITERAL_NODE_TYPES.has(e.type)) continue;
+    if (e.type === 'identifier' && getNodeText(e) === index) continue;
+    if (e.type === 'binary_expression' && /^[\w\s+*-]+$/.test(getNodeText(e)) &&
+      e.descendantsOfType('identifier').every((id) => id !== null && getNodeText(id) === index)) continue;
+    return false;
+  }
+  return true;
+}
+
+/** The payload expression of each argument of a C# invocation. */
+function csharpArgumentExpressions(inv: Node): Node[] {
+  const list = inv.childForFieldName('arguments');
+  const out: Node[] = [];
+  for (const arg of list?.namedChildren ?? []) {
+    if (!arg || arg.type !== 'argument') continue;
+    const e = arg.namedChildren[arg.namedChildCount - 1];
+    if (e) out.push(e);
+  }
+  return out;
+}
+
+/**
+ * The initializer of the one local `name` of the member enclosing `at`, when it
+ * is declared once, never written again (assignment, tuple deconstruction,
+ * compound assignment, `++` / `--`, `ref` / `out` argument), and nothing else in
+ * the member declares the name. Else null.
+ */
+function csharpSingleAssignmentInitializer(at: Node, name: string): Node | null {
+  const member = csharpEnclosingMember(at);
+  if (!member) return null;
+  const decls = csharpNameDeclarations(member, name);
+  if (decls.length !== 1 || decls[0].kind !== 'local') return null;
+  if (csharpNameWritten(member, name)) return null;
+  const decl = decls[0].declarator;
+  if (!decl) return null;
+  const nameNode = decl.childForFieldName('name');
+  const init = decl.namedChildren[decl.namedChildCount - 1];
+  return init && nameNode && init.id !== nameNode.id ? init : null;
+}
+
+const CSHARP_TYPE_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'class_declaration',
+  'struct_declaration',
+  'record_declaration',
+  'record_struct_declaration',
+  'interface_declaration',
+]);
+
+/**
+ * Parents under which an identifier is a declaration that is never a `const`:
+ * parameters, `out var`, patterns, deconstruction, `catch`, `foreach` and query
+ * range variables. Over-inclusive on purpose: a use misread as a declaration
+ * only makes the caller treat the name as not constant.
+ */
+const CSHARP_NON_CONST_DECLARING_PARENTS: ReadonlySet<string> = new Set([
+  'parameter',
+  'implicit_parameter',
+  'declaration_expression',
+  'declaration_pattern',
+  'var_pattern',
+  'recursive_pattern',
+  'tuple_pattern',
+  'parenthesized_variable_designation',
+  'catch_declaration',
+  'foreach_statement',
+  'from_clause',
+  'let_clause',
+  'join_clause',
+  'join_into_clause',
+  'query_continuation',
+]);
+
+/** The member (method, property, field, …) of a type that holds `at`, or null at top level. */
+function csharpEnclosingMember(at: Node): Node | null {
+  let n: Node | null = at;
+  while (n?.parent) {
+    const p: Node = n.parent;
+    if (p.type === 'declaration_list' && p.parent && CSHARP_TYPE_SCOPE_TYPES.has(p.parent.type)) return n;
+    n = p;
+  }
+  return null;
+}
+
+interface CSharpNameDeclaration {
+  kind: 'const' | 'local' | 'other';
+  declarator?: Node;
+}
+
+/** Every declaration of `name` anywhere inside `root` (nested lambdas and local functions included). */
+function csharpNameDeclarations(root: Node, name: string): CSharpNameDeclaration[] {
+  const out: CSharpNameDeclaration[] = [];
+  for (const id of root.descendantsOfType(['identifier', 'implicit_parameter'])) {
+    if (!id || getNodeText(id) !== name) continue;
+    if (id.type === 'implicit_parameter') { out.push({ kind: 'other' }); continue; }
+    const parent = id.parent;
+    if (!parent) continue;
+    if (parent.type === 'variable_declarator' && parent.childForFieldName('name')?.id === id.id) {
+      const holder = parent.parent?.parent;
+      const isConst = holder?.type === 'local_declaration_statement' &&
+        holder.children.some((c) => c !== null && c.type === 'modifier' && getNodeText(c) === 'const');
+      out.push({ kind: isConst ? 'const' : holder?.type === 'local_declaration_statement' ? 'local' : 'other', declarator: parent });
+      continue;
+    }
+    if (CSHARP_NON_CONST_DECLARING_PARENTS.has(parent.type)) out.push({ kind: 'other' });
+  }
+  return out;
+}
+
+/** Is `name` written anywhere in `root` after its declaration? */
+function csharpNameWritten(root: Node, name: string): boolean {
+  const mentions = (n: Node | null): boolean =>
+    n !== null && (
+      (n.type === 'identifier' && getNodeText(n) === name) ||
+      n.descendantsOfType('identifier').some((d) => d !== null && getNodeText(d) === name)
+    );
+  for (const asn of root.descendantsOfType('assignment_expression')) {
+    if (asn && mentions(asn.childForFieldName('left'))) return true;
+  }
+  for (const un of root.descendantsOfType(['prefix_unary_expression', 'postfix_unary_expression'])) {
+    if (un && /\+\+|--/.test(getNodeText(un)) && mentions(un)) return true;
+  }
+  const byRef = new RegExp(`^(?:ref|out)\\s+${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+  for (const arg of root.descendantsOfType('argument')) {
+    if (arg && byRef.test(getNodeText(arg).trim())) return true;
+  }
+  return false;
+}
+
+/**
+ * Does `name`, read at `at`, resolve to a `const` local or field? Any other
+ * declaration of the name in the enclosing member (a parameter of it or of a
+ * nested lambda / local function, a `for` / `foreach` / `using` variable,
+ * `out var`, a pattern, a deconstruction, a `catch` variable) makes it not
+ * constant, as does a non-const field, property or primary-constructor
+ * parameter of the same name.
+ */
+function isCSharpConstName(at: Node, name: string): boolean {
+  const member = csharpEnclosingMember(at);
+  if (!member) return false;
+  const decls = csharpNameDeclarations(member, name);
+  if (decls.some((d) => d.kind !== 'const')) return false;
+  if (decls.length > 0) return true;
+  for (let t: Node | null = member.parent?.parent ?? null; t; t = t.parent) {
+    if (!CSHARP_TYPE_SCOPE_TYPES.has(t.type)) continue;
+    const primary = t.childForFieldName('parameters') ??
+      t.namedChildren.find((c) => c !== null && c.type === 'parameter_list') ?? null;
+    if (primary && csharpNameDeclarations(primary, name).length > 0) return false;
+    const body = t.childForFieldName('body');
+    let found = false;
+    let allConst = true;
+    for (const m of body?.namedChildren ?? []) {
+      if (!m) continue;
+      if (m.type === 'field_declaration') {
+        const declares = m.descendantsOfType('variable_declarator')
+          .some((d) => d !== null && getNodeText(d.childForFieldName('name') ?? d) === name);
+        if (!declares) continue;
+        found = true;
+        if (!m.children.some((c) => c !== null && c.type === 'modifier' && getNodeText(c) === 'const')) allConst = false;
+      } else if (getNodeText(m.childForFieldName('name') ?? m) === name && m.type !== 'method_declaration') {
+        found = true;
+        allConst = false;
+      }
+    }
+    if (found) return allConst;
+  }
+  return false;
+}
 
 function extractJavaScriptCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
   const calls: CallInfo[] = [];
