@@ -12,7 +12,7 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
-import { jsValueIsConverted } from '../../src/analysis/js-operand-text.js';
+import { jsOperandVerdict, jsValueIsConverted } from '../../src/analysis/js-operand-text.js';
 
 const handler = (body: string): string => `const express = require('express');
 const mysql = require('mysql');
@@ -23,8 +23,8 @@ ${body}
 });
 `;
 
-const reports = async (body: string, sinkType = 'sql_injection'): Promise<boolean> => {
-  const ir = await analyze(handler(body), 'r.js', 'javascript');
+const reports = async (body: string, sinkType = 'sql_injection', lang: 'javascript' | 'typescript' = 'javascript'): Promise<boolean> => {
+  const ir = await analyze(handler(body), lang === 'javascript' ? 'r.js' : 'r.ts', lang);
   return (ir.taint.flows ?? []).some((f) => f.sink_type === sinkType);
 };
 
@@ -80,6 +80,51 @@ describe('#1784: what stays reported', () => {
   }
 });
 
+describe('#1784 review: a + or - that is not provably a prefix stays concatenation', () => {
+  const XSS: Array<[string, string, ('javascript' | 'typescript')?]> = [
+    ['a postfix ++ before a binary +', "  let i = 0;\n  res.send('<li>' + i++ + name + '</li>');"],
+    ['a spaced postfix ++ before a binary +', "  let i = 0;\n  res.send('<li>' + i ++ + name + '</li>');"],
+    ['a postfix -- before a binary +', "  let i = 0;\n  res.send('<li>' + i-- + name + '</li>');"],
+    ['a non-null ! before a binary +', "  const cfg = { title: 'a' };\n  res.send(cfg.title! + name);", 'typescript'],
+    ['a non-null ! before a spaced binary +', "  const cfg = { title: 'a' };\n  res.send('<p>' + cfg.title! +name);", 'typescript'],
+    ['a block comment before a binary +', "  res.send('<p>' /* sep */ + name);"],
+    ['a union cast', "  res.send('<p>' + <string | number>name);", 'typescript'],
+    ['a generic cast', "  res.send('<p>' + <Array<string>>name);", 'typescript'],
+    ['an object type cast', "  res.send('<p>' + <{ html: string }>name);", 'typescript'],
+    ['an as-cast before a binary +', "  const n = 1;\n  res.send('<p>' + (n as number) + name);", 'typescript'],
+    ['as without parentheses before a binary +', "  const n = 1;\n  res.send('<p>' + n as unknown as string + name);", 'typescript'],
+    ['an object literal before a binary +', "  res.send({ toString() { return '<p>'; } } + name);"],
+    ['a regex literal before a binary +', '  res.send(/x/ + name);'],
+    ['a division before a + prefix', "  const i = 4;\n  res.send(i /2/ +name);"],
+    ['a template before a binary +', '  res.send(`<p>` + name);'],
+    ['this before a binary +', '  res.send(this + name);'],
+    ['a call before a binary +', "  res.send(String('<p>') + name);"],
+    ['a parenthesized operand before a binary +', "  res.send(('<p>') + name);"],
+    ['an index before a binary +', "  const parts = ['<p>'];\n  res.send(parts[0] + name);"],
+  ];
+  for (const [label, body, lang] of XSS) {
+    it(`reports ${label}`, async () => {
+      expect(await reports(`${NAME}\n${body}`, 'xss', lang)).toBe(true);
+    });
+  }
+
+  // A `+` that starts a line after an operand or a comment, and `super`, are
+  // not reported on main either (the value is not followed across those
+  // lines, or the flow is interprocedural), so the rule is checked directly.
+  it('does not take a + that starts a line, or follows super, for a prefix', () => {
+    const scope = { binds: () => true, definesFunction: () => false, isCounted: () => false, isRequestRead: () => false, mayHoldObject: () => false };
+    for (const t of ["'<p>' + other\n  + name", "'<p>' // sep\n  + name", "'<p>' /* sep */\n  + name", 'super.x + name', 'super.x\n  + name']) {
+      expect(jsOperandVerdict(t, 'name', scope).kind, t).toBe('raw');
+      expect(jsValueIsConverted(t), t).toBe(false);
+    }
+    expect(jsOperandVerdict("'<p>' + other +\n  +name", 'name', scope).kind).toBe('none');
+  });
+
+  it('a ternary else branch is a prefix position', async () => {
+    expect(await reports(`${NAME}\n  const ok = true;\n  const v = ok ? 1 : +name;\n${SQL}`)).toBe(false);
+  });
+});
+
 describe('jsValueIsConverted', () => {
   it('accepts values made only of converted operands', () => {
     for (const t of ['+q', 'q | 0', 'q > 10', '!q', '!!q', '~q', '-q', '+q.a.b', '+q.trim()', 'q.n | 0', '+q || 10', 'q === 1', '1 < q', '(+q)', 'q >> 1;']) {
@@ -88,7 +133,7 @@ describe('jsValueIsConverted', () => {
   });
 
   it('rejects everything else', () => {
-    for (const t of ['q', 'a + q', '+a + q', 'q || 0', "'a' + q | 0", 'q ? 1 : 0', '(q) | 0', 'q / 2', 'parseInt(q)', 'q => q > 1', '(a, +q)', 'a = q', 'q; x', '1', '', "'open", 'q |= 1', 'q || r']) {
+    for (const t of ['i++ + q', 'i-- + q', 'a! + q', "'a' /* c */ + q", '<string | number>q', '<Array<string>>q', '<{ html: string }>q', '<T>q > 1', 'f<T>(q) | 0', 'x => q > 1', 'this + q', 'super.x + q', 'a as number + q', '/x/ + q', '`a` + q', '} + q', ') + q', 'q', 'a + q', '+a + q', 'q || 0', "'a' + q | 0", 'q ? 1 : 0', '(q) | 0', 'q / 2', 'parseInt(q)', 'q => q > 1', '(a, +q)', 'a = q', 'q; x', '1', '', "'open", 'q |= 1', 'q || r']) {
       expect(jsValueIsConverted(t), t).toBe(false);
     }
   });

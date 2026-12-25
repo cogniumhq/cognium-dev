@@ -598,34 +598,63 @@ function convertingOperatorAt(masked: string, i: number): string | undefined {
   return undefined;
 }
 
-/** The converting binary operator that ends just before `end` in masked text, if any. */
-function convertingOperatorBefore(masked: string, end: number): string | undefined {
+/** The converting binary operator that ends at index `k` (inclusive) in masked text, if any. */
+function convertingOperatorEndingAt(masked: string, k: number): string | undefined {
   for (const op of CONVERTING_BINARY) {
-    const at = end - op.length;
+    const at = k + 1 - op.length;
     if (at < 0 || !masked.startsWith(op, at)) continue;
     const prev = masked[at - 1];
-    // `a = x` is an assignment, `a => x` an arrow, `a || x` a logical or.
-    if (op === '|' || op === '&' || op === '^' || op === '<' || op === '>') {
-      if (prev === op && (op === '|' || op === '&')) return undefined;
-    }
+    // A longer operator or token around it: `||`, `&&`, `=>`, `>>=`, `a = x`.
+    if (prev === op[0] && (op === '|' || op === '&' || op === '<' || op === '>')) return undefined;
     if (op === '>' && prev === '=') return undefined;
-    if (op === '>' && /<\s*[A-Za-z_$][\w$.]*(?:\s*\[\s*\])*\s*$/.test(masked.slice(0, at))) return undefined; // `<T>x`
+    if (op === '==' && (prev === '<' || prev === '>')) return undefined;
     return convertingOperatorAt(masked, at) === op ? op : undefined;
   }
   return undefined;
 }
 
-/** Characters after which a `+`, `-` or `!` is a prefix operator. */
-const BEFORE_PREFIX = '([{,;=?:+-*/%&|^!~<>';
+/**
+ * Words after which an expression starts, so a `+` or `-` after one is a
+ * prefix operator. `this`, `super` and other names end an operand instead.
+ */
+const EXPRESSION_KEYWORDS: ReadonlySet<string> = new Set([
+  'return', 'typeof', 'void', 'delete', 'await', 'yield', 'throw', 'case', 'in', 'of', 'instanceof', 'else', 'do',
+]);
+
+/**
+ * True when the token ending at `k` in masked text provably cannot end an
+ * operand, so a `+` or `-` after it is a prefix operator: the start, an
+ * opening bracket, `,`, `;`, a ternary `?` or `:`, an operator that is not
+ * part of a postfix `++` / `--` or a TypeScript non-null `!`, or a keyword
+ * such as `return`. `<` and `>` alone could close a type argument or a cast,
+ * so they do not count.
+ */
+function cannotEndOperand(masked: string, k: number): boolean {
+  if (k < 0) return true;
+  const c = masked[k]!;
+  if ('([{,;:'.includes(c)) return true;
+  if (c === '?') return masked[k + 1] !== '.';
+  if ('*%&|^~='.includes(c)) return true;
+  if (c === '+' || c === '-') return masked[k - 1] !== c;
+  if (c === '>') return masked[k - 1] === '=' || masked[k - 1] === '>';
+  if (c === '<') return masked[k - 1] === '<';
+  if (isIdentChar(c)) {
+    let j = k;
+    while (j > 0 && isIdentChar(masked[j - 1])) j--;
+    return !isIdentChar(masked[j - 1]) && masked[prevNonSpace(masked, j)] !== '.' && EXPRESSION_KEYWORDS.has(masked.slice(j, k + 1));
+  }
+  return false;
+}
 
 /** Tokens after which a whole operand starts: `(`, `,`, `=`, `?`, `:`, `&&`, `||`, `??`, … */
 function startsOperand(masked: string, k: number): boolean {
   if (k < 0) return true;
   const c = masked[k]!;
-  if ('([{,;?:'.includes(c)) return true;
+  if ('([{,;:'.includes(c)) return true;
+  if (c === '?') return masked[k + 1] !== '.';
   if (c === '=') return masked[k - 1] !== '=' && masked[k - 1] !== '!' && masked[k - 1] !== '<' && masked[k - 1] !== '>';
   if (c === '>' && masked[k - 1] === '=') return true; // `=>`
-  if ((c === '&' || c === '|' || c === '?') && masked[k - 1] === c) return true;
+  if ((c === '&' || c === '|') && masked[k - 1] === c) return true;
   return /\breturn$/.test(masked.slice(Math.max(0, k - 6), k + 1));
 }
 
@@ -645,28 +674,41 @@ function prevNonSpace(masked: string, i: number): number {
 }
 
 /**
+ * True when a comparison or shift in masked text could be read as anything
+ * else: the text holds a `<` or `>` besides the operator's own (a cast
+ * `<T>x`, a type argument `f<T>(x)`, an arrow `=>`).
+ */
+function angleOperatorIsAmbiguous(masked: string, op: string): boolean {
+  if (!/[<>]/.test(op)) return false;
+  const own = op.replace(/[^<>]/g, '').length;
+  return masked.replace(/[^<>]/g, '').length !== own;
+}
+
+/**
  * #1784: true when the operand at `from`..`end` in masked text, with its
  * member chain, is converted whole to a number or a boolean: the operand of a
  * prefix `+`, `-`, `~` or `!` (`+name`, `'a' + +name`), or a whole side of
  * `|`, `&`, `^`, a shift or a comparison (`name | 0`, `name > 10`). Not
- * `a + name` (concatenation), `name || 0`, or `'a' + name | 0`, whose
- * conversion covers more than the operand.
+ * `a + name` (concatenation), `i++ + name`, `cfg.title! + name`,
+ * `name || 0`, or `'a' + name | 0`, whose conversion covers more than the
+ * operand. Text with a `/` (a comment, a regex literal or a division) is
+ * not judged.
  */
 function convertedAt(masked: string, from: number, end: number): boolean {
+  if (masked.includes('/')) return false;
   const operandEnd = chainEnd(masked, end);
   if (operandEnd < 0) return false;
   const k = prevNonSpace(masked, from);
   const c = masked[k];
+  // `~` and `!` directly before a name can only be prefix operators.
   if (c === '~' || (c === '!' && masked[k + 1] !== '=')) return true;
-  if ((c === '+' || c === '-') && masked[k - 1] !== c) {
-    const before = prevNonSpace(masked, k);
-    if (before < 0 || BEFORE_PREFIX.includes(masked[before]!) || /\b(?:return|typeof|void|case)$/.test(masked.slice(0, before + 1))) {
-      return true;
-    }
-  }
+  if ((c === '+' || c === '-') && masked[k - 1] !== c && cannotEndOperand(masked, prevNonSpace(masked, k))) return true;
   const after = skipSpace(masked, operandEnd);
-  if (convertingOperatorAt(masked, after) && startsOperand(masked, k)) return true;
-  return endsOperand(masked, after) && convertingOperatorBefore(masked, k + 1) !== undefined;
+  const left = convertingOperatorAt(masked, after);
+  if (left && startsOperand(masked, k) && !angleOperatorIsAmbiguous(masked, left)) return true;
+  if (!endsOperand(masked, after) || c === undefined) return false;
+  const right = convertingOperatorEndingAt(masked, k);
+  return right !== undefined && !angleOperatorIsAmbiguous(masked, right);
 }
 
 /**
