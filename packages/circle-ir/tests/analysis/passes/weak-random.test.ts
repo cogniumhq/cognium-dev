@@ -15,7 +15,7 @@ describe('weak-random pass', () => {
     const code = `
 import java.util.Random;
 public class A {
-  public int token() {
+  public int pick() {
     Random r = new Random();
     return r.nextInt();
   }
@@ -23,6 +23,21 @@ public class A {
 `;
     const r = await analyze(code, 'A.java', 'java');
     expect(weakRandom(r).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('Java: new Random() behind a token is reported once, as predictable-secret', async () => {
+    const code = `
+import java.util.Random;
+public class A {
+  public int token() {
+    Random r = new Random();
+    return r.nextInt();
+  }
+}
+`;
+    const r = await analyze(code, 'A.java', 'java');
+    const ids = (r.findings ?? []).map((f) => f.rule_id);
+    expect(ids.filter((id) => id === 'predictable-secret')).toHaveLength(1);
   });
 
   it('Java: Math.random() is flagged', async () => {
