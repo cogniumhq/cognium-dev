@@ -20,4 +20,12 @@ describe('plaintext-password-encoder', () => {
     expect(await lines('    encoders.put("noop", NoOpPasswordEncoder.getInstance());\n    return new DelegatingPasswordEncoder("bcrypt", encoders);')).toEqual([]);
     expect(await lines('    return NoOpPasswordEncoder.getInstance();', 'src/test/java/LoginTest.java')).toEqual([]);
   });
+
+  it('reads the whole entry, however the map is laid out', async () => {
+    expect(await lines('    return new DelegatingPasswordEncoder("bcrypt", Map.of(\n      "bcrypt", new BCryptPasswordEncoder(),\n      "scrypt", scrypt(),\n      "noop", NoOpPasswordEncoder.getInstance()));')).toEqual([]);
+    expect(await lines('    encoders.put(\n      "noop",\n      NoOpPasswordEncoder.getInstance());\n    return delegating(encoders);')).toEqual([]);
+    expect(await lines('    encoders.put(Ids.NOOP, NoOpPasswordEncoder.getInstance());\n    return delegating(encoders);')).toEqual([]);
+    expect(await lines('    cache.put("a", 1);\n    return NoOpPasswordEncoder.getInstance();')).toEqual([5]);
+    expect(await lines('    return provider(users, NoOpPasswordEncoder.getInstance());')).toEqual([4]);
+  });
 });

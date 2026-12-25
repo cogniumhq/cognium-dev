@@ -17,6 +17,18 @@ export interface PlaintextPasswordEncoderResult {
   findings: Array<{ line: number }>;
 }
 
+/** Does the text before the call end in `"name",` or `NAME,`? */
+function isNamedEntry(before: string): boolean {
+  // Leave out a qualified package name in front of the class.
+  let end = before.length;
+  while (end > 0 && /[\w.\s]/.test(before[end - 1]!)) end--;
+  if (before[end - 1] !== ',') return false;
+  const argument = before.slice(0, end - 1).trimEnd();
+  if (argument.endsWith('"')) return true;
+  const name = argument.slice(-80).split(/[^\w.]/).pop()!.split('.').pop()!;
+  return /^[A-Z][A-Z0-9_]*$/.test(name);
+}
+
 export class PlaintextPasswordEncoderPass implements AnalysisPass<PlaintextPasswordEncoderResult> {
   readonly name = 'plaintext-password-encoder';
   readonly category = 'security' as const;
@@ -32,8 +44,10 @@ export class PlaintextPasswordEncoderPass implements AnalysisPass<PlaintextPassw
       if (call.method_name !== 'getInstance') continue;
       if (!/(?:^|\.)NoOpPasswordEncoder$/.test(call.receiver ?? '')) continue;
       const line = call.location.line;
-      const statement = `${lines[line - 2] ?? ''}\n${lines[line - 1] ?? ''}`;
-      if (/\.\s*put\s*\(|\bMap\s*\.\s*(?:of|entry)\s*\(/.test(statement)) continue;
+      // The argument right before it is a name: `put("noop", …)`, `Map.of("bcrypt", b, "noop", …)`.
+      const lineStart = lines.slice(0, line - 1).reduce((n, l) => n + l.length + 1, 0);
+      const at = code.indexOf('NoOpPasswordEncoder.getInstance', lineStart);
+      if (at >= 0 && isNamedEntry(code.slice(0, at))) continue;
       findings.push({ line });
       ctx.addFinding({
         id: `${this.name}-${file}-${line}`,

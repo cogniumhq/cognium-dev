@@ -230,58 +230,145 @@ const JAVA_TRACE_TEXT_RE =
 const JAVA_HANDLER_ANNOTATION_RE = /^@?(?:\w+Mapping|GET|POST|PUT|DELETE|PATCH|ExceptionHandler|ResponseBody)\b/;
 const JAVA_TO_CLIENT_RE = /\breturn\b|\.\s*(?:addAttribute|addObject|addFlashAttribute)\s*\(/;
 
+/** Calls that keep the text of the trace, or put it in the answer they build. */
+const TRACE_CARRIER_RE =
+  /^(?:build|output|body|message|feedback|entity|error|details?|data|msg|description|content|trace|stackTrace|append|concat|format|formatted|valueOf|toString|trim|strip|substring|replace|replaceAll|abbreviate|with\w*|ok|failed|failure|fail|internalServerError|status|contentType|type|header)$/;
+/** Calls that take the trace somewhere else, or make something else of it. */
+const TRACE_KEPT_RE =
+  /^(?:\w*(?:save|store|record|log|audit|persist|insert|register|report|capture|publish|notify|hash|digest|md5|sha|encrypt|mask|redact|sanitize)\w*|debug|info|warn|length|size|isEmpty|isBlank|contains|equals|indexOf|get(?:Id|Code|Key|Uuid)|id)$/i;
+
+interface JavaStatement { text: string; line: number }
+
+/** Split a method into statements at `;`, `{` and `}` outside parentheses. Comments go, strings become `""`. */
+function javaStatements(lines: string[], from: number, to: number): JavaStatement[] {
+  const code = lines.slice(from - 1, to).join('\n');
+  const out: JavaStatement[] = [];
+  let text = '';
+  let depth = 0;
+  let line = from;
+  let start = from;
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    if (c === '\n') line++;
+    if (c === '/' && (code[i + 1] === '/' || code[i + 1] === '*')) {
+      const end = code[i + 1] === '/' ? code.indexOf('\n', i) : code.indexOf('*/', i + 2) + 1;
+      if (end <= 0) break;
+      line += code.slice(i, end).split('\n').length - 1;
+      i = code[i + 1] === '/' ? end - 1 : end;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      if (text.trim() === '') start = line;
+      const close = code.startsWith('"""', i) ? code.indexOf('"""', i + 3) + 2 : -1;
+      if (close > 1) {
+        line += code.slice(i, close).split('\n').length - 1;
+        i = close;
+      } else {
+        for (i++; i < code.length && code[i] !== c; i++) if (code[i] === '\\') i++;
+      }
+      text += '""';
+      continue;
+    }
+    if (depth === 0 && (c === ';' || c === '{' || c === '}')) {
+      if (text.trim() !== '') out.push({ text: text.trim(), line: start });
+      text = '';
+      continue;
+    }
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    if (text.trim() === '' && c.trim() !== '') { text = ''; start = line; }
+    text += c;
+  }
+  return out;
+}
+
 /** The variable a Java statement assigns to: `String t = …` gives `t`. */
 function assignedName(statement: string): string | undefined {
   const eq = statement.indexOf('=');
   if (eq < 0 || statement[eq + 1] === '=' || '!<>'.includes(statement[eq - 1] ?? '')) return undefined;
-  return statement.slice(0, eq).split(/\W+/).filter(Boolean).pop();
+  const left = statement.slice(0, eq);
+  return left.includes('(') ? undefined : left.split(/\W+/).filter(Boolean).pop();
+}
+
+/** The calls whose parentheses are open at `at`, innermost first; a constructor as `new`. */
+function openCalls(text: string, at: number): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  for (let i = at - 1; i >= 0; i--) {
+    if (text[i] === ')') depth++;
+    else if (text[i] === '(' && depth-- === 0) {
+      depth = 0;
+      let head = text.slice(0, i).trimEnd();
+      // Type arguments: `new JsonResponse<>(…)`.
+      if (head.endsWith('>')) head = head.slice(0, head.lastIndexOf('<')).trimEnd();
+      if (!/\w$/.test(head)) continue;
+      const words = head.split(/[^\w.]+/).filter(Boolean);
+      const callee = words.pop() ?? '';
+      out.push(words.pop() === 'new' ? 'new' : callee.split('.').pop() ?? '');
+    }
+  }
+  return out;
+}
+
+/** Where the trace stands in a statement: the library call, or a variable that holds it. */
+function tracePlaces(text: string, names: readonly string[]): Array<{ at: number; end: number; name?: string }> {
+  const out: Array<{ at: number; end: number; name?: string }> = [];
+  const call = JAVA_TRACE_TEXT_RE.exec(text);
+  if (call) {
+    let depth = 0;
+    let end = call.index;
+    do {
+      if (text[end] === '(') depth++;
+      if (text[end] === ')' && --depth === 0) break;
+    } while (++end < text.length);
+    out.push({ at: call.index, end: end + 1 });
+  }
+  for (const m of text.matchAll(/\w+/g)) {
+    if (text[m.index - 1] !== '.' && names.includes(m[0])) out.push({ at: m.index, end: m.index + m[0].length, name: m[0] });
+  }
+  return out;
+}
+
+/** Is the trace itself in the value, and not an id, a length or a hash made of it? */
+function keepsTrace(text: string, place: { at: number; end: number }, answer: boolean): boolean {
+  const next = /^\s*\.\s*(\w+)/.exec(text.slice(place.end))?.[1];
+  if (next && !TRACE_CARRIER_RE.test(next)) return false;
+  return openCalls(text, place.at).every((c) =>
+    answer ? !TRACE_KEPT_RE.test(c) : c === 'new' || TRACE_CARRIER_RE.test(c));
 }
 
 /**
  * Detect Java: a web handler (`@GetMapping`, `@POST`, `@ExceptionHandler`, …)
- * whose answer holds the stack trace as text, directly or through a local
- * variable. A trace that only goes to a logger is not reported.
+ * whose answer holds the stack trace as text, directly or through local
+ * variables. A trace that is logged, or saved so that the answer names only
+ * its id, is not reported.
  */
 function detectJavaTraceInResponse(ctx: PassContext): Array<{ line: number; api: string }> {
-  const out: Array<{ line: number; api: string }> = [];
-  if (!JAVA_TRACE_TEXT_RE.test(ctx.code)) return out;
+  const found: number[] = [];
+  if (!JAVA_TRACE_TEXT_RE.test(ctx.code)) return [];
   const lines = ctx.code.split('\n');
   for (const method of ctx.graph.ir.types.flatMap((t) => t.methods)) {
     if (!method.annotations.some((a) => JAVA_HANDLER_ANNOTATION_RE.test(a))) continue;
-    // Statement by statement, each with the line it starts on.
-    let text = '';
-    let start = method.start_line;
-    const traced = new Map<string, number>();
-    for (let n = method.start_line; n <= method.end_line; n++) {
-      const line = (lines[n - 1] ?? '').split('//', 1)[0]!;
-      if (text.trim() === '') { text = ''; start = n; }
-      text += `${line}\n`;
-      if (!/[;{}]\s*$/.test(line)) continue;
-      if (JAVA_TRACE_TEXT_RE.test(text)) {
-        if (JAVA_TO_CLIENT_RE.test(text)) {
-          out.push({ line: start, api: 'stack trace text in the response' });
-        } else {
-          const assigned = assignedName(text);
-          if (assigned) traced.set(assigned, start);
-        }
-      } else if (JAVA_TO_CLIENT_RE.test(text)) {
-        const words = new Set(text.replace(/"(?:\\.|[^"\\])*"/g, '""').match(/\w+/g) ?? []);
-        for (const [name, from] of traced) {
-          if (!words.has(name)) continue;
-          out.push({ line: from, api: 'stack trace text in the response' });
-          traced.delete(name);
-        }
-      } else if (traced.size > 0) {
-        // `result = failed().output(trace).build()`: the trace goes on in `result`.
-        const target = assignedName(text);
-        const value = new Set(text.slice(text.indexOf('=') + 1).match(/\w+/g) ?? []);
-        const from = [...traced].find(([name]) => value.has(name))?.[1];
-        if (target && from !== undefined) traced.set(target, from);
+    let traced: Array<{ name: string; line: number }> = [];
+    for (const { text, line } of javaStatements(lines, method.start_line, method.end_line)) {
+      const answer = JAVA_TO_CLIENT_RE.test(text);
+      // In an assignment only the right side counts.
+      const target = answer ? undefined : assignedName(text);
+      if (!answer && !target) continue;
+      const valueAt = target ? text.indexOf('=') : 0;
+      const place = tracePlaces(text, traced.map((t) => t.name))
+        .find((p) => p.at >= valueAt && keepsTrace(text, p, answer));
+      const from = place && (traced.find((t) => t.name === place.name)?.line ?? line);
+      if (answer) {
+        if (from !== undefined && !found.includes(from)) found.push(from);
+        continue;
       }
-      text = '';
+      // A new value replaces the trace; `+=` adds to it.
+      if (text[valueAt - 1] !== '+') traced = traced.filter((t) => t.name !== target);
+      if (target && from !== undefined) traced.push({ name: target, line: from });
     }
   }
-  return out;
+  return found.map((line) => ({ line, api: 'stack trace text in the response' }));
 }
 
 export class InfoDisclosureStacktracePass implements AnalysisPass<InfoDisclosureStacktraceResult> {
