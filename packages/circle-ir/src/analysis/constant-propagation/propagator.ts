@@ -1508,6 +1508,10 @@ export class ConstantPropagator {
         this.handleAssignment(node);
         return false;
 
+      case 'augmented_assignment_expression':
+        this.handleJsCompoundAssignment(node);
+        return false;
+
       case 'short_var_declaration':
       case 'assignment_statement':
         this.handleGoAssignment(node);
@@ -1824,7 +1828,7 @@ export class ConstantPropagator {
           }
         }
       }
-    } else if (node.type === 'assignment_expression' || node.type === 'update_expression') {
+    } else if (node.type === 'assignment_expression' || node.type === 'augmented_assignment_expression' || node.type === 'update_expression') {
       // Find the variable being assigned/updated
       const leftNode = node.childForFieldName('left') || node.childForFieldName('operand');
       if (leftNode && leftNode.type === 'identifier') {
@@ -1936,7 +1940,7 @@ export class ConstantPropagator {
           }
         }
       }
-    } else if (node.type === 'assignment_expression' || node.type === 'update_expression') {
+    } else if (node.type === 'assignment_expression' || node.type === 'augmented_assignment_expression' || node.type === 'update_expression') {
       // Find the variable being assigned/updated
       const leftNode = node.childForFieldName('left') || node.childForFieldName('operand');
       if (leftNode) {
@@ -2118,6 +2122,9 @@ export class ConstantPropagator {
         ? right.children.filter((c) => c.type !== ',' && c.type !== 'comment')
         : [right];
     const line = getNodeLine(node);
+    // `q += "…"` adds to what `q` holds: neither a constant nor cleaned by it.
+    const operator = node.childForFieldName('operator')?.text ?? '=';
+    const adds = operator !== '=' && operator !== ':=';
 
     for (let i = 0; i < names.length; i++) {
       const varName = names[i]!;
@@ -2134,7 +2141,7 @@ export class ConstantPropagator {
         this.symbols.set(scopedName, createUnknown(line));
         continue;
       }
-      if (!value || !this.isGoKnownCleanRhs(value) || this.goUnknownVars.has(scopedName)) {
+      if (adds || !value || !this.isGoKnownCleanRhs(value) || this.goUnknownVars.has(scopedName)) {
         // Unknown value: forget what we knew, and do not trust a later clean
         // assignment either, since const-prop's symbols are not flow-sensitive
         // and a sink between the two would be vetoed. In a conditional branch
@@ -2143,7 +2150,7 @@ export class ConstantPropagator {
         this.symbols.delete(scopedName);
         this.sanitizedVars.delete(scopedName);
         this.sanitizedVarUncovered.delete(scopedName);
-        if (!this.inConditionalBranch) {
+        if (!this.inConditionalBranch && !adds) {
           this.tainted.delete(scopedName);
           this.definitionNodes.delete(scopedName);
         }
@@ -2200,6 +2207,13 @@ export class ConstantPropagator {
     // Only scope simple variable names, not field access like this.field
     const scopedName = varName.includes('.') ? varName : this.getScopedName(varName);
     const line = getNodeLine(node);
+
+    // `x += "…"` adds to what `x` holds, so taint that is there stays.
+    const operator = node.childForFieldName('operator')?.text ?? '=';
+    if (operator !== '=' && this.tainted.has(scopedName) && !this.isTaintedExpression(right)) {
+      this.symbols.set(scopedName, createUnknown(line));
+      return;
+    }
 
     // Track iterator assignments: iter = collection.iterator()
     this.trackIteratorAssignment(scopedName, right);
@@ -2283,6 +2297,30 @@ export class ConstantPropagator {
         this.sanitizedVarUncovered.delete(scopedName);
       }
     }
+  }
+
+  /**
+   * JS/TS `x += value` (and `||=`, `??=`, …): `x` keeps what it held and takes
+   * `value` in, so it is no longer the constant it was, stays tainted, and
+   * stays sanitized only when a constant or a sanitizer's result is added.
+   */
+  private handleJsCompoundAssignment(node: Node): void {
+    const left = node.childForFieldName('left');
+    const right = node.childForFieldName('right');
+    if (!left || !right || left.type !== 'identifier') return;
+    const name = this.getScopedName(getNodeText(left, this.source));
+    const tainted = this.isTaintedExpression(right);
+    if (tainted) {
+      this.tainted.add(name);
+      this.definitionNodes.set(name, right);
+    }
+    if (tainted || !(isKnown(this.evaluateExpression(right)) || this.isSanitizerMethodCall(right))) {
+      this.sanitizedVars.delete(name);
+      this.sanitizedVarUncovered.delete(name);
+    }
+    // Not "unknown": a tracked name that is not tainted counts as clean, and
+    // the JS sources are mostly not known here. The flow engine decides.
+    this.symbols.delete(name);
   }
 
   private handleArrayElementAssignment(left: Node, right: Node, _node: Node): void {

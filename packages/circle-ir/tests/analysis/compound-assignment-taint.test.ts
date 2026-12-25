@@ -1,0 +1,109 @@
+/**
+ * Text built up with `+=`: what the variable held stays, what is added counts.
+ */
+import { beforeAll, describe, expect, it } from 'vitest';
+import { analyze, initAnalyzer } from '../../src/analyzer.js';
+
+async function flowTypes(code: string, file: string, language: 'java' | 'go' | 'javascript'): Promise<string[]> {
+  const result = await analyze(code, file, language);
+  return (result.taint.flows ?? []).map((f) => f.sink_type);
+}
+
+const js = (body: string) => `app.get('/', (req, res) => {
+  const id = req.query.id;
+  ${body}
+});`;
+const java = (body: string) => `import javax.servlet.http.*;
+class A extends HttpServlet {
+  void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {
+    String id = request.getParameter("id");
+    ${body}
+    java.sql.Statement st = conn.createStatement();
+    st.executeQuery(sql);
+  }
+}`;
+const go = (body: string) => `package main
+import ("database/sql"; "net/http")
+var db *sql.DB
+func h(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	${body}
+	db.Query(q)
+}`;
+
+describe('taint through a compound assignment', () => {
+  beforeAll(() => initAnalyzer());
+
+  it.each([
+    ['a tainted variable', 'let sql = "SELECT 1";\n  sql += " AND id = " + id;\n  db.query(sql);', 'sql_injection'],
+    ['a source read in place', 'let sql = "SELECT 1";\n  sql += req.query.id;\n  db.query(sql);', 'sql_injection'],
+    ['inside a branch', 'let sql = "SELECT 1";\n  if (id) {\n    sql += ` AND id = ${id}`;\n  }\n  db.query(sql);', 'sql_injection'],
+    ['plain text after it', 'let sql = "SELECT " + id;\n  sql += " LIMIT 1";\n  db.query(sql);', 'sql_injection'],
+    ['page output', 'let h = "<b>";\n  h += id;\n  res.send(h);', 'xss'],
+    ['page output, tainted first', 'let h = id;\n  h += "</b>";\n  res.send(h);', 'xss'],
+  ])('JavaScript reports %s', async (_name, body, type) => {
+    expect(await flowTypes(js(body), 'a.js', 'javascript')).toContain(type);
+  });
+
+  it.each([
+    ['only constants added', 'let h = "<b>";\n  h += "x";\n  res.send(h);'],
+    ['an escaped value added', 'let h = "<b>";\n  h += escapeHtml(id);\n  res.send(h);'],
+    ['text added to an escaped value', 'let h = escapeHtml(id);\n  h += "</b>";\n  res.send(h);'],
+    ['a length added', 'let n = 0;\n  n += id.length;\n  res.send("<p>" + n);'],
+    ['a product, which is a number', 'let n = 2;\n  n *= id;\n  res.send("<p>" + n);'],
+    ['a number added', 'let h = "<b>";\n  h += parseInt(id, 10);\n  res.send(h);'],
+  ])('JavaScript stays silent: %s', async (_name, body) => {
+    expect(await flowTypes(js(body), 'a.js', 'javascript')).not.toContain('xss');
+  });
+
+  it.each([
+    ['added', 'String sql = "S ";\n    sql += id;'],
+    ['plain text after it', 'String sql = "S " + id;\n    sql += " X";'],
+    ['added in a branch, text after it', 'String sql = "S ";\n    if (id != null) { sql += id; }\n    sql += " X";'],
+  ])('Java reports it: %s', async (_name, body) => {
+    expect(await flowTypes(java(body), 'A.java', 'java')).toContain('sql_injection');
+  });
+
+  it.each([
+    ['only constants', 'String sql = "S ";\n    sql += "a";\n    sql += " X";'],
+    ['overwritten before', 'String sql = id;\n    sql = "a";\n    sql += " X";'],
+  ])('Java stays silent: %s', async (_name, body) => {
+    expect(await flowTypes(java(body), 'A.java', 'java')).not.toContain('sql_injection');
+  });
+
+  it.each([
+    ['added', 'q := "S "\n\tq += id'],
+    ['plain text after it', 'q := "S " + id\n\tq += " X"'],
+    ['added, text after it', 'q := "S "\n\tq += id\n\tq += " X"'],
+  ])('Go reports it: %s', async (_name, body) => {
+    expect(await flowTypes(go(body), 'a.go', 'go')).toContain('sql_injection');
+  });
+
+  it.each([
+    ['only constants', 'q := "S "\n\tq += " X"'],
+    ['overwritten before', 'q := "S " + id\n\tq = "a"\n\tq += " X"'],
+  ])('Go stays silent: %s', async (_name, body) => {
+    expect(await flowTypes(go(body), 'a.go', 'go')).not.toContain('sql_injection');
+  });
+
+  it('a compound assignment is no unused, shadowing or leaked variable', async () => {
+    const code = `let cache;
+function load() { cache ??= read(); return cache; }
+function text(n) {
+  let out = '';
+  for (let i = 0; i < n; i++) { out += pick(i); }
+  let count = 0;
+  if (n) {
+    count += 1;
+  }
+  log(count);
+  total += n;
+  return out;
+}`;
+    const result = await analyze(code, 'a.js', 'javascript');
+    const rules = (result.findings ?? []).map((f) => f.rule_id);
+    expect(rules).not.toContain('unused-variable');
+    expect(rules).not.toContain('variable-shadowing');
+    expect(rules).not.toContain('leaked-global');
+  });
+});

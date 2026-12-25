@@ -5119,7 +5119,7 @@ export function buildJavaScriptTaintedVars(
   // cognium-dev#582 / #490: scan every assignment on the line; #1149: skip
   // matches inside string literals so `WHERE name = '…'` in SQL is not a bind.
   const assignmentRe =
-    /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+)?(\w+)\s*=)\s*/g;
+    /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+)?(\w+)\s*\+?=)\s*/g;
 
   function isInsideStringLiteral(line: string, index: number): boolean {
     let inSingle = false;

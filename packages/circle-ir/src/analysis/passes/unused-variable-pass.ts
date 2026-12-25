@@ -24,6 +24,7 @@
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
+import { isCompoundAssignmentDef } from '../../graph/scope-graph.js';
 
 /** Variable names that are intentionally declared-but-not-read. */
 const SKIP_NAMES = new Set([
@@ -66,7 +67,9 @@ export class UnusedVariablePass implements AnalysisPass<UnusedVariableResult> {
     // text scan per candidate. Both replace the previous O(defs²)+O(defs·lines)
     // work — the dominant cost on files where the DFG surfaces few uses.
     const defsByVar = new Map<string, typeof graph.ir.dfg.defs>();
-    for (const d of graph.ir.dfg.defs) {
+    // `x += value` reads `x`, so for this rule it is a use, not a new value.
+    const defs = graph.ir.dfg.defs.filter((d) => !isCompoundAssignmentDef(d, codeLines[d.line - 1] ?? ''));
+    for (const d of defs) {
       const arr = defsByVar.get(d.variable);
       if (arr) arr.push(d); else defsByVar.set(d.variable, [d]);
     }
@@ -90,7 +93,7 @@ export class UnusedVariablePass implements AnalysisPass<UnusedVariableResult> {
       }
     }
 
-    for (const def of graph.ir.dfg.defs) {
+    for (const def of defs) {
       if (def.kind !== 'local') continue;
 
       const variable = def.variable;

@@ -52,6 +52,16 @@ function hasDeclKeyword(lineText: string, language: string): boolean {
   }
 }
 
+/**
+ * True when `def` comes from a JS/TS `x += value` (`||=`, `??=`, …). Such a
+ * line changes a variable that exists; it neither declares nor leaks one, and
+ * it reads the old value.
+ */
+export function isCompoundAssignmentDef(def: DFGDef, lineText: string): boolean {
+  return def.column !== undefined
+    && /^[\w$]+\s*(?:[-+*/%&|^]|\*\*|<<|>>>?|&&|\|\||\?\?)=(?!=)/.test(lineText.slice(def.column));
+}
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -82,12 +92,13 @@ export interface ScopeEntry {
 // ---------------------------------------------------------------------------
 
 export class ScopeGraph {
-  /** One entry per DFGDef in the IR, in original order. */
+  /** One entry per DFGDef in the IR, in original order; `x += value` has none. */
   readonly entries: ScopeEntry[];
 
   constructor(graph: CodeGraph, code: string, language: string) {
     const codeLines = code.split('\n');
-    this.entries = graph.ir.dfg.defs.map((def): ScopeEntry => {
+    const defs = graph.ir.dfg.defs.filter((def) => !isCompoundAssignmentDef(def, codeLines[def.line - 1] ?? ''));
+    this.entries = defs.map((def): ScopeEntry => {
       const m = graph.methodAtLine(def.line);
       const lineText = codeLines[def.line - 1] ?? '';
       return {

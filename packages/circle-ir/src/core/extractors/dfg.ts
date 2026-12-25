@@ -1030,6 +1030,40 @@ function processExpression(
       uses.push(...leftUses.uses);
       useId = leftUses.nextId;
     }
+  } else if (isJavaScript && expr.type === 'augmented_assignment_expression'
+    && /^(?:\+|\?\?|\|\||&&)=$/.test(expr.childForFieldName('operator')?.text ?? '')
+    && !/^(?:[\d.]+|[\w$.]+\.length)$/.test(getNodeText(expr.childForFieldName('right') ?? expr))
+    && expr.childForFieldName('left')?.type === 'identifier') {
+    // `sql += " AND id = " + id` reads the old value and the right side, then
+    // writes the variable: the new value holds both. `*=` and the other
+    // arithmetic ones give a number, which carries no text, and neither
+    // does a number that is added.
+    const left = expr.childForFieldName('left')!;
+    const right = expr.childForFieldName('right');
+    const name = getNodeText(left);
+    const valueUses: DFGUse[] = [{
+      id: useId++,
+      variable: name,
+      line: left.startPosition.row + 1,
+      ...jsColumn(left, isJavaScript),
+      def_id: findReachingDef(name, scopeStack),
+    }];
+    if (right) {
+      const rightUses = extractUses(right, useId, scopeStack, isJavaScript);
+      valueUses.push(...rightUses.uses);
+      useId = rightUses.nextId;
+    }
+    uses.push(...valueUses);
+    const def: DFGDef = {
+      id: defId++,
+      variable: name,
+      line: left.startPosition.row + 1,
+      ...jsColumn(left, isJavaScript),
+      kind: 'local',
+    };
+    defs.push(def);
+    currentScope(scopeStack).set(name, def.id);
+    if (right) recordMultiLineValue(right, def.id, valueUses, isJavaScript);
   } else if (expr.type === 'update_expression') {
     // ++i or i++ is both a use and a def
     const operand = expr.childForFieldName('operand') ?? expr.child(0) ?? expr.child(1);
@@ -2559,6 +2593,11 @@ function processGoBlock(
 
       // Uses from right side
       const usesBefore = uses.length;
+      const operator = child.childForFieldName('operator')?.text ?? '=';
+      if (left && operator !== '=') {
+        // `q += x` also reads the old `q`.
+        extractGoUses(left, uses, scopeStack);
+      }
       if (right) {
         extractGoUses(right, uses, scopeStack);
       }

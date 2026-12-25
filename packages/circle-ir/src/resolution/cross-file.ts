@@ -5184,8 +5184,9 @@ function sanitizedAssignment(
 ): boolean {
   const sans = (ir.taint.sanitizers ?? []).filter(s => s.line === line && s.sanitizes.includes(sinkType as SinkType));
   if (sans.length === 0) return false;
-  const eq = new RegExp(`(?<![\\w$.])${escapeRegExp(variable)}\\s*(?::[^=]+)?=(?![=>])`).exec(lineText);
-  if (!eq) return false;
+  const eq = new RegExp(`(?<![\\w$.])${escapeRegExp(variable)}\\s*(?::[^=]+|\\+)?=(?![=>])`).exec(lineText);
+  // `x += escape(y)` keeps what `x` held before.
+  if (!eq || (eq[0].endsWith('+=') && carried.has(variable))) return false;
   let rhs = lineText.slice(eq.index + eq[0].length);
   let masked = false;
   for (const san of sans) {
