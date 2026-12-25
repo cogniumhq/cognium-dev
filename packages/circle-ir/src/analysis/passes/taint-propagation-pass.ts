@@ -23,7 +23,7 @@ import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '..
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
-import { isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
+import { appendedValueText, isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
@@ -116,8 +116,10 @@ function hasUncoveredChain(
     if (sans.length === 0) return undefined;
     const def = graph.defById.get(defId);
     const text = codeLines?.[line - 1];
-    let rhs = text;
-    if (text && def) {
+    // `arr.push(…)`: what the line adds is the call's arguments.
+    const appended = appendedValueText(def, text);
+    let rhs = appended ?? text;
+    if (text && def && appended === undefined) {
       const v = def.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const m = new RegExp(`(?:^|[^\\w$.])${v}\\s*=(?!=)`).exec(text);
       if (m) rhs = text.slice(m.index + m[0].length);

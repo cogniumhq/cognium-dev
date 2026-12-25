@@ -119,19 +119,47 @@ export function walkBackwardDefs(
   return result;
 }
 
-/** Whether `text` has `name += …` (or `??=`, `||=`, `&&=`). */
+/**
+ * Whether `text` has `name += …` (or `??=`, `||=`, `&&=`), or `name.push(…)` /
+ * `name.unshift(…)`: the new value of `name` keeps what it held before.
+ */
 export function isCompoundAssignmentTo(name: string, text: string | undefined): boolean {
   if (!text || !name) return false;
   for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + name.length)) {
     if (at > 0 && /[\w$.]/.test(text[at - 1])) continue;
-    if (/^\s*(?:\+|\?\?|\|\||&&)=/.test(text.slice(at + name.length))) return true;
+    if (/^\s*(?:(?:\+|\?\?|\|\||&&)=|\.\s*(?:push|unshift)\s*\()/.test(text.slice(at + name.length))) return true;
   }
   return false;
 }
 
-/** Whether `def` is written by `x += …` (or `??=`, `||=`, `&&=`) on `text`, its line. */
+/** Whether `def` is written by `x += …` (or `??=`, `||=`, `&&=`, `x.push(…)`, `x.unshift(…)`) on `text`, its line. */
 export function isCompoundDef(def: DFGDef, text: string | undefined): boolean {
   if (def.column === undefined || !text) return isCompoundAssignmentTo(def.variable, text);
   return text.startsWith(def.variable, def.column)
     && isCompoundAssignmentTo(def.variable, text.slice(def.column).split(';', 1)[0]);
+}
+
+/**
+ * The argument text of the `x.push(…)` / `x.unshift(…)` call that writes `def`
+ * on `text`, its line, or undefined when `def` is not written by such a call.
+ * This is the value the line adds to `x`; a loop header or a test before the
+ * call on the same line is not part of it.
+ */
+export function appendedValueText(def: DFGDef | undefined, text: string | undefined): string | undefined {
+  if (!def || def.column === undefined || !text || !text.startsWith(def.variable, def.column)) return undefined;
+  const m = /^\s*\.\s*(?:push|unshift)\s*\(/.exec(text.slice(def.column + def.variable.length));
+  if (!m) return undefined;
+  const open = def.column + def.variable.length + m[0].length;
+  let depth = 1;
+  let quote: string | null = null;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = null;
+    } else if (c === '"' || c === "'" || c === '`') quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return text.slice(open, i);
+  }
+  return text.slice(open);
 }

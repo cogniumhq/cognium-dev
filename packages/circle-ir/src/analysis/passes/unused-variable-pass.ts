@@ -67,7 +67,7 @@ export class UnusedVariablePass implements AnalysisPass<UnusedVariableResult> {
     // text scan per candidate. Both replace the previous O(defs²)+O(defs·lines)
     // work — the dominant cost on files where the DFG surfaces few uses.
     const defsByVar = new Map<string, typeof graph.ir.dfg.defs>();
-    // `x += value` reads `x`, so for this rule it is a use, not a new value.
+    // `x += value` and `x.push(value)` read `x`, so for this rule they are uses, not new values.
     const defs = graph.ir.dfg.defs.filter((d) => !isCompoundAssignmentDef(d, codeLines[d.line - 1] ?? ''));
     for (const d of defs) {
       const arr = defsByVar.get(d.variable);
