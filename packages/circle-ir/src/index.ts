@@ -39,6 +39,7 @@ export {
   isRouteConfigFile,
   isRouteAuditSkippedPath,
   MAX_ROUTE_FILE_LINES,
+  MAX_HANDLER_BODY_LINES,
   type RouteHandlerFact,
   type RouteFileFacts,
   type RouteAuditBatch,
