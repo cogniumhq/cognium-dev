@@ -1360,7 +1360,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // .NET (it's `System.IO.File` statics + `FileStream`, covered separately), and
   // this over-matched ASP.NET `ControllerBase.File(stream|bytes, contentType)` —
   // a result helper that returns a file, not a path sink (cognium-ai#326 B).
-  { method: 'File', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0, 1], exclude_languages: ['csharp'] },
+  // Excluded for JS/TS too: the web `File(bits, name)` wraps bytes in memory and opens no path.
+  { method: 'File', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0, 1], exclude_languages: ['csharp', 'javascript', 'typescript'] },
   { method: 'FileInputStream', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'FileOutputStream', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'FileReader', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
@@ -2873,7 +2874,9 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'get', class: 'Client', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
   { method: 'post', class: 'Client', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
   { method: 'request', class: 'Client', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
-  { method: 'send', class: 'Request', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
+  // Not JS/TS: there `send(x)` on a request (superagent, supertest, XMLHttpRequest)
+  // takes the body; the address was given to `request(url)` / `post(url)` / `open(m, url)`.
+  { method: 'send', class: 'Request', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0], exclude_languages: ['javascript', 'typescript'] },
   // ureq library
   { method: 'get', class: 'ureq', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
   { method: 'post', class: 'ureq', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },

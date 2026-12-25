@@ -2493,6 +2493,44 @@ function isNavigationReceiverName(receiver: string | null | undefined): boolean 
   return /router|history|navigat|^nav$/i.test(last);
 }
 
+/** Words in a receiver that name a SQL handle: `this.userDb`, `ctx.sqlite`, `req.app.pool`. */
+const SQL_HANDLE_WORDS = new Set([
+  'db', 'dbs', 'database', 'databases', 'dbh', 'sql', 'sqlite', 'sqlite3', 'libsql', 'duckdb', 'd1', 'mysql', 'pg',
+  'postgres', 'postgresql', 'mariadb', 'conn', 'connection', 'connections', 'pool', 'tx', 'trx', 'txn', 'transaction',
+]);
+/** Words in an argument's names that say it holds a query: `sql`, `userQuery`, `insertStmt`. */
+const SQL_TEXT_WORDS = new Set(['sql', 'query', 'stmt', 'statement', 'ddl', 'dml']);
+const SQL_TEXT_RE =
+  /(?:^|['"`(\s])(?:select\s|insert\s+(?:or\s+\w+\s+)?into\s|update\s+\S+\s+set\s|delete\s+from\s|replace\s+into\s|with\s+\w+\s+as\s*\(|create\s+(?:temp\s+|unique\s+|virtual\s+)?(?:table|index|view|trigger)\s|drop\s+(?:table|index|view)\s|alter\s+table\s|pragma\s|attach\s+)/i;
+
+/** The words of every identifier in `text`, string and template text left out: `this.userDb` → this, user, db. */
+function identifierWords(text: string): string[] {
+  return text
+    .replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"/g, ' ')
+    .replace(/`(?:\\.|[^`\\])*`/g, (t) => [...t.matchAll(/\$\{([^}]*)\}/g)].map((x) => x[1]).join(' '))
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/**
+ * `get`, `all`, `run`, `each` and `exec` are sqlite3 methods and also ordinary
+ * names (`this.http.get(url)`, `cookies.get(name)`, `zone.run(fn)`,
+ * `app.route('/x').get(handler)`). When only the method name points at SQL, ask
+ * for one more sign: the receiver names a SQL handle, or argument 0 is SQL text
+ * or is named like a query.
+ */
+function genericCallLooksLikeSql(call: CallInfo): boolean {
+  if (identifierWords(call.receiver ?? '').some((w) => SQL_HANDLE_WORDS.has(w))) return true;
+  const arg = call.arguments.find((a) => a.position === 0)?.expression ?? '';
+  // `req.query.id` is a URL parameter, not a query.
+  const names = arg.replace(/\bquery\s*(?:\?\.|\.|\[)/g, ' ');
+  return SQL_TEXT_RE.test(arg) || identifierWords(names).some((w) => SQL_TEXT_WORDS.has(w));
+}
+const GENERIC_SQLITE_METHODS = new Set(['get', 'all', 'run', 'each', 'exec']);
+
 /**
  * cognium-dev#985 — JS/TS `Connection.get` carries `allow_unresolved_receiver`,
  * so in-memory `Map` / property-bag `.get()` calls (e.g. `properties.get(prop)`,
@@ -4245,7 +4283,8 @@ function matchesSinkPattern(
         pattern.allow_unresolved_receiver &&
         !call.receiver_type &&
         !call.receiver_type_fqn &&
-        call.receiver.includes('.')
+        call.receiver.includes('.') &&
+        (!GENERIC_SQLITE_METHODS.has(pattern.method) || genericCallLooksLikeSql(call))
       ) {
         return true;
       }
