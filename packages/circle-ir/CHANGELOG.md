@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Python: a view parameter named `render` beside Django's shortcut keeps XSS when the signature is typed (#1800).** `pythonNameIsOnly` scanned the parameter list with a pattern that stopped at `:`, so `def hello(request: object, render)` was treated as Django's `render` only and `return render(name)` was not reported.
+
 ### Added
 
 - **Java and JS/TS: `hardcoded-credential-value` (CWE-798), a literal the code itself uses as a password, key or token.** `scan-secrets` needs a long or random-looking value, so `"orchard".equals(password)`, `String DB_PASSWORD = "winter24"`, `m.put("password", "orchard")` and `{ email, password: 'orchard' }` were not reported. The new pass reads how the code uses the literal and emits the existing `hardcoded-credential` rule id. Names that only describe a credential (`PASSWORD_PARAM`), values that name a slot, setting or type, placeholders, and test and translation files are left out. So is a name that starts with an action word (`RESET_PASSWORD`, `showPassword`) when its value is plain letters, and any value that is a plain-word path (`user/reset`): a real plain-word password under such a name is not reported by this pass.

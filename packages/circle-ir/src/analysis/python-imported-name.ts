@@ -60,7 +60,78 @@ export function pythonNameIsOnly(lines: readonly string[], name: string, target:
   }
   if (!bound) return false;
   const rest = code.replace(FROM_IMPORT_RE, '').replace(IMPORT_RE, '');
-  return !new RegExp(
-    `\\b(?:def|class|as|global|nonlocal)[ \\t]+${name}\\b|\\b(?:def[ \\t]+\\w+[ \\t]*\\(|lambda\\b|for\\b)[^():\\n]*\\b${name}\\b|^[ \\t]*(?:[\\w, \\t(]*,[ \\t]*)?${name}[ \\t]*(?:[,:][^\\n=()]*)?=(?!=)|(?<![\\w.])${name}[ \\t]*:=`, 'm',
-  ).test(rest);
+  if (new RegExp(`\\b(?:def|class|as|global|nonlocal)[ \\t]+${name}\\b`, 'm').test(rest)) return false;
+  if (pythonForLoopBinds(rest, name)) return false;
+  if (pythonDefOrLambdaBindsParameter(rest, name)) return false;
+  if (new RegExp(`^[ \\t]*(?:[\\w, \\t(]*,[ \\t]*)?${name}[ \\t]*(?:[,:][^\\n=()]*)?=(?!=)`, 'm').test(rest)) return false;
+  if (new RegExp(`(?<![\\w.])${name}[ \\t]*:=`, 'm').test(rest)) return false;
+  return true;
+}
+
+function pythonForLoopBinds(code: string, name: string): boolean {
+  return new RegExp(`\\bfor\\b[^\\n]*\\b${name}\\b`).test(code);
+}
+
+function pythonBalancedSlice(code: string, openIndex: number, openCh: string, closeCh: string): string | null {
+  if (code[openIndex] !== openCh) return null;
+  let depth = 0;
+  for (let i = openIndex; i < code.length; i++) {
+    const ch = code[i];
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return code.slice(openIndex + 1, i);
+    }
+  }
+  return null;
+}
+
+/** Parameter named `name` in a def or lambda, including typed signatures and nested parens in defaults. */
+function pythonDefOrLambdaBindsParameter(code: string, name: string): boolean {
+  for (const m of code.matchAll(/\bdef\s+\w+\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const params = pythonBalancedSlice(code, openIdx, '(', ')');
+    if (params !== null && pythonParamListContains(params, name)) return true;
+  }
+  for (const m of code.matchAll(/\blambda[ \t]+/g)) {
+    let i = m.index! + m[0].length;
+    const start = i;
+    let depth = 0;
+    for (; i < code.length; i++) {
+      const ch = code[i];
+      if (ch === '(' || ch === '[' || ch === '{') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}') depth--;
+      else if (ch === ':' && depth === 0) {
+        if (pythonParamListContains(code.slice(start, i), name)) return true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+function pythonParamListContains(params: string, name: string): boolean {
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i <= params.length; i++) {
+    const ch = params[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if ((ch === ',' || i === params.length) && depth === 0) {
+      const part = params.slice(start, i).trim();
+      if (part && pythonSingleParamName(part) === name) return true;
+      start = i + 1;
+    }
+  }
+  return false;
+}
+
+function pythonSingleParamName(part: string): string | null {
+  const trimmed = part.trim();
+  if (!trimmed || trimmed === '/' || trimmed === '*') return null;
+  if (trimmed.startsWith('**')) return trimmed.slice(2).split(/[:=]/)[0].trim().split(/\s+/)[0] || null;
+  if (trimmed.startsWith('*')) return trimmed.slice(1).split(/[:=]/)[0].trim().split(/\s+/)[0] || null;
+  const head = trimmed.split(/[:=]/)[0].trim();
+  const tokens = head.split(/\s+/);
+  return tokens[tokens.length - 1] || null;
 }
