@@ -34,7 +34,7 @@ import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js'
 import { jsTemplateContinuation } from '../js-source-text.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
-import { jsValueIsConverted } from '../js-operand-text.js';
+import { jsAssignedValueText, jsValueIsConverted } from '../js-operand-text.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
@@ -3097,6 +3097,7 @@ function findJavaScriptAssignmentSources(
   // not the annotation, so the source's own definition is found on the line.
   const assignmentRe = /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+)?(\w+)\s*=)\s*/g;
   const rhsOwnStmt = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^;}"'`])*/;
+  const jsLineAt = (n: number): string | undefined => lines[n - 1];
   for (let lineNum = 0; lineNum < lines.length; lineNum++) {
     const line = lines[lineNum];
     const lineNumber = lineNum + 1;
@@ -3119,8 +3120,12 @@ function findJavaScriptAssignmentSources(
       const wholeCall = /^\s*([A-Za-z_$][\w$]*)\s*\(.*\)\s*;?\s*$/.exec(rhs);
       if (wholeCall && jsHelperReturnsNoParam(sourceCode, wholeCall[1]!)) continue;
       // #1784: `v = +req.query.limit`, `v = req.query.n | 0`: only a number or
-      // a boolean made of the request value.
-      if (jsValueIsConverted(rhs)) continue;
+      // a boolean made of the request value. The whole value is judged, over
+      // all its lines (`v = req.query.a == null` with `? '' : req.query.b`
+      // below); when its end is not certain it is not converted.
+      const nameColumn = (assignmentMatch.index ?? 0) + (/^(?:(?:var|let|const)\s+)?/.exec(assignmentMatch[0])?.[0].length ?? 0);
+      const wholeValue = jsAssignedValueText({ variable: varName, line: lineNumber, column: nameColumn }, jsLineAt);
+      if (wholeValue !== undefined && jsValueIsConverted(wholeValue)) continue;
 
       for (const { pattern, type } of patterns) {
         if (pattern.test(rhs)) {

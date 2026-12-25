@@ -12,6 +12,9 @@
  * assigned to a local.
  */
 
+import type { DFGDef } from '../types/index.js';
+import { defValueSpan } from './dfg-walk.js';
+
 /** How an operand reaches the value of an expression. */
 export type JsOperandVerdict =
   /** Its text can reach the value (or the expression could not be read). */
@@ -618,7 +621,7 @@ function convertingOperatorEndingAt(masked: string, k: number): string | undefin
  * prefix operator. `this`, `super` and other names end an operand instead.
  */
 const EXPRESSION_KEYWORDS: ReadonlySet<string> = new Set([
-  'return', 'typeof', 'void', 'delete', 'await', 'yield', 'throw', 'case', 'in', 'of', 'instanceof', 'else', 'do',
+  'return', 'typeof', 'void', 'delete', 'await', 'yield', 'throw', 'case', 'in', 'instanceof', 'else', 'do',
 ]);
 
 /**
@@ -626,8 +629,10 @@ const EXPRESSION_KEYWORDS: ReadonlySet<string> = new Set([
  * operand, so a `+` or `-` after it is a prefix operator: the start, an
  * opening bracket, `,`, `;`, a ternary `?` or `:`, an operator that is not
  * part of a postfix `++` / `--` or a TypeScript non-null `!`, or a keyword
- * such as `return`. `<` and `>` alone could close a type argument or a cast,
- * so they do not count.
+ * such as `return` (not after `.` or `#`, where it is a member name; `of` is
+ * left out, as it may name a variable). `<` and `>` alone could close a type
+ * argument or a cast, so they do not count, nor does `>>` when the text holds
+ * a `<` (`as Array<Array<string>> + name`), or `<<` when it holds a `>`.
  */
 function cannotEndOperand(masked: string, k: number): boolean {
   if (k < 0) return true;
@@ -636,12 +641,12 @@ function cannotEndOperand(masked: string, k: number): boolean {
   if (c === '?') return masked[k + 1] !== '.';
   if ('*%&|^~='.includes(c)) return true;
   if (c === '+' || c === '-') return masked[k - 1] !== c;
-  if (c === '>') return masked[k - 1] === '=' || masked[k - 1] === '>';
-  if (c === '<') return masked[k - 1] === '<';
+  if (c === '>') return masked[k - 1] === '=' || (masked[k - 1] === '>' && !masked.includes('<'));
+  if (c === '<') return masked[k - 1] === '<' && !masked.includes('>');
   if (isIdentChar(c)) {
     let j = k;
     while (j > 0 && isIdentChar(masked[j - 1])) j--;
-    return !isIdentChar(masked[j - 1]) && masked[prevNonSpace(masked, j)] !== '.' && EXPRESSION_KEYWORDS.has(masked.slice(j, k + 1));
+    return !isIdentChar(masked[j - 1]) && masked[j - 1] !== '#' && masked[prevNonSpace(masked, j)] !== '.' && EXPRESSION_KEYWORDS.has(masked.slice(j, k + 1));
   }
   return false;
 }
@@ -684,6 +689,9 @@ function angleOperatorIsAmbiguous(masked: string, op: string): boolean {
   return masked.replace(/[^<>]/g, '').length !== own;
 }
 
+/** A TypeScript keyword after which type operators follow (not a member name). */
+const TYPE_OPERATOR_KEYWORD = /(?<![\w$.#])(?:as|satisfies|keyof)(?![\w$])/;
+
 /**
  * #1784: true when the operand at `from`..`end` in masked text, with its
  * member chain, is converted whole to a number or a boolean: the operand of a
@@ -703,6 +711,10 @@ function convertedAt(masked: string, from: number, end: number): boolean {
   // `~` and `!` directly before a name can only be prefix operators.
   if (c === '~' || (c === '!' && masked[k + 1] !== '=')) return true;
   if ((c === '+' || c === '-') && masked[k - 1] !== c && cannotEndOperand(masked, prevNonSpace(masked, k))) return true;
+  // After a TypeScript `as` or `satisfies`, `|` and `&` may join a union or
+  // intersection type and `<` / `>` may be type brackets: no binary operator
+  // is taken for a conversion.
+  if (TYPE_OPERATOR_KEYWORD.test(masked)) return false;
   const after = skipSpace(masked, operandEnd);
   const left = convertingOperatorAt(masked, after);
   if (left && startsOperand(masked, k) && !angleOperatorIsAmbiguous(masked, left)) return true;
@@ -774,3 +786,68 @@ export function jsCallbackMayStore(text: string | undefined): boolean {
   return false;
 }
 
+/** Where a JS/TS value is assigned: the name written and its 0-based column on `line`. */
+export type JsValueAt = Pick<DFGDef, 'variable' | 'line' | 'column'>;
+
+/** Code that goes on with the expression before it. */
+const CONTINUES_EXPRESSION = /^(?:[[(`?:.+\-*\/%&|^<>=!,~]|(?:in|instanceof|as|satisfies)\b)/;
+
+/**
+ * #1773: the whole value a JS/TS `x = …` def assigns, over all its lines;
+ * undefined for any other def (`+=`, `push`, a loop variable, a pattern) or
+ * when the end of the value cannot be found.
+ */
+export function jsAssignedValueText(def: JsValueAt, lineText: (line: number) => string | undefined): string | undefined {
+  const line = lineText(def.line);
+  if (!line || def.column === undefined || !line.startsWith(def.variable, def.column)) return undefined;
+  if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
+  const span = defValueSpan(def, lineText);
+  if (!span || span.open) return undefined;
+  // A value that ends with its line goes on when the next code opens a bracket
+  // or a template, or starts with an operator, `?`, `:` or `.`: `const v =
+  // [a, b]` and `[0]` below it are one expression, and so are `v = a > 1`
+  // and `? b : c` below it, with comments between them or not. The value is
+  // then not judged.
+  const segments = span.text.split('\n');
+  const last = def.line + segments.length - 1;
+  const end = (segments.length === 1 ? span.column : 0) + segments[segments.length - 1]!.length;
+  if (CONTINUES_EXPRESSION.test(jsCodeAfter(lineText, last, end))) return undefined;
+  // The span reader does not know regex literals, so a `;` or `,` inside one
+  // could end the value early: a value with a `/` outside strings is not judged.
+  const masked = maskJsLiterals(span.text);
+  if (masked === undefined || masked.includes('/')) return undefined;
+  // A value that ends in an operator goes on below, though the span reader
+  // stopped (`const v = req.query.a >` with `1 ? b : c` on the next line).
+  const tail = masked.trimEnd();
+  if (/[-+*%&|^<>=!~?:,.([{]$/.test(tail) && !/(?:\+\+|--)$/.test(tail)) return undefined;
+  if (/(?<![\w$.#])(?:in|instanceof|typeof|void|delete|await|new|as|satisfies|keyof|yield|return)$/.test(tail)) return undefined;
+  return span.text;
+}
+
+/**
+ * The text from column `column` of `line` on, without leading spaces, line
+ * breaks and comments (a few lines at most): what the code goes on with.
+ */
+function jsCodeAfter(lineText: (line: number) => string | undefined, line: number, column: number): string {
+  let s = (lineText(line) ?? '').slice(column);
+  let inComment = false;
+  for (let n = 0; n < 16; n++) {
+    for (;;) {
+      if (inComment) {
+        const close = s.indexOf('*/');
+        if (close < 0) { s = ''; break; }
+        s = s.slice(close + 2);
+        inComment = false;
+      }
+      s = s.trimStart();
+      if (s.startsWith('//')) s = '';
+      else if (s.startsWith('/*')) { s = s.slice(2); inComment = true; continue; }
+      break;
+    }
+    if (s !== '') return s;
+    const next = lineText(line + n + 1);
+    if (next === undefined) return '';
+    s = next;
+  }
+  return s;
+}

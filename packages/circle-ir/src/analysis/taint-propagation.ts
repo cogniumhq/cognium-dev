@@ -17,7 +17,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -1631,58 +1631,6 @@ export interface PropagateTaintOptions {
    * (`ids.map(escapeHtml)`) counts as. Without it no such function is credited.
    */
   pointFreeSanitizers?: (callee: string, line: number) => readonly TaintSanitizer[];
-}
-
-/**
- * #1773: the whole value a JS/TS `x = …` def assigns, over all its lines;
- * undefined for any other def (`+=`, `push`, a loop variable, a pattern) or
- * when the end of the value cannot be found.
- */
-function jsAssignedValueText(def: DFGDef, lineText: (line: number) => string | undefined): string | undefined {
-  const line = lineText(def.line);
-  if (!line || def.column === undefined || !line.startsWith(def.variable, def.column)) return undefined;
-  if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
-  const span = defValueSpan(def, lineText);
-  if (!span || span.open) return undefined;
-  // A value that ends with its line goes on when the next code opens a bracket
-  // or a template: `const v = [a, b]` and `[0]` below it are one expression,
-  // with comments between them or not.
-  const segments = span.text.split('\n');
-  const last = def.line + segments.length - 1;
-  const end = (segments.length === 1 ? span.column : 0) + segments[segments.length - 1]!.length;
-  if (/^[[(`]/.test(jsCodeAfter(lineText, last, end))) return undefined;
-  // The span reader does not know regex literals, so a `;` or `,` inside one
-  // could end the value early: a value with a `/` outside strings is not judged.
-  const masked = maskJsLiterals(span.text);
-  return masked !== undefined && !masked.includes('/') ? span.text : undefined;
-}
-
-/**
- * The text from column `column` of `line` on, without leading spaces, line
- * breaks and comments (a few lines at most): what the code goes on with.
- */
-function jsCodeAfter(lineText: (line: number) => string | undefined, line: number, column: number): string {
-  let s = (lineText(line) ?? '').slice(column);
-  let inComment = false;
-  for (let n = 0; n < 16; n++) {
-    for (;;) {
-      if (inComment) {
-        const close = s.indexOf('*/');
-        if (close < 0) { s = ''; break; }
-        s = s.slice(close + 2);
-        inComment = false;
-      }
-      s = s.trimStart();
-      if (s.startsWith('//')) s = '';
-      else if (s.startsWith('/*')) { s = s.slice(2); inComment = true; continue; }
-      break;
-    }
-    if (s !== '') return s;
-    const next = lineText(line + n + 1);
-    if (next === undefined) return '';
-    s = next;
-  }
-  return s;
 }
 
 /**

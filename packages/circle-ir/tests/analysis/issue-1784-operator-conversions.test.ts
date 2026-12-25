@@ -12,7 +12,7 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
-import { jsOperandVerdict, jsValueIsConverted } from '../../src/analysis/js-operand-text.js';
+import { jsAssignedValueText, jsOperandVerdict, jsValueIsConverted } from '../../src/analysis/js-operand-text.js';
 
 const handler = (body: string): string => `const express = require('express');
 const mysql = require('mysql');
@@ -125,6 +125,58 @@ describe('#1784 review: a + or - that is not provably a prefix stays concatenati
   });
 });
 
+describe('#1784 re-review: a value over several lines is judged whole', () => {
+  const XSS: Array<[string, string]> = [
+    ['a test on the first line, the branches below (const)', "  const v = req.query.a == null ?\n    '' : req.query.b;"],
+    ['a test on the first line, the branches below (let)', "  let v;\n  v = req.query.a == null ?\n    '' : req.query.b;"],
+    ['a test whose branch repeats the source', "  let v;\n  v = req.query.a !== undefined ?\n    req.query.a : 'none';"],
+    ['a strict-equality test, then a request branch', "  let v;\n  v = req.query.dir === 'up' ?\n    req.query.col : 'id';"],
+    ['a test, then && on the next line', "  let v;\n  v = req.query.debug === 'true' &&\n    req.query.payload;"],
+    ['a negation, then || on the next line', "  let v;\n  v = !req.query.a ||\n    req.query.b;"],
+    ['a test, then ? and : each on its own line', "  let v;\n  v = req.query.a == null\n    ? ''\n    : req.query.b;"],
+    ['a test with a comment line before the ?', "  let v;\n  v = req.query.a == null\n    // empty when missing\n    ? ''\n    : req.query.b;"],
+    ['the parenthesised form', "  let v;\n  v = (req.query.a == null ?\n    '' : req.query.b);"],
+    ['a property target', "  const o = {};\n  o.v = req.query.a == null ?\n    '' : req.query.b;\n  const v = o.v;"],
+    ['a comparison operator ending the first line', "  const v = req.query.a >\n    1 ? req.query.b : req.query.c;"],
+    ['== ending the first line', "  let v;\n  v = req.query.a ==\n    null ? '' : req.query.b;"],
+  ];
+  for (const [label, body] of XSS) {
+    it(`reports ${label}`, async () => {
+      expect(await reports(`${body}\n  res.send('<p>' + v + '</p>');`, 'xss')).toBe(true);
+    });
+  }
+
+  it('still drops a converted value split over lines', async () => {
+    expect(await reports("  const v = +req.query.limit ||\n    10;\n" + SQL)).toBe(false);
+  });
+
+  it('jsAssignedValueText gives no value whose end is not certain', () => {
+    const at = (code: string) => {
+      const lines = code.split('\n');
+      return jsAssignedValueText({ variable: 'v', line: 1, column: lines[0]!.indexOf('v') }, n => lines[n - 1]);
+    };
+    expect(at('v = a > 1\n// c\n? b : c')).toBeUndefined();
+    expect(at('v = a >\n1 ? b : c')).toBeUndefined();
+    expect(at('v = a instanceof\nB')).toBeUndefined();
+    expect(at('v = a | 0;')?.trim()).toBe('a | 0');
+  });
+});
+
+describe('#1784 re-review: names and type brackets', () => {
+  const XSS: Array<[string, string, ('javascript' | 'typescript')?]> = [
+    ['of as a variable name', "  const of = '<p>';\n  res.send(of + name);"],
+    ['a private field named like a keyword', "  res.send(this.#case + name);"],
+    ['a private field named of', "  res.send(this.#of + name);"],
+    ['>> closing nested type arguments after as', "  let i = 0;\n  res.send(i as unknown as Array<Array<string>> + name);", 'typescript'],
+    ['a union type after as', "  let i = 0;\n  res.send((i as string | name));", 'typescript'],
+  ];
+  for (const [label, body, lang] of XSS) {
+    it(`reports ${label}`, async () => {
+      expect(await reports(`${NAME}\n${body}`, 'xss', lang)).toBe(true);
+    });
+  }
+});
+
 describe('jsValueIsConverted', () => {
   it('accepts values made only of converted operands', () => {
     for (const t of ['+q', 'q | 0', 'q > 10', '!q', '!!q', '~q', '-q', '+q.a.b', '+q.trim()', 'q.n | 0', '+q || 10', 'q === 1', '1 < q', '(+q)', 'q >> 1;']) {
@@ -133,7 +185,7 @@ describe('jsValueIsConverted', () => {
   });
 
   it('rejects everything else', () => {
-    for (const t of ['i++ + q', 'i-- + q', 'a! + q', "'a' /* c */ + q", '<string | number>q', '<Array<string>>q', '<{ html: string }>q', '<T>q > 1', 'f<T>(q) | 0', 'x => q > 1', 'this + q', 'super.x + q', 'a as number + q', '/x/ + q', '`a` + q', '} + q', ') + q', 'q', 'a + q', '+a + q', 'q || 0', "'a' + q | 0", 'q ? 1 : 0', '(q) | 0', 'q / 2', 'parseInt(q)', 'q => q > 1', '(a, +q)', 'a = q', 'q; x', '1', '', "'open", 'q |= 1', 'q || r']) {
+    for (const t of ['of + q', 'this.#case + q', 'a as unknown as Array<Array<string>> + q', '(a as string | q)', 'a satisfies T | q', 'i++ + q', 'i-- + q', 'a! + q', "'a' /* c */ + q", '<string | number>q', '<Array<string>>q', '<{ html: string }>q', '<T>q > 1', 'f<T>(q) | 0', 'x => q > 1', 'this + q', 'super.x + q', 'a as number + q', '/x/ + q', '`a` + q', '} + q', ') + q', 'q', 'a + q', '+a + q', 'q || 0', "'a' + q | 0", 'q ? 1 : 0', '(q) | 0', 'q / 2', 'parseInt(q)', 'q => q > 1', '(a, +q)', 'a = q', 'q; x', '1', '', "'open", 'q |= 1', 'q || r']) {
       expect(jsValueIsConverted(t), t).toBe(false);
     }
   });
