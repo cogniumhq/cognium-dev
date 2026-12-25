@@ -31,12 +31,16 @@
  *   - `lxml.etree.parse(...)` without `XMLParser(resolve_entities=False)`
  *     argument. We only fire if `resolve_entities=False` does NOT appear
  *     in the file.
+ *   - Not reported when the XML is provably fixed: a file bundled with the
+ *     code (`python-fixed-path.ts`) or a literal document (#1758).
  *
  * Note: the existing `xxe` taint sinks (`SAXParser.parse`, `XMLReader.parse`,
  * etc.) already fire when *tainted* XML reaches the parser. This pass is
- * the orthogonal *configuration* signal — fire even on hard-coded inputs
- * because billion-laughs is exploitable via any attacker-supplied entity
- * file even when the parse() argument itself is trusted.
+ * the orthogonal *configuration* signal — in Java it fires even on
+ * hard-coded inputs, because billion-laughs is exploitable via any
+ * attacker-supplied entity file even when the parse() argument itself is
+ * trusted. For the same reason Python's bundled-file exception does not apply
+ * when the module writes that file, or when the path is a shared directory.
  *
  * CWE is assigned PER API, by which weakness the unhardened default actually
  * leaves open (#426) — the same per-API reasoning `language-sources-pass`
@@ -54,8 +58,10 @@
  * Issue: #86, Sprint 6.
  */
 
+import type { Tree } from 'web-tree-sitter';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo, TypeInfo } from '../../types/index.js';
+import { PythonFixedPaths, pythonLiteralText } from '../python-fixed-path.js';
 import { formatXxeFix, xxeParserFix } from '../xxe-remediation.js';
 
 const JAVA_FACTORIES = new Set<string>([
@@ -166,6 +172,9 @@ export class XmlEntityExpansionPass
   readonly name = 'xml-entity-expansion';
   readonly category = 'security' as const;
 
+  /** `tree`: the file's AST. Without it, a fixed Python path is not recognised and is reported. */
+  constructor(private readonly tree?: Tree) {}
+
   run(ctx: PassContext): XmlEntityExpansionResult {
     const { graph, language } = ctx;
     const file = graph.ir.meta.file;
@@ -235,9 +244,15 @@ export class XmlEntityExpansionPass
                         /\bdefusedxml\b/.test(code);
       if (safeInFile) return { findings };
 
+      let paths: PythonFixedPaths | undefined;
       for (const call of graph.ir.calls) {
         const det = this.detectPythonCall(call);
         if (!det) continue;
+        // A binding inside a syntax error could go unseen, so such a file proves nothing.
+        if (this.tree && !this.tree.rootNode.hasError) {
+          paths ??= new PythonFixedPaths(this.tree.rootNode);
+          if (this.parsesBundledXml(paths, call)) continue;
+        }
         const line = call.location.line;
         findings.push({ line, language, ...det });
         ctx.addFinding({
@@ -402,6 +417,23 @@ export class XmlEntityExpansionPass
       };
     }
     return null;
+  }
+
+  /**
+   * Is the XML this Python call parses fixed when the application ships? Then
+   * no attacker supplies the entities, and there is nothing to report (#1758).
+   *
+   * `parse` takes a path (see `PythonFixedPaths`). `fromstring` / `XML` take
+   * the document itself, so only a literal written in the call counts, and one
+   * that declares a DTD is still reported: lxml may load what the DTD names.
+   */
+  private parsesBundledXml(paths: PythonFixedPaths, call: CallInfo): boolean {
+    const node = paths.callAt(call.location.line, call.location.column, call.method_name);
+    if (!node) return false;
+    if (call.method_name === 'parse') return paths.opensBundledFile(node);
+    const source = node.childForFieldName('arguments')?.namedChildren.find(c => c?.type !== 'comment');
+    const text = source ? pythonLiteralText(source) : null;
+    return text !== null && !/<!(?:DOCTYPE|ENTITY)/i.test(text);
   }
 
   private fixForJava(api: string): string {
