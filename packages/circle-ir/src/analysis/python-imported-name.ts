@@ -1,7 +1,7 @@
 /** What a name stands for in a Python file, read from its imports. */
 
-/** The source with comments and the text of all strings blanked, offsets kept. */
-export function pythonCodeOnly(source: string): string {
+/** The source with comments and, unless `strings` is `keep`, the text of all strings blanked; offsets kept. */
+export function pythonCodeOnly(source: string, strings: 'blank' | 'keep' = 'blank'): string {
   const out: string[] = [];
   let from = 0;
   for (let i = 0; i < source.length; i++) {
@@ -19,6 +19,7 @@ export function pythonCodeOnly(source: string): string {
       end = Math.min(source.length, end + (triple ? 3 : source[end] === ch ? 1 : 0));
     }
     if (end < 0) continue;
+    if (ch !== '#' && strings === 'keep') { i = end - 1; continue; }
     out.push(source.slice(from, i), source.slice(i, end).replace(/[^\n]/g, ' '));
     from = end;
     i = end - 1;

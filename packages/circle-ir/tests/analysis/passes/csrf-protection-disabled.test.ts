@@ -63,6 +63,43 @@ describe('CsrfProtectionDisabledPass', () => {
       expect(ctx.findings[0].line).toBe(1);
     });
 
+    it.each([
+      ['request.user', '@csrf_exempt\ndef v(request):\n    pay(request.user)'],
+      ['another name for the request', '@csrf_exempt\ndef v(req, pk):\n    req.session["n"] = pk'],
+      ['a cookie', '@csrf_exempt\nasync def v(request):\n    x = 1\n\n    return go(request.COOKIES["sid"])'],
+      ['a login decorator above', '@login_required\n@csrf_exempt\ndef v(request):\n    pass'],
+      ['a login decorator below', '@csrf_exempt\n@require_POST\n@permission_required("a.b")\ndef v(request):\n    pass'],
+      ['a method', 'class V(View):\n    @csrf_exempt\n    def post(self, request):\n        pay(self.request.user)'],
+      ['a signature over several lines', '@csrf_exempt\ndef v(\n    request: HttpRequest,\n    pk: int,\n) -> HttpResponse:\n    pay(request.user)'],
+      ['a text with the user in it', '@csrf_exempt\ndef v(request):\n    return save(f"{request.user.id}")'],
+      ['a query text before it', '@csrf_exempt\ndef v(request):\n    q = """\nSELECT 1\n"""\n    return save(q, request.user)'],
+      ['a helper in the file', '@csrf_exempt\ndef v(request, pk):\n    return _save(pk, request)\n\ndef _save(pk, req):\n    pay(req.user, pk)'],
+      ['a call that reads the user', '@csrf_exempt\ndef v(request):\n    return save(get_user(request))'],
+      ['a login of its own', '@csrf_exempt\ndef v(request):\n    login(request, find(request.POST["name"]))'],
+      ['a name for the user', '@csrf_exempt\ndef v(request):\n    return save(getattr(request, "user", None))'],
+      ['a login decorator of the project', '@csrf_exempt\n@require_login\ndef v(request):\n    pass'],
+      ['a helper given the request by name', '@csrf_exempt\ndef v(request, pk):\n    return _save(pk, req=request)\n\ndef _save(pk, req):\n    pay(req.user, pk)'],
+      ['a helper called over several lines', '@csrf_exempt\ndef v(request):\n    return _save(\n        max(1, 2),\n        request,\n    )\n\ndef _save(n, req):\n    pay(req.user, n)'],
+      ['a class of the file that gets the request', '@csrf_exempt\ndef v(request):\n    return Saver(request).run()\n\nclass Saver:\n    def __init__(self, request):\n        self.user = request.user'],
+      ['an admin decorator', '@csrf_exempt\n@admin_only\ndef v(request):\n    pass'],
+      ['the cookie header', '@csrf_exempt\ndef v(request):\n    return go(request.META["HTTP_COOKIE"])'],
+      ['a class, which is not read', '@csrf_exempt\nclass V(View):\n    pass'],
+    ])('is critical for a view that uses the session: %s', (_name, code) => {
+      const [finding] = run(code, 'python').findings;
+      expect([finding.severity, finding.level]).toEqual(['critical', 'error']);
+    });
+
+    it.each([
+      ['an API key', '@csrf_exempt\n@authorize\ndef v(request):\n    return save(request.headers["X-Api-Key"])'],
+      ['a webhook', '@csrf_exempt\n@require_POST\ndef v(request):\n    return save(request.body)'],
+      ['a helper in the file', '@csrf_exempt\ndef v(request):\n    return _save(request)\n\ndef _save(request):\n    return keep(request.body)'],
+      ['a comment about the session', '@csrf_exempt\ndef v(request):\n    # request.user is not set here\n    return save(request.body)'],
+      ['a session in the next view', '@csrf_exempt\ndef v(request):\n    return 1\n\ndef w(request):\n    pay(request.user)'],
+    ])('is medium for a view that does not: %s', (_name, code) => {
+      const [finding] = run(code, 'python').findings;
+      expect([finding.severity, finding.level]).toEqual(['medium', 'warning']);
+    });
+
     it('does not flag a view with no exemption', () => {
       const ctx = run('@login_required\ndef transfer(request):\n    pass', 'python');
       expect(ctx.findings).toHaveLength(0);
