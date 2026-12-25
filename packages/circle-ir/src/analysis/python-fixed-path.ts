@@ -187,6 +187,12 @@ function joinPaths(left: string, right: string): string {
   return left.endsWith('/') ? left + right : `${left}/${right}`;
 }
 
+/** `unpack_archive` for a call of `unpack` after `from shutil import unpack_archive as unpack`. */
+function calledName(fn: SyntaxNode, qualified: string | null): string {
+  if (qualified?.startsWith('shutil.')) return qualified.slice('shutil.'.length);
+  return fn.type === 'attribute' ? fn.childForFieldName('attribute')?.text ?? '' : fn.text;
+}
+
 /** The directory of `path`; of the current directory or a module's, the one above. */
 function parentOf(path: string): string {
   const cut = path.lastIndexOf('/');
@@ -280,6 +286,8 @@ function mayUnpackTo(folder: string, target: Location): boolean {
       segments[segments.length - 1].startsWith(start.name));
   }
   const from = locate(folder);
+  // A program that names a file by its absolute path does not look for it where it runs.
+  if (from.from === 'cwd' && target.from === '/' && from.segments.every(s => s === '..')) return false;
   if (above.some(segments => mayBeSame(from, { ...target, segments }))) return true;
   if (from.from !== target.from && target.from === 'cwd' && CODE_FOLDER_RE.test(folder)) return true;
   // The working directory, the file system root or the like holds all that is not further up.
@@ -691,7 +699,7 @@ export class PythonFixedPaths {
     const { positional, keywords } = args;
     const name = this.qualifiedName(fn);
     const object = fn.type === 'attribute' ? fn.childForFieldName('object') : null;
-    const method = fn.type === 'attribute' ? fn.childForFieldName('attribute')?.text ?? '' : fn.text;
+    const method = calledName(fn, name);
     const text = (node: SyntaxNode | null | undefined): string => (node ? this.pathText(node) : UNKNOWN);
 
     if (name && WRITES_SECOND_ARG.has(name)) {
@@ -780,7 +788,7 @@ export class PythonFixedPaths {
     if (!fn) return null;
     const args = callArguments(call);
     const name = this.qualifiedName(fn);
-    const method = fn.type === 'attribute' ? fn.childForFieldName('attribute')?.text ?? '' : fn.text;
+    const method = calledName(fn, name);
     const object = fn.type === 'attribute' ? fn.childForFieldName('object') : null;
 
     if (WRITES_UNKNOWN.has(method)) return 'unknown';

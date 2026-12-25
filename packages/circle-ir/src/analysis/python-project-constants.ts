@@ -5,7 +5,8 @@
  * **Files the project writes** (cognium-dev#1774). `upload.save('data/in.xml')`
  * in one module makes `ET.parse('data/in.xml')` in another parse the upload.
  * Any write counts, whatever it writes: that the content is harmless cannot be
- * shown, and the same-file check does not ask either. A test file does not
+ * shown, and the same-file check does not ask either. A test file, by its path
+ * and by its code (`tests/upload.py` may be the upload view), does not
  * count for other files: it does not run with the application, and what it
  * writes is its own input (`tmp_path / 'in.xml'`). What it parses itself is
  * still compared with what it writes.
@@ -333,16 +334,102 @@ class ModuleIndex {
   }
 }
 
-/** Django's `tests.py` and pytest's `conftest.py`, which `isTestPath` does not know. */
-const PYTHON_TEST_FILE_RE = /(?:^|\/)(?:tests|conftest)\.py$/;
+/** Only pytest loads a file of this name. */
+const CONFTEST_RE = /(?:^|\/)conftest\.py$/;
+
+/** What Django names a test module, which `isTestPath` does not know. */
+const DJANGO_TESTS_RE = /(?:^|\/)tests\.py$/;
+
+/** Modules only test code imports. */
+const TEST_MODULE_RE = /^(?:pytest|unittest|django\.test|rest_framework\.test)(?:\.|$)/;
+
+/** Arguments pytest itself supplies. Not `request`, which a view takes too. */
+const PYTEST_FIXTURES: ReadonlySet<string> = new Set([
+  'tmp_path',
+  'tmp_path_factory',
+  'tmpdir',
+  'tmpdir_factory',
+  'monkeypatch',
+  'capsys',
+  'capfd',
+  'caplog',
+  'recwarn',
+]);
+
+const nameOf = (node: SyntaxNode): string => node.childForFieldName('name')?.text ?? '';
+
+/** The functions and classes directly in a module or in the body of a class, and their decorators. */
+function definitionsIn(body: SyntaxNode | null): Array<{ node: SyntaxNode; decorated: boolean }> {
+  return (body?.namedChildren ?? []).flatMap(child => {
+    const inner = child?.type === 'decorated_definition' ? child.childForFieldName('definition') : child;
+    if (inner?.type !== 'function_definition' && inner?.type !== 'class_definition') return [];
+    return [{ node: inner, decorated: inner !== child }];
+  });
+}
+
+function contains(node: SyntaxNode, type: string): boolean {
+  return node.type === type || node.namedChildren.some(child => child !== null && contains(child, type));
+}
 
 /**
- * Tells the project's test files. The folder all files share is left out: a
+ * Is the module test code, going by what it holds? A name says little:
+ * `class TestResult(models.Model)` and `def test_connection()` are found in
+ * applications. When in doubt it is not a test, so that its writes count.
+ */
+function holdsTests(root: SyntaxNode): boolean {
+  for (const node of root.namedChildren) {
+    if (node?.type !== 'import_statement' && node?.type !== 'import_from_statement') continue;
+    const from = node.childForFieldName('module_name');
+    const names = node.childrenForFieldName('name')
+      .map(n => (n?.type === 'aliased_import' ? n.childForFieldName('name') : n)?.text ?? '');
+    // `from django import test`
+    if ((from ? [from.text, ...names.map(n => `${from.text}.${n}`)] : names).some(m => TEST_MODULE_RE.test(m))) return true;
+  }
+
+  const isTest = (node: SyntaxNode): boolean => node.type === 'function_definition' && nameOf(node).startsWith('test_');
+  const top = definitionsIn(root);
+  const tests: SyntaxNode[] = [];
+  let onlyTests = true;
+  for (const { node, decorated } of top) {
+    if (node.type === 'function_definition') {
+      if (isTest(node)) tests.push(node);
+      if (decorated || !isTest(node)) onlyTests = false;
+      continue;
+    }
+    const methods = definitionsIn(node.childForFieldName('body')).map(d => d.node).filter(isTest);
+    const bases = (node.childForFieldName('superclasses')?.namedChildren ?? []).map(b => b?.text ?? '');
+    // `class ReportTest(ApiTestCase)`, whose base is another file of the project.
+    if (methods.length > 0 && bases.some(b => /TestCase$/.test(b))) return true;
+    if (nameOf(node).startsWith('Test')) tests.push(...methods);
+    if (decorated || bases.length > 0 || !nameOf(node).startsWith('Test')) onlyTests = false;
+  }
+  const takesFixture = (test: SyntaxNode): boolean =>
+    (test.childForFieldName('parameters')?.namedChildren ?? [])
+      .some(p => p !== null && PYTEST_FIXTURES.has(p.type === 'typed_parameter' ? p.namedChildren[0]?.text ?? '' : p.text));
+  return tests.some(takesFixture) || (onlyTests && tests.some(test => contains(test, 'assert_statement')));
+}
+
+async function readsAsTest(filePath: string, code: string): Promise<boolean> {
+  if (!/\b(?:pytest|unittest|test_\w+)|\btest\b/.test(code)) return false;
+  let tree: Awaited<ReturnType<typeof parse>> | undefined;
+  try {
+    tree = await parse(code, 'python');
+    return holdsTests(tree.rootNode);
+  } catch (err) {
+    logger.debug('pythonFixedImports: file not read', { file: filePath, message: String(err) });
+    return false;
+  } finally {
+    disposeTree(tree);
+  }
+}
+
+/**
+ * Tells the files that lie where tests do. The folder all files share is left out: a
  * project checked out under `test/` is not all tests. So are `testing/` and
  * `spec/`, which `isTestPath` knows from other languages: in Python they are
  * as often part of the application.
  */
-function testFiles(files: ReadonlyArray<{ filePath: string }>): (filePath: string) => boolean {
+function testPaths(files: ReadonlyArray<{ filePath: string }>): (filePath: string) => boolean {
   let shared: string[] | undefined;
   for (const { filePath } of files) {
     const folders = pathSegments(filePath).slice(0, -1);
@@ -353,7 +440,7 @@ function testFiles(files: ReadonlyArray<{ filePath: string }>): (filePath: strin
   const start = shared?.length ?? 0;
   return filePath => {
     const path = pathSegments(filePath).slice(start).filter(s => !/^(?:testing|spec)$/i.test(s)).join('/');
-    return isTestPath(path) || PYTHON_TEST_FILE_RE.test(path);
+    return isTestPath(path) || DJANGO_TESTS_RE.test(path);
   };
 }
 
@@ -385,7 +472,8 @@ export async function pythonFixedImports(
   const code = (file: string): string => codeOf.get(file) ?? '';
   const facts = memo(file => readFacts(file, code(file)));
   const imports = memo(file => readImports(code(file)));
-  const isTest = memo(testFiles(files));
+  const atTestPath = testPaths(files);
+  const isTest = memo(async file => CONFTEST_RE.test(file) || (atTestPath(file) && await readsAsTest(file, code(file))));
   const words = memo(file => new Set(code(file).match(/[\p{L}\p{N}_]+/gu)));
 
   // Is the module only ever read as `module.name` outside its own file?
@@ -415,9 +503,9 @@ export async function pythonFixedImports(
       .filter(([, value]) => value === text || value.startsWith(`${text}/`))
       .map(([second]) => second);
     for (const other of paths) {
-      if (isTest(other)) continue;
       const mentioned = words(other);
       if (!sameFolder.some(second => mentioned.has(second)) || !WRITER_WORDS.some(w => mentioned.has(w))) continue;
+      if (await isTest(other)) continue;
       if ((await facts(other)).writesFiles) return false;
     }
     return true;
@@ -449,21 +537,20 @@ export async function pythonFixedImports(
     return listed;
   };
 
-  const writesOf = async (file: string): Promise<readonly string[]> => {
-    if (!mayWriteFiles(code(file))) return [];
-    // A write into `conf.UPLOADS` needs its value, not that the folder is a bundled one.
-    return readWrites(file, code(file), await importedConstants(file, constant));
-  };
+  // A write into `conf.UPLOADS` needs its value, not that the folder is a bundled one.
+  const writesOf = async (file: string): Promise<string[]> =>
+    readWrites(file, code(file), await importedConstants(file, constant));
 
   const all = new Set<string>();
   for (const file of paths) {
-    if (!isTest(file)) for (const path of await writesOf(file)) all.add(path);
+    if (!mayWriteFiles(code(file)) || await isTest(file)) continue;
+    for (const path of await writesOf(file)) all.add(path);
   }
 
   const written = [...all];
   for (const { filePath } of parsers) {
     const constants = await importedConstants(filePath, async (file, name) => await constant(file, name) && await bundled(file, name));
-    const writes = isTest(filePath) ? [...written, ...await writesOf(filePath)] : written;
+    const writes = mayWriteFiles(code(filePath)) && await isTest(filePath) ? [...written, ...await writesOf(filePath)] : written;
     if (constants.size > 0 || writes.length > 0) out.set(filePath, { constants, writes });
   }
   return out;
