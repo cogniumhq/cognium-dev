@@ -116,6 +116,29 @@ function goKeyFuncChecksMethod(body: string): boolean {
   return /\.\s*Method\b/.test(body) || /\bHeader\s*\[\s*"alg"\s*\]/.test(body) || /\bAlg\s*\(\s*\)/.test(body);
 }
 
+/**
+ * True when an inline Go key function has a `return <key>, ...` whose first
+ * value is not `nil` (string scan, no backtracking).
+ */
+function goKeyFuncReturnsKey(body: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = body.indexOf('return', from);
+    if (at < 0) return false;
+    from = at + 6;
+    const before = at > 0 ? body[at - 1] : ' ';
+    const after = body[from] ?? '';
+    if (/\w/.test(before) || !/\s/.test(after)) continue;
+    let end = from;
+    while (end < body.length && body[end] !== '\n' && body[end] !== ';' && body[end] !== '}') end++;
+    const stmt = body.slice(from, end);
+    const comma = stmt.indexOf(',');
+    if (comma < 0) continue;
+    const first = stmt.slice(0, comma).trim();
+    if (first && first !== 'nil') return true;
+  }
+}
+
 interface Detection {
   pattern: string;
   api: string;
@@ -300,7 +323,7 @@ export class JwtVerifyDisabledPass
       if (pinned) return out;
       // Only a key function that can hand back a key counts (not one that
       // always returns `nil, err`).
-      if (!/\breturn\s+(?!nil\s*,)[^\n;}]+,/.test(keyExpr)) return out;
+      if (!goKeyFuncReturnsKey(keyExpr)) return out;
       out.push({ pattern: 'key function does not check the signing method', api });
       return out;
     }
