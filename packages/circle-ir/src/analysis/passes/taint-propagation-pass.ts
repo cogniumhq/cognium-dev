@@ -11,7 +11,7 @@
  * Depends on: sink-filter, constant-propagation
  */
 
-import type { MethodInfo, TaintFlowInfo } from '../../types/index.js';
+import type { DFGDef, MethodInfo, TaintFlowInfo } from '../../types/index.js';
 import type { CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
@@ -23,7 +23,7 @@ import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '..
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
-import { inPlaceUpdateSpan, isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
+import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
@@ -538,6 +538,55 @@ function makeConstPropVeto(
     const use = (graph.usesByLine.get(line) ?? []).find(u => u.variable === v && u.def_id != null);
     return use ? graph.defById.get(use.def_id!) : undefined;
   };
+  const sanitizersByLine = new Map<number, NonNullable<SinkFilterResult['sanitizers']>>();
+  for (const san of sanitizers ?? []) {
+    const at = sanitizersByLine.get(san.line);
+    if (at) at.push(san);
+    else sanitizersByLine.set(san.line, [san]);
+  }
+  /**
+   * Whether the value `def` is given reads `name` itself. The graph links by
+   * line, so `if (name === 'desc') v = 'desc';` links `name` to `v`; and
+   * `v = TABLE[name]` reads the table's value, not `name`.
+   */
+  const valueReads = (def: DFGDef, name: string): boolean => {
+    const text = defValueSpan(def, l => lines[l - 1])?.text
+      .replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, '""')
+      .replace(/(?<=[\w$\])])\[\s*[\w$.]+\s*\]/g, '');
+    return text !== undefined && new RegExp(`(?<![\\w$.])${escape(name)}(?![\\w$])`).test(text);
+  };
+  /**
+   * JS/TS: true when a definition of `variable` that reaches `line` is
+   * computed, through the def-use graph, from the local the source on
+   * `sourceLine` is assigned to, when const-prop has no record of that local,
+   * and no sanitizer for `sinkType` covers the way.
+   */
+  const derivesFromUnseenSource = (variable: string, line: number, sourceLine: number, sinkType?: string): boolean => {
+    if (!sources.some(s => s.line === sourceLine && !CONTAINER_READ_SOURCES.has(s.type))) return false;
+    const own = (graph.defsByLine.get(line) ?? []).filter(d => d.variable === variable).map(d => d.id);
+    const starts = own.length > 0 ? own : (graph.usesByLine.get(line) ?? [])
+      .filter(u => u.variable === variable && u.def_id != null).map(u => u.def_id!);
+    return starts.some(start => {
+      const seen = new Set<number>();
+      const stack = [start];
+      while (stack.length > 0 && seen.size < 256) {
+        const id = stack.pop()!;
+        if (seen.has(id) || graph.taintBarrierDefIds.has(id)) continue;
+        seen.add(id);
+        const def = graph.defById.get(id);
+        if (!def || def.line < sourceLine) continue;
+        if (id !== start && def.line === sourceLine && def.kind === 'local' &&
+            !constProp.symbols.has(def.variable) && !constProp.tainted.has(def.variable)) {
+          return sinkType === undefined || hasUncoveredChain(start, sinkType, sourceLine, graph, sanitizersByLine, lines);
+        }
+        for (const chain of graph.chainsByToDef.get(id) ?? []) {
+          const from = graph.defById.get(chain.from_def);
+          if (from && valueReads(def, from.variable)) stack.push(from.id);
+        }
+      }
+      return false;
+    });
+  };
   return (step, sourceLine, sinkLine, sinkType, encodedUpstream) => {
     // cognium-dev#1198 — heap-field stamped sources are not in constProp.tainted.
     if (
@@ -610,6 +659,11 @@ function makeConstPropVeto(
     // which vetoed every C# flow through one while `var s = q;` passed. Dead
     // code and resolved constants (the reasons above) still apply.
     if (language === 'csharp') return false;
+    // The same in JS/TS for a variable declared first and assigned later
+    // (`let v; v = name;`): const-prop skips the locals an arrow function
+    // declares, so it records the assignment without knowing what `name` holds.
+    if ((language === 'javascript' || language === 'typescript') &&
+        derivesFromUnseenSource(step.variable, step.line, sourceLine, sinkType)) return false;
     // cognium-dev#1372: const-prop does not model `global.x` / `globalThis.x`
     // properties, so "not tainted" for one means "never looked".
     if ((language === 'javascript' || language === 'typescript') &&
