@@ -1905,6 +1905,34 @@ function isCSharpClasslessSqlExecuteOnDelegateArg(
 }
 
 /**
+ * A receiverless (or `this.`) classless `Execute*` call that names a method
+ * declared on an enclosing type in the same file binds to that method, not to
+ * the ADO.NET / Dapper sink: C# resolves an unqualified call to the type's own
+ * members first, and a Dapper extension method always needs a receiver
+ * (csredis `ExecuteScalar(key, handler)`, FluentFTP `Execute("MKD " + path)`,
+ * #1715 S2).
+ */
+function isCSharpClasslessSqlExecuteOnOwnMethod(
+  call: CallInfo,
+  pattern: SinkPattern,
+  language: SupportedLanguage | undefined,
+  types: TypeInfo[] | undefined,
+): boolean {
+  if (language !== 'csharp' || !types || types.length === 0) return false;
+  if (pattern.type !== 'sql_injection' || pattern.class) return false;
+  if (!CSHARP_CLASSLESS_SQL_EXECUTE_METHODS.has(call.method_name)) return false;
+  const receiver = call.receiver?.trim();
+  if (receiver && receiver !== 'this') return false;
+  const line = call.location.line;
+  return types.some(
+    (t) =>
+      t.start_line <= line &&
+      line <= t.end_line &&
+      t.methods.some((m) => m.name === call.method_name),
+  );
+}
+
+/**
  * True when a C# `ExecuteAsync` call is a GraphQL document execution, not
  * Dapper / ADO.NET SQL (#1662).
  *
@@ -3251,6 +3279,10 @@ function findSinks(
         }
 
         if (isCSharpClasslessSqlExecuteOnDelegateArg(call, pattern, language)) {
+          continue;
+        }
+
+        if (isCSharpClasslessSqlExecuteOnOwnMethod(call, pattern, language, types)) {
           continue;
         }
 
