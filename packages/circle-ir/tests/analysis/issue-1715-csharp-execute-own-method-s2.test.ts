@@ -175,4 +175,78 @@ public class Repo : SqlConnection {
   }
 }`);
   });
+
+  // An own wrapper that runs its argument as SQL is still the SQL sink at the
+  // call site: the inline concatenation is the injection.
+  const ctrl = (wrapper: string, call: string) => `
+using Dapper;
+using System.Data.SqlClient;
+using Microsoft.AspNetCore.Mvc;
+
+[ApiController]
+public class Api : ControllerBase {
+  private readonly SqlConnection _c;
+  public Api(SqlConnection c) { _c = c; }
+${wrapper}
+  [HttpDelete]
+  public IActionResult Del([FromQuery] string id) {
+    ${call}
+    return Ok();
+  }
+}`;
+
+  it.each([
+    ['Dapper wrapper, receiverless call', 'private int Execute(string sql) { return _c.Execute(sql); }', `Execute("DELETE FROM t WHERE id='" + id + "'");`],
+    ['Dapper wrapper, this. call', 'private int Execute(string sql) { return _c.Execute(sql); }', `this.Execute("DELETE FROM t WHERE id='" + id + "'");`],
+    [
+      'CommandText wrapper',
+      'private int Execute(string sql) { var cmd = _c.CreateCommand(); cmd.CommandText = sql; return cmd.ExecuteNonQuery(); }',
+      `Execute("DELETE FROM t WHERE id='" + id + "'");`,
+    ],
+    [
+      'SqlCommand wrapper',
+      'private int ExecuteScalar(string sql) { using (var cmd = new SqlCommand(sql, _c)) { return (int)cmd.ExecuteScalar(); } }',
+      `ExecuteScalar("SELECT n FROM t WHERE id='" + id + "'");`,
+    ],
+    [
+      'only an Execute(Action) overload is declared',
+      'private void Execute(System.Action a) { a(); }',
+      `this.Execute("DELETE FROM t WHERE id='" + id + "'");`,
+    ],
+  ])('own SQL wrapper still fires: %s', async (_name, wrapper, call) => {
+    await expectFires(ctrl(wrapper, call));
+  });
+
+  it('own SQL wrapper in a plain repository class still fires', async () => {
+    await expectFires(`
+using System.Data.SqlClient;
+
+public class Repo {
+  private readonly SqlConnection _c;
+  public Repo(SqlConnection c) { _c = c; }
+
+  private int Execute(string sql) {
+    using (var cmd = new SqlCommand(sql, _c)) { return cmd.ExecuteNonQuery(); }
+  }
+
+  public void Delete(string id) {
+    Execute("DELETE FROM t WHERE id='" + id + "'");
+  }
+}`);
+  });
+
+  it('receiverless call to an Execute(Action)-only class with a SQL string still fires', async () => {
+    await expectFires(`
+using Dapper;
+using System;
+using System.Data.SqlClient;
+
+public class Repo : SqlConnection {
+  private void Execute(Action a) { a(); }
+
+  public void Delete(string id) {
+    Execute("DELETE FROM t WHERE id='" + id + "'");
+  }
+}`);
+  });
 });
