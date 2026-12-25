@@ -200,6 +200,13 @@ ${body}
       ['a destructured field', '  const { q } = req.query;\n' + limit('q')],
       ['split only on one path', "  let ids = req.query.ids;\n  if (typeof ids === 'string') ids = ids.split(',');\n" + limit('ids')],
       ['replaced by ||=', '  let ids = [];\n  ids ||= req.query.ids;\n  ids = [];\n  ids ||= req.query.ids;\n' + limit('ids')],
+      ['a library method given the bag', "  const v = mapper.map(req.body);\n" + limit('v')],
+      ['a library method given a field', "  const v = R.filter(Boolean, req.body.q);\n" + limit('v')],
+      ['a member of this given a field', "  const v = this.repo.filter(req.query.q);\n" + limit('v')],
+      ['a library string method given a field', "  const v = sanitizer.trim(req.query.q);\n" + limit('v')],
+      ['a library wrapper given the bag first', "  const v = lib.wrap(req.body).trim();\n" + limit('v')],
+      ['an assignment in a condition', "  let v = '';\n  if ((v = req.query.q) !== undefined) {\n" + limit('v') + '\n  }'],
+      ['a value indexed on the next line', '  const v = [req.body.q, req.body.p]\n    [0];\n' + limit('v')],
       ['the same name destructured elsewhere', '  const { ids } = req.query;\n' + limit('ids') + "\n});\napp.get('/two', (req, res) => {\n  const ids = req.query.ids.split(',');\n  res.json(ids);"],
     ];
     for (const [name, body] of cases) {
@@ -211,6 +218,8 @@ ${body}
     const counted: Array<[string, string]> = [
       ['a split local', "  const ids = (req.query.ids || '').split(',');\n" + limit('ids')],
       ['a split with a default list', "  const ids = req.query.ids?.split(',') || [];\n" + limit('ids')],
+      ['a request field split by a variable', "  const ids = req.query.ids.split(sep);\n" + limit('ids')],
+      ['a slice of a split local', "  const ids = String(req.query.ids).split(',');\n  const up = ids.slice(from);\n" + limit('up')],
       ['Array.from', '  const ids = Array.from(req.query.ids);\n' + limit('ids')],
       ['String(…)', '  const s = String(req.query.q);\n' + limit('s')],
       ['a string built with +', "  const s = '<p>' + req.query.q + '</p>';\n" + limit('s')],
@@ -256,7 +265,7 @@ ${body}
 describe('jsValueIsCounted', () => {
   it('accepts arrays and strings by construction', () => {
     for (const t of ["[a, b]", "'x'", '`x`', "q.split(',')", "(a || '').split(',')", "q?.split(',') ?? []", 'Array.from(q)',
-      'Object.keys(req.body)', 'String(q).trim()', "q.split(',').map((x) => x.id).filter(Boolean)", 'rows[0].name.trim()',
+      'Object.keys(req.body)', 'String(q).trim()', "q.split(',').map((x) => x.id).filter(Boolean)", 'rows[0].name.trim()', 'req.body.ids.map((x) => x.id)', 'q.slice(0, 10)',
       "'<p>' + q + '</p>'", "q + ''", '`<p>${q.a[`x`]}</p>`', "('a' + q)", "1 + q + 'x'", "'a' + q || 'b'"]) {
       expect(jsValueIsCounted(t), t).toBe(true);
     }
@@ -264,7 +273,7 @@ describe('jsValueIsCounted', () => {
 
   it('rejects everything else', () => {
     for (const t of ['q', 'req.query.q', "req.query.q || ''", '{ ...req.query }', 'q.split(\',\')[0]', 'q.find(Boolean)', 'getIds(q)',
-      'split(q)', 'JSON.parse(q)', 'await load(q)', 'a ? [] : q', '[] || q', 'a + b', '1 + 2', "'a' + b || c", "'a' + b - 1", "'a' + b ? q : c", "'a' === b", '(q)', "(x) => 'a'", '`${q', "-'a'", "q.split(',').length", '', "'open"]) {
+      'split(q)', 'mapper.map(q)', 'R.map(clean, q)', 'this.repo.filter(q)', 'lib.map?.(q)', 'lib.wrap(q).trim()', 'ctx.mapper.map(q)', '`${q}`[0]', 'JSON.parse(q)', 'await load(q)', 'a ? [] : q', '[] || q', 'a + b', '1 + 2', "'a' + b || c", "'a' + b - 1", "'a' + b ? q : c", "'a' === b", '(q)', "(x) => 'a'", '`${q', "-'a'", "q.split(',').length", '', "'open"]) {
       expect(jsValueIsCounted(t), t).toBe(false);
     }
   });

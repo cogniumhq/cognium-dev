@@ -49,9 +49,10 @@ const CONSTANT_WORDS: ReadonlySet<string> = new Set(['undefined', 'null', 'true'
 const KEEPS_MAPPED: ReadonlySet<string> = new Set(['join', 'slice', 'filter', 'sort', 'reverse', 'toString']);
 
 /**
- * Methods that return an array or a string. Called on a parsed request object
- * they throw, because its fields are never functions, so the `length` of the
- * result is always a count.
+ * Methods that return an array or a string when called on one. Called on a
+ * parsed request object they throw, because its fields are never functions, so
+ * the `length` of the result is a count. That says nothing about a library
+ * object with such a method (`mapper.map(req.body)`): see `passesNoData`.
  */
 const RETURNS_COUNTED: ReadonlySet<string> = new Set([
   'split', 'map', 'filter', 'slice', 'concat', 'sort', 'reverse', 'flat', 'flatMap', 'fill', 'join',
@@ -63,6 +64,12 @@ const RETURNS_COUNTED: ReadonlySet<string> = new Set([
 const COUNTED_CALLS: ReadonlySet<string> = new Set([
   'Array.from', 'Array.of', 'Object.keys', 'Object.values', 'Object.entries', 'String',
 ]);
+
+/** The request members a handler reads client values from (`req.query.ids`). */
+const REQUEST_VALUE = /^(?:(?:req|request)|ctx(?:\.request)?)\.(?:query|body|params|headers|cookies)\b/;
+
+/** Built-ins an argument may name without passing any data. */
+const PLAIN_ARGUMENTS: ReadonlySet<string> = new Set(['Boolean', 'Number', 'String', 'parseInt', 'parseFloat', ...CONSTANT_WORDS]);
 
 /** Longest expression judged; a longer one is `raw`. */
 const MAX_EXPRESSION = 4000;
@@ -263,18 +270,35 @@ function isLiteral(arg: string): boolean {
  * always a string (`'<p>' + q`). Each side of a top-level `||` or `??` must
  * qualify. False for anything else, including a plain request field.
  */
-export function jsValueIsCounted(text: string): boolean {
+export function jsValueIsCounted(text: string, nameIsCounted: (name: string) => boolean = () => false): boolean {
   if (text.length > MAX_EXPRESSION) return false;
   const masked = maskJsLiterals(text);
-  return masked !== undefined && maskedValueIsCounted(masked);
+  return masked !== undefined && maskedValueIsCounted(masked, nameIsCounted);
 }
 
-function maskedValueIsCounted(masked: string): boolean {
+/**
+ * True when the masked argument list holds only literals and built-in names, so
+ * the call can hand nothing from the client to an unknown receiver.
+ */
+function passesNoData(args: string): boolean {
+  let from = 0;
+  for (const comma of [...topLevelCommas(args), args.length]) {
+    const arg = args.slice(from, comma).trim();
+    from = comma + 1;
+    if (arg === '' || PLAIN_ARGUMENTS.has(arg) || /^-?\d+$/.test(arg)) continue;
+    const quote = arg[0];
+    if ((quote === '"' || quote === "'" || quote === '`') && arg.indexOf(quote, 1) === arg.length - 1 && !arg.includes('${')) continue;
+    return false;
+  }
+  return true;
+}
+
+function maskedValueIsCounted(masked: string, nameIsCounted: (name: string) => boolean): boolean {
   let i = 0;
   // Whether the current side of `||` / `??` has an array or string operand.
   let sideCounted = false;
   for (;;) {
-    const operand = readOperand(masked, skipSpace(masked, i));
+    const operand = readOperand(masked, skipSpace(masked, i), nameIsCounted);
     if (!operand) return false;
     sideCounted ||= operand.counted;
     i = skipSpace(masked, operand.end);
@@ -308,7 +332,11 @@ function templateEnd(masked: string, open: number): number {
  * The operand at `start` in masked text and whether it is an array or a string
  * by construction; undefined when it is not a literal, a name or a member chain.
  */
-function readOperand(masked: string, start: number): { end: number; counted: boolean } | undefined {
+function readOperand(
+  masked: string,
+  start: number,
+  nameIsCounted: (name: string) => boolean,
+): { end: number; counted: boolean } | undefined {
   let i = start;
   let counted: boolean;
   const c = masked[i];
@@ -320,7 +348,7 @@ function readOperand(masked: string, start: number): { end: number; counted: boo
   } else if (c === '[' || c === '(') {
     const close = closingBracket(masked, i);
     if (close < 0) return undefined;
-    counted = c === '[' || maskedValueIsCounted(masked.slice(i + 1, close));
+    counted = c === '[' || maskedValueIsCounted(masked.slice(i + 1, close), nameIsCounted);
     i = close + 1;
   } else if (c !== undefined && c >= '0' && c <= '9') {
     while (isIdentChar(masked[i])) i++;
@@ -329,10 +357,14 @@ function readOperand(masked: string, start: number): { end: number; counted: boo
     const base = readIdentifier(masked, i);
     if (!base || base === 'new' || base === 'await' || base === 'typeof' || base === 'void') return undefined;
     i += base.length;
-    counted = false;
+    counted = nameIsCounted(base);
   }
   // The plain dotted name read so far, for `Array.from(…)`.
   let path = masked.slice(start, i);
+  // Whether the object the last member was read from is itself counted, and
+  // whether an earlier call was given data that its result may hold.
+  let receiverCounted = false;
+  let holdsData = false;
   for (;;) {
     let j = skipSpace(masked, i);
     if (masked[j] === '?' && masked[j + 1] === '.') j += isIdentStart(masked[skipSpace(masked, j + 2)]) ? 1 : 2;
@@ -342,12 +374,21 @@ function readOperand(masked: string, start: number): { end: number; counted: boo
       if (!member) return undefined;
       i = at + member.length;
       path = `${path}.${member}`;
+      receiverCounted = counted;
       counted = false;
     } else if (masked[j] === '(' || masked[j] === '[') {
       const close = closingBracket(masked, j);
       if (close < 0) return undefined;
-      counted = masked[j] === '(' &&
-        (COUNTED_CALLS.has(path) || (path.includes('.') && RETURNS_COUNTED.has(path.slice(path.lastIndexOf('.') + 1))));
+      if (masked[j] === '(') {
+        const dot = path.lastIndexOf('.');
+        const noData = passesNoData(masked.slice(j + 1, close));
+        counted = COUNTED_CALLS.has(path) || (dot >= 0 && RETURNS_COUNTED.has(path.slice(dot + 1)) &&
+          (receiverCounted || REQUEST_VALUE.test(path) || (noData && !holdsData)));
+        holdsData ||= !noData;
+      } else {
+        counted = false;
+      }
+      receiverCounted = false;
       path = '';
       i = close + 1;
     } else {

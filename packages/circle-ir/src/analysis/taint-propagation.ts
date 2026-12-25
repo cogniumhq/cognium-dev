@@ -1637,6 +1637,14 @@ function jsAssignedValueText(def: DFGDef, lineText: (line: number) => string | u
   if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
   const span = defValueSpan(def, lineText);
   if (!span || span.open) return undefined;
+  // A value that ends with its line goes on when the next line opens a bracket
+  // or a template: `const v = [a, b]` and `[0]` below it are one expression.
+  const last = def.line + span.text.split('\n').length - 1;
+  if ((lineText(last) ?? '').trimEnd().endsWith(span.text.slice(span.text.lastIndexOf('\n') + 1).trimEnd())) {
+    let next = last + 1;
+    while (lineText(next)?.trim() === '') next++;
+    if (/^\s*[[(`]/.test(lineText(next) ?? '')) return undefined;
+  }
   // The span reader does not know regex literals, so a `;` or `,` inside one
   // could end the value early: a value with a `/` outside strings is not judged.
   const masked = maskJsLiterals(span.text);
@@ -1704,22 +1712,34 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     else defsByName.set(d.variable, [d]);
   }
   const undefinedBindings = jsBindingsWithoutDef(code);
+  const lineStarts = [0];
+  for (const l of lines) lineStarts.push(lineStarts[lineStarts.length - 1]! + l.length + 1);
+  /** True when every `name = …` in the text is a definition the graph has (`if ((v = req.query.q))` is not). */
+  const everyWriteHasDef = (name: string, defs: readonly DFGDef[]): boolean => {
+    const at = new Set(defs.map(d => (d.column === undefined ? -1 : lineStarts[d.line - 1]! + d.column)));
+    const writes = new RegExp(`(?<![\\w$.])${esc(name)}\\s*(?:\\|\\||&&|\\?\\?)?=(?![=>])`, 'g');
+    for (const m of code.matchAll(writes)) if (!at.has(m.index)) return false;
+    return true;
+  };
   const counted = new Map<string, boolean>();
-  return {
+  const scope: JsOperandScope = {
     isCounted(name) {
       let v = counted.get(name);
       if (v === undefined) {
+        // A value that reads the name itself is judged without it.
+        counted.set(name, false);
+        const defs = defsByName.get(name) ?? [];
         // Every definition of the name in the file, so `if (…) ids = ids.split(',')`
         // after `let ids = req.query.ids` does not qualify.
         let assigned = 0;
-        v = !undefinedBindings.has(name) && (defsByName.get(name) ?? []).every((d) => {
+        v = !undefinedBindings.has(name) && everyWriteHasDef(name, defs) && defs.every((d) => {
           // `+=` and `push` leave an array or a string what it was; `||=` and
           // `??=` can replace it.
           const after = d.column === undefined ? undefined : lineText(d.line)?.slice(d.column + d.variable.length);
           if (after !== undefined && /^\s*(?:\+=|\.\s*(?:push|unshift)\s*\()/.test(after)) return true;
           assigned++;
           const value = jsAssignedValueText(d, lineText);
-          return value !== undefined && jsValueIsCounted(value);
+          return value !== undefined && jsValueIsCounted(value, scope.isCounted);
         }) && assigned > 0;
         counted.set(name, v);
       }
@@ -1738,6 +1758,7 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     },
     definesFunction,
   };
+  return scope;
 }
 
 /** The sink types a JS/TS operand no longer reaches: all of them, a set, or none (undefined). */

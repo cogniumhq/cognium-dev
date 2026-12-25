@@ -5577,6 +5577,12 @@ function detectExpressionScanFlows(
             break;
           }
 
+          // #1773: the argument keeps none of this value's text for this sink
+          // (`q.length`, `q.split(',').map(Number)`). Checked before the line scan below, which is
+          // the slow part when many sources share the name.
+          const dropped = jsCallbackMayStore(expr) ? undefined : jsOperandDropped?.(expr, source.variable, sink.line);
+          if (dropped === 'all' || dropped?.has(sink.type)) continue;
+
           // Sprint 9 #58.3 / #56: between the alias derivation (or source)
           // line and sink.line, if the tainted variable is reassigned to a
           // pure string literal (either naked `var = "lit"` or guarded by an
@@ -5601,11 +5607,6 @@ function detectExpressionScanFlows(
 
           // Note: DFG-flow filter handles sanitizer-guard suppression
           // via `sanitizedVars` (positive-evidence check).
-
-          // #1773: the argument keeps none of this value's text for this sink
-          // (`q.length`, `q.split(',').map(Number)`).
-          const dropped = jsCallbackMayStore(expr) ? undefined : jsOperandDropped?.(expr, source.variable, sink.line);
-          if (dropped === 'all' || dropped?.has(sink.type)) continue;
 
           const argScanMultiplier =
             language === 'csharp' && source.type.startsWith('http_') ? 1 : 0.7;
