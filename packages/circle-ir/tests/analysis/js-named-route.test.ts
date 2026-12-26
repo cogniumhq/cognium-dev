@@ -17,6 +17,7 @@ describe('navigation to a named route', () => {
     'router\n  .push({\n    name: "Search",\n    query: { q },\n  });',
     'const to = { name: "Search", query: { q } };\nrouter.push(to);',
     'router.push({\n  // the results\n  name: "Search",\n  "query": { path: q },\n});',
+    'const to = { name: "Search", query: { q } };\nif (q) router.push(to);\nelse router.replace(to);\nshow("on the way to it");',
   ])('stays on the site: %s', async (call) => {
     expect(await leaves(call)).toBe(false);
   });
@@ -34,6 +35,17 @@ describe('navigation to a named route', () => {
     'router.push({ name: "Search", href: q });',
     'router.push({ params: { name: "Search" }, path: q });',
     'const to = { name: "Search" };\nto.path = q;\nrouter.push(to);',
+    'const to = { name: "Search" }; to.path = q;\nrouter.push(to);',
+    'const to = { name: "Search" }; if (q) { Object.assign(to, { path: q }); }\nrouter.push(to);',
+    'const to = { name: "Search" };\n(to).path = q;\nrouter.push(to);',
+    'const to = { name: "Search" };\nto\n  .path = q;\nrouter.push(to);',
+    'const to = { name: "Search" };\nfill(to, q);\nrouter.push(to);',
+    'const to = { name: "Search" };\nconst same = to;\nsame.path = q;\nrouter.push(to);',
+    'const to = { name: "Search" };\nfunction go(to) {\n  router.push(to);\n}\ngo({ path: q });',
+    'const to = { name: "Search" };\nconst go = (to) => router.push(to);\ngo(q);',
+    'function a() {\n  const to = { name: "Search" };\n  return to;\n}\nfunction go(to) {\n  router.push(to);\n}\ngo(q);',
+    'const to = { name: "Search" };\nfor (const to of [q]) router.push(to);',
+    'router.push({ name: /[{]/.source, path: q });',
   ])('stays reported: %s', async (call) => {
     expect(await leaves(call)).toBe(true);
   });
