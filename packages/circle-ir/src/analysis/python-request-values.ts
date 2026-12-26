@@ -21,10 +21,10 @@ const KEEPS_VALUE: ReadonlySet<string> = new Set([
   'replace', 'format', 'split', 'rsplit', 'partition', 'rpartition', 'splitlines', 'join', 'encode', 'decode', 'removeprefix', 'removesuffix',
 ]);
 /** Calls that give back what they are given. What any other returns, `Org.query.get(id)`, is not the request's. */
-const PASSES_METHODS: ReadonlySet<string> = new Set(['format', 'join', 'replace']);
+const PASSES_ANYWHERE = ['quote', 'quote_plus', 'unquote', 'unquote_plus', 'escape', 'secure_filename'];
+const PASSES_METHODS: ReadonlySet<string> = new Set([...PASSES_ANYWHERE, 'format', 'join', 'replace']);
 const PASSES_FUNCTIONS: ReadonlySet<string> = new Set([
-  'str', 'quote', 'quote_plus', 'unquote', 'unquote_plus', 'escape', 'secure_filename',
-  'dict', 'enumerate', 'filter', 'iter', 'list', 'map', 'max', 'min', 'next', 'reversed', 'set', 'sorted', 'tuple', 'zip',
+  ...PASSES_ANYWHERE, 'str', 'dict', 'enumerate', 'filter', 'iter', 'list', 'map', 'max', 'min', 'next', 'reversed', 'set', 'sorted', 'tuple', 'zip',
 ]);
 /** Words before a bracket that is no call. */
 const KEYWORDS: ReadonlySet<string> = new Set(['and', 'as', 'await', 'else', 'for', 'if', 'in', 'is', 'lambda', 'not', 'or', 'return', 'yield']);
@@ -109,10 +109,11 @@ export function pythonRequestValues(source: string, code: string): (def: number,
     return parts;
   };
 
-  const isCall = (open: number): boolean =>
-    ')]'.includes(textAt(open - 1)) || (WORD_RE.test(textAt(open - 1)) && !KEYWORDS.has(textAt(open - 1)));
+  /** `f(…)` and `names[…]`, and not a bracket around a value or a list. */
+  const isAfterValue = (open: number): boolean =>
+    ')]}'.includes(textAt(open - 1)) || (WORD_RE.test(textAt(open - 1)) && !KEYWORDS.has(textAt(open - 1)));
   const passes = (open: number): boolean =>
-    (textAt(open - 2) === '.' ? PASSES_METHODS : PASSES_FUNCTIONS).has(textAt(open - 1));
+    textAt(open) === '(' && (textAt(open - 2) === '.' ? PASSES_METHODS : PASSES_FUNCTIONS).has(textAt(open - 1));
 
   const holds = ([from, to]: Range, known: ReadonlySet<string>): boolean => {
     for (let i = from; i < to; i++) {
@@ -123,7 +124,11 @@ export function pythonRequestValues(source: string, code: string): (def: number,
         for (const j of topLevel(i + 1, to)) { i = closing.get(j) ?? j; if (textAt(j) === 'else') break; }
         continue;
       }
-      if (text === '(' && i > from && isCall(i) && !passes(i)) { i = closing.get(i) ?? i; continue; }
+      if ('(['.includes(text) && i > from && isAfterValue(i) && !passes(i)) { i = closing.get(i) ?? i; continue; }
+      if (text === 'lambda') {
+        for (const j of topLevel(i + 1, to)) { if (textAt(j) === ',') break; i = closing.get(j) ?? j; }
+        continue;
+      }
       if (!WORD_RE.test(text) || (textAt(i + 1) === '=' && i + 1 < to)) continue;
       if (text === 'request') {
         if (textAt(i + 1) !== '.' || !NOT_A_VALUE.has(textAt(i + 2))) return true;
