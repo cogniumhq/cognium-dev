@@ -120,6 +120,8 @@ ${body}
     ['after a cross-file call', "other('x') + 'SELECT ' + v"],
     ['inside a cross-file call with text added', "other(v) + ''"],
     ['between two cross-file calls', "other('x') + v + other('y')"],
+    ['passed through a cross-file call', "other(v)"],
+    ['passed through an awaited cross-file call', "await other(v)"],
   ]) {
     it(`still reports a body local that holds the pattern name ${label}`, async () => {
       expect(await paths(`  for (const [k, v] of Object.entries(req.query)) { const n = ${value}; run(n); }`)).toHaveLength(1);

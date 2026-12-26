@@ -42,7 +42,7 @@ function forHeaderOpenBefore(text: string, column: number): number {
 }
 
 /** Column just past the `)` that closes the `(` at `open`, skipping string literals; undefined if not on this line. */
-export function closingParen(text: string, open: number): number | undefined {
+function closingParen(text: string, open: number): number | undefined {
   let depth = 0;
   for (let i = open; i < text.length; i++) {
     const c = text[i];

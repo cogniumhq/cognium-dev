@@ -24,7 +24,7 @@ import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
 import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
-import { closingParen, jsLoopBindingAt } from '../analysis/js-loop-binding.js';
+import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
@@ -4410,25 +4410,16 @@ export class CrossFileResolver {
     }
     // A local a one-line body builds from a bound name (`{ const n = 'x' + v;
     // run(n) }`). The chain walk stops at defs on a line with a cross-file
-    // call, so follow these here, unless the value is that call's result.
+    // call, so follow these here.
     const bodyDefs = ir.dfg.defs.filter(d =>
       d.line === source.line && d.kind === 'local' && !!d.variable && !jsLoopBindingAt(text, d.column));
     if (bodyDefs.length === 0) return reachable;
-    const crossFileCallees = ir.calls
-      .filter(c => {
-        if (c.location.line !== source.line) return false;
-        const target = this.resolveCall(c, filePath)?.targetFile;
-        return target !== undefined && target !== filePath;
-      })
-      .map(c => c.method_name);
     const chains = ir.dfg.chains ?? [];
     for (let grew = true; grew;) {
       grew = false;
       for (const d of bodyDefs) {
         if (reachable.defIds.has(d.id)) continue;
         if (!chains.some(ch => ch.to_def === d.id && reachable.defIds.has(ch.from_def))) continue;
-        const value = jsDefValueText(text, d.variable, d.column);
-        if (value === undefined || crossFileCallees.some(m => jsValueIsCallOf(value, m))) continue;
         reachable.defIds.add(d.id);
         reachable.names.add(d.variable);
         const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
@@ -5318,31 +5309,3 @@ function literalOnlyAssignment(line: string, variable: string): boolean {
   return m !== null && LITERAL_RHS.test(m[1]!.trim());
 }
 
-/** True when the whole of `value` is one call of `callee`: `other(v)`, `await lib.other(v)`, not `other(v) + ''`. */
-function jsValueIsCallOf(value: string, callee: string): boolean {
-  const text = value.trim().replace(/^await\s+/, '').replace(/;$/, '').trimEnd();
-  const open = text.indexOf('(');
-  if (open < 0) return false;
-  const name = text.slice(0, open).trim();
-  if (!/^[\w$.]+$/.test(name) || name.slice(name.lastIndexOf('.') + 1) !== callee) return false;
-  return closingParen(text, open) === text.length;
-}
-
-/**
- * The text a JS/TS def assigns on its line: from the `=` after the name at
- * `column` to the next `;` outside brackets. Undefined when there is none.
- */
-function jsDefValueText(line: string, name: string, column: number | undefined): string | undefined {
-  if (column === undefined || line.slice(column, column + name.length) !== name) return undefined;
-  const eq = /^\s*(?::[^=;]+?)?=(?![=>])/.exec(line.slice(column + name.length));
-  if (!eq) return undefined;
-  const start = column + name.length + eq[0].length;
-  let depth = 0;
-  for (let i = start; i < line.length; i++) {
-    const c = line[i];
-    if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') { if (depth === 0) return line.slice(start, i); depth--; }
-    else if (c === ';' && depth === 0) return line.slice(start, i);
-  }
-  return line.slice(start);
-}
