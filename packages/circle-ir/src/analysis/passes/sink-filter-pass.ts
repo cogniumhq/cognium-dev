@@ -20,7 +20,7 @@ import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
 import { balancedEnd, expressionAt } from './_source-text.js';
-import { pythonCodeOnly } from '../python-imported-name.js';
+import { pythonCodeOnly, pythonEnclosingDefParameterNames } from '../python-imported-name.js';
 import { pythonNameValues } from '../python-name-values.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
@@ -2502,19 +2502,18 @@ const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|
  * opens the archive is where that is reported, wherever it was read from.
  * `extractall` cleans the names itself.
  */
-function pythonMemoryFiles(source: string): ((expr: string) => boolean) | undefined {
+function pythonMemoryFiles(source: string): ((expr: string, atLine: number) => boolean) | undefined {
   const code = pythonCodeOnly(source, 'keep');
   const blank = pythonCodeOnly(source);
   if (PY_ARCHIVE_NAMES_RE.test(blank)) return undefined;
   const valuesOf = pythonNameValues(blank);
-  const heads = [...blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)].map(m => blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)))
-    .concat([...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]));
-  const isParameter = (name: string): boolean => heads.some(head => new RegExp(`\\b${name}\\b`).test(head));
-  return expr => {
+  const isParameterAt = (name: string, atLine: number): boolean =>
+    pythonEnclosingDefParameterNames(source, atLine)?.has(name) ?? false;
+  return (expr, atLine) => {
     if (isBytesIO(expr.trim())) return true;
     if (!/^[A-Za-z_]\w*$/.test(expr)) return false;
     const values = valuesOf(expr);
-    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameter(expr);
+    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameterAt(expr, atLine);
   };
 }
 
@@ -5507,7 +5506,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       filtered = filtered.filter(sink => {
         if (!inMemory || sink.type !== 'path_traversal' || sink.method !== 'ZipFile') return true;
         const opened = calls.filter(c => c.location.line === sink.line && c.method_name === 'ZipFile');
-        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? ''));
+        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? '', sink.line));
       });
     }
 

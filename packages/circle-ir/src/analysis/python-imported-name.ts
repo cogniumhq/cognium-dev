@@ -189,3 +189,49 @@ function pythonSingleParamName(part: string): string | null {
   const tokens = head.split(/\s+/);
   return tokens[tokens.length - 1] || null;
 }
+
+function pythonParamListNames(params: string): string[] {
+  const names: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i <= params.length; i++) {
+    const ch = params[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if ((ch === ',' || i === params.length) && depth === 0) {
+      const part = params.slice(start, i).trim();
+      const one = part ? pythonSingleParamName(part) : null;
+      if (one) names.push(one);
+      start = i + 1;
+    }
+  }
+  return names;
+}
+
+/**
+ * Parameter names on the innermost `def` / `async def` whose body contains `line1`
+ * (1-based line in `source`). Undefined when no enclosing `def` is found.
+ */
+export function pythonEnclosingDefParameterNames(source: string, line1: number): ReadonlySet<string> | undefined {
+  const lines = source.split('\n');
+  const at = line1 - 1;
+  if (at < 0 || at >= lines.length) return undefined;
+  let defIdx = -1;
+  for (let i = at; i >= 0; i--) {
+    if (/^\s*(?:async\s+)?def\s+\w+\s*\(/.test(lines[i] ?? '')) {
+      defIdx = i;
+      break;
+    }
+  }
+  if (defIdx < 0) return undefined;
+  let chunk = '';
+  for (let i = defIdx; i < lines.length; i++) {
+    chunk += (i > defIdx ? '\n' : '') + lines[i];
+    const open = chunk.indexOf('(');
+    if (open < 0) continue;
+    const close = pythonBalancedSlice(chunk, open, '(', ')');
+    if (close === null) continue;
+    return new Set(pythonParamListNames(close));
+  }
+  return undefined;
+}
