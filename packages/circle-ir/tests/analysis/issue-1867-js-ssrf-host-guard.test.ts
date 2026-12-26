@@ -10,7 +10,7 @@ import { analyze, initAnalyzer } from '../../src/index.js';
 
 beforeAll(async () => { await initAnalyzer(); });
 
-const HEAD = "const express = require('express');\nconst axios = require('axios');\nconst app = express();\n";
+const HEAD = "const express = require('express');\nconst axios = require('axios');\nconst http = require('http');\nconst superagent = require('superagent');\nconst app = express();\n";
 const START = "if (!u.startsWith('https://api.example.com/')) return res.status(400).end();";
 const REGEX = "if (!/^https:\\/\\/api\\.example\\.com\\//.test(u)) return res.status(400).end();";
 const handler = (body: string[]): string =>
@@ -40,6 +40,15 @@ describe('#1867 JS/TS ssrf host guard', () => {
       ['a call on the client module', ['const u = req.query.u;', START, "require('https').get(u, (r) => r.pipe(res));"]],
       ['options given by name', ['const u = req.query.u;', 'const opts = { headers: req.headers };', START, 'await axios.get(u, opts);']],
       ['the URL in an options object', ['const u = req.query.u;', START, "await axios({ method: 'get', url: u, headers: req.headers });"]],
+      // Review round 3: the target is read from the request call itself, not
+      // from a later call of the chain.
+      ['a superagent body', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await superagent.post(u).send({ id: m });']],
+      ['a superagent body after .type()', ['const u = req.query.u;', 'const m = req.query.m;', START, "await superagent.post(u).type('json').send({ id: m });"]],
+      ['a superagent header object', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await superagent.get(u).set({ x: m });']],
+      ['a superagent timeout', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await superagent.get(u).timeout(Number(m));']],
+      ['superagent credentials', ['const u = req.query.u;', 'const m = req.query.m;', START, "await superagent.get(u).auth(m, 'p');"]],
+      ['a superagent attachment', ['const u = req.query.u;', 'const m = req.query.m;', START, "await superagent.post(u).attach('f', Buffer.from(m));"]],
+      ['a call over several lines with the value only in the headers', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await axios.get(', '  u,', '  { headers: { x: m } },', ');']],
     ])('%s', async (_label, body) => {
       expect(await ssrf(handler(body))).toEqual([]);
     });
@@ -48,8 +57,8 @@ describe('#1867 JS/TS ssrf host guard', () => {
   describe('reported', () => {
     it('the issue example: another request value on the sink line, from that value only', async () => {
       const flows = await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, 'await axios.get(u + m);']));
-      // `m` is read on line 6; the flow of the checked `u` (line 5) stays clean.
-      expect(flows).toEqual([{ source: 6, sink: 8 }]);
+      // `m` is read on line 8; the flow of the checked `u` (line 7) stays clean.
+      expect(flows).toEqual([{ source: 8, sink: 10 }]);
     });
     it('another request value with a regex guard', async () => {
       expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', REGEX, "await axios.get(u + '?k=' + m);"]))).not.toEqual([]);
@@ -69,13 +78,21 @@ describe('#1867 JS/TS ssrf host guard', () => {
     it('two URLs on one line, one of them unchecked', async () => {
       expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, 'await Promise.all([axios.get(u), axios.get(m)]);']))).not.toEqual([]);
     });
+    // Review round 3: a call written over several lines.
+    it.each([
+      ['the URL argument', ['await axios.get(', '  u + m,', ');']],
+      ['the path option', ['http.get({', '  hostname: u,', "  path: '/' + m,", '});']],
+      ['the host option, with a callback and .end()', ['http.request({', '  host: m,', '  path: u,', '}, (r) => r.resume()).end();']],
+    ])('another value in the target of a call over several lines: %s', async (_label, call) => {
+      expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, ...call]))).not.toEqual([]);
+    });
     it('the checked name set again from the request', async () => {
       expect(await ssrf(handler(['let u = req.query.u;', START, 'u = req.query.v;', 'await axios.get(u);']))).not.toEqual([]);
     });
     it('the same name in another handler, with no guard', async () => {
       const code = `${HEAD}app.get('/x', async (req, res) => {\n  const u = req.query.u;\n  ${START}\n  await axios.get(u);\n});\n`
         + "app.get('/y', async (req, res) => {\n  const u = req.query.u;\n  await axios.get(u);\n});\n";
-      expect((await ssrf(code)).some((f) => f.source === 10 && f.sink === 11)).toBe(true);
+      expect((await ssrf(code)).some((f) => f.source === 12 && f.sink === 13)).toBe(true);
     });
   });
 });

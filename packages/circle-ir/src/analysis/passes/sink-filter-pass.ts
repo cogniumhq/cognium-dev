@@ -2529,40 +2529,53 @@ function jsSsrfHostGuardedLines(
 const REQUEST_TARGET_KEYS = new Set(['url', 'uri', 'href', 'origin', 'protocol', 'host', 'hostname', 'port', 'path', 'pathname', 'baseurl', 'proxy', 'socketpath', 'agent']);
 
 /**
- * The parts of the request call starting at `column` of the statement (masked
- * text) that form its target: the first argument, and in an object literal
- * argument the values of `url`, `host`, `path`, `baseURL`, `proxy` and the
- * like. A spread or an options object given by name adds nothing. Undefined
- * when the call cannot be read.
+ * The parts of the request call that form its target: the first argument, and
+ * in an object literal argument the values of `url`, `host`, `path`, `baseURL`,
+ * `proxy` and the like. A spread or an options object given by name adds
+ * nothing. The request call is the call of the sink's `method` in the chain
+ * that starts at `column` of the statement (masked text): `post` in
+ * `superagent.post(u).send(m)`, `get` in `require('https').get(u)`. A part on a
+ * line below the statement's first line starts with a newline, so the caller
+ * can tell it is below. Undefined when the call cannot be read.
  */
-function jsRequestTargetText(statement: string, column: number): string | undefined {
+function jsRequestTargetText(statement: string, column: number, method: string | undefined): string | undefined {
+  if (!method) return undefined;
   let i = column;
-  let args: string[] | undefined;
-  // The callee may be a chain with calls in it: `require('https').get(`.
+  let args: Array<{ text: string; start: number }> | undefined;
   for (;;) {
+    const start = i;
     while (i < statement.length && /[\w$.?\s]/.test(statement[i]!)) i++;
     if (statement[i] !== '(') return undefined;
     const close = jsClosingBracket(statement, i);
     if (close < 0) return undefined;
-    if (!/^\s*\??\.\s*[A-Za-z_$]/.test(statement.slice(close + 1))) { args = jsTopLevelParts(statement, i + 1); break; }
-    // `.get(u)` follows; but a client called as `request(u).on(…)` keeps its own arguments.
-    if (/^\s*\??\.\s*(?:on|once|end|then|catch|finally|pipe|write|setTimeout|abort|destroy)\b/.test(statement.slice(close + 1))) {
-      args = jsTopLevelParts(statement, i + 1);
-      break;
-    }
+    if (jsLastIdentifier(statement.slice(start, i)) === method) { args = jsTopLevelParts(statement, i + 1); break; }
+    if (!/^\s*\??\.\s*[A-Za-z_$]/.test(statement.slice(close + 1))) return undefined;
     i = close + 1;
   }
   if (!args) return undefined;
+  const firstBreak = statement.indexOf('\n');
+  const below = (at: number): string => (firstBreak >= 0 && at > firstBreak ? '\n' : '');
   const out: string[] = [];
   args.forEach((arg, k) => {
-    const text = arg.trim();
+    const lead = arg.text.length - arg.text.trimStart().length;
+    const text = arg.text.trim();
+    const at = arg.start + lead;
     if (text.startsWith('{')) {
       const target = jsObjectTargetValues(text);
-      if (target === undefined) out.push(text);
-      else out.push(...target);
-    } else if (k === 0) out.push(text);
+      if (target === undefined) out.push(below(at) + text);
+      else for (const v of target) out.push(below(at + v.start) + v.text);
+    } else if (k === 0) out.push(below(at) + text);
   });
   return out.join(' ');
+}
+
+/** The last identifier of a callee's text (`post` in `superagent.post`, `get` in `.get `). */
+function jsLastIdentifier(text: string): string {
+  let end = text.length;
+  while (end > 0 && !/[\w$]/.test(text[end - 1]!)) end--;
+  let begin = end;
+  while (begin > 0 && /[\w$]/.test(text[begin - 1]!)) begin--;
+  return text.slice(begin, end);
 }
 
 /** The index of the bracket that closes the one at `open`, or -1. */
@@ -2576,33 +2589,35 @@ function jsClosingBracket(text: string, open: number): number {
   return -1;
 }
 
-/** The comma-separated parts from `from` up to the bracket that closes the list; undefined if it does not close. */
-function jsTopLevelParts(text: string, from: number): string[] | undefined {
-  const parts: string[] = [];
+/** The comma-separated parts (and where each starts) from `from` up to the bracket that closes the list; undefined if it does not close. */
+function jsTopLevelParts(text: string, from: number): Array<{ text: string; start: number }> | undefined {
+  const parts: Array<{ text: string; start: number }> = [];
   let depth = 0;
   let start = from;
   for (let i = from; i < text.length; i++) {
     const c = text[i];
     if (c === '(' || c === '[' || c === '{') depth++;
     else if (c === ')' || c === ']' || c === '}') {
-      if (depth === 0) { parts.push(text.slice(start, i)); return parts.filter(p => p.trim() !== ''); }
+      if (depth === 0) { parts.push({ text: text.slice(start, i), start }); return parts.filter(p => p.text.trim() !== ''); }
       depth--;
-    } else if (c === ',' && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }
+    } else if (c === ',' && depth === 0) { parts.push({ text: text.slice(start, i), start }); start = i + 1; }
   }
   return undefined;
 }
 
-/** The values of an object literal's target keys (`REQUEST_TARGET_KEYS`); a key that cannot be read counts. */
-function jsObjectTargetValues(object: string): string[] | undefined {
+/** The values of an object literal's target keys (`REQUEST_TARGET_KEYS`), with their offsets in it; a key that cannot be read counts. */
+function jsObjectTargetValues(object: string): Array<{ text: string; start: number }> | undefined {
   const entries = jsTopLevelParts(object, 1);
   if (!entries) return undefined;
-  const out: string[] = [];
+  const out: Array<{ text: string; start: number }> = [];
   for (const entry of entries) {
-    const text = entry.trim();
+    const lead = entry.text.length - entry.text.trimStart().length;
+    const text = entry.text.trim();
+    const at = entry.start + lead;
     if (text.startsWith('...')) continue;
     const colon = jsTopLevelColon(text);
     const key = (colon < 0 ? text : text.slice(0, colon)).trim();
-    const value = colon < 0 ? text : text.slice(colon + 1);
+    const value = colon < 0 ? { text, start: at } : { text: text.slice(colon + 1), start: at + colon + 1 };
     if (/^[A-Za-z_$][\w$]*$/.test(key)) {
       if (REQUEST_TARGET_KEYS.has(key.toLowerCase())) out.push(value);
     } else if (!/^(?:async\s+)?[A-Za-z_$][\w$]*\s*\(/.test(key)) out.push(value);
@@ -5091,11 +5106,11 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       // #1867: only the tested value and values made of it; another request value on the line keeps the sink.
       // Only the URL argument and the options that form the target count: a
       // request value in the headers or the body cannot move the request.
-      const ssrfCalls = new Map<number, Array<number | undefined>>();
+      const ssrfCalls = new Map<number, Array<{ column: number | undefined; method: string | undefined }>>();
       for (const sink of filtered) {
         if (sink.type !== 'ssrf') continue;
         const at = ssrfCalls.get(sink.line - 1) ?? [];
-        at.push(sink.callColumn);
+        at.push({ column: sink.callColumn, method: sink.method?.replace(/\(\)$/, '').split('.').pop() });
         ssrfCalls.set(sink.line - 1, at);
       }
       const hostGuarded = jsSsrfHostGuardedLines(ctx.code, jsGuardTaint(
@@ -5104,7 +5119,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       ), (line, statement) => {
         const columns = ssrfCalls.get(line);
         if (!columns) return undefined;
-        const parts = columns.map(c => (c === undefined ? undefined : jsRequestTargetText(statement, c)));
+        const parts = columns.map(c => (c.column === undefined ? undefined : jsRequestTargetText(statement, c.column, c.method)));
         return parts.every(p => p !== undefined) ? parts.join(' ') : undefined;
       });
       if (hostGuarded.covered.size > 0) {
