@@ -9,7 +9,7 @@ beforeAll(async () => { await initAnalyzer(); });
 
 type Language = 'javascript' | 'typescript';
 
-const handler = (body: string, before = ''): string => `const express = require('express');
+const handler = (body: string, before = '', after = ''): string => `const express = require('express');
 const mysql = require('mysql');
 const db = mysql.createConnection({});
 const app = express();
@@ -20,7 +20,7 @@ app.get('/x', async (req, res) => {
   const ids = req.query.ids;
   ${body}
 });
-`;
+${after}`;
 
 async function reported(code: string, language: Language): Promise<boolean> {
   const ir = await analyze(code, language === 'typescript' ? 'src/a.ts' : 'src/a.js', language);
@@ -122,6 +122,74 @@ describe.each<[Language]>([['javascript'], ['typescript']])('#1893 %s: a query b
   });
 });
 
+const ORDER = "'SELECT * FROM t WHERE id = ? ORDER BY ' + ";
+const by = (text: string): string => `await db.query(${ORDER}${text}, [id]);`;
+const LISTS = "const SORTS = ['name', 'age'];\nconst ALLOWED = new Set(['name', 'age']);\nconst COLUMNS = { name: 'name', age: 'age' };";
+const RUN = 'function run(sql, value) {\n  return db.query(sql, [value]);\n}\n';
+const RUN_LINE = 'function run(sql, value) { return db.query(sql, [value]); }\n';
+const ROWS = 'async function rows(sql, a, b) {\n  const [found] = await db.query(sql, [a, b]);\n  return found;\n}\n';
+const LIST_BY = "async function list(order, key) { const sql = 'SELECT * FROM t WHERE id = ? ORDER BY ' + order; return db.query(sql, [key]); }\n";
+const SET = "db.query(`UPDATE t SET ${cols.map((c) => c + ' = ?').join(', ')} WHERE id = ?`, [id]);";
+const WHERE = "db.query('SELECT * FROM t WHERE ' + where.join(' AND '), [id]);";
+
+describe('#1893 a request value that only chooses, counts or is checked', () => {
+  // Each name, the form that is quiet, the same with the raw value in the text.
+  it.each<[string, string, string]>([
+    ['a choice in place', by("(req.query.d === 'desc' ? 'DESC' : 'ASC')"), by("(req.query.d === 'desc' ? 'DESC' : req.query.d)")],
+    ['a choice in place in a template', "db.query(`SELECT * FROM t WHERE id = ? ${req.query.all ? '' : ' AND a = 1'}`, [id]);", "db.query(`SELECT * FROM t WHERE id = ? ${req.query.all ? req.query.all : ' AND a = 1'}`, [id]);"],
+    ['a table in place', by("(COLUMNS[req.query.s] || 'name')"), by('(COLUMNS[req.query.s] || req.query.s)')],
+    ['a table with an entry of its own as the default', by('(COLUMNS[m] || COLUMNS.name)'), by('(COLUMNS[m] || m)')],
+    ['the table tells if the value is known', by("(COLUMNS[m] ? m : 'name')"), by("(COLUMNS[id] ? m : 'name')")],
+    ['the value is a key of the table', by("(m in COLUMNS ? m : 'name')"), by("(id in COLUMNS ? m : 'name')")],
+    ['a list decides in place', by("(SORTS.includes(req.query.s) ? req.query.s : 'name')"), by("(SORTS.includes(req.query.t) ? req.query.s : 'name')")],
+    ['a list rejects', `if (!SORTS.includes(m)) return res.end();\n  ${by('m')}`, `if (!SORTS.includes(id)) return res.end();\n  ${by('m')}`],
+    ['a set rejects', `if (!ALLOWED.has(m)) return res.end();\n  ${by('m')}`, `if (ALLOWED.has(m)) return res.end();\n  ${by('m')}`],
+    ['a list rejects, with ||', `if (!id || !SORTS.includes(m)) return res.end();\n  ${by('m')}`, `if (!SORTS.includes(m) && id) return res.end();\n  ${by('m')}`],
+    ['a list rejects what is read in place', `if (!SORTS.includes(req.query.s)) return res.end();\n  ${by('req.query.s')}`, `if (!SORTS.includes(req.query.s)) return res.end();\n  req.query.s = m;\n  ${by('req.query.s')}`],
+    ['a list replaces', `let s = m;\n  if (!SORTS.includes(s)) s = 'name';\n  ${by('s')}`, `let s = m;\n  if (!SORTS.includes(s)) s = req.query.z;\n  ${by('s')}`],
+    ['a list rejects before a new value', `let s = m;\n  if (!SORTS.includes(s)) return res.end();\n  s = 'age';\n  ${by('s')}`, `let s = m;\n  if (!SORTS.includes(s)) return res.end();\n  s = req.query.z;\n  ${by('s')}`],
+    ['a list rejects by a return', `if (!SORTS.includes(m)) { res.end(); return; }\n  ${by('m')}`, `if (!SORTS.includes(m)) console.log('unknown');\n  ${by('m')}`],
+    ['a list rejects in front', `if (!SORTS.includes(m)) return res.end();\n  ${by('m')}`, `${by('m')}\n  if (!SORTS.includes(m)) return res.end();`],
+    ['a list of the program', `const list = ['name'];\n  if (!list.includes(m)) return res.end();\n  ${by('m')}`, `const list = ['name'];\n  list.push(id);\n  if (!list.includes(m)) return res.end();\n  ${by('m')}`],
+    ['a word pattern rejects', `if (!/^[a-z_]+$/.test(m)) return res.end();\n  ${by('m')}`, `if (!/[a-z_]+/.test(m)) return res.end();\n  ${by('m')}`],
+    ['a placeholder by number', "const params = [id];\n  params.push(m);\n  await db.query('SELECT * FROM t WHERE id = $1 AND a = $' + params.length, [...params]);", "const params = [id];\n  params.push(m);\n  await db.query('SELECT * FROM t WHERE id = $1 AND a = ' + params[1], [...params]);"],
+    ['a length', "await db.query('SELECT * FROM t WHERE id = ? AND length(a) > ' + m.length, [id]);", "await db.query('SELECT * FROM t WHERE id = ? AND length(a) > ' + m.trim(), [id]);"],
+    ['keys that a set lets through', `const cols = Object.keys(req.body).filter((k) => ALLOWED.has(k));\n  ${SET}`, `const cols = Object.keys(req.body).filter((k) => !ALLOWED.has(k));\n  ${SET}`],
+    ['names of the program that the body has', `const cols = [...ALLOWED].filter((k) => k in req.body);\n  ${SET}`, `const cols = Object.keys(req.body).filter((k) => k);\n  ${SET}`],
+    ['keys that a loop lets through', `const where = [];\n  for (const [k, v] of Object.entries(req.query)) {\n    if (!ALLOWED.has(k)) continue;\n    where.push(k + ' = ?');\n  }\n  ${WHERE}`, `const where = [];\n  for (const [k, v] of Object.entries(req.query)) {\n    if (!ALLOWED.has(v)) continue;\n    where.push(k + ' = ?');\n  }\n  ${WHERE}`],
+    ['the value beside a key that a loop lets through', `const where = [];\n  for (const k of Object.keys(req.query)) {\n    if (!ALLOWED.has(k)) continue;\n    where.push(k + ' = ?');\n  }\n  ${WHERE}`, `const where = [];\n  for (const [k, v] of Object.entries(req.query)) {\n    if (!ALLOWED.has(k)) continue;\n    where.push(k + ' = ' + v);\n  }\n  ${WHERE}`],
+    ['conditions of a callback', `const where = [];\n  ['a', 'b'].forEach((k) => { if (req.query[k]) where.push(k + ' = ?'); });\n  ${WHERE}`, `const where = [];\n  Object.keys(req.query).forEach((k) => { where.push(k + ' = ?'); });\n  ${WHERE}`],
+  ])('%s', async (_name, quiet, raw) => {
+    expect(await reported(handler(quiet, LISTS), 'javascript')).toBe(false);
+    expect(await reported(handler(raw, LISTS), 'javascript')).toBe(true);
+  });
+});
+
+describe.each<[string, boolean, string]>([
+  ['above the handler', true, ''], ['below the handler', false, ''],
+  ['exported, above the handler', true, 'module.exports = { app, NAME };\n'], ['exported, below the handler', false, 'module.exports = { app, NAME };\n'],
+])('#1893 a helper with a bound array %s', (_place, above, exported) => {
+  // Each name, its helper, a call with a fixed text, the same with a raw one.
+  it.each<[string, string, string, string]>([
+    ['the query is given', RUN, "await run('SELECT * FROM t WHERE a = ?', m);", "await run('SELECT * FROM t WHERE a = ' + m, id);"],
+    ['the query is given to one line', RUN_LINE, "await run('SELECT * FROM t WHERE a = ?', m);", "await run('SELECT * FROM t WHERE a = ' + m, id);"],
+    ['the query is given in a local', RUN, "const sql = 'SELECT * FROM t WHERE a = ?';\n  await run(sql, m);", "const sql = 'SELECT * FROM t WHERE a = ' + m;\n  await run(sql, id);"],
+    ['rows of a given query', ROWS, "await rows('SELECT * FROM t WHERE a = ? AND b = ?', m, id);", "await rows('SELECT * FROM t WHERE c = ? AND b = ? AND a = ' + m, id, id);"],
+    ['a part of the query is given', LIST_BY, "await list('name', m);", 'await list(m, id);'],
+    ['a chosen part is given', LIST_BY, "await list(m === 'a' ? 'a' : 'b', id);", "await list(m === 'a' ? 'a' : m, id);"],
+  ])('%s', async (_name, helper, fixed, raw) => {
+    const name = /function (\w+)/.exec(helper)?.[1] ?? '';
+    const code = (call: string): string => (above ? handler(call, helper) : handler(call, '', helper)) + exported.replace('NAME', name);
+    expect(await reported(code(fixed), 'javascript')).toBe(false);
+    expect(await reported(code(raw), 'javascript')).toBe(true);
+  });
+
+  it('one of two calls gives a raw query', async () => {
+    const calls = "await run('SELECT * FROM t WHERE a = ?', id);\n  await run('SELECT * FROM t WHERE a = ' + m, id);";
+    expect(await reported((above ? handler(calls, RUN) : handler(calls, '', RUN)) + exported.replace('NAME', 'run'), 'javascript')).toBe(true);
+  });
+});
+
 describe('#1893 across files', () => {
   const project = async (files: Record<string, string>): Promise<string[]> => {
     const result = await analyzeProject(Object.entries(files).map(([filePath, code]) => ({ filePath, code, language: 'javascript' as const })));
@@ -139,6 +207,8 @@ module.exports = { run };
   const app = (call: string): string => `const express = require('express');
 const { run } = require('./dao');
 const { BY_NAME } = require('./queries');
+const COLUMNS = { name: 'name', age: 'age' };
+const SORTS = ['name', 'age'];
 const app = express();
 app.get('/x', (req, res) => {
   const m = req.query.m;
@@ -159,6 +229,23 @@ app.get('/x', (req, res) => {
     expect(files.length > 0).toBe(want);
   });
 
+  it.each<[string, string, string, string]>([
+    ['rows of a given query', ROWS, "rows('SELECT * FROM t WHERE a = ? AND b = ?', m, 1);", "rows('SELECT * FROM t WHERE c = ? AND b = ? AND a = ' + m, 1, 1);"],
+    ['a part of the query is given', LIST_BY, "list('name', m);", 'list(m, 1);'],
+    ['a chosen part is given', LIST_BY, "list(m === 'a' ? 'a' : 'b', 1);", "list(m === 'a' ? 'a' : m, 1);"],
+    ['a part chosen by a request read in place', LIST_BY, "list(req.query.d === 'desc' ? 'DESC' : 'ASC', req.query.id);", "list(req.query.d ? req.query.d : 'ASC', req.query.id);"],
+    ['a part from a table', LIST_BY, "list(COLUMNS[m] || 'name', m);", 'list(COLUMNS[m] || m, m);'],
+    ['a part from a table in a local', LIST_BY, "const c = COLUMNS[req.query.s] || 'name';\n  list(c, m);", 'const c = COLUMNS[req.query.s] || m;\n  list(c, m);'],
+    ['a part that a list checks', LIST_BY, 'if (!SORTS.includes(m)) return res.end();\n  list(m, 1);', 'if (SORTS.includes(m)) return res.end();\n  list(m, 1);'],
+    ['the query is given to one line', RUN_LINE, "run('SELECT * FROM t WHERE a = ?', m);", "run('SELECT * FROM t WHERE a = ' + m, 1);"],
+  ])('a helper of another file: %s', async (_name, helper, fixed, raw) => {
+    const name = /function (\w+)/.exec(helper)?.[1] ?? '';
+    const dao = `const db = require('mysql').createConnection({});\n${helper}module.exports = { ${name} };\n`;
+    const files = (call: string): Record<string, string> => ({ 'src/app.js': app(call).replace('{ run }', `{ ${name} }`), 'src/dao.js': dao, 'src/queries.js': QUERIES });
+    expect(await project(files(fixed))).toEqual([]);
+    expect(await project(files(raw))).not.toEqual([]);
+  });
+
   it('an imported query in the call itself is quiet', async () => {
     const code = `const express = require('express');
 const db = require('mysql').createConnection({});
@@ -173,7 +260,7 @@ app.get('/x', (req, res) => {
 });
 
 it('#1893 the sink names the query as its only dangerous argument', async () => {
-  const ir = await analyze(handler('const sql = "SELECT * FROM t WHERE a = ?";\n  db.query(sql, [m]);'), 'src/a.js', 'javascript');
+  const ir = await analyze(handler('db.query(build(1), [m]);', "const { build } = require('./build');\nfunction list(sql, v) { return db.query(sql, [v]); }\nmodule.exports = { list };"), 'src/a.js', 'javascript');
   expect(ir.taint.sinks.filter((s) => s.type === 'sql_injection').map((s) => s.argPositions)).toEqual([[0]]);
 });
 

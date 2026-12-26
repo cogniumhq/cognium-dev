@@ -26,7 +26,7 @@ import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
 import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
-import { boundQueryCalls } from '../analysis/bound-query.js';
+import { boundQueryCalls, jsDefMayHold } from '../analysis/bound-query.js';
 import { jsCodeLines } from '../analysis/js-guard-lines.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
@@ -2586,7 +2586,7 @@ export class CrossFileResolver {
       .filter(c => c.method_name === sink.method
         && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
     if (calls.length === 0) return true;
-    const names = this.jsNamesFromParams(ir, method, params, file, sink.type);
+    const names = this.jsNamesFromParams(ir, method, params, file, sink.type, this.bindsQueryValues(ir, sink));
     const res = [...names].map(n => new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`));
     return calls.some(c => c.arguments
       .filter(a => !sink.argPositions || sink.argPositions.length === 0 || sink.argPositions.includes(a.position))
@@ -2714,6 +2714,7 @@ export class CrossFileResolver {
    * them by def-use chains inside the method. The walk does not pass through a
    * def whose value is literal-only (`const where = options.id ? 'WHERE id = ?'
    * : ''`): the parameter decides which literal, but the value carries none of it.
+   * With `byValue` the assigned value itself must read one of the names.
    */
   private jsNamesFromParams(
     ir: CircleIR,
@@ -2721,6 +2722,7 @@ export class CrossFileResolver {
     params: string[],
     file: string,
     sinkType?: string,
+    byValue = false,
   ): Set<string> {
     const names = new Set<string>(params);
     const seeds = ir.dfg.defs
@@ -2735,8 +2737,9 @@ export class CrossFileResolver {
       const cur = frontier.shift()!;
       for (const ch of ir.dfg.chains ?? []) {
         if (ch.from_def !== cur || visited.has(ch.to_def)) continue;
-        visited.add(ch.to_def);
         const d = defById.get(ch.to_def);
+        if (byValue && lines && d && !jsDefMayHold(d, names, line => lines[line - 1])) continue;
+        visited.add(ch.to_def);
         if (!d || (lines && literalOnlyAssignment(lines[d.line - 1] ?? '', d.variable))) continue;
         // `const p = join(dir, basename(name))`: a sanitizer for the sink's
         // type holds every use of the carried names on that line.

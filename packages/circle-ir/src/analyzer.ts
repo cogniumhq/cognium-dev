@@ -123,6 +123,8 @@ import { gateJsxUrlAttributeFlows, reactBlocksJavascriptUrls } from './analysis/
 import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { lazyJsBindings } from './analysis/js-bindings.js';
 import { jsCheckedValues } from './analysis/js-checked-value.js';
+import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
+import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
@@ -1766,6 +1768,7 @@ async function analyzeFile(
   pipeline.add(new TaintPropagationPass());
   pipeline.add(new InterproceduralPass({
     enableEntryPointGate: options.enableEntryPointGate ?? true,
+    jsFixedArgument: jsNames && jsFixedArguments(jsNames),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
@@ -1774,7 +1777,7 @@ async function analyzeFile(
   // handlers are exempt (see the pass header). Runs post-InterproceduralPass
   // so it filters the authoritative flow list; sources are left intact.
   if (!disabledPasses.has('param-source-flow-gate'))
-    pipeline.add(new ParamSourceFlowGatePass(options.speculativeParamSources === true));
+    pipeline.add(new ParamSourceFlowGatePass(options.speculativeParamSources === true, jsNames && jsFixedArguments(jsNames)));
   // Python log_injection: drop flows that reach the log call only as len(x),
   // json.dumps(x) or the keys of a **kwargs dict (value shape, not content).
   if (!disabledPasses.has('value-shape-flow-gate'))
@@ -2279,6 +2282,48 @@ async function keepWholeBodyMassAssignmentPaths(
     return kept;
   } finally {
     for (const t of trees.values()) disposeTree(t);
+  }
+}
+
+/**
+ * JS/TS (#1893): without the cross-file paths into a query with an array of
+ * bound values whose text the call decides by fixed texts alone, as in
+ * `repo.list(COLUMNS[req.query.sort] || 'name', req.query.id)`.
+ */
+async function dropFixedQueryPaths(projectGraph: ProjectGraph, paths: TaintPath[], sourceLines: Map<string, string[]>): Promise<TaintPath[]> {
+  const trees = new Map<string, { tree: Tree; isFixed: JsFixedArgument }>();
+  try {
+    const kept: TaintPath[] = [];
+    for (const p of paths) {
+      const drop = p.sink.type === 'sql_injection' && await givesFixedQuery(p);
+      if (!drop) kept.push(p);
+    }
+    return kept;
+  } finally {
+    for (const { tree } of trees.values()) disposeTree(tree);
+  }
+
+  async function givesFixedQuery(p: TaintPath): Promise<boolean> {
+    const graph = projectGraph.getGraph(p.sink.file);
+    const code = sourceLines.get(p.sink.file)?.join('\n');
+    const call = p.hops.filter(h => h.file !== p.sink.file).pop();
+    const lines = call && sourceLines.get(call.file);
+    if (!graph || code === undefined || !lines) return false;
+    const sinks = graph.ir.taint.sinks.filter(s => s.type === p.sink.type && s.line === p.sink.line && boundQueryText(graph, s) !== undefined);
+    const method = graph.ir.types.flatMap(t => t.methods)
+      .filter(m => m.start_line <= p.sink.line && p.sink.line <= m.end_line)
+      .sort((a, b) => b.start_line - a.start_line)[0];
+    if (sinks.length === 0 || !method) return false;
+    let caller = trees.get(call.file);
+    if (!caller) {
+      const language = projectGraph.getIR(call.file)?.meta.language;
+      if (language !== 'javascript' && language !== 'typescript') return false;
+      const tree = await parse(lines.join('\n'), /\.[jt]sx$/i.test(call.file) ? 'tsx' : language);
+      caller = { tree, isFixed: jsFixedArguments(lazyJsBindings(tree.rootNode)) };
+      trees.set(call.file, caller);
+    }
+    const { isFixed } = caller;
+    return sinks.every(s => onlyBindsParameters(graph, code, method, s, index => isFixed(method.name, call.line - 1, index)));
   }
 }
 
@@ -2931,6 +2976,8 @@ async function analyzeProjectKeepingTrees(
   // 2.3.5 (#1187) — JS/TS test-only sources must not taint production sinks.
   crossFileResult.taintPaths = dropTestToProductionTaintPaths(crossFileResult.taintPaths, sourceLinesByFile);
   crossFileResult.taintPaths = await keepWholeBodyMassAssignmentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
+
+  crossFileResult.taintPaths = await dropFixedQueryPaths(projectGraph, crossFileResult.taintPaths, sourceLinesByFile);
 
   let crossServiceSkipped: Array<{ file: string; reason: string }> = [];
   // 2.3.6 — HTTP routes between a backend and a front end in this project:

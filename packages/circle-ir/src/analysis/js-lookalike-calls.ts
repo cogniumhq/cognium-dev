@@ -7,6 +7,7 @@
  *   box.append(...panel.children)      // moves nodes, parses no markup
  *   spawn(process.env.EDITOR || 'vi')  // the user's own editor
  *   seen.set(id, req.query.v)          // a Map that is gone when the function returns
+ *   db.query(sql, [id])                // bound values beside a text of the program
  *
  * Read from the syntax tree. A call counts as such only in the forms listed
  * here; any other form stays a sink.
@@ -14,6 +15,7 @@
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { calledName, callArguments, unwrapJs as unwrap, type JsBinding, type JsBindings } from './js-bindings.js';
+import { isFixedJsText } from './js-fixed-text.js';
 import { isLocalMapWrite } from './js-local-map.js';
 
 const LODASH_RE = /^lodash(?:-es)?$/;
@@ -60,6 +62,10 @@ class LookalikeCalls {
       case 'xss':
         if (method === 'html') return this.isLitTag(callee) && !LIT_RAW_RE.test(this.source) && this.litEscapes(call);
         return NODE_ADDERS.has(method) && this.movesNodes(callArguments(call));
+      case 'sql_injection': {
+        const [query, values] = callArguments(call);
+        return values?.type === 'array' && values.namedChildCount > 0 && isFixedJsText(this.names, query);
+      }
       case 'cache_poisoning':
         return isLocalMapWrite(this.names, call);
       default:
