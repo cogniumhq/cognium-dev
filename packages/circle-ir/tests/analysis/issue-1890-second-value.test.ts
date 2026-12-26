@@ -36,6 +36,9 @@ const python = (body: string, read = "request.args.get('m')"): Promise<boolean> 
 from flask import Flask, request
 app = Flask(__name__)
 ALLOWED = {'a', 'b'}
+META = [';', '|', 'i', 'd']
+MOVED = ['a']
+MOVED = [';']
 @app.route('/x')
 def x():
     n = request.args.get('n')
@@ -54,6 +57,7 @@ describe('#1890 Java: a second value that can still be `..` or the raw text', ()
     ['part of a split in a local', `String d = m.split("/")[1];\n${open('"/data/" + d + "/" + n')}`],
     ['part of a split', open('"/data/" + m.split("/")[1] + "/" + n')],
     ['default of a property', open('"/data/" + props.getProperty(m, m) + "/" + n')],
+    ['default of a property in a local', `String d = props.getProperty("k", m);\n${open('"/data/" + d + "/" + n')}`],
     ['`valueOf` of a class of the file', open('"/data/" + Text.valueOf(m).toString() + "/" + n'), TEXT],
     ['`valueOf` of a class that is named as a text', open('"/data/" + Text.valueOf(m).toString() + "/" + n')],
     ['`valueOf` of a class with a package', open('"/data/" + org.acme.Text.valueOf(m) + "/" + n')],
@@ -64,6 +68,12 @@ describe('#1890 Java: a second value that can still be `..` or the raw text', ()
     ['last part in a local', `String k = FilenameUtils.getName(m);\n${open('"/data/" + n + "/" + k')}`],
     ['last part behind a value that can end with a separator', open('"/data/" + n + FilenameUtils.getName(m)')],
     ['last part with only a dot beside it, and more below', open('"/data/" + n + "/." + FilenameUtils.getName(m) + "/x"')],
+    ['last part, then a dot and the checked value', open('"/data/" + FilenameUtils.getName(m) + "." + n')],
+    ['the same with `File`', open('"/data/" + new File(m).getName() + "." + n')],
+    ['the same with `Path`', open('"/data/" + Paths.get(m).getFileName() + "." + n')],
+    ['the same in a format', open('String.format("/data/%s.%s", FilenameUtils.getName(m), n)')],
+    ['the checked value, then a dot and the last part', open('"/data/" + n + "." + FilenameUtils.getName(m)')],
+    ['the checked value, then a dot and a part of a split', open('"/data/" + n + "." + m.split("/")[1]')],
     ['last part in a format', open('String.format("/data/%s/%s", n, FilenameUtils.getName(m))')],
     ['last part in a format, text beside the other value', open('String.format("/data/x_%s/%s", n, FilenameUtils.getName(m))')],
     ['last part as an argument', open('new File(new File("/data", n), FilenameUtils.getName(m))')],
@@ -84,12 +94,14 @@ describe('#1890 Java: a second value that can still be `..` or the raw text', ()
     ['last part in a format with text beside it', open('String.format("/data/%s/%s.pdf", n, FilenameUtils.getName(m))')],
     ['last part, checked as well', `String k = FilenameUtils.getName(m);\nif (k.contains("..")) { return; }\n${open('"/data/" + n + "/" + k')}`],
     ['extension with its package', open('"/data/" + n + "." + org.apache.commons.io.FilenameUtils.getExtension(m)')],
-    ['part of a content type as the extension', open('"/data/" + n + "." + m.split("/")[1]')],
+    ['extension behind a dot', open('"/data/" + n + "." + FilenameUtils.getExtension(m)')],
+    ['last part behind a dot and a text', open('"/data/" + n + "/.x" + FilenameUtils.getName(m)')],
     ['listed characters with a dot, before a text', open('"/data/" + n + "/" + m.replaceAll("[^\\\\w.-]", "_") + ".txt"')],
     ['listed characters without a dot', open('"/data/" + n + "/" + m.replaceAll("[^\\\\w-]", "_")')],
     ['constant of an enum of the file', open('"/data/" + n + "/" + Kind.valueOf(m)')],
     ['constant of an enum from elsewhere', open('"/data/" + n + "/" + ReportKind.valueOf(m).name()')],
     ['property without a default', open('"/data/" + n + "/" + props.getProperty(m)')],
+    ['property with a fixed default in a local', `String d = props.getProperty(m, "x");\n${open('"/data/" + n + "/" + d')}`],
     ['property with a fixed default', open('"/data/" + n + "/" + props.getProperty(m, "x")')],
   ])('stays quiet: %s', async (_name, body) => {
     expect(await java(body)).toBe(false);
@@ -107,6 +119,9 @@ describe('#1890 Python: a check with a generator', () => {
     ['every character, from the form', unless('all(c.isalnum() for c in m)'), "request.form['m']"],
     ['every character is listed', unless("all(c in ('a', 'b') for c in m)")],
     ['every character is a digit or listed', unless('all(c.isdigit() or c in ALLOWED for c in m)')],
+    ['every character, with some more', unless("all(c.isalnum() or c == '-' or c in ('_', '.') for c in m)")],
+    ['no character is another one', unless("not any(not c.isalnum() and c != '_' for c in m)")],
+    ['every character matches a class', unless("all(re.fullmatch(r'[a-z0-9_-]', c) for c in m)")],
   ])('stays quiet: %s', async (_name, body, read) => {
     expect(await python(body, read)).toBe(false);
   });
@@ -122,6 +137,18 @@ describe('#1890 Python: a check with a generator', () => {
     ['only some characters are tested', unless('all(c.isalnum() for c in m if c != "$")')],
     ['only the first ones are tested', unless('all(c.isalnum() for c in m[:3])')],
     ['characters are letters or anything', unless('all(c.isalnum() or c for c in m)')],
+    ['a character for the shell counts as well', unless("all(c.isalnum() or c == ';' for c in m)")],
+    ['a space counts as well', unless("all(c.isalnum() or c == ' ' for c in m)")],
+    ['a line break counts as well', unless("all(c.isalnum() or c == '\\n' for c in m)")],
+    ['a character for the shell is listed', unless("all(c in ('a', ';') for c in m)")],
+    ['a character for the shell is listed in the file', unless('all(c in META for c in m)')],
+    ['the list of the file is assigned twice', unless('all(c in MOVED for c in m)')],
+    ['the list comes from elsewhere', unless('all(c in SHARED for c in m)')],
+    ['a character for the shell is let through', unless("not any(not c.isalnum() and c != ';' for c in m)")],
+    ['a character for the shell is in the class', unless("all(re.fullmatch(r'[a-z;]', c) for c in m)")],
+    ['a dot counts as well, in a path', "if not all(c.isalnum() or c == '.' for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m + '/x')"],
+    ['a listed dot, in a path', "if not all(c in ('a', '.') for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)"],
+    ['a dot in the class, in a path', "if not all(re.fullmatch(r'[a-z.]', c) for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)"],
     ['the keys of a parsed body are tested', "if not all(k.isalnum() for k in m):\n    return 'bad'\nos.system('ls ' + n + m['x'])", 'request.get_json()'],
     ['a value of a parsed body is tested', "if not all(k.isalnum() for k in m):\n    return 'bad'\nos.system('ls ' + n + m['x'])", "request.json['m']"],
   ])('is reported: %s', async (_name, body, read) => {

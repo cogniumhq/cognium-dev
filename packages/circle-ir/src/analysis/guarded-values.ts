@@ -198,17 +198,14 @@ function operands(node: SyntaxNode): SyntaxNode[] {
 /**
  * Java: can a value between these fixed texts be a whole part of a path?
  * `"/" + v` can, and is the directory above when `v` is `..`; `"_" + v`,
- * `v + ".pdf"` cannot. Nor can `n + "." + v`, unless `v` is `.` and `n` ends
- * with a separator, which is not followed. A text with an escape such as
- * `\u002f` is `undefined`, as a value is.
+ * `v + ".pdf"` cannot. Beside dots alone it can: in `v + "." + n` the value `.`
+ * makes the `..`. A text with an escape such as `\u002f` is `undefined`, as a
+ * value is.
  */
 function isWholePart(texts: readonly (string | undefined)[], i: number): boolean {
-  const before = texts[i - 1];
-  const after = texts[i + 1];
-  if (/[^.]/.test((before?.split(/[\\/]/).pop() ?? '') + (after?.split(/[\\/]/)[0] ?? ''))) return false;
-  const last = texts.length - 1;
-  return !(before === '.' && i === last && i > 1 && texts[i - 2] === undefined)
-    && !(after === '.' && i + 2 === last && texts[last] === undefined);
+  const before = texts[i - 1]?.split(/[\\/]/).pop() ?? '';
+  const after = texts[i + 1]?.split(/[\\/]/)[0] ?? '';
+  return !/[^.]/.test(before + after);
 }
 
 /** Java: the fixed text of an operand; `undefined` for a value. */
@@ -315,6 +312,8 @@ class ValueWalk {
   private declared: Map<string, boolean> | undefined;
   /** The calls on a receiver that holds a value from outside. */
   private readonly onHeld = new Set<number>();
+  /** Python: the test is one of every character of a text (`all(… for c in m)`). */
+  private perCharacter = false;
   /** The function that the walk is in. */
   private inside = 0;
   /** The fields as the functions of the file leave them. */
@@ -1159,7 +1158,8 @@ class ValueWalk {
     const roots = this.value(node, st);
     // `String n = file.getOriginalFilename()`: the engine names this line, not the parameter.
     const named = this.sourcesByLine.get(lineOf(node))?.find(s => s.type !== 'interprocedural_param' && s.variable === target);
-    if (named && target !== undefined) {
+    // `d = props.getProperty(k, m)` is a setting of the operator, but its default is still `m`.
+    if (named && target !== undefined && !OPERATOR_INPUT.has(named.type)) {
       for (const r of roots) if (r.at === unwrap(node).id && r.parent) Object.assign(r, { line: named.line, name: target, source: named });
     }
     if ([...roots].some(r => r.source) || this.neutral !== before || !READS.has(unwrap(node).type)) return roots;
@@ -1246,10 +1246,10 @@ class ValueWalk {
       const [test, other] = isLiteral(a) ? [b, a] : [a, b];
       if (this.python && other.type === 'none' && CALLS.has(test.type)) return this.tested(test, !same, st);
       if (this.position(test) && /^-\s*1$/.test(other.text)) return same ? this.absent(test, st) : NONE;
-      return same && isLiteral(other) ? this.tester(test, st) : NONE;
+      return same && isLiteral(other) && this.isPlainCharacter(other) ? this.tester(test, st) : NONE;
     }
     if (/^(?:in|notin)$/.test(operator)) {
-      return isFixedList(b) && (operator === 'in') === holds ? this.tester(a, st) : NONE;
+      return isFixedList(b) && this.arePlainCharacters(b) && (operator === 'in') === holds ? this.tester(a, st) : NONE;
     }
     if (!this.position(a)) return NONE;
     const limit = squeeze(b.text);
@@ -1281,7 +1281,7 @@ class ValueWalk {
         // `match` alone tests how the text starts.
         const pattern = name === 'fullmatch' || /(?:\$|\\Z)$/.test(given ?? '') ? given : undefined;
         const text = receiver.text === 're' ? args[1] : args[0];
-        return pattern !== undefined && text && this.isAllowList(pattern) ? this.tester(text, st) : NONE;
+        return pattern !== undefined && text && this.isAllowList(pattern) && this.isPlainClass(pattern) ? this.tester(text, st) : NONE;
       }
       return holds && receiver && /^(?:isalnum|isdigit|isalpha|isidentifier|isnumeric|isdecimal)$/.test(name)
         ? this.tester(receiver, st) : NONE;
@@ -1330,7 +1330,37 @@ class ValueWalk {
     if (!characters && !/^(?:tuple|list)$/.test(right.type)) return NONE;
     const inner = copyOf(st);
     this.store(left, each, inner, false);
-    return this.facts(test, holds, inner);
+    const outer = this.perCharacter;
+    this.perCharacter = characters;
+    const checked = this.facts(test, holds, inner);
+    this.perCharacter = outer;
+    return checked;
+  }
+
+  /**
+   * Python: a text of such characters means nothing to a shell. A test of every
+   * character that lets another one through (`c == ';'`) is no check; nor is
+   * one with a dot for a path, where the text can be `..`.
+   */
+  private isPlainCharacter(node: SyntaxNode): boolean {
+    if (!this.perCharacter) return true;
+    const text = literalText(node);
+    return text !== undefined && /^[\w.-]*$/.test(text) && !(this.sinkType === 'path_traversal' && text.includes('.'));
+  }
+
+  /** Python: the same for `('a', 'b')` and for a list that the file assigns once, `ALLOWED`. */
+  private arePlainCharacters(list: SyntaxNode): boolean {
+    if (!this.perCharacter) return true;
+    if (list.type !== 'identifier') return children(list).every(c => this.isPlainCharacter(c));
+    const given = this.root.descendantsOfType('assignment').filter(a => a?.childForFieldName('left')?.text === list.text);
+    const value = given.length === 1 ? given[0]!.childForFieldName('right') : null;
+    return value !== null && value.type !== 'identifier' && isFixedList(value) && this.arePlainCharacters(value);
+  }
+
+  /** Python: the same for `re.fullmatch('[a-z]', c)`. */
+  private isPlainClass(pattern: string): boolean {
+    return !this.perCharacter || (/^(?:\\[wd]|\[(?:a-z|A-Z|0-9|\\[wd.-]|[\w.])+-?\])[+*]?(?:\$|\\Z)?$/.test(pattern)
+      && !(this.sinkType === 'path_traversal' && pattern.includes('.')));
   }
 
   /** `any(m == a for a in ALLOWED)`: `m` is one of the fixed texts. */
