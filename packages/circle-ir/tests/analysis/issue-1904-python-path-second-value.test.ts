@@ -99,7 +99,7 @@ describe('#1904 Python: a path of checked values is not reported', () => {
     ['parts of the path', unless("'..' in n.split('/') or '..' in m.split('/')") + BOTH],
     ['no absolute path either, joined', `${unless("'..' in n or '..' in m or n.startswith('/') or m.startswith('/')")}open(os.path.join('/data', n, m))`],
     ['no absolute path either, `isabs`', `${unless("'..' in n or os.path.isabs(n)")}open(os.path.join('/data', n))`],
-    ['no separator either', `${unless("'..' in n or '/' in n")}open(n)`],
+    ['no separator either', `${unless("'..' in n or '/' in n")}open(os.path.join('/data', n))`],
     ['`%`', `${unless("'..' in n or len(n) > 9")}open('/data/%s' % n)`],
     ['one value', `${PARENT}open('/data/' + n)`],
     ['one value, listed', `${LISTED}open('/data/' + n)`],
@@ -136,5 +136,66 @@ describe('#1904 Python: a value without `..` can still be an absolute path', () 
 
   it('two values of one test, joined', async () => {
     expect(await reported(`${unless("'..' in n or '..' in m")}open(os.path.join('/data', n, m))`)).not.toBe('');
+  });
+});
+
+describe('#1904 Python: a checked value that is the whole path', () => {
+  // Neither `..` nor an absolute path: any file below the working directory is left.
+  const NEITHER = unless("'..' in n or n.startswith('/')");
+  it.each([
+    ['`open`', 'open(n)'],
+    ['a copy', 'p = n\nopen(p)'],
+    ['`Path`', 'Path(n).read_text()'],
+    ['`Path` in a local', 'p = Path(n)\nopen(p)'],
+    ['`send_file`', 'return send_file(n)'],
+    ['`os.remove`', 'os.remove(n)'],
+    ['by keyword', 'open(file=n)'],
+    ['joined to nothing', "open(os.path.join('', n))"],
+    ['joined to `.`', "open(os.path.join('.', n))"],
+    ['joined to the working directory', 'open(os.path.join(os.getcwd(), n))'],
+    ['after `./`', "open('./' + n)"],
+    ['after `/`', "open('/' + n)"],
+    ['after `./` in an f-string', "open(f'./{n}')"],
+    ['an f-string', "open(f'{n}')"],
+    ['with an extension', "open(n + '.txt')"],
+    ['`%`', "open('%s' % n)"],
+    ['`format`', "open('{}'.format(n))"],
+    ['`%` after `./`', "open('./%s' % n)"],
+    ['first of a list', "open('/'.join([n, 'a']) + '/'.join([]))"],
+    ['or a default', "open(n or 'a.txt')"],
+    ['added to an empty text', "p = ''\np += n\nopen(p)"],
+    ['stripped', 'open(n.strip())'],
+  ])('is reported: %s', async (_name, body) => {
+    expect(await reported(NEITHER + body)).toBe('n');
+  });
+
+  it('is reported: a text joined from a call, deeply nested', async () => {
+    expect(await reported(`${NEITHER}open(${"'/'.join(".repeat(40)}n.split('/')${')'.repeat(40)})`)).toBe('n');
+  });
+
+  it('is reported: checked with `isabs`, or for a separator', async () => {
+    expect(await reported(`${unless("'..' in n or os.path.isabs(n)")}open(n)`)).toBe('n');
+    expect(await reported(`${unless("'..' in n or '/' in n")}open(n)`)).toBe('n');
+    expect(await reported("if '..' not in n and not n.startswith('/'):\n    open(n)")).toBe('n');
+  });
+
+  it.each([
+    ['after a directory', "open('/data/' + n)"],
+    ['after a directory below the working directory', "open('./data/' + n)"],
+    ['joined', "open(os.path.join('/data', n))"],
+    ['joined to a name', 'open(os.path.join(ROOT, n))'],
+    ['joined, in a local', "p = os.path.join('/data', n)\nq = p\nopen(q)"],
+    ['joined, with a name for the download', "return send_file(os.path.join('/data', n), download_name=n)"],
+    ['`%` after a name', "open('%s/%s' % (ROOT, n))"],
+    ['`format` after a name', "open('{}/{}'.format(ROOT, n))"],
+    ['an f-string after a name', "open(f'{ROOT}/{n}')"],
+    ['`joinpath`', "open(Path('/data').joinpath(n))"],
+    ['second of a list', "parts = [ROOT, n]\nopen('/'.join(parts))"],
+    ['a resolved path', "open((Path('/data') / n).resolve())"],
+    ['added to a directory', "p = '/data/'\np += n\nopen(p)"],
+    ['one of two paths', "open('/data/' + n if m else '/data/a')"],
+    ['a function that builds the path', 'open(build(n))'],
+  ])('is quiet: %s', async (_name, body) => {
+    expect(await reported(NEITHER + body, 'def build(v):\n    return os.path.join(ROOT, v)\n')).toBe('');
   });
 });

@@ -45,6 +45,8 @@ interface Root {
   read?: string;
   /** Python: not a value, but the fact that this one is no absolute path. */
   relative?: Root;
+  /** Python: this value where a path goes on with it, after a part of the program (`os.path.join(BASE, n)`). */
+  after?: Root;
 }
 
 type Roots = ReadonlySet<Root>;
@@ -68,9 +70,9 @@ export interface GuardedSink {
   /** Every value that was checked on the way to the call, read there or not. */
   passed: GuardedValue[];
   /**
-   * Python paths: a checked value can still leave the directory, as `..` or as
-   * an absolute path that the whole path starts with (`open(n)`,
-   * `os.path.join('/data', n)`).
+   * Python paths: a checked value can still leave the directory, as `..`, as the
+   * start of the whole path (`open(n)`) or as an absolute path after a
+   * directory (`os.path.join('/data', n)`).
    */
   mayEscape: boolean;
 }
@@ -93,8 +95,8 @@ interface ReadArgument { position: number; keyword?: string; roots: Map<Root, st
 type Verdict = [always: boolean, whenTrue: boolean, whenFalse: boolean];
 interface CallRecord {
   rows: [number, number]; column: number; method: string; args: ReadArgument[]; unchecked: Set<Root>; passed: Set<Root>;
-  /** Python: an argument starts with a value that can be an absolute path. */
-  startsAbsolute: boolean;
+  /** Python: the arguments that are a path which a value can start, see `ValueWalk.startsAnywhere`; -1 for the object. */
+  startsAnywhere: Set<number>;
 }
 
 /** Calls whose result is a number, a flag or a position: no text gets through. */
@@ -245,6 +247,25 @@ function parentsLeft(pattern: string): 'none' | 'last' | 'any' {
   return takes('/') || takes('\\') || pattern.replace(/\[(?:[^[\]\\]|\\.)+\]/g, '').includes('/') ? 'any' : 'last';
 }
 
+/** Python: `''`, `'.'`, `'./'`: a path that goes on is the same without it. */
+const NO_PATH = /^(?:\.?\/)*\.?$/;
+
+/** Python: methods of a text or a `Path` whose result starts like the object. */
+const KEEPS_START = /^(?:resolve|absolute|expanduser|as_posix|with_suffix|with_name|with_stem|strip|rstrip|replace|lower|upper|casefold|encode|decode)$/;
+
+/** Python: `open(file=n)`, `send_file(path_or_file=n)`, not `download_name=n`. */
+const PATH_KEYWORD = /^(?:file|filename|path|path_or_file|src|dst|name|directory)$/;
+
+/** Python: `''`, `'./'`, `os.getcwd()`, `Path()`: a path after it is one below the working directory. */
+function isNoPath(node: SyntaxNode): boolean {
+  const inner = unwrap(node);
+  const text = literalText(inner);
+  if (text !== undefined) return NO_PATH.test(text);
+  if (inner.type !== 'call') return false;
+  const { name, args } = callParts(inner);
+  return /^(?:getcwd|cwd)$/.test(name) ? args.length === 0 : /^(?:Path|PurePath|str|abspath)$/.test(name) && args.every(isNoPath);
+}
+
 function unwrap(node: SyntaxNode): SyntaxNode {
   let n = node;
   while (n.type === 'parenthesized_expression' && n.namedChild(0)) n = n.namedChild(0)!;
@@ -351,6 +372,10 @@ class ValueWalk {
   /** Python: values whose check looked for `..` only. */
   private readonly mayBeAbsolute = new Set<Root>();
   private readonly relatives = new Map<Root, Root>();
+  private readonly afters = new Map<Root, Root>();
+  /** Python: `startOf` reads an expression again: the calls in it are recorded, and their values are in `results`. */
+  private readsStart = false;
+  private readonly results = new Map<number, Roots>();
   /** Python: the test is one of every character of a text (`all(… for c in m)`). */
   private perCharacter = false;
   /** The function that the walk is in. */
@@ -929,6 +954,15 @@ class ValueWalk {
   }
 
   private call(node: SyntaxNode, st: State): Roots {
+    if (!this.python || this.sinkType !== 'path_traversal') return this.callValue(node, st);
+    const known = this.readsStart ? this.results.get(node.id) : undefined;
+    if (known) return known;
+    const roots = this.callValue(node, st);
+    this.results.set(node.id, roots);
+    return roots;
+  }
+
+  private callValue(node: SyntaxNode, st: State): Roots {
     const { name, receiver, args } = callParts(node);
     const from = receiver ? this.value(receiver, st) : NONE;
     const given = args.map(a => this.value(a, st));
@@ -1081,13 +1115,20 @@ class ValueWalk {
     if (!record) {
       record = {
         rows: [node.startPosition.row + 1, node.endPosition.row + 1], column: node.startPosition.column, method: name,
-        args: [], unchecked: new Set(), passed: new Set(), startsAbsolute: false,
+        args: [], unchecked: new Set(), passed: new Set(), startsAnywhere: new Set(),
       };
       this.calls.set(node.id, record);
     }
     for (const r of st.checked) if (!r.relative) record.passed.add(r);
-    if (this.python && this.sinkType === 'path_traversal') {
-      record.startsAbsolute ||= args.some(a => [...this.startOf(a, st)].some(r => this.canBeAbsolute(r, st)));
+    if (this.python && this.sinkType === 'path_traversal' && !this.readsStart) {
+      const receiver = callParts(node).receiver;
+      const starts = (text: SyntaxNode): boolean => [...this.startAgain(text, st)].some(r => this.startsAnywhere(r, st));
+      const isPath = /^(?:joinpath|Path|PurePath)$/.test(name) || (name === 'join' && /(?:^|\.)path$/.test(receiver?.text ?? ''));
+      if (isPath ? starts(node) : receiver && starts(receiver)) record.startsAnywhere.add(-1);
+      if (!isPath) args.forEach((a, i) => {
+        const keyword = a.type === 'keyword_argument' ? a.childForFieldName('name')?.text ?? '' : undefined;
+        if ((keyword === undefined || PATH_KEYWORD.test(keyword)) && starts(a)) record!.startsAnywhere.add(keyword === undefined ? i : -1);
+      });
     }
     // `new File(m).getName()` opens nothing.
     const outer = node.parent;
@@ -1177,9 +1218,14 @@ class ValueWalk {
       this.store(targets[1]!, this.harmless(roots, st), st, adds);
       return roots;
     }
-    const start = this.python && this.sinkType === 'path_traversal' && !adds ? this.startOf(right, st) : undefined;
-    for (const t of targets) this.store(t, roots, st, adds);
     const key = this.keyOf(left, st);
+    let start: Roots | undefined;
+    if (this.python && this.sinkType === 'path_traversal' && key !== undefined && !isNoPath(right)) {
+      // `path = '/data/'`, `path += n`
+      const before = adds ? st.names.get(`^${key}`) ?? st.names.get(key) : undefined;
+      start = before && (before.size > 0 || st.names.has(`^${key}`)) ? before : this.startAgain(right, st);
+    }
+    for (const t of targets) this.store(t, roots, st, adds);
     if (start && key !== undefined) st.names.set(`^${key}`, start);
     return roots;
   }
@@ -1217,7 +1263,11 @@ class ValueWalk {
     st.names.delete(`^${key}`);
   }
 
-  /** Python: the values that a path can start with; `os.path.join` starts at its last absolute part. */
+  /**
+   * Python: the values that a path can start with. One that goes on after a part
+   * of the program, `os.path.join(BASE, n)`, is marked `after`: the path starts
+   * with it only when it is absolute.
+   */
   private startOf(node: SyntaxNode, st: State): Roots {
     const inner = unwrap(node);
     if (isLiteral(inner)) return NONE;
@@ -1228,27 +1278,75 @@ class ValueWalk {
     if (inner.type === 'binary_operator' && left && right) {
       const operator = inner.childForFieldName('operator')?.text;
       const text = literalText(left);
-      if (operator === '+') return text === '' ? this.startOf(right, st) : this.startOf(left, st);
-      if (operator === '/') return union(this.startOf(left, st), this.startOf(right, st));
-      if (operator === '%' && text !== undefined && /^[^%]/.test(text)) return NONE;
+      if (operator === '+') return this.startOf(isNoPath(left) ? right : left, st);
+      if (operator === '/') return this.startOfParts([left, right], st);
+      if (operator === '%' && text !== undefined) {
+        return /^(?:\.?\/)*%/.test(text) ? this.startOf(right, st) : NONE;
+      }
     }
     if (inner.type === 'string') {
-      // `f'{n}/x'` starts with `n`, `f'/data/{n}'` does not.
-      const first = children(inner).find(c => c.type === 'interpolation' || c.type === 'string_content');
+      // `f'{n}/x'` and `f'./{n}'` start with `n`, `f'/data/{n}'` does not.
+      const first = children(inner).find(c => c.type === 'interpolation' || (c.type === 'string_content' && !NO_PATH.test(c.text)));
       const value = first?.type === 'interpolation' ? first.namedChild(0) : null;
       return value ? this.startOf(value, st) : NONE;
     }
+    // `'/'.join([BASE, n])`, `'%s/%s' % (BASE, n)`
+    if (/^(?:list|tuple)$/.test(inner.type)) {
+      const first = children(inner)[0];
+      return first ? this.startOf(first, st) : NONE;
+    }
+    if (inner.type === 'conditional_expression') {
+      const [then, , otherwise] = children(inner);
+      return union(then ? this.startOf(then, st) : NONE, otherwise ? this.startOf(otherwise, st) : NONE);
+    }
+    if (inner.type === 'boolean_operator' && left && right) return union(this.startOf(left, st), this.startOf(right, st));
     if (inner.type === 'call') {
       const { name, receiver, args } = callParts(inner);
-      if (/^(?:abspath|normpath|realpath|str|Path|PurePath|joinpath)$/.test(name) || (name === 'join' && /(?:^|\.)path$/.test(receiver?.text ?? ''))) {
-        return union(name === 'joinpath' && receiver ? this.startOf(receiver, st) : NONE, ...args.map(a => this.startOf(a, st)));
+      const isPath = /(?:^|\.)path$/.test(receiver?.text ?? '');
+      if (/^(?:abspath|normpath|realpath|expanduser|str|fspath)$/.test(name) && args[0]) return this.startOf(args[0], st);
+      if (/^(?:Path|PurePath)$/.test(name) || (name === 'join' && isPath)) return this.startOfParts(args, st);
+      if (name === 'joinpath' && receiver) return this.startOfParts([receiver, ...args], st);
+      if (name === 'join' && args[0]) return this.startOf(args[0], st);
+      if (name === 'format' && literalText(receiver) !== undefined) {
+        return /^(?:\.?\/)*\{0?\}/.test(literalText(receiver)!) && args[0] ? this.startOf(args[0], st) : NONE;
       }
-      if (name === 'format' && /^[^{]/.test(literalText(receiver) ?? '')) return NONE;
+      if (receiver && KEEPS_START.test(name)) return this.startOf(receiver, st);
+      if (receiver && this.quietly(receiver, st).size > 0) return this.quietly(inner, st);
+      // What a function puts before its argument is not known here.
+      return this.goesOn(this.quietly(inner, st));
     }
+    return this.quietly(inner, st);
+  }
+
+  /** `startOf` for an expression that has just been read. */
+  private startAgain(node: SyntaxNode, st: State): Roots {
+    this.readsStart = true;
+    const roots = this.startOf(node, st);
+    this.readsStart = false;
+    return roots;
+  }
+
+  /** `os.path.join('/data', n)`, `Path(BASE) / n`: a part that is absolute starts the path anew. */
+  private startOfParts(parts: readonly SyntaxNode[], st: State): Roots {
+    const first = parts.findIndex(p => !isNoPath(p));
+    return union(...parts.map((p, i) => (i <= first ? this.startOf(p, st) : this.goesOn(this.startOf(p, st)))));
+  }
+
+  /** The value of an expression that is read a second time. */
+  private quietly(node: SyntaxNode, st: State): Roots {
     const neutral = this.neutral;
-    const roots = this.value(inner, st);
+    const roots = this.value(node, st);
     this.neutral = neutral;
     return roots;
+  }
+
+  private goesOn(roots: Roots): Roots {
+    return new Set([...roots].map(r => {
+      if (r.after) return r;
+      let after = this.afters.get(r);
+      if (!after) this.afters.set(r, after = { id: 0, at: -1, line: r.line, after: r });
+      return after;
+    }));
   }
 
   /** Python: `n.startswith('/')`, `os.path.isabs(n)`, `'/' in n` is false: `n` is no absolute path. */
@@ -1260,10 +1358,15 @@ class ValueWalk {
     }));
   }
 
-  private canBeAbsolute(root: Root, st: State): boolean {
+  /**
+   * Python: can the value still name any file? As the start of the path it can,
+   * `open(n)`: a check for `..` and `/` leaves every file below the working
+   * directory. After a part of the program it can when it is an absolute path.
+   */
+  private startsAnywhere(root: Root, st: State): boolean {
     let only = false;
-    for (let r: Root | undefined = root; r; r = r.parent) {
-      const known = this.relatives.get(r);
+    for (let r: Root | undefined = root.after ?? root; r; r = r.parent) {
+      const known = root.after && this.relatives.get(r);
       if (known && st.checked.has(known)) return false;
       only ||= this.mayBeAbsolute.has(r);
     }
@@ -1546,7 +1649,7 @@ function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
   let mayEscape = false;
   const positions = sink.argPositions ?? [];
   for (const call of matching) {
-    mayEscape ||= call.startsAbsolute;
+    mayEscape ||= [...call.startsAnywhere].some(i => i < 0 || positions.length === 0 || positions.includes(i));
     for (const root of call.passed) {
       for (let r: Root | undefined = root; r; r = r.parent) passed.push({ line: r.line, names: r.name === undefined ? [] : [r.name], source: r.source });
     }
