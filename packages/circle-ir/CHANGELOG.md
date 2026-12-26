@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.32.0] - 2026-12-26
+
 ### Fixed
 
 - **Go: `io.WriteString` to the handler's `http.ResponseWriter` is an xss sink (#1838).** The same ResponseWriter gate as `fmt.Fprint*` applies; writes to `os.Stderr` or a `bytes.Buffer` in the handler are not reported.
