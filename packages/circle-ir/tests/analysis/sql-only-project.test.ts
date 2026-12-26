@@ -48,9 +48,35 @@ describe('a project whose only database is asked in SQL', () => {
     expect(await nosql(file('src/db.ts', `import mysql from 'mysql2/promise';\nexport const db = mysql.createPool({});`))).toBeGreaterThan(0);
     expect(await nosql(file('src/db.ts', `import { Sequelize } from 'sequelize';\nimport pg from 'pg';\nexport const db = new Sequelize(url, { dialectModule: pg });`))).toBeGreaterThan(0);
     const pool = file('src/pool.ts', `import pg from 'pg';\nexport const pool = new pg.Pool();`);
-    for (const code of [`import { PrismaClient } from '@prisma/client';\nexport const db = new PrismaClient();`, `import { DataSource } from 'typeorm';\nexport const db = new DataSource({});`, `import mysql from 'mysql';\nexport const db = mysql.createPool({});`]) {
+    for (const code of [`import { PrismaClient } from '@prisma/client';\nexport const db = new PrismaClient();`, `import { DataSource } from 'typeorm';\nexport const db = new DataSource({});`, `import mysql from 'mysql';\nexport const db = mysql.createPool({});`,
+      `export const db = (await import('mysql2/promise')).createPool({});`, `import mysql from 'serverless-mysql';\nexport const db = mysql({});`,
+      `import { factories } from '@strapi/strapi';\nexport default factories.createCoreService('api::a.a');`, `import payload from 'payload';\nexport const db = payload;`,
+      `import { createDirectus } from '@directus/sdk';\nexport const db = createDirectus(url);`, `import { config } from '@keystone-6/core';\nexport default config({});`]) {
       expect(await nosql(pool, file('src/db.ts', code))).toBeGreaterThan(0);
     }
+  });
+
+  it('takes the word payload for a store only in an import', async () => {
+    expect(await nosql(file('src/pool.ts', `import pg from 'pg';\nexport const pool = new pg.Pool();\nexport const key = 'payload';`))).toBe(0);
+    expect(await nosql(file('src/db.ts', `import { drizzle } from 'drizzle-orm/mysql2';\nexport const db = drizzle(url);`))).toBe(0);
+  });
+
+  it('reads the imports of a file that looks like build output', async () => {
+    const pool = file('src/pool.ts', `import pg from 'pg';\nexport const pool = new pg.Pool();`);
+    const store = `const mongoose = require('mongoose');\nmodule.exports = mongoose.model('a', new mongoose.Schema({}));`;
+    expect(await nosql(pool, file('src/store.ts', `const CERT = '${'QUJD'.repeat(3000)}';\n${store}`))).toBeGreaterThan(0);
+    expect(await nosql(pool, file('src/geo-min.js', store))).toBeGreaterThan(0);
+    // A bundled library that only contains the word is no sign of the store.
+    expect(await nosql(pool, file('src/lib.min.js', `var langs=["mongodb","sql"];`))).toBe(0);
+  });
+
+  it('takes an import that is only written in a text for no use of the library', async () => {
+    const view = { code: 'from flask import request\nfrom app.store import store\ndef rm():\n    store.delete_many(request.get_json())\n    return "ok"\n', filePath: 'app/views.py', language: 'python' as const };
+    const sql = (code: string) => ({ code, filePath: 'app/sql.py', language: 'python' as const });
+    const count = async (code: string) => (await analyzeProject([view, sql(code)])).files.flatMap(f => f.analysis.taint.sinks).filter(s => s.type === 'nosql_injection').length;
+    expect(await count('"""\nimport sqlalchemy\n"""\nx = 1\n')).toBeGreaterThan(0);
+    expect(await count('import sqlalchemy\nx = 1\n')).toBe(0);
+    expect(await nosql(file('src/new.ts', "export const code = `\nimport pg from 'pg';\n`;"))).toBeGreaterThan(0);
   });
 
   it('takes no comment and no test for the use of an SQL library', async () => {
