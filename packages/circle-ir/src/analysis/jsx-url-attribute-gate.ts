@@ -47,10 +47,16 @@
  * (`new URL(t).protocol`), a `^https?://` pattern and a URL sanitiser
  * (`@braintree/sanitize-url`'s `sanitizeUrl`) are.
  *
- * A DOM write `el.href = x` (#1915) is held to the same rules, with two more:
- * data from a server response does not count (`a.href = data.downloadUrl` is
- * how a download is started), and neither does a write to a `new URL(…)` or
- * to an element made as something else than a link (`<link>`, `<base>`).
+ * A DOM write `el.href = x` (#1915) is held to the same rules, with three more:
+ *
+ *   - only the address of the page and messages count. What the visitor types
+ *     or the page stored itself is not written by someone else, and data from
+ *     a server is how a download is started (`a.href = data.downloadUrl`),
+ *   - the file runs in a browser: a server sets `link.href = req.query.next`
+ *     on plain objects, and
+ *   - the object can be a link: no `{ … }`, no `new URL(…)`, no element made
+ *     as something else (`<link>`, `<base>`), and no `<a>` made only to read
+ *     the parts of an address (`a.href = url; return a.hostname`).
  *
  * `encodeURI` / `encodeURIComponent` are XSS sanitizers in the registry and
  * already end the flow.
@@ -59,6 +65,7 @@
 import type { CallInfo, MethodInfo, SourceType, TaintFlowInfo, TaintSink, TaintSource, TypeInfo } from '../types/index.js';
 import { DOM_URL_PROPERTY_RECEIVER, JSX_URL_ATTRIBUTE_RECEIVER } from '../core/extractors/calls.js';
 import { helperBody } from './js-html-escape-helper.js';
+import { maskJsLiterals } from './js-operand-text.js';
 import { checkOperand, fixesUrlScheme, isBlobUrl, isWholePageUrl, mentions, urlFlowFacts, type UrlFlowFacts } from './jsx-url-attribute-flow.js';
 import { resolveNpmMajor } from './dependency-versions.js';
 
@@ -158,12 +165,34 @@ function assignedText(line: string): string {
   return line.slice(line.indexOf('=') + 1);
 }
 
-/** Whether every value `receiver` gets in the file is a `new URL(…)` or an element made as something else than a link. */
+/** Sources a DOM `.href` write does not count: see above. */
+const NOT_FOR_DOM_WRITES: ReadonlySet<SourceType> = new Set<SourceType>(['dom_input', 'storage_input', 'http_response']);
+
+/** The row reads a `postMessage` payload, which has the type of a DOM input: `addEventListener('message', (e) => …)`, `e.data`. */
+const READS_MESSAGE = /\b(?:on)?message\b|\.data\b/;
+
+/** The code of a page: it names the document, the window or the page's address. */
+const RUNS_IN_BROWSER = /(?<![\w$.])(?:document|window|location)\s*[.[?]/;
+
+/** A value that is no link: an object literal, a `new URL(…)`, an element made as something else than a link. */
+const NO_LINK = /^(?:\{|new\s+(?:window\.)?URL\s*\(|(?:window\.)?document\.createElement\(\s*(['"`])(?!a\1|area\1)\w+\1)/i;
+
+/**
+ * Whether `receiver` cannot be a link the visitor clicks: every value it gets
+ * in the file is no link, or it is an `<a>` made here of which only the parts
+ * of its address are ever used.
+ */
 function isNoLink(receiver: string, code: string): boolean {
   if (!/^[A-Za-z_$][\w$]*$/.test(receiver)) return false;
-  const name = receiver.replace(/\$/g, '\\$');
-  const values = [...code.matchAll(new RegExp(`(?<![\\w$.])${name}\\s*=(?![=>])\\s*([^\\n]*)`, 'g'))].map((m) => m[1]!);
-  return values.length > 0 && values.every((v) => /^(?:new\s+(?:window\.)?URL\s*\(|(?:window\.)?document\.createElement\(\s*(['"`])(?!a\1|area\1)\w+\1)/i.test(v));
+  const name = `(?<![\\w$.])${receiver.replace(/\$/g, '\\$')}(?![\\w$])`;
+  const values = [...code.matchAll(new RegExp(`${name}\\s*=(?![=>])\\s*([^\\n]*)`, 'g'))].map((m) => m[1]!);
+  if (values.length === 0) return false;
+  if (values.every((v) => NO_LINK.test(v))) return true;
+  if (!values.every((v) => /^(?:window\.)?document\.createElement\(/.test(v))) return false;
+  // Without the text of strings: the `a` of `createElement('a')` is no use.
+  const bare = maskJsLiterals(code) ?? code;
+  const uses = [...bare.matchAll(new RegExp(`${name}(?!\\s*=(?![=>]))`, 'g'))].map((m) => bare.slice(m.index + receiver.length, m.index + receiver.length + 20));
+  return uses.length > 1 && uses.every((after) => /^\s*\.\s*(?:href|protocol|host|hostname|port|pathname|search|hash|origin)(?![\w$])/.test(after));
 }
 
 /**
@@ -196,11 +225,13 @@ export function gateJsxUrlAttributeFlows(
   /** Sink line → the attribute value expressions written there. */
   const exprsAt = new Map<number, string[]>();
   /** Lines whose only URL writes are DOM writes to something that is no link. */
-  const noLink = new Set([...urlSinks].filter(([, at]) => at.size === 1 && at.has('.href')).map(([line]) => line));
+  const domWrites = new Set([...urlSinks].filter(([, at]) => at.size === 1 && at.has('.href')).map(([line]) => line));
+  const noLink = new Set(domWrites);
+  const inBrowser = domWrites.size > 0 && RUNS_IN_BROWSER.test(code);
   for (const c of options.calls ?? []) {
     if (!urlSinks.has(c.location.line)) continue;
     if (c.receiver_type === DOM_URL_PROPERTY_RECEIVER) {
-      if (!isNoLink(c.receiver ?? '', code)) noLink.delete(c.location.line);
+      if (inBrowser && !isNoLink(c.receiver ?? '', code)) noLink.delete(c.location.line);
     } else if (c.receiver_type !== JSX_URL_ATTRIBUTE_RECEIVER) continue;
     const e = c.arguments[0]?.expression;
     if (e) exprsAt.set(c.location.line, [...(exprsAt.get(c.location.line) ?? []), e]);
@@ -212,7 +243,7 @@ export function gateJsxUrlAttributeFlows(
     if (f.sink_type !== 'xss' || !urlSinks.has(f.sink_line)) return true;
     if (!BROWSER_OR_URL_SOURCES.has(f.source_type) && !browserInputAt(f.source_line)) return false;
     if (noLink.has(f.sink_line)) return false;
-    if (f.source_type === 'http_response' && [...urlSinks.get(f.sink_line)!].every((a) => a === '.href')) return false;
+    if (domWrites.has(f.sink_line) && NOT_FOR_DOM_WRITES.has(f.source_type) && !READS_MESSAGE.test(lines[f.source_line - 1] ?? '')) return false;
     const m = enclosing(methods, f.sink_line);
     const from = m ? m.start_line : f.sink_line;
     const to = m ? m.end_line : f.sink_line;
