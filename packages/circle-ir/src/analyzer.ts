@@ -148,6 +148,7 @@ import { SourceSemanticsPass } from './analysis/passes/source-semantics-pass.js'
 import { LibraryProfileSourceGatePass } from './analysis/passes/library-profile-source-gate-pass.js';
 import { MyBatisAnnotationSqlSinkPass } from './analysis/passes/mybatis-annotation-sql-sink-pass.js';
 import {
+  isImplicitlyAnchoredAllowlistRegex,
   SinkFilterPass,
   javaProjectOpensResponseStream,
   filterCleanVariableSinks,
@@ -265,6 +266,7 @@ import {
 } from './analysis/scalar-derivation.js';
 import { constTableLookupDefIds } from './analysis/const-table-lookup.js';
 import { honoEnvDefIds } from './analysis/hono-env.js';
+import { guardedValues } from './analysis/guarded-values.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
 import type { ConstantPropagatorResult } from './analysis/passes/constant-propagation-pass.js';
@@ -1678,6 +1680,8 @@ async function analyzeFile(
     jsNames && jsResponseDataSinkLines(tree.rootNode, code),
     jsNames && jsCheckedValues(jsNames),
     jsNames && jsLookalikeCalls(tree.rootNode, jsNames),
+    language === 'java' || language === 'python'
+      ? guardedValues(tree.rootNode, language, isImplicitlyAnchoredAllowlistRegex) : undefined,
     options.pythonStarNames?.get(filePath),
   ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
