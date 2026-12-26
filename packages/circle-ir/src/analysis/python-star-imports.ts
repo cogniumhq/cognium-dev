@@ -24,25 +24,40 @@ const STAR_RE = /\bimport[ \t]*\*/;
 /** A name to look up in another module of the project. */
 interface Follow { file: string; name: string }
 
-/**
- * What the top level of a module can leave a name bound to, last binding first:
- * star imports of project modules that may bind it, then the first binding that
- * hides all others, if there is one.
- */
-interface Binding {
-  stars: Binding[];
-  /** An import of the name itself counts as `other` when it is not seen in the module. */
-  last: Exclude<Origin, undefined> | { from: Binding } | undefined;
+/** A top-level statement of a module that matters for the name. */
+type Step =
+  | { does: 'bind'; origin: Exclude<Origin, undefined> }
+  /** `__all__` without the name: from here on a star import does not get it. */
+  | { does: 'hide' }
+  | { does: 'star' | 'name'; from: Module };
+
+/** What a module binds the name to, and whether its `__all__` keeps it from star imports. */
+interface Outcome { origin: Origin; hidden: boolean }
+
+/** A module of the project, for one name. */
+interface Module {
+  id: number;
+  /** In the order of the file. */
+  steps: Step[];
   /** The modules that reach each other through these imports; set once all of them are read. */
   group?: Group;
-  answer?: { origin: Origin };
+  /** The outcome, when it is the same whichever module is imported first. */
+  settled?: Outcome;
+  /** What it has bound so far in the latest run, named by its first module. */
+  latest?: { run: Module; now: Outcome; step: number };
 }
 
-/** Modules in an import cycle, or one module alone; `mixed` when its modules may differ in their answer. */
-interface Group { origin: Origin; mixed: boolean }
+interface Group {
+  /** More than one module, or one that imports itself. */
+  cycle: boolean;
+  /** Something in the group, or in what it imports, binds the name; binds it to something else than the framework's. */
+  binds: boolean;
+  replaces: boolean;
+}
 
 /** `__all__ = ['a', 'b']`; undefined without one, null when it cannot be read. */
 function exportList(source: string): string[] | null | undefined {
+  if (!source.includes('__all__')) return undefined;
   const text = pythonCodeOnly(source, 'keep');
   if (!/^__all__\b/m.test(text)) return undefined;
   const list = /^__all__ ?= ?[[(]([^\][()]*)[\])][ \t]*$/m.exec(text)?.[1];
@@ -50,21 +65,19 @@ function exportList(source: string): string[] | null | undefined {
   return [...list.matchAll(/["'](\w+)["']/g)].map((m) => m[1]);
 }
 
-const nextOf = ({ stars, last }: Binding): Binding[] => (typeof last === 'object' ? [...stars, last.from] : stars);
+const nextOf = ({ steps }: Module): Module[] => steps.flatMap((step) => ('from' in step ? [step.from] : []));
 
 /**
  * Finds the import cycles among the modules that `start` reaches (Tarjan's
  * algorithm, with a list in place of nested calls: a chain of imports can have
- * any length) and what their modules bind the name to. A cycle is complete only
- * after all that it imports from outside, so its answer never rests on a module
- * that is still being read, whichever file comes first.
+ * any length). A cycle is complete only after all that it imports from outside.
  */
-function solve(start: Binding): void {
+function findCycles(start: Module): void {
   if (start.group) return;
-  const order = new Map<Binding, { index: number; low: number }>();
-  const members: Binding[] = [];
-  const open: Array<{ at: Binding; next: Binding[]; step: number }> = [];
-  const enter = (at: Binding): void => {
+  const order = new Map<Module, { index: number; low: number }>();
+  const members: Module[] = [];
+  const open: Array<{ at: Module; next: Module[]; step: number }> = [];
+  const enter = (at: Module): void => {
     order.set(at, { index: order.size, low: order.size });
     members.push(at);
     open.push({ at, next: nextOf(at), step: 0 });
@@ -90,54 +103,61 @@ function solve(start: Binding): void {
   }
 }
 
-/** Gives the modules of a cycle their common answer, or marks it as different by module. */
-function close(members: readonly Binding[]): void {
-  const group: Group = { origin: undefined, mixed: false };
+/** Notes what is known of the modules of a cycle, or of one module alone, once all they import is known. */
+function close(members: readonly Module[]): void {
+  const group: Group = { cycle: members.length > 1, binds: false, replaces: false };
   for (const member of members) member.group = group;
-  const origins = new Set<Origin>();
-  for (const { stars, last } of members) {
-    const outside = stars.filter((star) => star.group !== group).map(originOf).find((origin) => origin !== undefined);
-    const origin = outside ?? (typeof last === 'object' ? (last.from.group === group ? undefined : originOf(last.from)) ?? 'other' : last);
-    if (origin) origins.add(origin);
+  let settled = true;
+  for (const { steps } of members) {
+    for (const step of steps) {
+      if (step.does === 'bind') {
+        group.binds = true;
+        group.replaces ||= step.origin === 'other';
+      } else if (step.does !== 'hide') {
+        const next = step.from.group!;
+        if (next === group) group.cycle = true;
+        settled &&= step.from.settled !== undefined;
+        // A name that its module does not have counts as replaced.
+        group.binds ||= next.binds || step.does === 'name';
+        group.replaces ||= next.replaces || step.does === 'name';
+      }
+    }
   }
-  // Each module reaches all others, so with one origin among them all have it.
-  group.mixed = origins.size > 1;
-  [group.origin] = origins;
+  if (!group.binds) for (const member of members) member.settled = { origin: undefined, hidden: false };
+  else if (settled && !group.cycle) members[0].settled = run(members[0]);
 }
 
-const originOf = (binding: Binding): Origin => {
-  const group = binding.group!;
-  return group.mixed ? (binding.answer ??= { origin: firstOrigin(binding, group) }).origin : group.origin;
-};
-
 /**
- * What a module of a mixed cycle binds the name to when it is the first one
- * imported. A module that is still being read is taken to add nothing.
+ * Runs the imports as Python does when `start` is the first module: a module
+ * runs once, when it is first imported, and one that is still running shows
+ * what it has bound so far.
  */
-function firstOrigin(start: Binding, group: Group): Origin {
-  const seen = new Set([start]);
-  const open = [{ at: start, step: 0, named: false }];
+function run(start: Module): Outcome {
+  const result: Outcome = { origin: undefined, hidden: false };
+  start.latest = { run: start, now: result, step: 0 };
+  const open = [start];
   while (open.length > 0) {
-    const top = open[open.length - 1];
-    const { stars, last } = top.at;
-    const named = top.step === stars.length;
-    const next = named ? (typeof last === 'object' ? last.from : undefined) : stars[top.step];
-    if (named && typeof last === 'string') return last;
-    if (next === undefined) {
-      if (top.named) return 'other';
-      open.pop();
-      continue;
+    const { steps, latest } = open[open.length - 1];
+    const { now, step } = latest!;
+    if (step === steps.length) { open.pop(); continue; }
+    const todo = steps[step];
+    if (todo.does === 'bind') now.origin = todo.origin;
+    else if (todo.does === 'hide') now.hidden = true;
+    else {
+      const { from } = todo;
+      if (!from.settled && from.latest?.run !== start) {
+        // The step is taken once the module that it imports has run.
+        from.latest = { run: start, now: { origin: undefined, hidden: false }, step: 0 };
+        open.push(from);
+        continue;
+      }
+      const seen = from.settled ?? from.latest!.now;
+      if (todo.does === 'name') now.origin = seen.origin ?? 'other';
+      else if (!seen.hidden) now.origin = seen.origin ?? now.origin;
     }
-    top.step++;
-    if (next.group !== group) {
-      const origin = originOf(next) ?? (named ? 'other' : undefined);
-      if (origin) return origin;
-    } else if (!seen.has(next)) {
-      seen.add(next);
-      open.push({ at: next, step: 0, named });
-    } else if (named) return 'other';
+    latest!.step++;
   }
-  return undefined;
+  return result;
 }
 
 /**
@@ -163,53 +183,61 @@ export function pythonStarNames(
     return code;
   };
 
-  /** The bindings seen so far, and those of them that are still to be read from the code. */
-  const bindings = new Map<string, { at: Follow; binding: Binding; read: boolean }>();
-  const unread: Array<{ at: Follow; binding: Binding; read: boolean }> = [];
-  const bindingAt = (at: Follow, targets: readonly string[]): Binding => {
+  /** The modules seen so far, and those of them that are still to be read from the code. */
+  const modules = new Map<string, { at: Follow; module: Module; read: boolean }>();
+  const unread: Array<{ at: Follow; module: Module; read: boolean }> = [];
+  const moduleAt = (at: Follow, targets: readonly string[]): Module => {
     const key = `${at.file}\n${at.name}\n${targets[0]}`;
-    let entry = bindings.get(key);
-    if (!entry) bindings.set(key, (entry = { at, binding: { stars: [], last: undefined }, read: false }));
+    let entry = modules.get(key);
+    if (!entry) modules.set(key, (entry = { at, module: { id: modules.size, steps: [] }, read: false }));
     if (!entry.read) unread.push(entry);
-    return entry.binding;
+    return entry.module;
   };
 
-  /** What the top level of a module leaves `name` bound to. */
-  const bindingOf = (file: string, name: string, targets: readonly string[]): Origin => {
-    const start = bindingAt({ file, name }, targets);
+  /** Results by the imports of the file that comes first: many views import the same modules. */
+  const results = new Map<string, Outcome>();
+  /** Is `name` something else than the framework's when `file` is the first module that runs? */
+  const isReplaced = (file: string, name: string, targets: readonly string[]): boolean => {
+    const start = moduleAt({ file, name }, targets);
     for (let next = unread.pop(); next; next = unread.pop()) {
       if (next.read) continue;
       next.read = true;
-      readBinding(next.at, next.binding, targets);
+      next.module.steps = stepsOf(next.at, targets);
     }
-    solve(start);
-    return originOf(start);
+    findCycles(start);
+    if (start.settled) return start.settled.origin === 'other';
+    if (!start.group!.replaces) return false;
+    // A module of a cycle can be imported again while it runs, so its result is its own.
+    const key = start.group!.cycle ? `${start.id}`
+      : start.steps.map((step) => ('from' in step ? `${step.does} ${step.from.id}` : step.does === 'bind' ? step.origin : step.does)).join();
+    let result = results.get(key);
+    if (!result) results.set(key, (result = run(start)));
+    return result.origin === 'other';
   };
 
-  const readBinding = ({ file, name }: Follow, into: Binding, targets: readonly string[]): void => {
+  /** The statements at the top level of a module that matter for `name`. */
+  const stepsOf = ({ file, name }: Follow, targets: readonly string[]): Step[] => {
     const code = codeOf(file);
-    const found: Array<{ at: number; what: () => Origin | Follow; star?: boolean }> = [];
+    const found: Array<{ at: number; what: Origin | Follow | 'hide'; star?: boolean }> = [];
     for (const m of code.matchAll(new RegExp(`^(?:(?:async[ \\t]+)?(?:def|class)[ \\t]+${name}\\b|${name}[ \\t]*(?::[^=\\n]*)?=(?!=))`, 'gm'))) {
-      found.push({ at: m.index, what: () => 'other' });
+      found.push({ at: m.index, what: 'other' });
     }
+    if (exportList(sources.get(file) ?? '')?.includes(name) === false) found.push({ at: code.search(/^__all__\b/m), what: 'hide' });
     for (const m of code.matchAll(FROM_IMPORT_RE)) {
       if (/^[ \t]/.test(m[0])) continue;
       for (const part of m[2].replace(/[()\\]/g, ' ').split(/[,;]/)) {
         const [member, as, alias] = part.trim().split(/\s+/);
-        if (member === '*') found.push({ at: m.index, star: true, what: () => throughStar(file, m[1], name, targets) });
+        if (member === '*') found.push({ at: m.index, star: true, what: throughStar(file, m[1], name, targets) });
         else if ((as === 'as' ? alias : member) === name) {
-          found.push({ at: m.index, what: () => throughName(file, m[1], member, targets) });
+          found.push({ at: m.index, what: throughName(file, m[1], member, targets) });
         }
       }
     }
-    // The last binding wins.
-    for (const { what, star } of found.sort((x, y) => y.at - x.at)) {
-      const next = what();
-      if (next === undefined) continue;
-      if (typeof next === 'object' && star) { into.stars.push(bindingAt(next, targets)); continue; }
-      into.last = typeof next === 'object' ? { from: bindingAt(next, targets) } : next;
-      return;
-    }
+    return found.sort((x, y) => x.at - y.at).flatMap(({ what, star }): Step[] => {
+      if (what === undefined) return [];
+      if (what === 'hide') return [{ does: 'hide' }];
+      return [typeof what === 'object' ? { does: star ? 'star' : 'name', from: moduleAt(what, targets) } : { does: 'bind', origin: what }];
+    });
   };
 
   /** What `from module import name` in `file` stands for: a module of the project may only pass it on. */
@@ -219,15 +247,12 @@ export function pythonStarNames(
     return from === undefined ? 'other' : { file: from, name };
   };
 
-  const exportsOf = new Map<string, ReturnType<typeof exportList>>();
   /** What `from module import *` in `file` binds `name` to; undefined when the module is not of the project. */
   const throughStar = (file: string, module: string, name: string, targets: readonly string[]): Origin | Follow => {
     if (targets.includes(`${module}.${name}`)) return 'framework';
     const from = index.resolve(file, module)?.file;
     if (from === undefined || !(codeOf(from).includes(name) || STAR_RE.test(codeOf(from)))) return undefined;
-    if (!exportsOf.has(from)) exportsOf.set(from, exportList(sources.get(from) ?? ''));
-    const exported = exportsOf.get(from);
-    return exported && !exported.includes(name) ? undefined : { file: from, name };
+    return { file: from, name };
   };
 
   for (const { filePath, code } of users) {
@@ -237,7 +262,7 @@ export function pythonStarNames(
         targets.some((target) => pythonNameIsOnly(lines, name, target)) &&
         // An import in the function that redirects is nearer than any of the file.
         !new RegExp(`^[ \\t]+from[ \\t][^\\n]*\\b${name}\\b`, 'm').test(codeOf(filePath)) &&
-        bindingOf(filePath, name, targets) === 'other')
+        isReplaced(filePath, name, targets))
       .map(([name]) => name);
     if (names.length > 0) out.set(filePath, names);
   }

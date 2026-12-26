@@ -1,14 +1,16 @@
 /**
  * cognium-dev#1872 — what `url_for` stands for after star imports of modules
- * that import each other does not depend on the order of the files.
+ * that import each other does not depend on the order of the files. The answer
+ * for a view is what Python gives when the view is the first module that runs.
  */
-import { describe, expect, it } from 'vitest';
-import { pythonStarNames } from '../../src/index.js';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { analyzeProject, initAnalyzer, pythonStarNames } from '../../src/index.js';
 
 type Files = Record<string, string>;
 
 const OWN = 'def url_for(name, **values):\n    return values["id"]\n';
 const FLASK = 'from flask import url_for\n';
+const HIDE = "__all__ = ['other']\n";
 const star = (...modules: string[]): string => modules.map((m) => `from app.${m} import *\n`).join('');
 /** A view that has Flask's `url_for` and then the names of `app/<module>.py`. */
 const view = (module: string): string =>
@@ -24,6 +26,8 @@ function permutations<T>(list: readonly T[]): T[][] {
 }
 
 describe('star imports in a cycle (#1872)', () => {
+  beforeAll(async () => { await initAnalyzer(); });
+
   it.each<[string, Files, string[]]>([
     ['one module of the cycle takes the name from outside',
       { a: view('p'), b: view('q'), d: OWN, p: star('d', 'q'), q: star('p') }, ['a', 'b']],
@@ -39,11 +43,39 @@ describe('star imports in a cycle (#1872)', () => {
     // Each module of this cycle has its own answer.
     ['the last binding of each module decides',
       { a: view('p'), b: view('q'), p: star('q') + OWN, q: star('p') + FLASK }, ['a']],
-    ['each module sees the other one first',
-      { a: view('p'), b: view('q'), p: OWN + star('q'), q: FLASK + star('p') }, ['b', 'q']],
+    // `q` runs while `p` has bound its own function, and takes it.
+    ['a module that is still running shows what it has bound so far',
+      { a: view('p'), b: view('q'), p: OWN + star('q'), q: FLASK + star('p') }, ['a']],
+    ['a module that is still running has not bound what stands below',
+      { a: view('n') + star('q'), b: view('q'), n: star('p') + FLASK, p: star('q') + OWN, q: star('p') }, ['b']],
+    ['the first star import of the view starts the cycle',
+      { a: view('p') + star('q'), b: view('q') + star('p'), p: OWN + star('q'), q: FLASK + star('p') }, ['a']],
+    ['the cycle is behind another module',
+      { a: view('m'), b: view('n'), m: star('p'), n: star('q'), p: OWN + star('q'), q: FLASK + star('p') }, ['a']],
+    ['`__all__` hides the name from where it stands',
+      { a: view('q'), b: view('t'), p: OWN + star('q') + HIDE, q: star('p') + FLASK, s: OWN + star('t') + HIDE, t: FLASK + star('s') }, []],
+    ['`__all__` below the import does not hide the name yet',
+      { a: view('m'), m: OWN + star('q') + HIDE + star('q'), q: star('m') }, []],
+    ['`__all__` below the import, the name comes back through the cycle',
+      { a: view('m') + star('q'), m: OWN + star('q') + HIDE, q: star('m') }, ['a']],
+    ['`__all__` above the import hides it in the cycle as well',
+      { a: view('m') + star('q'), m: OWN + HIDE + star('q'), q: star('m') }, []],
   ])('%s: the same in any file order', (_name, files, want) => {
     const seen = new Set(permutations(Object.keys(files)).map((order) => replaced(files, order).join()));
     expect([...seen]).toEqual([want.join()]);
+  });
+
+  it('a project scan reports the view that gets the function of the project', async () => {
+    const files: Files = {
+      views: view('util'), views2: view('other'),
+      util: "def url_for(endpoint, **values):\n    return values.get('id') or '/'\n" + star('other'),
+      other: FLASK + star('util'),
+    };
+    for (const order of permutations(Object.keys(files))) {
+      const { files: done } = await analyzeProject(order.map((file) => ({ filePath: `app/${file}.py`, code: files[file], language: 'python' as const })), {});
+      const reported = done.filter((f) => f.analysis.taint.flows?.some((flow) => flow.sink_type === 'open_redirect')).map((f) => f.file);
+      expect(reported).toEqual(['app/views.py']);
+    }
   });
 
   it('a file is judged as when it is the only view', () => {
@@ -54,15 +86,15 @@ describe('star imports in a cycle (#1872)', () => {
 
   it('reads long cycles and branched imports once', () => {
     const ring = (length: number, first: (i: number) => string): Files => Object.fromEntries([
-      ['v', view('m0')], ['w', view(`m${length - 1}`)],
+      ['v', view('m0')], ['w', view(`m${length - 1}`)], ['x', view('m7')],
       ...Array.from({ length }, (_, i) => [`m${i}`, first(i) + star(`m${(i + 1) % length}`)]),
     ]);
     const own = ring(3000, (i) => (i === 7 ? OWN : ''));
-    expect(replaced(own, Object.keys(own))).toEqual(['v', 'w']);
-    // The way back from the end of the ring meets the later one of the two first.
+    expect(replaced(own, Object.keys(own))).toEqual(['v', 'w', 'x']);
+    // `m1500` runs below `m7` and hands its name back through the ring, unless `m7` is the first one.
     const mixed = ring(3000, (i) => (i === 7 ? FLASK : i === 1500 ? OWN : ''));
-    expect(replaced(mixed, Object.keys(mixed))).toEqual(['m7', 'v', 'w']);
-    expect(replaced(mixed, Object.keys(mixed).reverse())).toEqual(['m7', 'v', 'w']);
+    expect(replaced(mixed, Object.keys(mixed))).toEqual(['v', 'w']);
+    expect(replaced(mixed, Object.keys(mixed).reverse())).toEqual(['v', 'w']);
 
     // Two modules on each of 40 levels, each importing both of the next level.
     const levels: Files = { v: view('l0a'), l40a: '', l40b: OWN };

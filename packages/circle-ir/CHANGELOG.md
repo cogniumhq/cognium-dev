@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Python: what a star import does to `url_for` no longer depends on the order of the files (#1872).** When project modules star-import each other, a module that was read while one of its importers was still open was stored as not binding the name, so a second view that entered the cycle at that module missed its `open_redirect`. The modules of a cycle are now settled together, after all that they import from outside.
+- **Python: what a star import does to `url_for` no longer depends on the order of the files (#1872).** When project modules star-import each other, a module that was read while one of its importers was still open was stored as not binding the name, so a second view that entered the cycle at that module missed its `open_redirect`. The imports are now followed as Python runs them when the view is the first module: each module runs once, and one that is still running shows what it has bound so far.
+- **JS/TS: a minified file with a row for every statement is build output too.** A `*.min.js` file with short rows was read as written code. With at least 20 rows, 60 characters a row, next to no indented row and few rows with spaces around signs it is now minified.
 
 ## [4.32.0] - 2026-12-26
 
