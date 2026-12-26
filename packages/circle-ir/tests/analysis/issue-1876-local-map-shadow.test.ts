@@ -37,6 +37,7 @@ describe('#1876 a Map that lives in one function', () => {
     ['it is returned and read in the same expression', `${local('  return named;\n')}function b(req, res) {\n  res.json([...a(req)]);\n}\nfunction c(named) {}\n`],
     ['it is returned through two functions', `${local('  return named;\n')}const b = (req) => a(req);\nfunction c(req, res) {\n  const m = b(req);\n  res.send(m.get('k'));\n}\nfunction d(named) {}\n`],
     ['its name is cache', 'function a(req) {\n  const cache = new Map();\n  cache.set(req.query.k, req.query.v);\n}\n'],
+    ['it is written by a helper that a helper inside calls', `function a(req) {\n  const named = new Map();\n  const add = (v) => named.set('k', v);\n  const put = (v) => add(v);\n  put(req.query.v);\n}\nfunction b(named) {}\n`],
   ])('is not reported: %s', async (_name, code) => {
     expect(await reported(code)).toBe(false);
   });
@@ -72,6 +73,16 @@ describe('#1876 a Map that more than one request can reach', () => {
     ['set to one from elsewhere', `${MODULE}function a(req) {\n  let named = new Map();\n  named = shared();\n  ${WRITE}\n}\n`],
     ['made once around the handlers', `function make(app) {\n  const named = new Map();\n  app.get('/', (req, res) => {\n    ${WRITE}\n  });\n}\nfunction b(named) {}\n`],
     ['a parameter called cache', "function a(cache, req) {\n  cache.set('k', req.query.v);\n}\n"],
+    ['written by an arrow helper that a middleware calls', `module.exports = function (app) {\n  const named = new Map();\n  const remember = (req) => named.set(req.query.k, req.query.v);\n  app.use((req, res, next) => { remember(req); next(); });\n};\nfunction b(named) {}\n`],
+    ['written by a function declaration that a handler calls', `function setup(app) {\n  const named = new Map();\n  function put(k, v) { named.set(k, v); }\n  app.get('/x', (req, res) => { put(req.query.k, req.query.v); res.end(); });\n}\nfunction b(named) {}\n`],
+    ['written by a helper that a handler calls, in a module function', `(function () {\n  const named = new Map();\n  const put = (req) => { named.set(req.query.k, req.query.v); };\n  app.get('/x', (req, res) => { put(req); res.end(); });\n})();\nfunction b(named) {}\n`],
+    ['written by a helper that a helper called by a handler calls', `function setup(app) {\n  const named = new Map();\n  const add = (req) => { named.set(req.query.k, req.query.v); };\n  const put = (req) => { add(req); };\n  put({ query: {} });\n  app.get('/x', (req, res) => { put(req); res.end(); });\n}\nfunction b(named) {}\n`],
+    ['written by a helper that calls itself', `function setup(req) {\n  const named = new Map();\n  function put(n) { if (n > 0) put(n - 1); named.set(req.query.k, req.query.v); }\n  put(2);\n}\nfunction b(named) {}\n`],
+    ['written through a parameter of a function that is bound', `${MODULE}function track(named, req) {\n  ${WRITE}\n}\napp.use(track.bind(null, named));\n`],
+    ['written through a parameter of a function called with call', `${MODULE}function track(named, req) {\n  ${WRITE}\n}\napp.use((req) => track.call(null, new Map(), req));\n`],
+    ['written through a parameter of a function passed as a value', `${MODULE}function track(named, req) {\n  ${WRITE}\n}\nregister(track);\n`],
+    ['written through a parameter of an exported function', `${MODULE}export function track(named, req) {\n  ${WRITE}\n}\n`],
+    ['written through a parameter of a function in module.exports', `${MODULE}function track(named, req) {\n  ${WRITE}\n}\nmodule.exports = { track };\n`],
   ])('is still reported: %s', async (_name, code) => {
     expect(await reported(code)).toBe(true);
   });

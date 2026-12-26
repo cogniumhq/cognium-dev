@@ -65,14 +65,19 @@ function declaringFunction(names: JsBindings, binding: JsBinding): SyntaxNode | 
   return FUNCTIONS.test(binding.scope.type) ? binding.scope : functionAround(names, binding.scope);
 }
 
-/** Does `node` run before `home` returns: in it, or in callbacks and helpers that it runs itself? */
-function runsWithin(names: JsBindings, node: SyntaxNode, home: SyntaxNode): boolean {
+/**
+ * Does `node` run before `home` returns: in it, or in callbacks and helpers
+ * that it runs itself? `open` holds the helpers whose calls are being
+ * followed, so a helper that calls itself counts as run later.
+ */
+function runsWithin(names: JsBindings, node: SyntaxNode, home: SyntaxNode, open: ReadonlySet<number> = new Set()): boolean {
   let at = functionAround(names, node);
-  for (; at && at.id !== home.id; at = functionAround(names, at)) if (!isRunAtOnce(names, at)) return false;
+  for (; at && at.id !== home.id; at = functionAround(names, at)) if (!isRunAtOnce(names, at, home, open)) return false;
   return at !== undefined;
 }
 
-function isRunAtOnce(names: JsBindings, fn: SyntaxNode): boolean {
+/** Is `fn` run before `home` returns, wherever it is called? */
+function isRunAtOnce(names: JsBindings, fn: SyntaxNode, home: SyntaxNode, open: ReadonlySet<number>): boolean {
   let up = names.parent(fn);
   while (up?.type === 'parenthesized_expression') up = names.parent(up);
   if (up?.type === 'call_expression') return true; // `(() => { … })()`
@@ -83,13 +88,38 @@ function isRunAtOnce(names: JsBindings, fn: SyntaxNode): boolean {
     return unwrap(call.childForFieldName('function'))?.type === 'member_expression'
       && (JS_SYNC_CALLBACK_METHODS.has(name) || RUNS_CALLBACK_NOW.test(name));
   }
-  // `const add = (k, v) => named.set(k, v); add('a', x);`
+  // `const add = (k, v) => named.set(k, v); add('a', x);`: a helper that is
+  // only called, and only where `home` runs it itself (not from a request
+  // handler that `home` registers).
+  if (open.has(fn.id)) return false;
   const name = up?.type === 'variable_declarator' ? up.childForFieldName('name') : fn.type.endsWith('_declaration') ? fn.childForFieldName('name') : null;
   const binding = name?.type === 'identifier' ? names.declaredAt(name) : undefined;
-  return !!binding && !binding.changes && binding.uses.every((use) => {
+  const calls = binding && !binding.changes && !isExported(names, fn) ? directCalls(names, binding) : undefined;
+  const inner = new Set([...open, fn.id]);
+  return !!calls && calls.every((call) => runsWithin(names, call, home, inner));
+}
+
+/** `export function f() {}`, `export const f = () => {}`. */
+function isExported(names: JsBindings, fn: SyntaxNode): boolean {
+  const up = names.parent(fn);
+  const statement = up?.type === 'variable_declarator' ? names.parent(names.parent(up)!) : up;
+  return statement?.type === 'export_statement';
+}
+
+/**
+ * The calls of a function's name, when every use of the name is a direct call;
+ * undefined when it is also used another way (`track.bind(null, m)`,
+ * `register(track)`, `module.exports = track`, `export { track }`, `.call` /
+ * `.apply`), as then not every caller is seen.
+ */
+function directCalls(names: JsBindings, binding: JsBinding): SyntaxNode[] | undefined {
+  const calls: SyntaxNode[] = [];
+  for (const use of binding.uses) {
     const around = names.parent(use);
-    return around?.type === 'call_expression' && around.childForFieldName('function')?.id === use.id;
-  });
+    if (around?.type !== 'call_expression' || around.childForFieldName('function')?.id !== use.id) return undefined;
+    calls.push(around);
+  }
+  return calls;
 }
 
 /**
@@ -166,6 +196,9 @@ function isGivenLocalMaps(names: JsBindings, binding: JsBinding, write: SyntaxNo
   const up = names.parent(fn);
   if (up?.type === 'arguments') return false;
   const name = fn.childForFieldName('name') ?? (up?.type === 'variable_declarator' ? up.childForFieldName('name') : null);
+  // Used other than by a direct call, or exported: not every caller is seen.
+  const declared = name?.type === 'identifier' ? names.declaredAt(name) : undefined;
+  if (isExported(names, fn) || (declared && (declared.changes || !directCalls(names, declared)))) return false;
   const calls = name ? names.callsNamed(name.text) : [];
   if (calls.length === 0) return !/cache/i.test(nameOf(params[at]!).text) && !/:\s*(?:Readonly)?(?:Weak)?Map\b/.test(params[at]!.text);
   return calls.every((call) => {
