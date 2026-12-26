@@ -8,7 +8,7 @@
  */
 
 import { jsDeclarationsInForce, type JsDeclaration } from './js-scope.js';
-import { balancedEnd, maskComments, skipLiteral } from './passes/_source-text.js';
+import { balancedEnd, expressionAt, maskComments, skipLiteral } from './passes/_source-text.js';
 
 /** `part`: read out of the address. `own`: the whole own address. */
 type Kind = 'part' | 'own' | null;
@@ -26,6 +26,14 @@ const FIXED_SITE_RE = /^(['"`])(?:[?#]|\/[\w.~%-]|https?:\/\/[\w.-]+(?::\d+)?[/?
 const KEEPS_WHOLE_RE = /^(?:URL|String|encodeURI|encodeURIComponent)$/;
 /** What a `URL` or a string gives of itself without taking a part out. */
 const WHOLE_MEMBER_RE = /^\s*(?:\?\.|\.)\s*(?:href|origin|toString|toJSON|trim|concat)\b/;
+
+/** `function f(a, b)`, `f = (a, b) => …`, `f(a, b) {`, `f = a => …`: the name and the parameters. */
+const TAKES_VALUES_RE =
+  /(?<![\w$])([A-Za-z_$][\w$]*)\s{0,3}(?:[=:]\s{0,3}(?:async\b\s{0,3})?(?:function\s{0,3})?(?:\(([^()]{0,400})\)|([A-Za-z_$][\w$]*)\s{0,3}=>)|\(([^()]{0,400})\)\s{0,3}\{)/g;
+/** `function f(`, `f = function (`, `f(` at the start of a method. */
+const FUNCTION_RE =
+  /(?<![\w$])(?:function\s{0,3}\*?\s{0,3}([A-Za-z_$][\w$]*)|([A-Za-z_$][\w$]*)\s{0,3}[=:]\s{0,3}(?:async\s{1,3})?function\b\s{0,3}[\w$]*|(?<=[{},;\n]\s{0,40}(?:async\s|static\s)?)([A-Za-z_$][\w$]*))\s{0,3}\(/g;
+const NO_FUNCTION_RE = /^(?:if|for|while|switch|catch|with|return|function)$/;
 
 /** The text with plain strings emptied; templates stay, because they hold expressions. */
 function withoutStrings(expr: string): string {
@@ -66,15 +74,66 @@ export function jsNavigationTargets(source: string): (target: string, at: number
     [...text.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g)].some((m) =>
       m.index < end && balancedEnd(text, m.index + m[0].length - 1) >= end && !KEEPS_WHOLE_RE.test(m[1]));
 
+  /** The functions of this file by a name in their parameter list. Read once, on the first question. */
+  let takers: Map<string, Array<{ name: string; at: number }>> | undefined;
+  const takersOf = (name: string): Array<{ name: string; at: number }> => {
+    if (!takers) {
+      takers = new Map();
+      for (const f of code.matchAll(TAKES_VALUES_RE)) {
+        for (const word of new Set((f[2] ?? f[3] ?? f[4]).match(/(?<![\w$.])[A-Za-z_$][\w$]*/g))) {
+          const known = takers.get(word);
+          const taker = { name: f[1], at: f.index };
+          if (known) known.push(taker); else takers.set(word, [taker]);
+        }
+      }
+    }
+    return takers.get(name) ?? [];
+  };
+
   /** A parameter of a function of this file, called with a value of the same name that comes out of the address: `go(url)`. */
+  const given = new Map<string, boolean>();
   const givenToCall = (name: string): boolean => {
-    const id = name.replace(/\$/g, '\\$');
-    const list = `\\([^()]{0,200}(?<![\\w$.])${id}(?![\\w$])[^()]{0,200}\\)`;
-    const functions = new RegExp(`(?<![\\w$])([A-Za-z_$][\\w$]*)\\s{0,3}(?:[=:]\\s{0,3}(?:async\\b\\s{0,3})?(?:function\\s{0,3})?(?:${list}|${id}\\s{0,3}=>)|${list}\\s{0,3}\\{)`, 'g');
-    return [...code.matchAll(functions)].some((f) => {
-      const calls = new RegExp(`(?<![\\w$])${f[1].replace(/\$/g, '\\$')}\\s*${list}`, 'g');
-      return [...code.matchAll(calls)].some((m) => m.index !== f.index && visible(name, m.index).some((d) => kindOfDeclaration(d) === 'part'));
-    });
+    let known = given.get(name);
+    if (known === undefined) {
+      given.set(name, false); // a cycle ends here
+      const id = name.replace(/\$/g, '\\$');
+      known = takersOf(name).some((f) => {
+        const calls = new RegExp(`(?<![\\w$])${f.name.replace(/\$/g, '\\$')}\\s*\\([^()]{0,200}(?<![\\w$.])${id}(?![\\w$])[^()]{0,200}\\)`, 'g');
+        return [...code.matchAll(calls)].some((m) => m.index !== f.at && visible(name, m.index).some((d) => kindOfDeclaration(d) === 'part'));
+      });
+      given.set(name, known);
+    }
+    return known;
+  };
+
+  /** What the functions of this file give back, by name: `getParam` for `return m[1]`. Read once as well. */
+  let answers: Map<string, Array<{ expr: string; at: number }>> | undefined;
+  const answersOf = (name: string): Array<{ expr: string; at: number }> => {
+    if (!answers) {
+      answers = new Map();
+      for (const f of code.matchAll(FUNCTION_RE)) {
+        const open = balancedEnd(code, f.index + f[0].length - 1);
+        const brace = /^\s*\{/.exec(code.slice(open, open + 40));
+        const called = f[1] ?? f[2] ?? f[3];
+        if (!brace || NO_FUNCTION_RE.test(called)) continue;
+        const from = open + brace[0].length;
+        const body = code.slice(from, balancedEnd(code, from - 1));
+        const back = [...body.matchAll(/(?<![\w$.])return(?![\w$])/g)]
+          .map((r) => ({ expr: expressionAt(code, from + r.index + 6), at: from + r.index }));
+        answers.set(called, [...(answers.get(called) ?? []), ...back]);
+      }
+    }
+    return answers.get(name) ?? [];
+  };
+  const answered = new Map<string, boolean>();
+  const givesPart = (name: string): boolean => {
+    let known = answered.get(name);
+    if (known === undefined) {
+      answered.set(name, false); // a cycle ends here
+      known = answersOf(name).some((r) => kindOf(r.expr, r.at) === 'part');
+      answered.set(name, known);
+    }
+    return known;
   };
 
   const kindOfDeclaration = (d: JsDeclaration): Kind => {
@@ -97,9 +156,14 @@ export function jsNavigationTargets(source: string): (target: string, at: number
       if (TAKES_PART_RE.test(text) || takesPart(text, own.index + own[0].length)) return 'part';
       kind = 'own';
     }
+    // A method of an object of this file: `utils.getParam('next')`.
+    for (const m of text.matchAll(/\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) if (givesPart(m[1])) return 'part';
     for (const m of text.matchAll(/(?<![\w$.])[A-Za-z_$][\w$]*/g)) {
       const declared = visible(m[0], at);
-      if (declared.length === 0 && givenToCall(m[0])) return 'part';
+      if (declared.length === 0) {
+        const called = /^\s*\(/.test(text.slice(m.index + m[0].length));
+        if (called ? givesPart(m[0]) : givenToCall(m[0])) return 'part';
+      }
       for (const d of declared) {
         const known = kindOfDeclaration(d);
         if (known === 'part' || (known === 'own' && takesPart(text, m.index + m[0].length))) return 'part';

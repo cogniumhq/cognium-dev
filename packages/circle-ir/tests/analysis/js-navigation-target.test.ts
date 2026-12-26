@@ -9,6 +9,13 @@ const redirects = async (code: string): Promise<number[]> =>
     .filter((f) => f.rule_id === 'open_redirect').map((f) => f.line);
 
 describe('location writes', () => {
+  it('reads a file of 1,000 small functions in one go', async () => {
+    const code = Array.from({ length: 1000 }, (_, i) => `function f${i}(link) {\n  const u${i} = link.href;\n  location.href = u${i};\n}\n`).join('');
+    const from = Date.now();
+    expect(await redirects(code)).toEqual([]);
+    expect(Date.now() - from).toBeLessThan(8000);
+  }, 60_000);
+
   it.each([
     ['the query', `location.href = new URLSearchParams(location.search).get('next');`, 1],
     ['the hash', `window.location = location.hash.slice(1);`, 1],
@@ -30,6 +37,11 @@ describe('location writes', () => {
     ['a parameter given a value from the address', `function go(url) {\n  location.href = url;\n}\nfunction init() { const url = location.hash.slice(1); go(url); }`, 2],
     ['a parameter of an arrow function', `const go = (url) => {\n  location.href = url;\n};\nfunction init() { const url = location.hash.slice(1); go(url); }`, 2],
     ['a choice that starts with a path', `const n = location.hash.slice(1);\nlocation.href = '/a' === here ? n : '/';`, 2],
+    ['a helper that cuts the address', `function getParam(name) {\n  var url = window.location.href;\n  var m = url.match(new RegExp(name + '=([^&]+)'));\n  return m && m[1];\n}\nvar url = getParam('url');\nlocation.href = url;`, 7],
+    ['a helper with a name of its own for it', `function getNext() {\n  const next = new URLSearchParams(location.search).get('next');\n  return next;\n}\nconst next = getNext();\nlocation.href = next;`, 6],
+    ['a helper called in place', `function getNext() {\n  const next = location.hash.slice(1);\n  return next;\n}\nlocation.href = getNext();`, 5],
+    ['a method of an object', `const utils = {\n  next() {\n    const next = location.hash.slice(1);\n    return next;\n  },\n};\nconst next = utils.next();\nlocation.href = next;`, 8],
+    ['a method given as a function', `const utils = {\n  next: function () {\n    const next = location.hash.slice(1);\n    return next;\n  },\n};\nconst next = utils.next();\nlocation.href = next;`, 8],
   ])('reports %s', async (_name, code, line) => {
     expect(await redirects(code)).toEqual([line]);
   });
@@ -47,6 +59,8 @@ describe('location writes', () => {
     ['a name in another function, undeclared here', `function a() {\n  const url = location.hash.slice(1);\n  show(url);\n}\nfunction b(url) {\n  window.location = url;\n}`],
     ['a property of that name', `const url = location.hash.slice(1);\nfetch('/x').then((r) => { location.href = r.url; });`],
     ['a name in a string', `const next = location.hash.slice(1);\nlocation.href = pages['next'];`],
+    ['a helper that gives a fixed page', `function home() {\n  const url = location.hash.slice(1);\n  show(url);\n  return '/home';\n}\nconst url = home();\nlocation.href = url;`],
+    ['a helper that gives the own address', `function here() {\n  const url = new URL(location.href);\n  url.hash = '';\n  return url.toString();\n}\nconst url = here();\nlocation.href = url;`],
   ])('does not report %s', async (_name, code) => {
     expect(await redirects(code)).toEqual([]);
   });
