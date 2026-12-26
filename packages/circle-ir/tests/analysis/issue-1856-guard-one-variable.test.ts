@@ -132,6 +132,10 @@ app.get('/b', (req, res) => {
         `  let k = req.query.k;\n  if (!/^[a-z]+$/.test(k)) return res.status(400).end();\n  [k] = req.body.list;\n  db.query('SELECT * FROM t ORDER BY ' + k);`],
       ['n decoded after a check that lets % through', 'sql_injection',
         `  let k = req.query.k;\n  if (!/^[a-z%0-9]+$/.test(k)) return res.status(400).end();\n  k = decodeURIComponent(k);\n  db.query("SELECT * FROM t WHERE a = '" + k + "'");`],
+      ...[String.raw`[!-~]`, String.raw`[ -z]`, String.raw`[#-&a-z]`, String.raw`[\x20-\x7e]`, String.raw`[\w\x25]`,
+        String.raw`(?:[a-z]|\u0025)`, String.raw`[a-z\D]`, String.raw`[^']`].map((cls): [string, string, string] => [
+        `n decoded after a check whose ${cls} may let % through`, 'sql_injection',
+        `  let k = req.query.k;\n  if (!/^${cls}+$/.test(k)) return res.status(400).end();\n  k = decodeURIComponent(k);\n  db.query("SELECT * FROM t WHERE a = '" + k + "'");`]),
       ['an alias of n made before the guard, then extended', 'sql_injection',
         `  let v = n;\n  v = v + req.query.raw;\n${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE a = '" + v + "'");`],
       ['a value built over two lines before the call', 'sql_injection',
@@ -179,9 +183,19 @@ ${SQL_GUARD}
       ['a callback body that reads req.user', 'sql_injection',
         `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.render('list', { rows, user: req.user });\n  });`],
       ['exec with a callback body that uses m.length', 'command_injection',
-        `${SQL_GUARD}\n  exec('sort -k ' + n + ' data.txt', (err, out) => {\n    res.type('text').send(out + m.length);\n  });`],
+        `${SQL_GUARD}\n  exec('wc -l ' + n + '.txt', (err, out) => {\n    res.type('text').send(out + m.length);\n  });`],
       ['a function expression as the callback', 'sql_injection',
         `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, function (err, rows) {\n    res.json({ rows, m });\n  });`],
+      ['a callback chained after the call', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n).then((rows) => {\n    res.json({ rows, m });\n  });`],
+      ['a method of an options object', 'sql_injection',
+        `${SQL_GUARD}\n  db.query({ sql: "SELECT * FROM t ORDER BY " + n, done() {\n    res.json({ m });\n  } });`],
+      ['an arrow set as a property of an options object', 'sql_injection',
+        `${SQL_GUARD}\n  db.query({ sql: "SELECT * FROM t ORDER BY " + n, cb: (e, rows) => {\n    res.json({ rows, m });\n  } });`],
+      ['an async arrow as the callback', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, async (err, rows) => {\n    res.json({ rows, m });\n  });`],
+      ['the callback of a call inside a promise', 'sql_injection',
+        `${SQL_GUARD}\n  await new Promise((resolve) => db.query("SELECT * FROM t ORDER BY " + n, (e, rows) => {\n    resolve(rows + m);\n  }));`],
     ];
     for (const [name, type, body] of quiet) {
       it(`quiet: ${name}`, async () => {
@@ -196,6 +210,35 @@ ${SQL_GUARD}
       expect(flowsOf(r, 'sql_injection').length).toBeGreaterThan(0);
     });
 
+    const reported: Array<[string, string]> = [
+      ['a function passed to a call inside an argument, over several lines',
+        `${SQL_GUARD}\n  db.query(\n    "SELECT * FROM t ORDER BY " + n + " WHERE a IN (" +\n    ids.map((i) => {\n      return "'" + i + m + "'";\n    }).join() + ")"\n  );`],
+      ['a function expression passed to a call inside an argument',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE a IN (" +\n    ids.map(function (i) { return "'" + i + m + "'"; }).join() + ") ORDER BY " + n);`],
+      ['an arrow with an expression body inside an argument',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n + " WHERE a IN (" +\n    ids.map((i) => "'" + i + m + "'").join() + ")");`],
+      ['a function passed to a call inside an argument, opened on the call line',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n + ids.map((i) => {\n    return i + m;\n  }).join());`],
+      ['an arrow invoked at once as the argument',
+        `${SQL_GUARD}\n  db.query((() => {\n    return "SELECT * FROM t ORDER BY " + n + " WHERE a = '" + m + "'";\n  })());`],
+      ['a function invoked at once inside the argument',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n + (function () {\n    return " WHERE a = '" + m + "'";\n  })());`],
+      ['a function invoked at once in an options object',
+        `${SQL_GUARD}\n  db.query({ text: (() => {\n    return "SELECT * FROM t ORDER BY " + n + m;\n  })() });`],
+      ['an async function passed to a call inside an argument',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n + (await Promise.all(ids.map(async (i) => {\n    return i + m;\n  }))).join());`],
+      ['the second of two calls, with a function inside its argument',
+        `${SQL_GUARD}\n  db.query("SELECT 1", () => res.end()) || db.query("SELECT * FROM t ORDER BY " + n + ids.map((i) => {\n    return m;\n  }).join());`],
+      ['m in the arguments of a call inside a promise',
+        `${SQL_GUARD}\n  await new Promise((resolve) => db.query("SELECT * FROM t ORDER BY " + n +\n    m, (e, rows) => resolve(rows)));`],
+    ];
+    for (const [name, body] of reported) {
+      it(`reported: ${name}`, async () => {
+        const r = await analyze(handler(`  const ids = [1, 2];\n${body}`), 'h.js', 'javascript');
+        expect(flowsOf(r, 'sql_injection').length).toBeGreaterThan(0);
+      });
+    }
+
     it('reported: a sink inside a callback written on the call line', async () => {
       const body = `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, () => res.send('<p>' + m + '</p>'));`;
       const r = await analyze(handler(body), 'h.js', 'javascript');
@@ -205,6 +248,9 @@ ${SQL_GUARD}
 
   describe('clean: every value the sink reads is checked', () => {
     const cases: Array<[string, string, string]> = [
+      ...[String.raw`[a-z]`, String.raw`[A-Za-z0-9_-]`, String.raw`\w`].map((cls): [string, string, string] => [
+        `n decoded after a check whose ${cls} cannot let % through`, 'sql_injection',
+        `  let k = req.query.k;\n  if (!/^${cls}+$/.test(k)) return res.status(400).end();\n  k = decodeURIComponent(k);\n  db.query("SELECT * FROM t WHERE a = '" + k + "'");`]),
       ['regex guard, n in the query', 'sql_injection',
         `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE n = '" + n + "'");`],
       ['regex guard, n in the response', 'xss', `${SQL_GUARD}\n  res.send('<p>' + n + '</p>');`],

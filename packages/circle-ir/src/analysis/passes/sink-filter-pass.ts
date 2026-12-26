@@ -2279,9 +2279,44 @@ function isJsAnchoredFiniteAllowlistRegexBody(src: string): boolean {
   return !cleaned.includes('.');
 }
 
-/** Whether an anchored regex body can match `%`: a literal `%`, or a negated or wide class. */
+/**
+ * Whether an anchored regex body may match `%`. It is free of `%` only when
+ * every part is known not to match it: letters, digits and other single
+ * characters but `%`, ranges from a letter to a letter or a digit to a digit,
+ * and `\w`, `\d`, `\s`. A negated class, `.`, any other escape (`\x25`,
+ * `\u0025`, `\W`) and any other range (`[!-~]`, `[ -z]`) may.
+ */
 function regexBodyAdmitsPercent(src: string): boolean {
-  return /%|\[\^|\\[WSDB]/.test(src);
+  const kind = (c: string | undefined): string =>
+    c === undefined ? '' : /[a-z]/.test(c) ? 'a' : /[A-Z]/.test(c) ? 'A' : /[0-9]/.test(c) ? '0' : '';
+  let inClass = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (c === '%') return true;
+    if (c === '\\') {
+      const e = src[i + 1];
+      if (e === undefined || (/[A-Za-z0-9]/.test(e) && !/[wds]/.test(e))) return true;
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === ']') { inClass = false; continue; }
+      if (src[i + 1] === '-' && src[i + 2] !== undefined && src[i + 2] !== ']') {
+        // A range: only within one run of letters or digits.
+        if (kind(c) === '' || kind(c) !== kind(src[i + 2])) return true;
+        i += 2;
+      }
+      continue;
+    }
+    if (c === '[') {
+      if (src[i + 1] === '^') return true;
+      inClass = true;
+      continue;
+    }
+    if (c === '.') return true;
+    if (c === '(' && src[i + 1] === '?' && src[i + 2] !== ':') return true;
+  }
+  return false;
 }
 
 /**

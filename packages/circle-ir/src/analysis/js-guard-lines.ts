@@ -129,12 +129,23 @@ function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGua
   return r.source || r.names.some(n => !guarded.has(n));
 }
 
+/** Words before `(` that open a condition or a group, not a call. */
+const NOT_CALLEE = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'function', 'return', 'typeof', 'await', 'yield', 'void', 'delete', 'in', 'of', 'new', 'case', 'throw', 'else', 'do']);
+
+/** A function in masked text: where it starts (`async`, its name or its parameters), its body, and where both end. */
+interface JsFunctionSpan { start: number; body: number; bodyEnd: number; end: number }
+
 /**
- * A call's masked text with every function passed to it blanked, parameters
- * and body (`(err, rows) => { … }`, `function () { … }`, `{ cb() { … } }`):
- * what a callback reads is not an argument of the call. A body is blanked only
- * from `bodyFrom` on, so a callback written on the call's own line, which may
- * hold a sink of its own (`() => res.send(m)`), keeps its body.
+ * A call's masked text with the parameters of every function blanked, and the
+ * body of every function passed to the call: what a callback reads is not an
+ * argument of the call (`(err, rows) => { … }`, `function () { … }`, `{ cb() { … } }`).
+ * Only a function that is itself an argument of a call the statement makes
+ * (`db.query(…, cb)`, `.then(cb)`, or a method of an options object given to
+ * it) is a callback; a function passed to a call inside an argument
+ * (`ids.map((i) => …)`) or invoked at once makes part of the value, and keeps
+ * its body. A body is blanked only from `bodyFrom` on, so a callback written
+ * on the call's own line, which may hold a sink of its own (`() => res.send(m)`),
+ * keeps its body; so does a function whose body makes a call that starts there.
  */
 export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
   const out = text.split('');
@@ -159,33 +170,44 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
   const blank = (from: number, to: number): void => {
     for (let k = from; k <= to && k < out.length; k++) if (out[k] !== '\n') out[k] = ' ';
   };
-  const blankBody = (from: number, to: number): void => blank(Math.max(from, bodyFrom), to);
-  const skipBlank = (k: number): number => { while (k < text.length && /\s/.test(text[k]!)) k++; return k; };
+  const isSpace = (k: number): boolean => k >= 0 && k < text.length && /\s/.test(text[k]!);
+  const skipBlank = (k: number): number => { while (isSpace(k)) k++; return k; };
+  const backBlank = (k: number): number => { while (isSpace(k)) k--; return k; };
+  const wordBefore = (k: number): string => {
+    let w = k;
+    while (w > 0 && /[\w$]/.test(text[w - 1]!)) w--;
+    return text.slice(w, k);
+  };
+  const withAsync = (start: number): number => {
+    const k = backBlank(start - 1);
+    return wordBefore(k + 1) === 'async' ? k - 4 : start;
+  };
+  // Every function, by where it starts; parameters are never reads.
+  const fnAt = new Map<number, JsFunctionSpan>();
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '=' && text[i + 1] === '>') {
       // Parameters: `(a, b) =>` or `a =>`.
-      let start = i - 1;
-      while (start >= 0 && /\s/.test(text[start]!)) start--;
+      let start = backBlank(i - 1);
       if (text[start] === ')') start = openOf(start);
       else while (start > 0 && /[\w$]/.test(text[start - 1]!)) start--;
       const body = skipBlank(i + 2);
       blank(start, i + 1);
-      let end: number;
-      if (text[body] === '{') end = closeOf(body);
+      let bodyEnd: number;
+      if (text[body] === '{') bodyEnd = closeOf(body);
       else {
         // An expression body runs to the `,` or closing bracket of the argument.
         let depth = 0;
-        end = body;
-        for (; end < text.length; end++) {
-          const c = text[end];
+        bodyEnd = body;
+        for (; bodyEnd < text.length; bodyEnd++) {
+          const c = text[bodyEnd];
           if (c === '(' || c === '[' || c === '{') depth++;
           else if (c === ')' || c === ']' || c === '}') { if (depth === 0) break; depth--; }
-          else if (c === ',' && depth === 0) break;
+          else if ((c === ',' || c === ';') && depth === 0) break;
         }
-        end--;
+        bodyEnd = backBlank(bodyEnd - 1);
       }
-      blankBody(body, end);
-      i = Math.max(i, end);
+      fnAt.set(withAsync(start), { start: withAsync(start), body, bodyEnd, end: bodyEnd });
+      i++;
     } else if (text[i] === ')') {
       // `function (a) {`, `cb(a) {`: a parameter list followed by a body.
       const body = skipBlank(i + 1);
@@ -194,12 +216,76 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
       const keyword = /(?:^|[^\w$.])(?:if|for|while|switch|catch|with)\s*$/.exec(text.slice(Math.max(0, start - 12), start));
       if (keyword) continue; // `if (c) {`: a block, not a function
       while (start > 0 && /[\s\w$]/.test(text[start - 1]!)) start--;
-      const end = closeOf(body);
+      start = skipBlank(start);
+      const bodyEnd = closeOf(body);
       blank(start, body - 1);
-      blankBody(body, end);
-      i = end;
+      fnAt.set(start, { start, body, bodyEnd, end: bodyEnd });
     }
   }
+  if (fnAt.size === 0) return out.join('');
+  /** Splits `from..to` at its top-level commas into trimmed parts. */
+  const parts = (from: number, to: number): Array<[number, number]> => {
+    const list: Array<[number, number]> = [];
+    let depth = 0;
+    let at = from;
+    for (let k = from; k <= to + 1; k++) {
+      const c = k <= to ? text[k] : ',';
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') depth--;
+      else if (c === ',' && depth === 0) {
+        const a = skipBlank(at);
+        const b = backBlank(k - 1);
+        if (a <= b) list.push([a, b]);
+        at = k + 1;
+      }
+    }
+    return list;
+  };
+  const callbacks = new Set<JsFunctionSpan>();
+  const fnIn = (a: number, b: number): JsFunctionSpan | undefined => {
+    const f = fnAt.get(a);
+    return f && f.end === b ? f : undefined;
+  };
+  // A function given as an argument: a callback unless its body starts a call on the first line.
+  const argument = (a: number, b: number): void => {
+    const f = fnIn(a, b);
+    if (f) {
+      const inner = text[f.body] === '{' ? [f.body + 1, f.bodyEnd - 1] : [f.body, f.bodyEnd];
+      if (!calls(inner[0]!, inner[1]!)) callbacks.add(f);
+      return;
+    }
+    if (text[a] !== '{' || closeOf(a) !== b) return;
+    // An options object: its methods and its properties set to a function.
+    for (const [pa, pb] of parts(a + 1, b - 1)) {
+      if (fnIn(pa, pb)) { argument(pa, pb); continue; }
+      const key = /^(?:[\w$]+|'[^']*'|"[^"]*")\s*:\s*/.exec(text.slice(pa, pb + 1));
+      if (key) argument(pa + key[0].length, pb);
+    }
+  };
+  // The calls `from..to` makes at its own level; true when one starts before `bodyFrom`.
+  function calls(from: number, to: number): boolean {
+    let early = false;
+    let depth = 0;
+    for (let k = from; k <= to; k++) {
+      const c = text[k];
+      if (c === ')' || c === ']' || c === '}') { if (depth > 0) depth--; continue; }
+      if (c === '[' || c === '{') { depth++; continue; }
+      if (c !== '(') continue;
+      const close = closeOf(k);
+      const p = backBlank(k - 1);
+      const word = wordBefore(p + 1);
+      const after = skipBlank(close + 1);
+      const header = text[after] === '{' || (text[after] === '=' && text[after + 1] === '>');
+      const callee = !header && (word !== '' ? !NOT_CALLEE.has(word) : text[p] === ')' || text[p] === ']');
+      if (depth > 0 || !callee) { depth++; continue; }
+      if (k < bodyFrom) early = true;
+      for (const [a, b] of parts(k + 1, close - 1)) argument(a, b);
+      k = close;
+    }
+    return early;
+  }
+  calls(0, text.length - 1);
+  for (const f of callbacks) blank(Math.max(f.body, bodyFrom), f.bodyEnd);
   return out.join('');
 }
 
