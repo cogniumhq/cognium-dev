@@ -252,8 +252,6 @@ ${SQL_GUARD}
     const ALLOW = "  if (!ALLOWED_TOOLS.has(n)) return res.status(400).end();";
     const commandCases: Array<[string, string, boolean]> = [
       ['a header read with req.get beside a command allowlist', `  const h = req.get('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`, true],
-      ['comma declarator req.get beside a command allowlist (#1881)',
-        `  const n = req.query.n, h = req.get('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`, true],
       ['a header read with req.header beside a command allowlist', `  const h = req.header('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`, true],
       ['a header read with req.header beside a pattern check', `  const h = req.header('x-m');\n${SQL_GUARD}\n  exec(n + ' ' + h);`, true],
       ['a constant beside a command allowlist', `  const h = '-l';\n${ALLOW}\n  exec(n + ' ' + h);`, false],
@@ -268,11 +266,28 @@ ${SQL_GUARD}
       });
     }
 
-    it('reported: typed req.get beside a command allowlist (#1881)', async () => {
-      const body = `  const h: string = req.get('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`;
-      const r = await analyze(onlyN(body), 'h.ts', 'typescript');
-      expect(flowsOf(r, 'command_injection').length).toBeGreaterThan(0);
-    });
+    // #1881: the header read is typed, or not the first declarator of its line.
+    const declared: Array<[string, string, boolean]> = [
+      ['a typed header', "const n = req.query.n as string;\n  const h: string = req.get('x-m');", true],
+      ['a typed header with a comma in its type', "const n = req.query.n as string;\n  const h: Record<string, string> = req.get('x-m');", true],
+      ['a header with a function type before it', "const n = req.query.n as string;\n  const f: (a: string) => string = String, h = req.get('x-m');", true],
+      ['the second declarator', "const n = req.query.n, h = req.get('x-m');", true],
+      ['the second declarator, typed', "const n: string = req.query.n, h: string = req.get('x-m');", true],
+      ['the third declarator, after one without a value', "let n = req.query.n, k, h = req.header('x-m');", true],
+      ['a declarator after strings with a comma and a bracket', "const n = req.query.n, sep = ', (', h = req.get('x-m');", true],
+      ['a declarator after a call with several arguments', "const n = pick(req.query.n, 1), h = req.get('x-m');", true],
+      ['a declarator on a line of its own', "const n = req.query.n,\n    h: string = req.get('x-m');", true],
+      ['a constant beside a header that is not in the command', "const n = req.query.n, h = '-l', o = req.get('x-m');\n  log(o);", false],
+      ['a constant with the read in a string', "const n = req.query.n, h = '-l', o = \"req.get('x-m')\";", false],
+    ];
+    for (const [name, lines, reported] of declared) {
+      it(`${reported ? 'reported' : 'quiet'}: ${name} beside a command allowlist (#1881)`, async () => {
+        const code = `${HEAD}app.get('/x', (req, res) => {\n  ${lines}\n${ALLOW}\n  exec(n + ' ' + h);\n  res.end();\n});\n`;
+        const r = await analyze(code, 'h.ts', 'typescript');
+        if (reported) expect(flowsOf(r, 'command_injection').length).toBeGreaterThan(0);
+        else expect(flowsOf(r, 'command_injection')).toHaveLength(0);
+      });
+    }
 
     const quiet: Array<[string, string]> = [
       ['a .catch after .then that reads req.url', `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n).then((rows) => {\n    res.json(rows);\n  }).catch((err) => {\n    logger.error(req.url, err);\n    res.status(500).end();\n  });`],
