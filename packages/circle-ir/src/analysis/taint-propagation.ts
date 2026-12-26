@@ -29,6 +29,7 @@ import { isPythonWebParamSource } from './python-web-params.js';
 import { jsTemplateContinuation } from './js-source-text.js';
 import { JS_PASS_THROUGH_STEPS, JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
 import { jsPassThroughRoot } from './js-array-steps.js';
+import type { JsLineValues } from './js-line-values.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -419,7 +420,7 @@ export function propagateTaint(
                       callsAtSink,
                       sanitizersByLine.get(sink.line) ?? [],
                       sink.type,
-                      jsLike ? sinks : undefined,
+                      jsLike ? { sinks, values: options.jsLineValues } : undefined,
                     )
                   ) {
                     const stripped = new Map(sanMap);
@@ -2252,6 +2253,9 @@ function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: st
   return false;
 }
 
+/** The sinks of a JS/TS file, and which raw values reach them on a line (#1895). */
+export interface JsLineSinks { sinks: readonly TaintSink[]; values?: JsLineValues }
+
 /** The names of the calls that are sinks of `sinkType` on `line`; undefined when one is not a call by name. */
 function sinkMethodsOn(sinks: readonly TaintSink[], line: number, sinkType: string): ReadonlySet<string> | undefined {
   const methods = new Set<string>();
@@ -2272,15 +2276,18 @@ function sinkMethodsOn(sinks: readonly TaintSink[], line: number, sinkType: stri
  * keeps nothing. The sanitizer call itself is skipped, so its own argument
  * is not a raw operand.
  *
- * `jsSinks`: the sinks of a JS/TS file, for a callback on the sink's line.
+ * `js`: the sinks of a JS/TS file, for a callback or another statement on the
+ * sink's line. `read`: the request read that `variable` is the object of.
  */
 export function identifierOutsideSanitizerCalls(
   variable: string,
   calls: CallInfo[],
   sanitizers: TaintSanitizer[],
   sinkType: string,
-  jsSinks?: readonly TaintSink[],
+  js?: JsLineSinks,
+  read?: string,
 ): boolean {
+  const jsSinks = js?.sinks;
   if (!/^[A-Za-z_$][\w$]*$/.test(variable)) return false;
   const refs = sanitizerCallRefs(sanitizers, sinkType);
   if (refs.length === 0) return false;
@@ -2314,6 +2321,16 @@ export function identifierOutsideSanitizerCalls(
     }
     wrapped ||= masked.some(m => m.masked !== m.expr && re.test(blankStringLiterals(m.expr)));
   }
+  if (js?.values && calls.length > 0) {
+    // #1895: `const v = clean(a); res.write(v + a);` on one line.
+    const line = calls[0]!.location.line;
+    const raw = js.values({
+      line, value: read ?? variable, cleaning: refs.map(r => r.methodName),
+      sinks: js.sinks.filter(s => s.line === line && s.type === sinkType)
+        .map(s => ({ name: (s.method ?? '').replace('()', '').split('.').pop()!, positions: s.argPositions })),
+    });
+    if (raw) return true;
+  }
   // #1842: `res.write(clean(a)); res.write(a);` on one line. Not after
   // `a = clean(a);`.
   if (!wrapped || !jsSinks) return false;
@@ -2326,6 +2343,11 @@ export function identifierOutsideSanitizerCalls(
     re.test(blankStringLiterals(maskLengthOf(expression)))));
 }
 
+/** `req.query.a` for `req.query['a']` and `req?.query.a`. */
+export function jsReadPath(read: string): string {
+  return read.replace(/\?\./g, '.').replace(/\[(?:'([^'\]]*)'|"([^"\]]*)"|(\d+))\]/g, (_, a, b, c) => `.${a ?? b ?? c}`);
+}
+
 /**
  * #1842: `identifierOutsideSanitizerCalls` for a JS/TS request read written in
  * the sink call itself. It has no variable; its object (`req` of `req.query.a`)
@@ -2336,15 +2358,15 @@ export function jsInlineReadOutsideSanitizerCalls(
   sources: readonly TaintSource[],
   calls: CallInfo[],
   sanitizers: TaintSanitizer[],
-  sinks: readonly TaintSink[],
+  js: JsLineSinks,
 ): boolean {
-  const roots = new Set<string>();
+  const reads = new Map<string, string>();
   for (const source of sources) {
-    const root = source.line === flow.source_line && !source.variable
-      ? /^([A-Za-z_$][\w$]*)[?.[][^\s()]*(?:\(\))?(?: in |$)/.exec(source.location ?? '')?.[1] : undefined;
-    if (root) roots.add(root);
+    const read = source.line === flow.source_line && !source.variable
+      ? /^([A-Za-z_$][\w$]*)[?.[][^\s()]*(?:\(\))?(?= in |$)/.exec(source.location ?? '') : null;
+    if (read) reads.set(read[0], read[1]!);
   }
-  return [...roots].some(root => identifierOutsideSanitizerCalls(root, calls, sanitizers, flow.sink_type, sinks));
+  return [...reads].some(([read, root]) => identifierOutsideSanitizerCalls(root, calls, sanitizers, flow.sink_type, js, jsReadPath(read)));
 }
 
 /**
@@ -2556,6 +2578,8 @@ export interface PropagateTaintOptions {
    * (`ids.map(escapeHtml)`) counts as. Without it no such function is credited.
    */
   pointFreeSanitizers?: (callee: string, line: number) => readonly TaintSanitizer[];
+  /** #1895: which raw values reach a sink on a line of a JS/TS file that also calls a sanitizer. */
+  jsLineValues?: JsLineValues;
 }
 
 /**

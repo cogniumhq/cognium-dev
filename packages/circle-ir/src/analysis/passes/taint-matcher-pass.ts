@@ -6,6 +6,7 @@
  * extracts @sanitizer-annotated method names from type declarations.
  */
 
+import type { JsLineValues } from '../js-line-values.js';
 import type { JsWrapperLookup } from '../js-sanitizer-wrapper.js';
 import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.js';
 import type { TaintConfig } from '../../types/config.js';
@@ -22,6 +23,8 @@ export interface TaintMatcherResult {
   sanitizerMethods: string[];
   /** Final merged config (with plugin extensions applied). */
   config: TaintConfig;
+  /** JS/TS: which raw values reach a sink on a line that also calls a sanitizer (#1895). */
+  jsLineValues?: JsLineValues;
 }
 
 export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
@@ -29,7 +32,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
   readonly category = 'security' as const;
 
   /** @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`). */
-  constructor(private readonly jsWrappers?: JsWrapperLookup) {}
+  constructor(private readonly jsWrappers?: JsWrapperLookup, private readonly jsLineValues?: JsLineValues) {}
 
   run(ctx: PassContext): TaintMatcherResult {
     const { graph, language, config, code } = ctx;
@@ -105,6 +108,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
       sanitizers: taint.sanitizers ?? [],
       sanitizerMethods,
       config: mergedConfig,
+      jsLineValues: this.jsLineValues,
     };
   }
 }

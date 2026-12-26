@@ -11,6 +11,7 @@
  * Depends on: sink-filter, constant-propagation
  */
 
+import type { TaintMatcherResult } from './taint-matcher-pass.js';
 import type { CFGBlock, DFGDef, MethodInfo, TaintFlowInfo, TaintSanitizer } from '../../types/index.js';
 import type { CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
@@ -855,7 +856,8 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         callee, line, Math.max(0, (jsCodeLines[line - 1] ?? '').indexOf(callee)),
         graph.ir.types, ctx.config.sanitizers, jsCodeLines, ctx.language as 'javascript' | 'typescript')
       : undefined;
-    const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code, { pointFreeSanitizers });
+    const jsLineValues = jsCodeLines && ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues;
+    const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code, { pointFreeSanitizers, jsLineValues });
     const jsOperandDropped = jsCodeLines ? jsOperandDroppedFinder(graph, ctx.code, pointFreeSanitizers) : undefined;
     // cognium-dev#328 — scoped exemption from const-prop's `variable_not_tainted`
     // veto for self-derived reassignment (`x = f(x)`, `x += y`), the #287 shape.
@@ -1458,12 +1460,12 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             const callsAtSink = graph.callsByLine.get(f.sink_line) ?? [];
             if (
               sinkVar &&
-              identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type, jsCodeLines ? sinks : undefined)
+              identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type, jsCodeLines ? { sinks, values: jsLineValues } : undefined)
             ) {
               continue;
             }
             if (jsCodeLines && sinkVar === '<inline>' &&
-              jsInlineReadOutsideSanitizerCalls(f, sources, callsAtSink, sansAtSink, sinks)) continue;
+              jsInlineReadOutsideSanitizerCalls(f, sources, callsAtSink, sansAtSink, { sinks, values: jsLineValues })) continue;
             return false;
           }
         }
