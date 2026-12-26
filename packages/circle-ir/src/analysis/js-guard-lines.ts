@@ -629,7 +629,12 @@ function depthChange(code: string): number {
   return d;
 }
 
-/** The masked text of the statement that starts on line `l`, over the lines its brackets span. */
+/**
+ * The masked text of the statement that starts on line `l`, over the lines its
+ * brackets span and the lines that go on with it: a next line that starts with
+ * `.`, `?.`, `(` or `[` continues the expression (`await axios` then
+ * `.get(u + m)`, #1897 review).
+ */
 function statementFrom(code: readonly string[], l: number): string {
   let text = code[l]!;
   let open = 0;
@@ -639,7 +644,7 @@ function statementFrom(code: readonly string[], l: number): string {
       if (c === '(' || c === '[') open++;
       else if (c === ')' || c === ']') open--;
     }
-    if (open <= 0) break;
+    if (open <= 0 && !/^\s*(?:\?\.(?!\d)|\.(?!\.)|[([])/.test(code[k + 1] ?? '')) break;
   }
   return text;
 }

@@ -49,6 +49,11 @@ describe('#1867 JS/TS ssrf host guard', () => {
       ['superagent credentials', ['const u = req.query.u;', 'const m = req.query.m;', START, "await superagent.get(u).auth(m, 'p');"]],
       ['a superagent attachment', ['const u = req.query.u;', 'const m = req.query.m;', START, "await superagent.post(u).attach('f', Buffer.from(m));"]],
       ['a call over several lines with the value only in the headers', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await axios.get(', '  u,', '  { headers: { x: m } },', ');']],
+      // Review round 4: a line break before the method or the `(` changes nothing.
+      ['the tested value, a line break before .get', ['const u = req.query.u;', START, 'await axios', '  .get(u);']],
+      ['the tested value, a line break before the (', ['const u = req.query.u;', START, 'await axios.get', '  (u);']],
+      ['a superagent body, a line break before .post', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await superagent', '  .post(u)', '  .send({ id: m });']],
+      ['query parameters, a line break before .get', ['const u = req.query.u;', START, 'await axios', '  .get(u, { params: req.query });']],
     ])('%s', async (_label, body) => {
       expect(await ssrf(handler(body))).toEqual([]);
     });
@@ -84,6 +89,21 @@ describe('#1867 JS/TS ssrf host guard', () => {
       ['the path option', ['http.get({', '  hostname: u,', "  path: '/' + m,", '});']],
       ['the host option, with a callback and .end()', ['http.request({', '  host: m,', '  path: u,', '}, (r) => r.resume()).end();']],
     ])('another value in the target of a call over several lines: %s', async (_label, call) => {
+      expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, ...call]))).not.toEqual([]);
+    });
+    // Review round 4: a line break before the method, before the `(`, inside
+    // the arguments, or after `await`; the call is read with the lines that
+    // go on with its statement.
+    it.each([
+      ['axios, before .get', ['await axios', '  .get(u + m);']],
+      ['axios, before .get, then .then', ['axios', '  .get(u + m)', '  .then((r) => res.json(r.data));']],
+      ['superagent, before .get', ['await superagent', '  .get(u + m);']],
+      ['superagent, before .get, then .set', ['await superagent', '  .get(u + m)', "  .set('x-id', 'a');"]],
+      ['an assignment, before .get', ['const r = await axios', '  .get(u + m);', 'res.json(r.data);']],
+      ['before the (', ['await axios.get', '  (u + m);']],
+      ['await alone on its line', ['await', '  axios.get(u + m);']],
+      ['the host option, before .request', ["await require('https')", '  .request({ host: m, path: u });']],
+    ])('another value in the target with a line break: %s', async (_label, call) => {
       expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, ...call]))).not.toEqual([]);
     });
     it('the checked name set again from the request', async () => {
