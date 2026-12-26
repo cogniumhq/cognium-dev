@@ -720,8 +720,8 @@ function fillsFromCallback(text: string, masked: string, open: number, close: nu
 
 /** The plain name that the bracket at `open` in masked text reads from (`COLUMNS` in `COLUMNS[k]`, `COLUMNS?.[k]`), or ''. */
 function nameBefore(masked: string, open: number): string {
-  const m = /(?:^|[^\w$.#])([A-Za-z_$][\w$]*)\s*(?:\?\.)?\s*$/.exec(masked.slice(Math.max(0, open - 100), open));
-  return m?.[1] ?? '';
+  const before = masked.slice(Math.max(0, open - 100), open).trimEnd().replace(/\?\.$/, '').trimEnd();
+  return /(?<![\w$.#])[A-Za-z_$][\w$]*$/.exec(before)?.[0] ?? '';
 }
 
 /**
