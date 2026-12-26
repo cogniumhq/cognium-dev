@@ -474,6 +474,16 @@ export class GoPlugin extends BaseLanguagePlugin {
         severity: 'high',
         argPositions: [1, 2, 3, 4, 5, 6],
       },
+      // #1838 go-synthetic — io.WriteString(w, taint) on http.ResponseWriter.
+      // Same ResponseWriter gate as fmt.Fprint* (#456).
+      {
+        method: 'WriteString',
+        class: 'io',
+        type: 'xss',
+        cwe: 'CWE-79',
+        severity: 'high',
+        argPositions: [1],
+      },
       {
         method: 'Write',
         class: 'ResponseWriter',
