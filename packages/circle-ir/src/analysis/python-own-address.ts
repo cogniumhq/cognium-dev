@@ -12,7 +12,8 @@
 import { pythonCodeOnly, pythonNameIsOnly } from './python-imported-name.js';
 import { pythonRequestValues } from './python-request-values.js';
 
-const BUILDERS: ReadonlyMap<string, readonly string[]> = new Map([
+/** Functions that build an address from a route name, and where they come from. */
+export const ADDRESS_BUILDERS: ReadonlyMap<string, readonly string[]> = new Map([
   ['url_for', ['flask.url_for', 'quart.url_for']],
   ['reverse', ['django.urls.reverse', 'django.core.urlresolvers.reverse']],
   ['reverse_lazy', ['django.urls.reverse_lazy', 'django.core.urlresolvers.reverse_lazy']],
@@ -229,8 +230,10 @@ function openHostCalls(source: string, code: string): (open: number) => boolean 
 /**
  * Returns a test for a redirect sink of `source`: whether every call of that
  * method on the line goes to an address built from a fixed route name.
+ * `rebound`: names that mean something else in this file, as another module of
+ * the project shows (`AnalyzerOptions.pythonStarNames`).
  */
-export function pythonOwnAddressRedirects(source: string): (method: string, line: number) => boolean {
+export function pythonOwnAddressRedirects(source: string, rebound: readonly string[] = []): (method: string, line: number) => boolean {
   const lines = source.split('\n');
   const code = pythonCodeOnly(source);
   const starts = [0];
@@ -248,8 +251,8 @@ export function pythonOwnAddressRedirects(source: string): (method: string, line
   const isOwn = (open: number): boolean => {
     const inside = code.slice(open + 1, bracketEnd(code, open) - 1);
     const build = /^\s*(?:(?:location|redirect_to|to|url)\s*=\s*)?([A-Za-z_]\w*)\s*\(/.exec(inside);
-    const targets = build && BUILDERS.get(build[1]);
-    if (!build || !targets) return false;
+    const targets = build && ADDRESS_BUILDERS.get(build[1]);
+    if (!build || !targets || rebound.includes(build[1])) return false;
     const at = open + 1 + build[0].length;
     const own = (): boolean => {
       if (!isOnly(build[1], targets)) return false;
