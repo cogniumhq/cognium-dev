@@ -175,7 +175,7 @@ const UNDOES_ENCODING = /(?:decode\w*|unescape\w*|parse\w*|replace(?:All)?|split
  * event handler, an attribute without quotes, and one that holds a URL when
  * the value is the start of it (`javascript:…`).
  */
-const ENCODING_IS_NOT_ENOUGH = /<\s*(?:script|style)\b|\bon[a-z]+\s*=|\bsrcdoc\s*=|\burl\s*=|javascript\s*:|[\s"'`][\w:-]+\s*=\s*(?:\$\{|["'`]\s*\+)|\b(?:href|src|action|formaction|data|content|cite|poster|background|to|from|values)\s*=\s*\\?["']\s*(?:\$\{|["'`]\s*\+)/i;
+const ENCODING_IS_NOT_ENOUGH = /<\s*(?:script|style)\b|\bstyle\s*=|\bon[a-z]+\s*=|\bsrcdoc\s*=|\burl\s*=|javascript\s*:|[\s"'`][\w:-]+\s*=\s*(?:\$\{|["'`]\s*\+)|\b(?:href|src|action|formaction|data|content|cite|poster|background|to|from|values)\s*=\s*\\?["']\s*(?:\$\{|["'`]\s*\+)/i;
 
 /**
  * Whether the file makes `name` something else than the encoder of a library:
@@ -194,13 +194,15 @@ function isOwnName(code: string, name: string): boolean {
  * through an HTML encoder; undefined where that cannot be told. An encoder
  * counts when it is a library's, stands directly in the argument of the sink
  * (not in another call, which could undo it) and nothing in the statement
- * decodes. This holds for HTML output only: in a query or a command such a
- * value is still raw.
+ * decodes. The rest of the argument has to be known: text, and the names in
+ * `known` where no assignment of them opens a script or the like
+ * (`const open = '<script>'`). This holds for HTML output only: in a query or
+ * a command such a value is still raw.
  */
-function withoutHtmlEncoded(text: string, below: number, raw: string, isOwn: (name: string) => boolean): string | undefined {
+function withoutHtmlEncoded(text: string, below: number, raw: string, known: ReadonlySet<string>, file: JsEncoderFile): string | undefined {
   if (UNDOES_ENCODING.test(text) || ENCODING_IS_NOT_ENOUGH.test(raw)) return undefined;
   const masked = text.replace(HTML_ENCODED, (call: string, a: string | undefined, b: string | undefined, c: string | undefined, at: number) => {
-    if (/^\s*(?:\?\.|\.|\[)/.test(text.slice(at + call.length)) || isOwn((a ?? b ?? c)!)) return call;
+    if (/^\s*(?:\?\.|\.|\[)/.test(text.slice(at + call.length)) || file.isOwn((a ?? b ?? c)!)) return call;
     // The calls around it: only the sink's own.
     let depth = 0;
     let calls = 0;
@@ -211,7 +213,42 @@ function withoutHtmlEncoded(text: string, below: number, raw: string, isOwn: (na
     }
     return calls > 1 ? call : ' '.repeat(call.length);
   });
+  // The argument starts at the last `(` still open where the lines below start.
+  let from = 0;
+  for (let k = below - 1, depth = 0; k >= 0; k--) {
+    if (masked[k] === ')') depth++;
+    else if (masked[k] === '(' && depth-- === 0) { from = k + 1; break; }
+  }
+  for (const [name] of masked.slice(from).matchAll(/(?<![\w$.])(?!\$\{)[A-Za-z_$][\w$]*/g)) {
+    if (!LITERAL_WORDS.has(name) && (!known.has(name) || file.opensContext(name))) return undefined;
+  }
   return masked.slice(below);
+}
+
+/** What the rest of the file says about the names around an encoder call. */
+interface JsEncoderFile {
+  /** `isOwnName` for an encoder. */
+  isOwn: (name: string) => boolean;
+  /** Is the name assigned text in which encoding a value is not enough? */
+  opensContext: (name: string) => boolean;
+}
+
+function jsEncoderFile(lines: readonly string[], code: readonly string[]): JsEncoderFile {
+  const own = new Map<string, boolean>();
+  const opens = new Map<string, boolean>();
+  const once = (cache: Map<string, boolean>, name: string, find: () => boolean): boolean => {
+    let answer = cache.get(name);
+    if (answer === undefined) cache.set(name, (answer = find()));
+    return answer;
+  };
+  return {
+    isOwn: (name) => once(own, name, () => isOwnName(code.join('\n'), name)),
+    opensContext: (name) => once(opens, name, () => {
+      const assigned = new RegExp(String.raw`(?<![\w$.])${name.replace(/\$/g, '\\$')}\s*(?::[^=]*)?[-+*/%&|^?]*=(?![=>])`);
+      return code.some((line, l) => assigned.test(line)
+        && ENCODING_IS_NOT_ENOUGH.test(lines.slice(l, l + continuedFrom(code, l, '\n').split('\n').length).join('\n')));
+    }),
+  };
 }
 
 /** Words before `(` that open a condition or a group, not a call. */
@@ -588,11 +625,11 @@ function statementFrom(code: readonly string[], l: number): string {
  * The masked text from line `l` on, over the lines an unfinished value runs
  * on to (`const sql = "…" + n +` then `"… " + m;`).
  */
-function continuedFrom(code: readonly string[], l: number): string {
+function continuedFrom(code: readonly string[], l: number, join = ' '): string {
   let text = code[l]!;
   let open = 0;
   for (let k = l; k < Math.min(code.length, l + 20); k++) {
-    if (k > l) text += ' ' + code[k]!;
+    if (k > l) text += join + code[k]!;
     for (const c of code[k]!) {
       if (c === '(' || c === '[') open++;
       else if (c === ')' || c === ']') open--;
@@ -717,12 +754,7 @@ export function jsGuardCoveredLines(
       if (depth < 0) break;
     }
   }
-  const own = new Map<string, boolean>();
-  const isOwn = (name: string): boolean => {
-    let known = own.get(name);
-    if (known === undefined) own.set(name, (known = isOwnName(code.join('\n'), name)));
-    return known;
-  };
+  const encoders = jsEncoderFile(lines, code);
   for (const [l, names] of guardedAt) {
     // A callback's body below the line is not part of the call; what the line
     // itself holds stays, as a sink of its own may sit there (`() => res.send(m)`).
@@ -735,7 +767,7 @@ export function jsGuardCoveredLines(
     const below = text.indexOf('\n');
     if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) {
       const raw = lines.slice(l, l + whole.split('\n').length).join('\n');
-      const html = withoutHtmlEncoded(text, below, raw, isOwn);
+      const html = withoutHtmlEncoded(text, below, raw, clean, encoders);
       readsBelow.set(l + 1, html === undefined || readsUnguarded(html, clean, taint) ? 'raw' : 'html-encoded');
     }
   }

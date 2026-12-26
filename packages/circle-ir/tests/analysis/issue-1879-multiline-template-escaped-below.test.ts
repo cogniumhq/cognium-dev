@@ -63,6 +63,7 @@ describe('cognium-dev #1879 escaped m below a checked n', () => {
     ['given to another function', '<span>${render(escapeHtml(m))}</span>'],
     ['in a script', '<script>var x = ${escapeHtml(m)};</script>'],
     ['in a style', '<style>${escapeHtml(m)}</style>'],
+    ['in a style attribute', '<span style="${escapeHtml(m)}">x</span>'],
     ['in an attribute without quotes', '<a href=${escapeHtml(m)}>x</a>'],
     ['at the start of a link', '<a href="${escapeHtml(m)}">x</a>'],
     ['at the start of a link, single quotes', "<a href='${escapeHtml(m)}'>x</a>"],
@@ -88,6 +89,19 @@ describe('cognium-dev #1879 escaped m below a checked n', () => {
   ])('still reported: the file defines the encoder as %s', async (_name, definition, value) => {
     const head = `const express = require('express');\nconst app = express();\n${definition}\n`;
     expect(await count(`  res.send(\`<p>\${n}</p>\n<span>\${${value}}</span>\`);`, 'xss', head)).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['a script opened from a local', "  const open = '<script>';\n  res.send(`<p>${n}</p>\n${open}${escapeHtml(m)}</script>`);"],
+    ['a script opened in a value made from n', "  const top = '<p>' + n + '</p><script>';\n  res.send(`${top}\n${escapeHtml(m)}</script>`);"],
+    ['a script opened in a local over two lines', "  const open = '<p>' +\n    '<script>';\n  res.send(`${n}${open}\n${escapeHtml(m)}</script>`);"],
+    ['text that is not known', '  res.send(`<p>${n}</p>${layout.top}\n${escapeHtml(m)}`);'],
+  ])('still reported: %s', async (_name, body) => {
+    expect(await count(body, 'xss')).toBeGreaterThan(0);
+  });
+
+  it('no xss: with a local that holds plain text', async () => {
+    expect(await count("  const title = 'Results';\n  res.send(`<h1>${title}</h1><p>${n}</p>\n<span>${escapeHtml(m)}</span>`);", 'xss')).toBe(0);
   });
 
   it.each([
