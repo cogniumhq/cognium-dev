@@ -2169,7 +2169,7 @@ export class CrossFileResolver {
         // via `dfg.chains`. Computed once per source (independent of the
         // call being tested).
         const reachable = sourceVar
-          ? this.collectTaintReachable(ir, sourceVar, source.line, filePath)
+          ? this.inlineSourceReachable(ir, source, sourceVar, filePath)
           : undefined;
         // Python has no data-flow graph: follow the source variable through
         // the locals the enclosing function derives from it, by text
@@ -2791,7 +2791,7 @@ export class CrossFileResolver {
         if (source.type === 'interprocedural_param') continue;
         const sourceVar = source.variable ?? this.inlineSourceLocalDef(ir, source, filePath);
         if (!sourceVar) continue;
-        const reachable = this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+        const reachable = this.inlineSourceReachable(ir, source, sourceVar, filePath);
         for (const call of ir.calls) {
           if (call.location.line < source.line || call.arguments.length < 2) continue;
           const carried = this.carriedArgPositions(ir, call, reachable);
@@ -4381,6 +4381,30 @@ export class CrossFileResolver {
       if (text !== undefined && jsLineAssignsEnvOptionsCall(text)) return undefined;
     }
     return this.getLocalDefVarAt(ir, source.line);
+  }
+
+  /**
+   * The names and defs a source's value reaches. A JS/TS loop header with an
+   * inline source (`for (const [k, v] of Object.entries(req.query))`) binds
+   * every name of its pattern from it, not only the first (#1771).
+   */
+  private inlineSourceReachable(
+    ir: CircleIR,
+    source: TaintSource,
+    sourceVar: string,
+    filePath: string,
+  ): { names: Set<string>; defIds: Set<number> } {
+    const reachable = this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+    if (source.variable || (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript')) return reachable;
+    const text = this.sourceLines?.get(filePath)?.[source.line - 1] ?? '';
+    if (!/^\s*for\s*(?:await\s*)?\(/.test(text)) return reachable;
+    for (const d of ir.dfg.defs) {
+      if (d.line !== source.line || d.kind !== 'local' || !d.variable || d.variable === sourceVar) continue;
+      const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
+      for (const n of more.names) reachable.names.add(n);
+      for (const id of more.defIds) reachable.defIds.add(id);
+    }
+    return reachable;
   }
 
   private getLocalDefVarAt(ir: CircleIR, line: number): string | undefined {

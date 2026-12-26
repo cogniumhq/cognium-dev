@@ -339,12 +339,10 @@ function insideJavaBody(node: Node): boolean {
  */
 function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
   jsUpdateOwnUses = new Map();
-  jsPatternBindings = collectJsPatternBindings(tree.rootNode);
   try {
     return buildJavaScriptDFGBody(tree, cache);
   } finally {
     jsUpdateOwnUses = new Map();
-    jsPatternBindings = new Map();
   }
 }
 
@@ -531,54 +529,13 @@ let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
 let jsUpdateOwnUses = new Map<number, Set<number>>();
 
 /**
- * JS/TS: line → the names a destructuring pattern on that line binds
- * (`for (const [k, v] of …)`, `const { a } = …`, `({ name }) => …`). The graph
- * makes no definition for these.
- */
-let jsPatternBindings = new Map<number, Set<string>>();
-
-/** Parents under which an identifier in a pattern is a name the pattern binds. */
-const JS_PATTERN_BINDING_PARENTS = new Set([
-  'array_pattern', 'object_pattern', 'pair_pattern', 'rest_pattern', 'assignment_pattern', 'object_assignment_pattern',
-]);
-
-function collectJsPatternBindings(root: Node): Map<number, Set<string>> {
-  const out = new Map<number, Set<string>>();
-  const add = (n: Node) => {
-    const line = n.startPosition.row + 1;
-    const names = out.get(line) ?? new Set<string>();
-    names.add(getNodeText(n));
-    out.set(line, names);
-  };
-  for (const type of ['object_pattern', 'array_pattern']) {
-    for (const pattern of findNodes(root, type)) {
-      walkTree(pattern, (n) => {
-        const parent = n.parent;
-        if (!parent || !JS_PATTERN_BINDING_PARENTS.has(parent.type)) return;
-        if (n.type === 'shorthand_property_identifier_pattern') add(n);
-        else if (n.type === 'identifier') {
-          // `{ key: name }` binds `name`; `a = DEFAULT` binds `a`, not `DEFAULT`.
-          if (parent.type === 'pair_pattern' && parent.childForFieldName('value')?.id !== n.id) return;
-          if ((parent.type === 'assignment_pattern' || parent.type === 'object_assignment_pattern')
-            && parent.childForFieldName('left')?.id !== n.id) return;
-          add(n);
-        }
-      });
-    }
-  }
-  return out;
-}
-
-/**
  * The uses an in-place update links to, or undefined to link every use on its
- * line. Every use stays linked when the update reads a name the same line
- * binds without a link to its value:
- * - a destructuring pattern's name (`for (const { name } of req.body.items)
- *   h += name;`), which has no definition;
- * - a callback parameter (`items.forEach(({ name }) => { h += name; })`),
- *   whose value comes from the call on the line.
- * A name with no definition for another reason (a global, an undeclared
- * constant, a called function) keeps the update to its own uses (#1766).
+ * line. Every use stays linked when the update reads a callback parameter
+ * bound on the same line (`items.forEach(({ name }) => { h += name; })`),
+ * whose value comes from the call on the line. A name with no definition (a
+ * global, an undeclared constant, a called function) keeps the update to its
+ * own uses (#1766). A name a loop pattern binds (`for (const [k, v] of …)`)
+ * has a definition linked to the iterated value (#1771).
  */
 function restrictedOwnUses(
   defId: number,
@@ -588,7 +545,7 @@ function restrictedOwnUses(
   const own = jsUpdateOwnUses.get(defId);
   if (!own) return undefined;
   const lineBound = (u: DFGUse): boolean => {
-    if (u.def_id === null) return jsPatternBindings.get(u.line)?.has(u.variable) ?? false;
+    if (u.def_id === null) return false;
     const d = defById.get(u.def_id);
     return d?.kind === 'param' && d.line === u.line;
   };
@@ -809,6 +766,16 @@ function processStatement(
             };
             defs.push(def);
             currentScope(scopeStack).set(def.variable, def.id);
+          } else if (left.type === 'object_pattern' || left.type === 'array_pattern') {
+            // `for (const [k, v] of …)`, `for (const { name } of …)`: each name
+            // the pattern binds is defined on the loop line, so it is linked
+            // to the iterated value like a plain loop variable (#1771).
+            const patternDefs = extractDestructuringDefs(left, defId);
+            defId += patternDefs.length;
+            for (const def of patternDefs) {
+              defs.push(def);
+              currentScope(scopeStack).set(def.variable, def.id);
+            }
           } else if (left.type === 'lexical_declaration' || left.type === 'variable_declaration') {
             // const x of array
             const declarators = findNodes(left, 'variable_declarator');
