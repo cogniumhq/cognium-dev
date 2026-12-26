@@ -373,6 +373,27 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
     const f = fnAt.get(a);
     return f && f.end === b ? f : undefined;
   };
+  /** The two arms of a conditional `from..to`, or undefined; `?.` and `??` are no conditional. */
+  const conditionalArms = (from: number, to: number): Array<[number, number]> | undefined => {
+    let depth = 0;
+    let open = 0;
+    let first = -1;
+    for (let k = from; k <= to; k++) {
+      const c = text[k]!;
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') depth--;
+      else if (depth !== 0) continue;
+      else if (c === '?') {
+        if (text[k + 1] === '?') { k++; continue; }
+        if (text[k + 1] === '.' && !/\d/.test(text[k + 2] ?? '')) continue;
+        if (first < 0) first = k;
+        open++;
+      } else if (c === ':' && open > 0 && --open === 0) {
+        return [[skipBlank(first + 1), backBlank(k - 1)], [skipBlank(k + 1), to]];
+      }
+    }
+    return undefined;
+  };
   // A function given as an argument: a callback unless its body starts a call on the first line.
   const argument = (a: number, b: number): void => {
     const f = fnIn(a, b);
@@ -401,6 +422,17 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
           depth++;
         } else if (c === ')' || c === ']' || c === '}') depth--;
       }
+    }
+    // `[cb]`: each element is an argument of its own.
+    if (text[a] === '[' && closeOf(a) === b) {
+      for (const [pa, pb] of parts(a + 1, b - 1)) argument(pa, pb);
+      return;
+    }
+    // `c ? cb : null`: each arm is an argument of its own; the condition is always read.
+    const arms = conditionalArms(a, b);
+    if (arms) {
+      for (const [pa, pb] of arms) argument(pa, pb);
+      return;
     }
     if (text[a] !== '{' || closeOf(a) !== b) return;
     // An options object: its methods and its properties set to a function.
