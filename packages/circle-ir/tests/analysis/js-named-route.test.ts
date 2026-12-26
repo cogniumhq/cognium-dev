@@ -16,6 +16,7 @@ describe('navigation to a named route', () => {
     'router.replace({name: "Chat", params: {id: q}});',
     'router\n  .push({\n    name: "Search",\n    query: { q },\n  });',
     'const to = { name: "Search", query: { q } };\nrouter.push(to);',
+    'router.push({\n  // the results\n  name: "Search",\n  "query": { path: q },\n});',
   ])('stays on the site: %s', async (call) => {
     expect(await leaves(call)).toBe(false);
   });
@@ -26,6 +27,12 @@ describe('navigation to a named route', () => {
     'router.push({ name: "Search", path: q });',
     'router.push({ pathname: q });',
     'router.push({ ...extra, name: "Search" });',
+    'const key = "path";\nrouter.push({ name: "Search", [key]: q });',
+    'router.push({ name: "Search", ["path"]: q });',
+    'router.push({ name: "Search", get path() { return q; } });',
+    'router.push({ name: "Search", // where to\n  path: q });',
+    'router.push({ name: "Search", href: q });',
+    'router.push({ params: { name: "Search" }, path: q });',
     'const to = { name: "Search" };\nto.path = q;\nrouter.push(to);',
   ])('stays reported: %s', async (call) => {
     expect(await leaves(call)).toBe(true);

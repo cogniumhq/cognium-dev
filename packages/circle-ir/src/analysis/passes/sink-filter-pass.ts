@@ -19,6 +19,7 @@
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
+import { maskComments } from './_source-text.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
 import type {
@@ -3393,11 +3394,8 @@ function jsOptionsObject(
   return undefined;
 }
 
-/**
- * The value text of the top-level property `key` of the object literal `text`.
- * Undefined when a spread (`...other`) may set it instead.
- */
-function jsObjectProperty(text: string, key: string): string | undefined {
+/** The entries of an object literal, as written; undefined when `text` is none. */
+function jsObjectEntries(text: string): string[] | undefined {
   const t = text.trim();
   if (!t.startsWith('{') || !t.endsWith('}')) return undefined;
   let depth = 0;
@@ -3412,7 +3410,16 @@ function jsObjectProperty(text: string, key: string): string | undefined {
     else if (ch === ',' && depth === 0) { entries.push(t.slice(start, i)); start = i + 1; }
   }
   entries.push(t.slice(start, t.length - 1));
-  if (entries.some(e => e.trim().startsWith('...'))) return undefined;
+  return entries;
+}
+
+/**
+ * The value text of the top-level property `key` of the object literal `text`.
+ * Undefined when a spread (`...other`) may set it instead.
+ */
+function jsObjectProperty(text: string, key: string): string | undefined {
+  const entries = jsObjectEntries(text);
+  if (!entries || entries.some(e => e.trim().startsWith('...'))) return undefined;
   for (const raw of entries) {
     const entry = raw.trim();
     if (entry === key) return key;
@@ -4807,8 +4814,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
     // Stage 15j3 — JS/TS: `router.push({ name: 'Chat', params })` goes to a route
     // the application itself declares under that name; its params and query fill
-    // that route's own address. A `path` (or Next's `pathname`), a string and an
-    // object with a spread stay.
+    // that route's own address. Every key has to be one that says so: a `path`,
+    // `pathname` or `href`, a computed key, a getter, a spread and a string stay.
     if (['javascript', 'typescript', 'tsx', 'vue'].includes(language) && filtered.some(sink => sink.type === 'open_redirect')) {
       const lines = ctx.code.split('\n');
       filtered = filtered.filter(sink => {
@@ -4816,8 +4823,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
           && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
         const target = jsOptionsObject(lines, (call?.arguments.find(a => a.position === 0)?.expression ?? '').trim(), sink.line);
-        return !target || jsObjectProperty(target.text, 'name') === undefined
-          || jsObjectProperty(target.text, 'path') !== undefined || jsObjectProperty(target.text, 'pathname') !== undefined;
+        if (!target) return true;
+        const entries = jsObjectEntries(maskComments(target.text))?.map(e => e.trim()).filter(e => e !== '') ?? [];
+        return !entries.some(e => /^(?:name|(["'])name\1)\s*(?::|$)/.test(e))
+          || !entries.every(e => /^(["']?)(?:name|params|query|hash|state|replace|force|key|merge)\1\s*(?::|$)/.test(e));
       });
     }
 
