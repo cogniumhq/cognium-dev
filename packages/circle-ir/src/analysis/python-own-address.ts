@@ -10,6 +10,7 @@
  */
 
 import { pythonCodeOnly, pythonNameIsOnly } from './python-imported-name.js';
+import { pythonRequestValues } from './python-request-values.js';
 
 const BUILDERS: ReadonlyMap<string, readonly string[]> = new Map([
   ['url_for', ['flask.url_for', 'quart.url_for']],
@@ -54,16 +55,19 @@ const DECLARES_RE = /(?<!\w)(?:route|get|post|put|delete|patch|websocket|add_url
 const APP_NAME_RE = /^(?:\w+_)?(?:app|application)$/i;
 const BLUEPRINT_NAME_RE = /^(?:\w+_)?(?:api|bp|blueprint)$/i;
 
-/** `<tenant>` and `<string:tenant>` in a host. A number or one of a fixed list names no other site. */
-const HOST_VARIABLE_RE = /<(?:(\w+)(?:\([^()]*\))?:)?(\w+)>/g;
-const FIXED_CONVERTERS: ReadonlySet<string | undefined> = new Set(['int', 'float', 'uuid', 'any']);
-
-/** Values that are not of this request: `g.tenant`, `current_user.slug`, `app.config['SUB']`. */
-const NOT_OF_REQUEST_RE = /^(?:\w+\.)*(?:g|current_user|session|config|settings)(?:[.[][^()]*)$/;
+/** `<tenant>` and `<string:tenant>` in a rule or a host. A number or one of a fixed list names no other site. */
+const VARIABLE_RE = /<(?:(\w+)(?:\([^()]*\))?:)?(\w+)>/g;
+const FIXED_CONVERTERS: ReadonlySet<string | undefined> = new Set(['int', 'float', 'any']);
 
 /** The text of a plain string literal; null for anything else. */
 function literalText(value: string | undefined): string | null {
   return /^[rbuRBU]?(["'])([^"'\\]*)\1$/.exec(value ?? '')?.[2] ?? null;
+}
+
+/** Adds the variables of a rule or a host. */
+function addVariables(text: string, to: Set<string>): Set<string> {
+  for (const m of text.matchAll(VARIABLE_RE)) if (!FIXED_CONVERTERS.has(m[1])) to.add(m[2]);
+  return to;
 }
 
 /** The `subdomain=` or `host=` of a declaration. */
@@ -75,7 +79,9 @@ interface Route {
   /** Endpoint without the blueprint; null when it cannot be read. */
   name: string | null;
   host: Host | undefined;
-  /** Where the `def` of the view is; -1 for `add_url_rule`. */
+  /** Variables in the path, which the view gets as parameters. */
+  path: ReadonlySet<string>;
+  /** Where the `def` of the view is; -1 when it is not seen. */
   view: number;
 }
 
@@ -88,8 +94,8 @@ function openHostCalls(source: string, code: string): (open: number) => boolean 
   const textOf = (span: Span | undefined): string | undefined => span && text.slice(...span).trim();
   const routes: Route[] = [];
   /** By variable. The name is null when it cannot be read. */
-  const blueprints = new Map<string, { name: string | null; host: Host | undefined }>();
-  const views = [...code.matchAll(/^([ \t]*)(?:async[ \t]+)?def[ \t]+\w+/gm)].map((m) => ({ at: m.index, indent: m[1].length }));
+  const blueprints = new Map<string, { name: string | null; host: Host | undefined; path: ReadonlySet<string> }>();
+  const views = [...code.matchAll(/^([ \t]*)(?:async[ \t]+)?def[ \t]+(\w+)/gm)].map((m) => ({ at: m.index, indent: m[1].length, name: m[2] }));
 
   /** The only value assigned to a name on a row of its own. */
   const valueOf = (name: string): Span | undefined => {
@@ -107,7 +113,7 @@ function openHostCalls(source: string, code: string): (open: number) => boolean 
       const name = textOf(span) ?? '';
       const value = (/^[A-Za-z_]\w*$/.test(name) ? valueOf(name) : undefined) ?? span;
       if (/\brequest\b/.test(code.slice(...value))) readsRequest = true;
-      for (const m of text.slice(...value).matchAll(HOST_VARIABLE_RE)) if (!FIXED_CONVERTERS.has(m[1])) variables.add(m[2]);
+      addVariables(text.slice(...value), variables);
     }
     return { readsRequest, variables };
   };
@@ -130,7 +136,13 @@ function openHostCalls(source: string, code: string): (open: number) => boolean 
     const { positional, named } = argumentsAt(code, open);
     if (what === 'Blueprint') {
       const variable = /^\s*(\w+)\s*(?::[^=]*)?=\s*(?:\w+\.)*$/.exec(before)?.[1];
-      if (variable) blueprints.set(variable, { name: literalText(textOf(named.get('name') ?? positional[0])), host: hostOf(named) });
+      if (variable) {
+        blueprints.set(variable, {
+          name: literalText(textOf(named.get('name') ?? positional[0])),
+          host: hostOf(named),
+          path: addVariables(textOf(named.get('url_prefix')) ?? '', new Set()),
+        });
+      }
       continue;
     }
     const isRule = what === 'add_url_rule';
@@ -140,27 +152,37 @@ function openHostCalls(source: string, code: string): (open: number) => boolean 
     // `@app.get`, and not `@limiter.get`. `route` is taken for a route on any object.
     if (!isRule && what !== 'route' && !blueprints.has(owner) && !isApp(owner) && !BLUEPRINT_NAME_RE.test(owner)) continue;
     const endpoint = textOf(named.get('endpoint') ?? (isRule ? positional[1] : undefined)) ?? 'None';
-    const def = isRule ? undefined : views.find((view) => view.at > open);
-    // Without an endpoint the route has the name of its function.
-    const view = isRule ? textOf(named.get('view_func') ?? positional[2]) ?? '' : /\bdef\s+(\w+)/.exec(code.slice(def?.at ?? code.length))?.[1] ?? '';
+    const func = isRule ? /^(?:\w+\.)*(\w+)$/.exec(textOf(named.get('view_func') ?? positional[2]) ?? '')?.[1] : undefined;
+    const def = views.find((view) => (isRule ? view.name === func : view.at > open));
     routes.push({
       owner,
-      name: endpoint === 'None' ? /^(?:\w+\.)*(\w+)$/.exec(view)?.[1] ?? null : literalText(endpoint),
+      // Without an endpoint the route has the name of its function.
+      name: endpoint === 'None' ? func ?? def?.name ?? null : literalText(endpoint),
       host: hostOf(named),
+      path: addVariables(textOf(named.get('rule') ?? positional[0]) ?? '', new Set(blueprints.get(owner)?.path)),
       view: def?.at ?? -1,
     });
   }
 
-  /** The nearest function around `at` that is a view, and the routes declared for it. */
-  const viewAround = (at: number): { at: number; routes: Route[] } | undefined => {
-    let indent = /^[ \t]*/.exec(code.slice(code.lastIndexOf('\n', at) + 1))?.[0].length ?? 0;
+  /** The nearest function around `at` that is a view, with its routes; without one, the outermost function. */
+  const viewAround = (at: number): { at: number; routes: Route[] } => {
+    let outer = -1;
+    let indent = Infinity;
     for (let i = views.length - 1; i >= 0; i--) {
-      if (views[i].at > at || views[i].indent >= indent) continue;
+      if (views[i].at > at) continue;
+      if (indent === Infinity) {
+        const row = code.lastIndexOf('\n', at) + 1;
+        // `def x(): return redirect(…)` is in the function on its own row.
+        indent = /^[ \t]*/.exec(code.slice(row, at))?.[0].length ?? 0;
+        if (views[i].at === row) indent++;
+      }
+      if (views[i].indent >= indent) continue;
       const own = routes.filter((route) => route.view === views[i].at);
       if (own.length > 0) return { at: views[i].at, routes: own };
+      outer = views[i].at;
       indent = views[i].indent;
     }
-    return undefined;
+    return { at: outer, routes: [] };
   };
 
   /** A route without a host of its own has that of its blueprint. */
@@ -188,19 +210,17 @@ function openHostCalls(source: string, code: string): (open: number) => boolean 
     return [...found.map(hostOfRoute), ...owners.map(([, blueprint]) => blueprint.host)];
   };
 
+  const requestValues = pythonRequestValues(source, code);
   return (open) => {
     const { positional, named } = argumentsAt(code, open);
     const view = viewAround(open);
-    const hosts = hostsOf(literalText(textOf(named.get('endpoint') ?? positional[0])) ?? '', view?.routes ?? []);
-    const spread = positional.some((span) => textOf(span)?.startsWith('**'));
-    /** `tenant=tenant` in a view that got `tenant` from the host it was asked on. */
-    const isOfThisHost = (name: string): boolean => view !== undefined &&
-      view.routes.every((route) => hostOfRoute(route)?.variables.has(name)) &&
-      !new RegExp(`^[ \\t]+${name}[ \\t]*=(?!=)`, 'm').test(code.slice(view.at, open));
+    const hosts = hostsOf(literalText(textOf(named.get('endpoint') ?? positional[0])) ?? '', view.routes);
+    // A path variable is a value of the request; one of the host is where the view was asked on.
+    const isOfRequest = requestValues(view.at, new Set(view.routes.flatMap((route) => [...route.path])));
+    const spread = positional.filter((span) => textOf(span)?.startsWith('**')).some(isOfRequest);
     const isFilled = (name: string): boolean => {
-      const value = textOf(named.get(name));
-      if (value === undefined) return spread;
-      return literalText(value) === null && !NOT_OF_REQUEST_RE.test(value) && !(value === name && isOfThisHost(name));
+      const value = named.get(name);
+      return value ? isOfRequest(value) : spread;
     };
     return hosts.some((host) => host !== undefined && (host.readsRequest || [...host.variables].some(isFilled)));
   };

@@ -70,6 +70,59 @@ describe('a route that may take its host from the request (#1811)', () => {
   });
 });
 
+describe('what fills a variable of the host (#1811)', () => {
+  /** A tenant route, and a view on one that redirects to it after `body`. */
+  const tenant = (value: string, body = '', path = '/go'): string =>
+    `${FLASK}@app.route('/', subdomain='<tenant>')\ndef home(tenant):\n    return ''\n\n` +
+    `@app.route('${path}', subdomain='<tenant>')\ndef go(tenant, slug=None):\n    u = request.args.get('u')\n${body}` +
+    `    return redirect(url_for('home', ${value}, tab=u))\n`;
+  const inside = (...rows: string[]): string => rows.map((row) => `    ${row}\n`).join('');
+
+  it.each([
+    ['the request itself', tenant(`tenant=request.args.get('t')`)],
+    ['a name for a request value', tenant('tenant=u')],
+    ['a changed request value', tenant('tenant=u.lower()')],
+    ['a request value in an f-string', tenant(`tenant=f'{u}.eu'`)],
+    ['a request value after another', tenant(`tenant=g.tenant or request.args['t']`)],
+    ['a request value after a setting', tenant(`tenant=current_app.config['PREFIX'] + request.args['t']`)],
+    ['a request value in a choice', tenant(`tenant=session['t'] if session else request.args['t']`)],
+    ['a variable of the path', tenant('tenant=slug', '', '/go/<slug>')],
+    ['a variable of the prefix', tenant('tenant=slug').replace(/@app/g, '@bp').replace(`url_for('home'`, `url_for('.home'`).replace('@bp', `bp = Blueprint('b', __name__, url_prefix='/<slug>')\n\n@bp`)],
+    ['a uuid, which is not checked when an address is built', tenant('tenant=u').replace(/<tenant>/g, '<uuid:tenant>')],
+    ['a tuple', tenant('tenant=tenant', inside(`tenant, x = request.args.get('t'), 1`))],
+    ['a list assigned to several names', tenant('tenant=tenant', inside(`tenant, x = request.args.getlist('t')`))],
+    ['a walrus', tenant('tenant=tenant', inside(`if (tenant := request.args.get('t')) is None:`, `    pass`))],
+    ['a loop', tenant('tenant=tenant', inside(`for tenant in request.args.getlist('t'):`, `    break`))],
+    ['a with', tenant('tenant=tenant', inside(`with open_tenant(request.args['t']) as tenant:`, `    pass`))],
+    ['an addition', tenant('tenant=tenant', inside(`tenant += request.args.get('t')`))],
+    ['an annotation', tenant('tenant=tenant', inside(`tenant: str = request.args.get('t')`))],
+    ['a second statement on a row', tenant('tenant=tenant', inside(`x = 1; tenant = request.args.get('t')`))],
+    ['a statement after a condition', tenant('tenant=tenant', inside(`if u: tenant = u`))],
+    ['a name for a name', tenant('tenant=c', inside(`args = request.args`, `b = args.get('t')`, `c = b.strip()`))],
+    ['a dictionary', tenant('**kw', inside(`kw = {}`, `kw['tenant'] = request.args['t']`))],
+    ['a function in the view', `${tenant('tenant=tenant').split('    return redirect')[0]}    def to(tenant):\n        return redirect(url_for('home', tenant=tenant, tab=u))\n    return to(request.args['t'])\n`],
+  ])('reports %s', async (_name, code) => {
+    expect(await redirects(code)).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['a field of a record', tenant('tenant=t.slug', inside(`t = Tenant.query.filter_by(slug=tenant).first_or_404()`))],
+    ['a field of a record found by the request', tenant('tenant=t.slug', inside(`t = Tenant.query.get(request.args['id'])`))],
+    ['the current tenant', tenant('tenant=current_tenant.slug')],
+    ['the session', tenant(`tenant=session.get('tenant')`)],
+    ['a constant', tenant('tenant=DEFAULT_TENANT')],
+    ['the tenant in lower case', tenant('tenant=tenant.lower()')],
+    ['a copy of the tenant', tenant('tenant=t', inside('t = tenant'))],
+    ['a tuple with a request value for another name', tenant('tenant=t', inside(`t, x = tenant, request.args.get('x')`))],
+    ['a choice made by the request', tenant(`tenant=tenant if request.args.get('own') else 'www'`)],
+    ['the function in the view with the tenant', `${tenant('tenant=tenant').split('    return redirect')[0]}    def to(tenant):\n        return redirect(url_for('home', tenant=tenant, tab=u))\n    return to(tenant)\n`],
+    ['a view on one row', `${FLASK}@app.route('/', subdomain='<tenant>')\ndef x(tenant): return redirect(url_for('x', tenant=tenant, tab=request.args.get('tab')))\n`],
+    ['a class as a view', `${FLASK}class Go(MethodView):\n    def get(self, tenant):\n        u = request.args.get('u')\n        return redirect(url_for('go', tenant=tenant, tab=u))\n\napp.add_url_rule('/', view_func=Go.as_view('go'), endpoint='go', subdomain='<tenant>')\n`],
+  ])('leaves out %s', async (_name, code) => {
+    expect(await redirects(code)).toBe(0);
+  });
+});
+
 describe('redirect to the own site', () => {
   it.each([
     ['url_for', flask(`redirect(url_for('items.edit', id=u))`)],
