@@ -20,6 +20,9 @@ import type { SinkType, TaintFlowInfo, TaintSanitizer, TaintSink, TaintSource } 
 import { canSourceReachSink, sourceSemanticsAllowed } from './findings.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 
+/** Sources that the operator sets, not the caller: no reason to keep a guarded sink. */
+const OPERATOR_INPUT: ReadonlySet<string> = new Set(['env_input', 'env_var', 'config_param', 'constructor_field']);
+
 /** A value from outside: a request read, a parameter, or another checked name. */
 interface Root {
   id: number;
@@ -34,6 +37,10 @@ interface Root {
   parent?: Root;
   /** A canonical path: a check of how it starts keeps it in its directory. */
   canonical?: boolean;
+  /** Java: a text without a separator that can be `..`: the last part of a path. */
+  segment?: boolean;
+  /** Python: read from a part of the request that holds texts only, not a parsed body. */
+  text?: boolean;
   /** The request read as written, and its function: the same read gives the same value. */
   read?: string;
 }
@@ -89,7 +96,7 @@ const PLAIN_RESULT: ReadonlySet<string> = new Set([
 /** Digests: `md5Hex`, `sha256`, `hashString`, `digest`. */
 const DIGEST = /^(?:md5|sha_?\d|hmac|crc32|hash|digest)/i;
 /** Java: `ReportKind.valueOf(m)` takes the names of the enum only; these take any text. */
-const TEXT_VALUE_OF = /^(?:\w*String|MediaType|MimeType|HttpMethod)$/;
+const TEXT_VALUE_OF = /^(?:\w*String|\w*(?:Text|Path|Ur[il]|Name|Slug)|MediaType|MimeType|HttpMethod)$/;
 /** Java: `LocalDate.parse(m)` and a formatter give a date, not the text. */
 const DATE_TYPE = /^(?:LocalDate|LocalTime|LocalDateTime|ZonedDateTime|OffsetDateTime|Instant|Year|YearMonth|Duration|Period|Date|SimpleDateFormat|DateFormat|DateTimeFormatter)$/;
 /** Java: what an upload or a request holds. It is written to a file; it does not name one. */
@@ -100,8 +107,12 @@ const CONTENT_TYPE = /(?:InputStream|Reader)$/;
 const UPLOAD_TYPE = /^(?:\w*MultipartFile|Part|FilePart|FileItem|DiskFileItem|FileItemStream|FileUpload|UploadedFile)$/;
 /** Java: `new OutputStreamWriter(out, charset)` opens what the first argument names. */
 const WRAPPER_TYPE = /(?:OutputStream|Writer)$/;
-/** Java: what follows the last dot. The last part of a path (`FilenameUtils.getName(m)`) is not among them: it can be `..`. */
-const FILE_EXTENSION: ReadonlySet<string> = new Set([
+/** Java: the last part of a path has no separator, but it can be `..`. */
+const LAST_PART: ReadonlySet<string> = new Set([
+  'FilenameUtils.getName', 'FilenameUtils.getBaseName', 'StringUtils.getFilename', 'Files.getNameWithoutExtension',
+]);
+/** Java: what follows the last dot has neither a separator nor a dot. */
+const EXTENSION: ReadonlySet<string> = new Set([
   'FilenameUtils.getExtension', 'StringUtils.getFilenameExtension', 'Files.getFileExtension',
 ]);
 /** Calls that find a stored record by a key: `repo.findById(m)`, `Item.objects.get(id=m)`. */
@@ -109,6 +120,8 @@ const LOOKUP = /^(?:get|getOrDefault|getProperty|get_or_none|first_or_404|get_or
 const SESSION = /(?:^|\.)session$/;
 /** `m.replaceAll("[^a-z0-9]", "")`, `re.sub(r'\W+', '_', m)`: only listed characters are left. */
 const ONLY_LISTED = /^(?:\[\^(?:\\[wd.-]|[\w.-])+\]|\\W)[+*]?$/;
+/** `%s` of a format; one with a position (`%2$s`) is not followed. */
+const PLACEHOLDER = /%[-+,]?\d*(?:\.\d+)?[a-zA-Z]/;
 /** An answer from another host can be the caller's text when the caller chose the host. */
 const REMOTE = /(?:^|\.)(?:requests|httpx|http\w*|\w*client|rest\w*|urllib\w*)$/i;
 
@@ -142,6 +155,8 @@ const LITERALS: ReadonlySet<string> = new Set([
 ]);
 /** Python: `request.args['q']`; the engine names the whole statement as the source. */
 const REQUEST_READ = /^(?:self\.)?request\.(?:args|form|values|json|data|cookies|headers|files|GET|POST|query_params|path_params)\b/;
+/** A single text; the parsed body (`request.json['m']`) can hold a list or a dict. */
+const TEXT_READ = /^(?:flask\.)?(?:self\.)?request\.(?:args|form|values|cookies|headers|GET|POST|query_params)(?:\.get\(|\[)/;
 /** A read that gives the same text each time. */
 const SAME_READ = /(?:\.(?:getParameter|getHeader|get)\(\s*["'][^"']*["']\s*\)|\.(?:getOriginalFilename|getSubmittedFileName)\(\)|\[["'][^"']*["']\](?:\.filename)?)$/;
 const NUMERIC_TYPE = /^(?:int|long|short|byte|float|double|boolean|Integer|Long|Short|Byte|Float|Double|Boolean|UUID|bool|LocalDate|LocalTime|LocalDateTime|ZonedDateTime|OffsetDateTime|Instant|YearMonth)$/;
@@ -156,9 +171,48 @@ function isLiteral(node: SyntaxNode | null): boolean {
   return LITERALS.has(node.type);
 }
 
+/** Python: `ALLOWED`, `('a', 'b')` */
+function isFixedList(node: SyntaxNode): boolean {
+  return /^[A-Z][A-Z0-9_]*$/.test(node.text) || (/^(?:tuple|list|set)$/.test(node.type) && children(node).every(isLiteral));
+}
+
 function literalText(node: SyntaxNode | null | undefined): string | undefined {
   if (!node || (node.type !== 'string' && node.type !== 'string_literal') || !isLiteral(node)) return undefined;
   return node.text.replace(/^[A-Za-z]*(?:"""|'''|["'])/, '').replace(/(?:"""|'''|["'])$/, '');
+}
+
+/** Java: the operands of `a + b + c`. */
+function operands(node: SyntaxNode): SyntaxNode[] {
+  const out: SyntaxNode[] = [];
+  let at = node;
+  while (at.type === 'binary_expression' && at.childForFieldName('operator')?.text === '+') {
+    const left = at.childForFieldName('left');
+    const right = at.childForFieldName('right');
+    if (!left || !right) break;
+    out.unshift(right);
+    at = left;
+  }
+  return [at, ...out];
+}
+
+/**
+ * Java: can a value between these fixed texts be a whole part of a path?
+ * `"/" + v` can, and is the directory above when `v` is `..`; `"_" + v`,
+ * `v + ".pdf"` cannot. Beside dots alone it can: in `v + "." + n` the value `.`
+ * makes the `..`. A text with an escape such as `\u002f` is `undefined`, as a
+ * value is.
+ */
+function isWholePart(texts: readonly (string | undefined)[], i: number): boolean {
+  const before = texts[i - 1]?.split(/[\\/]/).pop() ?? '';
+  const after = texts[i + 1]?.split(/[\\/]/)[0] ?? '';
+  return !/[^.]/.test(before + after);
+}
+
+/** Java: the fixed text of an operand; `undefined` for a value. */
+function fixedText(node: SyntaxNode): string | undefined {
+  if (node.type !== 'character_literal' && node.type !== 'string_literal') return undefined;
+  const text = node.text.replace(/^(?:"""|["'])|(?:"""|["'])$/g, '');
+  return /\\[u0-7]/.test(text) ? undefined : text;
 }
 
 function unwrap(node: SyntaxNode): SyntaxNode {
@@ -194,6 +248,13 @@ function callParts(node: SyntaxNode): { name: string; receiver: SyntaxNode | nul
 function endsWithBreak(node: SyntaxNode): boolean {
   const last = children(node).pop();
   return last?.type === 'break_statement' || (last?.type === 'block' && endsWithBreak(last));
+}
+
+/** Java: `FilenameUtils` for `org.apache.commons.io.FilenameUtils`. */
+function classOf(receiver: SyntaxNode | null): string {
+  const text = squeeze(receiver?.text ?? '');
+  const last = text.split('.').pop() ?? '';
+  return /^[A-Z]\w*$/.test(last) ? last : text;
 }
 
 /** A call without a receiver, or on the object itself. */
@@ -247,8 +308,12 @@ class ValueWalk {
   private readonly types = new Map<string, string>();
   /** `SAFE = re.compile(r'…')`, `Pattern SAFE = Pattern.compile("…")` */
   private readonly patterns = new Map<string, string | undefined>();
+  /** Java: the types that the file declares, and whether they are enums. */
+  private declared: Map<string, boolean> | undefined;
   /** The calls on a receiver that holds a value from outside. */
   private readonly onHeld = new Set<number>();
+  /** Python: the test is one of every character of a text (`all(… for c in m)`). */
+  private perCharacter = false;
   /** The function that the walk is in. */
   private inside = 0;
   /** The fields as the functions of the file leave them. */
@@ -677,7 +742,7 @@ class ValueWalk {
     if (isLiteral(node) || node.type.includes('comment')) return NONE;
     if (CALLS.has(node.type)) {
       const roots = this.call(node, st);
-      return this.isHarmless(node) ? roots : this.sourceAt(node, roots, st);
+      return this.isHarmless(node) || this.isLastPart(node) ? roots : this.sourceAt(node, roots, st);
     }
     switch (node.type) {
       case 'identifier':
@@ -719,18 +784,22 @@ class ValueWalk {
         this.all(children(node), st);
         return NONE;
       case 'binary_expression': {
+        if (!this.python && node.childForFieldName('operator')?.text === '+') {
+          const parts = operands(node);
+          return this.joined(parts.map(p => this.value(p, st)), parts.map(fixedText), st);
+        }
         const roots = this.all(children(node), st);
-        return node.childForFieldName('operator')?.text === '+' ? roots : NONE;
+        return this.python && node.childForFieldName('operator')?.text === '+' ? roots : NONE;
       }
       case 'subscript':
       case 'array_access': {
         const [object, ...index] = children(node);
         this.all(index, st);
-        // `type.split("/")[1]` has no separator.
+        // `type.split("/")[1]` has no separator either.
         if (object?.type === 'method_invocation' && this.sinkType === 'path_traversal'
           && callParts(object).name === 'split' && literalText(callParts(object).args[0]) === '/') {
           this.neutral++;
-          return this.harmless(this.value(object, st), st);
+          return this.lastPart(node, this.value(object, st), st);
         }
         return this.sourceAt(node, object ? this.derive(node, this.value(object, st), true, st) : NONE, st);
       }
@@ -822,16 +891,28 @@ class ValueWalk {
       this.neutral++;
       return this.harmless(union(from, ...given), st);
     }
+    if (this.isLastPart(node)) {
+      this.neutral++;
+      return this.lastPart(node, union(from, ...given), st);
+    }
     for (const r of this.checkedBy(node, st, 0)) st.checked.add(r);
 
     let carried = given;
     if (from.size === 0 && this.isLookup(name, receiver, given)) {
       // `flags.get(m, '-l')`, `repo.findById(m)`: what is stored there, or the default.
       this.neutral++;
-      carried = /^get(?:OrDefault)?$/.test(name) && !SESSION.test(receiver?.text ?? '')
+      carried = /^get(?:OrDefault|Property)?$/.test(name) && !SESSION.test(receiver?.text ?? '')
         ? given.filter((_, i) => i > 0 && (args[i]!.type !== 'keyword_argument' || args[i]!.childForFieldName('name')?.text === 'default'))
         : [];
     } else if (node.type === 'object_creation_expression' && WRAPPER_TYPE.test(name)) carried = given.slice(0, 1);
+    // `String.format("%s_%s.pdf", n, k)`, `"%s_%s.pdf".formatted(n, k)`
+    const format = name === 'format' ? args[0] : name === 'formatted' ? receiver : null;
+    const texts = !this.python && format ? fixedText(format)?.split(PLACEHOLDER) : undefined;
+    const filled = given.slice(name === 'format' ? 1 : 0);
+    if (texts?.length === filled.length + 1 && !texts.some(t => t.includes('%'))) {
+      const sides = texts.flatMap((t, i) => (i < filled.length ? [t, undefined] : [t]));
+      carried = [this.joined(sides.map((_, i) => filled[(i - 1) / 2] ?? NONE), sides, st)];
+    }
     const passed = union(...carried);
     if (receiver && STORING.has(name) && passed.size > 0) {
       let target = receiver;
@@ -854,25 +935,65 @@ class ValueWalk {
     return new Set([...roots].filter(r => isChecked(r, st.checked)));
   }
 
+  /** Java: like {@link harmless}, but an unchecked value can still be `..`. */
+  private lastPart(node: SyntaxNode, roots: Roots, st: State): Roots {
+    const unchecked = this.derive(node, new Set([...roots].filter(r => !isChecked(r, st.checked))), true, st);
+    for (const r of unchecked) r.segment = true;
+    return union(this.harmless(roots, st), unchecked);
+  }
+
+  /** Java: the values of a text made of parts; a `..` that gets text beside it is only a name. */
+  private joined(values: readonly Roots[], texts: readonly (string | undefined)[], st: State): Roots {
+    return union(...values.map((roots, i) => {
+      if (![...roots].some(r => r.segment) || isWholePart(texts, i)) return roots;
+      this.neutral++;
+      return new Set([...roots].filter(r => !r.segment || isChecked(r, st.checked)));
+    }));
+  }
+
+  /** Java: is it an enum? One that the file does not declare is taken for one, unless its name says text. */
+  private isEnum(type: string): boolean {
+    this.declared ??= new Map(this.root.descendantsOfType(['enum_declaration', 'class_declaration', 'record_declaration'])
+      .map((node): [string, boolean] => [node?.childForFieldName('name')?.text ?? '', node?.type === 'enum_declaration']));
+    return this.declared.get(type) ?? (/^[A-Z]/.test(type) && !TEXT_VALUE_OF.test(type));
+  }
+
+  /** Java: is the result a text without a separator, that can be `..`? */
+  private isLastPart(node: SyntaxNode): boolean {
+    if (this.python || this.sinkType !== 'path_traversal' || node.type === 'object_creation_expression') return false;
+    const { name, receiver } = callParts(node);
+    return LAST_PART.has(`${classOf(receiver)}.${name}`) || (name === 'getName' && this.typeOf(receiver) === 'File')
+      || (name === 'getFileName' && this.typeOf(receiver) === 'Path') || (name === 'replaceAll' && this.onlyListed(node) === 'dots');
+  }
+
+  /** `m.replaceAll("[^a-z0-9]", "_")`: only listed characters are left; `dots` when `..` can be. */
+  private onlyListed(node: SyntaxNode): 'dots' | 'no dots' | undefined {
+    const [pattern, by] = callParts(node).args.map(a => literalText(a)?.replace(/\\\\/g, '\\'));
+    if (pattern === undefined || by === undefined || !ONLY_LISTED.test(pattern) || !/^[\w.-]*$/.test(by)) return undefined;
+    // `[^.-9]` is a range, and `/` is in it.
+    if (this.sinkType === 'path_traversal' && /[.-]-\\?\w/.test(pattern)) return undefined;
+    return `${pattern}${by}`.includes('.') ? 'dots' : 'no dots';
+  }
+
   /** Does the result of the call hold no text from outside that matters to this sink? */
   private isHarmless(node: SyntaxNode): boolean {
     const { name, receiver, args } = callParts(node);
     if (PLAIN_RESULT.has(name) || DIGEST.test(name)) return true;
     if (name === (this.python ? 'sub' : 'replaceAll')) {
-      const [pattern, by] = args.map(a => literalText(a)?.replace(/\\\\/g, '\\'));
-      return pattern !== undefined && by !== undefined && ONLY_LISTED.test(pattern) && /^[\w.-]*$/.test(by);
+      const left = this.onlyListed(node);
+      return left === 'no dots' || (left === 'dots' && this.sinkType !== 'path_traversal');
     }
     if (this.python) {
       // `request.args.get('w', type=int)`, `map(int, parts)`
       return args.some(a => a.type === 'keyword_argument' && /^type\s*=\s*(?:int|float|bool)$/.test(a.text))
         || (name === 'map' && /^(?:int|float)$/.test(args[0]?.text ?? ''));
     }
-    if (name === 'valueOf' && receiver) return /^[A-Z]/.test(receiver.text) && !TEXT_VALUE_OF.test(receiver.text);
+    if (name === 'valueOf' && receiver) return this.isEnum(classOf(receiver));
     if (name === 'parse' && (DATE_TYPE.test(receiver?.text ?? '') || DATE_TYPE.test(this.typeOf(receiver)))) return true;
     if (this.sinkType !== 'path_traversal') return false;
     if (node.type === 'object_creation_expression') return CONTENT_TYPE.test(name);
     if (CONTENT_READ.has(name) || (/^(?:getBytes|content|get)$/.test(name) && UPLOAD_TYPE.test(this.typeOf(receiver)))) return true;
-    return FILE_EXTENSION.has(`${receiver?.text}.${name}`);
+    return EXTENSION.has(`${classOf(receiver)}.${name}`);
   }
 
   private isLookup(name: string, receiver: SyntaxNode | null, given: readonly Roots[]): boolean {
@@ -915,7 +1036,7 @@ class ValueWalk {
     // `new File(m).getName()` opens nothing.
     const outer = node.parent;
     const nameOnly = !this.python && outer?.type === 'method_invocation' && outer.childForFieldName('object')?.id === node.id
-      && /^(?:getName|getFileName)$/.test(callParts(outer).name);
+      && /^(?:getName|getFileName)$/.test(callParts(outer).name) && this.isLastPart(outer);
     const read = (position: number, roots: Roots, text: SyntaxNode | null, keyword?: string): void => {
       if (roots.size === 0) return;
       const names = new Map<Root, string | undefined>();
@@ -958,7 +1079,9 @@ class ValueWalk {
         if (source.variable !== undefined) continue;
         const text = squeeze(source.location.replace(/ in \w+$/, ''));
         if (callee !== undefined ? text !== `${callee}()` : text !== squeeze(node.text)) continue;
-        return new Set([this.fresh(node, source, st)]);
+        const own = new Set([this.fresh(node, source, st)]);
+        // `props.getProperty(k, m)`: a setting of the operator, or the default from the request.
+        return OPERATOR_INPUT.has(source.type) ? union(own, roots) : own;
       }
     }
     // A read in the middle of a longer expression: the engine names the
@@ -976,7 +1099,7 @@ class ValueWalk {
 
   private fresh(node: SyntaxNode, source: TaintSource, st: State): Root {
     const read = SAME_READ.test(node.text) ? `${this.inside}:${squeeze(node.text)}` : undefined;
-    const root = this.rootAt(node, 'source', { line: source.line, source, read });
+    const root = this.rootAt(node, 'source', { line: source.line, source, read, text: TEXT_READ.test(node.text) });
     // Read again, for example in the next round of a loop: a new value.
     if (st.checked.has(root)) st.checked = new Set([...st.checked].filter(r => r !== root));
     this.readAgain(root, st);
@@ -1035,7 +1158,8 @@ class ValueWalk {
     const roots = this.value(node, st);
     // `String n = file.getOriginalFilename()`: the engine names this line, not the parameter.
     const named = this.sourcesByLine.get(lineOf(node))?.find(s => s.type !== 'interprocedural_param' && s.variable === target);
-    if (named && target !== undefined) {
+    // `d = props.getProperty(k, m)` is a setting of the operator, but its default is still `m`.
+    if (named && target !== undefined && !OPERATOR_INPUT.has(named.type)) {
       for (const r of roots) if (r.at === unwrap(node).id && r.parent) Object.assign(r, { line: named.line, name: target, source: named });
     }
     if ([...roots].some(r => r.source) || this.neutral !== before || !READS.has(unwrap(node).type)) return roots;
@@ -1122,12 +1246,10 @@ class ValueWalk {
       const [test, other] = isLiteral(a) ? [b, a] : [a, b];
       if (this.python && other.type === 'none' && CALLS.has(test.type)) return this.tested(test, !same, st);
       if (this.position(test) && /^-\s*1$/.test(other.text)) return same ? this.absent(test, st) : NONE;
-      return same && isLiteral(other) ? this.tester(test, st) : NONE;
+      return same && isLiteral(other) && this.isPlainCharacter(other) ? this.tester(test, st) : NONE;
     }
     if (/^(?:in|notin)$/.test(operator)) {
-      const fixed = /^[A-Z][A-Z0-9_]*$/.test(b.text)
-        || (/^(?:tuple|list|set)$/.test(b.type) && children(b).every(isLiteral));
-      return fixed && (operator === 'in') === holds ? this.tester(a, st) : NONE;
+      return isFixedList(b) && this.arePlainCharacters(b) && (operator === 'in') === holds ? this.tester(a, st) : NONE;
     }
     if (!this.position(a)) return NONE;
     const limit = squeeze(b.text);
@@ -1151,6 +1273,7 @@ class ValueWalk {
     const told = this.checkedBy(node, st, holds ? 1 : 2);
     if (told.size > 0) return told;
     if (this.python) {
+      if (!receiver && holds && name === 'any' && args[0]?.type === 'generator_expression') return this.equalsOne(args[0], st);
       if (!receiver && name === (holds ? 'all' : 'any') && args[0]?.type === 'generator_expression') return this.testedEach(args[0], holds, st);
       if (holds && /^(?:fullmatch|match)$/.test(name) && receiver) {
         const own = this.patterns.get(receiver.text);
@@ -1158,7 +1281,7 @@ class ValueWalk {
         // `match` alone tests how the text starts.
         const pattern = name === 'fullmatch' || /(?:\$|\\Z)$/.test(given ?? '') ? given : undefined;
         const text = receiver.text === 're' ? args[1] : args[0];
-        return pattern !== undefined && text && this.isAllowList(pattern) ? this.tester(text, st) : NONE;
+        return pattern !== undefined && text && this.isAllowList(pattern) && this.isPlainClass(pattern) ? this.tester(text, st) : NONE;
       }
       return holds && receiver && /^(?:isalnum|isdigit|isalpha|isidentifier|isnumeric|isdecimal)$/.test(name)
         ? this.tester(receiver, st) : NONE;
@@ -1196,14 +1319,60 @@ class ValueWalk {
   }
 
   /** `all(re.fullmatch(p, v) for v in (n, m))`, `any(not … for v in (n, m))` */
-  private testedEach(each: SyntaxNode, holds: boolean, st: State): Roots {
-    const [test, clause, more] = children(each);
+  private testedEach(generator: SyntaxNode, holds: boolean, st: State): Roots {
+    const [test, clause, more] = children(generator);
     const left = clause?.childForFieldName('left');
     const right = clause?.childForFieldName('right');
-    if (!test || more || !left || !right || !/^(?:tuple|list)$/.test(right.type)) return NONE;
+    if (!test || more || !left || !right) return NONE;
+    const each = this.value(right, st);
+    // `all(c.isalnum() for c in m)`: every character of a text. Of a dict it would be the keys only.
+    const characters = right.type === 'identifier' && each.size > 0 && [...each].every(r => r.text);
+    if (!characters && !/^(?:tuple|list)$/.test(right.type)) return NONE;
     const inner = copyOf(st);
-    this.store(left, this.value(right, st), inner, false);
-    return this.facts(test, holds, inner);
+    this.store(left, each, inner, false);
+    const outer = this.perCharacter;
+    this.perCharacter = characters;
+    const checked = this.facts(test, holds, inner);
+    this.perCharacter = outer;
+    return checked;
+  }
+
+  /**
+   * Python: a text of such characters means nothing to a shell. A test of every
+   * character that lets another one through (`c == ';'`) is no check; nor is
+   * one with a dot for a path, where the text can be `..`.
+   */
+  private isPlainCharacter(node: SyntaxNode): boolean {
+    if (!this.perCharacter) return true;
+    const text = literalText(node);
+    return text !== undefined && /^[\w.-]*$/.test(text) && !(this.sinkType === 'path_traversal' && text.includes('.'));
+  }
+
+  /** Python: the same for `('a', 'b')` and for a list that the file assigns once, `ALLOWED`. */
+  private arePlainCharacters(list: SyntaxNode): boolean {
+    if (!this.perCharacter) return true;
+    if (list.type !== 'identifier') return children(list).every(c => this.isPlainCharacter(c));
+    const given = this.root.descendantsOfType('assignment').filter(a => a?.childForFieldName('left')?.text === list.text);
+    const value = given.length === 1 ? given[0]!.childForFieldName('right') : null;
+    return value !== null && value.type !== 'identifier' && isFixedList(value) && this.arePlainCharacters(value);
+  }
+
+  /** Python: the same for `re.fullmatch('[a-z]', c)`. */
+  private isPlainClass(pattern: string): boolean {
+    return !this.perCharacter || (/^(?:\\[wd]|\[(?:a-z|A-Z|0-9|\\[wd.-]|[\w.])+-?\])[+*]?(?:\$|\\Z)?$/.test(pattern)
+      && !(this.sinkType === 'path_traversal' && pattern.includes('.')));
+  }
+
+  /** `any(m == a for a in ALLOWED)`: `m` is one of the fixed texts. */
+  private equalsOne(some: SyntaxNode, st: State): Roots {
+    const [test, clause, more] = children(some);
+    const item = clause?.childForFieldName('left');
+    const right = clause?.childForFieldName('right');
+    if (!test || more || !item || !right || !isFixedList(right) || test.type !== 'comparison_operator' || test.namedChildCount !== 2) return NONE;
+    if (squeeze(test.childrenForFieldName('operators').map(o => o?.text ?? '').join('')) !== '==') return NONE;
+    const [a, b] = children(test);
+    const other = a!.text === item.text ? b! : b!.text === item.text ? a! : undefined;
+    return other && other.text !== item.text ? this.tester(other, st) : NONE;
   }
 
   /** The values of a tested expression; a name without one gets one here. */
@@ -1258,9 +1427,6 @@ function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
 export function readsUnchecked(guarded: GuardedSink): boolean {
   return guarded.unchecked.some(v => canReach(v, guarded.type));
 }
-
-/** Sources that the operator sets, not the caller: no reason to keep a guarded sink. */
-const OPERATOR_INPUT: ReadonlySet<string> = new Set(['env_input', 'env_var', 'config_param', 'constructor_field']);
 
 function canReach(value: GuardedValue, type: SinkType): value is GuardedValue & { source: TaintSource } {
   const { source } = value;

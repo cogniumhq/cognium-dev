@@ -19,6 +19,9 @@
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
+import { balancedEnd, expressionAt, skipLiteral } from './_source-text.js';
+import { pythonCodeOnly } from '../python-imported-name.js';
+import { pythonNameValues } from '../python-name-values.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
@@ -1794,6 +1797,8 @@ function jsTypeIsServedFileMime(code: string, expr: string, setterAt: number, si
  * may change the type: a header write we cannot read, a removal, a method not
  * known to leave the type alone, a call chained on or through a member of the
  * response, or the response (or another name for it) handed on or wrapped.
+ * With no type set, no page type set anywhere in the file, and none of those
+ * calls, an object or a list literal is sent as JSON.
  */
 function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[], sinkCall: CallInfo): boolean {
   const receiver = sinkCall.receiver;
@@ -1875,7 +1880,43 @@ function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[],
       lastSetAt = Math.max(lastSetAt, setterAt);
     }
   }
+  // Express and Fastify send an object or a list as JSON when no type is set:
+  // not in the chain of the call, and not by a hook that runs for every answer.
+  if (lastSetAt < 0 && lastChangeAt < 0 && /^[\w$]+(?:\s*\.\s*(?:status|code)\s*\([^()]*\))*$/.test(receiver) && !jsMaySetPageType(code) && sinkCall.method_name === 'send' && sinkCall.arguments.length === 1) {
+    return isObjectOrListLiteral(sinkCall.arguments[0]!.expression);
+  }
   return lastSetAt >= 0 && lastChangeAt < lastSetAt;
+}
+
+/**
+ * Does a call anywhere in the file set a page type (`res.type('html')`), or one
+ * that is not written out (`res.type(T)`, `setHeader('content-type', PAGE)`)?
+ */
+function jsMaySetPageType(code: string): boolean {
+  for (const m of code.matchAll(/\b(?:type|contentType|set|header|headers|setHeader|writeHead|append)\s*\(/g)) {
+    const from = m.index + m[0].length;
+    const args = code.slice(from, balancedEnd(code, from - 1) - 1);
+    if (/html|svg|xml/i.test(args)) return true;
+    const key = /content-type["'`]?\]?\s*[,:]/i.exec(args);
+    if (key && !isPlainText(expressionAt(args, key.index + key[0].length))) return true;
+    // A type or a set of headers held in a name: read only on what looks like a response.
+    if (key || !/\b(?:res|resp|response|reply|rep|ctx|context)\b[\w$.() ]*\.\s*$/.test(code.slice(Math.max(0, m.index - 60), m.index))) continue;
+    const first = expressionAt(args, 0);
+    const headers = m[0].startsWith('writeHead') ? expressionAt(args, first.length + 1) : first;
+    if (headers.trim() !== '' && !isPlainText(headers) && !(/^\s*\{/.test(headers) && !/\.\.\.|\[/.test(headers))) return true;
+  }
+  return false;
+}
+
+/** A text in quotes with nothing put into it. */
+function isPlainText(expr: string): boolean {
+  return /^\s*(?:"[^"]*"|'[^']*'|`[^`$]*`)\s*$/.test(expr);
+}
+
+/** Is all of `expr` one `{…}` or one `[…]`? */
+function isObjectOrListLiteral(expr: string): boolean {
+  const text = expr.trim();
+  return /^[{[]/.test(text) && balancedEnd(text, 0) === text.length;
 }
 
 // skillsregistry#49 — the classless `fetch` SSRF sink (config-loader) exists for
@@ -2414,6 +2455,101 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint
   // #1856: a guard covers only the lines that read what it tested (or a value
   // made only of it) and no other request value or tainted name.
   return jsGuardCoveredLines(lines, guards, taint);
+}
+
+/** Is all of `expr` one `io.BytesIO(…)`? */
+function isBytesIO(expr: string): boolean {
+  const m = /^(?:io\.)?BytesIO\s*\(/.exec(expr);
+  return m !== null && balancedEnd(expr, m[0].length - 1) === expr.length;
+}
+
+/** `"/"`, `"."`, `os.sep`, `os.getcwd()`, `app.root_path`, and what `os.path.dirname(__file__)` rests on. */
+const PY_WHOLE_DIRECTORY_RE = /^(?:[rRuU]?(["'])(?:[A-Za-z]:)?[\\/.]*\1|os\.(?:sep|curdir|pardir)|(?:os\.getcwd|(?:pathlib\.)?Path\.cwd)\(\)|(?:\w+\.)+root_path|__file__)$/;
+const PY_SAME_DIRECTORY_RE = /^(?:(.*)\.(?:parent|resolve\(\)|absolute\(\))|(?:str|(?:pathlib\.)?Path|os\.path\.(?:abspath|realpath|normpath|dirname))\((.*)\))$/s;
+
+/** Is this the root of the disk or of the program, which holds more than files to hand out? */
+function isWholeDirectory(expr: string): boolean {
+  let e = expr.trim();
+  for (let m; (m = PY_SAME_DIRECTORY_RE.exec(e));) e = (m[1] ?? m[2]).trim();
+  return PY_WHOLE_DIRECTORY_RE.test(e);
+}
+
+/**
+ * The sink of `send_from_directory(…)` at its `directory=`, where that is given
+ * by name. Below the root of the disk or of the program the file counts too, as
+ * it does for a function of the program that is only called so.
+ */
+function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code: string): TaintSink {
+  if (sink.type !== 'path_traversal' || sink.method !== 'send_from_directory') return sink;
+  const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+    && (sink.callColumn === undefined || c.location.column === sink.callColumn));
+  const directory = call?.arguments.find(a => /^directory\s*=(?!=)/.test(a.expression));
+  const first = directory ?? call?.arguments[0];
+  const given = first?.expression.replace(/^directory\s*=\s*/, '').trim() ?? '';
+  const named = /^\w+$/.test(given) && [...code.matchAll(new RegExp(`^[ \\t]*${given}[ \\t]*=(?!=)([^\\n#]*)`, 'gm'))].some(m => isWholeDirectory(m[1]));
+  if (call && (isWholeDirectory(given) || named || /^[ \t]*(?:async[ \t]+)?def[ \t]+send_from_directory\b/m.test(code))) {
+    return { ...sink, argPositions: call.arguments.map(a => a.position) };
+  }
+  return directory ? { ...sink, argPositions: [directory.position] } : sink;
+}
+
+const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|orig_filename|iterdir|zipfile\s*\.\s*Path)\b/;
+
+/** The functions of a Python file (comments and strings blanked): the text up to the `)` of the parameters, and the first and last line. */
+function pythonFunctionRanges(blank: string): Array<{ head: string; from: number; to: number }> {
+  const rows: Array<{ start: number; indent: number }> = [];
+  let depth = 0;
+  let start = 0;
+  let continued = false;
+  for (const text of blank.split('\n')) {
+    // A row that is empty, or goes on inside a bracket or after a backslash, ends no function.
+    const goesOn = depth > 0 || continued;
+    rows.push({ start, indent: goesOn || text.trim() === '' ? Infinity : text.length - text.trimStart().length });
+    continued = /\\\r?$/.test(text);
+    for (const c of text) {
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if ((c === ')' || c === ']' || c === '}') && depth > 0) depth--;
+    }
+    start += text.length + 1;
+  }
+  const out: Array<{ head: string; from: number; to: number }> = [];
+  let row = 0;
+  for (const m of blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)) {
+    while (row + 1 < rows.length && rows[row + 1]!.start <= m.index) row++;
+    // A bracket that stays open was not read right (`f"{len("(")}"` of Python 3.12): then nothing ends the function.
+    let to = depth > 0 ? rows.length : row + 1;
+    while (to < rows.length && rows[to]!.indent > rows[row]!.indent) to++;
+    out.push({ head: blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)), from: row + 1, to });
+  }
+  return out;
+}
+
+/**
+ * A test for "this expression is `io.BytesIO(…)`, or a name that is only ever
+ * set to one", for one file. Undefined when the file reads the names in an
+ * archive, because it may write files under them (`../../x`): the row that
+ * opens the archive is where that is reported, wherever it was read from.
+ * `extractall` cleans the names itself.
+ */
+function pythonMemoryFiles(source: string): ((expr: string, atLine: number) => boolean) | undefined {
+  const code = pythonCodeOnly(source, 'keep');
+  const blank = pythonCodeOnly(source);
+  if (PY_ARCHIVE_NAMES_RE.test(blank)) return undefined;
+  const valuesOf = pythonNameValues(blank);
+  // The parameters of a function count in its body, also in a function inside it; those of a lambda in the whole file.
+  const defs = pythonFunctionRanges(blank);
+  const lambdas = [...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]);
+  const isParameterAt = (name: string, atLine: number): boolean => {
+    const named = new RegExp(`\\b${name}\\b`);
+    return lambdas.some(head => named.test(head))
+      || defs.some(def => def.from <= atLine && atLine <= def.to && named.test(def.head));
+  };
+  return (expr, atLine) => {
+    if (isBytesIO(expr.trim())) return true;
+    if (!/^[A-Za-z_]\w*$/.test(expr)) return false;
+    const values = valuesOf(expr);
+    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameterAt(expr, atLine);
+  };
 }
 
 /**
@@ -3210,30 +3346,49 @@ export interface SinkFilterResult {
 }
 
 /**
- * cognium-dev #284 — does a redirect argument begin with a same-origin literal
- * whose concatenation point is inside the query string?
+ * cognium-dev #284 — does a redirect argument begin with a literal that keeps
+ * the browser on this site, whatever follows it?
  *
- * Matches  `redirect('/landing?from=' + x)`  and  `redirect(`/a?b=${x}`)`.
+ * Matches  `redirect('/landing?from=' + x)`, `` push(`/g/${x}/r`) `` and
+ * `` push({ path: `/g/${x}` }) ``: the browser reads one slash and a letter as
+ * a path, and `..` in what follows stays inside the site.
  * Rejects  `'//' + x` (protocol-relative), `'/' + x` (x may start with `/`),
  * and any absolute prefix (`'https://…' + x`).
  */
-function hasSameOriginLiteralPrefix(lineText: string): boolean {
-  // First quoted literal that opens the redirect argument list.
-  const m = lineText.match(/\(\s*(['"`])([^'"`]*)\1\s*(?:\+|,|\))/);
-  const prefix = m?.[2];
-  if (prefix === undefined) {
-    // Template literal with an interpolation: `` `/a?b=${x}` ``.
-    const t = lineText.match(/\(\s*`([^`$]*)\$\{/);
-    if (!t) return false;
-    return isSameOriginQueryPrefix(t[1]);
-  }
-  return isSameOriginQueryPrefix(prefix);
+function hasSameOriginLiteralPrefix(text: string, method: string | undefined): boolean {
+  if (!method) return false;
+  // Every redirect on the first row, and only what opens its own argument list.
+  const row = text.split('\n', 1)[0].length;
+  const calls = [...text.matchAll(new RegExp(`(?<![\\w$])${method.replace(/[^\w]/g, '\\$&')}\\s*\\(\\s*(?:\\{\\s*path\\s*:\\s*)?`, 'g'))]
+    .filter(call => call.index <= row);
+  return calls.length > 0 && calls.every(call => {
+    const from = call.index + call[0].length;
+    const target = expressionAt(text, from);
+    // A quoted literal, or a template with an interpolation: `` `/a?b=${x}` ``.
+    const prefix = /^(?:(['"`])([^'"`$]*)\1|`([^`$]*)\$\{)/.exec(target);
+    if (!prefix || !isSameOriginPrefix(prefix[2] ?? prefix[3])) return false;
+    // `'/g/' + x` begins with the literal; `` `/g/${x}`.slice(2) `` and `'/g/' + x ? y : ''` do not.
+    if (!/^\s*[,)}]/.test(text.slice(from + target.length))) return false;
+    const rest = target.slice(skipLiteral(target, 0)).trim();
+    return rest === '' || (rest.startsWith('+') && !/\?(?!\.)|\|\||&&|(?<![\w.])(?:if|or|and)(?!\w)/.test(outsideOfBrackets(rest)));
+  });
 }
 
-function isSameOriginQueryPrefix(prefix: string): boolean {
-  if (!prefix.startsWith('/')) return false;   // absolute or relative-no-slash
-  if (prefix.startsWith('//')) return false;   // protocol-relative
-  return prefix.includes('?');                 // taint lands in the query
+/** `code` with its literals and the insides of its brackets left out. */
+function outsideOfBrackets(code: string): string {
+  let out = '';
+  for (let i = 0; i < code.length;) {
+    const ch = code[i];
+    const end = ch === '"' || ch === "'" || ch === '`' ? skipLiteral(code, i) : ch === '(' || ch === '[' || ch === '{' ? balancedEnd(code, i) : 0;
+    out += end ? ' ' : ch;
+    i = end || i + 1;
+  }
+  return out;
+}
+
+function isSameOriginPrefix(prefix: string): boolean {
+  if (!prefix.startsWith('/') || prefix.startsWith('//')) return false;
+  return /^\/[\w~-]/.test(prefix) || prefix.includes('?'); // or the taint lands in the query
 }
 
 /**
@@ -3587,7 +3742,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
   constructor(
     private readonly javaOpensResponseStream = false,
     private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
-    private readonly jsChecked?: (row: number, column: number | undefined, method: string, command: boolean) => boolean,
+    private readonly jsChecked?: (row: number, column: number | undefined, method: string, sinkType: string) => boolean,
     private readonly jsLookalike?: (type: string, method: string, row: number, column: number | undefined) => boolean,
     private readonly guardedValues?: GuardedValues,
     private readonly pythonReboundNames: readonly string[] = [],
@@ -3675,6 +3830,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
     // Stage 1 — dead code
     let filtered = sinks.filter(sink => !constProp.unreachableLines.has(sink.line));
+
+    // Python: `send_from_directory(path=name, directory="/srv")`; the directory
+    // counts wherever it stands.
+    if (language === 'python') filtered = filtered.map(sink => pythonDirectoryByName(sink, calls, ctx.code));
 
     // Stage 2 — clean array elements
     filtered = filterCleanArraySinks(filtered, calls, constProp.taintedArrayElements, constProp.symbols);
@@ -3983,7 +4142,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // `crlf` is intentionally NOT dropped: a raw newline in a query value
         // still splits the response header, which is the ticket's expected
         // verdict for this shape ("crlf only").
-        if (sink.type === 'open_redirect' && hasSameOriginLiteralPrefix(sinkLineText)) {
+        if (sink.type === 'open_redirect' && hasSameOriginLiteralPrefix(sourceLines.slice(sink.line - 1, sink.line + 5).join('\n'), sink.method)) {
           return false;
         }
         // 8d. Express/Koa `res.cookie(name, value, [opts])` is CRLF-safe by
@@ -4769,10 +4928,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // Stage 15f5 — JS/TS: every argument that matters is built from values a
     // check above in the same block has pinned (`if (!files.includes(name)) return`,
     // `if (!NAME_RE.test(name)) return`) and from values the program sets itself.
-    if (this.jsChecked && /\bif\b/.test(ctx.code) && /\.\s*(?:includes|has|test)\s*\(/.test(ctx.code)) {
+    if (this.jsChecked && /\bif\b/.test(ctx.code)) {
       const checked = this.jsChecked;
-      filtered = filtered.filter(sink => (sink.type !== 'path_traversal' && sink.type !== 'command_injection')
-        || !checked(sink.line - 1, sink.callColumn, sink.method ?? '', sink.type === 'command_injection'));
+      filtered = filtered.filter(sink => !['path_traversal', 'command_injection', 'xss'].includes(sink.type)
+        || !checked(sink.line - 1, sink.callColumn, sink.method ?? '', sink.type));
     }
 
     // Stage 15f2 — JS/TS: spawn / spawnSync / execFile / execFileSync with a
@@ -5015,7 +5174,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         );
       }
       for (const [line, names] of allowlistGuarded.guarded) {
-        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.has(line) });
+        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.get(line) });
       }
     }
 
@@ -5391,6 +5550,17 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         }
         if (!sawHelperWithGuard) return true;
         return false;
+      });
+    }
+
+    // Stage 19c — Python: `zipfile.ZipFile(io.BytesIO(raw))` reads an archive
+    // out of memory; no path is opened.
+    if (language === 'python' && filtered.some(sink => sink.type === 'path_traversal' && sink.method === 'ZipFile')) {
+      const inMemory = pythonMemoryFiles(ctx.code);
+      filtered = filtered.filter(sink => {
+        if (!inMemory || sink.type !== 'path_traversal' || sink.method !== 'ZipFile') return true;
+        const opened = calls.filter(c => c.location.line === sink.line && c.method_name === 'ZipFile');
+        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? '', sink.line));
       });
     }
 
