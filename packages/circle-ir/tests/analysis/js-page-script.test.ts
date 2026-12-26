@@ -33,6 +33,19 @@ describe('a script of a page', () => {
     ['reads a document it parsed', `${post}const document = parse(text);\ndocument.querySelector("a");`],
     ['is given a document', `${post}function links(document) { return document.querySelector("a"); }`],
     ['does not touch the page', post],
+    ['asks whether there is a page', `function send(url) {\n  const t = typeof document !== 'undefined' ? document.cookie : '';\n  return fetch(url, { headers: { t } });\n}`],
+    ['asks whether there is a window', `${post}if (typeof window !== "undefined") document.addEventListener("click", send);`],
+    ['asks the global object for a page', `${post}if (globalThis.document) document.body.append("x");`],
+    ['reads a header', `document.body;\napp.x((req, res) => fetch(req.headers["x-url"]));`],
+    ['reads the query of a context', `document.body;\nr.x(async (ctx) => { await fetch(ctx.query.url); });`],
+    ['reads an event of a function service', `document.body;\nasync function handler(event) { return fetch(event.queryStringParameters.url); }`],
+    ['is a worker', `document.body;\naddEventListener("fetch", (e) => e.respondWith(handle(e.request)));\nfunction handle(r) { return fetch(new URL(r.url).searchParams.get("u")); }`],
+    ['offers a function', `${post}export async function load({ url }) { document.body; return send(url); }`],
+    ['offers a function the old way', `${post}exports.send = send;\ndocument.body;`],
+    ['says that it runs on the server', `"use server";\n${post}document.body;`],
+    ['uses a server runtime in a template', `document.body;\nfunction f(p) { return fetch(\`\${process.env.BASE}/\${p}\`); }\n${post}`],
+    ['is a test that drives a browser', `${post}browser.execute(() => document.body.innerHTML);`],
+    ['sets the document', `${post}window.document = parse(t);\ndocument.body;`],
   ])('is not one when it %s', async (_name, code) => {
     const ir = await analyze(code, 'src/a.js', 'javascript');
     expect(ir.taint.sinks.some((s) => s.type === 'ssrf')).toBe(true);
@@ -48,6 +61,7 @@ describe('a script of a page', () => {
     expect(await xss('$(location.hash);')).toBe(true);
     expect(await xss('$("<b>" + location.hash + "</b>");')).toBe(true);
     expect(await xss('$(function () { return location.hash; }());')).toBe(true);
+    expect(await xss('$(function () { return location.hash; }() || {});')).toBe(true);
     expect(await xss('$(function () {\n  $(location.hash).show();\n});')).toBe(true);
     expect(await xss('$(function () {\n  $("#a").html(location.hash);\n});')).toBe(true);
   });
@@ -55,6 +69,15 @@ describe('a script of a page', () => {
   it('follows a link of its own page', async () => {
     expect(await xss('const a = document.querySelector("a");\nlocation.href = a.getAttribute("href");')).toBe(false);
     expect(await xss('const a = document.querySelector("a");\nif (a) { window.location.href = a.getAttribute(\'href\'); }')).toBe(false);
+  });
+
+  it.each([
+    ['a second assignment on the line', `const a = document.querySelector("a");\nconst h = location.hash;\nif (a) location.href = a.getAttribute('href'); else location.href = h;`],
+    ['an address the script wrote', `const a = document.querySelector("a");\na.setAttribute('href', location.hash.slice(1));\nlocation.href = a.getAttribute('href');`],
+    ['a property the script wrote', `const a = document.querySelector("a");\na.href = location.hash.slice(1);\nlocation.href = a.getAttribute('href');`],
+    ['a link out of a text', `const a = new DOMParser().parseFromString(location.hash, "text/html").querySelector("a");\nlocation.href = a.getAttribute('href');`],
+  ])('keeps %s', async (_name, code) => {
+    expect(await xss(code)).toBe(true);
   });
 
   it('keeps every other attribute and every changed value', async () => {

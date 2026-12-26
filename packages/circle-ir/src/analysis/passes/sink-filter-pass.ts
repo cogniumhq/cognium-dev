@@ -4799,7 +4799,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       }
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
-        if (sink.method === 'href') return !followsOwnLink(lines[sink.line - 1] ?? '');
+        if (sink.method === 'href') return !followsOwnLink(lines[sink.line - 1] ?? '', ctx.code);
         if (sink.method !== '$' && sink.method !== 'jQuery') return true;
         return sink.callColumn === undefined || !isReadyHandler(ctx.code, starts[sink.line - 1]! + sink.callColumn);
       });
