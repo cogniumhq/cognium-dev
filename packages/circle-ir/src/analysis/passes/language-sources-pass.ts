@@ -10808,7 +10808,7 @@ function findJsCommandAllowlistGuardSanitizers(
     text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
   ));
   const sinkTypes: SinkType[] = ['command_injection', 'external_taint_escape'];
-  for (const [line, names] of guarded) guardedOut.push({ line, names, sinkTypes, readsBelow: readsBelow.has(line) });
+  for (const [line, names] of guarded) guardedOut.push({ line, names, sinkTypes, readsBelow: readsBelow.get(line) });
   for (const line of [...covered].sort((a, b) => a - b)) {
     sanitizers.push({
       type: 'js_command_allowlist_guard',

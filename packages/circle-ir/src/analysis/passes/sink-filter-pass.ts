@@ -5015,7 +5015,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         );
       }
       for (const [line, names] of allowlistGuarded.guarded) {
-        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.has(line) });
+        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.get(line) });
       }
     }
 

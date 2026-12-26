@@ -25,6 +25,9 @@ export interface JsRejectGuard {
   admitsPercent?: boolean;
 }
 
+/** How a statement reads a value no guard cleans: as it is, or only through an HTML encoder. */
+export type ReadsBelow = 'raw' | 'html-encoded';
+
 /** The names guards clean on a line, for the sink types they clean them for. */
 export interface JsGuardedNames {
   /** 1-based line. */
@@ -32,7 +35,7 @@ export interface JsGuardedNames {
   names: ReadonlySet<string>;
   sinkTypes: readonly SinkType[];
   /** The sink's statement reads, on a line below it, a value no guard cleans (`JsGuardLines.readsBelow`). */
-  readsBelow?: boolean;
+  readsBelow?: ReadsBelow;
 }
 
 /** What a line reads that a guard does not clean. */
@@ -162,12 +165,13 @@ function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGua
   return r.source || r.names.some(n => !guarded.has(n));
 }
 
-/** HTML encoders on a lone identifier: not an unchecked read on a line below the sink. */
-const HTML_ENCODER_SOLE_ARG =
-  /\b(?:escapeHtml|escapeHTML|validator\.escape|he\.encode|sanitizeHtml)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/g;
+/** A name given to an HTML encoder. */
+const HTML_ENCODED =
+  /(?<![\w$.])(?:escapeHtml|escapeHTML|validator\.escape|he\.encode|sanitizeHtml)\s*\(\s*[A-Za-z_$][\w$]*\s*\)/g;
 
-function jsMaskHtmlEncoderArgs(code: string): string {
-  return code.replace(HTML_ENCODER_SOLE_ARG, "''");
+/** `code` without the values an HTML encoder is given. Holds for HTML output only: such a value is still raw in a query or a command. */
+function withoutHtmlEncoded(code: string): string {
+  return code.replace(HTML_ENCODED, "''");
 }
 
 /** Words before `(` that open a condition or a group, not a call. */
@@ -569,7 +573,7 @@ export interface JsGuardLines {
    * no guard cleans: the flows found for such a sink may name only the
    * checked value (`db.query(\n "… " + m +\n n)`).
    */
-  readsBelow: Set<number>;
+  readsBelow: Map<number, ReadsBelow>;
 }
 
 /**
@@ -587,7 +591,7 @@ export function jsGuardCoveredLines(
 ): JsGuardLines {
   const covered = new Set<number>();
   const guardedOut = new Map<number, Set<string>>();
-  const readsBelow = new Set<number>();
+  const readsBelow = new Map<number, ReadsBelow>();
   if (guards.length === 0) return { covered, guarded: guardedOut, readsBelow };
   const code = jsCodeLines(lines);
   // The statements of each line, read once for all guards.
@@ -683,8 +687,9 @@ export function jsGuardCoveredLines(
     if (clean.size > 0) guardedOut.set(l + 1, clean);
     if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, clean, taint)) covered.add(l + 1);
     const below = text.indexOf('\n');
-    if (below >= 0 && readsUnguarded(jsMaskHtmlEncoderArgs(text.slice(below)), clean, taint)) {
-      readsBelow.add(l + 1);
+    if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) {
+      const html = withoutHtmlEncoded(text.slice(below));
+      readsBelow.set(l + 1, readsUnguarded(html, clean, taint) ? 'raw' : 'html-encoded');
     }
   }
   return { covered, guarded: guardedOut, readsBelow };
@@ -729,7 +734,8 @@ export function jsDropGuardedFlows(
   return flows.filter((f, i) => {
     const g = match[i];
     if (!g) return true;
-    if (!g.readsBelow) return false;
+    // `${escapeHtml(m)}` below is no raw value in HTML; in a query or a command it is.
+    if (!g.readsBelow || (g.readsBelow === 'html-encoded' && f.sink_type === 'xss')) return false;
     return !flows.some((o, j) => j !== i && !match[j] && o.sink_line === f.sink_line && o.sink_type === f.sink_type
       && !(o.source_line === o.sink_line && o.source_type === 'db_input'));
   });
