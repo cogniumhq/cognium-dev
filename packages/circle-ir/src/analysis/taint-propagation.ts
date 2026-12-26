@@ -535,6 +535,16 @@ function updateLacksSource(
   return true;
 }
 
+/** #1768: whether the value of the in-place update `def` reads no name outside `names`. */
+function updateReadsOnly(
+  def: DFGDef,
+  lineText: (line: number) => string | undefined,
+  names: ReadonlySet<string>,
+): boolean {
+  const span = inPlaceUpdateSpan(def, lineText);
+  return !!span && [...readNames(blankStringLiterals(span.text))].every(n => names.has(n));
+}
+
 /** Whether `text` has `name` as a whole identifier, not after a `.`. */
 function readsName(text: string, name: string): boolean {
   return new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(text);
@@ -623,6 +633,22 @@ function paramsConsumedBySourceCall(
 }
 
 /**
+ * #1768: the parameters a property read source reads as keys: in
+ * `FIELDS.forEach((f) => { … req.body[f] … })` the read of `req.body[f]`
+ * reads `f`, so `f` was bound before it and is not its value.
+ */
+function paramsReadBySource(source: TaintSource, defsOnLine: readonly DFGDef[]): Set<string> | null {
+  const root = sourceRootName(source);
+  if (!root || source.method || calledMethodInLocation(source.location ?? '')) return null;
+  const location = source.location ?? '';
+  const read = readNames(blankStringLiterals(location.slice(0, location.lastIndexOf(' in '))));
+  read.delete(root);
+  const out = new Set<string>();
+  for (const d of defsOnLine) if (d.kind === 'param' && read.has(d.variable)) out.add(d.variable);
+  return out.size > 0 ? out : null;
+}
+
+/**
  * #1768: the parameters of a callback that a call-argument source on its line
  * stands for, when the call is a synchronous array method over a constant
  * list: in `ALLOWED.forEach((f) => { if (req.body[f]) … })` the callback
@@ -656,7 +682,8 @@ function jsConstantListCallbackParams(
     }
     return true;
   };
-  const constantReceiver = (receiver: string): boolean => {
+  const constantReceiver = (text: string): boolean => {
+    const receiver = jsPassThroughRoot(text);
     if (receiver.startsWith('[')) return literalList(receiver);
     if (!/^[A-Za-z_$][\w$]*$/.test(receiver)) return false;
     let found = false;
@@ -684,6 +711,40 @@ function jsConstantListCallbackParams(
     }
   }
   return out.size > 0 ? out : null;
+}
+
+/** #1768: array methods whose result holds entries of their receiver and nothing else. */
+const JS_PASS_THROUGH_STEPS: ReadonlySet<string> = new Set(['filter', 'sort', 'slice', 'reverse', 'toSorted', 'toReversed']);
+
+const isIdentChar = (c: string | undefined): boolean =>
+  c !== undefined && (c === '_' || c === '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+
+/**
+ * #1768: the receiver an array chain starts from, past steps that only keep
+ * or reorder its entries: `FIELDS` for `FIELDS.filter((f) => f in req.body)`.
+ * What the step's callback reads does not become an entry.
+ */
+function jsPassThroughRoot(receiver: string): string {
+  let text = receiver.trim();
+  for (;;) {
+    const masked = maskJsLiterals(text);
+    if (masked === undefined || !masked.endsWith(')')) return text;
+    let depth = 0;
+    let open = -1;
+    for (let i = masked.length - 1; i >= 0 && open < 0; i--) {
+      const c = masked[i];
+      if (c === ')' || c === ']' || c === '}') depth++;
+      else if ((c === '(' || c === '[' || c === '{') && --depth === 0) open = i;
+    }
+    let end = open;
+    while (end > 0 && isSpace(masked[end - 1]!)) end--;
+    let start = end;
+    while (start > 0 && isIdentChar(masked[start - 1])) start--;
+    let dot = start;
+    while (dot > 0 && isSpace(masked[dot - 1]!)) dot--;
+    if (open <= 0 || masked[dot - 1] !== '.' || !JS_PASS_THROUGH_STEPS.has(masked.slice(start, end))) return text;
+    text = text.slice(0, dot - 1).trim();
+  }
 }
 
 /**
@@ -859,6 +920,7 @@ function findInitialTaint(
     const constantListParams = jsLike
       ? jsConstantListCallbackParams(source, defsOnLine, callsByLine.get(source.line), defsByLine, lineText)
       : null;
+    const keyParams = jsLike ? paramsReadBySource(source, defsOnLine) : null;
 
     // #1754: in-place updates on the source line are decided once the other
     // seeds on the line are known.
@@ -867,7 +929,7 @@ function findInitialTaint(
     for (const def of defsOnLine) {
       if (seedable && !seedable.has(def.id)) continue;
       if (consumedParams?.has(def.variable)) continue;
-      if (def.kind === 'param' && constantListParams?.has(def.variable)) continue;
+      if (def.kind === 'param' && (constantListParams?.has(def.variable) || keyParams?.has(def.variable))) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
       // cognium-dev #308 (from cognium-ai#326 / #289): an
       // `interprocedural_param` source names exactly one parameter
@@ -912,7 +974,12 @@ function findInitialTaint(
       });
     }
     const seededOnLine = new Set(tainted.slice(seededBefore).map(t => t.variable));
+    // #1768: a parameter left unseeded above is bound by its call, not by
+    // this source; an update that reads only such parameters does not carry it.
+    const boundParams = new Set([...(constantListParams ?? []), ...(keyParams ?? [])]);
+    for (const p of boundParams) seededOnLine.add(p);
     for (const def of updatesOnLine) {
+      if (lineText && boundParams.size > 0 && updateReadsOnly(def, lineText, boundParams)) continue;
       if (lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
       tainted.push({
         variable: def.variable,
@@ -948,10 +1015,13 @@ function findInitialTaint(
     // TypeScript only, the languages this was measured on: in Java the next
     // line can overwrite a servlet field (`name = "abc";`) that other
     // requests share, and SecuriBench StrongUpdates4 expects that flow kept.
+    // #1768: nor, after a callback over a constant list
+    // (`FIELDS.filter((f) => f in req.body);`), is a parameter of a callback
+    // opened there (`present.forEach((f) => {`): its call binds it.
     const closesOwnStatement = jsLike && defsOnLine.length > 0 && /;\s*(?:\/\/.*)?$/.test(source.code ?? '');
     const defsNextLine = isCompleteConditionHeader(source.code)
       ? []
-      : (defsByLine.get(source.line + 1) ?? []).filter(d => !(closesOwnStatement && d.kind === 'local'));
+      : (defsByLine.get(source.line + 1) ?? []).filter(d => !(closesOwnStatement && (d.kind === 'local' || (d.kind === 'param' && constantListParams))));
     // cognium-dev#490: a source with no binding of its own (a handler signature)
     // seeds the first body line by adjacency. When that line holds several
     // statements, a definition whose own statement reads nothing defined on the
@@ -972,6 +1042,7 @@ function findInitialTaint(
     for (const def of defsNextLine) {
       if (nextCatchNames?.has(def.variable)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
+      if (jsLike && lineText && boundParams.size > 0 && updateReadsOnly(def, lineText, boundParams)) continue;
       if (jsLike && lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
       if (openedParams && !openedParams.some(p =>
         new RegExp(`(?<![\\w$.])${p.replace(/\$/g, '\\$')}(?![\\w$])`).test(lineText?.(source.line + 1) ?? p))) continue;

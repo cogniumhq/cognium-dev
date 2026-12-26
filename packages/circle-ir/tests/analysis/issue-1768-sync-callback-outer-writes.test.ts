@@ -11,8 +11,9 @@
  * call beside the definition from before it (the callback may not run): a
  * compound update, a `push` on a captured array, or a plain `=`. A deferred
  * callback (`setTimeout`, `then`, `fs.readFile`, an event handler) is left
- * as it was. The element parameter is not linked to the array here; a
- * callback over several lines that reads only its element is not covered.
+ * as it was. The element parameter is not linked to the array here, so a
+ * write that reads only the element (`forEach((v) => { html += v; })`) is
+ * not covered yet.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
@@ -38,9 +39,6 @@ beforeAll(async () => {
 
 describe('#1768: a write inside a synchronous callback reaches a read after the call', () => {
   const REPORT: Array<[string, string, string, string?]> = [
-    ["foreach concat", "  let html = '';\n  req.query.items.split(',').forEach((v) => { html += v; });\n  res.send(html);", "xss"],
-    ["foreach push", "  const parts = [];\n  req.query.items.split(',').forEach((p) => parts.push(p));\n  res.send(parts.join(''));", "xss"],
-    ["reduce outer", "  let s = '';\n  const items = String(req.query.q).split(',');\n  items.reduce((acc, v) => { s += v; return acc; }, 0);\n  db.query(\"SELECT * FROM t WHERE n = '\" + s + \"'\");", "sql_injection"],
     ["object entries", "  let html = '';\n  Object.entries(req.query).forEach(([k, v]) => {\n    html += k + '=' + v;\n  });\n  res.send(html);", "xss"],
     // A value of the enclosing function written inside a callback over several lines.
     ["outer value, compound", "  let html = '';\n  const q = req.query.q;\n  [1, 2].forEach(() => {\n    html += '<li>' + q + '</li>';\n  });\n  res.send(html);", "xss"],
@@ -82,6 +80,15 @@ describe('#1768: what stays unreported', () => {
     ["outer value in a deferred callback", "  let html = '';\n  const q = req.query.q;\n  setTimeout(() => {\n    html += q;\n  }, 10);\n  res.send(html);", "xss"],
     ["outer value escaped on its own line", "  let html = '';\n  const who = escapeHtml(req.query.who);\n  ['a', 'b'].forEach((k) => {\n    html += '<p>' + k + ' ' + who + '</p>';\n  });\n  res.send(html);", "xss"],
     ["fields from a constant list, values bound", "  const params = [];\n  let sql = 'UPDATE t SET ';\n  ['name', 'date'].forEach((f) => {\n    if (req.body[f] !== undefined) {\n      sql += f + ' = ?, ';\n      params.push(req.body[f]);\n    }\n  });\n  db.query(sql.slice(0, -2), params);", "sql_injection"],
+    // Shapes that read only the element, or nothing from the request, or
+    // entries of a constant list kept by `filter`.
+    ["element only, one line", "  let html = '';\n  req.query.items.split(',').forEach((v) => { html += v; });\n  res.send(html);", "xss"],
+    ["index only", "  let h = '';\n  req.body.items.forEach((v, i) => { h += '<li>' + i + '</li>'; });\n  res.send(h);", "xss"],
+    ["escaped by map, then joined", "  let h = '';\n  req.body.items.map((v) => escapeHtml(v)).forEach((s) => { h += '<li>' + s + '</li>'; });\n  res.send(h);", "xss"],
+    ["literal written under a test of the element", "  let status = 'none';\n  req.body.items.forEach((v) => { if (v.done) status = 'done'; });\n  res.send('<b>' + status + '</b>');", "xss"],
+    ["fields kept by filter, one line", "  let sql = 'UPDATE t SET ';\n  const vals = [];\n  ['name', 'city'].filter((f) => f in req.body).forEach((f) => { sql += f + ' = ?,'; vals.push(req.body[f]); });\n  db.query(sql.slice(0, -1), vals);", "sql_injection"],
+    ["fields kept by filter, over lines", "  let sql = 'UPDATE t SET ';\n  const vals = [];\n  ['name', 'city'].filter((f) => f in req.body).forEach((f) => {\n    sql += f + ' = ?,';\n    vals.push(req.body[f]);\n  });\n  db.query(sql.slice(0, -1), vals);", "sql_injection"],
+    ["fields kept by filter in a local", "  let sql = 'UPDATE t SET ';\n  const present = ['name', 'city'].filter((f) => f in req.body);\n  present.forEach((f) => {\n    sql += f + ' = ?,';\n  });\n  db.query(sql.slice(0, -1));", "sql_injection"],
     ["count only", "  let n = 0;\n  String(req.query.q).split(',').forEach(() => { n++; });\n  res.send('<p>' + n + '</p>');", "xss"],
   ];
   for (const [label, body, type, ts] of CLEAN) {

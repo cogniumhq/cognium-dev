@@ -343,10 +343,12 @@ function insideJavaBody(node: Node): boolean {
  */
 function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
   jsUpdateOwnUses = new Map();
+  jsCallbackWrites = new Set();
   try {
     return buildJavaScriptDFGBody(tree, cache);
   } finally {
     jsUpdateOwnUses = new Map();
+    jsCallbackWrites = new Set();
   }
 }
 
@@ -543,6 +545,13 @@ let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
 let jsUpdateOwnUses = new Map<number, Set<number>>();
 
 /**
+ * #1768: writes inside a synchronous callback that reach reads after the call.
+ * They link only the uses of their own value: a parameter of the callback on
+ * the same line does not open the whole line to them.
+ */
+let jsCallbackWrites = new Set<number>();
+
+/**
  * The uses an in-place update links to, or undefined to link every use on its
  * line. Every use stays linked when the update reads a callback parameter
  * bound on the same line (`items.forEach(({ name }) => { h += name; })`),
@@ -567,7 +576,7 @@ function restrictedOwnUses(
     const d = defById.get(u.def_id);
     return d?.kind === 'param' && d.line === u.line;
   };
-  if (usesOnLine.some(u => own.has(u.id) && lineBound(u))) return undefined;
+  if (!jsCallbackWrites.has(defId) && usesOnLine.some(u => own.has(u.id) && lineBound(u))) return undefined;
   const unresolved = new Set<string>();
   for (const u of usesOnLine) {
     if (own.has(u.id) && u.def_id === null && u.column !== undefined) unresolved.add(`${u.variable}:${u.column}`);
@@ -1276,6 +1285,7 @@ function linkSyncCallbackWrites(functions: Node[], defs: DFGDef[], uses: DFGUse[
   const inside = (node: Node, line: number, col: number): boolean =>
     !before(line, col, node.startPosition.row + 1, node.startPosition.column) &&
     before(line, col, node.endPosition.row + 1, node.endPosition.column);
+  const written = new Set<number>();
   for (const cb of callbacks) {
     const call = jsSyncCallbackCall(cb)!;
     const outer = jsEnclosingFunction(call);
@@ -1332,12 +1342,41 @@ function linkSyncCallbackWrites(functions: Node[], defs: DFGDef[], uses: DFGUse[
           if (seen.has(key)) continue;
           seen.add(key);
           added.push({ id: nextUseId++, variable: name, line: u.line, column: u.column, def_id: id });
+          written.add(id);
         }
       }
     }
   }
   uses.push(...added);
+  for (const id of written) {
+    jsCallbackWrites.add(id);
+    if (jsUpdateOwnUses.has(id)) continue;
+    // A plain `last = v`: its own uses are those of the assigned value.
+    const d = defById.get(id)!;
+    const value = jsAssignedValueAt(callbacks, d);
+    const own = new Set<number>();
+    if (value) {
+      for (const u of uses) {
+        if (u.column !== undefined && inside(value, u.line, u.column)) own.add(u.id);
+      }
+    }
+    jsUpdateOwnUses.set(id, own);
+  }
   return nextUseId;
+}
+
+/** The right side of the plain assignment that defines `d` inside one of `callbacks`, or null. */
+function jsAssignedValueAt(callbacks: readonly Node[], d: DFGDef): Node | null {
+  if (d.column === undefined) return null;
+  const pos = { row: d.line - 1, column: d.column };
+  for (const cb of callbacks) {
+    const at = cb.descendantForPosition(pos);
+    const assign = at?.parent;
+    if (at?.type !== 'identifier' || assign?.type !== 'assignment_expression') continue;
+    if (!sameNode(assign.childForFieldName('left'), at)) continue;
+    return assign.childForFieldName('right');
+  }
+  return null;
 }
 
 /**
