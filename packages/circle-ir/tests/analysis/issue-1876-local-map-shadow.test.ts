@@ -87,3 +87,24 @@ describe('#1876 a Map that more than one request can reach', () => {
     expect(await reported(code)).toBe(true);
   });
 });
+
+// Each helper calls the next one twice: following every path to the write would
+// take 2^30 steps, so these end only because each helper is followed once.
+describe('#1876 a long chain of helpers', () => {
+  const LEVELS = 30;
+  const chain = Array.from({ length: LEVELS }, (_, i) => `  const h${i + 1} = (req) => { h${i}(req); h${i}(req); };\n`).join('');
+  const setup = (last: string): string => `function setup(app, req) {\n  const named = new Map();\n  const h0 = (req) => {\n    ${WRITE}\n  };\n${chain}  ${last}\n}\nfunction b(named) {}\n`;
+
+  it('is not reported when the function itself runs it', async () => {
+    expect(await reported(setup(`h${LEVELS}(req);`))).toBe(false);
+  });
+  it('is still reported when a handler runs it', async () => {
+    expect(await reported(setup(`h${LEVELS}(req);\n  app.get('/x', (req, res) => { h${LEVELS}(req); res.end(); });`))).toBe(true);
+  });
+  it('follows a returned Map through every function once', async () => {
+    const returns = Array.from({ length: LEVELS }, (_, i) => `function f${i + 1}(req) {\n  if (req.x) return f${i}(req);\n  return f${i}(req);\n}\n`).join('');
+    const code = (use: string): string => `let shared;\n${local('  return named;\n').replace('function a(req, res)', 'function f0(req)')}${returns}function other(named) {}\n${use}\n`;
+    expect(await reported(code(`function read(req, res) { res.json([...f${LEVELS}(req)]); }`))).toBe(false);
+    expect(await reported(code(`function boot(req) { shared = f${LEVELS}(req); }`))).toBe(true);
+  });
+});

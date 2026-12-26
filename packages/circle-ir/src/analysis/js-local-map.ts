@@ -67,17 +67,18 @@ function declaringFunction(names: JsBindings, binding: JsBinding): SyntaxNode | 
 
 /**
  * Does `node` run before `home` returns: in it, or in callbacks and helpers
- * that it runs itself? `open` holds the helpers whose calls are being
- * followed, so a helper that calls itself counts as run later.
+ * that it runs itself? `helpers` holds the ones already looked at: true when
+ * run at once, false while its calls are being followed, so a helper that
+ * calls itself counts as run later. Each one is followed once.
  */
-function runsWithin(names: JsBindings, node: SyntaxNode, home: SyntaxNode, open: ReadonlySet<number> = new Set()): boolean {
+function runsWithin(names: JsBindings, node: SyntaxNode, home: SyntaxNode, helpers: Map<number, boolean> = new Map()): boolean {
   let at = functionAround(names, node);
-  for (; at && at.id !== home.id; at = functionAround(names, at)) if (!isRunAtOnce(names, at, home, open)) return false;
+  for (; at && at.id !== home.id; at = functionAround(names, at)) if (!isRunAtOnce(names, at, home, helpers)) return false;
   return at !== undefined;
 }
 
 /** Is `fn` run before `home` returns, wherever it is called? */
-function isRunAtOnce(names: JsBindings, fn: SyntaxNode, home: SyntaxNode, open: ReadonlySet<number>): boolean {
+function isRunAtOnce(names: JsBindings, fn: SyntaxNode, home: SyntaxNode, helpers: Map<number, boolean>): boolean {
   let up = names.parent(fn);
   while (up?.type === 'parenthesized_expression') up = names.parent(up);
   if (up?.type === 'call_expression') return true; // `(() => { … })()`
@@ -91,12 +92,15 @@ function isRunAtOnce(names: JsBindings, fn: SyntaxNode, home: SyntaxNode, open: 
   // `const add = (k, v) => named.set(k, v); add('a', x);`: a helper that is
   // only called, and only where `home` runs it itself (not from a request
   // handler that `home` registers).
-  if (open.has(fn.id)) return false;
+  const known = helpers.get(fn.id);
+  if (known !== undefined) return known;
   const name = up?.type === 'variable_declarator' ? up.childForFieldName('name') : fn.type.endsWith('_declaration') ? fn.childForFieldName('name') : null;
   const binding = name?.type === 'identifier' ? names.declaredAt(name) : undefined;
   const calls = binding && !binding.changes && !isExported(names, fn) ? directCalls(names, binding) : undefined;
-  const inner = new Set([...open, fn.id]);
-  return !!calls && calls.every((call) => runsWithin(names, call, home, inner));
+  helpers.set(fn.id, false);
+  const atOnce = !!calls && calls.every((call) => runsWithin(names, call, home, helpers));
+  helpers.set(fn.id, atOnce);
+  return atOnce;
 }
 
 /** `export function f() {}`, `export const f = () => {}`. */
@@ -125,9 +129,9 @@ function directCalls(names: JsBindings, binding: JsBinding): SyntaxNode[] | unde
 /**
  * Can something that outlives the function get hold of the Map through this use
  * of its name, or through this call that returns it? `returning` holds the
- * functions whose results are being followed.
+ * functions whose results have been followed: one that keeps it ends the search.
  */
-function canBeKept(names: JsBindings, use: SyntaxNode, returning: ReadonlySet<number> = new Set()): boolean {
+function canBeKept(names: JsBindings, use: SyntaxNode, returning: Set<number> = new Set()): boolean {
   let node = use;
   for (let around = names.parent(node); around; node = around, around = names.parent(node)) {
     if (/^(?:object|array|pair|parenthesized_expression|as_expression|satisfies_expression|non_null_expression|ternary_expression|binary_expression|await_expression)$/.test(around.type)) continue;
@@ -166,7 +170,7 @@ function canBeKept(names: JsBindings, use: SyntaxNode, returning: ReadonlySet<nu
 }
 
 /** Is a Map that `fn` returns kept by a caller? Yes, when not every caller is seen. */
-function resultCanBeKept(names: JsBindings, fn: SyntaxNode | undefined, returning: ReadonlySet<number>): boolean {
+function resultCanBeKept(names: JsBindings, fn: SyntaxNode | undefined, returning: Set<number>): boolean {
   if (!fn) return true;
   if (returning.has(fn.id)) return false;
   const up = names.parent(fn);
@@ -174,10 +178,10 @@ function resultCanBeKept(names: JsBindings, fn: SyntaxNode | undefined, returnin
   const binding = name?.type === 'identifier' ? names.declaredAt(name) : undefined;
   const statement = up?.type === 'variable_declarator' ? names.parent(names.parent(up)!) : up;
   if (!binding || binding.changes || binding.uses.length === 0 || statement?.type === 'export_statement') return true;
-  const open = new Set([...returning, fn.id]);
+  returning.add(fn.id);
   return binding.uses.some((use) => {
     const call = names.parent(use);
-    return call?.type !== 'call_expression' || call.childForFieldName('function')?.id !== use.id || canBeKept(names, call, open);
+    return call?.type !== 'call_expression' || call.childForFieldName('function')?.id !== use.id || canBeKept(names, call, returning);
   });
 }
 
