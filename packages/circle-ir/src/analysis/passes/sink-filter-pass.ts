@@ -2495,6 +2495,35 @@ function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code
 
 const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|orig_filename|iterdir|zipfile\s*\.\s*Path)\b/;
 
+/** The functions of a Python file (comments and strings blanked): the text up to the `)` of the parameters, and the first and last line. */
+function pythonFunctionRanges(blank: string): Array<{ head: string; from: number; to: number }> {
+  const rows: Array<{ start: number; indent: number }> = [];
+  let depth = 0;
+  let start = 0;
+  let continued = false;
+  for (const text of blank.split('\n')) {
+    // A row that is empty, or goes on inside a bracket or after a backslash, ends no function.
+    const goesOn = depth > 0 || continued;
+    rows.push({ start, indent: goesOn || text.trim() === '' ? Infinity : text.length - text.trimStart().length });
+    continued = /\\\r?$/.test(text);
+    for (const c of text) {
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if ((c === ')' || c === ']' || c === '}') && depth > 0) depth--;
+    }
+    start += text.length + 1;
+  }
+  const out: Array<{ head: string; from: number; to: number }> = [];
+  let row = 0;
+  for (const m of blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)) {
+    while (row + 1 < rows.length && rows[row + 1]!.start <= m.index) row++;
+    // A bracket that stays open was not read right (`f"{len("(")}"` of Python 3.12): then nothing ends the function.
+    let to = depth > 0 ? rows.length : row + 1;
+    while (to < rows.length && rows[to]!.indent > rows[row]!.indent) to++;
+    out.push({ head: blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)), from: row + 1, to });
+  }
+  return out;
+}
+
 /**
  * A test for "this expression is `io.BytesIO(…)`, or a name that is only ever
  * set to one", for one file. Undefined when the file reads the names in an
@@ -2502,19 +2531,24 @@ const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|
  * opens the archive is where that is reported, wherever it was read from.
  * `extractall` cleans the names itself.
  */
-function pythonMemoryFiles(source: string): ((expr: string) => boolean) | undefined {
+function pythonMemoryFiles(source: string): ((expr: string, atLine: number) => boolean) | undefined {
   const code = pythonCodeOnly(source, 'keep');
   const blank = pythonCodeOnly(source);
   if (PY_ARCHIVE_NAMES_RE.test(blank)) return undefined;
   const valuesOf = pythonNameValues(blank);
-  const heads = [...blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)].map(m => blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)))
-    .concat([...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]));
-  const isParameter = (name: string): boolean => heads.some(head => new RegExp(`\\b${name}\\b`).test(head));
-  return expr => {
+  // The parameters of a function count in its body, also in a function inside it; those of a lambda in the whole file.
+  const defs = pythonFunctionRanges(blank);
+  const lambdas = [...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]);
+  const isParameterAt = (name: string, atLine: number): boolean => {
+    const named = new RegExp(`\\b${name}\\b`);
+    return lambdas.some(head => named.test(head))
+      || defs.some(def => def.from <= atLine && atLine <= def.to && named.test(def.head));
+  };
+  return (expr, atLine) => {
     if (isBytesIO(expr.trim())) return true;
     if (!/^[A-Za-z_]\w*$/.test(expr)) return false;
     const values = valuesOf(expr);
-    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameter(expr);
+    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameterAt(expr, atLine);
   };
 }
 
@@ -5526,7 +5560,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       filtered = filtered.filter(sink => {
         if (!inMemory || sink.type !== 'path_traversal' || sink.method !== 'ZipFile') return true;
         const opened = calls.filter(c => c.location.line === sink.line && c.method_name === 'ZipFile');
-        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? ''));
+        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? '', sink.line));
       });
     }
 
