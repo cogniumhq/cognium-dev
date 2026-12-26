@@ -252,6 +252,8 @@ ${SQL_GUARD}
     const ALLOW = "  if (!ALLOWED_TOOLS.has(n)) return res.status(400).end();";
     const commandCases: Array<[string, string, boolean]> = [
       ['a header read with req.get beside a command allowlist', `  const h = req.get('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`, true],
+      ['comma declarator req.get beside a command allowlist (#1881)',
+        `  const n = req.query.n, h = req.get('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`, true],
       ['a header read with req.header beside a command allowlist', `  const h = req.header('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`, true],
       ['a header read with req.header beside a pattern check', `  const h = req.header('x-m');\n${SQL_GUARD}\n  exec(n + ' ' + h);`, true],
       ['a constant beside a command allowlist', `  const h = '-l';\n${ALLOW}\n  exec(n + ' ' + h);`, false],
@@ -265,6 +267,12 @@ ${SQL_GUARD}
         else expect(flowsOf(r, 'command_injection')).toHaveLength(0);
       });
     }
+
+    it('reported: typed req.get beside a command allowlist (#1881)', async () => {
+      const body = `  const h: string = req.get('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`;
+      const r = await analyze(onlyN(body), 'h.ts', 'typescript');
+      expect(flowsOf(r, 'command_injection').length).toBeGreaterThan(0);
+    });
 
     const quiet: Array<[string, string]> = [
       ['a .catch after .then that reads req.url', `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n).then((rows) => {\n    res.json(rows);\n  }).catch((err) => {\n    logger.error(req.url, err);\n    res.status(500).end();\n  });`],

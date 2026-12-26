@@ -49,6 +49,37 @@ export interface JsGuardTaint {
 /** `[const] name =` at the start of a line: the name a source on that line assigns. */
 const ASSIGNED_NAME = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=(?![=>])/;
 
+/** `name` and the text after its `=` for each declarator on a `const`/`let`/`var` line (#1881). */
+function declaratorSegments(line: string): Array<{ name: string; rhs: string }> {
+  const decl = /^\s*(?:const|let|var)\s+(.+)$/.exec(line);
+  if (!decl) {
+    const single = ASSIGNED_NAME.exec(line);
+    if (!single) return [];
+    const name = single[1]!;
+    return [{ name, rhs: line.slice(single[0].length) }];
+  }
+  const segments: Array<{ name: string; rhs: string }> = [];
+  let depth = 0;
+  let start = 0;
+  const body = decl[1]!;
+  const pushPart = (end: number) => {
+    const part = body.slice(start, end);
+    const m = /^\s*([A-Za-z_$][\w$]*)\s*(?::[^=]+)?\s*=([\s\S]*)$/.exec(part);
+    if (m) segments.push({ name: m[1]!, rhs: m[2]! });
+  };
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ',' && depth === 0) {
+      pushPart(i);
+      start = i + 1;
+    }
+  }
+  pushPart(body.length);
+  return segments;
+}
+
 /** A request header or parameter read by call: `req.get('x-m')`, `req.header('x-m')`, Koa's `ctx.get('x-m')`. */
 const REQUEST_READ_CALL = /\b(?:req|request|ctx)\s*\.\s*(?:get|header|param)\s*\(/;
 
@@ -69,12 +100,19 @@ export function jsGuardTaint(
   const lines = code.split('\n');
   const tainted = new Set(tracked);
   for (const s of sources) {
-    const name = s.variable ?? ASSIGNED_NAME.exec(lines[s.line - 1] ?? '')?.[1];
-    if (name) tainted.add(name);
+    const line = lines[s.line - 1] ?? '';
+    if (s.variable) {
+      tainted.add(s.variable);
+      continue;
+    }
+    for (const { name, rhs } of declaratorSegments(line)) {
+      if (readsSource(rhs) || REQUEST_READ_CALL.test(rhs)) tainted.add(name);
+    }
   }
   for (const line of lines) {
-    const assigned = ASSIGNED_NAME.exec(line);
-    if (assigned && REQUEST_READ_CALL.test(line.slice(assigned[0].length))) tainted.add(assigned[1]!);
+    for (const { name, rhs } of declaratorSegments(line)) {
+      if (REQUEST_READ_CALL.test(rhs)) tainted.add(name);
+    }
   }
   return { tainted, readsSource: text => readsSource(text) || REQUEST_READ_CALL.test(text) };
 }
