@@ -115,6 +115,13 @@ export function pythonRequestValues(source: string, code: string): (def: number,
   const passes = (open: number): boolean =>
     textAt(open) === '(' && (textAt(open - 2) === '.' ? PASSES_METHODS : PASSES_FUNCTIONS).has(textAt(open - 1));
 
+  /** What `REGIONS.get(key, other)` gives back for a key that is not there. */
+  const fallback = (open: number): Range | undefined => {
+    if (textAt(open) !== '(' || textAt(open - 2) !== '.' || !['get', 'pop'].includes(textAt(open - 1))) return undefined;
+    const rest = splitAt(open + 1, closing.get(open) ?? open + 1, ',').slice(1);
+    return rest.find(([at]) => textAt(at + 1) !== '=' || textAt(at) === 'default');
+  };
+
   const holds = ([from, to]: Range, known: ReadonlySet<string>): boolean => {
     for (let i = from; i < to; i++) {
       const text = textAt(i);
@@ -124,7 +131,12 @@ export function pythonRequestValues(source: string, code: string): (def: number,
         for (const j of topLevel(i + 1, to)) { i = closing.get(j) ?? j; if (textAt(j) === 'else') break; }
         continue;
       }
-      if ('(['.includes(text) && i > from && isAfterValue(i) && !passes(i)) { i = closing.get(i) ?? i; continue; }
+      if ('(['.includes(text) && i > from && isAfterValue(i) && !passes(i)) {
+        const other = fallback(i);
+        if (other && holds(other, known)) return true;
+        i = closing.get(i) ?? i;
+        continue;
+      }
       if (text === 'lambda') {
         for (const j of topLevel(i + 1, to)) { if (textAt(j) === ',') break; i = closing.get(j) ?? j; }
         continue;
