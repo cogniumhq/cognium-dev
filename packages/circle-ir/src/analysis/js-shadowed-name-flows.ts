@@ -1,32 +1,38 @@
 /**
  * cognium-dev#1793: a JS/TS flow is matched to its source variable by name, so
- * a parameter or block local that shadows a request value of the same name
- * was reported as the request value:
+ * a block local or callback parameter that shadows a request value of the same
+ * name was reported as the request value:
  *
  *   const name = req.query.name;
  *   ['a', 'b'].forEach((name) => { db.query('SELECT ' + name); });
  *   { const name = 'fixed'; db.query('SELECT ' + name); }
  *
  * The name match is also what joins a closure's parameter to its call
- * argument (`const run = (file) => exec('cat ' + file); run(file)`), so a
- * shadowing binding is not enough to drop a flow. The rule is positive: a flow
- * is dropped only when EVERY identifier the sink call reads, over its whole
- * span, is one of
+ * argument (`const run = (file) => exec('cat ' + file); run(file)`), so the
+ * rule is narrow and positive. A flow is cleared only when every identifier the
+ * sink call reads, over its whole span, is one of:
  *
- * - the sink's receiver (`db` in `db.query(…)`);
- * - a function being called that is a global, an import or a `require`;
- * - a binding proven to hold no request data:
- *   - a `const` with a primitive literal value, or a `let` with one that is
- *     never assigned again;
- *   - a `catch` binding;
- *   - a `for…of` variable, or an element-callback parameter, over an inline
- *     array of primitive literals;
- *   - a parameter of a `const` or declared function whose every reference is
- *     a call with a primitive literal (or no) argument in that place.
+ * - a binding proven to hold no request data, which is only
+ *   (a) a `const` initialised with a primitive literal or a template without
+ *       `${…}`, or
+ *   (b) the only parameter, a plain identifier with no default and no rest, of
+ *       an anonymous arrow or function passed inline to an element method
+ *       (`forEach`, `map`, …) of an inline array of primitive literals, or the
+ *       plain `const` / `let` variable of a `for…of` over such an array; in
+ *       both cases with no other declaration of, or assignment to, that name
+ *       anywhere in the function or loop body;
+ * - the receiver of a method called in the span, when that receiver is a
+ *   global, an import, a `require` or a parameter of the route handler
+ *   (`db` in `db.query(…)`, `res` in `res.send(…)`);
+ * - a sink call written as a bare global, imported or required function
+ *   (`exec(…)` from `require('child_process')`).
  *
- * Anything else keeps the flow: another binding, `this`, `super`,
- * `arguments`, an unknown node, an enclosing function that reads `arguments`,
- * and any file with `eval` or `with`.
+ * Anything else keeps the flow: any other binding kind (`let`, `catch`,
+ * another parameter, a helper function's parameter), a local receiver, any
+ * other function called in the span, `this`, `super`, `arguments`, an
+ * enclosing function that reads `arguments`, a file with `eval` or `with`, and
+ * a sink line with a sink of the flow's type that is not one of the examined
+ * calls.
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
@@ -40,16 +46,17 @@ const FUNCTION_DECLARATIONS = new Set(['function_declaration', 'generator_functi
 const ELEMENT_CALLBACK_METHODS = new Set([
   'forEach', 'map', 'flatMap', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex', 'some', 'every',
 ]);
+/** Methods that register a route handler: `app.get('/x', (req, res) => …)`. */
+const ROUTE_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'del', 'all', 'use', 'head', 'options']);
 const PATTERN_TYPES = new Set(['object_pattern', 'array_pattern', 'pair_pattern', 'assignment_pattern', 'object_assignment_pattern', 'rest_pattern', 'required_parameter', 'optional_parameter']);
 /** Nodes that read a value the proof cannot follow. */
 const OPAQUE_TYPES = new Set(['this', 'super', 'meta_property', 'with_statement']);
 const IDENT_RE = /^[A-Za-z_$][\w$]*$/;
 
 type Binding =
-  | { kind: 'lexical'; declarator: SyntaxNode; declaration: SyntaxNode; scope: SyntaxNode }
+  | { kind: 'lexical'; declarator: SyntaxNode; declaration: SyntaxNode }
   | { kind: 'param'; fn: SyntaxNode; index: number; param: SyntaxNode }
   | { kind: 'loop'; loop: SyntaxNode }
-  | { kind: 'catch' }
   | { kind: 'import' }
   | { kind: 'other' };
 
@@ -109,13 +116,6 @@ function params(fn: SyntaxNode): SyntaxNode[] {
   return list ? named(list) : [];
 }
 
-/** The default value of a parameter, if it has one. */
-function paramDefault(p: SyntaxNode): SyntaxNode | null {
-  if (p.type === 'assignment_pattern') return p.childForFieldName('right');
-  if (p.type === 'required_parameter' || p.type === 'optional_parameter') return p.childForFieldName('value');
-  return null;
-}
-
 /** Does `n` (an identifier) stand where a name is bound, not read? */
 function isBindingPosition(n: SyntaxNode): boolean {
   let child = n;
@@ -156,6 +156,17 @@ function assigns(scope: SyntaxNode, name: string): boolean {
       const left = n.childForFieldName('left');
       if (left && (left.text === name || patternNames(left).has(name))) found = true;
     }
+  }, true);
+  return found;
+}
+
+/** Is `name` declared anywhere under `scope` (a `var`, `let`, `const`, function, class, parameter or `catch` binding)? */
+function declares(scope: SyntaxNode, name: string): boolean {
+  let found = false;
+  walk(scope, (n) => {
+    if (found) return;
+    if ((n.type === 'identifier' && n.text === name && isBindingPosition(n)) ||
+      (n.type === 'shorthand_property_identifier_pattern' && n.text === name)) found = true;
   }, true);
   return found;
 }
@@ -201,7 +212,7 @@ function resolve(id: SyntaxNode, name: string): Binding | null {
         if (decl.type === 'lexical_declaration') {
           for (const d of named(decl)) {
             if (d.type === 'variable_declarator' && patternNames(d.childForFieldName('name')).has(name)) {
-              return { kind: 'lexical', declarator: d, declaration: decl, scope: p };
+              return { kind: 'lexical', declarator: d, declaration: decl };
             }
           }
         } else if ((FUNCTION_DECLARATIONS.has(decl.type) || decl.type === 'class_declaration') && decl.childForFieldName('name')?.text === name) {
@@ -221,13 +232,13 @@ function resolve(id: SyntaxNode, name: string): Binding | null {
       if (init && init.id !== child.id && init.type === 'lexical_declaration' &&
         named(init).some((d) => patternNames(d.childForFieldName('name')).has(name))) return { kind: 'other' };
     } else if (p.type === 'catch_clause') {
-      if (patternNames(p.childForFieldName('parameter')).has(name)) return { kind: 'catch' };
+      if (patternNames(p.childForFieldName('parameter')).has(name)) return { kind: 'other' };
     }
   }
   return null;
 }
 
-/** Is `fn` the first argument of an element callback call on an inline array of primitive literals? */
+/** Is `fn` the first argument of an element method call on an inline array of primitive literals? */
 function overInlinePrimitiveArray(fn: SyntaxNode): boolean {
   const args = fn.parent;
   const call = args?.parent;
@@ -238,83 +249,48 @@ function overInlinePrimitiveArray(fn: SyntaxNode): boolean {
     isInlinePrimitiveArray(callee.childForFieldName('object'));
 }
 
-/** The function body or file a declaration of `n` is visible in. */
-function enclosingScope(n: SyntaxNode): SyntaxNode | null {
-  for (let p = n.parent; p; p = p.parent) {
-    if (p.type === 'program') return p;
-    if (FUNCTION_TYPES.has(p.type)) return p.childForFieldName('body');
-  }
-  return null;
-}
-
-/**
- * Is `fn` bound to a name whose every reference is a direct call with a
- * primitive literal (or no) argument at `index`?
- */
-function onlyCalledWithLiterals(fn: SyntaxNode, index: number): boolean {
-  let fname: string | undefined;
-  let scope: SyntaxNode | null;
-  if (FUNCTION_DECLARATIONS.has(fn.type)) {
-    if (fn.parent?.type === 'export_statement') return false;
-    fname = fn.childForFieldName('name')?.text;
-    // A function declared in a block is also visible after it (sloppy mode).
-    scope = enclosingScope(fn);
-  } else {
-    const decl = fn.parent;
-    const lex = decl?.parent;
-    if (decl?.type !== 'variable_declarator' || decl.childForFieldName('value')?.id !== fn.id ||
-      lex?.type !== 'lexical_declaration' || !lex.text.startsWith('const')) return false;
-    const n = decl.childForFieldName('name');
-    if (n?.type !== 'identifier') return false;
-    fname = n.text;
-    scope = lex.parent;
-  }
-  if (!fname || !scope || scope.type === 'export_statement') return false;
-  let ok = true;
-  walk(scope, (n) => {
-    if (!ok || n.text !== fname) return;
-    if (n.type === 'shorthand_property_identifier') { ok = false; return; }
-    if (n.type !== 'identifier' || isBindingPosition(n)) return;
-    const call = n.parent;
-    if (call?.type !== 'call_expression' || call.childForFieldName('function')?.id !== n.id) { ok = false; return; }
-    const args = call.childForFieldName('arguments');
-    const list = args ? named(args) : [];
-    if (list.slice(0, index + 1).some((a) => a.type === 'spread_element')) { ok = false; return; }
-    const arg = list[index];
-    if (arg && !isPrimitiveValue(arg)) ok = false;
-  }, true);
-  return ok;
+/** A plain identifier parameter: no pattern, default or rest (a TypeScript type annotation is allowed). */
+function isPlainParam(p: SyntaxNode): boolean {
+  if (p.type === 'identifier') return true;
+  return p.type === 'required_parameter' && p.childForFieldName('pattern')?.type === 'identifier' &&
+    p.childForFieldName('value') === null;
 }
 
 /** Is the binding proven to hold no request data for `name`? */
 function provenClean(b: Binding | null, name: string): boolean {
   if (!b) return false;
   switch (b.kind) {
-    case 'catch':
-      return true;
     case 'lexical':
-      if (!isPrimitiveValue(b.declarator.childForFieldName('value'))) return false;
-      return b.declaration.text.startsWith('const') || !assigns(b.scope, name);
-    case 'loop': {
-      if (!isInlinePrimitiveArray(b.loop.childForFieldName('right'))) return false;
-      const kind = b.loop.childForFieldName('kind')?.text;
-      return kind === 'const' || (kind === 'let' && !assigns(b.loop.childForFieldName('body') ?? b.loop, name));
-    }
+      // (a) a `const` with a primitive literal value.
+      return b.declaration.text.startsWith('const') && b.declarator.childForFieldName('name')?.type === 'identifier' &&
+        isPrimitiveValue(b.declarator.childForFieldName('value'));
     case 'param': {
+      // (b) the only, plain parameter of an anonymous inline element callback over literals.
+      if (b.fn.type !== 'arrow_function' && b.fn.type !== 'function_expression' && b.fn.type !== 'function') return false;
+      if (b.fn.childForFieldName('name')) return false;
+      const ps = params(b.fn);
+      if (ps.length !== 1 || !isPlainParam(ps[0]!)) return false;
+      if (!overInlinePrimitiveArray(b.fn)) return false;
       const body = b.fn.childForFieldName('body');
-      if (body && assigns(body, name)) return false;
-      // `[undefined].forEach((name = req.query.x) => …)` takes the default.
-      const dflt = paramDefault(b.param);
-      if (dflt && !isPrimitiveValue(dflt)) return false;
-      return overInlinePrimitiveArray(b.fn) || onlyCalledWithLiterals(b.fn, b.index);
+      return !!body && !assigns(body, name) && !declares(body, name);
+    }
+    case 'loop': {
+      // (b) for `for…of`: a plain `const` / `let` variable over literals.
+      const left = b.loop.childForFieldName('left');
+      const kind = b.loop.childForFieldName('kind')?.text;
+      if (left?.type !== 'identifier' || (kind !== 'const' && kind !== 'let')) return false;
+      if (b.loop.childForFieldName('operator')?.text !== 'of') return false;
+      if (!isInlinePrimitiveArray(b.loop.childForFieldName('right'))) return false;
+      const body = b.loop.childForFieldName('body');
+      return !!body && !assigns(body, name) && !declares(body, name);
     }
     default:
       return false;
   }
 }
 
-/** A function being called that the file takes from elsewhere: a global, an import, a `require`. */
-function calleeFromElsewhere(id: SyntaxNode): boolean {
+/** A name the file takes from elsewhere: a global, an import, or a `const` bound to a `require`. */
+function fromElsewhere(id: SyntaxNode): boolean {
   const b = resolve(id, id.text);
   if (!b || b.kind === 'import') return true;
   if (b.kind !== 'lexical') return false;
@@ -323,7 +299,25 @@ function calleeFromElsewhere(id: SyntaxNode): boolean {
     value.childForFieldName('function')?.text === 'require' && isPrimitiveValue(named(value.childForFieldName('arguments') ?? value)[0] ?? null);
 }
 
-/** The leftmost identifier of a callee chain: `res` in `res.status(200).send`. */
+/** Is `fn` a route handler: a function passed to `app.get(…)`, `router.post(…)`, …? */
+function isRouteHandler(fn: SyntaxNode): boolean {
+  const args = fn.parent;
+  const call = args?.parent;
+  if (args?.type !== 'arguments' || call?.type !== 'call_expression') return false;
+  const callee = call.childForFieldName('function');
+  return callee?.type === 'member_expression' && ROUTE_METHODS.has(callee.childForFieldName('property')?.text ?? '');
+}
+
+/** A receiver that may be exempt: a global, an import, a `require`, or an unassigned parameter of the route handler. */
+function isExemptReceiver(id: SyntaxNode): boolean {
+  if (fromElsewhere(id)) return true;
+  const b = resolve(id, id.text);
+  if (b?.kind !== 'param' || !isRouteHandler(b.fn) || !isPlainParam(b.param)) return false;
+  const body = b.fn.childForFieldName('body');
+  return !!body && !assigns(body, id.text);
+}
+
+/** The leftmost identifier of a member callee chain: `res` in `res.status(200).send`; null for a bare callee. */
 function receiverRoot(callee: SyntaxNode | null): SyntaxNode | null {
   let n = callee;
   while (n) {
@@ -343,20 +337,36 @@ function calleeName(callee: SyntaxNode | null): string | undefined {
   return undefined;
 }
 
+function calleeOf(call: SyntaxNode): SyntaxNode | null {
+  return call.childForFieldName('function') ?? call.childForFieldName('constructor');
+}
+
 /** Calls and `new` expressions starting on `line` (1-based) whose callee ends in one of `methods`. */
 function sinkCalls(root: SyntaxNode, line: number, methods: Set<string>): SyntaxNode[] {
   const out: SyntaxNode[] = [];
   const visit = (n: SyntaxNode): void => {
     if (n.startPosition.row + 1 > line || n.endPosition.row + 1 < line) return;
     if ((n.type === 'call_expression' || n.type === 'new_expression') && n.startPosition.row + 1 === line) {
-      const callee = n.childForFieldName('function') ?? n.childForFieldName('constructor');
-      const m = calleeName(callee);
+      const m = calleeName(calleeOf(n));
       if (m && methods.has(m)) out.push(n);
     }
     for (const c of n.namedChildren) if (c) visit(c);
   };
   visit(root);
   return out;
+}
+
+/** Is `sink` one of the examined `calls` (by method name, and by start column when the sink has one)? */
+function sinkIsExamined(sink: TaintSink, calls: readonly SyntaxNode[]): boolean {
+  const method = sink.method?.replace(/\(\)$/, '').split('.').pop();
+  if (!method) return false;
+  return calls.some((c) => {
+    const callee = calleeOf(c);
+    if (calleeName(callee) !== method) return false;
+    if (sink.callColumn === undefined) return true;
+    const property = callee?.type === 'member_expression' ? callee.childForFieldName('property') : callee;
+    return sink.callColumn === c.startPosition.column || sink.callColumn === property?.startPosition.column;
+  });
 }
 
 /** Does an enclosing function of `n` read `arguments`? */
@@ -374,23 +384,31 @@ function readsArguments(n: SyntaxNode, cache: Map<number, boolean>): boolean {
   return false;
 }
 
-/** Is every identifier the sink call reads proven to hold no request data? */
-function callReadsOnlyCleanValues(call: SyntaxNode): boolean {
-  const callee = call.childForFieldName('function') ?? call.childForFieldName('constructor');
-  const receiver = receiverRoot(callee);
+/**
+ * Is every value the sink call reads proven to hold no request data, and every
+ * function it calls a method of an exempt receiver (or, for the sink call
+ * itself, a bare global, imported or required function)?
+ */
+function callReadsOnlyCleanValues(sinkCall: SyntaxNode): boolean {
+  const allowed = new Set<number>(); // identifier ids exempt as a receiver or a bare sink callee
   let clean = true;
-  walk(call, (n) => {
+  walk(sinkCall, (n) => {
+    if (!clean) return;
+    if (n.type !== 'call_expression' && n.type !== 'new_expression') return;
+    const callee = calleeOf(n);
+    const root = receiverRoot(callee);
+    if (root && isExemptReceiver(root)) { allowed.add(root.id); return; }
+    if (n.id === sinkCall.id && callee?.type === 'identifier' && fromElsewhere(callee)) { allowed.add(callee.id); return; }
+    clean = false;
+  }, true);
+  if (!clean) return false;
+  walk(sinkCall, (n) => {
     if (!clean) return;
     if (OPAQUE_TYPES.has(n.type)) { clean = false; return; }
     if (n.type !== 'identifier' && n.type !== 'shorthand_property_identifier') return;
     if (n.text === 'arguments') { clean = false; return; }
     if (n.type === 'identifier' && isBindingPosition(n)) return;
-    if (receiver && n.id === receiver.id) return;
-    const parent = n.parent;
-    if (n.type === 'identifier' && parent?.type === 'call_expression' && parent.childForFieldName('function')?.id === n.id) {
-      if (!calleeFromElsewhere(n)) clean = false;
-      return;
-    }
+    if (allowed.has(n.id)) return;
     if (!provenClean(resolve(n, n.text), n.text)) clean = false;
   }, true);
   return clean;
@@ -423,10 +441,13 @@ export function dropJsShadowedNameFlows(
   const argumentsCache = new Map<number, boolean>();
   const cleared = (f: TaintFlowInfo): boolean => {
     const name = nameOf(f)!;
-    const methods = new Set(sinks.filter((s) => s.line === f.sink_line && s.type === f.sink_type && s.method).map((s) => s.method!.replace(/\(\)$/, '').split('.').pop()!));
+    const lineSinks = sinks.filter((s) => s.line === f.sink_line && s.type === f.sink_type);
+    const methods = new Set(lineSinks.filter((s) => s.method).map((s) => s.method!.replace(/\(\)$/, '').split('.').pop()!));
     if (methods.size === 0) return false;
     const calls = sinkCalls(root, f.sink_line, methods);
     if (calls.length === 0) return false;
+    // Every sink of this type on the line must be one of the calls examined.
+    if (!lineSinks.every((s) => sinkIsExamined(s, calls))) return false;
     for (const call of calls) {
       let readsName = false;
       walk(call, (n) => { if ((n.type === 'identifier' || n.type === 'shorthand_property_identifier') && n.text === name && !isBindingPosition(n)) readsName = true; }, true);
