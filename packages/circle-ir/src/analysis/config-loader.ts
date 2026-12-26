@@ -1450,8 +1450,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'extractall', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['python'] },
   // Python zipfile.ZipFile(path) — tainted archive path enables Zip-Slip via malicious archive
   { method: 'ZipFile', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['python'] },
-  // Flask send_from_directory: untrusted filename can escape directory via ../
-  { method: 'send_from_directory', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [1], languages: ['python'] },
+  // Flask / Quart send_from_directory(directory, path): the path is joined with
+  // `safe_join`, which answers 404 when it leaves the directory. Only a directory
+  // out of the request opens other files.
+  { method: 'send_from_directory', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['python'] },
   { method: 'unjar', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0, 1] },
   // Additional file constructors — BufferedReader(Reader) is NOT a path traversal sink; it wraps a Reader, not a file path
   { method: 'PrintWriter', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
