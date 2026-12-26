@@ -3520,12 +3520,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    *   values that were checked above it (`jsCheckedValues`)?
    * @param jsLookalike JS/TS: does the call at this row and column only share
    *   its name with a sink of this type (`jsLookalikeCalls`)?
+   * @param pythonReboundNames Python: framework functions that a star import of
+   *   another project module replaces in this file (`pythonStarNames`); Stage 20.
    */
   constructor(
     private readonly javaOpensResponseStream = false,
     private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
     private readonly jsChecked?: (row: number, column: number | undefined, method: string, command: boolean) => boolean,
     private readonly jsLookalike?: (type: string, method: string, row: number, column: number | undefined) => boolean,
+    private readonly pythonReboundNames: readonly string[] = [],
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -5320,7 +5323,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // Stage 20 — Python open_redirect: `redirect(url_for('items.edit', id=x))` stays
     // in the application, whatever fills the route.
     if (language === 'python' && filtered.some(sink => sink.type === 'open_redirect')) {
-      const isOwnAddress = pythonOwnAddressRedirects(ctx.code);
+      const isOwnAddress = pythonOwnAddressRedirects(ctx.code, this.pythonReboundNames);
       filtered = filtered.filter(sink => sink.type !== 'open_redirect' || !isOwnAddress(sink.method ?? '', sink.line));
     }
 
