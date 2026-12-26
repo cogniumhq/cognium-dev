@@ -100,10 +100,9 @@ const CONTENT_TYPE = /(?:InputStream|Reader)$/;
 const UPLOAD_TYPE = /^(?:\w*MultipartFile|Part|FilePart|FileItem|DiskFileItem|FileItemStream|FileUpload|UploadedFile)$/;
 /** Java: `new OutputStreamWriter(out, charset)` opens what the first argument names. */
 const WRAPPER_TYPE = /(?:OutputStream|Writer)$/;
-/** Java: the last part of a path, which has no separator. */
-const LAST_PART: ReadonlySet<string> = new Set([
-  'FilenameUtils.getName', 'FilenameUtils.getBaseName', 'FilenameUtils.getExtension', 'StringUtils.getFilename',
-  'StringUtils.getFilenameExtension', 'Files.getNameWithoutExtension', 'Files.getFileExtension',
+/** Java: what follows the last dot. The last part of a path (`FilenameUtils.getName(m)`) is not among them: it can be `..`. */
+const FILE_EXTENSION: ReadonlySet<string> = new Set([
+  'FilenameUtils.getExtension', 'StringUtils.getFilenameExtension', 'Files.getFileExtension',
 ]);
 /** Calls that find a stored record by a key: `repo.findById(m)`, `Item.objects.get(id=m)`. */
 const LOOKUP = /^(?:get|getOrDefault|getProperty|get_or_none|first_or_404|get_or_404|find|filter|filter_by|execute|(?:find|select|load|get|fetch|read|query)(?:[A-Z_]\w*)?(?:By|One|_by|_one|ForObject|ForMap|ForList)(?![a-z])\w*)$/;
@@ -873,8 +872,7 @@ class ValueWalk {
     if (this.sinkType !== 'path_traversal') return false;
     if (node.type === 'object_creation_expression') return CONTENT_TYPE.test(name);
     if (CONTENT_READ.has(name) || (/^(?:getBytes|content|get)$/.test(name) && UPLOAD_TYPE.test(this.typeOf(receiver)))) return true;
-    return LAST_PART.has(`${receiver?.text}.${name}`) || (name === 'getName' && this.typeOf(receiver) === 'File')
-      || (name === 'getFileName' && this.typeOf(receiver) === 'Path');
+    return FILE_EXTENSION.has(`${receiver?.text}.${name}`);
   }
 
   private isLookup(name: string, receiver: SyntaxNode | null, given: readonly Roots[]): boolean {
@@ -917,7 +915,7 @@ class ValueWalk {
     // `new File(m).getName()` opens nothing.
     const outer = node.parent;
     const nameOnly = !this.python && outer?.type === 'method_invocation' && outer.childForFieldName('object')?.id === node.id
-      && /^(?:getName|getFileName)$/.test(callParts(outer).name) && this.isHarmless(outer);
+      && /^(?:getName|getFileName)$/.test(callParts(outer).name);
     const read = (position: number, roots: Roots, text: SyntaxNode | null, keyword?: string): void => {
       if (roots.size === 0) return;
       const names = new Map<Root, string | undefined>();
