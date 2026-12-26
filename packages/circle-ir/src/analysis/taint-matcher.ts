@@ -1080,7 +1080,7 @@ function isInterproceduralTaintableType(
  * - jdbcTemplate.query("SELECT ... WHERE id = ?", mapper)  — Java Spring
  * - stmt.executeQuery("SELECT ... WHERE id = ?")           — Java PreparedStatement
  */
-function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern): boolean {
+function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern, language: string | undefined): boolean {
   // Only applies to SQL injection sinks
   if (pattern.type !== 'sql_injection') return false;
 
@@ -1111,25 +1111,41 @@ function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern): boolean
     }
   }
 
-  // Existing check: second arg is a non-empty array literal [params]
-  // (Node.js `db.query(sql, [id])` shape). An **empty** array literal `[]`
-  // is not evidence of a parameterized query — the driver cannot bind any
-  // values, so if `sql` was assembled with string interpolation the call
-  // is still injectable. #251 pinning: `conn.execute(&sql, [])` on
-  // rusqlite where `sql` is `format!("... {}", user_id)` MUST still fire.
-  if (call.arguments.length >= 2) {
-    const secondArg = call.arguments.find(a => a.position === 1);
-    if (secondArg?.expression) {
-      const expr = secondArg.expression.trim();
-      // Reject an empty array literal (possibly with whitespace inside).
-      // Genuine parameterized-query calls always pass ≥1 bound value.
-      if (expr.startsWith('[') && !/^\[\s*\]$/.test(expr)) {
-        return true;
-      }
-    }
-  }
+  // The values of a non-empty array are bound; in JS/TS the query text beside
+  // them is judged on its own (#1893).
+  return bindsArray(call) && (!isJsLanguage(language) || isFixedText(queryArg));
+}
 
-  return false;
+function isJsLanguage(language: string | undefined): boolean {
+  return language === 'javascript' || language === 'typescript';
+}
+
+/** One JS/TS string literal and nothing else: not `'a' + x + 'b'` or a template with a `${`. */
+function isFixedText(arg: ArgumentInfo | undefined): boolean {
+  const text = (arg?.expression ?? arg?.literal ?? '').trim();
+  return /^(?:"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|`(?:[^`\\$]|\\[^]|\$(?!\{))*`)$/.test(text);
+}
+
+/**
+ * Is the second argument a non-empty array literal, as in `db.query(sql, [id])`?
+ * Its values are bound; the query text beside them is not. An **empty** `[]`
+ * binds nothing: `conn.execute(&sql, [])` is judged like a call without it (#251).
+ */
+function bindsArray(call: CallInfo): boolean {
+  const values = call.arguments.find(a => a.position === 1)?.expression?.trim() ?? '';
+  return values.startsWith('[') && !/^\[\s*\]$/.test(values);
+}
+
+/**
+ * The dangerous arguments of a sink call. For a JS/TS query beside an array of
+ * bound values, the query text only (#1893).
+ */
+function dangerousPositions(call: CallInfo, pattern: SinkPattern, language: string | undefined): number[] {
+  const positions = pattern.arg_positions;
+  if (pattern.type !== 'sql_injection' || !isJsLanguage(language) || !bindsArray(call)) return positions;
+  const query = positions?.length ? Math.min(...positions) : 0;
+  // The array is itself the argument that the sink names.
+  return query === 1 ? positions : [query];
 }
 
 /**
@@ -3358,7 +3374,7 @@ function findSinks(
         }
 
         // Skip parameterized queries (safe pattern for SQL injection)
-        if (isParameterizedQueryCall(call, pattern)) {
+        if (isParameterizedQueryCall(call, pattern, language)) {
           continue;
         }
 
@@ -3749,7 +3765,7 @@ function findSinks(
             callColumn: call.location.column,
             confidence,
             method: call.method_name,
-            argPositions: pattern.arg_positions,
+            argPositions: dangerousPositions(call, pattern, language),
             class: simpleClass,
           });
         }

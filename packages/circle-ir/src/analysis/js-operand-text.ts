@@ -50,6 +50,8 @@ export interface JsOperandScope extends JsNameFacts {
   binds(name: string): boolean;
   /** True when the file defines a function named `name`. */
   definesFunction(name: string): boolean;
+  /** True when `name` is an object or array of constants that the file never changes (`COLUMNS`). */
+  isConstantTable(name: string): boolean;
 }
 
 const RAW: JsOperandVerdict = { kind: 'raw' };
@@ -603,6 +605,11 @@ export function jsOperandVerdict(text: string, name: string, scope: JsOperandSco
       from = masked.indexOf(name, end);
       continue;
     }
+    // #1893: `name ? 'DESC' : 'ASC'`, `COLUMNS[name]`: it picks the value only.
+    if (onlySelects(text, masked, from, end, scope)) {
+      from = masked.indexOf(name, end);
+      continue;
+    }
     const v = chainVerdict(text, masked, name, end, scope);
     if (!v || v.kind === 'raw') return RAW;
     if (v.kind === 'mapped') callees.push(...v.callees);
@@ -610,6 +617,110 @@ export function jsOperandVerdict(text: string, name: string, scope: JsOperandSco
   }
   if (!seen) return RAW;
   return callees.length > 0 ? { kind: 'mapped', callees } : NONE;
+}
+
+/** An assignment in masked text: not a comparison and not an arrow. */
+const ASSIGNS = /(?<![=!<>])=(?![=>])/;
+
+/** Index of the bracket that opens around `at` in masked text, or -1. */
+function enclosingBracket(masked: string, at: number): number {
+  let depth = 0;
+  for (let i = at - 1; i >= 0; i--) {
+    const c = masked[i];
+    if (c === ')' || c === ']' || c === '}') depth++;
+    else if ((c === '(' || c === '[' || c === '{') && depth-- === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * #1893: true when the operand at `from`..`end` in masked text only chooses
+ * between other values, with every call or bracket around it: it is part of the
+ * test of a `test ? a : b`, of the left side of an `&&` (kept only when it is
+ * falsy), or of the key read from a table of constants (`COLUMNS[name]`); or
+ * when the steps after such a bracket keep no text (`[...name].map(() => '?')`).
+ * Text with a `/` (a comment, a regex literal or a division) is not judged.
+ */
+function onlySelects(text: string, masked: string, from: number, end: number, scope: JsOperandScope): boolean {
+  if (masked.includes('/')) return false;
+  // Whether a `?` / an `&&` further right in this bracket still tests the operand.
+  let ternary = true;
+  let and = true;
+  for (let i = end; i < masked.length; i++) {
+    const c = masked[i]!;
+    const next = masked[i + 1];
+    if (c === '(' || c === '[' || c === '{') {
+      i = closingBracket(masked, i);
+      if (i < 0) return false;
+    } else if (c === ')' || c === ']') {
+      const open = enclosingBracket(masked, from);
+      if (open < 0 || ASSIGNS.test(masked.slice(open, from))) return false;
+      if (c === ']' && scope.isConstantTable(nameBefore(masked, open))) return true;
+      // `'?,'.repeat(name.length)` and `Array.from(name, () => '?')`.
+      if (c === ')' && (/\.\s*repeat\s*$/.test(masked.slice(0, open)) || fillsFromCallback(text, masked, open, i))) return true;
+      // `[...name].map(() => '?')`, `Array(name.length).fill('?')`.
+      if (chainVerdict(text, masked, '', i + 1, UNKNOWN_VALUE)?.kind === 'none') return true;
+      from = open;
+      ternary = and = true;
+    } else if (c === '}') {
+      // Only the `{ length: name.length }` of an `Array.from`.
+      const open = enclosingBracket(masked, from);
+      if (open < 0 || !/(?<![\w$.])Array\.from\(\s*$/.test(masked.slice(0, open))) return false;
+      from = open;
+      ternary = and = false;
+    } else if (c === ';') {
+      return false;
+    } else if (c === ',' || c === ':') {
+      // The next argument or branch.
+      ternary = and = false;
+    } else if (c === '=') {
+      // An assignment, or an arrow whose parameter this is.
+      if (next !== '=') return false;
+      while (masked[i + 1] === '=') i++;
+    } else if ((c === '!' || c === '<' || c === '>') && next === '=') {
+      while (masked[i + 1] === '=') i++;
+    } else if (c === '|' && next === '|') {
+      // `a || b && c` tests `b` only.
+      and = false;
+      i++;
+    } else if (c === '&' && next === '&') {
+      if (masked[i + 2] === '=') return false;
+      if (and) return true;
+      i++;
+    } else if (c === '?') {
+      if (next === '?' || (next === '.' && !/\d/.test(masked[i + 2] ?? ''))) i++;
+      // `name?: string` is a parameter.
+      else if (masked[skipSpace(masked, i + 1)] === ':') return false;
+      else if (ternary) return true;
+    }
+  }
+  return false;
+}
+
+/** A value of which nothing is known: only a step that drops all text (`.map(() => '?')`) drops it. */
+const UNKNOWN_VALUE: JsOperandScope = {
+  isCounted: () => false,
+  isRequestRead: () => false,
+  mayHoldObject: () => true,
+  binds: () => true,
+  definesFunction: () => true,
+  isConstantTable: () => false,
+};
+
+/** True when `open`..`close` in masked text are the arguments of `Array.from(x, () => '?')`. */
+function fillsFromCallback(text: string, masked: string, open: number, close: number): boolean {
+  if (!/(?<![\w$.])Array\.from\s*$/.test(masked.slice(0, open))) return false;
+  const args = masked.slice(open + 1, close);
+  const commas = topLevelCommas(args);
+  if (commas.length !== 1) return false;
+  const callback = commas[0]! + 1;
+  return isConstantCallback(text.slice(open + 1 + callback, close), args.slice(callback));
+}
+
+/** The plain name that the bracket at `open` in masked text reads from (`COLUMNS` in `COLUMNS[k]`, `COLUMNS?.[k]`), or ''. */
+function nameBefore(masked: string, open: number): string {
+  const m = /(?:^|[^\w$.#])([A-Za-z_$][\w$]*)\s*(?:\?\.)?\s*$/.exec(masked.slice(Math.max(0, open - 100), open));
+  return m?.[1] ?? '';
 }
 
 /**
@@ -844,15 +955,17 @@ export type JsValueAt = Pick<DFGDef, 'variable' | 'line' | 'column'>;
 const CONTINUES_EXPRESSION = /^(?:[[(`?:.+\-*\/%&|^<>=!,~]|(?:in|instanceof|as|satisfies)\b)/;
 
 /**
- * #1773: the whole value a JS/TS `x = …` def assigns, over all its lines;
- * undefined for any other def (`+=`, `push`, a loop variable, a pattern) or
- * when the end of the value cannot be found.
+ * #1773: the whole value a JS/TS `x = …` def assigns, over all its lines, or
+ * with `added` also what a `x += …` adds; undefined for any other def (`push`,
+ * a loop variable, a pattern) or when the end of the value cannot be found.
+ * The test of a `test ? a : b` value is blank unless `keepTest` is set.
  */
-export function jsAssignedValueText(def: JsValueAt, lineText: (line: number) => string | undefined): string | undefined {
+export function jsAssignedValueText(def: JsValueAt, lineText: (line: number) => string | undefined, options: { added?: boolean; keepTest?: boolean } = {}): string | undefined {
   const line = lineText(def.line);
   if (!line || def.column === undefined || !line.startsWith(def.variable, def.column)) return undefined;
-  if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(line.slice(def.column + def.variable.length))) return undefined;
-  const span = defValueSpan(def, lineText);
+  const written = line.slice(def.column + def.variable.length);
+  if (!/^\s*(?::[^=;()]+)?=(?![=>])/.test(written) && !(options.added && /^\s*\+=/.test(written))) return undefined;
+  const span = defValueSpan(def, lineText, options.keepTest);
   if (!span || span.open) return undefined;
   // A value that ends with its line goes on when the next code opens a bracket
   // or a template, or starts with an operator, `?`, `:` or `.`: `const v =

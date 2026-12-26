@@ -24,6 +24,7 @@ import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
 import type { InPlaceUpdateSpan } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
+import { constLookupTables } from './const-table-lookup.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
 import { jsTemplateContinuation } from './js-source-text.js';
@@ -312,12 +313,16 @@ export function propagateTaint(
         if (def.kind === 'param' && def.expression !== undefined) {
           return operandDropped(def.expression, via, jsExpressionLine(def.expression, def.line, lineText), true);
         }
-        const value = jsAssignedValueText(def, lineText);
+        const added = via !== def.variable;
+        const value = jsAssignedValueText(def, lineText, { added });
         // #1768: a parameter of a callback inside the value (`v` in
         // `safe = items.map((v) => escapeHtml(v))`) feeds it only through
         // what the callback returns, which the receiver's own link judges.
         if (value !== undefined && from?.kind === 'param' && from.line === def.line && paramOfCallbackIn(value, via)) return 'all';
-        return value === undefined || jsCallbackMayStore(value) ? undefined : operandDropped(value, via, def.line);
+        if (value === undefined || jsCallbackMayStore(value)) return undefined;
+        // #1893: `value` leaves out the test of a `test ? a : b`, which may be all that reads `via`.
+        return operandDropped(value, via, def.line) ??
+          operandDropped(jsAssignedValueText(def, lineText, { added, keepTest: true }), via, def.line);
       }
       : undefined,
   );
@@ -391,7 +396,8 @@ export function propagateTaint(
                 if (!arg.variable || compoundConcat) {
                   if (typeof arg.expression !== 'string' || arg.expression.length === 0) continue;
                   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${use.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`);
-                  if (!re.test(arg.expression)) continue;
+                  // #1893: `id` in the text `'… WHERE id = ? '` is no use of a variable.
+                  if (!re.test((jsLike ? maskJsLiterals(arg.expression) : undefined) ?? arg.expression)) continue;
                 }
                 // #1773: the argument keeps none of this operand's text for this
                 // sink (`ids.map(() => '?').join(',')`, `ids.length`).
@@ -2507,6 +2513,7 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     for (const m of code.matchAll(writes)) if (!at.has(m.index)) return false;
     return true;
   };
+  const tables = constLookupTables(code, 'javascript');
   const counted = new Map<string, boolean>();
   const mayHold = new Map<string, boolean>();
   const requestRead = new Map<string, boolean>();
@@ -2567,6 +2574,7 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
       return v;
     },
     definesFunction,
+    isConstantTable: name => tables.has(name),
   };
   return scope;
 }
