@@ -850,23 +850,40 @@ export class CrossFileResolver {
     }
 
     // Python: the same. `upload.read(n)` is a method of that object, not the
-    // function `read` in the project's `setup.py`. Without an import (`import *`, a
+    // function `read` in the project's `setup.py`. Without an import (a
     // parameter) `files.load(name)` can still mean a module of that very name.
-    if (lang === 'python' && !this.isPythonModuleReceiver(fromFile, receiver)) {
-      return this.resolveByMethodName(call, fromFile, 'method')
-        ?? this.resolveByMethodName(call, fromFile, 'function', receiver.split('.').pop());
+    if (lang === 'python') {
+      const ofModule = (): ResolvedCall | undefined => this.resolveByMethodName(call, fromFile, 'function', receiver.split('.').pop());
+      if (!this.isPythonModuleReceiver(fromFile, receiver)) return this.resolveByMethodName(call, fromFile, 'method') ?? ofModule();
+      return ofModule() ?? this.resolveByMethodName(call, fromFile);
     }
 
     // Fallback: search by method name
     return this.resolveByMethodName(call, fromFile);
   }
 
-  /** Can `receiver` stand for a module: is it, or does it start with, a name the file imports? A star import can bring any name. */
+  /** Can `receiver` stand for a module: is it, or does it start with, a name the file imports? */
   private isPythonModuleReceiver(file: string, receiver: string): boolean {
     if (!/^\w+(?:\.\w+)*$/.test(receiver)) return false;
-    const names = (this.fileIRs.get(file)?.imports ?? []).map(i => i.alias ?? i.imported_name.split('.').pop());
     const parts = receiver.split('.');
-    return names.includes('*') || names.includes(parts[0]) || names.includes(parts[parts.length - 1]);
+    return this.importsPythonName(file, parts[0], new Set()) || this.importsPythonName(file, parts[parts.length - 1], new Set());
+  }
+
+  /**
+   * Does the Python file import `name`? `from pkg import *` brings what `pkg`
+   * imports, and a module inside `pkg`; it says nothing about other names.
+   */
+  private importsPythonName(file: string, name: string, visited: Set<string>): boolean {
+    if (visited.has(file)) return false;
+    visited.add(file);
+    const imports = this.fileIRs.get(file)?.imports ?? [];
+    if (imports.some(i => !i.is_wildcard && (i.alias ?? i.imported_name.split('.').pop()) === name)) return true;
+    return imports.some((i) => {
+      if (!i.is_wildcard || !i.from_package) return false;
+      if (this.resolvePythonModuleFile(file, joinPythonModuleSpec(i.from_package, name))) return true;
+      const from = this.resolvePythonModuleFile(file, i.from_package);
+      return !!from && this.importsPythonName(from, name, visited);
+    });
   }
 
   /**
