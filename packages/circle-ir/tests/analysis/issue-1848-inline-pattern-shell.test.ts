@@ -5,8 +5,10 @@
  * #1849): a pattern lets the name of any program through, so a shell that runs
  * it, or a list that a shell joins after `;` or `|`, keeps `command_injection`.
  * A value of safe characters is dangerous only where it is the program: the
- * first word, after `sh -c` or `env`, or after a separator under a shell. As
- * an argument it stays quiet, whatever the program (#1894 review).
+ * first word, after `sh -c`, `env` or `sudo -u app`, after a separator or a
+ * keyword under a shell, or in a command that `find -exec`, `ssh host`,
+ * `docker exec` or `npm run` runs. As an argument it stays quiet (#1894
+ * review), and so does a separator inside quotes (#1910).
  */
 
 import { describe, it, beforeAll, expect } from 'vitest';
@@ -170,6 +172,118 @@ describe('cognium-dev #1848 an inline pattern check and a named one agree on com
       const named = await analyze(handler(SAFE_NAMED, sink), 'h.js', 'javascript');
       expect(commandFlows(inline).length).toBeGreaterThan(0);
       expect(commandFlows(named).length).toBeGreaterThan(0);
+    });
+  }
+
+  // #1894 review, round 4: after an inline check the value is still the
+  // program after a wrapper option that takes a value, after a shell keyword
+  // or group, and in a command that a program runs from a later word.
+  const inlineStillProgram: Array<[string, string]> = [
+    ['after sudo -u', "exec('sudo -u app ' + name);"],
+    ['after sudo -g', "exec('sudo -g staff ' + name);"],
+    ['after nice -n 5', "exec('nice -n 5 ' + name);"],
+    ['after timeout -s KILL 5', "exec('timeout -s KILL 5 ' + name);"],
+    ['after env -u X', "exec('env -u X ' + name);"],
+    ['after ionice -c 2', "exec('ionice -c 2 ' + name);"],
+    ['after chroot and its directory', "exec('chroot /srv/jail ' + name);"],
+    ['after xargs -I {}', "exec('ls | xargs -I {} ' + name + ' {}');"],
+    ['after parallel', "exec('parallel ' + name + ' ::: a b');"],
+    ['after if … then', "exec('if true; then ' + name + '; fi');"],
+    ['after do', "exec('for f in a b; do ' + name + '; done');"],
+    ['after else', "exec('if false; then ls; else ' + name + '; fi');"],
+    ['after elif', "exec('if false; then ls; elif ' + name + '; then ls; fi');"],
+    ['after while', "exec('while ' + name + '; do sleep 1; done');"],
+    ['in a group', "exec('{ ' + name + '; }');"],
+    ['after !', "exec('! ' + name);"],
+    ['in a subshell', "exec('( ' + name + ' )');"],
+    ['after an escaped newline', "exec('echo hi\\n' + name);"],
+    ['after find -exec', "exec('find . -name x -exec ' + name + ' {} \\\\;');"],
+    ['after find -execdir', "exec('find . -execdir ' + name + ' {} +');"],
+    ['after find -ok', "exec('find . -ok ' + name + ' {} \\\\;');"],
+    ['after ssh host', "exec('ssh host ' + name);"],
+    ['after ssh with options and a host', "exec('ssh -p 22 -t host ' + name);"],
+    ['after watch -n1', "exec('watch -n1 ' + name);"],
+    ['after docker exec and a container', "exec('docker exec app ' + name);"],
+    ['after docker run and an image', "exec('docker run --rm alpine ' + name);"],
+    ['after kubectl exec and --', "exec('kubectl exec pod -- ' + name);"],
+    ['as the script of node', "exec('node ' + name);"],
+    ['as the script of python3', "exec('python3 ' + name + '.py');"],
+    ['as a make target', "exec('make ' + name);"],
+    ['as an npm script', "exec('npm run ' + name);"],
+    ['after npx', "exec('npx ' + name);"],
+    ['in $( ) inside double quotes', "exec('echo \"$(' + name + ')\"');"],
+    ['in backticks inside double quotes', "exec('echo \"`' + name + '`\"');"],
+  ];
+  for (const [label, sink] of inlineStillProgram) {
+    it(`reported, inline and named, a value of letters and digits that can still be the program: ${label}`, async () => {
+      const inline = await analyze(handler(SAFE_INLINE, sink), 'h.js', 'javascript');
+      const named = await analyze(handler(SAFE_NAMED, sink), 'h.js', 'javascript');
+      expect(commandFlows(inline).length).toBeGreaterThan(0);
+      expect(commandFlows(named).length).toBeGreaterThan(0);
+    });
+  }
+
+  // An argument stays quiet after an inline check, as on main, and so does a
+  // separator inside quotes (#1910).
+  const inlineArgument: Array<[string, string]> = [
+    ['ls', "exec('ls ' + name);"],
+    ['grep x', "exec('grep x ' + name);"],
+    ['ping -c 1', "exec('ping -c 1 ' + name);"],
+    ['ssh to the value as the host', "exec('ssh ' + name);"],
+    ['ssh -p 22 to the value as the host', "exec('ssh -p 22 ' + name);"],
+    ['sudo git log', "exec('sudo git log ' + name);"],
+    ['timeout 5 git log', "exec('timeout 5 git log ' + name);"],
+    ['find -name', "exec('find . -name ' + name);"],
+    ['node with a script', "exec('node app.js ' + name);"],
+    ['docker inspect', "exec('docker inspect ' + name);"],
+    ['& inside double quotes', "exec('curl \"http://h/x?a=1&id=' + name + '\"');"],
+    ['( inside double quotes', "exec('git commit -m \"release (' + name + ')\"');"],
+    ['| inside double quotes', "exec('grep -E \"a|' + name + '\" f.txt');"],
+    ['; inside single quotes', "exec(\"grep 'a;b' \" + name);"],
+  ];
+  for (const [label, sink] of inlineArgument) {
+    it(`a value of letters and digits as an argument stays quiet inline: ${label}`, async () => {
+      const r = await analyze(handler(SAFE_INLINE, sink), 'h.js', 'javascript');
+      expect(commandFlows(r)).toHaveLength(0);
+    });
+  }
+
+  // #1910: in the named form the word after an option is its value, not an
+  // argument of the listed subcommand, so it keeps main's answer.
+  const namedOptionValue: Array<[string, string]> = [
+    ['git log --output', "exec('git log --output ' + name);"],
+    ['systemctl status -H', "exec('systemctl status -H ' + name);"],
+    ['docker inspect -f', "exec('docker inspect -f ' + name + ' x');"],
+    ['npm view --registry', "exec('npm view lodash --registry ' + name);"],
+  ];
+  for (const [label, sink] of namedOptionValue) {
+    it(`reported in the named form, the value of an option: ${label}`, async () => {
+      const r = await analyze(handler(SAFE_NAMED, sink), 'h.js', 'javascript');
+      expect(commandFlows(r).length).toBeGreaterThan(0);
+    });
+  }
+
+  it('the named form still clears a listed subcommand after --', async () => {
+    const r = await analyze(handler(SAFE_NAMED, "exec('git log -- ' + name);"), 'h.js', 'javascript');
+    expect(commandFlows(r)).toHaveLength(0);
+  });
+
+  // #1910: a pattern with a long count still lets a leading "-" through when
+  // its first character class has one; the named form then keeps main's answer.
+  const dashedCounts: Array<[string, string, boolean]> = [
+    ['[\\w-]{4,}', '/^[\\w-]{4,}$/', true],
+    ['[0-9a-f-]{36}', '/^[0-9a-f-]{36}$/', true],
+    ['[\\w.-]{5,12}', '/^[\\w.-]{5,12}$/', true],
+    ['an optional first class with a "-"', '/^[-a-z]?[a-z0-9]{8,}$/', true],
+    ['[a-z0-9]{4,}', '/^[a-z0-9]{4,}$/', false],
+    ['[a-z][a-z0-9-]{3,}', '/^[a-z][a-z0-9-]{3,}$/', false],
+  ];
+  for (const [label, pattern, dashed] of dashedCounts) {
+    it(`named form, ${label}: ${dashed ? 'reported, a leading "-" gets through' : 'quiet, no leading "-"'}`, async () => {
+      const check = `  const re = ${pattern}; if (!re.test(name)) return res.status(400).end();`;
+      const r = await analyze(handler(check, "exec('git log ' + name);"), 'h.js', 'javascript');
+      if (dashed) expect(commandFlows(r).length).toBeGreaterThan(0);
+      else expect(commandFlows(r)).toHaveLength(0);
     });
   }
 
