@@ -110,6 +110,9 @@ describe('CsrfProtectionDisabledPass', () => {
       ['a class built on it behind a login', "class Base(View):\n    @csrf_exempt\n    def dispatch(self, request):\n        return super().dispatch(request)\n\nclass Pay(Base):\n    def post(self, request):\n        pay(request.POST)\n\npay = login_required(Pay.as_view())"],
       ['another name behind a login', "@csrf_exempt\ndef v(request):\n    return save(request)\n\nw = v\nurls = [path('x', login_required(w))]"],
       ['a login put on a class by method_decorator', "class V(View):\n    @csrf_exempt\n    def post(self, request):\n        return save(request)\n\nW = method_decorator(login_required, name='dispatch')(V)"],
+      ['a REST view with its bases on several rows', "class V(\n    Mixin,\n    APIView,\n):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
+      ['a REST view with a class built on it that takes a token', "class V(APIView):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)\n\nclass W(V):\n    authentication_classes = [TokenAuthentication]"],
+      ['a REST view that names another view with a token', "class V(APIView):\n    @csrf_exempt\n    def post(self, request):\n        return W().post(request)\n\nclass W(APIView):\n    authentication_classes = [TokenAuthentication]"],
       ['a class, which is not read', '@csrf_exempt\nclass V(View):\n    pass'],
     ])('is critical for a view that uses the session: %s', (_name, code) => {
       const [finding] = run(code, 'python').findings;
@@ -125,6 +128,7 @@ describe('CsrfProtectionDisabledPass', () => {
       ['a local value with the name of another view', '@csrf_exempt\ndef v(request):\n    profile = find(request.body)\n    profile.save()\n\ndef profile(request):\n    return show(request.user)'],
       ['a session in the next view', '@csrf_exempt\ndef v(request):\n    return 1\n\ndef w(request):\n    pay(request.user)'],
       ['a REST view that takes a token only', "class V(APIView):\n    authentication_classes = [authentication.TokenAuthentication]\n    permission_classes = [IsAuthenticated]\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
+      ['a REST view that inherits its token', "class Base(APIView):\n    authentication_classes = [TokenAuthentication]\n\nclass V(Base):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a REST function view without a sign-in', "@csrf_exempt\n@api_view(['POST'])\n@authentication_classes([])\ndef v(request):\n    send(request.data)"],
       ['a class built on it that does not either', "class Base(View):\n    @csrf_exempt\n    def dispatch(self, request):\n        return super().dispatch(request)\n\nclass Hook(Base):\n    def post(self, request):\n        save(request.body)"],
     ])('is medium for a view that does not: %s', (_name, code) => {

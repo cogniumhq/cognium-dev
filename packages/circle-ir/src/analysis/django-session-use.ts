@@ -19,7 +19,7 @@ const LOGIN_NAME_RE = new RegExp(`(?<![\\w])${LOGIN_NAME}(?![\\w])`, 'i');
 const LOGIN_CALL_RE = new RegExp(
   `(?<![\\w])(?:${LOGIN_NAME}|method_decorator\\s{0,9}\\(\\s{0,9}${LOGIN_NAME}[^()]{0,99}\\))\\s*\\(`, 'gi');
 /** Django REST Framework: a view of it, and the two lists that say who may call. */
-const REST_VIEW_RE = /^@(?:\w+\.)*(?:api_view|action|permission_classes)\b|^class\b[^\n]*\b\w*(?:APIView|ViewSet)\b|^permission_classes\s*=/;
+const REST_VIEW_RE = /^@(?:\w+\.)*(?:api_view|action|permission_classes)\b|^class\b[^]*\b\w*(?:APIView|ViewSet)\b|^permission_classes\s*=/;
 const REST_AUTH_RE = /^(?:@(?:\w+\.)*authentication_classes\b|authentication_classes\s*(?::[^=]*)?=)([^]*)$/;
 /** A way to sign in that a browser does not add to a request by itself. */
 const OWN_TOKEN_RE = /^(?!\w*(?:cookie|session))\w*(?:Token|JWT|Api_?Key|Signature|HMAC|OAuth2?)\w*$/i;
@@ -93,12 +93,15 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
 
   // Classes by what they are built from, values by what they are another name of.
   const namedIn = new Map<string, Block[]>();
+  const builtOn = new Map<Block, Set<string>>();
   const atRow = new Map(blocks.map((b) => [b.row, b]));
   for (const s of statements) {
     const b = atRow.get(s.row);
     if (!b || b.parent || b.kind === 'def') continue;
     const from = b.kind === 'class' ? s.text.replace(/^class\s+\w+/, '') : /=\s*(\w+(?:\.as_view\([^()]*\))?)\s*$/.exec(s.text)?.[1] ?? '';
-    for (const word of new Set(from.match(/\w+/g))) namedIn.set(word, [...(namedIn.get(word) ?? []), b]);
+    const words = new Set(from.match(/\w+/g));
+    if (b.kind === 'class') builtOn.set(b, words);
+    for (const word of words) namedIn.set(word, [...(namedIn.get(word) ?? []), b]);
   }
 
   // `login_required(view)` in the list of addresses, `user_passes_test(f)(View.as_view())`.
@@ -163,13 +166,15 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
       }
     }
     if ([...names].some((n) => wrapped.has(n))) return true;
+    // Its own way to sign in, or one it inherits. That of another view says nothing.
+    const origins = new Set<Block>([view]);
+    for (const b of origins) for (const name of builtOn.get(b) ?? []) for (const base of named.get(name) ?? []) origins.add(base);
+    const token = [...origins].some((b) => factsOf(b).token);
     let rest = false;
-    let token = false;
     for (const part of seen) {
       const known = factsOf(part);
       if (known.session) return true;
       rest ||= known.rest;
-      token ||= known.token;
       for (const name of known.names) for (const next of named.get(name) ?? []) seen.add(next);
     }
     return rest && !token;
