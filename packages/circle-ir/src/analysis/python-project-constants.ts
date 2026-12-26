@@ -284,7 +284,7 @@ function mayHoldModule(filePath: string, { names, body }: Imports, target: reado
 }
 
 /** Python files of the project, by module path. */
-class ModuleIndex {
+export class PythonModuleIndex {
   private readonly files = new Map<string, string[]>();
   private readonly byLeaf = new Map<string, string[]>();
 
@@ -466,7 +466,7 @@ export async function pythonFixedImports(
   const parsers = python.filter(f => XML_PARSE_RE.test(f.code));
   if (parsers.length === 0) return out;
 
-  const index = new ModuleIndex(python);
+  const index = new PythonModuleIndex(python);
   const codeOf = new Map(python.map(f => [f.filePath, f.code] as const));
   const paths = [...codeOf.keys()];
   const code = (file: string): string => codeOf.get(file) ?? '';
