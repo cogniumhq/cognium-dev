@@ -48,6 +48,14 @@ export function fixesUrlScheme(expr: string): boolean {
   return false;
 }
 
+/** Whether `expr` is the address of a file made in the page, `URL.createObjectURL(…)`, and nothing beside it. */
+export function isBlobUrl(expr: string): boolean {
+  let e = expr.trim();
+  if (e.endsWith(';')) e = e.slice(0, -1).trimEnd();
+  const call = /^(?:(?:window|self|globalThis)\.)?(?:URL|webkitURL)\.createObjectURL\(/.exec(e);
+  return call !== null && closeOf(e, call[0].length - 1) === e.length;
+}
+
 /** A read of the page's own URL or path, or of the referrer, as a whole. */
 const PAGE_URL_READ = new RegExp(
   [

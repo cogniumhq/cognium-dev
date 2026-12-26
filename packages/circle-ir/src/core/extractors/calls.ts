@@ -1056,10 +1056,20 @@ const DOM_XSS_ASSIGNMENT_PROPERTIES = new Set([
 ]);
 
 /**
+ * Receiver type of the synthetic call for a DOM write `el.href = expr`
+ * (#1915). The sink is registered on it, and the flows into it are kept under
+ * the rules for a JSX `href` (`gateJsxUrlAttributeFlows`).
+ */
+export const DOM_URL_PROPERTY_RECEIVER = 'DOMUrlProperty';
+
+/** `location.href = …`, `window.location.href = …`: a navigation, reported as an open redirect. */
+const LOCATION_OBJECT = /(?:^|[.\s])location$/;
+
+/**
  * Emit a synthetic CallInfo for DOM property assignments that are XSS sinks.
  *
  * Matches `<obj>.<prop> = <expr>` where `<prop>` is in
- * `DOM_XSS_ASSIGNMENT_PROPERTIES`. The synthetic call has method=`<prop>`,
+ * `DOM_XSS_ASSIGNMENT_PROPERTIES`, or is `href` of anything but `location`. The synthetic call has method=`<prop>`,
  * receiver=`<obj>` text, single argument=`<expr>`.
  */
 function extractDomPropertyAssignmentSink(node: Node): CallInfo | null {
@@ -1073,16 +1083,19 @@ function extractDomPropertyAssignmentSink(node: Node): CallInfo | null {
   if (!propertyNode) return null;
 
   const propertyName = getNodeText(propertyNode);
-  if (!DOM_XSS_ASSIGNMENT_PROPERTIES.has(propertyName)) return null;
+  const isUrl = propertyName === 'href';
+  if (!isUrl && !DOM_XSS_ASSIGNMENT_PROPERTIES.has(propertyName)) return null;
 
   const receiver = objectNode ? getNodeText(objectNode) : null;
   const expression = getNodeText(rightNode);
   const { variable, literal } = analyzeJSArgument(rightNode);
+  if (isUrl && (literal !== null || receiver === null || LOCATION_OBJECT.test(receiver))) return null;
   const enclosingFunc = findJSEnclosingFunction(node);
 
   return {
     method_name: propertyName,
     receiver,
+    ...(isUrl ? { receiver_type: DOM_URL_PROPERTY_RECEIVER } : {}),
     arguments: [
       {
         position: 0,
