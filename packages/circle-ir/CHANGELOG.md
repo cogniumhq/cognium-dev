@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS/TS: a `Map` that lives in one function is no longer `cache_poisoning` because of another use of its name (#1876).** `const named = new Map(); named.set(k, req.query.v);` in one function was reported when another function had a parameter called `named`, passed its own `named` to a call, or when it hid a `Map` of the module. The name is now looked up in the scopes around the write. A `Map` of the module, one that is kept elsewhere or passed on, and one that is made once around the request handlers are still reported.
+
 ## [4.32.0] - 2026-12-26
 
 ### Fixed
