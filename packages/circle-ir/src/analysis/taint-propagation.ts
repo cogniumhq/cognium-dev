@@ -30,6 +30,7 @@ import { jsTemplateContinuation } from './js-source-text.js';
 import { JS_PASS_THROUGH_STEPS, JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
 import { jsPassThroughRoot } from './js-array-steps.js';
 import { laterArgumentRows } from './argument-rows.js';
+import { readsMessageData, windowMessageHandlers } from './js-message-events.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -341,14 +342,19 @@ export function propagateTaint(
 
   /**
    * #1928: whether the member read `path` (`o.html`) reads the value `use`
-   * holds. A parameter does not count: `req` carries more than its input. Nor
-   * does a property an object literal fills with something else.
+   * holds. A parameter does not count: `req` carries more than its input. The
+   * `data` of a window's `message` event does. Nor does a property an object
+   * literal fills with something else.
    */
+  let messageHandlers: ReturnType<typeof windowMessageHandlers> | undefined;
   const memberOf = (path: string, use: DFGUse): boolean => {
     const [root, name] = path.split(/\??\./, 2);
     if (root !== use.variable || !name || use.def_id === null) return false;
     const def = defById.get(use.def_id);
-    if (!def || def.kind === 'param') return false;
+    if (!def) return false;
+    if (def.kind === 'param') {
+      return readsMessageData(messageHandlers ??= windowMessageHandlers(sourceCode ?? ''), path, def.line);
+    }
     const value = jsAssignedValueText(def, lineText);
     const held = value === undefined ? undefined : jsObjectLiteralMember(value, name);
     if (held === undefined) return true;
