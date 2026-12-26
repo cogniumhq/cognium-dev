@@ -4,7 +4,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyzeProject } from '../../src/analyzer.js';
 import { generateFindings } from '../../src/analysis/findings.js';
-import { dropJsTestToProductionTaintPaths } from '../../src/analysis/test-to-production-taint-gate.js';
+import { dropTestToProductionTaintPaths } from '../../src/analysis/test-to-production-taint-gate.js';
 
 describe('cognium-dev #1187 — test-source vs production-source (issue acceptance)', () => {
   beforeAll(async () => {
@@ -86,7 +86,7 @@ test('walk', () => {
       { code: prodRunner, filePath: 'src/lib/runner-prod.ts', language: 'typescript' },
     ]);
     const paths = (r.taint_paths ?? []).filter(p => p.sink.type === 'path_traversal');
-    const filtered = dropJsTestToProductionTaintPaths(paths);
+    const filtered = dropTestToProductionTaintPaths(paths);
     expect(paths.length).toBeGreaterThan(0);
     expect(filtered.length).toBe(paths.length);
     expect(paths.every(p => p.source.file !== 'src/lib/export.test.ts')).toBe(true);
@@ -105,7 +105,7 @@ test('walk', () => {
     ]);
     const prodOnly = (rProd.taint_paths ?? []).filter(p => p.sink.type === 'path_traversal');
     const allPaths = (rAll.taint_paths ?? []).filter(p => p.sink.type === 'path_traversal');
-    const afterGate = dropJsTestToProductionTaintPaths(allPaths);
+    const afterGate = dropTestToProductionTaintPaths(allPaths);
     const testSourced = afterGate.filter(p => p.source.file === 'src/lib/runner.test.ts');
     expect(testSourced).toHaveLength(0);
     expect(afterGate.length).toBeGreaterThanOrEqual(prodOnly.length);
@@ -124,6 +124,6 @@ test('walk', () => {
         confidence: 1,
       },
     ];
-    expect(dropJsTestToProductionTaintPaths(synthetic)).toHaveLength(1);
+    expect(dropTestToProductionTaintPaths(synthetic)).toHaveLength(1);
   });
 });
