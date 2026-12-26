@@ -24,7 +24,7 @@ import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
 import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
-import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
+import { closingParen, jsLoopBindingAt } from '../analysis/js-loop-binding.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
@@ -4428,7 +4428,7 @@ export class CrossFileResolver {
         if (reachable.defIds.has(d.id)) continue;
         if (!chains.some(ch => ch.to_def === d.id && reachable.defIds.has(ch.from_def))) continue;
         const value = jsDefValueText(text, d.variable, d.column);
-        if (value === undefined || crossFileCallees.some(m => new RegExp(`(?<![\\w$])${escapeRegExp(m)}\\s*\\(`).test(value))) continue;
+        if (value === undefined || crossFileCallees.some(m => jsValueIsCallOf(value, m))) continue;
         reachable.defIds.add(d.id);
         reachable.names.add(d.variable);
         const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
@@ -5316,6 +5316,16 @@ function sanitizedAssignment(
 function literalOnlyAssignment(line: string, variable: string): boolean {
   const m = new RegExp(`(?:^|[^\\w$.])${escapeRegExp(variable)}\\s*(?::[^=]+)?=(?!=)\\s*(.+?);?\\s*$`).exec(line);
   return m !== null && LITERAL_RHS.test(m[1]!.trim());
+}
+
+/** True when the whole of `value` is one call of `callee`: `other(v)`, `await lib.other(v)`, not `other(v) + ''`. */
+function jsValueIsCallOf(value: string, callee: string): boolean {
+  const text = value.trim().replace(/^await\s+/, '').replace(/;$/, '').trimEnd();
+  const open = text.indexOf('(');
+  if (open < 0) return false;
+  const name = text.slice(0, open).trim();
+  if (!/^[\w$.]+$/.test(name) || name.slice(name.lastIndexOf('.') + 1) !== callee) return false;
+  return closingParen(text, open) === text.length;
 }
 
 /**

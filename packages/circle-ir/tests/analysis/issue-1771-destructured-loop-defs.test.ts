@@ -83,8 +83,8 @@ describe('#1771: the data-flow graph of a destructured loop variable', () => {
 });
 
 describe('#1771: a destructured loop value passed to another file', () => {
-  const lib = "const db = require('./db');\nexports.run = (sql) => db.query(sql);\n";
-  const app = (body: string) => `const { run } = require('./lib');
+  const lib = "const db = require('./db');\nexports.run = (sql) => db.query(sql);\nexports.other = (x) => 'n' + x;\n";
+  const app = (body: string) => `const { run, other } = require('./lib');
 const express = require('express');
 const app = express();
 app.get('/x', (req, res) => {
@@ -114,6 +114,17 @@ ${body}
   it('does not report a local of the loop body that no pattern name reaches', async () => {
     expect(await paths("  for (const [k, v] of Object.entries(req.query)) { const n = ledger.next(); run('SELECT ' + n); }")).toEqual([]);
   });
+  // A call into another file beside the name does not hide the name.
+  for (const [label, value] of [
+    ['before a cross-file call', "'SELECT ' + v + other('x')"],
+    ['after a cross-file call', "other('x') + 'SELECT ' + v"],
+    ['inside a cross-file call with text added', "other(v) + ''"],
+    ['between two cross-file calls', "other('x') + v + other('y')"],
+  ]) {
+    it(`still reports a body local that holds the pattern name ${label}`, async () => {
+      expect(await paths(`  for (const [k, v] of Object.entries(req.query)) { const n = ${value}; run(n); }`)).toHaveLength(1);
+    });
+  }
 });
 
 
