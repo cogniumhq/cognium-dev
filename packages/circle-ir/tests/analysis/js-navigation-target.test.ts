@@ -40,6 +40,7 @@ describe('location writes', () => {
     ['a helper that cuts the address', `function getParam(name) {\n  var url = window.location.href;\n  var m = url.match(new RegExp(name + '=([^&]+)'));\n  return m && m[1];\n}\nvar url = getParam('url');\nlocation.href = url;`, 7],
     ['a helper with a name of its own for it', `function getNext() {\n  const next = new URLSearchParams(location.search).get('next');\n  return next;\n}\nconst next = getNext();\nlocation.href = next;`, 6],
     ['a helper called in place', `function getNext() {\n  const next = location.hash.slice(1);\n  return next;\n}\nlocation.href = getNext();`, 5],
+    ['a class instance method', `class Nav {\n  get() { return location.hash.slice(1); }\n}\nconst n = new Nav();\nlocation.href = n.get();`, 5],
     ['a method of an object', `const utils = {\n  next() {\n    const next = location.hash.slice(1);\n    return next;\n  },\n};\nconst next = utils.next();\nlocation.href = next;`, 8],
     ['a method given as a function', `const utils = {\n  next: function () {\n    const next = location.hash.slice(1);\n    return next;\n  },\n};\nconst next = utils.next();\nlocation.href = next;`, 8],
   ])('reports %s', async (_name, code, line) => {
@@ -61,6 +62,8 @@ describe('location writes', () => {
     ['a name in a string', `const next = location.hash.slice(1);\nlocation.href = pages['next'];`],
     ['a helper that gives a fixed page', `function home() {\n  const url = location.hash.slice(1);\n  show(url);\n  return '/home';\n}\nconst url = home();\nlocation.href = url;`],
     ['a helper that gives the own address', `function here() {\n  const url = new URL(location.href);\n  url.hash = '';\n  return url.toString();\n}\nconst url = here();\nlocation.href = url;`],
+    ['lodash get when another object owns get', `const utils = {\n  get() { return location.hash.slice(1); },\n};\nlocation.href = _.get(config, 'home');`],
+    ['Map get on a fresh map', `const utils = {\n  get() { return location.hash.slice(1); },\n};\nlocation.href = new Map().get('a');`],
   ])('does not report %s', async (_name, code) => {
     expect(await redirects(code)).toEqual([]);
   });

@@ -136,6 +136,64 @@ export function jsNavigationTargets(source: string): (target: string, at: number
     return known;
   };
 
+  const trailingIdentifier = (text: string): string | undefined => {
+    let end = text.length;
+    while (end > 0 && /\s/.test(text[end - 1])) end--;
+    if (end === 0) return undefined;
+    let start = end;
+    while (start > 0 && /[\w$]/.test(text[start - 1])) start--;
+    if (start === end || !/[$A-Za-z_]/.test(text[start])) return undefined;
+    return text.slice(start, end);
+  };
+
+  /** Does a named method in a `{ … }` or class body return an address-bar part? */
+  const methodInScopeGivesPart = (scope: string, scopeAt: number, method: string): boolean => {
+    const escaped = method.replace(/\$/g, '\\$');
+    const head = new RegExp(
+      `\\b${escaped}\\s*(?:\\([^()]{0,400}\\)\\s*\\{|:\\s*(?:async\\s+)?(?:function\\b\\s*)?(?:\\([^()]{0,400}\\)|[A-Za-z_$][\\w$]*)\\s*=>)`,
+      'g',
+    );
+    for (const m of scope.matchAll(head)) {
+      const brace = m.index + m[0].lastIndexOf('{');
+      if (brace < m.index) continue;
+      const bodyFrom = brace + 1;
+      const body = scope.slice(bodyFrom, balancedEnd(scope, brace) - 1);
+      if ([...body.matchAll(/(?<![\w$.])return(?![\w$])/g)].some((r) => {
+        const at = scopeAt + bodyFrom + r.index + 6;
+        return kindOf(expressionAt(code, at), at) === 'part';
+      })) return true;
+    }
+    return false;
+  };
+
+  const classBodyOf = (name: string): { body: string; at: number } | undefined => {
+    const escaped = name.replace(/\$/g, '\\$');
+    const m = new RegExp(`\\bclass\\s+${escaped}\\b[^{]*\\{`).exec(code);
+    if (!m) return undefined;
+    const open = m.index + m[0].length - 1;
+    const bodyFrom = open + 1;
+    return { body: code.slice(bodyFrom, balancedEnd(code, open) - 1), at: bodyFrom };
+  };
+
+  /** A `.method(` call counts only when the receiver is a local value that defines that method. */
+  const receiverOwnsGivingMethod = (receiver: string, method: string, callAt: number): boolean => {
+    const id = trailingIdentifier(receiver);
+    if (!id) return false;
+    return visible(id, callAt).some((d) => {
+      const init = d.init?.trim() ?? '';
+      const initAt = code.indexOf(init, d.at);
+      if (init.startsWith('{') && initAt >= 0) {
+        const innerFrom = initAt + 1;
+        const inner = code.slice(innerFrom, balancedEnd(code, initAt) - 1);
+        return methodInScopeGivesPart(inner, innerFrom, method);
+      }
+      const fromNew = /^\s*new\s+([A-Za-z_$][\w$]*)\b/.exec(init);
+      if (!fromNew) return false;
+      const scoped = classBodyOf(fromNew[1]);
+      return scoped !== undefined && methodInScopeGivesPart(scoped.body, scoped.at, method);
+    });
+  };
+
   const kindOfDeclaration = (d: JsDeclaration): Kind => {
     let known = kinds.get(d);
     if (known === undefined) {
@@ -156,8 +214,10 @@ export function jsNavigationTargets(source: string): (target: string, at: number
       if (TAKES_PART_RE.test(text) || takesPart(text, own.index + own[0].length)) return 'part';
       kind = 'own';
     }
-    // A method of an object of this file: `utils.getParam('next')`.
-    for (const m of text.matchAll(/\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) if (givesPart(m[1])) return 'part';
+    // A method of an object of this file: `utils.getParam('next')`, not `_.get` on lodash.
+    for (const m of text.matchAll(/\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) {
+      if (receiverOwnsGivingMethod(text.slice(0, m.index), m[1], at + m.index)) return 'part';
+    }
     for (const m of text.matchAll(/(?<![\w$.])[A-Za-z_$][\w$]*/g)) {
       const declared = visible(m[0], at);
       if (declared.length === 0) {
