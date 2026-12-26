@@ -22,6 +22,7 @@ import { jsChainTextAt, jsReplaceChainVerdict, jsReplaceStripCredit } from './js
 import { jsNarrowLibraryCovers, jsNarrowLibraryNames } from './js-html-only-library.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from './constant-propagation/patterns.js';
 import { jsHelperCallCleansHtml } from './js-html-escape-helper.js';
+import type { JsCallPlace, JsWrapperLookup } from './js-sanitizer-wrapper.js';
 import {
   resolveIdentifierType,
   resolveCallReturnType,
@@ -117,6 +118,7 @@ export function analyzeTaint(
   language?: SupportedLanguage,
   code?: string,
   imports?: ReadonlyArray<ImportInfo>,
+  jsWrappers?: JsWrapperLookup,
 ): Taint {
   const sourceLines = code !== undefined ? code.split('\n') : undefined;
   const sources = findSources(calls, types, config.sources, sourceLines, language, imports);
@@ -128,7 +130,7 @@ export function analyzeTaint(
   const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types, jsBindings);
   const gatedSinks =
     language === 'csharp' ? dropCSharpObjectCarriedWaypoints(sinks, calls) : sinks;
-  const sanitizers = findSanitizers(calls, types, config.sanitizers, sourceLines, language);
+  const sanitizers = findSanitizers(calls, types, config.sanitizers, sourceLines, language, jsWrappers);
 
   return { sources, sinks: gatedSinks, sanitizers };
 }
@@ -5078,12 +5080,16 @@ export function isInDangerousPosition(
 /** Node `path` calls that build or tidy a path without confining it. */
 const JS_PATH_NON_SANITIZERS = new Set(['normalize', 'resolve']);
 
+/** JS/TS: a wrapper with more definitions, or more calls behind it, is generated code and gets no credit. */
+const MAX_CALLS_BEHIND_WRAPPER = 12;
+
 function findSanitizers(
   calls: CallInfo[],
   types: TypeInfo[],
   allPatterns: SanitizerPattern[],
   sourceLines?: string[],
   language?: SupportedLanguage,
+  jsWrappers?: JsWrapperLookup,
 ): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
   // A pattern scoped to other languages (`languages: ['rust']`) does not apply.
@@ -5137,7 +5143,8 @@ function findSanitizers(
   // #589: wrappers whose single inner call is a context-specific HTML encoder
   // (every same-named wrapper, so an overload cannot lend its credit).
   const wrapperEncoderOnly = new Map<string, boolean>();
-  for (const type of types) {
+  // JS/TS with a syntax tree: `jsWrapperCredit` below reads the returns instead (#1842).
+  for (const type of jsWrappers ? [] : types) {
     for (const method of type.methods) {
       const bodySize = method.end_line - method.start_line;
       if (bodySize < 0 || bodySize > 2) continue;
@@ -5339,31 +5346,32 @@ function findSanitizers(
     d !== call && d.location.line === call.location.line && d.location.column < call.location.column &&
     callsName(d.arguments[0]!.expression, call.method_name));
 
-  // Check method calls for sanitizer methods
-  for (const call of calls) {
-    if (jsDecodes.length > 0 && insideJsDecode(call)) continue;
+  // What a call counts as by its own name and receiver.
+  const creditOf = (call: CallInfo): TaintSanitizer[] => {
+    const credited: TaintSanitizer[] = [];
+    if (jsDecodes.length > 0 && insideJsDecode(call)) return credited;
     // Check if this call is to a method with @sanitizer annotation
     if (sanitizerMethods.has(call.method_name)) {
-      sanitizers.push({
+      credited.push({
         type: 'javadoc_sanitizer',
         method: formatSanitizerMethod(call),
         line: call.location.line,
         sanitizes: ['xss', 'sql_injection', 'path_traversal', 'command_injection', 'ssrf'], // Generic sanitizer removes all
       });
-      continue; // Skip pattern matching - already added as sanitizer
+      return credited; // Skip pattern matching - already added as sanitizer
     }
 
     const replaceCredit = javaReplace(call);
     if (replaceCredit) {
       if (replaceCredit.length > 0) {
-        sanitizers.push({
+        credited.push({
           type: 'method_call',
           method: formatSanitizerMethod(call),
           line: call.location.line,
           sanitizes: replaceCredit,
         });
       }
-      continue;
+      return credited;
     }
 
     for (const pattern of patterns) {
@@ -5402,13 +5410,78 @@ function findSanitizers(
           removes = removes.filter(r => r !== 'xss');
           if (removes.length === 0) continue;
         }
-        sanitizers.push({
+        credited.push({
           type: determineSanitizerType(pattern),
           method: formatSanitizerMethod(call),
           line: call.location.line,
           sanitizes: removes,
         });
       }
+    }
+    return credited;
+  };
+
+  // Check method calls for sanitizer methods
+  for (const call of calls) sanitizers.push(...creditOf(call));
+
+  // #1842: a call of a function of this file that only returns what sanitizers
+  // return cleans what each of them cleans.
+  if (jsWrappers) {
+    const at = (p: JsCallPlace): string => `${p.line}:${p.column}:${p.method}`;
+    const placeOf = (c: CallInfo): JsCallPlace => ({ method: c.method_name, line: c.location.line, column: c.location.column });
+    const byPlace = new Map<string, CallInfo>();
+    for (const c of calls) {
+      const key = at(placeOf(c));
+      // In `s.replace(…).replace(…)` both calls start at `s`; the outer one is returned.
+      if ((byPlace.get(key)?.receiver ?? '').length <= (c.receiver ?? '').length) byPlace.set(key, c);
+    }
+    type WrapperCredit = { removes: SinkType[]; encoder: boolean } | undefined;
+    /**
+     * What a call of a wrapper cleans, and whether only HTML encoders do it;
+     * undefined for another call. `seen` has the calls behind the first one: a
+     * wrapper that ends in itself has no credit, and neither has a long tangle.
+     */
+    const wrapperCredit = (call: CallInfo, seen: Map<string, WrapperCredit>): WrapperCredit => {
+      const key = at(placeOf(call));
+      if (seen.has(key)) return seen.get(key);
+      seen.set(key, undefined);
+      const credit = seen.size > MAX_CALLS_BEHIND_WRAPPER ? undefined : returnedCredit(call, seen);
+      seen.set(key, credit);
+      return credit;
+    };
+    const returnedCredit = (call: CallInfo, seen: Map<string, WrapperCredit>): WrapperCredit => {
+      const meant = jsWrappers(placeOf(call));
+      if (meant.length === 0 || meant.length > MAX_CALLS_BEHIND_WRAPPER) return undefined;
+      let removes: SinkType[] | undefined;
+      let encoder = true;
+      for (const wrapper of meant) {
+        if (!wrapper) return undefined;
+        for (const place of wrapper.returned) {
+          const inner = byPlace.get(at(place));
+          if (!inner) return undefined;
+          const through = wrapperCredit(inner, seen);
+          let cleans = through?.removes ?? creditOf(inner).flatMap(c => c.sanitizes);
+          // As for the helper itself: does what it escapes cover this place?
+          if (!through && !inner.receiver && cleans.includes('xss') && sourceLines
+              && !jsHelperCallCleansHtml(jsCodeOf(sourceLines), sourceLines, inner.method_name, call.location.line, call.location.column)) {
+            cleans = cleans.filter(t => t !== 'xss');
+          }
+          removes = [...new Set(removes ? removes.filter(t => cleans.includes(t)) : cleans)];
+          encoder &&= through ? through.encoder : wrapper.params === 1 && HTML_CONTEXT_ENCODER_METHODS.has(inner.method_name);
+        }
+      }
+      return removes && removes.length > 0 ? { removes, encoder } : undefined;
+    };
+    for (const call of calls) {
+      if (insideJsDecode(call)) continue;
+      const credit = wrapperCredit(call, new Map());
+      if (!credit) continue;
+      sanitizers.push({
+        type: credit.encoder ? 'derived_html_encoder' : 'derived_wrapper',
+        method: formatSanitizerMethod(call),
+        line: call.location.line,
+        sanitizes: credit.removes,
+      });
     }
   }
 
