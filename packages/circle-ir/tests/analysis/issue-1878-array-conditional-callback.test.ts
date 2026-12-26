@@ -61,7 +61,67 @@ describe('cognium-dev #1878 callback in array or conditional argument', () => {
     res.json({ rows, m });
   } : null);`,
     ],
+    [
+      'an inline callback after an optional-chaining condition',
+      `${SQL_GUARD}
+  const opts = { useCb: true };
+  db.query("SELECT * FROM t ORDER BY " + n, opts?.useCb ? (err, rows) => {
+    res.json({ rows, m });
+  } : null);`,
+    ],
+    [
+      'an inline callback in a nested conditional',
+      `${SQL_GUARD}
+  const a = true, b = false;
+  db.query("SELECT * FROM t ORDER BY " + n, a ? b ? (err, rows) => {
+    res.json({ rows, m });
+  } : null : null);`,
+    ],
   ];
+
+  const reported: Array<[string, string]> = [
+    [
+      'm in the query beside a conditional callback',
+      `${SQL_GUARD}
+  const useCb = true;
+  db.query("SELECT * FROM t WHERE a = '" + m + "' ORDER BY " + n, useCb ? (err, rows) => {
+    res.json(rows);
+  } : null);`,
+    ],
+    [
+      'm in the query beside a conditional callback that reads it too',
+      `${SQL_GUARD}
+  const useCb = true;
+  db.query("SELECT * FROM t WHERE a = '" + m + "' ORDER BY " + n, useCb ? (err, rows) => {
+    res.json({ rows, m });
+  } : null);`,
+    ],
+    [
+      'm on an arm of a conditional query',
+      `${SQL_GUARD}
+  const all = true;
+  db.query(all ? "SELECT * FROM t ORDER BY " + n
+    : "SELECT * FROM t WHERE a = '" + m + "'", (err, rows) => { res.json(rows); });`,
+    ],
+  ];
+
+  for (const [name, body] of reported) {
+    it(`reported: ${name}`, async () => {
+      const r = await analyze(handler(body), 'h.js', 'javascript');
+      expect(flowsOf(r, 'sql_injection').length).toBeGreaterThan(0);
+    });
+  }
+
+  it('reported: m in a command beside a callback array', async () => {
+    const body = (arg: string): string => `${SQL_GUARD}
+  exec("ls " + n${arg}, [(err, out) => {
+    res.json({ out, m });
+  }]);`;
+    const raw = await analyze(handler(body(' + " " + m')), 'h.js', 'javascript');
+    expect(flowsOf(raw, 'command_injection').length).toBeGreaterThan(0);
+    const onlyInCallback = await analyze(handler(body('')), 'h.js', 'javascript');
+    expect(flowsOf(onlyInCallback, 'command_injection')).toHaveLength(0);
+  });
 
   for (const [name, body] of quiet) {
     it(`quiet: ${name}`, async () => {
@@ -78,5 +138,9 @@ describe('cognium-dev #1878 callback in array or conditional argument', () => {
   res.json({ rows, m });
 } : null);`);
     expect(ternaryCb).not.toMatch(/\bm\b/);
+    // What decides or builds the query stays readable.
+    expect(strip('db.query("x" + n + m, useCb ? (err, rows) => { res.json(rows); } : null);')).toMatch(/\bm\b/);
+    expect(strip('db.query("x" + n, m ? (err, rows) => { res.json(rows); } : null);')).toMatch(/\bm\b/);
+    expect(strip('db.query("x" + n, [m, (err, rows) => { res.json(rows); }]);')).toMatch(/\bm\b/);
   });
 });
