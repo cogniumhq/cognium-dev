@@ -43,9 +43,15 @@ function mostlyOnLongRows(code: string, width: number): boolean {
   return long * 2 > code.length;
 }
 
-/** Build output for certain: named as minified, and written in long rows. */
+/** Some minifiers break a row at every statement. Hardly any of those rows is indented, as rows of written code are. */
+function rowsWithoutIndent(code: string): boolean {
+  const rows = code.split('\n').filter((row) => row !== '');
+  return rows.length >= 20 && code.length > rows.length * 60 && rows.filter((row) => /^\s+[^\s*]/.test(row)).length * 50 < rows.length;
+}
+
+/** Build output for certain: named as minified, and written in long rows or in rows no one indented. */
 export function isMinifiedBuild(file: string, code: string): boolean {
-  return MINIFIED_NAME_RE.test(file) && mostlyOnLongRows(code, 200);
+  return MINIFIED_NAME_RE.test(file) && (mostlyOnLongRows(code, 200) || rowsWithoutIndent(code));
 }
 
 /** Build output: named `*.min.js` / `*-min.js`, or with one very long line. */
