@@ -3778,6 +3778,11 @@ function matchesSourcePattern(
       return false;
     }
 
+    // `this.requests.post(url, body)` sends a request; `request.post()` of AdonisJS reads one.
+    if (pattern.method === 'post' && call.arguments.length > 0 && (language === 'javascript' || language === 'typescript')) {
+      return false;
+    }
+
     // If class is specified, check receiver
     if (pattern.class && pattern.class !== 'constructor') {
       // Prefer IR-resolved receiver type when available (Java/TS plugins).
