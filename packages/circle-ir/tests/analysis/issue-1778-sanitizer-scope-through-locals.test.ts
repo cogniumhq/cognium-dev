@@ -112,3 +112,22 @@ describe('#1778: a sink type whose coverage is unknown credits any sanitizer, as
     expect(await flows("  let v;\n  v = '/go?to=' + encodeURIComponent(name);\n  res.redirect(v);", 'open_redirect')).toEqual([]);
   });
 });
+
+describe('#1778: DOMPurify.sanitize cleans HTML, not SQL', () => {
+  // The class-less `sanitize` row also listed sql_injection, so it credited
+  // `DOMPurify.sanitize` for SQL. In JS/TS it now lists xss and nosql only;
+  // the `DOMPurify` row lists xss.
+  const purify = (body: string) => `const DOMPurify = require('dompurify');\n${body}`;
+  it('reports DOMPurify.sanitize into SQL through a local', async () => {
+    expect((await flows(purify("  const v = DOMPurify.sanitize(name);\n  db.query(\"SELECT * FROM t WHERE n = '\" + v + \"'\");"), 'sql_injection')).length).toBeGreaterThan(0);
+  });
+  it('reports DOMPurify.sanitize into SQL at the sink', async () => {
+    expect((await flows(purify("  db.query(\"SELECT * FROM t WHERE n = '\" + DOMPurify.sanitize(name) + \"'\");"), 'sql_injection')).length).toBeGreaterThan(0);
+  });
+  it('does not report DOMPurify.sanitize into HTML', async () => {
+    expect(await flows(purify("  const v = DOMPurify.sanitize(name);\n  res.send('<p>' + v + '</p>');"), 'xss')).toEqual([]);
+  });
+  it('does not report DOMPurify.sanitize into HTML at the sink', async () => {
+    expect(await flows(purify("  res.send('<p>' + DOMPurify.sanitize(name) + '</p>');"), 'xss')).toEqual([]);
+  });
+});

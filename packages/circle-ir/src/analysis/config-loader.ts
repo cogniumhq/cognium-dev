@@ -3775,7 +3775,8 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   { method: 'encodeURIComponent', removes: ['xss', 'ssrf', 'path_traversal', 'crlf'] },
   { method: 'encodeURI', removes: ['xss', 'ssrf', 'crlf'] },
   { method: 'escape', removes: ['xss'] },
-  { method: 'sanitize', removes: ['xss', 'sql_injection', 'nosql_injection'] },
+  { method: 'sanitize', removes: ['xss', 'sql_injection', 'nosql_injection'], languages: ['java', 'c', 'cpp', 'csharp', 'python', 'rust', 'bash', 'html', 'vue', 'go'] },
+  { method: 'sanitize', removes: ['xss', 'nosql_injection'], languages: ['javascript', 'typescript', 'tsx'] },
 
   // DOMPurify and similar
   { method: 'sanitize', class: 'DOMPurify', removes: ['xss'] },
