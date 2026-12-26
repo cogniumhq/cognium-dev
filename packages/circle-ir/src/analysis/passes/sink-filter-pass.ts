@@ -5079,7 +5079,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       }
       const OTHERS = CREDITED.filter(t => t !== 'command_injection');
       for (const [line, names] of allowlistGuarded.guarded) {
-        const readsBelow = allowlistGuarded.readsBelow.has(line);
+        const readsBelow = allowlistGuarded.readsBelow.get(line);
         jsGuardedNames.push({ line, names, sinkTypes: OTHERS, readsBelow });
         const commands = filtered.filter(k => k.line === line && k.type === 'command_injection');
         const commandNames = commands.every(runsPlain) ? names : allowlistGuarded.listGuarded.get(line);
