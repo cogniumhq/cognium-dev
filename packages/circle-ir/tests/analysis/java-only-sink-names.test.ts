@@ -69,4 +69,18 @@ app.post('/f', (req, res) => {
     const flows = (await analyze(code, 'jobs.js', 'javascript')).taint.flows ?? [];
     expect(flows.map((f) => f.sink_type)).toContain('command_injection');
   });
+
+  it('JavaScript: ResourceValidationUtils.validate is not path_traversal', async () => {
+    expect(await sinks(js('resourceValidationUtils.validate(value);'), 'app.js', 'javascript')).toEqual([]);
+  });
+
+  it('Python: ResourceValidationUtils.validate is not path_traversal', async () => {
+    const code = 'from flask import request\n\nname = request.form.get("name")\nresourceValidationUtils.validate(name)\n';
+    expect(await sinks(code, 'app.py', 'python')).toEqual([]);
+  });
+
+  it('Java: ResourceValidationUtils.validate is path_traversal', async () => {
+    const code = 'class A { void f(javax.servlet.http.HttpServletRequest request) throws Exception { String value = request.getParameter("s"); ResourceValidationUtils.validate(value); } }';
+    expect(await sinks(code, 'A.java', 'java')).toContain('path_traversal validate');
+  });
 });
