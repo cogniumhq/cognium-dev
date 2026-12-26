@@ -11,6 +11,8 @@
  * the class-less `replace` row gave before.
  */
 
+import type { SinkType } from '../types/index.js';
+
 export type JsReplaceVerdict = 'strips-crlf' | 'leaves-crlf' | 'undecided';
 
 interface ReplaceStep {
@@ -145,18 +147,86 @@ function run(steps: ReplaceStep[], input: string): string | null {
  * `.method(...)` segments after it).
  */
 export function jsReplaceChainVerdict(chainText: string): JsReplaceVerdict {
+  const steps = judgedSteps(chainText);
+  if (!steps) return 'undecided';
+  const out = run(steps, PROBE);
+  if (out === null) return 'undecided';
+  return out.includes('\r') || out.includes('\n') ? 'leaves-crlf' : 'strips-crlf';
+}
+
+/** The literal replace steps of a chain whose later segments are all harmless; null when it cannot be judged. */
+function judgedSteps(chainText: string): ReplaceStep[] | null {
   const steps = parseSteps(chainText);
-  if (!steps || steps.length === 0) return 'undecided';
+  if (!steps || steps.length === 0) return null;
   // Another transform after the first replace may strip CR / LF on its own
   // (`.split("\r").join("")`): the chain is only judged when every later
   // segment is a replace or a harmless string method.
   const first = chainText.search(/\.\s*(?:replaceAll|replace)\s*\(/);
   for (const seg of chainText.slice(first + 1).matchAll(/\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) {
-    if (!NEUTRAL_AFTER_REPLACE.has(seg[1]!)) return 'undecided';
+    if (!NEUTRAL_AFTER_REPLACE.has(seg[1]!)) return null;
   }
-  const out = run(steps, PROBE);
-  if (out === null) return 'undecided';
-  return out.includes('\r') || out.includes('\n') ? 'leaves-crlf' : 'strips-crlf';
+  return steps;
+}
+
+/**
+ * #1778: the characters an allow-list strip may leave, per sink type. A strip
+ * cleans a sink type only when every character it keeps is in that type's set.
+ * `.` and `/` stay out of the path set (`..`, `a/b`), space and `-` out of the
+ * command set (a split argument, a leading option), `.`, `/`, `:` and `@` out of
+ * the request-target set, and only digits are safe in code.
+ */
+const STRIP_SAFE_FOR: ReadonlyArray<readonly [SinkType, RegExp]> = [
+  ['sql_injection', /^[A-Za-z0-9_ .-]*$/],
+  ['xss', /^[A-Za-z0-9_ .,-]*$/],
+  ['path_traversal', /^[A-Za-z0-9_ -]*$/],
+  ['command_injection', /^[A-Za-z0-9_.]*$/],
+  ['ssrf', /^[A-Za-z0-9_-]*$/],
+  ['ldap_injection', /^[A-Za-z0-9_ .-]*$/],
+  ['xpath_injection', /^[A-Za-z0-9_ .-]*$/],
+  ['template_injection', /^[A-Za-z0-9_ .-]*$/],
+  ['format_string', /^[A-Za-z0-9_ .-]*$/],
+  ['redos', /^[A-Za-z0-9_ -]*$/],
+  ['code_injection', /^[0-9]*$/],
+];
+
+/** One negated class (`[^a-z0-9_]`, `[^\w.-]`) or `\D` / `\W`, optionally repeated. */
+const ALLOW_LIST_PATTERN = /^(?:\[\^(?:[^\]\\]|\\.)+\]|\\[DW])[+*]?$/;
+
+/** A replacement that adds nothing any sink type cares about. */
+const SAFE_REPLACEMENT = /^[A-Za-z0-9_ -]*$/;
+
+/** Every ASCII character plus line separators and a few non-ASCII letters and quotes. */
+const STRIP_PROBE: readonly string[] = [
+  ...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)),
+  '\u0085', '\u00a0', '\u2028', '\u2029', '\u00e9', '\u0130', '\u212a', '\u02bc', '\uff07', '\uff0f',
+];
+
+/**
+ * #1778: the sink types an allow-list strip in this replace chain cleans, from
+ * what it keeps. Only a global literal regex that is one negated class or
+ * `\D` / `\W` counts, with an empty or plain replacement, and only when every
+ * later step of the chain also has a plain replacement. Anything else
+ * (no `g` flag, a pattern or replacement that is not a literal, a function
+ * replacement) gives nothing.
+ */
+export function jsReplaceStripCredit(chainText: string): SinkType[] {
+  const steps = judgedSteps(chainText);
+  if (!steps) return [];
+  let last = -1;
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i]!;
+    if (st.pattern instanceof RegExp && st.pattern.global && ALLOW_LIST_PATTERN.test(st.pattern.source) &&
+      SAFE_REPLACEMENT.test(st.replacement)) last = i;
+  }
+  if (last < 0) return [];
+  const strip = steps[last]!.pattern as RegExp;
+  const single = new RegExp(strip.source, strip.flags.replace(/[gy]/g, ''));
+  let kept = STRIP_PROBE.filter((c) => !single.test(c)).join('');
+  for (const later of steps.slice(last)) {
+    if (!SAFE_REPLACEMENT.test(later.replacement)) return [];
+    kept += later.replacement;
+  }
+  return STRIP_SAFE_FOR.filter(([, safe]) => safe.test(kept)).map(([type]) => type);
 }
 
 /**

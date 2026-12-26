@@ -1565,6 +1565,12 @@ function propagateThroughChains(
     if (!yieldsToRealSource(taintInfoByDefId.get(t.defId), t)) taintInfoByDefId.set(t.defId, t);
   }
 
+  // #1778: definitions a source on their own line taints (`f = basename(req.query.f)`).
+  const seededOnOwnLine = new Set<number>();
+  for (const t of initialTaint) {
+    if (t.sourceLine === t.line) seededOnOwnLine.add(t.defId);
+  }
+
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
   const visited = new Set<number>(queue);
@@ -1655,6 +1661,13 @@ function propagateThroughChains(
           ...(jsonCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, jsonCalls) ? jsonCalls : []),
           ...(sanitizerCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, sanitizerCalls) ? sanitizerCalls : []),
         ];
+        // #1778: a definition whose own line reads a source inside the
+        // sanitizer is reported from that source. Another source reaching it
+        // through the sanitizer from an earlier line (the handler's `req`)
+        // stops here, as before. A value made on the same line
+        // (`{ const s = escapeHtml(p); parts.push(s); }`) still goes on.
+        if (jsonHop.some(s => !isPartialValueTransform(s)) && seededOnOwnLine.has(targetDef.id) &&
+          currentTaint.sourceLine !== targetDef.line && currentTaint.line < targetDef.line) continue;
         const jsonTransforms = [...(currentTaint.jsonTransforms ?? []), ...jsonHop];
         const newTaint: TaintedVariable = {
           variable: targetDef.variable,

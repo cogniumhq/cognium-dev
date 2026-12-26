@@ -18,7 +18,8 @@ import type { TaintConfig, SourcePattern, SinkPattern, SanitizerPattern } from '
 import type { TypeHierarchyResolver } from '../resolution/type-hierarchy.js';
 import { getDefaultConfig } from './config-loader.js';
 import { javaReplaceCrLfCoverage } from './java-crlf-strip.js';
-import { jsChainTextAt, jsReplaceChainVerdict } from './js-crlf-strip.js';
+import { jsChainTextAt, jsReplaceChainVerdict, jsReplaceStripCredit } from './js-crlf-strip.js';
+import { jsCallsHtmlOnlyLibrary, jsHtmlOnlyLibraryNames } from './js-html-only-library.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from './constant-propagation/patterns.js';
 import { jsHelperCallCleansHtml } from './js-html-escape-helper.js';
 import {
@@ -5082,8 +5083,16 @@ function findSanitizers(
     if (language === 'javascript' || language === 'typescript' || language === 'tsx') {
       // #562: the class-less `replace` row credits log_injection; keep it only
       // when the literal chain strips both CR and LF, or cannot be decided.
-      const verdict = jsReplaceChainVerdict(jsChainTextAt(sourceLines, call.location.line, call.location.column));
-      return verdict === 'leaves-crlf' ? [] : null;
+      const chain = jsChainTextAt(sourceLines, call.location.line, call.location.column);
+      const verdict = jsReplaceChainVerdict(chain);
+      if (verdict === 'undecided') return null;
+      // #1778: a replace is judged by what it leaves. A chain that strips both
+      // CR and LF cleans log_injection and crlf; an allow-list strip
+      // (`/[^a-z0-9]/g`, `/\D/g`) cleans the sink types none of its kept
+      // characters matter to.
+      const credit = new Set<SinkType>(verdict === 'strips-crlf' ? ['log_injection', 'crlf'] : []);
+      for (const type of jsReplaceStripCredit(chain)) credit.add(type);
+      return [...credit];
     }
     return null;
   };
@@ -5306,6 +5315,8 @@ function findSanitizers(
             ? findJsNoopHelpers(types, sourceLines)
             : new Set<string>();
   const jsLikeLanguage = language === 'javascript' || language === 'typescript' || language === 'tsx';
+  // #1778: names bound to DOMPurify and other HTML-only libraries, read once.
+  let htmlOnlyNames: Set<string> | undefined;
 
   // Check method calls for sanitizer methods
   for (const call of calls) {
@@ -5349,6 +5360,13 @@ function findSanitizers(
           continue;
         }
         let removes = pattern.removes;
+        // #1778: a class-less row credits a helper by name (`sanitize` also for
+        // SQL); a call into DOMPurify or another HTML-only library cleans HTML only.
+        if (!pattern.class && jsLikeLanguage && sourceLines && removes.some(r => r !== 'xss') &&
+            jsCallsHtmlOnlyLibrary(htmlOnlyNames ??= jsHtmlOnlyLibraryNames(sourceLines), call.receiver, call.method_name)) {
+          removes = removes.filter(r => r === 'xss');
+          if (removes.length === 0) continue;
+        }
         // A same-file helper named like an HTML escape (`escapeHtml`) is credited
         // for XSS only where what it escapes covers the place its result is
         // written: a DOM-text escape (`& < >`) inside `alt="…"` is not
