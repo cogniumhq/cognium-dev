@@ -12,7 +12,7 @@
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { calledName, callArguments, unwrapJs as unwrap, type JsBindings } from './js-bindings.js';
+import { calledName, callArguments, unwrapJs as unwrap, type JsBinding, type JsBindings } from './js-bindings.js';
 
 const LODASH_RE = /^lodash(?:-es)?$/;
 const LIT_RE = /^(?:lit|lit-html|lit-element|@lit\/[\w-]+)(?:\/|$)/;
@@ -22,17 +22,19 @@ const LIT_RAW_RE = /\bunsafe/i;
 const TEXT_ATTRIBUTE_RE = /^(?:[@?][\w:.-]+|\.(?:value|checked|selected|disabled)|(?:aria|data)-[\w-]+|class|id|title|alt|name|value|placeholder|label|for|role|part|slot|lang|dir|width|height|tabindex|autocomplete|min|max|step)$/i;
 const TEXT_METHODS = new Set(['map', 'filter', 'slice', 'join', 'trim', 'toString', 'toFixed', 'toLowerCase', 'toUpperCase', 'toLocaleString', 'toLocaleDateString']);
 const NODE_ADDERS = new Set(['append', 'prepend', 'before', 'after', 'replaceWith', 'replaceChildren']);
-const FINDS_NODE_RE = /^(?:querySelector|getElementById|createElement|closest|cloneNode)$/;
+const FINDS_NODE_RE = /^(?:querySelector|closest|cloneNode)$/;
+const DOCUMENT_NODE_RE = /^(?:getElementById|createElement)$/;
 const EDITOR_SETTING_RE = /^process\.env\.(?:EDITOR|VISUAL|PAGER)$/;
 const EDITOR_RE = /^["'](?:\/usr\/bin\/)?(?:vim?|nvim|nano|pico|emacs|micro|less|more|code|notepad(?:\.exe)?)["']$/;
-const SETS_EDITOR_RE = /process\.env(?:\.(?:EDITOR|VISUAL|PAGER)|\[[^\]]{0,60}\])?\s{0,3}(?:\|\||\?\?)?=(?!=)|assign\(\s{0,3}process\.env/;
+const EDITOR_NAME_RE = /^(?:EDITOR|VISUAL|PAGER)$/;
 
 const isFunction = (node: SyntaxNode | null): boolean => /^(?:arrow_function|function_expression|function)$/.test(node?.type ?? '');
 
 class LookalikeCalls {
   private readonly source: string;
+  private settingsKept: boolean | undefined;
 
-  constructor(private readonly names: JsBindings, root: SyntaxNode) { this.source = root.text; }
+  constructor(private readonly names: JsBindings, private readonly root: SyntaxNode) { this.source = root.text; }
 
   is(type: string, method: string, row: number, column: number | undefined): boolean {
     const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && calledName(c) === method);
@@ -64,15 +66,62 @@ class LookalikeCalls {
     return binding.kind === 'value' && !binding.part && /^require\(\s*["']lodash["']\s*\)$/.test(binding.init?.text ?? '');
   }
 
-  /** Only the program comes from the setting; the options must be written in the call, so that `shell: true` is seen. */
+  /**
+   * Only the program comes from the setting. The arguments and the options must
+   * be written in the call, so that `-c`, `+!command` and `shell: true` are seen.
+   */
   private startsEditor(args: SyntaxNode[]): boolean {
     const [program, list, options] = args;
-    if (!program || !this.isEditor(program) || SETS_EDITOR_RE.test(this.source)) return false;
-    // `vi -c …` and `vi +…` run a command of the editor.
-    if (list && list.type !== 'array' && !options) return false;
-    if (list?.type === 'array' && list.namedChildren.some((e) => /^["'`][-+]/.test(e?.text ?? ''))) return false;
-    return !options || (args.length === 3 && options.type === 'object'
-      && options.namedChildren.every((p) => p?.type === 'pair' && /^["']?(?:stdio|cwd|encoding|detached|windowsHide)["']?$/.test(p.childForFieldName('key')?.text ?? '')));
+    if (!program || args.length > 3 || !this.isEditor(program)) return false;
+    if (list && (list.type !== 'array' || !list.namedChildren.every((e) => e?.type === 'comment' || this.isFileName(e, 0)))) return false;
+    if (options && (options.type !== 'object'
+      || !options.namedChildren.every((p) => p?.type === 'pair' && /^["']?(?:stdio|cwd|encoding|detached|windowsHide)["']?$/.test(p.childForFieldName('key')?.text ?? '')))) return false;
+    return (this.settingsKept ??= this.keepsSettings());
+  }
+
+  /** A plain text, a parameter, or a path made of these by `path` or by a module of the project (`config.userPath(name)`); what a request holds is read from an object and is none. */
+  private isFileName(expression: SyntaxNode | null, depth: number): boolean {
+    const node = unwrap(expression);
+    if (!node || depth > 8) return false;
+    if (node.type === 'string' || node.type === 'template_string') {
+      // `vi -c …` and `vi +…` run a command of the editor.
+      return /^["'`][\w./~]/.test(node.text)
+        && node.namedChildren.every((c) => c?.type !== 'template_substitution' || this.isFileName(c.namedChild(0), depth + 1));
+    }
+    if (node.type === 'identifier') {
+      const binding = this.names.of(node);
+      if (!binding || binding.changes) return false;
+      return binding.kind === 'param' || (binding.kind === 'value' && !binding.part && this.isFileName(binding.init ?? null, depth + 1));
+    }
+    if (node.type !== 'call_expression') return false;
+    const callee = unwrap(node.childForFieldName('function'));
+    const owner = this.names.of((callee?.type === 'member_expression' ? unwrap(callee.childForFieldName('object')) : callee) ?? node);
+    const module = owner?.module ?? /^require\(\s*["']([\w:./-]+)["']\s*\)$/.exec(owner?.init?.text ?? '')?.[1] ?? '';
+    const makesPath = /^(?:node:)?path$/.test(module) ? /^(?:join|resolve)$/ : /^\.{1,2}\//.test(module) ? /[a-z](?:Path|File|Filename)$/ : null;
+    return !!owner && !owner.changes && !!makesPath?.test(calledName(node)) && callArguments(node).every((a) => this.isFileName(a, depth + 1));
+  }
+
+  /** Is `process.env` only read in this file, setting by setting, and under no other name? */
+  private keepsSettings(): boolean {
+    const stack: SyntaxNode[] = [this.root];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      for (const child of node.namedChildren) if (child) stack.push(child);
+      if (node.type === 'string' && /^["'](?:node:)?process["']$/.test(node.text)) return false;
+      if (node.type === 'property_identifier' && (node.text === 'process' || (EDITOR_NAME_RE.test(node.text) && !this.isRead(this.names.parent(node) ?? node)))) return false;
+      if (node.text === 'process' && /^(?:identifier|shorthand_property_identifier(?:_pattern)?)$/.test(node.type) && !this.isSettingsRead(node)) return false;
+    }
+    return true;
+  }
+
+  /** `process.env.NAME`, `{ ...process.env }`, `const { NAME } = process.env` or another member of `process`. */
+  private isSettingsRead(process: SyntaxNode): boolean {
+    const member = this.names.parent(process);
+    if (this.names.of(process) || member?.type !== 'member_expression' || member.childForFieldName('object')?.id !== process.id) return false;
+    if (member.childForFieldName('property')?.text !== 'env') return true;
+    const around = this.names.parent(member);
+    if (around?.type === 'member_expression' || around?.type === 'spread_element') return true;
+    return around?.type === 'variable_declarator' && around.childForFieldName('name')?.type === 'object_pattern';
   }
 
   private isEditor(program: SyntaxNode | null): boolean {
@@ -95,7 +144,10 @@ class LookalikeCalls {
         if (binding?.kind !== 'value' || binding.part || binding.changes) return false;
         node = unwrap(binding.init);
       }
-      return node?.type === 'call_expression' && FINDS_NODE_RE.test(calledName(node));
+      if (node?.type !== 'call_expression') return false;
+      if (!DOCUMENT_NODE_RE.test(calledName(node))) return FINDS_NODE_RE.test(calledName(node));
+      const owner = unwrap(node.childForFieldName('function'))?.childForFieldName('object');
+      return owner?.type === 'identifier' && owner.text === 'document' && !this.names.of(owner);
     });
   }
 
@@ -127,9 +179,14 @@ class LookalikeCalls {
     if (!node || depth > 8) return false;
     const inside = (n: SyntaxNode | null): boolean => this.isText(n, depth + 1);
     switch (node.type) {
-      case 'string': case 'number': case 'template_string': case 'null': case 'undefined': case 'true': case 'false': case 'this':
-      case 'member_expression': case 'subscript_expression':
+      case 'string': case 'number': case 'null': case 'undefined': case 'true': case 'false': case 'this':
         return true;
+      case 'member_expression': case 'subscript_expression':
+        return this.partIsText(node, depth);
+      case 'template_string':
+        return node.namedChildren.every((c) => c?.type !== 'template_substitution' || inside(c.namedChild(0)));
+      case 'object': case 'array':
+        return node.namedChildren.every((c) => c?.type === 'comment' || inside(c?.type === 'pair' ? c.childForFieldName('value') : c));
       case 'binary_expression':
         return inside(node.childForFieldName('left')) && inside(node.childForFieldName('right'));
       case 'ternary_expression':
@@ -138,7 +195,7 @@ class LookalikeCalls {
         const binding = this.names.of(node);
         if (!binding) return false;
         if (binding.kind === 'import') return LIT_RE.test(binding.module ?? '');
-        if (binding.kind === 'value') return !binding.changes && (binding.part || inside(binding.init ?? null));
+        if (binding.kind === 'value') return this.isLeftAlone(binding) && (binding.part ? this.partIsText(binding.init ?? null, depth + 1) : inside(binding.init ?? null));
         return binding.kind === 'param' && !binding.changes;
       }
       case 'call_expression': {
@@ -150,6 +207,48 @@ class LookalikeCalls {
       default:
         return false;
     }
+  }
+
+  /**
+   * A part of `owner`, or of what it is a member of. `this`, a parameter and a
+   * name from outside the file's own values are taken to hold text; the answer
+   * of a function, or an object that holds one or is filled later, is not.
+   */
+  private partIsText(owner: SyntaxNode | null, depth: number): boolean {
+    let node = unwrap(owner);
+    while (node?.type === 'member_expression' || node?.type === 'subscript_expression') node = unwrap(node.childForFieldName('object'));
+    if (!node || depth > 8) return false;
+    if (node.type === 'this') return true;
+    if (node.type !== 'identifier') return /^(?:object|array|call_expression|binary_expression|ternary_expression)$/.test(node.type) && this.isText(node, depth + 1);
+    const binding = this.names.of(node);
+    if (!binding) return true;
+    if (!this.isLeftAlone(binding)) return false;
+    return binding.kind !== 'value' || this.partIsText(binding.init ?? null, depth + 1);
+  }
+
+  /** Never set again, in no part; a list or an object written here is not filled by a call either. */
+  private isLeftAlone(binding: JsBinding): boolean {
+    const literal = /^(?:object|array)$/.test(unwrap(binding.init)?.type ?? '');
+    return !binding.changes && binding.uses.every((use) => {
+      let node = use;
+      let around = this.names.parent(node);
+      while (around && /^(?:member|subscript)_expression$/.test(around.type) && around.childForFieldName('object')?.id === node.id) {
+        node = around;
+        around = this.names.parent(node);
+      }
+      if (!around || !this.isRead(node)) return false;
+      if (!literal) return true;
+      return around.type === 'call_expression' ? TEXT_METHODS.has(calledName(around)) : around.type !== 'arguments';
+    });
+  }
+
+  /** Is this expression only read: not set, counted up, deleted, or filled by a pattern? */
+  private isRead(node: SyntaxNode): boolean {
+    const around = this.names.parent(node);
+    if (!around) return false;
+    if (/^(?:augmented_)?assignment_expression$/.test(around.type)) return around.childForFieldName('left')?.id !== node.id;
+    if (around.type === 'unary_expression') return around.childForFieldName('operator')?.text !== 'delete';
+    return !/^(?:update_expression|pair_pattern|array_pattern|rest_pattern|assignment_pattern|for_in_statement)$/.test(around.type);
   }
 
   /** `(tag) => html`…``: an arrow function with an expression for a body. */
