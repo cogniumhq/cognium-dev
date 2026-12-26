@@ -18,6 +18,7 @@
 
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
+import { jsNamedRoutes } from '../js-named-route.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
@@ -4802,6 +4803,20 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (sink.method === 'href') return !followsOwnLink(lines[sink.line - 1] ?? '', ctx.code);
         if (sink.method !== '$' && sink.method !== 'jQuery') return true;
         return sink.callColumn === undefined || !isReadyHandler(ctx.code, starts[sink.line - 1]! + sink.callColumn);
+      });
+    }
+
+    // Stage 15j3 — JS/TS: `router.push({ name: 'Chat', params })` stays on the site.
+    if (['javascript', 'typescript', 'tsx', 'vue'].includes(language) && filtered.some(sink => sink.type === 'open_redirect')) {
+      const isNamedRoute = jsNamedRoutes(ctx.code);
+      const starts = [0];
+      for (const text of ctx.code.split('\n')) starts.push(starts[starts.length - 1]! + text.length + 1);
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'open_redirect' || (sink.method !== 'push' && sink.method !== 'replace')) return true;
+        const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        const target = call?.arguments.find(a => a.position === 0)?.expression ?? '';
+        return !isNamedRoute(target, starts[sink.line - 1]! + (sink.callColumn ?? 0));
       });
     }
 

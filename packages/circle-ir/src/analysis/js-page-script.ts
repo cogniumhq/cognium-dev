@@ -33,7 +33,7 @@ const OWN_DOCUMENT_RE = /\bwindow\s*\.\s*document\s*=(?![=>])|\b(?:const|let|var
 const IMPORT_RE = /\b(?:from|import)\s*["']([^"'\n]+)["']/g;
 
 /** The code with comments and the text of string and template literals blanked. Code in `${…}` stays. */
-function withoutText(code: string): string {
+export function withoutText(code: string): string {
   const out: string[] = [];
   const blank = (from: number, to: number): void => { out.push(code.slice(from, to).replace(/[^\n]/g, ' ')); };
   let from = 0;
