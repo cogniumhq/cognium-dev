@@ -53,14 +53,30 @@ describe('minified JavaScript', () => {
     expect(r.taint.flows?.length).toBeGreaterThan(0);
   });
 
-  it('reports compact unspaced express routes in routes/rate-min.js (#1886)', async () => {
-    const routes = Array.from({ length: 23 }, (_, i) =>
-      `app.get('/limit/${i}',(req,res)=>cp.exec('limit --min '+req.query.v,(err,out)=>res.end(out)));`,
-    ).join('\n');
-    const code = `const cp=require('child_process'),app=require('express')();\n${routes}\n`;
+  const compactRoutes = (on: string, req: string) =>
+    `const cp=require("child_process");\nconst ${on.split('.')[0]}=require("express")();\n${Array.from({ length: 23 }, (_, i) =>
+      `${on}("/limit/${i}",(${req.split('.')[0]},res)=>{cp.exec("limit --min "+${req}.v,(err,out)=>res.end(out))});\n`).join('')}`;
+
+  it.each([
+    ['app.get', 'req.query'], ['router.get', 'req.query'], ['server.post', 'req.body'],
+    ['api.patch', 'req.params'], ['app.get', 'request.query'],
+  ])('reports a route table of unspaced %s rows that read %s in routes/rate-min.js (#1886)', async (on, req) => {
+    const code = compactRoutes(on, req);
     const r = await analyze(code, 'routes/rate-min.js', 'javascript');
     expect(r.meta.minified).toBeUndefined();
     expect(r.taint.flows?.length).toBeGreaterThan(0);
+    expect(r.taint.flows?.length).toBe((await analyze(code, 'routes/rate.js', 'javascript')).taint.flows?.length);
+  });
+
+  it('takes the same rows in static/server.min.js as build output (#1886)', async () => {
+    const r = await analyze(compactRoutes('app.get', 'req.query'), 'static/server.min.js', 'javascript');
+    expect(r.meta.minified).toBe(true);
+    expect(r.taint.flows ?? []).toHaveLength(0);
+  });
+
+  it('takes rows of client calls in static/client-min.js as build output (#1886)', async () => {
+    const code = Array.from({ length: 23 }, (_, i) => `api.get("/limit/${i}",{params:{v:1}}).then(r=>{element${i}.innerHTML=r.data.text});\n`).join('');
+    expect((await analyze(code, 'static/client-min.js', 'javascript')).meta.minified).toBe(true);
   });
 
   it.each([

@@ -54,20 +54,25 @@ function rowsWithoutIndent(code: string): boolean {
     && rows.filter((row) => SPACED_RE.test(row)).length * 5 < rows.length;
 }
 
-/** Compact Express route tables saved as `*-min.js` without spaces (#1886). */
-function isHandWrittenCompactRouteFile(code: string): boolean {
+const DASH_MIN_RE = /-min\.[cm]?js$/i;
+const ROUTE_ROW_RE = /(?<![\w$.])(?:app|router|server|api)\.(?:get|post|put|patch|delete|all|use)\s*\(/;
+const REQUEST_READ_RE = /(?<![\w$.])(?:req|request)\.(?:query|params|body)\b/;
+
+/**
+ * A route table someone wrote without spaces, one route a row. Only for `*-min.js`, where "min" can be a
+ * word of the name (`rate-min.js`): a bundler writes the same rows, and `*.min.js` is what it calls them (#1886).
+ */
+function isCompactRouteTable(file: string, code: string): boolean {
+  if (!DASH_MIN_RE.test(file)) return false;
   const rows = code.split('\n').filter((row) => row.trim() !== '');
-  if (rows.length < 10) return false;
-  const routeRows = rows.filter((row) => /app\.(?:get|post|put|delete|use)\s*\(/.test(row));
-  if (routeRows.length * 2 < rows.length) return false;
-  return /req\.(?:query|params|body)\b/.test(code);
+  return rows.filter((row) => ROUTE_ROW_RE.test(row)).length * 2 >= rows.length && REQUEST_READ_RE.test(code);
 }
 
 /** Build output for certain: named as minified, and written in long rows or in rows no one indented. */
 export function isMinifiedBuild(file: string, code: string): boolean {
   if (!MINIFIED_NAME_RE.test(file)) return false;
   if (mostlyOnLongRows(code, 200)) return true;
-  return rowsWithoutIndent(code) && !isHandWrittenCompactRouteFile(code);
+  return rowsWithoutIndent(code) && !isCompactRouteTable(file, code);
 }
 
 /** Build output: named `*.min.js` / `*-min.js`, or with one very long line. */
