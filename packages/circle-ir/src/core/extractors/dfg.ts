@@ -7,6 +7,10 @@
 import type { Node, Tree } from 'web-tree-sitter';
 import type { DFG, DFGDef, DFGUse, DFGChain, SupportedLanguage } from '../../types/index.js';
 import { findNodes, walkTree, getNodeText, findAncestor, getNodesFromCache, type NodeCache } from '../parser.js';
+import {
+  JS_FUNCTION_NODES, jsCapturedInSyncCallback, jsCapturedName, jsDeclares, jsEnclosingFunction,
+  jsSyncCallbackCall, sameNode,
+} from './js-sync-callbacks.js';
 
 /** While `buildJavaDFG` runs, Java defs/uses gain a column like JS/TS (cognium-dev#1196). */
 let javaDefUseColumns = false;
@@ -339,10 +343,12 @@ function insideJavaBody(node: Node): boolean {
  */
 function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
   jsUpdateOwnUses = new Map();
+  jsCallbackWrites = new Set();
   try {
     return buildJavaScriptDFGBody(tree, cache);
   } finally {
     jsUpdateOwnUses = new Map();
+    jsCallbackWrites = new Set();
   }
 }
 
@@ -388,6 +394,14 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
         uses.push(...result.uses);
         defIdCounter = result.nextDefId;
         useIdCounter = result.nextUseId;
+      } else if (jsSyncCallbackCall(func) !== null) {
+        // #1768: `items.forEach((p) => parts.push(p))` writes `parts` as a
+        // statement body would.
+        const result = processExpression(body, defIdCounter, useIdCounter, scopeStack, true);
+        defs.push(...result.defs);
+        uses.push(...result.uses);
+        defIdCounter = result.nextDefId;
+        useIdCounter = result.nextUseId;
       } else {
         // Arrow function with expression body
         const exprUses = extractUses(body, useIdCounter, scopeStack, true);
@@ -399,6 +413,8 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
     // Pop function scope
     scopeStack.pop();
   }
+
+  useIdCounter = linkSyncCallbackWrites(functions, defs, uses, useIdCounter);
 
   // Process top-level variable declarations
   const topLevelDecls = [
@@ -529,6 +545,13 @@ let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
 let jsUpdateOwnUses = new Map<number, Set<number>>();
 
 /**
+ * #1768: writes inside a synchronous callback that reach reads after the call.
+ * They link only the uses of their own value: a parameter of the callback on
+ * the same line does not open the whole line to them.
+ */
+let jsCallbackWrites = new Set<number>();
+
+/**
  * The uses an in-place update links to, or undefined to link every use on its
  * line. Every use stays linked when the update reads a callback parameter
  * bound on the same line (`items.forEach(({ name }) => { h += name; })`),
@@ -536,6 +559,10 @@ let jsUpdateOwnUses = new Map<number, Set<number>>();
  * global, an undeclared constant, a called function) keeps the update to its
  * own uses (#1766). A name a loop pattern binds (`for (const [k, v] of …)`)
  * has a definition linked to the iterated value (#1771).
+ *
+ * #1768: in a callback, a name of the enclosing function (`h += q`) has no
+ * definition in the callback's own scope; the read of it at the same place
+ * that the enclosing function's pass resolved counts as the update's own.
  */
 function restrictedOwnUses(
   defId: number,
@@ -549,7 +576,17 @@ function restrictedOwnUses(
     const d = defById.get(u.def_id);
     return d?.kind === 'param' && d.line === u.line;
   };
-  return usesOnLine.some(u => own.has(u.id) && lineBound(u)) ? undefined : own;
+  if (!jsCallbackWrites.has(defId) && usesOnLine.some(u => own.has(u.id) && lineBound(u))) return undefined;
+  const unresolved = new Set<string>();
+  for (const u of usesOnLine) {
+    if (own.has(u.id) && u.def_id === null && u.column !== undefined) unresolved.add(`${u.variable}:${u.column}`);
+  }
+  if (unresolved.size === 0) return own;
+  const out = new Set(own);
+  for (const u of usesOnLine) {
+    if (u.def_id !== null && u.column !== undefined && unresolved.has(`${u.variable}:${u.column}`)) out.add(u.id);
+  }
+  return out;
 }
 
 /** Nodes inside a value that have their own statements: their uses do not feed the value itself. */
@@ -1161,7 +1198,8 @@ function processExpression(
     jsUpdateOwnUses.set(def.id, new Set(valueUses.map(u => u.id)));
     if (right) recordMultiLineValue(right, def.id, valueUses, isJavaScript, def.line);
   } else if (isJavaScript && jsArrayAppendReceiver(expr) !== null &&
-             findReachingDef(jsArrayAppendReceiver(expr)!, scopeStack) !== null) {
+             (findReachingDef(jsArrayAppendReceiver(expr)!, scopeStack) !== null ||
+              jsCapturedInSyncCallback(expr, jsArrayAppendReceiver(expr)!))) {
     // JS/TS `arr.push(v)` / `arr.unshift(v)` on a local or parameter: the array
     // now holds `v`, so a later `arr.join('')` reads it. Recorded as a def of
     // `arr` at the receiver, which reads the array and every argument.
@@ -1208,6 +1246,8 @@ function processExpression(
       };
       defs.push(def);
       currentScope(scopeStack).set(name, def.id);
+      // #1768: `n++` makes a number; nothing else on its line feeds it.
+      if (isJavaScript) jsUpdateOwnUses.set(def.id, new Set());
     }
   } else {
     // Other expressions - just extract uses
@@ -1217,6 +1257,126 @@ function processExpression(
   }
 
   return { defs, uses, nextDefId: defId, nextUseId: useId };
+}
+
+/** (line, column) ordering of DFG positions (1-based line, 0-based column). */
+function before(lineA: number, colA: number, lineB: number, colB: number): boolean {
+  return lineA < lineB || (lineA === lineB && colA < colB);
+}
+
+/**
+ * #1768: a synchronous callback (`items.forEach((v) => { html += v; })`) has
+ * run when its call returns, so what it wrote to a variable of the enclosing
+ * function may be what a read after the call sees. Each such write is added as
+ * a possible definition of every read after the call that the definition from
+ * before the call reaches, beside that definition: the callback may not run.
+ * A write in a nested function counts only through synchronous callbacks.
+ */
+function linkSyncCallbackWrites(functions: Node[], defs: DFGDef[], uses: DFGUse[], nextUseId: number): number {
+  const callbacks = functions.filter((fn) => jsSyncCallbackCall(fn) !== null);
+  if (callbacks.length === 0) return nextUseId;
+  const defById = new Map<number, DFGDef>();
+  for (const d of defs) defById.set(d.id, d);
+  const locals = defs
+    .filter((d) => d.kind === 'local' && d.column !== undefined)
+    .sort((a, b) => a.line - b.line || a.column! - b.column!);
+  let usesByName: Map<string, DFGUse[]> | undefined;
+  const added: DFGUse[] = [];
+  const inside = (node: Node, line: number, col: number): boolean =>
+    !before(line, col, node.startPosition.row + 1, node.startPosition.column) &&
+    before(line, col, node.endPosition.row + 1, node.endPosition.column);
+  const written = new Set<number>();
+  for (const cb of callbacks) {
+    const call = jsSyncCallbackCall(cb)!;
+    const outer = jsEnclosingFunction(call);
+    if (!outer) continue;
+    // Writes made by the callback itself, or by synchronous callbacks nested in it.
+    const writes = new Map<string, number[]>();
+    const startLine = cb.startPosition.row + 1;
+    const startCol = cb.startPosition.column;
+    let lo = 0;
+    let hi = locals.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (before(locals[mid]!.line, locals[mid]!.column!, startLine, startCol)) lo = mid + 1; else hi = mid;
+    }
+    for (let k = lo; k < locals.length; k++) {
+      const d = locals[k]!;
+      if (!inside(cb, d.line, d.column!)) break;
+      const at = cb.descendantForPosition({ row: d.line - 1, column: d.column! });
+      let owner = at && JS_FUNCTION_NODES.has(at.type) ? at : (at ? jsEnclosingFunction(at) : null);
+      let ok = true;
+      while (owner && !sameNode(owner, cb)) {
+        if (jsSyncCallbackCall(owner) === null || jsDeclares(owner, d.variable)) { ok = false; break; }
+        owner = jsEnclosingFunction(owner);
+      }
+      if (!ok || !owner || jsDeclares(cb, d.variable) || !jsCapturedName(cb, d.variable)) continue;
+      const list = writes.get(d.variable) ?? [];
+      list.push(d.id);
+      writes.set(d.variable, list);
+    }
+    if (writes.size === 0) continue;
+    if (!usesByName) {
+      usesByName = new Map();
+      for (const u of uses) {
+        const list = usesByName.get(u.variable) ?? [];
+        list.push(u);
+        usesByName.set(u.variable, list);
+      }
+    }
+    const callStartLine = call.startPosition.row + 1;
+    const callStartCol = call.startPosition.column;
+    const callEndLine = call.endPosition.row + 1;
+    const callEndCol = call.endPosition.column;
+    for (const [name, ids] of writes) {
+      const seen = new Set<string>();
+      for (const u of usesByName.get(name) ?? []) {
+        if (u.def_id === null || u.column === undefined) continue;
+        if (before(u.line, u.column, callEndLine, callEndCol) || !inside(outer, u.line, u.column)) continue;
+        const reaching = defById.get(u.def_id);
+        if (!reaching || reaching.column === undefined) continue;
+        // Only a read that the definition from before the call still reaches.
+        if (!before(reaching.line, reaching.column, callStartLine, callStartCol)) continue;
+        for (const id of ids) {
+          const key = `${u.line}:${u.column}:${id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          added.push({ id: nextUseId++, variable: name, line: u.line, column: u.column, def_id: id });
+          written.add(id);
+        }
+      }
+    }
+  }
+  uses.push(...added);
+  for (const id of written) {
+    jsCallbackWrites.add(id);
+    if (jsUpdateOwnUses.has(id)) continue;
+    // A plain `last = v`: its own uses are those of the assigned value.
+    const d = defById.get(id)!;
+    const value = jsAssignedValueAt(callbacks, d);
+    const own = new Set<number>();
+    if (value) {
+      for (const u of uses) {
+        if (u.column !== undefined && inside(value, u.line, u.column)) own.add(u.id);
+      }
+    }
+    jsUpdateOwnUses.set(id, own);
+  }
+  return nextUseId;
+}
+
+/** The right side of the plain assignment that defines `d` inside one of `callbacks`, or null. */
+function jsAssignedValueAt(callbacks: readonly Node[], d: DFGDef): Node | null {
+  if (d.column === undefined) return null;
+  const pos = { row: d.line - 1, column: d.column };
+  for (const cb of callbacks) {
+    const at = cb.descendantForPosition(pos);
+    const assign = at?.parent;
+    if (at?.type !== 'identifier' || assign?.type !== 'assignment_expression') continue;
+    if (!sameNode(assign.childForFieldName('left'), at)) continue;
+    return assign.childForFieldName('right');
+  }
+  return null;
 }
 
 /**
@@ -1362,10 +1522,12 @@ function extractUses(
             parent.type === 'interface_declaration') {
           return;
         }
-        // Skip if it's a field name in declaration
+        // Skip if it's a field name in declaration. #1768: tree-sitter hands
+        // out a new object per lookup, so JS/TS compares positions: the name
+        // of `const q = 'x'` in a callback is not a read of an outer `q`.
         if (parent.type === 'variable_declarator') {
           const nameNode = parent.childForFieldName('name');
-          if (nameNode === n) return;
+          if (nameNode === n || (isJavaScript && nameNode !== null && sameNode(nameNode, n))) return;
         }
         // Skip if it's a property name in object (JS)
         if (isJavaScript && parent.type === 'pair') {

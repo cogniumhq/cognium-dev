@@ -1487,7 +1487,12 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             for (const u of usesAtSink) {
               if (u.variable === sinkVar && u.def_id !== null && u.def_id !== undefined) starts.push(u.def_id);
             }
-            everyChainCovered = starts.length > 0 && starts.every(id =>
+            // #1768: in JS/TS a read after a synchronous callback may also see
+            // the value from before it (`let h = ''`), which cannot carry a
+            // source read later; it is judged only when nothing else reaches.
+            const onFlow = jsCodeLines ? starts.filter(id => (graph.defById.get(id)?.line ?? 0) >= f.source_line) : [];
+            const judged = onFlow.length > 0 ? onFlow : starts;
+            everyChainCovered = judged.length > 0 && judged.every(id =>
               !hasUncoveredChain(id, f.sink_type, f.source_line, graph, walkSanitizers(), codeLines));
           }
           return everyChainCovered;

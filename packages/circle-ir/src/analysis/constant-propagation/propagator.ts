@@ -11,6 +11,7 @@ import type { MethodReturnSummary } from '../../types/index.js';
 import { isKnown, createUnknown, getNodeText, getNodeLine } from './ast-utils.js';
 import { ExpressionEvaluator } from './evaluator.js';
 import { isNumberValue } from '../../core/extractors/dfg.js';
+import { jsCapturedInSyncCallback } from '../../core/extractors/js-sync-callbacks.js';
 import {
   TAINT_PATTERN_REGEX, SANITIZER_METHODS, PROPAGATOR_METHODS, ANTI_SANITIZER_METHODS,
   HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS,
@@ -41,6 +42,8 @@ export class ConstantPropagator {
   // Track the expression node that defined each variable (for refinement)
   private definitionNodes: Map<string, Node> = new Map();
   // Track if we're inside a conditional branch (for conservative taint handling)
+  /** JS/TS file: `analyze` sets it (#1768). */
+  private jsLike = false;
   private inConditionalBranch: boolean = false;
   // Track which methods always return constants (inter-procedural analysis)
   private methodReturnsConstant: Set<string> = new Set();
@@ -151,6 +154,7 @@ export class ConstantPropagator {
     this.additionalTaintPatterns = additionalTaintPatterns;
     this.taintedParametersList = taintedParameters;
     const omitJavaUnscopedTaintAliases = language === 'java';
+    this.jsLike = language === 'javascript' || language === 'typescript' || language === 'tsx';
     this.symbols.clear();
     this.tainted.clear();
     this.unreachableLines.clear();
@@ -2274,6 +2278,16 @@ export class ConstantPropagator {
         }
       }
     } else {
+      // #1768: a synchronous callback (`items.map((v) => { last = v; })`)
+      // may write a variable of the function around it, or may not run: after
+      // it the variable holds no known value, and this is no proof it is clean.
+      if (this.jsLike && left.type === 'identifier' && !this.isSanitizerMethodCall(right) &&
+          jsCapturedInSyncCallback(node, varName)) {
+        this.symbols.delete(scopedName);
+        this.sanitizedVars.delete(scopedName);
+        this.sanitizedVarUncovered.delete(scopedName);
+        return;
+      }
       if (this.inConditionalBranch) {
         this.symbols.set(scopedName, createUnknown(line));
         return;
