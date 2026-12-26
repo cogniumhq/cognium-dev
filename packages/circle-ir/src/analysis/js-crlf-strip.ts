@@ -74,7 +74,7 @@ function readRegexLiteral(s: string, i: number): { source: string; flags: string
   let inClass = false;
   for (let j = i + 1; j < s.length; j++) {
     const c = s[j]!;
-    if (c === '\n') return null;
+    // A line break written as itself matches a line break.
     if (c === '\\') { j++; continue; }
     if (inClass) { if (c === ']') inClass = false; continue; }
     if (c === '[') { inClass = true; continue; }
