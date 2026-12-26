@@ -14,12 +14,20 @@ const WORD_RE = /^[A-Za-z_]\w*$/;
 const HEADERS: ReadonlySet<string> = new Set(['if', 'elif', 'else', 'while', 'for', 'with', 'try', 'except', 'finally', 'async', 'def', 'class']);
 
 /** Of the request, but not chosen freely by who sends it. */
-const NOT_A_VALUE: ReadonlySet<string> = new Set(['host', 'blueprint', 'blueprints', 'endpoint', 'method', 'url_rule']);
+const NOT_A_VALUE: ReadonlySet<string> = new Set(['host', 'blueprint', 'blueprints', 'endpoint', 'method', 'url_rule', 'view_args']);
 /** `t.lower()` and `args.get('t')` still hold what `t` and `args` hold; `tenant.slug` is a field of a record. */
 const KEEPS_VALUE: ReadonlySet<string> = new Set([
   'get', 'getlist', 'pop', 'copy', 'to_dict', 'items', 'values', 'lower', 'upper', 'title', 'capitalize', 'casefold', 'strip', 'lstrip', 'rstrip',
   'replace', 'format', 'split', 'rsplit', 'partition', 'rpartition', 'splitlines', 'join', 'encode', 'decode', 'removeprefix', 'removesuffix',
 ]);
+/** Calls that give back what they are given. What any other returns, `Org.query.get(id)`, is not the request's. */
+const PASSES_METHODS: ReadonlySet<string> = new Set(['format', 'join', 'replace']);
+const PASSES_FUNCTIONS: ReadonlySet<string> = new Set([
+  'str', 'quote', 'quote_plus', 'unquote', 'unquote_plus', 'escape', 'secure_filename',
+  'dict', 'enumerate', 'filter', 'iter', 'list', 'map', 'max', 'min', 'next', 'reversed', 'set', 'sorted', 'tuple', 'zip',
+]);
+/** Words before a bracket that is no call. */
+const KEYWORDS: ReadonlySet<string> = new Set(['and', 'as', 'await', 'else', 'for', 'if', 'in', 'is', 'lambda', 'not', 'or', 'return', 'yield']);
 
 /** The code with strings blanked, but with what stands in the braces of an f-string. */
 function withFStrings(source: string, code: string): string {
@@ -101,14 +109,21 @@ export function pythonRequestValues(source: string, code: string): (def: number,
     return parts;
   };
 
+  const isCall = (open: number): boolean =>
+    ')]'.includes(textAt(open - 1)) || (WORD_RE.test(textAt(open - 1)) && !KEYWORDS.has(textAt(open - 1)));
+  const passes = (open: number): boolean =>
+    (textAt(open - 2) === '.' ? PASSES_METHODS : PASSES_FUNCTIONS).has(textAt(open - 1));
+
   const holds = ([from, to]: Range, known: ReadonlySet<string>): boolean => {
     for (let i = from; i < to; i++) {
       const text = textAt(i);
       if (text === 'if') {
         // The condition of `a if c else b` is no part of the value.
-        for (const j of topLevel(i + 1, to)) if (textAt(j) === 'else') { i = j; break; }
+        // That of a comprehension, without an `else`, goes on to its end.
+        for (const j of topLevel(i + 1, to)) { i = closing.get(j) ?? j; if (textAt(j) === 'else') break; }
         continue;
       }
+      if (text === '(' && i > from && isCall(i) && !passes(i)) { i = closing.get(i) ?? i; continue; }
       if (!WORD_RE.test(text) || (textAt(i + 1) === '=' && i + 1 < to)) continue;
       if (text === 'request') {
         if (textAt(i + 1) !== '.' || !NOT_A_VALUE.has(textAt(i + 2))) return true;
@@ -148,11 +163,6 @@ export function pythonRequestValues(source: string, code: string): (def: number,
       // `if x: t = y` on one line.
       for (const i of topLevel(from, to)) if (textAt(i) === ':') { start = i + 1; break; }
       if (start === from) return;
-      if (first === 'with' || (first === 'async' && textAt(from + 1) === 'with')) {
-        for (let i = from; i < start; i++) {
-          if (textAt(i) === 'as') out.push({ names: namesIn([i + 1, closing.get(i + 1) ?? i + 2]), value: [from + 1, i] });
-        }
-      }
       if (start < to) bindStatement(start, to, out);
       return;
     }
