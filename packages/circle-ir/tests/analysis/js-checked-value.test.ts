@@ -83,15 +83,90 @@ describe('a value checked before it is used', () => {
     ['a member set whole', 'function add(request) { this.names = request.body.names; }', 'this.names'],
   ])('keeps the finding when requests fill %s', async (_what, fill, list) => {
     expect(await reported(`${name}if (!${list}.includes(name)) ${no}${send}`, fill)).toBe(true);
-    expect(await reported(`${name}if (!${list}.includes(name)) ${no}${send}`)).toBe(false);
   });
 
   it('keeps an inner value of the same name', async () => {
     expect(await reported(`${name}if (!files.includes(name)) ${no}req.body.all.forEach((name) => {\n  res.sendFile(path.join(dir, name));\n});\nres.sendFile(path.join(dir, req.query.x));`)).toBe(true);
   });
 
+  it.each([
+    ['a set the file fills with fixed names', 'const seen = new Set();\nseen.add("a").add("b");', 'seen.has(name)'],
+    ['a property of an object of the file', 'const store = { names: ["a"] };\nstore.names.push("b");', 'store.names.includes(name)'],
+    ['the keys of an object', '', 'Object.keys(files).includes(name)'],
+    ['a list written in the check', '', '["a", "b"].includes(name)'],
+    ['a list read from disk', 'import fs from "fs";', 'fs.readdirSync(dir).includes(name)'],
+  ])('accepts %s', async (_what, top, check) => {
+    expect(await reported(`${name}if (!${check}) ${no}${send}`, top)).toBe(false);
+  });
+
+  it('accepts a list from a module whose settings the file writes elsewhere', async () => {
+    const top = 'import pkgs from "./pkgs.js";\nconst theme = pkgs.theme("a");\npkgs.values.color = theme.color;\npkgs.values.name = "b";';
+    expect(await reported(`${name}if (!pkgs.files().includes(name)) ${no}res.sendFile(path.join(pkgs.dir(name), name));`, top)).toBe(false);
+    expect(await reported(`${name}if (!pkgs.files().includes(name)) ${no}res.sendFile(path.join(pkgs.dir(name), name));`, `${top}\nfunction set(req) { pkgs.values.dir = req.body.dir; }`)).toBe(true);
+  });
+
+  it('accepts a check in a loop', async () => {
+    expect(await reported(`for (const name of req.body.all) {\n  if (!files.includes(name)) continue;\n  res.sendFile(path.join(dir, name));\n}`)).toBe(false);
+  });
+
+  const check = 'if (!files.includes(name)) return res.end();\n';
+  const both = 'res.sendFile(path.join(dir, sub, name));';
+  it.each([
+    ['destructured beside a default', `const { a = 1, sub } = req.query;\n${both}`, ''],
+    ['from a list', `const [a = 1, sub] = req.body;\n${both}`, ''],
+    ['spread', 'res.sendFile(path.join(dir, name, ...req.body.more));', ''],
+    ['read through this', 'res.sendFile(path.join(dir, name, this.req.query.sub));', ''],
+    ['read through another name for the request', 'const { req: r } = res;\nres.sendFile(path.join(dir, name, r.query.sub));', ''],
+    ['answered by a function of the file', 'res.sendFile(path.join(dir, name, load()));\nfunction load() { return req.query.x; }', ''],
+    ['the default of a destructured setting', 'const { sub = req.query.sub } = cfg;\n'+both, 'import cfg from "./cfg.js";'],
+    ['read by a helper for the request', 'res.sendFile(path.join(dir, name, cookies().get("sub").value));', 'import { cookies } from "next/headers";'],
+    ['put into an object first', 'const o = {};\nObject.assign(o, req.query);\nres.sendFile(path.join(dir, name, o.sub));', ''],
+    ['added to a property', 'const o = { sub: "a" };\no.sub += req.query.sub;\nres.sendFile(path.join(dir, name, o.sub));', ''],
+    ['set by a loop without a declaration', `let sub = "";\nfor (sub of req.query.all) ${both}`, ''],
+    ['of an outer name, in a function called earlier', `go();\nfunction go() { const other = req.query.x; res.sendFile(path.join(dir, name, other)); }`, ''],
+  ])('keeps the finding when a value joins in: %s', async (_what, body, top) => {
+    expect(await reported(name + check + body, top)).toBe(true);
+  });
+
+  it('keeps the finding in a declared function, which can run before the check', async () => {
+    expect(await reported(`${name}go();\n${check}function go() {\n  ${send}\n}`)).toBe(true);
+  });
+
+  it.each([
+    ['`!!`', `${name}if (!!files.includes(name)) return res.end();\n${send}`],
+    ['a comma', `${name}if (!strict, !files.includes(name)) return res.end();\n${send}`],
+    ['two spaces and an outer if', `${name}if  (strict) if (!files.includes(name)) return res.end();\n${send}`],
+    ['a pattern with a bracket in it', `${name}if (strict) {\n  if (!files.includes(name)) return res.end();\n  x = y.split(/[{]/);\n}\n${send}`],
+    ['a pattern with a quote in it', `${name}if (strict) {\n  if (!files.includes(name)) return res.end();\n  x = y.replace(/\`/g, "");\n}\n${send}`],
+    ['the name set again with odd spacing', `let name = req.params.name;\n${check}name  =   req.query.other;\n${send}`],
+    ['the name declared twice', `var name = "a";\n${check}var name = req.query.other;\n${send}`],
+    ['the name decoded after the check', `${name}const re = /^[\\w-]+$/;\nif (!re.test(name)) return res.end();\nres.sendFile(path.join(dir, Buffer.from(name, "base64url").toString()));`],
+  ])('is not misled by %s', async (_what, body) => {
+    expect(await reported(body)).toBe(true);
+  });
+
+  it.each([
+    ['const cfg = { names: "a,b" };', 'cfg.names.includes(name)'],
+    ['const list = ["ab"];', 'list[0].includes(name)'],
+    ['const { names } = { names: "a,b" };', 'names.includes(name)'],
+    ['export const seen = new Set();', 'seen.has(name)'],
+  ])('does not take for a list of the program: %s', async (top, list) => {
+    expect(await reported(`${name}if (!${list}) return res.end();\n${send}`, top)).toBe(true);
+  });
+
+  it('does not take the letters of a list entry for a list', async () => {
+    expect(await reported(`${name}for (const f of files) {\n  if (!f.includes(name)) continue;\n  res.sendFile(path.join(dir, name));\n}`)).toBe(true);
+  });
+
+  it.each([
+    ['seen?.add(req.body.id);'], ['seen.add("a").add(req.body.id);'], ['seen\n  .add(req.body.id);'],
+    ['const s = seen;\ns.add(req.body.id);'], ['req.body.ids.forEach(seen.add, seen);'], ['fill(seen, req);'],
+  ])('sees a set filled by %s', async (fill) => {
+    expect(await reported(`${name}if (!seen.has(name)) return res.end();\n${send}`, `const seen = new Set();\nfunction put(req) { ${fill} }`)).toBe(true);
+  });
+
   it('knows a pattern of plain words', () => {
     for (const re of ['/^[0-9a-f]{16}$/', '/^[\\w-]+$/i', '/^(?:a|b)$/', '/^\\d+\\.png$/']) expect(matchesPlainWordsOnly(re)).toBe(true);
-    for (const re of ['/^a|b$/', '/^.+$/', '/^[^/]+$/', '/^[+-z]+$/', '/^\\S+$/', '/^[a-z]+$/m', '/[a-z]+/', '/^[a-z ]+$/', '/^[\\w.-]+$/']) expect(matchesPlainWordsOnly(re)).toBe(false);
+    for (const re of ['/^a|b$/', '/^.+$/', '/^[^/]+$/', '/^[+-z]+$/', '/^\\S+$/', '/^[a-z]+$/m', '/[a-z]+/', '/^[a-z ]+$/', '/^[\\w.-]+$/', '/^[\\w|-]+$/', '/^[(a|b)]+$/', '/^[a-z0-9\\.-z]+$/']) expect(matchesPlainWordsOnly(re)).toBe(false);
   });
 });

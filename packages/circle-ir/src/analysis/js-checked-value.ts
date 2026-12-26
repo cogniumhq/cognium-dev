@@ -6,39 +6,28 @@
  *   if (!NAME_RE.test(name)) { … throw …; }
  *
  * Below such a check, in the same block, the value is one the program knows.
+ * Read from the syntax tree, and the other way round from a taint rule: a value
+ * counts as known only when every part of it is of a kind listed here.
  */
 
-import { jsDeclarations } from './js-scope.js';
-import { balancedEnd, expressionAt, maskComments, skipLiteral } from './passes/_source-text.js';
+import type { Node as SyntaxNode } from 'web-tree-sitter';
+import { JsBindings, type JsBinding } from './js-bindings.js';
 
-interface Check { name: string; from: number; to: number; at: number }
-
-const NAME_RE = /(?<![\w$.])[A-Za-z_$][\w$]*/g;
-/** Reads the request, wherever the name comes from. */
-const REQUEST_RE = /\b(?:req|request|ctx|context|event|params|query|body|searchParams|location|process)\b/;
-const KEYWORDS = new Set(['await', 'new', 'typeof', 'void', 'as', 'this', 'true', 'false', 'null', 'undefined', 'in', 'instanceof']);
-
-/** The parts of a template that are code, joined; other strings are emptied. */
-function codeOf(expr: string): string {
-  let out = '';
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i];
-    if (ch !== '"' && ch !== "'" && ch !== '`') { out += ch; continue; }
-    const end = skipLiteral(expr, i);
-    out += ' "" ';
-    if (ch === '`') {
-      for (let j = i + 1; j < end; j++) {
-        if (expr[j] === '\\') { j++; continue; }
-        if (expr[j] !== '$' || expr[j + 1] !== '{') continue;
-        const close = balancedEnd(expr, j + 1);
-        out += `(${codeOf(expr.slice(j + 2, close - 1))})`;
-        j = close - 1;
-      }
-    }
-    i = end - 1;
-  }
-  return out;
-}
+/** Hold what a client sent, whatever the file calls their owner. */
+const REQUEST_NAME_RE = /^(?:req|request|ctx|context|event|params|param|query|body|headers?|cookies?|searchParams|location|process)$/i;
+const REQUEST_CALL_RE = /param|query|body|header|cookie|request|getStore|prompt|argv/i;
+/** Make other text out of checked text. */
+const DECODES_RE = /decode|decrypt|unescape|unzip|inflate|atob|^from|parse/i;
+/** Globals that only compute, called or as the owner of a method. */
+const PURE_GLOBALS = new Set(['String', 'Number', 'Boolean', 'Object', 'Array', 'Math', 'Date', 'JSON', 'encodeURIComponent', 'encodeURI', 'parseInt']);
+const FIXED_GLOBALS = new Set(['__dirname', '__filename', 'undefined', 'NaN', 'Infinity']);
+const COLLECTIONS = new Set(['Set', 'Map', 'Array']);
+/** Methods that put something into a list, a set, a map or an object. */
+const FILLS_RE = /^(?:add|set|push|unshift|splice|fill|append|prepend|insert|assign|merge|register|put|save|store|update|upsert|enqueue|copyWithin|defineProp)/;
+/** Calls whose answer is text, in which `includes` looks for a part. */
+const TEXT_METHODS = new Set(['join', 'toString', 'stringify', 'readFile', 'readFileSync', 'trim', 'concat', 'toLowerCase', 'toUpperCase', 'replace', 'replaceAll', 'slice', 'substring', 'resolve', 'normalize', 'basename', 'dirname', 'relative', 'get', 'find', 'at', 'pop', 'shift']);
+const LEAVES = new Set(['return_statement', 'throw_statement', 'continue_statement', 'break_statement']);
+const BLOCKS = new Set(['program', 'statement_block', 'switch_case', 'switch_default']);
 
 /**
  * A regular expression whose whole match is made of letters, digits, `_`, `-`,
@@ -46,256 +35,293 @@ function codeOf(expr: string): string {
  */
 export function matchesPlainWordsOnly(literal: string): boolean {
   const m = /^\/\^(.*)\$\/([a-z]*)$/.exec(literal.trim());
-  if (!m || m[2].includes('m') || !/^[\w[\]{}()|?+*,:.\\-]+$/.test(m[1])) return false;
-  if (/\\[^wd.\-]/.test(m[1])) return false;
-  let depth = 0;
-  let inClass = false;
-  for (let i = 0; i < m[1].length; i++) {
-    const ch = m[1][i];
-    if (ch === '\\') { i++; continue; }
-    if (inClass) {
-      if (ch === ']') inClass = false;
-      // A range that is not letters or digits (`[+-z]`) takes in what lies between.
-      else if (m[1][i + 1] === '-' && m[1][i + 2] !== ']' && !/^(?:[a-z]-[a-z]|[A-Z]-[A-Z]|\d-\d)$/.test(m[1].slice(i, i + 3))) return false;
-      else if (m[1][i + 1] === '-' && m[1][i + 2] !== ']') i += 2;
-    } else if (ch === '[') inClass = true;
-    else if (ch === '(') depth++;
-    else if (ch === ')') depth--;
-    else if (ch === '.' || (ch === '|' && depth === 0)) return false;
-  }
-  // `..` alone is the folder above.
-  return !inClass && depth === 0 && !new RegExp(`^${m[1]}$`, m[2].replace(/[gy]/g, '')).test('..');
-}
-
-interface Names {
-  /** Parameters, destructured and loop names, with where they are introduced: nothing here says what they hold. */
-  introduced: Map<string, number[]>;
-  /** Names set again after their declaration. */
-  reassigned: Set<string>;
-}
-
-function namesOf(code: string): Names {
-  const introduced = new Map<string, number[]>();
-  const add = (text: string, at: number): void => {
-    for (const m of text.matchAll(/[A-Za-z_$][\w$]*/g)) introduced.set(m[0], [...(introduced.get(m[0]) ?? []), at]);
-  };
-  for (let i = 0; i < code.length; i++) {
-    const ch = code[i];
-    if (ch === '"' || ch === "'" || ch === '`') { i = skipLiteral(code, i) - 1; continue; }
-    if (ch !== '(') continue;
-    if (/\b(?:if|while|switch)$/.test(code.slice(Math.max(0, i - 10), i).trimEnd())) continue;
-    const end = balancedEnd(code, i);
-    const after = code.slice(end, end + 200).trimStart();
-    if (/^(?:=>|\{)/.test(after) || /^:[^;{}=]{0,150}(?:=>|\{)/.test(after)) add(code.slice(i + 1, end - 1), i);
-  }
-  for (let i = code.indexOf('=>'); i >= 0; i = code.indexOf('=>', i + 2)) {
-    let from = code[i - 1] === ' ' ? i - 1 : i;
-    const to = from;
-    while (from > 0 && /[\w$]/.test(code[from - 1])) from--;
-    if (from < to) add(code.slice(from, to), from);
-  }
-  for (const m of code.matchAll(/\b(?:const|let|var) ?[{[]([^=;]*)=/g)) add(m[1], m.index);
-  for (const m of code.matchAll(/\bfor (?:await )?\((?:const|let|var) ([^;=)]*)/g)) add(m[1], m.index);
-  const reassigned = new Set<string>();
-  for (const m of code.matchAll(/\b(?:let|var) ([A-Za-z_$][\w$]*)(?=[;:,\n])/g)) reassigned.add(m[1]);
-  for (const m of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*) ?(?:[-+*/%|&^?]{1,3})?=(?![=>])/g)) {
-    if (!/\b(?:const|let|var)\s+$/.test(code.slice(Math.max(0, m.index - 12), m.index))) reassigned.add(m[1]);
-  }
-  // `[name] = …;` and `({ name } = …);` set names again too.
-  for (const m of code.matchAll(/[\]}] ?=(?![=>])/g)) {
-    const from = openedAt(code, m.index);
-    if (from < 0 || /(?:[\w$)\]]|\?\.)$/.test(code.slice(Math.max(0, from - 2), from))) continue;
-    if (/\b(?:const|let|var)\s+$/.test(code.slice(Math.max(0, from - 12), from))) continue;
-    for (const n of code.slice(from, m.index).matchAll(/[A-Za-z_$][\w$]*/g)) reassigned.add(n[0]);
-  }
-  return { introduced, reassigned };
-}
-
-/** The bracket that the one at `close` closes, looking back a few rows; -1 when there is none. */
-function openedAt(code: string, close: number): number {
-  let depth = 0;
-  for (let i = close; i >= 0 && i > close - 400; i--) {
-    if (/[)\]}]/.test(code[i])) depth++;
-    else if (/[([{]/.test(code[i]) && --depth === 0) return i;
-  }
-  return -1;
-}
-
-/**
- * Where a statement starts that runs only sometimes, without braces to say so:
- * after `if (…)`, a loop's head, `else` and `do`.
- */
-function branchStarts(code: string): Set<number> {
-  const starts = new Set<number>();
-  for (const m of code.matchAll(/(?<![\w$.])(?:(?:if|while|for(?: await)?) ?(\()|(?:else|do)\b)/g)) {
-    let at = m.index + m[0].length;
-    if (m[1]) at = balancedEnd(code, at - 1);
-    while (/\s/.test(code[at] ?? '')) at++;
-    starts.add(at);
-  }
-  return starts;
-}
-
-/** Does control never pass the statement that starts at `at`? */
-function leaves(code: string, at: number): number {
-  let i = at;
-  while (/\s/.test(code[i] ?? '')) i++;
-  if (/^(?:return|throw|continue)\b/.test(code.slice(i, i + 9))) return i + expressionAt(code, i).length;
-  if (code[i] !== '{') return -1;
-  const end = balancedEnd(code, i);
-  let depth = 0;
-  for (let j = i + 1; j < end - 1; j++) {
-    const ch = code[j];
-    if (ch === '"' || ch === "'" || ch === '`') { j = skipLiteral(code, j) - 1; continue; }
-    if (ch === '{' || ch === '(' || ch === '[') depth++;
-    else if (ch === '}' || ch === ')' || ch === ']') depth--;
-    else if (depth === 0 && /^(?:return|throw|continue)\b/.test(code.slice(j, j + 9)) && /(?:^|[\s;{}])$/.test(code.slice(j - 1, j))) {
-      // `if (debug) return` leaves only sometimes.
-      return /\)\s*$|\belse\s*$/.test(code.slice(i + 1, j)) ? -1 : end;
-    }
-  }
-  return -1;
-}
-
-/** The `||` operands of a condition. */
-function alternatives(condition: string): string[] {
-  const parts: string[] = [];
-  let from = 0;
-  for (let i = 0; i < condition.length; i++) {
-    const ch = condition[i];
-    if (ch === '"' || ch === "'" || ch === '`') i = skipLiteral(condition, i) - 1;
-    else if (ch === '(' || ch === '[' || ch === '{') i = balancedEnd(condition, i) - 1;
-    else if (ch === '&' || ch === '?') return []; // more than one thing has to hold
-    else if (ch === '|' && condition[i + 1] === '|') { parts.push(condition.slice(from, i)); from = i + 2; i++; }
-  }
-  parts.push(condition.slice(from));
-  return parts.map((p) => p.trim());
-}
-
-/** Where the bracket opens that closes at the end of `expr`, or 0. */
-function lastCall(expr: string): number {
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i];
-    if (ch === '"' || ch === "'" || ch === '`') { i = skipLiteral(expr, i) - 1; continue; }
-    if (ch !== '(' && ch !== '[' && ch !== '{') continue;
-    const end = balancedEnd(expr, i);
-    if (end === expr.length) return ch === '(' && expr.endsWith(')') ? i : 0;
-    i = end - 1;
-  }
-  return 0;
-}
-
-/** The end of the block around `at`, or of the `case` it stands in. */
-function blockEnd(code: string, at: number): number {
-  let depth = 0;
-  for (let i = at; i < code.length; i++) {
-    const ch = code[i];
-    if (ch === '"' || ch === "'" || ch === '`') i = skipLiteral(code, i) - 1;
-    else if (ch === '{') depth++;
-    else if (ch === '}' && --depth < 0) return i;
-    else if (depth === 0 && (ch === 'c' || ch === 'd') && /^(?:case\b[^:\n]*|default\s*):/.test(code.slice(i, i + 200)) && /[\s;}]/.test(code[i - 1] ?? ' ')) return i;
-  }
-  return code.length;
-}
-
-/** `store.names` of `store.names.includes(…)`: the name at `at` with its properties, without a method called on it. */
-function pathAt(text: string, at: number): string {
-  const path = /^[\w$]+(?:\.[\w$]+)*/.exec(text.slice(at, at + 200))?.[0] ?? '';
-  return text[at + path.length] === '(' && path.includes('.') ? path.slice(0, path.lastIndexOf('.')) : path;
-}
-
-/** `"abc".includes(name)` looks for a part of a text, not for an entry of a list. */
-const IS_TEXT_RE = /^["'`]|\b(?:join|toString|stringify|readFile(?:Sync)?|trim|concat|toLowerCase|toUpperCase)\(/;
-
-/**
- * Returns a test for an expression written at an offset of `source`: is it
- * built only from checked values and from values the program sets itself?
- */
-export function jsCheckedValues(source: string): (expr: string, at: number) => boolean {
-  const code = maskComments(source);
-  const ifs = [...code.matchAll(/\bif ?\(/g)];
-  if (!/\.(?:includes|has|test)\(/.test(code)) return () => false;
-  const visible = jsDeclarations(code);
-  const { introduced, reassigned } = namesOf(code);
-  const checks: Check[] = [];
-
-  /**
-   * Is something the program does not know put into the collection `name`
-   * anywhere: `uploads.set(req.body.id, …)`, `this.names.push(name)`?
-   */
-  const filled = new Map<string, boolean>();
-  const takesUnknown = (name: string): boolean => {
-    let unknown = filled.get(name);
-    if (unknown === undefined) {
-      filled.set(name, false); // a cycle ends here
-      const id = name.replace(/[$.]/g, '\\$&');
-      unknown = [...code.matchAll(new RegExp(`(?<![\\w$.])${id}(?:\\.[\\w$]+){0,2} ?(?:\\.(?:add|set|push|unshift|splice|fill)(\\()|\\[[^\\]\\n]{0,200}\\] ?=(?![=>]))`, 'g'))].some((m) => {
-        const end = m.index + m[0].length;
-        const value = m[1] ? code.slice(end, balancedEnd(code, end - 1) - 1) : `${m[0].slice(name.length)}${expressionAt(code, end)}`;
-        return !known(value.replace(/=$/, ''), m.index, -1, new Set(), 1);
-      });
-      if (!unknown && name.includes('.')) {
-        unknown = [...code.matchAll(new RegExp(`(?<![\\w$.])${id} ?=(?![=>])`, 'g'))].some((m) => REQUEST_RE.test(expressionAt(code, m.index + m[0].length)));
+  if (!m || /[mv]/.test(m[2])) return false;
+  const p = m[1];
+  let i = 0;
+  const sequence = (inGroup: boolean): boolean => {
+    while (i < p.length) {
+      if (p[i] === ')') return inGroup;
+      if (p[i] === '|') { if (!inGroup) return false; i++; continue; }
+      if (p[i] === '(') {
+        i += p.startsWith('(?:', i) ? 3 : 1;
+        if (p[i] === '?' || !sequence(true) || p[i] !== ')') return false;
+        i++;
+      } else {
+        const one = /^(?:[\w:-]|\\[wd.-]|\[(?:a-z|a-f|A-Z|A-F|0-9|\\[wd.-](?!-[^\]])|[\w.:](?!-[^\]])|-(?=\])|(?<=\[)-)+\])/.exec(p.slice(i));
+        if (!one) return false;
+        i += one[0].length;
       }
-      filled.set(name, unknown);
+      i += /^(?:[*+?]|\{\d+(?:,\d*)?\})?\??/.exec(p.slice(i))![0].length;
     }
-    return unknown;
+    return !inGroup;
   };
+  // `..` alone is the folder above.
+  return sequence(false) && !new RegExp(`^${p}$`, m[2].replace(/[gy]/g, '')).test('..');
+}
+
+function unwrap(node: SyntaxNode | null | undefined): SyntaxNode | null {
+  let at = node ?? null;
+  while (at && /^(?:parenthesized|non_null|as|satisfies|await)_expression$/.test(at.type)) at = at.namedChild(0);
+  return at;
+}
+
+const argumentsOf = (call: SyntaxNode): SyntaxNode[] =>
+  (call.childForFieldName('arguments')?.namedChildren ?? []).filter((a): a is SyntaxNode => !!a && a.type !== 'comment');
+
+const propertyOf = (member: SyntaxNode | null): string => (member?.type === 'member_expression' ? member.childForFieldName('property')?.text ?? '' : '');
+
+class CheckedValues {
+  private readonly names: JsBindings;
+  private readonly kept = new Map<JsBinding, boolean>();
+
+  constructor(root: SyntaxNode) { this.names = new JsBindings(root); }
+
+  /** Is every argument of the call built from checked values and from what the program sets itself? */
+  accepts(row: number, column: number | undefined, method: string): boolean {
+    const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && this.calledName(c) === method);
+    if (found.length !== 1) return false;
+    const args = argumentsOf(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
+    const checked = this.checkedAt(found[0]);
+    const used = new Set<JsBinding>();
+    return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0;
+  }
+
+  private calledName(call: SyntaxNode): string {
+    const callee = unwrap(call.childForFieldName(call.type === 'new_expression' ? 'constructor' : 'function'));
+    return callee?.type === 'member_expression' ? propertyOf(callee) : callee?.text ?? '';
+  }
+
+  /** The names that have passed a check wherever control reaches `node`. */
+  private checkedAt(node: SyntaxNode): Set<JsBinding> {
+    const checked = new Set<JsBinding>();
+    for (let at = node, up = this.names.parent(at); up; at = up, up = this.names.parent(at)) {
+      // A declared function can be called from above the check.
+      if (/^(?:generator_)?function_declaration$/.test(at.type)) break;
+      if (!BLOCKS.has(up.type)) continue;
+      for (const row of up.namedChildren) {
+        if (!row || row.startIndex >= at.startIndex) break;
+        if (row.type === 'if_statement') this.refusals(row, checked);
+      }
+    }
+    return checked;
+  }
+
+  /** `if (!list.includes(name) || …) return …;`: adds what the rows below it can rely on. */
+  private refusals(branch: SyntaxNode, checked: Set<JsBinding>): void {
+    const body = branch.childForFieldName('consequence');
+    if (!body || !(LEAVES.has(body.type) || (body.type === 'statement_block' && body.namedChildren.some((r) => !!r && LEAVES.has(r.type))))) return;
+    const parts = [unwrap(branch.childForFieldName('condition'))];
+    while (parts.length > 0) {
+      const part = parts.pop();
+      if (part?.type === 'binary_expression' && part.childForFieldName('operator')?.text === '||') {
+        parts.push(unwrap(part.childForFieldName('left')), unwrap(part.childForFieldName('right')));
+      } else if (part?.type === 'unary_expression' && part.childForFieldName('operator')?.text === '!') {
+        const call = part.childForFieldName('argument');
+        const inner = call?.type === 'parenthesized_expression' ? call.namedChild(0) : call;
+        if (inner?.type === 'call_expression') this.passes(inner, checked);
+      }
+    }
+  }
+
+  private passes(call: SyntaxNode, checked: Set<JsBinding>): void {
+    const callee = call.childForFieldName('function');
+    const owner = unwrap(callee?.type === 'member_expression' ? callee.childForFieldName('object') : null);
+    const method = propertyOf(callee);
+    const argument = argumentsOf(call)[0];
+    if (!owner || !argument) return;
+    let names: SyntaxNode[] = [];
+    if (argument.type === 'identifier') names = [argument];
+    else if (method !== 'test' && argument.type === 'template_string') {
+      const parts = argument.namedChildren.filter((p) => p?.type === 'template_substitution').map((p) => p!.namedChild(0));
+      const text = argument.text.replace(/\$\{\s*[\w$]+\s*\}/g, '').slice(1, -1);
+      if (parts.every((p) => p?.type === 'identifier') && /^[\w./:-]*$/.test(text)) names = parts as SyntaxNode[];
+    }
+    if (method === 'test') {
+      const binding = owner.type === 'identifier' ? this.names.of(owner) : undefined;
+      const pattern = binding ? (binding.kind === 'value' && !binding.part && !binding.changes ? unwrap(binding.init) : null) : owner;
+      if (pattern?.type !== 'regex' || !matchesPlainWordsOnly(pattern.text)) return;
+    } else if (method === 'includes' ? this.isText(owner) || !this.known(owner, new Set(), new Set()) : method !== 'has' || !this.known(owner, new Set(), new Set())) return;
+    for (const name of names) {
+      const binding = this.names.of(name);
+      if (binding && !binding.changes && (binding.kind === 'value' || binding.kind === 'param')) checked.add(binding);
+    }
+  }
+
+  /** Is it certain, or likely, that the expression is a text and no list? */
+  private isText(node: SyntaxNode | null, depth = 0): boolean {
+    if (!node || depth > 8) return true;
+    if (/^(?:string|template_string|binary_expression|ternary_expression)$/.test(node.type)) return true;
+    if (node.type === 'call_expression') {
+      const callee = unwrap(node.childForFieldName('function'));
+      return callee?.text === 'String' || TEXT_METHODS.has(propertyOf(callee));
+    }
+    if (node.type === 'member_expression') {
+      const owner = unwrap(node.childForFieldName('object'));
+      const object = owner?.type === 'identifier' ? this.names.of(owner) : undefined;
+      if (object?.kind === 'import' || owner?.type === 'member_expression') return this.isText(owner, depth + 1);
+      const init = object && !object.part ? unwrap(object.init) : null;
+      if (init?.type === 'call_expression') return false;
+      const pair = init?.type === 'object' ? init.namedChildren.find((c) => c?.type === 'pair' && c.childForFieldName('key')?.text === propertyOf(node)) : null;
+      return this.isText(unwrap(pair?.childForFieldName('value')), depth + 1);
+    }
+    if (node.type !== 'identifier') return node.type === 'subscript_expression';
+    const binding = this.names.of(node);
+    if (binding?.kind !== 'value') return false;
+    const init = unwrap(binding.init);
+    return binding.part ? init?.type !== 'call_expression' && init?.type !== 'identifier' : this.isText(init, depth + 1);
+  }
 
   /** `used` collects the checked names an accepted expression rests on. */
-  const known = (expr: string, at: number, sinkAt: number, used: Set<string>, depth = 0): boolean => {
-    if (depth > 8) return false;
-    const text = codeOf(expr);
-    for (const m of text.matchAll(NAME_RE)) {
-      const name = m[0];
-      const path = pathAt(text, m.index);
-      if (path !== name && takesUnknown(path)) return false;
-      if (KEYWORDS.has(name)) continue;
-      const d = visible(name, at);
-      const check = checks.find((c) => c.name === name && c.from <= sinkAt && sinkAt <= c.to && visible(name, c.at) === d
-        && !introduced.get(name)?.some((i) => c.from <= i && i <= sinkAt)); // the same name again, further in
-      if (check) { used.add(name); continue; }
-      // A parameter elsewhere in the file is another value than the one declared here.
-      if (introduced.get(name)?.some((i) => !d || (d.at < i && i <= at))) return false;
-      if (reassigned.has(name) || REQUEST_RE.test(name) || takesUnknown(name)) return false;
-      if (d && !known(d.init, d.at, sinkAt, used, depth + 1)) return false;
-    }
-    return true;
-  };
-
-  const branches = branchStarts(code);
-  for (const m of ifs) {
-    if (branches.has(m.index)) continue;
-    const open = m.index + m[0].length - 1;
-    const close = balancedEnd(code, open);
-    const after = leaves(code, close);
-    if (after < 0) continue;
-    const to = blockEnd(code, after);
-    for (const part of alternatives(code.slice(open + 1, close - 1))) {
-      const open = lastCall(part);
-      const method = /\.(includes|has|test)$/.exec(part.slice(0, open))?.[1];
-      if (!method || !part.startsWith('!')) continue;
-      const receiver = part.slice(1, open - method.length - 1).trim();
-      const argument = part.slice(open + 1, -1).trim();
-      if (method !== 'test' && /[=<>&|?]/.test(receiver)) continue; // more than one call in it
-      let names: string[] = [];
-      if (/^[A-Za-z_$][\w$]*$/.test(argument)) names = [argument];
-      else if (method !== 'test' && /^`(?:\$\{[A-Za-z_$][\w$]*\}|[\w./:-])+`$/.test(argument)) {
-        names = [...argument.matchAll(/\$\{([\w$]+)\}/g)].map((n) => n[1]);
+  private known(expression: SyntaxNode | null, checked: ReadonlySet<JsBinding>, used: Set<JsBinding>, depth = 0): boolean {
+    const node = unwrap(expression);
+    if (!node || depth > 12) return false;
+    const inside = (n: SyntaxNode | null): boolean => this.known(n, checked, used, depth + 1);
+    const all = (nodes: readonly (SyntaxNode | null)[]): boolean => nodes.every((n) => n?.type === 'comment' || inside(n));
+    switch (node.type) {
+      case 'string': case 'number': case 'true': case 'false': case 'null': case 'undefined': case 'meta_property':
+        return true;
+      case 'template_string':
+        return node.namedChildren.every((c) => c?.type !== 'template_substitution' || inside(c.namedChild(0)));
+      case 'identifier': case 'shorthand_property_identifier':
+        return this.nameIsKnown(node, checked, used, depth);
+      case 'member_expression':
+        return !REQUEST_NAME_RE.test(propertyOf(node)) && inside(node.childForFieldName('object'));
+      case 'subscript_expression':
+        return inside(node.childForFieldName('object')) && inside(node.childForFieldName('index'));
+      case 'binary_expression':
+        return inside(node.childForFieldName('left')) && inside(node.childForFieldName('right'));
+      case 'ternary_expression':
+        return inside(node.childForFieldName('consequence')) && inside(node.childForFieldName('alternative'));
+      case 'spread_element': case 'array': case 'object':
+        return all(node.namedChildren);
+      case 'pair': {
+        const key = node.childForFieldName('key');
+        return (key?.type !== 'computed_property_name' || inside(key.namedChild(0))) && inside(node.childForFieldName('value'));
       }
-      if (names.length === 0) continue;
-      if (method === 'test') {
-        const literal = receiver.startsWith('/') ? receiver : visible(receiver, m.index)?.init.trim() ?? '';
-        if (introduced.has(receiver) || reassigned.has(receiver) || !matchesPlainWordsOnly(literal)) continue;
-      } else if (method === 'includes' && IS_TEXT_RE.test(/^[\w$]+$/.test(receiver) ? visible(receiver, m.index)?.init.trim() ?? '' : receiver)) continue;
-      else if (!known(receiver, m.index, -1, new Set())) continue;
-      // A name set again is a different value from the one that was checked.
-      for (const name of names) if (!reassigned.has(name)) checks.push({ name, from: after, to, at: m.index });
+      case 'new_expression': {
+        const made = node.childForFieldName('constructor');
+        return !!made && COLLECTIONS.has(made.text) && !this.names.of(made) && all(argumentsOf(node));
+      }
+      case 'call_expression':
+        return this.answerIsKnown(node, inside) && all(argumentsOf(node));
+      default:
+        return false;
     }
   }
-  if (checks.length === 0) return () => false;
-  return (expr, at) => {
-    const used = new Set<string>();
-    return known(expr, at, at, used) && used.size > 0;
-  };
+
+  /** `path.join(…)`, `String(…)`, an imported function: the answer depends on nothing but what is handed over. */
+  private answerIsKnown(call: SyntaxNode, inside: (n: SyntaxNode | null) => boolean): boolean {
+    const callee = unwrap(call.childForFieldName('function'));
+    if (callee?.type === 'identifier') {
+      const binding = this.names.of(callee);
+      if (REQUEST_CALL_RE.test(callee.text) || (DECODES_RE.test(callee.text) && callee.text !== 'parseInt')) return false;
+      return binding ? binding.kind === 'import' : PURE_GLOBALS.has(callee.text) || callee.text === 'require';
+    }
+    if (callee?.type !== 'member_expression') return false;
+    const owner = unwrap(callee.childForFieldName('object'));
+    if (callee.text === 'process.cwd') return true;
+    if (DECODES_RE.test(propertyOf(callee)) || REQUEST_CALL_RE.test(propertyOf(callee))) return false;
+    return owner?.type === 'identifier' && !this.names.of(owner) && PURE_GLOBALS.has(owner.text) ? true : inside(owner);
+  }
+
+  private nameIsKnown(name: SyntaxNode, checked: ReadonlySet<JsBinding>, used: Set<JsBinding>, depth: number): boolean {
+    const binding = this.names.of(name);
+    if (!binding) return FIXED_GLOBALS.has(name.text);
+    if (checked.has(binding)) { used.add(binding); return true; }
+    if (binding.changes || REQUEST_NAME_RE.test(name.text)) return false;
+    if (binding.kind === 'import') return this.keepsItsContent(binding);
+    return binding.kind === 'value' && !!binding.init && this.known(binding.init, checked, used, depth + 1) && this.keepsItsContent(binding);
+  }
+
+  /**
+   * Does the file put nothing unknown into what the name holds:
+   * `uploads.add(req.body.id)`, `store[k] = v`? What the file made itself must
+   * not be reachable under another name either.
+   */
+  private keepsItsContent(binding: JsBinding): boolean {
+    let keeps = this.kept.get(binding);
+    if (keeps === undefined) {
+      this.kept.set(binding, true); // `names.push(...names)`
+      const init = binding.kind === 'value' ? unwrap(binding.init) : null;
+      const made = !!init && this.canBeFilled(init);
+      keeps = !(init && this.filledElsewhere(init)) && binding.uses.every((use) => this.useIsHarmless(use, made, init?.type === 'call_expression'));
+      this.kept.set(binding, keeps);
+    }
+    return keeps;
+  }
+
+  /** `export const seen = new Set()`: nothing is in it until another file puts it there. */
+  private filledElsewhere(init: SyntaxNode): boolean {
+    const empty = init.type === 'new_expression' ? argumentsOf(init).length === 0 : /^(?:array|object)$/.test(init.type) && init.namedChildCount === 0;
+    if (!empty) return false;
+    const row = this.names.parent(init);
+    return this.names.parent((row && this.names.parent(row)) ?? init)?.type === 'export_statement';
+  }
+
+  /** A list, a set, an object made in this file; not a text, a number or a module. */
+  private canBeFilled(init: SyntaxNode): boolean {
+    if (/^(?:string|template_string|number|binary_expression|true|false|regex)$/.test(init.type)) return false;
+    if (init.type !== 'call_expression') return true;
+    const callee = unwrap(init.childForFieldName('function'));
+    return callee?.text !== 'require' && callee?.text !== 'String' && !TEXT_METHODS.has(propertyOf(callee));
+  }
+
+  private useIsHarmless(use: SyntaxNode, made: boolean, answer: boolean): boolean {
+    const fixed = (n: SyntaxNode | null): boolean => this.known(n, new Set(), new Set());
+    let at = use;
+    let up = this.names.parent(at);
+    let indexFixed = true;
+    // `store.names[k]`: up to the whole of it.
+    for (;; at = up, up = this.names.parent(at)) {
+      if (!up) return true;
+      if (/^(?:parenthesized|non_null|as|satisfies|await)_expression$/.test(up.type)) continue;
+      if (up.type !== 'member_expression' && up.type !== 'subscript_expression') break;
+      if (up.childForFieldName('object')?.id !== at.id) return true; // `other[name]`
+      if (up.type === 'subscript_expression') indexFixed &&= fixed(up.childForFieldName('index'));
+    }
+    if (up.type === 'call_expression' && up.childForFieldName('function')?.id === at.id) {
+      if (at.id === use.id) return true;
+      const method = propertyOf(at);
+      if (/^(?:call|apply|bind)$/.test(method)) return false;
+      if (!FILLS_RE.test(method)) return true;
+      if (!argumentsOf(up).every(fixed)) return false;
+      const next = this.names.parent(up); // `seen.add("a").add(x)`
+      return next?.type !== 'member_expression' || this.useIsHarmless(up, made, answer);
+    }
+    if (/assignment_expression$/.test(up.type) && up.childForFieldName('left')?.id === at.id) {
+      return at.id === use.id || (indexFixed && fixed(up.childForFieldName('right')));
+    }
+    if (/_pattern$|^(?:update_expression)$/.test(up.type)) return false;
+    if (up.type === 'for_in_statement') return up.childForFieldName('left')?.id !== at.id;
+    if (up.type === 'arguments') {
+      const call = this.names.parent(up);
+      const callee = call && unwrap(call.childForFieldName(call.type === 'new_expression' ? 'constructor' : 'function'));
+      // `Object.assign(names, …)`, `push.apply(names, …)`, `forEach(seen.add, seen)`
+      if (/^(?:assign|definePropert(?:y|ies)|setPrototypeOf|apply|call|set)$/.test(propertyOf(callee ?? null))) return false;
+      if (FILLS_RE.test(propertyOf(at))) return false;
+      return !made || at.id !== use.id || (!!callee && this.onlyReads(callee));
+    }
+    // `Config.values.color = theme.color`: one part of a call's answer, copied into something else.
+    if (answer && at.id !== use.id && up.type === 'assignment_expression' && up.childForFieldName('left')?.type === 'member_expression') return true;
+    // Under another name, or kept in something else, it can be filled from there.
+    if (/^(?:variable_declarator|assignment_expression|pair|array|export_specifier|return_statement|arrow_function|object|yield_expression)$/.test(up.type)) return !made;
+    return true;
+  }
+
+  /** `Object.keys(list)`, `path.join(dir, …)`, `new Set(list)` do not change what they are given. */
+  private onlyReads(callee: SyntaxNode): boolean {
+    if (callee.type === 'identifier') return !this.names.of(callee) && (PURE_GLOBALS.has(callee.text) || COLLECTIONS.has(callee.text));
+    const owner = unwrap(callee.childForFieldName('object'));
+    return owner?.type === 'identifier' && (/^(?:path|fs|console)$/.test(owner.text) || (!this.names.of(owner) && PURE_GLOBALS.has(owner.text)));
+  }
+}
+
+/**
+ * Returns a test for a call, by the row and column it starts at (from 0) and
+ * its name: are all its arguments built only from checked values and from
+ * values the program sets itself? `root` is the file's JS/TS syntax tree.
+ */
+export function jsCheckedValues(root: SyntaxNode): (row: number, column: number | undefined, method: string) => boolean {
+  let values: CheckedValues | undefined;
+  return (row, column, method) => (values ??= new CheckedValues(root)).accepts(row, column, method);
 }
