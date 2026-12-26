@@ -332,6 +332,22 @@ export class PythonModuleIndex {
       .flatMap((_s, i) => this.files.get([...base, ...segments.slice(0, i + 1)].join('/')) ?? []);
     return { file: found[0], packages };
   }
+
+  /** The `__init__.py` files of the packages that `filePath` lies in, outermost first: Python runs them before it. */
+  packagesAbove(filePath: string): string[] {
+    const segments = moduleSegments(filePath);
+    return segments.flatMap((_s, i) => this.initOf(segments.slice(0, i)) ?? []);
+  }
+
+  /** The package that `from . import a` in `fromFile` names; `dots` is the number of dots. */
+  packageAt(fromFile: string, dots: number): string | undefined {
+    const base = relativeBase(fromFile, dots);
+    return base && this.initOf(base);
+  }
+
+  private initOf(folder: readonly string[]): string | undefined {
+    return this.files.get(folder.join('/'))?.find((file) => /(?:^|[\\/])__init__\.py$/.test(file));
+  }
 }
 
 /** Only pytest loads a file of this name. */
