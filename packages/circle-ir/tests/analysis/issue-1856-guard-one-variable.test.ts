@@ -148,6 +148,19 @@ app.get('/b', (req, res) => {
       });
     }
 
+    it('a local constant named like a request value of another handler stays clean', async () => {
+      const code = `${HEAD}app.get('/a', (req, res) => { const limit = req.query.limit; res.json({ limit }); });
+app.get('/b', (req, res) => {
+  const n = req.query.n;
+  const limit = 10;
+${SQL_GUARD}
+  db.query('SELECT * FROM t ORDER BY ' + n + ' LIMIT ' + limit);
+});
+`;
+      const r = await analyze(code, 'h.js', 'javascript');
+      expect(flowsOf(r, 'sql_injection')).toHaveLength(0);
+    });
+
     it('a call over several lines with every value checked stays clean', async () => {
       const body = `${SQL_GUARD}\n  if (!/^[0-9]+$/.test(m)) return res.status(400).end();\n  db.query(\n    "SELECT * FROM t WHERE a = " + m +\n    " ORDER BY " + n\n  );`;
       const r = await analyze(handler(body), 'h.js', 'javascript');

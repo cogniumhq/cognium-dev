@@ -119,6 +119,25 @@ const DESTRUCTURE = /^\s*(?:(?:const|let|var)\s+)?\(?\s*([{[][^=]*[}\]])\s*=(?![
 /** Calls whose answer can hold characters the value they decode did not (`%27` → `'`). */
 const DECODES = /\b(?:decodeURI(?:Component)?|unescape|atob|Buffer\s*\.\s*from|JSON\s*\.\s*parse)\s*\(/;
 
+const LITERAL_WORDS = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity']);
+
+/**
+ * Whether a masked value is made only of literals and of names in `fixed`
+ * (`10`, `'id'`, `limit * 2`): it holds nothing a client sent, whatever the
+ * file's tracker says of a name used elsewhere.
+ */
+function isFixedValue(value: string, fixed: ReadonlySet<string>): boolean {
+  if (value.trim() === '') return false;
+  const names = /[A-Za-z_$][\w$]*/g;
+  for (let m = names.exec(value); m; m = names.exec(value)) {
+    let k = m.index - 1;
+    while (k >= 0 && value[k] === ' ') k--;
+    if (value[k] === '.' || /\d/.test(value[m.index - 1] ?? '')) continue; // `x.length`, `1e3`
+    if (!fixed.has(m[0]) && !LITERAL_WORDS.has(m[0])) return false;
+  }
+  return true;
+}
+
 /** The assignment a statement makes: the name, a compound operator, the value. */
 function assignmentIn(stmt: string): { name: string; op: string | undefined; value: string } | undefined {
   const a = ASSIGN.exec(stmt) ?? INNER_ASSIGN.exec(stmt);
@@ -201,8 +220,16 @@ export function jsGuardCoveredLines(
   if (guards.length === 0) return { covered, guarded: guardedOut, readsBelow };
   const code = jsCodeLines(lines);
   const guardedAt = new Map<number, Set<string>>();
+  const fixedAt = new Map<number, Set<string>>();
   for (const g of guards) {
     const guarded = new Set<string>(g.names);
+    // Locals that hold only literals (`const limit = 10`).
+    const fixed = new Set<string>();
+    const known = (): Set<string> => new Set([...guarded, ...fixed]);
+    const track = (a: { name: string; op: string | undefined; value: string }): void => {
+      if (a.op ? isFixedValue(a.value, fixed) && fixed.has(a.name) : isFixedValue(a.value, fixed)) fixed.add(a.name);
+      else fixed.delete(a.name);
+    };
     const reads = (text: string): boolean => [...guarded].some(n => jsReadsName(text, n));
     // Aliases made before the guard, in its block.
     let depth = 0;
@@ -217,7 +244,8 @@ export function jsGuardCoveredLines(
       for (const stmt of continuedFrom(code, p).split(';')) {
         const a = assignmentIn(stmt);
         if (!a || tested.has(a.name)) continue;
-        const clean = !readsUnguarded(a.value, guarded, taint) && !DECODES.test(a.value);
+        track(a);
+        const clean = !readsUnguarded(a.value, known(), taint) && !DECODES.test(a.value);
         if (a.op) {
           if (!clean) guarded.delete(a.name);
         } else if (clean && reads(a.value)) guarded.add(a.name);
@@ -234,11 +262,13 @@ export function jsGuardCoveredLines(
         if (d) {
           // `({ n } = req.body)`: every name in the pattern gets a new value.
           for (const n of [...guarded]) if (jsReadsName(d[1]!, n)) guarded.delete(n);
+          for (const n of [...fixed]) if (jsReadsName(d[1]!, n)) fixed.delete(n);
           continue;
         }
         const a = assignmentIn(stmt);
         if (!a) continue;
-        const clean = !readsUnguarded(a.value, guarded, taint) && !DECODES.test(a.value);
+        track(a);
+        const clean = !readsUnguarded(a.value, known(), taint) && !DECODES.test(a.value);
         if (a.op) {
           // `q += …` keeps what `q` held: it stays guarded while it adds nothing unguarded.
           if (!clean) guarded.delete(a.name);
@@ -248,16 +278,20 @@ export function jsGuardCoveredLines(
       let at = guardedAt.get(l);
       if (!at) guardedAt.set(l, (at = new Set()));
       for (const n of guarded) at.add(n);
+      let fixedHere = fixedAt.get(l);
+      if (!fixedHere) fixedAt.set(l, (fixedHere = new Set()));
+      for (const n of fixed) fixedHere.add(n);
       depth += depthChange(text);
       if (depth < 0) break;
     }
   }
   for (const [l, names] of guardedAt) {
     const text = statementFrom(code, l);
-    if (names.size > 0) guardedOut.set(l + 1, names);
-    if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, names, taint)) covered.add(l + 1);
+    const clean = new Set([...names, ...(fixedAt.get(l) ?? [])]);
+    if (clean.size > 0) guardedOut.set(l + 1, clean);
+    if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, clean, taint)) covered.add(l + 1);
     const below = text.indexOf('\n');
-    if (below >= 0 && readsUnguarded(text.slice(below), names, taint)) readsBelow.add(l + 1);
+    if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) readsBelow.add(l + 1);
   }
   return { covered, guarded: guardedOut, readsBelow };
 }
