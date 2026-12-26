@@ -4126,9 +4126,16 @@ function readBesideQueryText(
     return (at >= 0 ? loc.slice(0, at) : loc).replace(/\.\.\.$/, '').trim();
   };
   const isAssignment = (expr: string): boolean => /^[\w$]+\s*=(?![=>])/.test(expr);
-  const holds = (query: boolean, expr: string): boolean => bound.some(c => c.arguments.some(a =>
-    (sink.argPositions ?? []).includes(a.position) === query && (a.expression ?? '').includes(expr)));
+  const args = (query: boolean): string[] => bound.flatMap(c => c.arguments)
+    .filter(a => (sink.argPositions ?? []).includes(a.position) === query).map(a => a.expression ?? '');
+  const holds = (query: boolean, expr: string): boolean => args(query).some(a => a.includes(expr));
   const expr = readOf(source);
+  if (source.type === 'interprocedural_param') {
+    // `any v in run`: the parameter `v` of a one-line function.
+    const name = new RegExp(`(?<![\\w$.])${(expr.split(/\s+/).pop() ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`);
+    const reads = (query: boolean): boolean => args(query).some(a => name.test(maskJsLiterals(a) ?? a));
+    return !reads(true) && reads(false);
+  }
   if (expr.length < 3) return false;
   if (isAssignment(expr)) {
     const reads = lineSources.map(readOf).filter(e => !isAssignment(e));

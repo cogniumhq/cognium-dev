@@ -27,6 +27,8 @@ import {
   shouldSuppressGatedLoggerLogInjection,
   type InterproceduralResult,
 } from '../interprocedural.js';
+import { boundQueryCalls } from '../bound-query.js';
+import { maskJsLiterals } from '../js-operand-text.js';
 import { attachSourceLineCode } from '../taint-matcher.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
@@ -181,7 +183,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
             // (`console.error(bold('═══'))`, `console.error(colors.red('Error: …'))`)
             // receives nothing from the tainted parameter (dogfood 2026-11-02).
             if ((language === 'javascript' || language === 'typescript') &&
-                jsSinkArgsAreConstant(graph.ir, method, sink)) {
+                (jsSinkArgsAreConstant(graph.ir, method, sink) || jsBindsParameters(graph, method, sink))) {
               continue;
             }
 
@@ -1163,11 +1165,51 @@ function localsDerivedFromAssignee(
   return names;
 }
 
+const mentionsName = (code: string, name: string): boolean =>
+  new RegExp(`(?<![\\w$.])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`).test(code);
+
+/**
+ * #1893: the query text of a JS/TS sink with an array of bound values, with its
+ * string literals blanked; undefined for any other sink.
+ */
+function jsBoundQueryText(graph: PassContext['graph'], sink: TaintSink): string | undefined {
+  const { language } = graph.ir.meta;
+  if (language !== 'javascript' && language !== 'typescript') return undefined;
+  const calls = boundQueryCalls(sink, graph.callsByLine.get(sink.line) ?? []);
+  if (calls.length === 0) return undefined;
+  return calls.flatMap(c => c.arguments)
+    .filter(a => !sink.argPositions?.length || sink.argPositions.includes(a.position))
+    .map(a => maskJsLiterals(a.expression ?? '') ?? a.expression ?? a.variable ?? '').join(' ; ');
+}
+
+/**
+ * #1893: JS/TS: does the callee only bind its parameters, as in
+ * `db.query(`SELECT ${COLUMNS} FROM t WHERE id = ?`, [id])`: is the sink a query
+ * with an array of bound values whose text holds no parameter of the callee and
+ * nothing made of one?
+ */
+function jsBindsParameters(
+  graph: PassContext['graph'],
+  method: { parameters: Array<{ name: string }>; startLine: number; endLine: number },
+  sink: TaintSink,
+): boolean {
+  const query = jsBoundQueryText(graph, sink);
+  if (query === undefined) return false;
+  const { defs } = graph.ir.dfg;
+  const params = new Set(method.parameters.flatMap(p => p.name.match(/[A-Za-z_$][\w$]*/g) ?? []));
+  const seeds = defs.filter(d => d.kind === 'param' && params.has(d.variable) && d.line >= method.startLine && d.line <= method.endLine);
+  const derived = graph.propagateTaintedDefIds(new Set(seeds.map(d => d.id)));
+  const names = new Set([...params, ...defs.filter(d => derived.has(d.id)).map(d => d.variable)]);
+  return ![...names].some(n => mentionsName(query, n));
+}
+
 function sinkVariableConsumingDerived(
   graph: PassContext['graph'],
   sink: TaintSink,
   derived: Set<string>,
 ): string | undefined {
+  const query = jsBoundQueryText(graph, sink);
+  if (query !== undefined) return [...derived].find(v => mentionsName(query, v));
   for (const u of graph.usesAtLine(sink.line)) {
     if (u.variable && derived.has(u.variable)) return u.variable;
   }
