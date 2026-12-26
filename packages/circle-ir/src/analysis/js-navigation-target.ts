@@ -136,6 +136,19 @@ export function jsNavigationTargets(source: string): (target: string, at: number
     return known;
   };
 
+  /** A `.method(` call counts only when `receiver` is a local object that defines that method. */
+  const receiverOwnsGivingMethod = (receiver: string, method: string, callAt: number): boolean => {
+    if (!givesPart(method)) return false;
+    const id = /([A-Za-z_$][\w$]*)$/.exec(receiver.trimEnd())?.[1];
+    if (!id) return false;
+    const escaped = method.replace(/\$/g, '\\$');
+    const definesMethod = new RegExp(`\\b${escaped}\\s*\\(|\\b${escaped}\\s*:`);
+    return visible(id, callAt).some((d) => {
+      const init = d.init?.trim() ?? '';
+      return init.startsWith('{') && definesMethod.test(init);
+    });
+  };
+
   const kindOfDeclaration = (d: JsDeclaration): Kind => {
     let known = kinds.get(d);
     if (known === undefined) {
@@ -156,8 +169,10 @@ export function jsNavigationTargets(source: string): (target: string, at: number
       if (TAKES_PART_RE.test(text) || takesPart(text, own.index + own[0].length)) return 'part';
       kind = 'own';
     }
-    // A method of an object of this file: `utils.getParam('next')`.
-    for (const m of text.matchAll(/\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) if (givesPart(m[1])) return 'part';
+    // A method of an object of this file: `utils.getParam('next')`, not `_.get` on lodash.
+    for (const m of text.matchAll(/\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) {
+      if (receiverOwnsGivingMethod(text.slice(0, m.index), m[1], at + m.index)) return 'part';
+    }
     for (const m of text.matchAll(/(?<![\w$.])[A-Za-z_$][\w$]*/g)) {
       const declared = visible(m[0], at);
       if (declared.length === 0) {

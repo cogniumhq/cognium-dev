@@ -61,6 +61,8 @@ describe('location writes', () => {
     ['a name in a string', `const next = location.hash.slice(1);\nlocation.href = pages['next'];`],
     ['a helper that gives a fixed page', `function home() {\n  const url = location.hash.slice(1);\n  show(url);\n  return '/home';\n}\nconst url = home();\nlocation.href = url;`],
     ['a helper that gives the own address', `function here() {\n  const url = new URL(location.href);\n  url.hash = '';\n  return url.toString();\n}\nconst url = here();\nlocation.href = url;`],
+    ['lodash get when another object owns get', `const utils = {\n  get() { return location.hash.slice(1); },\n};\nlocation.href = _.get(config, 'home');`],
+    ['Map get on a fresh map', `const utils = {\n  get() { return location.hash.slice(1); },\n};\nlocation.href = new Map().get('a');`],
   ])('does not report %s', async (_name, code) => {
     expect(await redirects(code)).toEqual([]);
   });
