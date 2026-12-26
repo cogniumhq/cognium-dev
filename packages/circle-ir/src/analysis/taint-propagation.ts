@@ -18,7 +18,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsSingleCallCallee, maskJsLiterals, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsRequestAddressText, jsSingleCallCallee, maskJsLiterals, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -380,9 +380,12 @@ export function propagateTaint(
         // #1924: an argument written below the call's row (`db.query(⏎ sql⏎ )`)
         // has its uses, and the sanitizers around them, on its own rows.
         const rows = laterRows?.get(arg.position) ?? [];
+        // `http.request({ hostname, headers: { 'Content-Length': body.length } })`:
+        // only what names the address counts for ssrf.
+        const address = jsLike && sink.type === 'ssrf' ? jsRequestAddressText(expr) : expr;
         const usesOfArg = rows.length === 0 ? usesAtSink : [...usesAtSink, ...rows.flatMap(r => usesByLine.get(r) ?? [])];
         const callsOfArg = rows.length === 0 ? callsAtSink : [...callsAtSink, ...rows.flatMap(r => callsByLine.get(r) ?? [])];
-        const candidateUses = arg.variable && !compoundConcat
+        const candidateUses = arg.variable && !compoundConcat && address === expr
           ? usesOfArg.filter(u => u.variable === arg.variable ||
               (jsLike && /^(?:global|globalThis)\./.test(u.variable) &&
                 u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)))
@@ -396,10 +399,10 @@ export function propagateTaint(
                 // in this arg's expression text (word-boundary) so we don't
                 // credit uses that belong to sibling args or unrelated call
                 // parts on the same line.
-                if (!arg.variable || compoundConcat) {
+                if (!arg.variable || compoundConcat || address !== expr) {
                   if (typeof arg.expression !== 'string' || arg.expression.length === 0) continue;
                   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${use.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`);
-                  if (!re.test(arg.expression)) continue;
+                  if (!re.test(address)) continue;
                 }
                 // #1773: the argument keeps none of this operand's text for this
                 // sink (`ids.map(() => '?').join(',')`, `ids.length`).
