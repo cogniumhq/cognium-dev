@@ -37,11 +37,30 @@ describe('#284 open_redirect and a same-origin literal prefix', () => {
     ['a bare tainted target', 'res.redirect(req.query.next);'],
     ['a protocol-relative prefix', 'res.redirect("//" + req.query.next);'],
     ['a bare slash prefix (x may start with /)', 'res.redirect("/" + req.query.next);'],
+    ['a path in another call on the line', 'if (req.path.startsWith("/app")) return res.redirect(req.query.next);'],
+    ['a second redirect on the line', 'if (a) return res.redirect("/a/" + req.query.x); res.redirect(req.query.next);'],
+    ['a path inside the target expression', 'res.redirect(known("/a") ? req.query.next : "/");'],
+    ['a part of the path', 'res.redirect(`/g/${req.query.next}`.slice(2));'],
+    ['a path without its beginning', 'res.redirect(`/g/${req.query.next}`.replace("/g/", ""));'],
+    ['a path that is only the condition', 'res.redirect("/g/" + req.query.a ? req.query.next : "/");'],
+    ['a path on one side', 'res.redirect("" || "/g/" && req.query.next);'],
     ['an absolute prefix', 'res.redirect("https://x.example.com/" + req.query.next);'],
   ] as const) {
     it(`${label} STILL fires open_redirect (recall)`, async () => {
       const r = await analyze(route(body), 'a.js', 'javascript');
       expect(types(r, 'open_redirect').length).toBeGreaterThan(0);
+    });
+  }
+
+  for (const [label, body] of [
+    ['a path of this site', 'res.redirect("/groups/" + req.query.next);'],
+    ['a path of this site with a choice in brackets', 'res.redirect("/groups/" + (req.query.next || "all"));'],
+    ['a path of this site over lines', 'res.redirect(\n  "/groups/" +\n  req.query.next);'],
+    ['a path of this site in a template', 'res.redirect(`/g/${req.query.next}/home`);'],
+  ] as const) {
+    it(`${label} drops open_redirect`, async () => {
+      const r = await analyze(route(body), 'a.js', 'javascript');
+      expect(types(r, 'open_redirect')).toEqual([]);
     });
   }
 

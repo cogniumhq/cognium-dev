@@ -19,7 +19,7 @@
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
-import { balancedEnd, expressionAt } from './_source-text.js';
+import { balancedEnd, expressionAt, skipLiteral } from './_source-text.js';
 import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonNameValues } from '../python-name-values.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
@@ -2533,6 +2533,35 @@ function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code
 
 const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|orig_filename|iterdir|zipfile\s*\.\s*Path)\b/;
 
+/** The functions of a Python file (comments and strings blanked): the text up to the `)` of the parameters, and the first and last line. */
+function pythonFunctionRanges(blank: string): Array<{ head: string; from: number; to: number }> {
+  const rows: Array<{ start: number; indent: number }> = [];
+  let depth = 0;
+  let start = 0;
+  let continued = false;
+  for (const text of blank.split('\n')) {
+    // A row that is empty, or goes on inside a bracket or after a backslash, ends no function.
+    const goesOn = depth > 0 || continued;
+    rows.push({ start, indent: goesOn || text.trim() === '' ? Infinity : text.length - text.trimStart().length });
+    continued = /\\\r?$/.test(text);
+    for (const c of text) {
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if ((c === ')' || c === ']' || c === '}') && depth > 0) depth--;
+    }
+    start += text.length + 1;
+  }
+  const out: Array<{ head: string; from: number; to: number }> = [];
+  let row = 0;
+  for (const m of blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)) {
+    while (row + 1 < rows.length && rows[row + 1]!.start <= m.index) row++;
+    // A bracket that stays open was not read right (`f"{len("(")}"` of Python 3.12): then nothing ends the function.
+    let to = depth > 0 ? rows.length : row + 1;
+    while (to < rows.length && rows[to]!.indent > rows[row]!.indent) to++;
+    out.push({ head: blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)), from: row + 1, to });
+  }
+  return out;
+}
+
 /**
  * A test for "this expression is `io.BytesIO(…)`, or a name that is only ever
  * set to one", for one file. Undefined when the file reads the names in an
@@ -2540,19 +2569,24 @@ const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|
  * opens the archive is where that is reported, wherever it was read from.
  * `extractall` cleans the names itself.
  */
-function pythonMemoryFiles(source: string): ((expr: string) => boolean) | undefined {
+function pythonMemoryFiles(source: string): ((expr: string, atLine: number) => boolean) | undefined {
   const code = pythonCodeOnly(source, 'keep');
   const blank = pythonCodeOnly(source);
   if (PY_ARCHIVE_NAMES_RE.test(blank)) return undefined;
   const valuesOf = pythonNameValues(blank);
-  const heads = [...blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)].map(m => blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)))
-    .concat([...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]));
-  const isParameter = (name: string): boolean => heads.some(head => new RegExp(`\\b${name}\\b`).test(head));
-  return expr => {
+  // The parameters of a function count in its body, also in a function inside it; those of a lambda in the whole file.
+  const defs = pythonFunctionRanges(blank);
+  const lambdas = [...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]);
+  const isParameterAt = (name: string, atLine: number): boolean => {
+    const named = new RegExp(`\\b${name}\\b`);
+    return lambdas.some(head => named.test(head))
+      || defs.some(def => def.from <= atLine && atLine <= def.to && named.test(def.head));
+  };
+  return (expr, atLine) => {
     if (isBytesIO(expr.trim())) return true;
     if (!/^[A-Za-z_]\w*$/.test(expr)) return false;
     const values = valuesOf(expr);
-    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameter(expr);
+    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameterAt(expr, atLine);
   };
 }
 
@@ -3350,30 +3384,49 @@ export interface SinkFilterResult {
 }
 
 /**
- * cognium-dev #284 — does a redirect argument begin with a same-origin literal
- * whose concatenation point is inside the query string?
+ * cognium-dev #284 — does a redirect argument begin with a literal that keeps
+ * the browser on this site, whatever follows it?
  *
- * Matches  `redirect('/landing?from=' + x)`  and  `redirect(`/a?b=${x}`)`.
+ * Matches  `redirect('/landing?from=' + x)`, `` push(`/g/${x}/r`) `` and
+ * `` push({ path: `/g/${x}` }) ``: the browser reads one slash and a letter as
+ * a path, and `..` in what follows stays inside the site.
  * Rejects  `'//' + x` (protocol-relative), `'/' + x` (x may start with `/`),
  * and any absolute prefix (`'https://…' + x`).
  */
-function hasSameOriginLiteralPrefix(lineText: string): boolean {
-  // First quoted literal that opens the redirect argument list.
-  const m = lineText.match(/\(\s*(['"`])([^'"`]*)\1\s*(?:\+|,|\))/);
-  const prefix = m?.[2];
-  if (prefix === undefined) {
-    // Template literal with an interpolation: `` `/a?b=${x}` ``.
-    const t = lineText.match(/\(\s*`([^`$]*)\$\{/);
-    if (!t) return false;
-    return isSameOriginQueryPrefix(t[1]);
-  }
-  return isSameOriginQueryPrefix(prefix);
+function hasSameOriginLiteralPrefix(text: string, method: string | undefined): boolean {
+  if (!method) return false;
+  // Every redirect on the first row, and only what opens its own argument list.
+  const row = text.split('\n', 1)[0].length;
+  const calls = [...text.matchAll(new RegExp(`(?<![\\w$])${method.replace(/[^\w]/g, '\\$&')}\\s*\\(\\s*(?:\\{\\s*path\\s*:\\s*)?`, 'g'))]
+    .filter(call => call.index <= row);
+  return calls.length > 0 && calls.every(call => {
+    const from = call.index + call[0].length;
+    const target = expressionAt(text, from);
+    // A quoted literal, or a template with an interpolation: `` `/a?b=${x}` ``.
+    const prefix = /^(?:(['"`])([^'"`$]*)\1|`([^`$]*)\$\{)/.exec(target);
+    if (!prefix || !isSameOriginPrefix(prefix[2] ?? prefix[3])) return false;
+    // `'/g/' + x` begins with the literal; `` `/g/${x}`.slice(2) `` and `'/g/' + x ? y : ''` do not.
+    if (!/^\s*[,)}]/.test(text.slice(from + target.length))) return false;
+    const rest = target.slice(skipLiteral(target, 0)).trim();
+    return rest === '' || (rest.startsWith('+') && !/\?(?!\.)|\|\||&&|(?<![\w.])(?:if|or|and)(?!\w)/.test(outsideOfBrackets(rest)));
+  });
 }
 
-function isSameOriginQueryPrefix(prefix: string): boolean {
-  if (!prefix.startsWith('/')) return false;   // absolute or relative-no-slash
-  if (prefix.startsWith('//')) return false;   // protocol-relative
-  return prefix.includes('?');                 // taint lands in the query
+/** `code` with its literals and the insides of its brackets left out. */
+function outsideOfBrackets(code: string): string {
+  let out = '';
+  for (let i = 0; i < code.length;) {
+    const ch = code[i];
+    const end = ch === '"' || ch === "'" || ch === '`' ? skipLiteral(code, i) : ch === '(' || ch === '[' || ch === '{' ? balancedEnd(code, i) : 0;
+    out += end ? ' ' : ch;
+    i = end || i + 1;
+  }
+  return out;
+}
+
+function isSameOriginPrefix(prefix: string): boolean {
+  if (!prefix.startsWith('/') || prefix.startsWith('//')) return false;
+  return /^\/[\w~-]/.test(prefix) || prefix.includes('?'); // or the taint lands in the query
 }
 
 /**
@@ -4127,7 +4180,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // `crlf` is intentionally NOT dropped: a raw newline in a query value
         // still splits the response header, which is the ticket's expected
         // verdict for this shape ("crlf only").
-        if (sink.type === 'open_redirect' && hasSameOriginLiteralPrefix(sinkLineText)) {
+        if (sink.type === 'open_redirect' && hasSameOriginLiteralPrefix(sourceLines.slice(sink.line - 1, sink.line + 5).join('\n'), sink.method)) {
           return false;
         }
         // 8d. Express/Koa `res.cookie(name, value, [opts])` is CRLF-safe by
@@ -5545,7 +5598,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       filtered = filtered.filter(sink => {
         if (!inMemory || sink.type !== 'path_traversal' || sink.method !== 'ZipFile') return true;
         const opened = calls.filter(c => c.location.line === sink.line && c.method_name === 'ZipFile');
-        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? ''));
+        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? '', sink.line));
       });
     }
 
