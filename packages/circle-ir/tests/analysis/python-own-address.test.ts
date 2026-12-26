@@ -21,6 +21,8 @@ describe('redirect to the own site', () => {
     ['url_for over several lines', flask(`redirect(\n        url_for(\n            'items.edit',\n            id=u,\n        )\n    )`)],
     ['url_for with a query added', flask(`redirect(url_for('items.edit') + '?q=' + u)`)],
     ['url_for with a fixed query marker only', flask(`redirect(url_for('i') + '?x')`)],
+    ['url_for with a replaced value after the marker', flask(`redirect(url_for('search') + '?q=' + u.replace(' ', '+'))`)],
+    ['url_for with a formatted query', flask(`redirect(url_for('i') + '?next={}'.format(u))`)],
     ['reverse', django(`HttpResponseRedirect(reverse('item', args=[u]))`)],
   ])('leaves out %s', async (_name, code) => {
     expect(await redirects(code)).toBe(0);
@@ -33,6 +35,7 @@ describe('redirect to the own site', () => {
     ['url_for and then a choice', flask(`redirect(url_for('index') + '' if not u else u)`)],
     ['url_for that is replaced', flask(`redirect(url_for('index').replace('/', u))`)],
     ['a value added to the root address', flask(`redirect(url_for('index') + u)`)],
+    ['a fragment marker replaced by the request, over two lines', flask(`redirect(url_for('i') + '#x'\n        .replace('#x', u))`)],
     ['a query marker replaced by the request', flask(`redirect(url_for('i') + '?x'.replace('?x', u))`)],
     ['a route name from the request', flask('redirect(url_for(u))')],
     ['a part of the route name from the request', flask(`redirect(url_for('items.' + u))`)],

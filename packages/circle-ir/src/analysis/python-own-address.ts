@@ -53,8 +53,9 @@ export function pythonOwnAddressRedirects(source: string): (method: string, line
     // `url_for('index') + u` can be `//example.org`; a query or a fragment can't.
     const added = source.slice(open + 1, open + 1 + inside.length).slice(-rest.length);
     if (!/^\+\s*["'][?#]/.test(added) || /\b(?:if|or|and)\b/.test(rest)) return false;
-    // `+ '?x'.replace('?x', u)` can put request data in the redirect; only fixed literal tails count.
-    if (/\.(?:replace|format)\s*\(/.test(rest)) return false;
+    // `+ '?x'.replace('?x', u)` can take the marker away. The literal itself is blank here,
+    // so this is a call on it and not on a value added later.
+    if (/^\+\s*\.\s*replace\s*\(/.test(rest)) return false;
     return own();
   };
 
