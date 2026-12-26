@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS/TS: a minified file with a row for every statement is build output too.** A `*.min.js` file with short rows was read as written code. With at least 20 rows, 60 characters a row, next to no indented row and few rows with spaces around signs it is now minified.
+
 ## [4.32.0] - 2026-12-26
 
 ### Fixed
