@@ -52,6 +52,39 @@ describe('#189 Sprint 81 — xss cluster pattern detectors (6 new)', () => {
     expect(countXss(r)).toBeGreaterThanOrEqual(1);
   });
 
+  it('FN-A2 go xss — io.WriteString(w, "<div>"+msg+"</div>") must fire (#1838)', async () => {
+    const code = [
+      'package main',
+      'import (',
+      '    "io"',
+      '    "net/http"',
+      ')',
+      'func handler(w http.ResponseWriter, r *http.Request) {',
+      '    msg := r.FormValue("msg")',
+      '    io.WriteString(w, "<div class=msg>"+msg+"</div>")',
+      '}',
+      '',
+    ].join('\n');
+    const r = await analyze(code, 'xss_writestring_form.go', 'go');
+    expect(countXss(r)).toBeGreaterThanOrEqual(1);
+  });
+
+  it('TN-A2 go xss — io.WriteString to stderr must NOT fire', async () => {
+    const code = [
+      'package main',
+      'import (',
+      '    "io"',
+      '    "os"',
+      ')',
+      'func logLine(line string) {',
+      '    io.WriteString(os.Stderr, line)',
+      '}',
+      '',
+    ].join('\n');
+    const r = await analyze(code, 'tn_io_stderr.go', 'go');
+    expect(countXss(r)).toBe(0);
+  });
+
   it('TN-A1 go xss — fmt.Fprintf wrapped in html.EscapeString must NOT fire', async () => {
     const code = [
       'package main',
