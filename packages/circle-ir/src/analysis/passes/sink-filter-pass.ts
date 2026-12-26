@@ -20,7 +20,7 @@ import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
 import { balancedEnd, expressionAt } from './_source-text.js';
-import { pythonCodeOnly, pythonEnclosingDefParameterNames } from '../python-imported-name.js';
+import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonNameValues } from '../python-name-values.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
@@ -2495,6 +2495,31 @@ function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code
 
 const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|orig_filename|iterdir|zipfile\s*\.\s*Path)\b/;
 
+/** The functions of a Python file (comments and strings blanked): the text up to the `)` of the parameters, and the first and last line. */
+function pythonFunctionRanges(blank: string): Array<{ head: string; from: number; to: number }> {
+  const rows: Array<{ start: number; indent: number }> = [];
+  let depth = 0;
+  let start = 0;
+  for (const text of blank.split('\n')) {
+    // A row that is empty or goes on inside a bracket ends no function.
+    rows.push({ start, indent: depth > 0 || text.trim() === '' ? Infinity : text.length - text.trimStart().length });
+    for (const c of text) {
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if ((c === ')' || c === ']' || c === '}') && depth > 0) depth--;
+    }
+    start += text.length + 1;
+  }
+  const out: Array<{ head: string; from: number; to: number }> = [];
+  let row = 0;
+  for (const m of blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)) {
+    while (row + 1 < rows.length && rows[row + 1]!.start <= m.index) row++;
+    let to = row + 1;
+    while (to < rows.length && rows[to]!.indent > rows[row]!.indent) to++;
+    out.push({ head: blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)), from: row + 1, to });
+  }
+  return out;
+}
+
 /**
  * A test for "this expression is `io.BytesIO(…)`, or a name that is only ever
  * set to one", for one file. Undefined when the file reads the names in an
@@ -2507,8 +2532,14 @@ function pythonMemoryFiles(source: string): ((expr: string, atLine: number) => b
   const blank = pythonCodeOnly(source);
   if (PY_ARCHIVE_NAMES_RE.test(blank)) return undefined;
   const valuesOf = pythonNameValues(blank);
-  const isParameterAt = (name: string, atLine: number): boolean =>
-    pythonEnclosingDefParameterNames(source, atLine)?.has(name) ?? false;
+  // The parameters of a function count in its body, also in a function inside it; those of a lambda in the whole file.
+  const defs = pythonFunctionRanges(blank);
+  const lambdas = [...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]);
+  const isParameterAt = (name: string, atLine: number): boolean => {
+    const named = new RegExp(`\\b${name}\\b`);
+    return lambdas.some(head => named.test(head))
+      || defs.some(def => def.from <= atLine && atLine <= def.to && named.test(def.head));
+  };
   return (expr, atLine) => {
     if (isBytesIO(expr.trim())) return true;
     if (!/^[A-Za-z_]\w*$/.test(expr)) return false;

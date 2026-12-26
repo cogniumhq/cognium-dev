@@ -40,4 +40,31 @@ describe('Python: an archive in memory', () => {
     expect(await pathFlows(first)).toHaveLength(0);
     expect(await pathFlows(both)).toHaveLength(1);
   });
+
+  // #1916: whose parameter it is depends on the function the archive is opened in.
+  const pathSinks = async (code: string): Promise<number> =>
+    (await analyze(`import io, zipfile\nfrom flask import request\n\n${code}`, 'views.py', 'python')).taint.sinks
+      .filter((sink) => sink.type === 'path_traversal').length;
+  const memory = 'def a():\n    data = io.BytesIO(request.get_data())\n    return zipfile.ZipFile(data).testzip()\n\n';
+
+  const other = 'def b(data):\n    return len(data)\n\n';
+  it.each([
+    ['a function below', memory + other],
+    ['a function above', other + memory],
+    ['a function inside this one that has ended', 'def a():\n    def size(data):\n        return len(data)\n    data = io.BytesIO(request.get_data())\n    return zipfile.ZipFile(data).testzip()\n'],
+  ])('is no path beside a parameter of %s', async (_what, code) => {
+    expect(await pathSinks(code)).toBe(0);
+  });
+
+  it.each([
+    ['below a nested function', `def b(data):\n    def helper(x):\n        return x\n    return zipfile.ZipFile(data).testzip()\n`],
+    ['read in a nested function', `def b(data):\n    def helper():\n        return zipfile.ZipFile(data).testzip()\n    return helper()\n`],
+    ['over several rows, back at the margin', `def b(\n  k,\n  data,\n):\n    names = [\n1,\n]\n    return zipfile.ZipFile(data).testzip()\n`],
+    ['of a function on one row', `def b(data): return zipfile.ZipFile(data).testzip()\n`],
+    ['of a method', `class V:\n    def b(self, data):\n        return zipfile.ZipFile(data).testzip()\n`],
+  ])('keeps a parameter %s', async (_what, code) => {
+    const alone = await pathSinks(code);
+    expect(alone).toBeGreaterThan(0);
+    expect(await pathSinks(memory + code)).toBe(alone);
+  });
 });
