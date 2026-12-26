@@ -98,7 +98,7 @@ import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } fro
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
 import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
-import { dropJsTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
+import { dropTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
 import { dropEscapesExplainedByTaintPaths } from './analysis/explained-escape-gate.js';
 import { reportTemplateInjection, ruleSinkType } from './analysis/template-injection.js';
@@ -2927,7 +2927,7 @@ async function analyzeProjectKeepingTrees(
   );
 
   // 2.3.5 (#1187) — JS/TS test-only sources must not taint production sinks.
-  crossFileResult.taintPaths = dropJsTestToProductionTaintPaths(crossFileResult.taintPaths);
+  crossFileResult.taintPaths = dropTestToProductionTaintPaths(crossFileResult.taintPaths, sourceLinesByFile);
   crossFileResult.taintPaths = await keepWholeBodyMassAssignmentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
 
   let crossServiceSkipped: Array<{ file: string; reason: string }> = [];
