@@ -54,9 +54,20 @@ function rowsWithoutIndent(code: string): boolean {
     && rows.filter((row) => SPACED_RE.test(row)).length * 5 < rows.length;
 }
 
+/** Compact Express route tables saved as `*-min.js` without spaces (#1886). */
+function isHandWrittenCompactRouteFile(code: string): boolean {
+  const rows = code.split('\n').filter((row) => row.trim() !== '');
+  if (rows.length < 10) return false;
+  const routeRows = rows.filter((row) => /app\.(?:get|post|put|delete|use)\s*\(/.test(row));
+  if (routeRows.length * 2 < rows.length) return false;
+  return /req\.(?:query|params|body)\b/.test(code);
+}
+
 /** Build output for certain: named as minified, and written in long rows or in rows no one indented. */
 export function isMinifiedBuild(file: string, code: string): boolean {
-  return MINIFIED_NAME_RE.test(file) && (mostlyOnLongRows(code, 200) || rowsWithoutIndent(code));
+  if (!MINIFIED_NAME_RE.test(file)) return false;
+  if (mostlyOnLongRows(code, 200)) return true;
+  return rowsWithoutIndent(code) && !isHandWrittenCompactRouteFile(code);
 }
 
 /** Build output: named `*.min.js` / `*-min.js`, or with one very long line. */

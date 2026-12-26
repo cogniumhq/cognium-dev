@@ -53,6 +53,16 @@ describe('minified JavaScript', () => {
     expect(r.taint.flows?.length).toBeGreaterThan(0);
   });
 
+  it('reports compact unspaced express routes in routes/rate-min.js (#1886)', async () => {
+    const routes = Array.from({ length: 23 }, (_, i) =>
+      `app.get('/limit/${i}',(req,res)=>cp.exec('limit --min '+req.query.v,(err,out)=>res.end(out)));`,
+    ).join('\n');
+    const code = `const cp=require('child_process'),app=require('express')();\n${routes}\n`;
+    const r = await analyze(code, 'routes/rate-min.js', 'javascript');
+    expect(r.meta.minified).toBeUndefined();
+    expect(r.taint.flows?.length).toBeGreaterThan(0);
+  });
+
   it.each([
     ['one route a row', `const cp = require('child_process'), app = require('express')();\n${Array.from({ length: 22 }, (_, i) => `app.get('/limit/${i}', (req, res) => cp.exec('limit --min ' + req.query.v, (err, out) => res.end(out)));\n`).join('')}`],
     ['a table below a handler', `const cp = require('child_process'), app = require('express')();\napp.get('/limit', (req, res) => {\n  cp.exec('limit --min ' + req.query.v, (err, out) => res.end(out));\n});\n${Array.from({ length: 60 }, (_, i) => `exports.limit${i} = { name: 'limit number ${i}', lowest: 1, highest: 10, unit: 'seconds' };\n`).join('')}`],
