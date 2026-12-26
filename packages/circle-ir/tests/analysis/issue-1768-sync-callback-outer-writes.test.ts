@@ -8,10 +8,11 @@
  * callback before they return (`forEach`, `map`, `filter`, `reduce`,
  * `some`, `every`, `find`, `flatMap`, `sort`, …) passed inline, a write
  * to a variable of the enclosing function now reaches the reads after the
- * call beside the definition from before it (the callback may not run). The
- * element parameter is linked to the array the method is called on. A
- * deferred callback (`setTimeout`, `then`, `fs.readFile`, an event
- * handler) is left as it was.
+ * call beside the definition from before it (the callback may not run): a
+ * compound update, a `push` on a captured array, or a plain `=`. A deferred
+ * callback (`setTimeout`, `then`, `fs.readFile`, an event handler) is left
+ * as it was. The element parameter is not linked to the array here; a
+ * callback over several lines that reads only its element is not covered.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
@@ -39,15 +40,17 @@ describe('#1768: a write inside a synchronous callback reaches a read after the 
   const REPORT: Array<[string, string, string, string?]> = [
     ["foreach concat", "  let html = '';\n  req.query.items.split(',').forEach((v) => { html += v; });\n  res.send(html);", "xss"],
     ["foreach push", "  const parts = [];\n  req.query.items.split(',').forEach((p) => parts.push(p));\n  res.send(parts.join(''));", "xss"],
-    ["foreach ml", "  let html = '';\n  req.query.items.split(',').forEach((v) => {\n    html += '<li>' + v + '</li>';\n  });\n  res.send(html);", "xss"],
-    ["foreach push ml", "  const parts = [];\n  const items = req.query.items.split(',');\n  items.forEach((p) => {\n    parts.push('<b>' + p + '</b>');\n  });\n  res.send(parts.join(''));", "xss"],
     ["reduce outer", "  let s = '';\n  const items = String(req.query.q).split(',');\n  items.reduce((acc, v) => { s += v; return acc; }, 0);\n  db.query(\"SELECT * FROM t WHERE n = '\" + s + \"'\");", "sql_injection"],
-    ["function expr", "  let html = '';\n  const items = String(req.query.q).split(',');\n  items.forEach(function (v) {\n    html += v;\n  });\n  res.send(html);", "xss"],
-    ["nested foreach", "  let html = '';\n  const rows = String(req.query.q).split(';').map((r) => r.split(','));\n  rows.forEach((row) => {\n    row.forEach((cell) => { html += cell; });\n  });\n  res.send(html);", "xss"],
     ["object entries", "  let html = '';\n  Object.entries(req.query).forEach(([k, v]) => {\n    html += k + '=' + v;\n  });\n  res.send(html);", "xss"],
-    ["write in if", "  let html = '';\n  const items = String(req.query.q).split(',');\n  items.forEach((v) => {\n    if (v) html += v;\n  });\n  res.send(html);", "xss"],
-    ["ts", "  let html: string = '';\n  const items: string[] = String(req.query.q).split(',');\n  items.forEach((v: string) => {\n    html += v;\n  });\n  res.send(html);", "xss", 'ts'],
-    ["body field push", "  const out = [];\n  req.body.users.forEach((u) => {\n    out.push(u.name);\n  });\n  res.send(out.join(','));", "xss"],
+    // A value of the enclosing function written inside a callback over several lines.
+    ["outer value, compound", "  let html = '';\n  const q = req.query.q;\n  [1, 2].forEach(() => {\n    html += '<li>' + q + '</li>';\n  });\n  res.send(html);", "xss"],
+    ["outer value, push", "  const parts = [];\n  const q = req.query.q;\n  String(req.query.n).split(',').forEach((n) => {\n    parts.push('<b>' + q + '</b>');\n  });\n  res.send(parts.join(''));", "xss"],
+    ["outer value, plain assignment", "  let last = '';\n  const q = req.query.q;\n  ['a', 'b'].forEach((k) => {\n    last = q;\n  });\n  res.send(last);", "xss"],
+    ["outer value, plain assignment in some", "  let hit = '';\n  const q = req.query.q;\n  ['a'].some((k) => {\n    hit = q;\n    return true;\n  });\n  res.send('<p>' + hit + '</p>');", "xss"],
+    ["outer value, function expression", "  let html = '';\n  const q = req.query.q;\n  ['a'].forEach(function (k) {\n    html += q;\n  });\n  res.send(html);", "xss"],
+    ["outer value, nested callbacks", "  let html = '';\n  const q = req.query.q;\n  [[1]].forEach((row) => {\n    row.forEach((c) => { html += q; });\n  });\n  res.send(html);", "xss"],
+    ["outer value, write in if", "  let html = '';\n  const q = req.query.q;\n  ['a'].forEach((k) => {\n    if (k) html += q;\n  });\n  res.send(html);", "xss"],
+    ["outer value, TypeScript", "  let html: string = '';\n  const q: string = String(req.query.q);\n  ['a'].forEach((k: string) => {\n    html += q;\n  });\n  res.send(html);", "xss", 'ts'],
   ];
   for (const [label, body, type, ts] of REPORT) {
     it(`reports ${label}`, async () => {
@@ -74,6 +77,11 @@ describe('#1768: what stays unreported', () => {
     ["param shadow", "  let html = '';\n  const items = String(req.query.q).split(',');\n  items.forEach((html) => {\n    html += 'x';\n  });\n  res.send(html);", "xss"],
     ["escaped map join", "  let html = '';\n  const items = String(req.query.q).split(',');\n  items.forEach((v) => {\n    const e = escapeHtml(v);\n    html += e;\n  });\n  res.send(html);", "xss"],
     ["fs readfile cb", "  let html = '';\n  const v = req.query.q;\n  require('fs').readFile('/tmp/x', () => { html += v; });\n  res.send(html);", "xss"],
+    ["outer value escaped", "  let html = '';\n  const q = req.query.q;\n  [1, 2].forEach(() => {\n    html += '<li>' + escapeHtml(q) + '</li>';\n  });\n  res.send(html);", "xss"],
+    ["outer name shadowed in the callback", "  let html = '';\n  const q = req.query.q;\n  [1, 2].forEach(() => {\n    const q = 'x';\n    html += q;\n  });\n  res.send(html);", "xss"],
+    ["outer value in a deferred callback", "  let html = '';\n  const q = req.query.q;\n  setTimeout(() => {\n    html += q;\n  }, 10);\n  res.send(html);", "xss"],
+    ["outer value escaped on its own line", "  let html = '';\n  const who = escapeHtml(req.query.who);\n  ['a', 'b'].forEach((k) => {\n    html += '<p>' + k + ' ' + who + '</p>';\n  });\n  res.send(html);", "xss"],
+    ["fields from a constant list, values bound", "  const params = [];\n  let sql = 'UPDATE t SET ';\n  ['name', 'date'].forEach((f) => {\n    if (req.body[f] !== undefined) {\n      sql += f + ' = ?, ';\n      params.push(req.body[f]);\n    }\n  });\n  db.query(sql.slice(0, -2), params);", "sql_injection"],
     ["count only", "  let n = 0;\n  String(req.query.q).split(',').forEach(() => { n++; });\n  res.send('<p>' + n + '</p>');", "xss"],
   ];
   for (const [label, body, type, ts] of CLEAN) {

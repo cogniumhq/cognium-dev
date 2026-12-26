@@ -7,6 +7,10 @@
 import type { Node, Tree } from 'web-tree-sitter';
 import type { DFG, DFGDef, DFGUse, DFGChain, SupportedLanguage } from '../../types/index.js';
 import { findNodes, walkTree, getNodeText, findAncestor, getNodesFromCache, type NodeCache } from '../parser.js';
+import {
+  JS_FUNCTION_NODES, jsCapturedInSyncCallback, jsCapturedName, jsDeclares, jsEnclosingFunction,
+  jsSyncCallbackCall, sameNode,
+} from './js-sync-callbacks.js';
 
 /** While `buildJavaDFG` runs, Java defs/uses gain a column like JS/TS (cognium-dev#1196). */
 let javaDefUseColumns = false;
@@ -355,9 +359,6 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   // Track definitions by variable name and scope for reaching definitions
   const scopeStack: Map<string, number>[] = [new Map()];
 
-  // #1768: element parameters of synchronous callbacks, bound to the receiver.
-  const elementParams: Array<{ receiver: Node; defIds: number[] }> = [];
-
   // Find all function bodies (function declarations, arrow functions, method definitions)
   const functions = [
     ...getNodesFromCache(tree.rootNode, 'function_declaration', cache),
@@ -380,8 +381,6 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
         currentScope(scopeStack).set(def.variable, def.id);
         defIdCounter++;
       }
-      const elements = jsSyncCallbackElementParams(func, params, paramDefs);
-      if (elements) elementParams.push(elements);
     }
 
     // Process function body
@@ -481,7 +480,6 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   // Compute def-use chains
   const chains = computeChains(defs, uses);
   linkMultiLineValues(chains, uses);
-  linkElementParams(elementParams, defs, uses, chains);
 
   return { defs, uses, chains };
 }
@@ -552,6 +550,10 @@ let jsUpdateOwnUses = new Map<number, Set<number>>();
  * global, an undeclared constant, a called function) keeps the update to its
  * own uses (#1766). A name a loop pattern binds (`for (const [k, v] of …)`)
  * has a definition linked to the iterated value (#1771).
+ *
+ * #1768: in a callback, a name of the enclosing function (`h += q`) has no
+ * definition in the callback's own scope; the read of it at the same place
+ * that the enclosing function's pass resolved counts as the update's own.
  */
 function restrictedOwnUses(
   defId: number,
@@ -565,7 +567,17 @@ function restrictedOwnUses(
     const d = defById.get(u.def_id);
     return d?.kind === 'param' && d.line === u.line;
   };
-  return usesOnLine.some(u => own.has(u.id) && lineBound(u)) ? undefined : own;
+  if (usesOnLine.some(u => own.has(u.id) && lineBound(u))) return undefined;
+  const unresolved = new Set<string>();
+  for (const u of usesOnLine) {
+    if (own.has(u.id) && u.def_id === null && u.column !== undefined) unresolved.add(`${u.variable}:${u.column}`);
+  }
+  if (unresolved.size === 0) return own;
+  const out = new Set(own);
+  for (const u of usesOnLine) {
+    if (u.def_id !== null && u.column !== undefined && unresolved.has(`${u.variable}:${u.column}`)) out.add(u.id);
+  }
+  return out;
 }
 
 /** Nodes inside a value that have their own statements: their uses do not feed the value itself. */
@@ -1238,201 +1250,6 @@ function processExpression(
   return { defs, uses, nextDefId: defId, nextUseId: useId };
 }
 
-/**
- * #1768: array methods that call a callback passed as their first argument
- * synchronously, before they return.
- */
-const JS_SYNC_CALLBACK_METHODS: ReadonlySet<string> = new Set([
-  'forEach', 'map', 'filter', 'reduce', 'reduceRight', 'some', 'every', 'find', 'findIndex',
-  'findLast', 'findLastIndex', 'flatMap', 'sort',
-]);
-
-const JS_FUNCTION_NODES: ReadonlySet<string> = new Set([
-  'arrow_function', 'function_expression', 'function', 'generator_function', 'function_declaration',
-  'method_definition', 'generator_function_declaration',
-]);
-
-function sameNode(a: Node | null | undefined, b: Node | null | undefined): boolean {
-  return !!a && !!b && a.startIndex === b.startIndex && a.endIndex === b.endIndex && a.type === b.type;
-}
-
-/** The nearest function node that encloses `node` (not `node` itself), or null at the top level. */
-function jsEnclosingFunction(node: Node): Node | null {
-  for (let p = node.parent; p; p = p.parent) if (JS_FUNCTION_NODES.has(p.type)) return p;
-  return null;
-}
-
-/**
- * #1768: the call a JS/TS function is passed to inline, as the first argument
- * of a synchronous array method (`items.forEach((v) => { … })`), or null.
- */
-function jsSyncCallbackCall(fn: Node): Node | null {
-  if (fn.type !== 'arrow_function' && fn.type !== 'function_expression' && fn.type !== 'function') return null;
-  const args = fn.parent;
-  if (args?.type !== 'arguments' || !sameNode(args.namedChild(0), fn)) return null;
-  const call = args.parent;
-  if (call?.type !== 'call_expression') return null;
-  const callee = call.childForFieldName('function');
-  if (callee?.type !== 'member_expression') return null;
-  const prop = callee.childForFieldName('property');
-  return prop && JS_SYNC_CALLBACK_METHODS.has(getNodeText(prop)) ? call : null;
-}
-
-/** Identifiers a binding pattern declares (`a`, `{ a, b: c }`, `[a, ...b]`), without default values. */
-function jsPatternNames(pattern: Node, out: Set<string>): void {
-  switch (pattern.type) {
-    case 'identifier':
-    case 'shorthand_property_identifier_pattern':
-      out.add(getNodeText(pattern));
-      return;
-    case 'assignment_pattern':
-    case 'object_assignment_pattern': {
-      const left = pattern.childForFieldName('left') ?? pattern.namedChild(0);
-      if (left) jsPatternNames(left, out);
-      return;
-    }
-    case 'pair_pattern': {
-      const value = pattern.childForFieldName('value');
-      if (value) jsPatternNames(value, out);
-      return;
-    }
-    case 'required_parameter':
-    case 'optional_parameter': {
-      const inner = pattern.childForFieldName('pattern') ?? pattern.namedChild(0);
-      if (inner) jsPatternNames(inner, out);
-      return;
-    }
-    default:
-      if (pattern.type.endsWith('pattern') || pattern.type === 'formal_parameters' || pattern.type === 'rest_pattern') {
-        for (const child of pattern.namedChildren) if (child) jsPatternNames(child, out);
-      }
-  }
-}
-
-/** Names a JS/TS function declares itself: its parameters and the bindings in its body outside nested functions. */
-const jsDeclaredNamesCache = new WeakMap<Node, Set<string>>();
-function jsDeclaredNames(fn: Node): Set<string> {
-  const names = new Set<string>();
-  const params = fn.childForFieldName('parameters') ?? fn.childForFieldName('parameter');
-  if (params) jsPatternNames(params, names);
-  const visit = (node: Node): void => {
-    for (const child of node.namedChildren) {
-      if (!child) continue;
-      if (child.type === 'variable_declarator') {
-        const name = child.childForFieldName('name');
-        if (name) jsPatternNames(name, names);
-      } else if ((child.type === 'function_declaration' || child.type === 'class_declaration' ||
-          child.type === 'generator_function_declaration')) {
-        const name = child.childForFieldName('name');
-        if (name) names.add(getNodeText(name));
-        continue;
-      } else if (child.type === 'catch_clause') {
-        const param = child.childForFieldName('parameter');
-        if (param) jsPatternNames(param, names);
-      } else if ((child.type === 'for_in_statement' || child.type === 'for_of_statement')) {
-        const left = child.childForFieldName('left');
-        if (left && child.childForFieldName('kind')) jsPatternNames(left, names);
-      }
-      if (JS_FUNCTION_NODES.has(child.type) || child.type === 'class' || child.type === 'class_body') continue;
-      visit(child);
-    }
-  };
-  const body = fn.childForFieldName('body');
-  if (body) {
-    if (body.type === 'statement_block') visit(body);
-  }
-  return names;
-}
-function jsDeclares(fn: Node, name: string): boolean {
-  let names = jsDeclaredNamesCache.get(fn);
-  if (!names) { names = jsDeclaredNames(fn); jsDeclaredNamesCache.set(fn, names); }
-  return names.has(name);
-}
-
-/** True when an enclosing function of `fn` (or the program) declares `name`. */
-function jsCapturedName(fn: Node, name: string): boolean {
-  for (let outer = jsEnclosingFunction(fn); outer; outer = jsEnclosingFunction(outer)) {
-    if (jsDeclares(outer, name)) return true;
-  }
-  return false;
-}
-
-/**
- * #1768: `parts.push(p)` inside a synchronous callback, where `parts` is
- * declared by an enclosing function: an array write, not a call on some
- * global object such as `window.history`.
- */
-function jsCapturedInSyncCallback(expr: Node, name: string): boolean {
-  const fn = jsEnclosingFunction(expr);
-  return !!fn && jsSyncCallbackCall(fn) !== null && !jsDeclares(fn, name) && jsCapturedName(fn, name);
-}
-
-/**
- * #1768: the parameters of a synchronous callback that receive the elements
- * of the array it is called on (`v` in `items.forEach((v, i) => …)`, `v` in
- * `items.reduce((acc, v) => …)`, both in `sort`), with the receiver.
- */
-function jsSyncCallbackElementParams(
-  fn: Node, params: Node, paramDefs: readonly DFGDef[],
-): { receiver: Node; defIds: number[] } | null {
-  const call = jsSyncCallbackCall(fn);
-  if (!call) return null;
-  const callee = call.childForFieldName('function');
-  const receiver = callee?.childForFieldName('object');
-  const method = callee?.childForFieldName('property');
-  if (!receiver || !method) return null;
-  const list = params.type === 'identifier' ? [params] : params.namedChildren.filter((c): c is Node => !!c);
-  const name = getNodeText(method);
-  const indexes = name === 'reduce' || name === 'reduceRight' ? [1] : name === 'sort' ? [0, 1] : [0];
-  const names = new Set<string>();
-  for (const i of indexes) {
-    const p = list[i];
-    if (p) jsPatternNames(p, names);
-  }
-  const defIds = paramDefs.filter((d) => names.has(d.variable)).map((d) => d.id);
-  return defIds.length > 0 ? { receiver, defIds } : null;
-}
-
-/** #1768: link each element parameter to the definitions its receiver reads. */
-function linkElementParams(
-  elementParams: ReadonlyArray<{ receiver: Node; defIds: number[] }>,
-  defs: readonly DFGDef[],
-  uses: readonly DFGUse[],
-  chains: DFGChain[],
-): void {
-  if (elementParams.length === 0) return;
-  const defById = new Map<number, DFGDef>();
-  for (const d of defs) defById.set(d.id, d);
-  const usesByLine = new Map<number, DFGUse[]>();
-  for (const u of uses) {
-    if (u.def_id === null || u.column === undefined) continue;
-    const list = usesByLine.get(u.line) ?? [];
-    list.push(u);
-    usesByLine.set(u.line, list);
-  }
-  const seen = new Set(chains.map((c) => `${c.from_def}\0${c.to_def}\0${c.via}`));
-  for (const { receiver, defIds } of elementParams) {
-    const startLine = receiver.startPosition.row + 1;
-    const endLine = receiver.endPosition.row + 1;
-    for (let line = startLine; line <= endLine; line++) {
-      for (const u of usesByLine.get(line) ?? []) {
-        if (before(u.line, u.column!, startLine, receiver.startPosition.column)) continue;
-        if (!before(u.line, u.column!, endLine, receiver.endPosition.column)) continue;
-        const from = defById.get(u.def_id!);
-        // A use inside a callback within the receiver reads that callback's own names.
-        if (!from || from.column === undefined || !before(from.line, from.column, startLine, receiver.startPosition.column)) continue;
-        for (const to of defIds) {
-          const key = `${from.id}\0${to}\0${u.variable}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          chains.push({ from_def: from.id, to_def: to, via: u.variable });
-        }
-      }
-    }
-  }
-  chains.sort((a, b) => a.from_def - b.from_def || a.to_def - b.to_def);
-}
-
 /** (line, column) ordering of DFG positions (1-based line, 0-based column). */
 function before(lineA: number, colA: number, lineB: number, colB: number): boolean {
   return lineA < lineB || (lineA === lineB && colA < colB);
@@ -1666,10 +1483,12 @@ function extractUses(
             parent.type === 'interface_declaration') {
           return;
         }
-        // Skip if it's a field name in declaration
+        // Skip if it's a field name in declaration. #1768: tree-sitter hands
+        // out a new object per lookup, so JS/TS compares positions: the name
+        // of `const q = 'x'` in a callback is not a read of an outer `q`.
         if (parent.type === 'variable_declarator') {
           const nameNode = parent.childForFieldName('name');
-          if (nameNode === n) return;
+          if (nameNode === n || (isJavaScript && nameNode !== null && sameNode(nameNode, n))) return;
         }
         // Skip if it's a property name in object (JS)
         if (isJavaScript && parent.type === 'pair') {

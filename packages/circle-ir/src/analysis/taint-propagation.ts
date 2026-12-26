@@ -27,6 +27,7 @@ import { sanitizerCoversSink } from './sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
 import { jsTemplateContinuation } from './js-source-text.js';
+import { JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -622,6 +623,70 @@ function paramsConsumedBySourceCall(
 }
 
 /**
+ * #1768: the parameters of a callback that a call-argument source on its line
+ * stands for, when the call is a synchronous array method over a constant
+ * list: in `ALLOWED.forEach((f) => { if (req.body[f]) … })` the callback
+ * reads the request, which makes its argument text a source, but `f` is an
+ * entry of `ALLOWED`. Such a parameter is not seeded. A receiver that is not a
+ * literal list, or a `const` initialised with one on its own line, keeps the
+ * seed.
+ */
+function jsConstantListCallbackParams(
+  source: TaintSource,
+  defsOnLine: readonly DFGDef[],
+  calls: readonly CallInfo[] | undefined,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: ((line: number) => string | undefined) | undefined,
+): Set<string> | null {
+  if (source.variable || !calls || !lineText) return null;
+  const params = defsOnLine.filter(d => d.kind === 'param');
+  if (params.length === 0) return null;
+  const literalList = (text: string): boolean => {
+    let t = text.trim().replace(/;$/, '').replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g, '0');
+    if (t.startsWith('Object.freeze(') && t.endsWith(')')) t = t.slice('Object.freeze('.length, -1).trim();
+    if (!t.startsWith('[') && !t.startsWith('{')) return false;
+    // Only brackets, commas, numbers, blanked strings and `key:` names.
+    for (let i = 0; i < t.length; i++) {
+      const c = t[i]!;
+      if (/[\s[\]{},:0-9.-]/.test(c)) continue;
+      if (!/[A-Za-z_$]/.test(c)) return false;
+      while (i + 1 < t.length && /[\w$]/.test(t[i + 1]!)) i++;
+      while (i + 1 < t.length && /\s/.test(t[i + 1]!)) i++;
+      if (t[i + 1] !== ':') return false;
+    }
+    return true;
+  };
+  const constantReceiver = (receiver: string): boolean => {
+    if (receiver.startsWith('[')) return literalList(receiver);
+    if (!/^[A-Za-z_$][\w$]*$/.test(receiver)) return false;
+    let found = false;
+    for (const defs of defsByLine.values()) {
+      for (const d of defs) {
+        if (d.variable !== receiver) continue;
+        const m = new RegExp(`^\\s*(?:export\\s+)?const\\s+${receiver.replace(/\$/g, '\\$')}\\s*=(.*)$`).exec(lineText(d.line) ?? '');
+        if (!m || !literalList(m[1]!)) return false;
+        found = true;
+      }
+    }
+    return found;
+  };
+  const out = new Set<string>();
+  for (const call of calls) {
+    if (!JS_SYNC_CALLBACK_METHODS.has(call.method_name) || !call.receiver) continue;
+    const fn = call.arguments.find(a => a.position === 0);
+    if (!fn || source.location !== `${fn.expression} in ${call.in_method || 'anonymous'}`) continue;
+    if (!constantReceiver(call.receiver.trim())) continue;
+    // The parameter list: the text before `=>`, or before the body of a `function`.
+    const arrow = fn.expression.indexOf('=>');
+    const head = fn.expression.slice(0, arrow >= 0 ? arrow : Math.max(0, fn.expression.indexOf('{')));
+    for (const p of params) {
+      if (new RegExp(String.raw`(?<![\w$])${p.variable.replace(/\$/g, '\\$')}(?![\w$])`).test(head)) out.add(p.variable);
+    }
+  }
+  return out.size > 0 ? out : null;
+}
+
+/**
  * True when `code` (one trimmed source line) is an `if` / `else if` / `while`
  * header whose parenthesised condition closes on that same line.
  */
@@ -791,6 +856,9 @@ function findInitialTaint(
     }
 
     const consumedParams = jsLike ? paramsConsumedBySourceCall(source, defsOnLine, callsByLine.get(source.line)) : null;
+    const constantListParams = jsLike
+      ? jsConstantListCallbackParams(source, defsOnLine, callsByLine.get(source.line), defsByLine, lineText)
+      : null;
 
     // #1754: in-place updates on the source line are decided once the other
     // seeds on the line are known.
@@ -799,6 +867,7 @@ function findInitialTaint(
     for (const def of defsOnLine) {
       if (seedable && !seedable.has(def.id)) continue;
       if (consumedParams?.has(def.variable)) continue;
+      if (def.kind === 'param' && constantListParams?.has(def.variable)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
       // cognium-dev #308 (from cognium-ai#326 / #289): an
       // `interprocedural_param` source names exactly one parameter
