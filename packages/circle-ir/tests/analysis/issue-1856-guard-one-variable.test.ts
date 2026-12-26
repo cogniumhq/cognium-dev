@@ -194,6 +194,8 @@ ${SQL_GUARD}
         `${SQL_GUARD}\n  db.query({ sql: "SELECT * FROM t ORDER BY " + n, cb: (e, rows) => {\n    res.json({ rows, m });\n  } });`],
       ['an async arrow as the callback', 'sql_injection',
         `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, async (err, rows) => {\n    res.json({ rows, m });\n  });`],
+      ['cognium-dev#1877: a callback wrapped in another call', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, wrap((err, rows) => {\n    res.json({ rows, m });\n  }));`],
       ['the callback of a call inside a promise', 'sql_injection',
         `${SQL_GUARD}\n  await new Promise((resolve) => db.query("SELECT * FROM t ORDER BY " + n, (e, rows) => {\n    resolve(rows + m);\n  }));`],
     ];
