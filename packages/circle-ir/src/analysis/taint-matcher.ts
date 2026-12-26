@@ -2956,12 +2956,12 @@ function classifyGoDestinationType(decl: GoLocalDeclResult): 'safe' | 'unsafe' |
 }
 
 /**
- * #456 — true when a Go `fmt.Fprint` / `Fprintf` / `Fprintln` xss sink's
- * writer (arg[0]) does NOT resolve to an `http.ResponseWriter` parameter of
- * the enclosing function. Only the plain identifier form is recognised (`w`,
- * `rw`, `resp`); the signature may wrap, so up to four lines from the nearest
- * preceding `func` are joined before matching. Anything else — a field, a
- * call result, a shadowed name — is treated as not a response writer.
+ * #456 — true when a Go response-body xss sink's writer (arg[0]) does NOT
+ * resolve to an `http.ResponseWriter` parameter of the enclosing function.
+ * Covers `fmt.Fprint*` and `io.WriteString`. Only the plain identifier form is
+ * recognised (`w`, `rw`, `resp`); the signature may wrap, so up to four lines
+ * from the nearest preceding `func` are joined before matching. Anything else —
+ * a field, a call result, a shadowed name — is treated as not a response writer.
  */
 function isGoFprintToNonResponseWriter(
   call: CallInfo,
@@ -2970,8 +2970,12 @@ function isGoFprintToNonResponseWriter(
   sourceLines: string[] | undefined,
 ): boolean {
   if (language !== 'go') return false;
-  if (pattern.type !== 'xss' || pattern.class !== 'fmt') return false;
-  if (!/^Fprint(?:f|ln)?$/.test(call.method_name)) return false;
+  if (pattern.type !== 'xss') return false;
+  const isFmtFprint =
+    pattern.class === 'fmt' && /^Fprint(?:f|ln)?$/.test(call.method_name);
+  const isIoWriteString =
+    pattern.class === 'io' && call.method_name === 'WriteString';
+  if (!isFmtFprint && !isIoWriteString) return false;
   if (!sourceLines) return true;
   const writer = call.arguments.find(a => a.position === 0);
   const name = (writer?.expression ?? '').trim();
