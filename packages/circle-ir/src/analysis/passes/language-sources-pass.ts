@@ -17,7 +17,7 @@
 import { jsEnvReadOnlyInOptionsArg } from '../js-options-object.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { SHELL_OPTION_ON } from '../js-spawn-argv.js';
-import type { TaintSource, TaintSink, TaintSanitizer, TypeInfo, ImportInfo, CallInfo, SourceType, SastFinding, DFG } from '../../types/index.js';
+import type { TaintSource, TaintSink, TaintSanitizer, TypeInfo, ImportInfo, CallInfo, SourceType, SinkType, SastFinding, DFG } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import {
   DOM_ASSIGNMENT_SINK_METHODS,
@@ -51,6 +51,7 @@ import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { jsNavigationTargets } from '../js-navigation-target.js';
+import { jsGuardCoveredLines, type JsGuardedNames, type JsRejectGuard } from '../js-guard-lines.js';
 
 // ---------------------------------------------------------------------------
 // Pattern tables (moved from analyzer.ts)
@@ -266,6 +267,11 @@ export interface LanguageSourcesResult {
    */
   jsTaintedVars: Map<string, number>;
   /**
+   * #1856: the names a JS/TS command allowlist guard cleans on lines it
+   * does not cover whole (see `SinkFilterResult.jsGuardedNames`).
+   */
+  jsGuardedNames?: JsGuardedNames[];
+  /**
    * #1765: the names in `jsTaintedVars` that are there only through an array
    * write (`parts.push(q)`) or a loop variable, or through locals derived
    * from those alone. #1799: also a name whose value reads request data only
@@ -456,6 +462,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 
     const jsContainerTaintedVars = new Set<string>();
     const jsTaintedVars = buildJavaScriptTaintedVars(code, language, undefined, jsContainerTaintedVars);
+    const jsGuardedNames: JsGuardedNames[] = [];
     const storedSeeds = new Map<string, number>();
     for (const s of additionalSources) {
       if (s.variable && (s.type === 'db_input' || s.type === 'network_input') && isJsStoredContentSource(s)) {
@@ -783,7 +790,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       // #223 REG-144-17/18/19: JS/TS command allowlist guard
       // (Set.has / Array.includes / indexOf) before execFile/spawn.
       additionalSanitizers.push(
-        ...findJsCommandAllowlistGuardSanitizers(code),
+        ...findJsCommandAllowlistGuardSanitizers(code, jsTaintedVars, jsGuardedNames),
       );
       // cognium-dev #816 — PAT-INPUT-01 js safe mirror: Number/parseInt
       // coercion + finite/range guards before template response.
@@ -997,6 +1004,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       pyTaintedVars,
       pySanitizedVars,
       jsTaintedVars,
+      ...(jsGuardedNames.length > 0 ? { jsGuardedNames } : {}),
       jsContainerTaintedVars,
       jsSubscribeInterproceduralVars,
       ...(jsStoredContentVars ? { jsStoredContentVars } : {}),
@@ -10722,8 +10730,11 @@ function findJsPathAllowlistHelperSanitizers(code: string): TaintSanitizer[] {
  */
 function findJsCommandAllowlistGuardSanitizers(
   code: string,
+  jsTaintedVars: ReadonlyMap<string, number>,
+  guardedOut: JsGuardedNames[],
 ): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
+  const guards: JsRejectGuard[] = [];
   const lines = code.split('\n');
 
   // Two-branch match: SHOUTY_CASE (case-sensitive) OR name containing
@@ -10786,16 +10797,24 @@ function findJsCommandAllowlistGuardSanitizers(
       if (!started || !bodyHasTerminator) continue;
     }
 
-    const varRefRe = new RegExp(`\\b${guardedVar}\\b`);
-    for (let l = blockEnd + 1; l < lines.length; l++) {
-      if (!varRefRe.test(lines[l])) continue;
-      sanitizers.push({
-        type: 'js_command_allowlist_guard',
-        method: 'if',
-        line: l + 1,
-        sanitizes: ['command_injection', 'external_taint_escape'],
-      });
-    }
+    guards.push({ startLine: i, endLine: blockEnd, names: [guardedVar] });
+  }
+
+  // #1856: a line the guard covers reads the tested name (or a value made
+  // only of it) and no other request value or tainted name.
+  const { covered, guarded, readsBelow } = jsGuardCoveredLines(lines, guards, {
+    tainted: new Set(jsTaintedVars.keys()),
+    readsSource: text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+  });
+  const sinkTypes: SinkType[] = ['command_injection', 'external_taint_escape'];
+  for (const [line, names] of guarded) guardedOut.push({ line, names, sinkTypes, readsBelow: readsBelow.has(line) });
+  for (const line of [...covered].sort((a, b) => a - b)) {
+    sanitizers.push({
+      type: 'js_command_allowlist_guard',
+      method: 'if',
+      line,
+      sanitizes: ['command_injection', 'external_taint_escape'],
+    });
   }
 
   return sanitizers;

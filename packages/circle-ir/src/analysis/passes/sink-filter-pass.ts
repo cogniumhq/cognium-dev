@@ -32,6 +32,7 @@ import type {
   CircleIR,
   TaintPath,
   SourceType,
+  SinkType,
 } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { TaintMatcherResult } from './taint-matcher-pass.js';
@@ -44,6 +45,14 @@ import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { jsHelperCallCleansHtml } from '../js-html-escape-helper.js';
+import {
+  jsCodeLines,
+  jsGuardCoveredLines,
+  type JsGuardedNames,
+  type JsGuardLines,
+  type JsGuardTaint,
+  type JsRejectGuard,
+} from '../js-guard-lines.js';
 import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
 import {
   identifierOutsideSanitizerCalls,
@@ -2271,9 +2280,50 @@ function isJsAnchoredFiniteAllowlistRegexBody(src: string): boolean {
 }
 
 /**
+ * Whether an anchored regex body may match `%`. It is free of `%` only when
+ * every part is known not to match it: letters, digits and other single
+ * characters but `%`, ranges from a letter to a letter or a digit to a digit,
+ * and `\w`, `\d`, `\s`. A negated class, `.`, any other escape (`\x25`,
+ * `\u0025`, `\W`) and any other range (`[!-~]`, `[ -z]`) may.
+ */
+function regexBodyAdmitsPercent(src: string): boolean {
+  const kind = (c: string | undefined): string =>
+    c === undefined ? '' : /[a-z]/.test(c) ? 'a' : /[A-Z]/.test(c) ? 'A' : /[0-9]/.test(c) ? '0' : '';
+  let inClass = false;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i]!;
+    if (c === '%') return true;
+    if (c === '\\') {
+      const e = src[i + 1];
+      if (e === undefined || (/[A-Za-z0-9]/.test(e) && !/[wds]/.test(e))) return true;
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (c === ']') { inClass = false; continue; }
+      if (src[i + 1] === '-' && src[i + 2] !== undefined && src[i + 2] !== ']') {
+        // A range: only within one run of letters or digits.
+        if (kind(c) === '' || kind(c) !== kind(src[i + 2])) return true;
+        i += 2;
+      }
+      continue;
+    }
+    if (c === '[') {
+      if (src[i + 1] === '^') return true;
+      inClass = true;
+      continue;
+    }
+    if (c === '.') return true;
+    if (c === '(' && src[i + 1] === '?' && src[i + 2] !== ':') return true;
+  }
+  return false;
+}
+
+/**
  * Returns 1-indexed lines whose sinks are covered by a reject-guard that
- * returns or throws, then uses `var` (or a one-hop assignment from it) below.
- * Mirrors `jsSsrfHostGuardedLines`. Recognised guard shapes:
+ * returns or throws, then uses `var` (or a value made only of it) below, in
+ * the guard's block. A line that also reads another request value or tainted
+ * name is not covered (#1856). Mirrors `jsSsrfHostGuardedLines`. Recognised guard shapes:
  * - `if (!/^allowlist$/.test(var)) { … return|throw; … }`
  * - `if (!["a", "b"].includes(var)) { … return|throw; … }` — a literal
  *   string-array allowlist (exact membership).
@@ -2281,13 +2331,13 @@ function isJsAnchoredFiniteAllowlistRegexBody(src: string): boolean {
  *   `if (!p.success) { … return|throw; … }`; `p.data` then carries the
  *   guarded value.
  */
-function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
-  const covered = new Set<number>();
+function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint): JsGuardLines {
+  const guards: JsRejectGuard[] = [];
   const lines = code.split('\n');
+  const codeLines = jsCodeLines(lines);
   const rejectRegexTest =
     /\bif\s*\(\s*!\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\.\s*test\s*\(\s*(?:String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*\)\s*\)/;
   const terminatorRe = /\b(throw|return)\b/;
-  const assignRe = /^\s*(?:const|let|var\s+)?\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*(.*)$/;
 
   // `if (!["a", "b"].includes(var))` — literal string elements only.
   const rejectArrayIncludes =
@@ -2308,9 +2358,12 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
     let guardedVar: string | undefined;
     let guardLine = i;
     const extraGuarded: string[] = [];
+    // The pattern lets `%` through, so `decodeURIComponent` can make new characters (#1856).
+    let admitsPercent = false;
     const rm = rejectRegexTest.exec(line);
     if (rm && isJsAnchoredFiniteAllowlistRegexBody(rm[1] ?? '')) {
       guardedVar = rm[2];
+      admitsPercent = regexBodyAdmitsPercent(rm[1] ?? '');
     } else {
       const am = rejectArrayIncludes.exec(line);
       if (am) {
@@ -2329,43 +2382,36 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string): Set<number> {
         }
         if (found < 0) continue;
         guardedVar = zm[3];
+        admitsPercent = regexBodyAdmitsPercent(zm[2] ?? '');
         guardLine = found;
         extraGuarded.push(parsed);
       }
     }
     if (!guardedVar) continue;
 
-    let hasTerminator = terminatorRe.test(lines[guardLine] ?? '');
-    if (!hasTerminator) {
+    let terminatorLine = terminatorRe.test(lines[guardLine] ?? '') ? guardLine : -1;
+    if (terminatorLine < 0) {
       for (let j = guardLine + 1; j < Math.min(lines.length, guardLine + 6); j++) {
         const ln = lines[j] ?? '';
-        if (terminatorRe.test(ln)) { hasTerminator = true; break; }
+        if (terminatorRe.test(ln)) { terminatorLine = j; break; }
         // Closing brace of the guard `if` — not `});` inside the block body.
         if (/^\s*}\s*$/.test(ln) || /^\s*}\s*else\b/.test(ln)) break;
       }
     }
-    if (!hasTerminator) continue;
-
-    const guarded = new Set<string>([guardedVar, ...extraGuarded]);
-    const mentionsGuarded = (text: string): boolean => {
-      for (const name of guarded) if (new RegExp(`\\b${name}\\b`).test(text)) return true;
-      return false;
-    };
-    for (let p = 0; p <= guardLine; p++) {
-      const pre = assignRe.exec(lines[p] ?? '');
-      if (pre && mentionsGuarded(pre[2]!)) guarded.add(pre[1]!);
+    if (terminatorLine < 0) continue;
+    // The guard's body ends where its braces close (#1856).
+    let endLine = terminatorLine;
+    let depth = 0;
+    for (let j = guardLine; j < Math.min(lines.length, guardLine + 30); j++) {
+      const c = codeLines[j] ?? '';
+      for (const ch of c) depth += ch === '{' ? 1 : ch === '}' ? -1 : 0;
+      if (depth <= 0 && j >= terminatorLine) { endLine = j; break; }
     }
-    for (let l = guardLine + 1; l < lines.length; l++) {
-      const lineText = lines[l] ?? '';
-      const assign = assignRe.exec(lineText);
-      if (assign) {
-        if (mentionsGuarded(assign[2]!)) guarded.add(assign[1]!);
-        else if (assign[1] !== guardedVar) guarded.delete(assign[1]!);
-      }
-      if (mentionsGuarded(lineText)) covered.add(l + 1);
-    }
+    guards.push({ startLine: i, endLine, names: [guardedVar, ...extraGuarded], admitsPercent });
   }
-  return covered;
+  // #1856: a guard covers only the lines that read what it tested (or a value
+  // made only of it) and no other request value or tainted name.
+  return jsGuardCoveredLines(lines, guards, taint);
 }
 
 /**
@@ -3148,6 +3194,12 @@ export interface SinkFilterResult {
   /** Filtered sinks. */
   sinks: TaintSink[];
   sanitizers: TaintSanitizer[];
+  /**
+   * JS/TS (#1856): the names a reject guard cleans on a line it does not
+   * cover whole, so a flow carrying only those names to a sink there is
+   * dropped while the flow of an unchecked value beside it stays.
+   */
+  jsGuardedNames?: JsGuardedNames[];
 }
 
 /**
@@ -3606,6 +3658,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       ...taintMatcher.sanitizers,
       ...(langSources.additionalSanitizers ?? []),
     ];
+    const jsGuardedNames: JsGuardedNames[] = [...(langSources.jsGuardedNames ?? [])];
 
     // Stage 1 — dead code
     let filtered = sinks.filter(sink => !constProp.unreachableLines.has(sink.line));
@@ -4913,20 +4966,32 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // before cmdi/xpathi/sqli/xss sinks drops the sink when the line references
     // the guarded (or one-hop derived) variable.
     if (['javascript', 'typescript'].includes(language)) {
-      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code);
-      if (allowlistGuarded.size > 0) {
-        const CREDITED = new Set([
-          'command_injection',
-          'xpath_injection',
-          'sql_injection',
-          'xss',
-          'unsafe_deserialization',
-          'code_injection',
-          'path_traversal',
-        ]);
+      // The tracked names, and every name a source assigns (`const m = req.get('x-m')`).
+      const codeLines = ctx.code.split('\n');
+      const sourceNames = sources.flatMap(s => {
+        if (s.variable) return [s.variable];
+        const assigned = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=(?![=>])/.exec(codeLines[s.line - 1] ?? '');
+        return assigned ? [assigned[1]!] : [];
+      });
+      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code, {
+        tainted: new Set([...langSources.jsTaintedVars.keys(), ...sourceNames]),
+        readsSource: text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+      });
+      const CREDITED: SinkType[] = [
+        'command_injection',
+        'xpath_injection',
+        'sql_injection',
+        'xss',
+        'code_injection',
+        'path_traversal',
+      ];
+      if (allowlistGuarded.covered.size > 0) {
         filtered = filtered.filter(
-          sink => !(CREDITED.has(sink.type) && allowlistGuarded.has(sink.line)),
+          sink => !(CREDITED.includes(sink.type) && allowlistGuarded.covered.has(sink.line)),
         );
+      }
+      for (const [line, names] of allowlistGuarded.guarded) {
+        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.has(line) });
       }
     }
 
@@ -5324,7 +5389,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       filtered = filtered.filter(sink => sink.type !== 'open_redirect' || !isOwnAddress(sink.method ?? '', sink.line));
     }
 
-    return { sources, sinks: filtered, sanitizers };
+    return { sources, sinks: filtered, sanitizers, ...(jsGuardedNames.length > 0 ? { jsGuardedNames } : {}) };
   }
 }
 
