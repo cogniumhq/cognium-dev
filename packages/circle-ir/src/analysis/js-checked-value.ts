@@ -111,6 +111,17 @@ class CheckedValues {
   }
 
   /**
+   * Does the one call of `method` at this row and column start one of the
+   * plain programs as a single command (`runsPlainProgram`)? False when the
+   * call is not found.
+   */
+  runsPlain(row: number, column: number | undefined, method: string): boolean {
+    const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && calledName(c) === method);
+    if (found.length !== 1) return false;
+    return this.runsPlainProgram(callArguments(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type)), method);
+  }
+
+  /**
    * A pattern lets the name of any program through, so `exec(name)`,
    * `exec("env " + name)` and `spawn("sh", ["-c", name])` leave the sender the
    * choice. Only one of the programs listed, started as a single command, does
@@ -450,4 +461,15 @@ class CheckedValues {
 export function jsCheckedValues(names: () => JsBindings): (row: number, column: number | undefined, method: string, command: boolean) => boolean {
   let values: CheckedValues | undefined;
   return (row, column, method, command) => (values ??= new CheckedValues(names())).accepts(row, column, method, command);
+}
+
+/**
+ * Returns a test for a command call, by the row and column it starts at (from
+ * 0) and its name: does it start one of the programs that run nothing they are
+ * given, as a single command? A value only a pattern checked is safe there and
+ * nowhere else in a command (cognium-dev#1848).
+ */
+export function jsRunsPlainProgram(names: () => JsBindings): (row: number, column: number | undefined, method: string) => boolean {
+  let values: CheckedValues | undefined;
+  return (row, column, method) => (values ??= new CheckedValues(names())).runsPlain(row, column, method);
 }
