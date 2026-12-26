@@ -1334,10 +1334,12 @@ function rawBesideNumericConversion(
 /**
  * #1792: whether the raw value from the source on `sourceLine` reaches a use
  * at `useLine` whose reaching definitions are `starts`, for `sinkType`. True
- * only when a chain is positively found that carries the source's text past
- * every sanitizer and numeric conversion on it; false when every chain is
- * blocked and whenever the answer is unsure (a value it cannot read, a cycle,
- * the walk budget), so the caller then does what it did before.
+ * when a chain is positively found that carries the source's text past every
+ * sanitizer and numeric conversion on it, and when the walk runs out of budget
+ * before it has an answer, so a very long chain keeps its flow (#1824). False
+ * when every chain is blocked and when the answer is unsure for another
+ * reason (a value it cannot read, a cycle), so the caller then does what it
+ * did before.
  */
 export type JsRawReach = (starts: readonly number[], useLine: number, sourceLine: number, sinkType: string) => boolean;
 
@@ -1353,7 +1355,8 @@ export type JsRawReach = (starts: readonly number[], useLine: number, sourceLine
  * - on a value that calls a covering sanitizer or a numeric conversion, only
  *   the predecessors read outside those calls are followed, and what a
  *   compound assignment (`v += …`) held is kept.
- * Results are cached per definition, source line and sink type.
+ * Results are cached per definition, source line and sink type. The walk
+ * visits at most `RAW_REACH_BUDGET` definitions per question.
  */
 export function jsRawReachFinder(
   graph: CodeGraph,
@@ -1375,11 +1378,12 @@ export function jsRawReachFinder(
     return v === null ? undefined : { text: v, endLine: endLines.get(def.id) ?? def.line };
   };
   const memo = new Map<string, boolean>();
-  const raw = (defId: number, sourceLine: number, sinkType: string, budget: { n: number }, onPath: Set<number>): boolean => {
+  const raw = (defId: number, sourceLine: number, sinkType: string, budget: { n: number; out: boolean }, onPath: Set<number>): boolean => {
     const key = `${defId}|${sourceLine}|${sinkType}`;
     const known = memo.get(key);
     if (known !== undefined) return known;
-    if (onPath.has(defId) || --budget.n < 0) return false;
+    if (onPath.has(defId)) return false;
+    if (--budget.n < 0) { budget.out = true; return false; }
     const def = graph.defById.get(defId);
     if (!def || def.line < sourceLine) return false;
     onPath.add(defId);
@@ -1422,8 +1426,8 @@ export function jsRawReachFinder(
     return result;
   };
   return (starts, useLine, sourceLine, sinkType) => {
-    const budget = { n: 256 };
-    return starts.some(id => {
+    const budget = { n: RAW_REACH_BUDGET, out: false };
+    const found = starts.some(id => {
       const def = graph.defById.get(id);
       if (def === undefined) return false;
       // Gone at every read of it on the use line (a line with no column falls back to the line).
@@ -1431,8 +1435,16 @@ export function jsRawReachFinder(
       const gone = cols.length > 0 ? cols.every(c => replaced(def, useLine, c)) : replaced(def, useLine);
       return !gone && raw(id, sourceLine, sinkType, budget, new Set());
     });
+    // #1824: out of budget, the raw value may still get through: keep the flow.
+    return found || budget.out;
   };
 }
+
+/**
+ * Definitions `jsRawReachFinder` visits per question. Each one is a level of
+ * recursion, so this also bounds the stack it uses.
+ */
+const RAW_REACH_BUDGET = 1024;
 
 /**
  * Whether `value` declares `name` as a parameter of a function written
