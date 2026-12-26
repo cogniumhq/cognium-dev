@@ -53,8 +53,12 @@ function declarations(code: string): JsDeclaration[] {
   return found;
 }
 
-/** The declaration a name means at an offset of `code` (comments masked), if the file has one with a value. */
-export function jsDeclarations(code: string): (name: string, at: number) => JsDeclaration | undefined {
+/**
+ * The declarations a name can mean at an offset of `code` (comments masked): the
+ * innermost block's, the one in force there first. A `var` can be declared again
+ * on another branch.
+ */
+export function jsDeclarationsInForce(code: string): (name: string, at: number) => JsDeclaration[] {
   const byName = new Map<string, JsDeclaration[]>();
   for (const d of declarations(code)) byName.set(d.name, [...(byName.get(d.name) ?? []), d]);
   return (name, at) => {
@@ -64,6 +68,14 @@ export function jsDeclarations(code: string): (name: string, at: number) => JsDe
       // The innermost block wins; in one block the last one before the use.
       if (!best || d.block > best.block || (d.block === best.block && (d.at < at || best.at > at))) best = d;
     }
-    return best;
+    if (!best) return [];
+    const { block } = best;
+    return [best, ...byName.get(name)!.filter((d) => d !== best && d.block === block && d.at !== at)];
   };
+}
+
+/** The declaration a name means at an offset of `code` (comments masked), if the file has one with a value. */
+export function jsDeclarations(code: string): (name: string, at: number) => JsDeclaration | undefined {
+  const inForce = jsDeclarationsInForce(code);
+  return (name, at) => inForce(name, at)[0];
 }

@@ -48,6 +48,7 @@ import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
+import { jsNavigationTargets } from '../js-navigation-target.js';
 
 // ---------------------------------------------------------------------------
 // Pattern tables (moved from analyzer.ts)
@@ -13780,49 +13781,16 @@ export function findJsDomOpenRedirectFindings(
   const out: SastFinding[] = [];
   const lines = code.split('\n');
 
-  // DOM source pattern — direct references to user-controlled URL
-  // pieces. `document.referrer` / `window.name` round out the common
-  // taint sources beyond URLSearchParams.
-  const domSourceRe =
-    /\blocation\s*\.\s*(?:search|hash|href|pathname)\b|\bwindow\s*\.\s*location\s*\.\s*(?:search|hash|href|pathname)\b|\bURLSearchParams\b|\bdocument\s*\.\s*(?:referrer|URL|location\s*\.\s*(?:search|hash|href|pathname))\b|\bwindow\s*\.\s*name\b/;
-
-  // Transitive tainted variable set: `const x = <DOM source ...>`,
-  // then `const y = x.get(...)`, etc.
-  const taintedVars = new Set<string>();
-  const assignRe =
-    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]+)/g;
-  let am: RegExpExecArray | null;
-  assignRe.lastIndex = 0;
-  while ((am = assignRe.exec(code)) !== null) {
-    if (domSourceRe.test(am[2])) taintedVars.add(am[1]);
-  }
-  for (let pass = 0; pass < 4; pass++) {
-    const before = taintedVars.size;
-    assignRe.lastIndex = 0;
-    while ((am = assignRe.exec(code)) !== null) {
-      if (taintedVars.has(am[1])) continue;
-      for (const tv of taintedVars) {
-        if (new RegExp(`\\b${tv}\\b`).test(am[2])) {
-          taintedVars.add(am[1]);
-          break;
-        }
-      }
-    }
-    if (taintedVars.size === before) break;
-  }
-
   // Recognized sanitizers (tight): explicit allow-list check against a
   // known set / startsWith on a same-origin literal prefix.
   const safeWrapRe =
     /\b(?:startsWith|includes)\s*\(\s*['"`]\/[^'"`]*['"`]\s*\)|\bnew\s+URL\s*\([\s\S]{0,80}?\)\s*\.\s*(?:origin|hostname)\s*===/;
 
-  const containsTaint = (expr: string): boolean => {
-    if (domSourceRe.test(expr)) return true;
-    for (const tv of taintedVars) {
-      if (new RegExp(`\\b${tv}\\b`).test(expr)) return true;
-    }
-    return false;
-  };
+  const fromAddress = jsNavigationTargets(code);
+  let lineStart = 0;
+  let lineText = '';
+  const containsTaint = (expr: string): boolean =>
+    fromAddress(expr, lineStart + Math.max(0, lineText.lastIndexOf(expr)));
 
   // Sink shape (a1): `[<X>.]location.href = <expr>`.
   const hrefSinkRe =
@@ -13862,7 +13830,9 @@ export function findJsDomOpenRedirectFindings(
     /^['"`](?:\\.|[^'"`\\])*['"`]$/.test(expr.trim());
 
   for (let i = 0; i < lines.length; i++) {
+    if (i > 0) lineStart += lines[i - 1].length + 1;
     const raw = lines[i];
+    lineText = raw;
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith('//')) continue;
 
