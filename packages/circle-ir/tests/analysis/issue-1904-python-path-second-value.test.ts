@@ -63,6 +63,7 @@ describe('#1904 Python: the value that nothing checked is reported', () => {
     ['a check in a loop', `for k in [m]:\n    if '..' in n:\n        continue\n    open('/data/' + n + '/' + k)`],
     ['the checked name gets the other value', `${PARENT}n = m\nopen('/data/' + n)`],
     ['a test of the other one that rejects nothing', `${PARENT}if m == 'a':\n    print(m)\n${BOTH}`],
+    ['the first part of a split', `${PARENT}open('/data/' + n + os.path.splitext(m)[0])`],
     ['a canonical start', `p = os.path.realpath('/data/' + n)\n${unless("not p.startswith('/data/')")}open(p + '/' + m)`],
     ['a pattern that lets the separator through', `${PARENT}${unless("not re.fullmatch(r'[\\w./]+', m)")}${BOTH}`],
     ['the list has the extension only', `${PARENT}${unless("os.path.splitext(m)[1] not in ALLOWED")}${BOTH}`],
@@ -109,6 +110,9 @@ describe('#1904 Python: a path of checked values is not reported', () => {
     ['the other value is written', `${PARENT}with open('/data/' + n, 'w') as f:\n    f.write(m)`],
     ['the other value selects a text', `${PARENT}k = 'a' if m else 'b'\nopen('/data/' + n + '/' + k)`],
     ['the other value is one text', `${PARENT}if m != 'a':\n    abort(400)\n${BOTH}`],
+    ['the extension of the other value', `${PARENT}open('/data/' + n + os.path.splitext(m)[1])`],
+    ['the extension, in a local', `${LISTED}root, ext = os.path.splitext(m)\nopen('/data/x' + ext)`],
+    ['the suffix of a path', `${PARENT}open('/data/' + n + Path(m).suffix)`],
     ['a canonical path', `p = os.path.realpath('/data/' + n + '/' + m)\n${unless("not p.startswith('/data/')")}open(p)`],
   ])('%s', async (_name, body) => {
     expect(await reported(body)).toBe('');

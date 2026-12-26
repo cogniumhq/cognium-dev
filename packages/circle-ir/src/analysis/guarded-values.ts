@@ -840,11 +840,20 @@ class ValueWalk {
           this.neutral++;
           return this.lastPart(node, this.value(object, st), st);
         }
+        // `os.path.splitext(n)[1]` has no separator, and one dot at most.
+        if (object && this.isSplitExtension(object) && index[0]?.text === '1') {
+          this.neutral++;
+          return this.harmless(this.value(object, st), st);
+        }
         return this.sourceAt(node, object ? this.derive(node, this.value(object, st), true, st) : NONE, st);
       }
       case 'attribute':
       case 'field_access': {
         const object = node.childForFieldName('object');
+        if (object && this.python && this.sinkType === 'path_traversal' && node.childForFieldName('attribute')?.text === 'suffix') {
+          this.neutral++;
+          return this.harmless(this.value(object, st), st);
+        }
         return this.sourceAt(node, object ? this.derive(node, this.value(object, st), true, st) : NONE, st);
       }
       case 'keyword_argument': {
@@ -972,6 +981,11 @@ class ValueWalk {
   /** A checked value stays one; an unchecked one is harmless from here on. */
   private harmless(roots: Roots, st: State): Roots {
     return new Set([...roots].filter(r => isChecked(r, st.checked)));
+  }
+
+  /** Python: `os.path.splitext(n)` for a file path. */
+  private isSplitExtension(node: SyntaxNode): boolean {
+    return this.python && this.sinkType === 'path_traversal' && node.type === 'call' && callParts(node).name === 'splitext';
   }
 
   /** Java: like {@link harmless}, but an unchecked value can still be `..`. */
@@ -1158,6 +1172,11 @@ class ValueWalk {
     }
     this.compiled(left.text, right);
     const roots = this.read(right, left.text, st);
+    if (targets.length === 2 && this.isSplitExtension(right)) {
+      this.store(targets[0]!, roots, st, adds);
+      this.store(targets[1]!, this.harmless(roots, st), st, adds);
+      return roots;
+    }
     const start = this.python && this.sinkType === 'path_traversal' && !adds ? this.startOf(right, st) : undefined;
     for (const t of targets) this.store(t, roots, st, adds);
     const key = this.keyOf(left, st);
