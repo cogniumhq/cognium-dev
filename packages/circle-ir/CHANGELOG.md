@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **JS/TS: a minified file with a row for every statement is build output too.** A `*.min.js` file with short rows was read as written code. With at least 20 rows, 60 characters a row, next to no indented row and few rows with spaces around signs it is now minified.
 - **Java, Python: a guard on one value no longer hides another one in the same call (#1867, Java and Python part).** After `if (n.contains("..")) return;` a path sink on any line that named `n` was dropped, also `new File("/data/" + n + "/" + m)` with `m` straight from the request; the same for `if not re.fullmatch(r'[a-z]+', n): return` and `subprocess.run('ls ' + n + ' ' + m, shell=True)`. The guard now covers a call only when it reads the checked value, or a value made of it and fixed text, and no unchecked request value. A mention in a string or a comment does not count, a new value for the name ends the guard, also inside an `if`, and the same name in another function is another value. The report then names the unchecked value and not the checked one, also when the call spans several lines. A second value that is checked, converted to a number, escaped or replaced by a fixed text stays quiet, and so do the content of an upload (`Files.copy(file.getInputStream(), root.resolve(n))`), an enum constant, a fixed switch result, a digest and a record found by the value.
 
 ## [4.32.0] - 2026-12-26
