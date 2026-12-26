@@ -40,6 +40,7 @@ describe('location writes', () => {
     ['a helper that cuts the address', `function getParam(name) {\n  var url = window.location.href;\n  var m = url.match(new RegExp(name + '=([^&]+)'));\n  return m && m[1];\n}\nvar url = getParam('url');\nlocation.href = url;`, 7],
     ['a helper with a name of its own for it', `function getNext() {\n  const next = new URLSearchParams(location.search).get('next');\n  return next;\n}\nconst next = getNext();\nlocation.href = next;`, 6],
     ['a helper called in place', `function getNext() {\n  const next = location.hash.slice(1);\n  return next;\n}\nlocation.href = getNext();`, 5],
+    ['a class instance method', `class Nav {\n  get() { return location.hash.slice(1); }\n}\nconst n = new Nav();\nlocation.href = n.get();`, 5],
     ['a method of an object', `const utils = {\n  next() {\n    const next = location.hash.slice(1);\n    return next;\n  },\n};\nconst next = utils.next();\nlocation.href = next;`, 8],
     ['a method given as a function', `const utils = {\n  next: function () {\n    const next = location.hash.slice(1);\n    return next;\n  },\n};\nconst next = utils.next();\nlocation.href = next;`, 8],
   ])('reports %s', async (_name, code, line) => {
