@@ -2470,51 +2470,55 @@ function pythonFullmatchRejectGuardedLines(code: string): Set<number> {
   return covered;
 }
 
-function jsSsrfHostGuardedLines(code: string): Set<number> {
-  const covered = new Set<number>();
+/**
+ * Stage 15f: the lines whose `ssrf` sinks an anchored host reject guard covers,
+ * `if (!/^https:\/\/api\.example\.com\//.test(u)) return …;` or
+ * `if (!u.startsWith('https://api.example.com/')) return …;`. As for the
+ * allowlist guards (#1856), a guard cleans only the value it tests and values
+ * made only of it, in its own block; a line that also reads another request
+ * value or tainted name keeps its sink (#1867).
+ */
+function jsSsrfHostGuardedLines(code: string, taint: JsGuardTaint): JsGuardLines {
+  const guards: JsRejectGuard[] = [];
   const lines = code.split('\n');
+  const codeLines = jsCodeLines(lines);
   // `if ( ! /regex/flags .test( VAR ) )`
-  const rejectRegexTest = /\bif\s*\(\s*!\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\.\s*test\s*\(\s*([A-Za-z_]\w*)\s*\)/;
+  const rejectRegexTest = /\bif\s*\(\s*!\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\.\s*test\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/;
   // `if ( ! VAR.startsWith( "prefix" ) )`
-  const rejectStartsWith = /\bif\s*\(\s*!\s*([A-Za-z_]\w*)\s*\.\s*startsWith\s*\(\s*["'`]([^"'`]+)["'`]/;
+  const rejectStartsWith = /\bif\s*\(\s*!\s*([A-Za-z_$][\w$]*)\s*\.\s*startsWith\s*\(\s*["'`]([^"'`]+)["'`]/;
   const terminatorRe = /\b(throw|return)\b/;
-  const assignRe = /^\s*(?:const|let|var\s+)?\s*([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/;
 
   for (let i = 0; i < lines.length; i++) {
-    let guardedVar: string | null = null;
-    const rm = rejectRegexTest.exec(lines[i]);
-    if (rm && isAnchoredHostAllowlistRegex(rm[1])) guardedVar = rm[2];
+    const line = lines[i] ?? '';
+    let guardedVar: string | undefined;
+    const rm = rejectRegexTest.exec(line);
+    if (rm && isAnchoredHostAllowlistRegex(rm[1] ?? '')) guardedVar = rm[2];
     if (!guardedVar) {
-      const sm = rejectStartsWith.exec(lines[i]);
-      if (sm && isSchemeHostPrefix(sm[2])) guardedVar = sm[1];
+      const sm = rejectStartsWith.exec(line);
+      if (sm && isSchemeHostPrefix(sm[2] ?? '')) guardedVar = sm[1];
     }
     if (!guardedVar) continue;
 
-    let hasTerminator = terminatorRe.test(lines[i]);
-    if (!hasTerminator) {
+    let terminatorLine = terminatorRe.test(line) ? i : -1;
+    if (terminatorLine < 0) {
       for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
-        if (terminatorRe.test(lines[j])) { hasTerminator = true; break; }
-        if (lines[j].includes('}')) break;
+        const ln = lines[j] ?? '';
+        if (terminatorRe.test(ln)) { terminatorLine = j; break; }
+        if (ln.includes('}')) break;
       }
     }
-    if (!hasTerminator) continue;
-
-    const guarded = new Set<string>([guardedVar]);
-    const mentionsGuarded = (text: string): boolean => {
-      for (const name of guarded) if (new RegExp(`\\b${name}\\b`).test(text)) return true;
-      return false;
-    };
-    for (let l = i + 1; l < lines.length; l++) {
-      const lineText = lines[l];
-      const assign = assignRe.exec(lineText);
-      if (assign) {
-        if (mentionsGuarded(assign[2])) guarded.add(assign[1]);
-        else if (assign[1] !== guardedVar) guarded.delete(assign[1]);
-      }
-      if (mentionsGuarded(lineText)) covered.add(l + 1);
+    if (terminatorLine < 0) continue;
+    // The guard's body ends where its braces close.
+    let endLine = terminatorLine;
+    let depth = 0;
+    for (let j = i; j < Math.min(lines.length, i + 30); j++) {
+      const c = codeLines[j] ?? '';
+      for (const ch of c) depth += ch === '{' ? 1 : ch === '}' ? -1 : 0;
+      if (depth <= 0 && j >= terminatorLine) { endLine = j; break; }
     }
+    guards.push({ startLine: i, endLine, names: [guardedVar] });
   }
-  return covered;
+  return jsGuardCoveredLines(lines, guards, taint);
 }
 
 /**
@@ -4983,11 +4987,18 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // too). Scheme-only guards (`^https?://`) are not credited — they don't
     // constrain the destination.
     if (['javascript', 'typescript'].includes(language)) {
-      const guardedLines = jsSsrfHostGuardedLines(ctx.code);
-      if (guardedLines.size > 0) {
+      // #1867: only the tested value and values made of it; another request value on the line keeps the sink.
+      const hostGuarded = jsSsrfHostGuardedLines(ctx.code, jsGuardTaint(
+        ctx.code, langSources.jsTaintedVars.keys(), sources,
+        text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+      ));
+      if (hostGuarded.covered.size > 0) {
         filtered = filtered.filter(
-          sink => !(sink.type === 'ssrf' && guardedLines.has(sink.line)),
+          sink => !(sink.type === 'ssrf' && hostGuarded.covered.has(sink.line)),
         );
+      }
+      for (const [line, names] of hostGuarded.guarded) {
+        jsGuardedNames.push({ line, names, sinkTypes: ['ssrf'], readsBelow: hostGuarded.readsBelow.has(line) });
       }
     }
 
