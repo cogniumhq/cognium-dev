@@ -110,6 +110,7 @@ describe('CsrfProtectionDisabledPass', () => {
       ['a class two steps down', "class Base(View):\n    @csrf_exempt\n    def dispatch(self, request):\n        return super().dispatch(request)\n\nclass Mid(Base):\n    pass\n\nclass Pay(Mid):\n    def post(self, request):\n        pay(request.user)"],
       ['a class built on it behind a login', "class Base(View):\n    @csrf_exempt\n    def dispatch(self, request):\n        return super().dispatch(request)\n\nclass Pay(Base):\n    def post(self, request):\n        pay(request.POST)\n\npay = login_required(Pay.as_view())"],
       ['another name behind a login', "@csrf_exempt\ndef v(request):\n    return save(request)\n\nw = v\nurls = [path('x', login_required(w))]"],
+      ['unpack into another name behind a login (#1825)', "@csrf_exempt\ndef v(request):\n    return save(request.body)\n\nw, x = v, 2\nurls = [path('x', login_required(w))]"],
       ['a login put on a class by method_decorator', "class V(View):\n    @csrf_exempt\n    def post(self, request):\n        return save(request)\n\nW = method_decorator(login_required, name='dispatch')(V)"],
       ['a REST view with its bases on several rows', "class V(\n    Mixin,\n    APIView,\n):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a REST view with a class built on it that takes a token', "class V(APIView):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)\n\nclass W(V):\n    authentication_classes = [TokenAuthentication]"],
