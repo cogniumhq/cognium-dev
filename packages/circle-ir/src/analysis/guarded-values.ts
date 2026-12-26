@@ -167,7 +167,7 @@ function endsWithBreak(node: SyntaxNode): boolean {
 /** A call without a receiver, or on the object itself. */
 const isOwn = (receiver: SyntaxNode | null): boolean => /^(?:this|self)$/.test(receiver?.text ?? 'this');
 
-const fork = (st: State): State => ({ names: new Map(st.names), checked: new Set(st.checked), ended: false });
+const copyOf = (st: State): State => ({ names: new Map(st.names), checked: new Set(st.checked), ended: false });
 
 function isChecked(root: Root, checked: ReadonlySet<Root>): boolean {
   for (let r: Root | undefined = root; r; r = r.parent) if (checked.has(r)) return true;
@@ -239,7 +239,7 @@ class ValueWalk {
       this.nextFields = undefined;
       this.nextPassed = new Map();
       this.nextVerdicts = new Map();
-      this.body(this.root, fork(this.fields));
+      this.body(this.root, copyOf(this.fields));
       if (this.nextFields) this.fields = this.nextFields;
       this.passed = this.nextPassed;
       this.verdicts = this.nextVerdicts;
@@ -262,20 +262,20 @@ class ValueWalk {
       state = this.statement(child, state);
       if (state.ended) break;
     }
-    for (const child of later) this.statement(child, fork(state));
+    for (const child of later) this.statement(child, copyOf(state));
     return state;
   }
 
   private statement(node: SyntaxNode, st: State): State {
-    if (FUNCTIONS.has(node.type)) { this.func(node, fork(st)); return st; }
+    if (FUNCTIONS.has(node.type)) { this.func(node, copyOf(st)); return st; }
     if (TYPES.has(node.type)) {
       const body = node.childForFieldName('body');
-      if (body) this.body(body, fork(st));
+      if (body) this.body(body, copyOf(st));
       return st;
     }
     if (LEAVING.has(node.type)) {
       for (const c of children(node)) this.value(c, st);
-      if (node.type === 'return_statement') this.returns.push({ st: fork(st), value: node.namedChild(0) });
+      if (node.type === 'return_statement') this.returns.push({ st: copyOf(st), value: node.namedChild(0) });
       st.ended = true;
       return st;
     }
@@ -349,9 +349,9 @@ class ValueWalk {
     if (!cond) return st;
     this.value(cond, st);
     const body = node.childForFieldName('consequence');
-    const yes = this.assume(cond, true, fork(st));
+    const yes = this.assume(cond, true, copyOf(st));
     const taken = body ? this.statement(body, yes) : yes;
-    let no = this.assume(cond, false, fork(st), taken.ended);
+    let no = this.assume(cond, false, copyOf(st), taken.ended);
     let result = taken;
     for (const alt of node.childrenForFieldName('alternative')) {
       if (!alt) continue;
@@ -360,7 +360,7 @@ class ValueWalk {
         const altBody = alt.childForFieldName('consequence');
         if (!altCond || !altBody) continue;
         this.value(altCond, no);
-        const done = this.statement(altBody, this.assume(altCond, true, fork(no)));
+        const done = this.statement(altBody, this.assume(altCond, true, copyOf(no)));
         no = this.assume(altCond, false, no, done.ended);
         result = join(result, done);
       } else {
@@ -378,7 +378,7 @@ class ValueWalk {
     const rounds = this.loops < 3 ? 2 : 1;
     this.loops++;
     for (let round = 0; round < rounds; round++) {
-      const inside = this.statement(body, enter(fork(state)));
+      const inside = this.statement(body, enter(copyOf(state)));
       for (const u of node.childrenForFieldName('update')) if (u) this.value(u, inside);
       inside.ended = false;
       state = join(state, inside);
@@ -391,10 +391,10 @@ class ValueWalk {
     const resources = node.childForFieldName('resources');
     if (resources) this.value(resources, st);
     const body = node.childForFieldName('body');
-    const main = body ? this.statement(body, fork(st)) : st;
+    const main = body ? this.statement(body, copyOf(st)) : st;
     // A handler starts with what the block had done when it was left; a `throw`
     // in the block can be a guard that did not leave the function.
-    const thrown = body && /\b(?:throw|raise)\b/.test(body.text) ? join(fork(st), fork(main)) : main;
+    const thrown = body && /\b(?:throw|raise)\b/.test(body.text) ? join(copyOf(st), copyOf(main)) : main;
     let result = main;
     let last: SyntaxNode | null = null;
     for (const c of children(node)) {
@@ -402,7 +402,7 @@ class ValueWalk {
       if (c.type === 'else_clause') result = this.statement(c.childForFieldName('body') ?? c, result);
       if (c.type !== 'catch_clause' && c.type !== 'except_clause' && c.type !== 'except_group_clause') continue;
       const handler = children(c).find(x => x.type === 'block');
-      if (handler) result = join(result, this.statement(handler, fork(thrown)));
+      if (handler) result = join(result, this.statement(handler, copyOf(thrown)));
     }
     const block = last && children(last).find(x => x.type === 'block');
     if (!block) return result;
@@ -416,9 +416,9 @@ class ValueWalk {
     const subject = node.childForFieldName('condition') ?? node.childForFieldName('subject');
     if (subject) this.value(subject, st);
     const body = node.childForFieldName('body');
-    let result = fork(st);
+    let result = copyOf(st);
     for (const group of body ? children(body) : []) {
-      let arm = fork(st);
+      let arm = copyOf(st);
       for (const c of children(group)) {
         arm = this.statement(c, arm);
         if (arm.ended) break;
@@ -437,7 +437,7 @@ class ValueWalk {
     const outside = this.returns;
     this.returns = [];
     const end = this.body(body, st);
-    if (!end.ended) this.returns.push({ st: fork(end), value: null });
+    if (!end.ended) this.returns.push({ st: copyOf(end), value: null });
     params.forEach((param, i) => this.verdict(`${name}:${i}`, param));
     this.returns = outside;
     end.ended = false;
@@ -606,7 +606,7 @@ class ValueWalk {
       }
       case 'lambda':
       case 'lambda_expression': {
-        const inner = fork(st);
+        const inner = copyOf(st);
         const params = node.childForFieldName('parameters');
         if (params?.type === 'identifier') inner.names.set(params.text, NONE);
         else this.parameters(params, inner, '', node);
@@ -618,13 +618,13 @@ class ValueWalk {
         return NONE;
       }
       case 'class_body':
-        this.body(node, fork(st));
+        this.body(node, copyOf(st));
         return NONE;
       case 'list_comprehension':
       case 'generator_expression':
       case 'set_comprehension':
       case 'dictionary_comprehension': {
-        const inner = fork(st);
+        const inner = copyOf(st);
         let state = inner;
         for (const clause of children(node)) {
           if (clause.type === 'for_in_clause') {
@@ -653,7 +653,7 @@ class ValueWalk {
     this.value(cond, st);
     const arms: [SyntaxNode, boolean][] = [[yes, true], [no, false]];
     return union(...arms.map(([arm, holds]) => {
-      const state = this.assume(cond, holds, fork(st));
+      const state = this.assume(cond, holds, copyOf(st));
       return this.carryOut(arm, this.value(arm, state), state, st);
     }));
   }
@@ -778,7 +778,8 @@ class ValueWalk {
 
   private fresh(node: SyntaxNode, source: TaintSource, st: State): Root {
     const root = this.rootAt(node, 'source', { line: source.line, source });
-    st.checked.delete(root);
+    // Read again, for example in the next round of a loop: a new value.
+    if (st.checked.has(root)) st.checked = new Set([...st.checked].filter(r => r !== root));
     return root;
   }
 
