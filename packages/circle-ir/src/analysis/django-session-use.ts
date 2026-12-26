@@ -2,9 +2,11 @@
  * Django: can a view that turns the CSRF check off act on the browser's session?
  *
  * Read as widely as the file allows: the view with its decorators, for a method
- * the whole class, and every function, class and module value of the file that
- * one of these names. Anything there that touches `.user`, `.session` or the
- * cookies counts, on whatever object. Code of other files is not followed.
+ * the whole class with the classes built on it, and every function, class and
+ * module value of the file that one of these names. Anything there that touches
+ * `.user`, `.session` or the cookies counts, on whatever object. So does a Django
+ * REST Framework view, whose framework signs the caller in by the session unless
+ * the file names another way. Code of other files is not followed.
  */
 
 import { pythonCodeOnly } from './python-imported-name.js';
@@ -14,12 +16,21 @@ import { balancedEnd } from './passes/_source-text.js';
 const LOGIN_NAME =
   '(?:permission_required|PermissionRequiredMixin|user_passes_test|UserPassesTestMixin|require_user|user_required|auth_required|\\w*(?:login|logged|staff|admin|superuser|session|authenticated)\\w*)';
 const LOGIN_NAME_RE = new RegExp(`(?<![\\w])${LOGIN_NAME}(?![\\w])`, 'i');
-const LOGIN_CALL_RE = new RegExp(`(?<![\\w])${LOGIN_NAME}\\s*\\(`, 'gi');
+const LOGIN_CALL_RE = new RegExp(
+  `(?<![\\w])(?:${LOGIN_NAME}|method_decorator\\s{0,9}\\(\\s{0,9}${LOGIN_NAME}[^()]{0,99}\\))\\s*\\(`, 'gi');
+/** Django REST Framework: a view of it, and the two lists that say who may call. */
+const REST_VIEW_RE = /^@(?:\w+\.)*(?:api_view|action|permission_classes)\b|^class\b[^\n]*\b\w*(?:APIView|ViewSet)\b|^permission_classes\s*=/;
+const REST_AUTH_RE = /^(?:@(?:\w+\.)*authentication_classes\b|authentication_classes\s*(?::[^=]*)?=)([^]*)$/;
+/** A way to sign in that a browser does not add to a request by itself. */
+const OWN_TOKEN_RE = /^(?!\w*(?:cookie|session))\w*(?:Token|JWT|Api_?Key|Signature|HMAC|OAuth2?)\w*$/i;
 const SESSION_RE =
-  /\.\s*(?:a?user|session|COOKIES|get_signed_cookie)\b|["'](?:HTTP_COOKIE|Cookie)["']|\bgetattr\s*\([^\n]*["'](?:user|session|COOKIES)["']|\bvars\s*\(|\b(?:a?get_user|a?login|a?logout|update_session_auth_hash)\s*\(/;
+  /\.\s*(?:a?user|session|COOKIES|get_signed_cookie)\b|["'](?:HTTP_COOKIE|Cookie)["']|\bgetattr\s*\([^\n]*["'](?:user|session|COOKIES)["']|\bvars\s*\(|\b(?:a?get_user|a?login|a?logout|update_session_auth_hash)\s*\(|\b(?:\w*SessionAuth\w*|django_auth)\b/;
 
 /** One statement, over all of its rows. */
 interface Statement { row: number; end: number; indent: number; text: string }
+
+/** What the rows of a block say: the session is used, a REST view, a token instead of the session, other names. */
+interface Facts { session: boolean; rest: boolean; token: boolean; names: Set<string> }
 
 /** A function, a class or a module value with the rows that belong to it. */
 interface Block { kind: 'def' | 'class' | 'value'; name: string; from: number; row: number; to: number; parent?: Block }
@@ -80,6 +91,16 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
   const named = new Map<string, Block[]>();
   for (const b of blocks) if (!b.parent) named.set(b.name, [...(named.get(b.name) ?? []), b]);
 
+  // Classes by what they are built from, values by what they are another name of.
+  const namedIn = new Map<string, Block[]>();
+  const atRow = new Map(blocks.map((b) => [b.row, b]));
+  for (const s of statements) {
+    const b = atRow.get(s.row);
+    if (!b || b.parent || b.kind === 'def') continue;
+    const from = b.kind === 'class' ? s.text.replace(/^class\s+\w+/, '') : /=\s*(\w+(?:\.as_view\([^()]*\))?)\s*$/.exec(s.text)?.[1] ?? '';
+    for (const word of new Set(from.match(/\w+/g))) namedIn.set(word, [...(namedIn.get(word) ?? []), b]);
+  }
+
   // `login_required(view)` in the list of addresses, `user_passes_test(f)(View.as_view())`.
   const wrapped = new Set<string>();
   const all = code.join('\n');
@@ -89,8 +110,8 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
     for (const word of all.slice(m.index + m[0].length, end).match(/\w+/g) ?? []) wrapped.add(word);
   }
 
-  const facts = new Map<Block, { session: boolean; names: Set<string> }>();
-  const factsOf = (block: Block): { session: boolean; names: Set<string> } => {
+  const facts = new Map<Block, Facts>();
+  const factsOf = (block: Block): Facts => {
     let known = facts.get(block);
     if (!known) {
       const text = code.slice(block.from, block.to + 1).join('\n');
@@ -108,9 +129,16 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
       for (const m of text.matchAll(/(?<![\w.])[A-Za-z_]\w*/g)) if (!hidden.has(m[0])) names.add(m[0]);
       for (const m of full.matchAll(/(?<![\w.])([A-Za-z_]\w*)\s*\(/g)) if (!hidden.has(m[1])) names.add(m[1]);
       // Decorators anywhere in it, and what a class is built from.
-      const signs = statements.some((s) => s.row >= block.from && s.row <= block.to && /^(?:@|class\b)/.test(s.text)
-        && LOGIN_NAME_RE.test(s.text.replace(/^class\s+\w+/, '')));
-      known = { session: signs || SESSION_RE.test(full), names };
+      const inside = statements.filter((st) => st.row >= block.from && st.row <= block.to).map((st) => st.text);
+      const signs = inside.some((t) => /^(?:@|class\b)/.test(t) && LOGIN_NAME_RE.test(t.replace(/^class\s+\w+/, '')));
+      const lists = inside.map((t) => REST_AUTH_RE.exec(t)?.[1]).filter((t) => t !== undefined);
+      const token = lists.every((t) => (t.match(/[\w.]+/g) ?? []).every((n) => OWN_TOKEN_RE.test(n.slice(n.lastIndexOf('.') + 1))));
+      known = {
+        session: signs || !token || SESSION_RE.test(full),
+        rest: inside.some((t) => REST_VIEW_RE.test(t)),
+        token: lists.length > 0 && token,
+        names,
+      };
       facts.set(block, known);
     }
     return known;
@@ -119,15 +147,31 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
   return (at) => {
     let view = blocks.find((b) => b.kind !== 'value' && b.from <= at && at < b.row);
     if (!view || view.kind === 'class') return true;
-    const names = [view.name];
-    while (view.parent) { view = view.parent; names.push(view.name); }
-    if (names.some((n) => wrapped.has(n))) return true;
+    const names = new Set([view.name]);
+    while (view.parent) { view = view.parent; names.add(view.name); }
     const seen = new Set<Block>([view]);
-    for (const part of seen) {
-      const { session, names: used } = factsOf(part);
-      if (session) return true;
-      for (const name of used) for (const next of named.get(name) ?? []) seen.add(next);
+    // A class built on it runs the same view, and `w = v` is the view as well.
+    if (!view.parent) {
+      const family = new Set([view.name]);
+      for (const name of family) {
+        for (const b of namedIn.get(name) ?? []) {
+          if (b.name === name) continue;
+          names.add(b.name);
+          family.add(b.name);
+          if (b.kind === 'class') seen.add(b);
+        }
+      }
     }
-    return false;
+    if ([...names].some((n) => wrapped.has(n))) return true;
+    let rest = false;
+    let token = false;
+    for (const part of seen) {
+      const known = factsOf(part);
+      if (known.session) return true;
+      rest ||= known.rest;
+      token ||= known.token;
+      for (const name of known.names) for (const next of named.get(name) ?? []) seen.add(next);
+    }
+    return rest && !token;
   };
 }
