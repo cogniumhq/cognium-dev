@@ -59,4 +59,14 @@ app.post('/f', (req, res) => {
     const sources = (await analyze(code, 'api.ts', 'typescript')).taint.sources.map((s) => s.type);
     expect(sources).not.toContain('http_param');
   });
+
+  it.each([
+    ['held in a name', 'const d = request.post();\n    cp.exec("ls " + d.x);'],
+    ['taken apart', 'const { x } = request.post();\n    cp.exec(x);'],
+    ['read at once', 'cp.exec(request.post().x);'],
+  ])('JavaScript: the body AdonisJS reads with request.post() stays a source, %s', async (_how, body) => {
+    const code = `const cp = require('child_process');\nclass Jobs {\n  async store({ request, response }) {\n    ${body}\n  }\n}\n`;
+    const flows = (await analyze(code, 'jobs.js', 'javascript')).taint.flows ?? [];
+    expect(flows.map((f) => f.sink_type)).toContain('command_injection');
+  });
 });

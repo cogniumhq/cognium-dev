@@ -654,8 +654,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
 
   // aiohttp sources
   { method: 'json', class: 'Request', type: 'http_body', severity: 'high', return_tainted: true },
-  // In JS/TS `this.requests.post(url, body)` sends a request; it reads none.
-  { method: 'post', class: 'Request', type: 'http_param', severity: 'high', return_tainted: true, languages: ['python'] },
+  // JS/TS: AdonisJS reads the body with `request.post()`; with an address it sends one (`matchesSourcePattern`).
+  { method: 'post', class: 'Request', type: 'http_param', severity: 'high', return_tainted: true, languages: ['python', 'javascript', 'typescript'] },
   { method: 'text', class: 'Request', type: 'http_body', severity: 'high', return_tainted: true },
   { property: 'query', object: 'request', type: 'http_param', severity: 'high', property_tainted: true },
   { property: 'match_info', object: 'request', type: 'http_path', severity: 'high', property_tainted: true },
