@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS/TS: an assignment in a braceless `if`, `else` or loop body no longer hides the value from above it (#1840).** `if (req.query.safe) v = escapeHtml(v);` was read as if it always ran, so the raw `v` on the path that skips it was lost, while the same line in braces was reported. The body is now treated like a block. A braceless `if` whose test checks the value itself stays quiet (`if (!ALLOWED.includes(v)) v = 'id';`, a pattern, fixed values). With or without braces, the earlier value is dropped when both arms assign the name or when the other arm returns, throws or continues; those were false positives.
+
 ## [4.32.0] - 2026-12-26
 
 ### Fixed
