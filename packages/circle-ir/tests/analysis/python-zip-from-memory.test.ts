@@ -31,4 +31,11 @@ describe('Python: an archive in memory', () => {
   ])('keeps %s', async (_what, body) => {
     expect(await reported(body)).toBe(true);
   });
+
+  it('keeps a parameter that has the name of an archive in another function', async () => {
+    const first = 'import io, zipfile\nfrom fastapi import FastAPI, File, Query, UploadFile\napp = FastAPI()\n\n@app.post("/a")\nasync def a(file: UploadFile = File(...)):\n    data = io.BytesIO(await file.read())\n    return zipfile.ZipFile(data).testzip()\n\n';
+    const flows = async (code: string): Promise<boolean> => (await analyze(code, 'views.py', 'python')).taint.flows.some((f) => f.sink_type === 'path_traversal');
+    expect(await flows(first)).toBe(false);
+    expect(await flows(`${first}@app.get("/b")\nasync def b(q: str = Query(""), data: str = ""):\n    return zipfile.ZipFile(data).testzip()\n`)).toBe(true);
+  });
 });

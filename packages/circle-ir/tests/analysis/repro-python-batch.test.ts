@@ -126,6 +126,10 @@ def unzip():
     ["os.path.join('/var/app', request.args.get('d','')), 'report.txt'", true],
     ["'/var/app/files', request.args.get('f','')", false],
     ["directory='/var/app/files', path=request.args.get('f','')", false],
+    // Below these every file of the disk or of the program can be asked for.
+    ["'/', request.args.get('f','')", true],
+    ["path=request.args.get('f',''), directory=os.sep", true],
+    ["app.root_path, request.args.get('f','')", true],
   ])('#66.2 — `send_from_directory(%s)`', async (args, expected) => {
     const code = `import os
 from flask import send_from_directory, request
@@ -133,6 +137,24 @@ def download():
     return send_from_directory(${args})
 `;
     const r = await analyze(code, 't66_2.py', 'python');
+    expect(hasFlow(r.taint.flows, 'path_traversal')).toBe(expected);
+  });
+
+  it.each([
+    ["os.path.dirname(os.path.abspath(__file__))", true],
+    ["str(Path(__file__).resolve().parent)", true],
+    ["os.path.join(app.root_path, 'static')", false],
+    ["'/var/app/files'", false],
+  ])('#66.2 — a file name of the request below `%s`', async (directory, expected) => {
+    const code = `import os
+from pathlib import Path
+from flask import send_from_directory, request
+FILES = ${directory}
+def download():
+    name = request.args.get('f', '')
+    return send_from_directory(FILES, name)
+`;
+    const r = await analyze(code, 't66_2b.py', 'python');
     expect(hasFlow(r.taint.flows, 'path_traversal')).toBe(expected);
   });
 
