@@ -12,6 +12,7 @@
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { JsBindings, type JsBinding } from './js-bindings.js';
+import { JS_SPAWN_METHODS } from './js-spawn-argv.js';
 
 /** Hold what a client sent, whatever the file calls their owner. */
 const REQUEST_NAME_RE = /^(?:req|request|ctx|context|event|params|param|query|body|headers?|cookies?|searchParams|location|process|argv|axios|got)$/i;
@@ -116,8 +117,34 @@ class CheckedValues {
     const args = argumentsOf(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
     const checked = this.checkedAt(found[0]);
     const used = new Set<JsBinding>();
+    if (command && this.spawnUsesShell(found[0], method)) return false;
     return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
       && !(command && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args[0]));
+  }
+
+  /**
+   * Pattern checks pin plain-word names, not shell metacharacters. With
+   * `shell: true` or `shell: <tainted>`, Node joins argv through a shell
+   * (cognium-dev#1848).
+   */
+  private spawnUsesShell(call: SyntaxNode, method: string): boolean {
+    if (!JS_SPAWN_METHODS.has(method)) return false;
+    const args = argumentsOf(call).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
+    for (let i = args.length - 1; i >= 0; i--) {
+      const object = unwrap(args[i]);
+      if (object?.type !== 'object') continue;
+      for (const pair of object.namedChildren) {
+        if (pair?.type !== 'pair') continue;
+        const key = pair.childForFieldName('key');
+        const keyText = key?.type === 'property_identifier' ? key.text
+          : (key?.type === 'string' || key?.type === 'template_string') ? key.text.replace(/^['"`]|['"`]$/g, '') : '';
+        if (keyText !== 'shell') continue;
+        const value = unwrap(pair.childForFieldName('value'));
+        return value?.type !== 'false';
+      }
+      return false;
+    }
+    return false;
   }
 
   /**

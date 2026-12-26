@@ -193,6 +193,18 @@ describe('a value checked before it is used', () => {
   });
 
   it.each([
+    ["spawn('ls', [';', name], { shell: true });"],
+    ["spawn('ls', ['|' + name], { shell: true });"],
+    ['spawn("ls", [name], { shell: name });'],
+  ])('keeps command_injection when a pattern check does not tame shell argv: %s', async (run) => {
+    expect(await reported(name + plain + run, cp)).toBe(true);
+  });
+
+  it('accepts pattern-checked argv without shell', async () => {
+    expect(await reported(`${name}${plain}spawn('ls', [name]);`, cp)).toBe(false);
+  });
+
+  it.each([
     ['name.split("-").join("/")'], ['name.replaceAll("_", "/")'], ['name.slice(0, 2)'], ['name[0], name[1]'], ['name.toLowerCase().replace("_", "/")'], ['LZ.decompress(name)'],
   ])('keeps the finding when text checked by a pattern is made into other text: %s', async (text) => {
     expect(await reported(`${name}const re = /^[\\w.-]{3,}$/;\nif (!re.test(name)) return res.end();\nconst p = path.join(dir, ${text});\nres.sendFile(p);`, 'import LZ from "lz";')).toBe(true);
