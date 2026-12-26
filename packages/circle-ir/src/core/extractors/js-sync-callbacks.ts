@@ -3,7 +3,7 @@
  * returns (`items.forEach((v) => { … })`), and the names they share with the
  * functions around them. Used by the DFG builder and by constant propagation.
  */
-import type { Node } from 'web-tree-sitter';
+import type { Node, Tree } from 'web-tree-sitter';
 import { getNodeText } from '../parser.js';
 
 /**
@@ -24,8 +24,30 @@ export function sameNode(a: Node | null | undefined, b: Node | null | undefined)
   return !!a && !!b && a.startIndex === b.startIndex && a.endIndex === b.endIndex && a.type === b.type;
 }
 
-/** The nearest function node that encloses `node` (not `node` itself), or null at the top level. */
+/** Per tree: node id → the nearest function that encloses it, or null (`jsEnclosingFunction`). */
+const enclosingByTree = new WeakMap<Tree, Map<number, Node | null>>();
+
+/**
+ * The nearest function node that encloses `node` (not `node` itself), or null
+ * at the top level. Read from one walk of the tree down from its root: going
+ * up through `parent` costs a walk down from the root for each step, which
+ * made a long `else if` chain cubic (cognium-dev#1888).
+ */
 export function jsEnclosingFunction(node: Node): Node | null {
+  let byId = enclosingByTree.get(node.tree);
+  if (!byId) {
+    byId = new Map();
+    const stack: Array<[Node, Node | null]> = [[node.tree.rootNode, null]];
+    while (stack.length > 0) {
+      const [at, enclosing] = stack.pop()!;
+      byId.set(at.id, enclosing);
+      const inner = JS_FUNCTION_NODES.has(at.type) ? at : enclosing;
+      for (const child of at.children) if (child) stack.push([child, inner]);
+    }
+    enclosingByTree.set(node.tree, byId);
+  }
+  const found = byId.get(node.id);
+  if (found !== undefined) return found;
   for (let p = node.parent; p; p = p.parent) if (JS_FUNCTION_NODES.has(p.type)) return p;
   return null;
 }
