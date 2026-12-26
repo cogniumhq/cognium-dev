@@ -19,7 +19,7 @@ import type { ArgumentInfo, CallInfo } from '../types/index.js';
 const MAX_ROWS = 400;
 
 /** A function with a body: its statements run on their own, they are not what the argument holds. */
-const FUNCTION_BODY = /=>\s*\{|(?<![\w$.])func(?:tion)?\b\s*\*?\s*[\w$]*\s*\(/;
+const FUNCTION_BODY = /=>\s{0,9}\{|(?<![\w$.])func(?:tion)?[ *]{0,3}[\w$]{0,80} ?\(/;
 
 const WORD = /[\w$]/;
 
