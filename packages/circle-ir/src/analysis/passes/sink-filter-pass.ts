@@ -20,6 +20,8 @@ import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
 import { balancedEnd, expressionAt } from './_source-text.js';
+import { pythonCodeOnly } from '../python-imported-name.js';
+import { pythonNameValues } from '../python-name-values.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
@@ -2493,6 +2495,67 @@ function pythonParentTestedFunctions(code: string): Array<[number, number]> {
   return [...found.values()];
 }
 
+/** Is all of `expr` one `io.BytesIO(…)`? */
+function isBytesIO(expr: string): boolean {
+  const m = /^(?:io\.)?BytesIO\s*\(/.exec(expr);
+  return m !== null && balancedEnd(expr, m[0].length - 1) === expr.length;
+}
+
+/** `"/"`, `"."`, `os.sep`, `os.getcwd()`, `app.root_path`, and what `os.path.dirname(__file__)` rests on. */
+const PY_WHOLE_DIRECTORY_RE = /^(?:[rRuU]?(["'])(?:[A-Za-z]:)?[\\/.]*\1|os\.(?:sep|curdir|pardir)|(?:os\.getcwd|(?:pathlib\.)?Path\.cwd)\(\)|(?:\w+\.)+root_path|__file__)$/;
+const PY_SAME_DIRECTORY_RE = /^(?:(.*)\.(?:parent|resolve\(\)|absolute\(\))|(?:str|(?:pathlib\.)?Path|os\.path\.(?:abspath|realpath|normpath|dirname))\((.*)\))$/s;
+
+/** Is this the root of the disk or of the program, which holds more than files to hand out? */
+function isWholeDirectory(expr: string): boolean {
+  let e = expr.trim();
+  for (let m; (m = PY_SAME_DIRECTORY_RE.exec(e));) e = (m[1] ?? m[2]).trim();
+  return PY_WHOLE_DIRECTORY_RE.test(e);
+}
+
+/**
+ * The sink of `send_from_directory(…)` at its `directory=`, where that is given
+ * by name. Below the root of the disk or of the program the file counts too, as
+ * it does for a function of the program that is only called so.
+ */
+function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code: string): TaintSink {
+  if (sink.type !== 'path_traversal' || sink.method !== 'send_from_directory') return sink;
+  const call = calls.find(c => c.location.line === sink.line && c.method_name === sink.method
+    && (sink.callColumn === undefined || c.location.column === sink.callColumn));
+  const directory = call?.arguments.find(a => /^directory\s*=(?!=)/.test(a.expression));
+  const first = directory ?? call?.arguments[0];
+  const given = first?.expression.replace(/^directory\s*=\s*/, '').trim() ?? '';
+  const named = /^\w+$/.test(given) && [...code.matchAll(new RegExp(`^[ \\t]*${given}[ \\t]*=(?!=)([^\\n#]*)`, 'gm'))].some(m => isWholeDirectory(m[1]));
+  if (call && (isWholeDirectory(given) || named || /^[ \t]*(?:async[ \t]+)?def[ \t]+send_from_directory\b/m.test(code))) {
+    return { ...sink, argPositions: call.arguments.map(a => a.position) };
+  }
+  return directory ? { ...sink, argPositions: [directory.position] } : sink;
+}
+
+const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|orig_filename|iterdir|zipfile\s*\.\s*Path)\b/;
+
+/**
+ * A test for "this expression is `io.BytesIO(…)`, or a name that is only ever
+ * set to one", for one file. Undefined when the file reads the names in an
+ * archive, because it may write files under them (`../../x`): the row that
+ * opens the archive is where that is reported, wherever it was read from.
+ * `extractall` cleans the names itself.
+ */
+function pythonMemoryFiles(source: string): ((expr: string) => boolean) | undefined {
+  const code = pythonCodeOnly(source, 'keep');
+  const blank = pythonCodeOnly(source);
+  if (PY_ARCHIVE_NAMES_RE.test(blank)) return undefined;
+  const valuesOf = pythonNameValues(blank);
+  const heads = [...blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)].map(m => blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)))
+    .concat([...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]));
+  const isParameter = (name: string): boolean => heads.some(head => new RegExp(`\\b${name}\\b`).test(head));
+  return expr => {
+    if (isBytesIO(expr.trim())) return true;
+    if (!/^[A-Za-z_]\w*$/.test(expr)) return false;
+    const values = valuesOf(expr);
+    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameter(expr);
+  };
+}
+
 /**
  * Stage 19b (#1347) — Python: `if not re.fullmatch(<allowlist>, var): return`
  * before subprocess / exec-shaped sinks. Covers interop IL-77 safe mirrors
@@ -3752,6 +3815,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
     // Stage 1 — dead code
     let filtered = sinks.filter(sink => !constProp.unreachableLines.has(sink.line));
+
+    // Python: `send_from_directory(path=name, directory="/srv")`; the directory
+    // counts wherever it stands.
+    if (language === 'python') filtered = filtered.map(sink => pythonDirectoryByName(sink, calls, ctx.code));
 
     // Stage 2 — clean array elements
     filtered = filterCleanArraySinks(filtered, calls, constProp.taintedArrayElements, constProp.symbols);
@@ -5468,6 +5535,17 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         }
         if (!sawHelperWithGuard) return true;
         return false;
+      });
+    }
+
+    // Stage 19c — Python: `zipfile.ZipFile(io.BytesIO(raw))` reads an archive
+    // out of memory; no path is opened.
+    if (language === 'python' && filtered.some(sink => sink.type === 'path_traversal' && sink.method === 'ZipFile')) {
+      const inMemory = pythonMemoryFiles(ctx.code);
+      filtered = filtered.filter(sink => {
+        if (!inMemory || sink.type !== 'path_traversal' || sink.method !== 'ZipFile') return true;
+        const opened = calls.filter(c => c.location.line === sink.line && c.method_name === 'ZipFile');
+        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? ''));
       });
     }
 
