@@ -1,0 +1,217 @@
+/**
+ * cognium-dev#1856 — a JS/TS reject guard cleans only the value it tests and
+ * plain aliases of it. `if (!/^[a-z]+$/.test(n)) return …` above a sink that
+ * also reads an unchecked `m` must not hide the flow of `m`; the flow of `n`
+ * stays clean. Handlers that check every value they use stay clean.
+ */
+
+import { describe, it, beforeAll, expect } from 'vitest';
+import { analyze, initAnalyzer } from '../../src/index.js';
+import { jsCodeLines, jsGuardCoveredLines, jsReadsName } from '../../src/analysis/js-guard-lines.js';
+
+const HEAD = `const express = require('express');
+const db = require('./db');
+const { exec } = require('child_process');
+const validator = require('validator');
+const z = require('zod');
+const ALLOWED_TOOLS = new Set(['ls', 'pwd']);
+const ALLOWED_COMMANDS = ['ls', 'pwd'];
+const app = express();
+`;
+
+/** An express handler reading `n` and `m` from the query, with `body` below. */
+const handler = (body: string): string => `${HEAD}app.get('/x', (req, res) => {
+  const n = req.query.n;
+  const m = req.query.m;
+${body}
+});
+`;
+
+type Result = Awaited<ReturnType<typeof analyze>>;
+const flowsOf = (r: Result, type: string) => (r.taint.flows ?? []).filter(f => f.sink_type === type);
+const sourceVars = (r: Result, type: string) => flowsOf(r, type).map(f => f.path[0]?.variable);
+
+const SQL_GUARD = "  if (!/^[a-z]+$/.test(n)) return res.status(400).end();";
+
+describe('cognium-dev #1856 a guard on one value hides no other', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  describe('reported: an unchecked value beside the checked one', () => {
+    const cases: Array<[string, string, string]> = [
+      ['the issue: only m reaches the query', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE n = '" + m + "'");`],
+      ['n and m both reach the query', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE n = '" + n + "' AND m = '" + m + "'");`],
+      ['xss: n and m in one response', 'xss',
+        `${SQL_GUARD}\n  res.send('<p>' + n + m + '</p>');`],
+      ['command: regex guard, m beside n', 'command_injection',
+        `${SQL_GUARD}\n  exec('ls ' + n + ' ' + m);`],
+      ['command: Set allowlist, m beside n', 'command_injection',
+        "  if (!ALLOWED_TOOLS.has(n)) return res.status(400).end();\n  exec(n + ' ' + m);"],
+      ['command: array allowlist includes, m beside n', 'command_injection',
+        "  if (!ALLOWED_COMMANDS.includes(n)) return res.status(400).end();\n  exec(n + ' ' + m);"],
+      ['command: indexOf allowlist, m beside n', 'command_injection',
+        "  if (ALLOWED_COMMANDS.indexOf(n) < 0) return res.status(400).end();\n  exec(n + ' ' + m);"],
+      ['literal-array includes guard, m in the query', 'sql_injection',
+        "  if (!['a', 'b'].includes(n)) return res.status(400).end();\n  db.query(\"SELECT * FROM t WHERE n = '\" + m + \"'\");"],
+      ['throw instead of return', 'sql_injection',
+        "  if (!/^[a-z]+$/.test(n)) throw new Error('bad');\n  db.query(\"SELECT * FROM t WHERE n = '\" + m + \"'\");"],
+      ['block-form guard', 'sql_injection',
+        "  if (!/^[a-z]+$/.test(n)) {\n    res.status(400).end();\n    return;\n  }\n  db.query(\"SELECT * FROM t WHERE n = '\" + m + \"'\");"],
+      ['request read inline beside n', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE n = '" + n + "' AND m = '" + req.query.m + "'");`],
+      ['n reassigned from m after the guard', 'sql_injection',
+        `${SQL_GUARD}\n  let k = n;\n  k = m;\n  db.query("SELECT * FROM t WHERE n = '" + k + "'");`],
+      ['a value made of n and m', 'sql_injection',
+        `${SQL_GUARD}\n  const q = n + m;\n  db.query("SELECT * FROM t WHERE n = '" + q + "'");`],
+      ['m added to a guarded value', 'sql_injection',
+        `${SQL_GUARD}\n  let q = n;\n  q += m;\n  db.query("SELECT * FROM t WHERE n = '" + q + "'");`],
+      ['zod guard on n, m in the query', 'sql_injection',
+        "  const p = z.string().regex(/^[a-z]+$/).safeParse(n);\n  if (!p.success) return res.status(400).end();\n  db.query(\"SELECT * FROM t WHERE n = '\" + p.data + \"' AND m = '\" + m + \"'\");"],
+      ['guard on a property, sink on another property', 'sql_injection',
+        "  if (!/^[a-z]+$/.test(req.query.n)) return res.status(400).end();\n  db.query(\"SELECT * FROM t WHERE m = '\" + req.query.m + \"'\");"],
+    ];
+    for (const [name, type, body] of cases) {
+      it(name, async () => {
+        const r = await analyze(handler(body), 'h.js', 'javascript');
+        expect(flowsOf(r, type).length).toBeGreaterThan(0);
+        // The flow of the checked `n` alone stays clean; `q = n + m` carries both.
+        if (!body.includes('q = n + m')) expect(sourceVars(r, type)).not.toContain('n');
+      });
+    }
+
+    it('destructured n and m', async () => {
+      const code = `${HEAD}app.get('/x', (req, res) => {
+  const { n, m } = req.query;
+  if (!/^[a-z]+$/.test(n)) return res.status(400).end();
+  db.query("SELECT * FROM t WHERE n = '" + n + "' AND m = '" + m + "'");
+});
+`;
+      const r = await analyze(code, 'h.js', 'javascript');
+      // One source line defines both names; the flow stays whichever it lists.
+      expect(flowsOf(r, 'sql_injection').length).toBeGreaterThan(0);
+    });
+
+    it('a guard in one handler does not clean the same name in another', async () => {
+      const code = `${HEAD}app.get('/a', (req, res) => {
+  const n = req.query.n;
+  if (!/^[a-z]+$/.test(n)) return res.status(400).end();
+  db.query("SELECT * FROM t WHERE n = '" + n + "'");
+});
+app.get('/b', (req, res) => {
+  const n = req.query.n;
+  db.query("SELECT * FROM t WHERE n = '" + n + "'");
+});
+`;
+      const r = await analyze(code, 'h.js', 'javascript');
+      expect([...new Set(flowsOf(r, 'sql_injection').map(f => f.sink_line))]).toEqual([16]);
+    });
+  });
+
+  describe('clean: every value the sink reads is checked', () => {
+    const cases: Array<[string, string, string]> = [
+      ['regex guard, n in the query', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE n = '" + n + "'");`],
+      ['regex guard, n in the response', 'xss', `${SQL_GUARD}\n  res.send('<p>' + n + '</p>');`],
+      ['regex guard, n in the command', 'command_injection', `${SQL_GUARD}\n  exec('ls ' + n);`],
+      ['two regex guards, n and m in the query', 'sql_injection',
+        `${SQL_GUARD}\n  if (!/^[0-9]+$/.test(m)) return res.status(400).end();\n  db.query("SELECT * FROM t WHERE n = '" + n + "' AND m = " + m);`],
+      ['regex guard on n, literal includes on m', 'sql_injection',
+        `${SQL_GUARD}\n  if (!['asc', 'desc'].includes(m)) return res.status(400).end();\n  db.query("SELECT * FROM t WHERE n = '" + n + "' ORDER BY x " + m);`],
+      ['a plain alias of n', 'sql_injection',
+        `${SQL_GUARD}\n  const q = n;\n  db.query("SELECT * FROM t WHERE n = '" + q + "'");`],
+      ['a value made of n and literals', 'sql_injection',
+        `${SQL_GUARD}\n  const q = "'" + n + "'";\n  db.query('SELECT * FROM t WHERE n = ' + q);`],
+      ['n in a template', 'sql_injection',
+        `${SQL_GUARD}\n  db.query(\`SELECT * FROM t WHERE n = '\${n}'\`);`],
+      ['throw form', 'sql_injection',
+        "  if (!/^[a-z]+$/.test(n)) throw new Error('bad');\n  db.query(\"SELECT * FROM t WHERE n = '\" + n + \"'\");"],
+      ['block form', 'sql_injection',
+        "  if (!/^[a-z]+$/.test(n)) {\n    res.status(400).end();\n    return;\n  }\n  db.query(\"SELECT * FROM t WHERE n = '\" + n + \"'\");"],
+      ['zod safeParse, parsed data', 'sql_injection',
+        "  const p = z.string().regex(/^[a-z]+$/).safeParse(n);\n  if (!p.success) return res.status(400).end();\n  db.query(\"SELECT * FROM t WHERE n = '\" + p.data + \"'\");"],
+      ['literal includes, n in the response', 'xss',
+        "  if (!['a', 'b'].includes(n)) return res.status(400).end();\n  res.send('<p>' + n + '</p>');"],
+      ['command: Set allowlist', 'command_injection',
+        "  if (!ALLOWED_TOOLS.has(n)) return res.status(400).end();\n  exec(n);"],
+      ['command: array allowlist includes', 'command_injection',
+        "  if (!ALLOWED_COMMANDS.includes(n)) return res.status(400).end();\n  exec(n);"],
+      ['command: indexOf allowlist', 'command_injection',
+        "  if (ALLOWED_COMMANDS.indexOf(n) === -1) return res.status(400).end();\n  exec(n);"],
+      ['command: two Set allowlists', 'command_injection',
+        "  if (!ALLOWED_TOOLS.has(n)) return res.status(400).end();\n  if (!ALLOWED_TOOLS.has(m)) return res.status(400).end();\n  exec(n + ' ' + m);"],
+      ['the name m only inside a string', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE m = '" + n + "'");`],
+      ['the name m only in a comment', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE n = '" + n + "'"); // m is not used here`],
+      ['m only as a property name', 'sql_injection',
+        `${SQL_GUARD}\n  const cfg = { table: 't' };\n  db.query('SELECT * FROM ' + cfg.m + " WHERE n = '" + n + "'");`],
+      ['m converted with parseInt', 'sql_injection',
+        `${SQL_GUARD}\n  const id = parseInt(m, 10);\n  db.query("SELECT * FROM t WHERE n = '" + n + "' AND id = " + id);`],
+      ['m converted with Number', 'sql_injection',
+        `${SQL_GUARD}\n  const id = Number(m);\n  db.query("SELECT * FROM t WHERE n = '" + n + "' AND id = " + id);`],
+      ['m escaped for SQL', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE n = '" + n + "' AND m = " + db.escape(m));`],
+      ['m escaped for HTML', 'xss', `${SQL_GUARD}\n  res.send(n + validator.escape(m));`],
+      ['m converted to a number in a response', 'xss', `${SQL_GUARD}\n  res.send(n + Number(m));`],
+      ['m bound as a query parameter', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE n = '" + n + "' AND m = ?", [m]);`],
+      ['multi-line template with n only', 'sql_injection',
+        `${SQL_GUARD}\n  db.query(\`SELECT * FROM t\n    WHERE n = '\${n}'\`);`],
+      ['aliases of two checked values', 'sql_injection',
+        `${SQL_GUARD}\n  if (!/^[0-9]+$/.test(m)) return res.status(400).end();\n  const a = n;\n  const b = m;\n  db.query("SELECT * FROM t WHERE n = '" + a + "' AND m = " + b);`],
+      ['a guarded value grown with literals', 'sql_injection',
+        `${SQL_GUARD}\n  let q = "'" + n;\n  q += "'";\n  db.query('SELECT * FROM t WHERE n = ' + q);`],
+      ['guard and sink inside a nested block', 'sql_injection',
+        `  if (n) {\n    if (!/^[a-z]+$/.test(n)) return res.status(400).end();\n    db.query("SELECT * FROM t WHERE n = '" + n + "'");\n  }`],
+      ['command: Set allowlist on n, m converted with parseInt', 'command_injection',
+        "  if (!ALLOWED_TOOLS.has(n)) return res.status(400).end();\n  exec(n + ' -n ' + parseInt(m, 10));"],
+      ['m set to a constant after the guard', 'sql_injection',
+        `${SQL_GUARD}\n  let k = m;\n  k = 'fixed';\n  db.query("SELECT * FROM t WHERE n = '" + n + "' AND k = '" + k + "'");`],
+    ];
+    for (const [name, type, body] of cases) {
+      it(name, async () => {
+        const r = await analyze(handler(body), 'h.js', 'javascript');
+        expect(flowsOf(r, type)).toHaveLength(0);
+      });
+    }
+
+    it('destructured n and m, both checked', async () => {
+      const code = `${HEAD}app.get('/x', (req, res) => {
+  const { n, m } = req.query;
+  if (!/^[a-z]+$/.test(n)) return res.status(400).end();
+  if (!/^[0-9]+$/.test(m)) return res.status(400).end();
+  db.query("SELECT * FROM t WHERE n = '" + n + "' AND m = " + m);
+});
+`;
+      const r = await analyze(code, 'h.js', 'javascript');
+      expect(flowsOf(r, 'sql_injection')).toHaveLength(0);
+    });
+  });
+
+  describe('jsReadsName and jsGuardCoveredLines', () => {
+    it('a read is a whole name outside strings, property names and object keys', () => {
+      const [line] = jsCodeLines([`f("n = " + a.n + { n: 1 }.x) // n`]);
+      expect(jsReadsName(line!, 'n')).toBe(false);
+      expect(jsReadsName('f(a ? n : b)', 'n')).toBe(true);
+      expect(jsReadsName('f(...n)', 'n')).toBe(true);
+    });
+
+    it('covers a line that reads only guarded names, in the guard block', () => {
+      const lines = [
+        'function h(n, m) {',
+        '  if (!/^[a-z]+$/.test(n)) return;',
+        '  run(n);',
+        '  run(n, m);',
+        '}',
+        'run(n);',
+      ];
+      const taint = { tainted: new Set(['n', 'm']), readsSource: () => false };
+      const { covered, guarded } = jsGuardCoveredLines(lines, [{ startLine: 1, endLine: 1, names: ['n'] }], taint);
+      expect([...covered]).toEqual([3]);
+      expect(guarded.has(6)).toBe(false);
+    });
+  });
+});
