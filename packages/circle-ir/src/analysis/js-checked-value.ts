@@ -11,7 +11,7 @@
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { JsBindings, type JsBinding } from './js-bindings.js';
+import { calledName, callArguments, unwrapJs as unwrap, type JsBinding, type JsBindings } from './js-bindings.js';
 
 /** Hold what a client sent, whatever the file calls their owner. */
 const REQUEST_NAME_RE = /^(?:req|request|ctx|context|event|params|param|query|body|headers?|cookies?|searchParams|location|process|argv|axios|got)$/i;
@@ -92,42 +92,34 @@ interface Content {
   init: SyntaxNode | null;
 }
 
-function unwrap(node: SyntaxNode | null | undefined): SyntaxNode | null {
-  let at = node ?? null;
-  while (at && /^(?:parenthesized|non_null|as|satisfies|await)_expression$/.test(at.type)) at = at.namedChild(0);
-  return at;
-}
-
-const argumentsOf = (call: SyntaxNode): SyntaxNode[] =>
-  (call.childForFieldName('arguments')?.namedChildren ?? []).filter((a): a is SyntaxNode => !!a && a.type !== 'comment');
-
 const propertyOf = (member: SyntaxNode | null): string => (member?.type === 'member_expression' ? member.childForFieldName('property')?.text ?? '' : '');
 
 class CheckedValues {
-  private readonly names: JsBindings;
   private readonly kept = new Map<JsBinding, boolean>();
 
-  constructor(root: SyntaxNode) { this.names = new JsBindings(root); }
+  constructor(private readonly names: JsBindings) {}
 
   /** Is every argument of the call built from checked values and from what the program sets itself? */
   accepts(row: number, column: number | undefined, method: string, command: boolean): boolean {
-    const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && this.calledName(c) === method);
+    const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && calledName(c) === method);
     if (found.length !== 1) return false;
-    const args = argumentsOf(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
+    const args = callArguments(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
     const checked = this.checkedAt(found[0]);
     const used = new Set<JsBinding>();
     return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
-      && !(command && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args[0]));
+      && !(command && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args));
   }
 
   /**
    * A pattern lets the name of any program through, so `exec(name)`,
    * `exec("env " + name)` and `spawn("sh", ["-c", name])` leave the sender the
    * choice. Only one of the programs listed, started as a single command, does
-   * not run what it is given.
+   * not run what it is given; with `{ shell: true }` the list can hold a
+   * second command, so options have to be written out.
    */
-  private runsPlainProgram(command: SyntaxNode | null): boolean {
+  private runsPlainProgram([command, ...rest]: SyntaxNode[]): boolean {
     const text = this.fixedText(command);
+    if (!rest.every((a) => a.type === 'array' || (a.type === 'object' && a.namedChildren.every((p) => p?.type === 'pair' && !/shell|\[/.test(p.childForFieldName('key')?.text ?? ''))))) return false;
     const program = /^\s*(?:\/(?:usr\/)?(?:local\/)?bin\/)?([\w-]+)(?=\s|$)/.exec(text)?.[1] ?? '';
     return PLAIN_PROGRAMS.has(program) && !/[;&|`$()<>\n\r\\]/.test(text);
   }
@@ -156,11 +148,6 @@ class CheckedValues {
 
   private onlyByPattern(used: ReadonlySet<JsBinding>, checked: Checked): boolean {
     return [...used].some((name) => checked.get(name) !== 'list');
-  }
-
-  private calledName(call: SyntaxNode): string {
-    const callee = unwrap(call.childForFieldName(call.type === 'new_expression' ? 'constructor' : 'function'));
-    return callee?.type === 'member_expression' ? propertyOf(callee) : callee?.text ?? '';
   }
 
   /** The names that have passed a check wherever control reaches `node`. */
@@ -199,7 +186,7 @@ class CheckedValues {
     const callee = call.childForFieldName('function');
     const owner = unwrap(callee?.type === 'member_expression' ? callee.childForFieldName('object') : null);
     const method = propertyOf(callee);
-    const [argument, second] = argumentsOf(call);
+    const [argument, second] = callArguments(call);
     if (!owner || !argument || second) return; // `_.includes(name, ".pdf")` looks into the name
     let by: Check = 'list';
     let names: SyntaxNode[] = [];
@@ -277,10 +264,10 @@ class CheckedValues {
       }
       case 'new_expression': {
         const made = node.childForFieldName('constructor');
-        return !!made && COLLECTIONS.has(made.text) && !this.names.of(made) && all(argumentsOf(node));
+        return !!made && COLLECTIONS.has(made.text) && !this.names.of(made) && all(callArguments(node));
       }
       case 'call_expression':
-        return this.answerIsKnown(node, inside) && all(argumentsOf(node)) && this.keepsPlain(node, checked, depth);
+        return this.answerIsKnown(node, inside) && all(callArguments(node)) && this.keepsPlain(node, checked, depth);
       default:
         return false;
     }
@@ -310,7 +297,7 @@ class CheckedValues {
     const method = propertyOf(callee);
     if (callee?.type === 'member_expression' && !this.staysPlain(callee.childForFieldName('object'), method, checked, depth)) return false;
     if (/^(?:String|(?:path\.)?(?:join|resolve|basename|normalize))$/.test(callee?.text ?? '')) return true;
-    return argumentsOf(call).every((a) => this.staysPlain(a, '', checked, depth));
+    return callArguments(call).every((a) => this.staysPlain(a, '', checked, depth));
   }
 
   /** Is the text still plain after `method`, or not of a pattern-checked name at all? */
@@ -350,7 +337,7 @@ class CheckedValues {
 
   /** `export const seen = new Set()`: nothing is in it until another file puts it there. */
   private filledElsewhere(init: SyntaxNode): boolean {
-    const empty = init.type === 'new_expression' ? argumentsOf(init).length === 0 : /^(?:array|object)$/.test(init.type) && init.namedChildCount === 0;
+    const empty = init.type === 'new_expression' ? callArguments(init).length === 0 : /^(?:array|object)$/.test(init.type) && init.namedChildCount === 0;
     if (!empty) return false;
     const row = this.names.parent(init);
     return this.names.parent((row && this.names.parent(row)) ?? init)?.type === 'export_statement';
@@ -366,7 +353,7 @@ class CheckedValues {
 
   /** `["a", "b"]`, `new Set(["a"])`, `new Set()`: no lists or objects in it. */
   private isFlat(init: SyntaxNode | null): boolean {
-    if (init?.type === 'new_expression') return init.childForFieldName('constructor')?.text === 'Set' && argumentsOf(init).every((a) => this.isFlat(a));
+    if (init?.type === 'new_expression') return init.childForFieldName('constructor')?.text === 'Set' && callArguments(init).every((a) => this.isFlat(a));
     return init?.type === 'array' && init.namedChildren.every((e) => /^(?:string|number|template_string|comment)$/.test(e?.type ?? ''));
   }
 
@@ -421,7 +408,7 @@ class CheckedValues {
     if (/^(?:call|apply|bind)$/.test(method)) return false;
     const chained = this.names.parent(call)?.type !== 'expression_statement';
     if (!method || FILLS_RE.test(method)) { // `names["push"](x)`
-      return argumentsOf(call).every((a) => this.known(a, NONE, new Set())) && (!chained || this.useIsHarmless(call, content)); // `seen.add("a").add(x)`
+      return callArguments(call).every((a) => this.known(a, NONE, new Set())) && (!chained || this.useIsHarmless(call, content)); // `seen.add("a").add(x)`
     }
     if (!content.made || TELLS.has(method)) return true;
     if (method === 'sort' || method === 'reverse') return this.useIsHarmless(call, content);
@@ -455,9 +442,9 @@ class CheckedValues {
  * its name: are all its arguments built only from checked values and from
  * values the program sets itself, and does a `command` run no program that
  * only a pattern checked?
- * `root` is the file's JS/TS syntax tree.
+ * `names` gives the declarations of the file.
  */
-export function jsCheckedValues(root: SyntaxNode): (row: number, column: number | undefined, method: string, command: boolean) => boolean {
+export function jsCheckedValues(names: () => JsBindings): (row: number, column: number | undefined, method: string, command: boolean) => boolean {
   let values: CheckedValues | undefined;
-  return (row, column, method, command) => (values ??= new CheckedValues(root)).accepts(row, column, method, command);
+  return (row, column, method, command) => (values ??= new CheckedValues(names())).accepts(row, column, method, command);
 }
