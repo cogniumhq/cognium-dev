@@ -26,7 +26,7 @@ import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
 import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
-import { maskJsLiterals } from '../analysis/js-operand-text.js';
+import { jsCodeLines } from '../analysis/js-guard-lines.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
@@ -5364,46 +5364,116 @@ function literalOnlyAssignment(line: string, variable: string): boolean {
 
 /**
  * For a JS/TS loop written on one line: a chain into a local the body defines
- * on that line holds only when the chain's value is read inside that local's
- * own assignment (`const n = 'x' + v`), not elsewhere on the line (#1846).
- * Chains into the header's names, into other lines, and into defs whose
- * assignment cannot be read here are kept.
+ * on that line holds only when one statement of the body reads both that
+ * local and the chain's value (`const n = 'x' + v`, `o.q = v`,
+ * `Object.assign(o, { q: v })`), not when they only share the line (#1846).
+ * Chains into the header's names and into other lines are kept.
  */
 function jsOneLineChainFilter(ir: CircleIR, line: number, text: string): (chain: DFGChain) => boolean {
-  const masked = maskJsLiterals(text);
   const byId = new Map<number, DFGDef>();
-  for (const d of ir.dfg.defs) if (d.line === line) byId.set(d.id, d);
-  const spans = new Map<number, [number, number] | undefined>();
+  for (const d of ir.dfg.defs) byId.set(d.id, d);
+  let headerEnd: number | undefined;
+  for (const d of ir.dfg.defs) {
+    if (d.line !== line) continue;
+    const binding = jsLoopBindingAt(text, d.column);
+    if (binding?.headerEnd !== undefined) { headerEnd = binding.headerEnd; break; }
+  }
+  // The names each statement of the body reads, worked out once for the line.
+  const statements = headerEnd === undefined ? undefined
+    : jsBodyStatements(withoutJsComments(jsCodeLines([text.slice(headerEnd + 1)])[0] ?? '')).map(jsNamesIn);
   return (chain) => {
     const to = byId.get(chain.to_def);
-    if (!to || masked === undefined || !to.variable || jsLoopBindingAt(text, to.column)) return true;
-    if (!spans.has(to.id)) spans.set(to.id, jsAssignedValueSpan(masked, to.column, to.variable));
-    const span = spans.get(to.id);
-    if (!span) return true;
-    return ir.dfg.uses.some(u => u.line === line && u.def_id === chain.from_def &&
-      u.column !== undefined && u.column >= span[0] && u.column < span[1]);
+    if (!to || to.line !== line || !to.variable || jsLoopBindingAt(text, to.column)) return true;
+    const from = byId.get(chain.from_def)?.variable;
+    if (!statements || !from) return true;
+    return statements.some(names => names.has(to.variable!) && names.has(from));
   };
 }
 
 /**
- * The columns of `name = value` when `name` at `column` of the masked line is
- * assigned with a plain `=`: from the name to the `;` or `,` that ends the
- * value, or to the bracket that closes around it. Undefined otherwise.
+ * The statements of masked code: split at a `;`, at the braces of a block and
+ * between the declarators of `const` / `let` / `var`, not inside brackets, an
+ * object literal or the body of a function written in a statement.
  */
-function jsAssignedValueSpan(masked: string, column: number | undefined, name: string): [number, number] | undefined {
-  if (column === undefined || masked.slice(column, column + name.length) !== name) return undefined;
-  let i = column + name.length;
-  while (masked[i] === ' ' || masked[i] === '\t') i++;
-  if (masked[i] === ':') {
-    while (i < masked.length && masked[i] !== '=' && masked[i] !== ';') i++;
+function jsBodyStatements(code: string): string[] {
+  const out: string[] = [];
+  const stack: Array<'paren' | 'object' | 'block'> = [];
+  const parenWords: string[] = [];
+  let closedAfter = '';
+  let current = '';
+  let last = '';
+  const flush = (): void => { if (current.trim() !== '') out.push(...jsDeclarators(current)); current = ''; };
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    const top = stack[stack.length - 1];
+    if (c === '(' || c === '[') {
+      stack.push('paren');
+      parenWords.push(lastWordOf(current));
+      current += c;
+    } else if (c === ')' || c === ']') {
+      if (top === 'paren') { stack.pop(); closedAfter = parenWords.pop() ?? ''; }
+      current += c;
+    } else if (c === '{') {
+      // A block: after `;`, `{`, `}`, at the start, after `else` / `do` / `try` /
+      // `finally`, or after the condition of `if`, `for`, `while`, `switch`,
+      // `catch`. Braces after `=>` or a function's parameters are its body.
+      const block = top !== 'paren' && top !== 'object' && (last === '' || /[;{}]/.test(last)
+        || (last === ')' && /^(?:if|for|while|switch|catch|with)$/.test(closedAfter))
+        || /\b(?:else|do|try|finally)\s*$/.test(current));
+      if (block) { stack.push('block'); flush(); } else { stack.push('object'); current += c; }
+    } else if (c === '}') {
+      if (stack.pop() === 'block') flush(); else current += c;
+    } else if (c === ';' && top !== 'paren' && top !== 'object') flush();
+    else current += c;
+    if (!/\s/.test(c)) last = c;
   }
-  if (masked[i] !== '=' || masked[i + 1] === '=' || masked[i + 1] === '>') return undefined;
+  flush();
+  return out;
+}
+
+/** The word that `text` ends with, before any blanks (`if ` → `if`). */
+function lastWordOf(text: string): string {
+  let end = text.length;
+  while (end > 0 && /\s/.test(text[end - 1]!)) end--;
+  let start = end;
+  while (start > 0 && /[\w$]/.test(text[start - 1]!)) start--;
+  return text.slice(start, end);
+}
+
+/** Masked code (strings blanked) without its `/* … *\/` and `//` comments, so a `;` in one ends nothing. */
+function withoutJsComments(code: string): string {
+  let out = '';
+  for (let i = 0; i < code.length;) {
+    if (code.startsWith('/*', i)) {
+      const end = code.indexOf('*/', i + 2);
+      out += ' ';
+      i = end < 0 ? code.length : end + 2;
+    } else if (code.startsWith('//', i)) break;
+    else out += code[i++];
+  }
+  return out;
+}
+
+/** `const a = 1, n = 2` as one piece per declarator; any other statement whole. */
+function jsDeclarators(statement: string): string[] {
+  if (!/^\s*(?:const|let|var)\s/.test(statement)) return [statement];
+  const parts: string[] = [];
   let depth = 0;
-  for (i++; i < masked.length; i++) {
-    const c = masked[i];
+  let start = 0;
+  for (let i = 0; i < statement.length; i++) {
+    const c = statement[i];
     if (c === '(' || c === '[' || c === '{') depth++;
-    else if (c === ')' || c === ']' || c === '}') { if (depth === 0) break; depth--; }
-    else if ((c === ';' || c === ',') && depth === 0) break;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ',' && depth === 0) { parts.push(statement.slice(start, i)); start = i + 1; }
   }
-  return [column, i];
+  parts.push(statement.slice(start));
+  return parts;
+}
+
+/** The names a piece of masked code reads, not counting properties after a `.`. */
+function jsNamesIn(code: string): Set<string> {
+  const names = new Set<string>();
+  // `...v` reads `v`; `o.v` does not.
+  for (const m of code.replace(/\.\.\./g, '   ').matchAll(/(?<![\w$.])[A-Za-z_$][\w$]*/g)) names.add(m[0]);
+  return names;
 }
