@@ -3615,7 +3615,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
     // Stage 4 — sanitized sinks. A sanitizer on one operand does not drop
     // the sink while another source operand is still raw (#641).
-    filtered = filterSanitizedSinks(filtered, sanitizers, calls, sources);
+    filtered = filterSanitizedSinks(filtered, sanitizers, calls, sources, language);
 
     // Stage 5 — Python XPath FP reduction
     if (language === 'python') {
@@ -5930,12 +5930,28 @@ export function filterSanitizedSinks(
   sanitizers: CircleIR['taint']['sanitizers'],
   calls: CircleIR['calls'],
   sources?: CircleIR['taint']['sources'],
+  language?: string,
 ): CircleIR['taint']['sinks'] {
   if (!sanitizers || sanitizers.length === 0) return sinks;
 
   const sourceVars: string[] = [];
   for (const source of sources ?? []) {
     if (source.variable && /^[A-Za-z_$][\w$]*$/.test(source.variable)) sourceVars.push(source.variable);
+  }
+  // #1818: a JS/TS request read written in the sink call itself has no
+  // variable; its object (`req` of `req.query.b`) is the operand to check, so
+  // `'<p>' + Number(req.query.n) + req.query.b` keeps the sink.
+  const jsLike = language === 'javascript' || language === 'typescript' || language === 'tsx';
+  const inlineRoots = new Map<number, Set<string>>();
+  if (jsLike) {
+    for (const source of sources ?? []) {
+      if (source.variable) continue;
+      const root = /^([A-Za-z_$][\w$]*)\s*[.[]/.exec(source.location ?? '')?.[1];
+      if (!root) continue;
+      const at = inlineRoots.get(source.line) ?? new Set<string>();
+      at.add(root);
+      inlineRoots.set(source.line, at);
+    }
   }
 
   const sanitizersByLine = new Map<number, typeof sanitizers>();
@@ -5964,6 +5980,9 @@ export function filterSanitizedSinks(
     // and a sanitizer call with no known source operand, still drops it.
     for (const variable of sourceVars) {
       if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type)) return true;
+    }
+    for (const root of inlineRoots.get(sink.line) ?? []) {
+      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type)) return true;
     }
 
     for (const san of covering) {
