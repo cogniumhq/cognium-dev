@@ -4,7 +4,9 @@
  * answer as a pattern with a name (`const re = …; if (!re.test(name))`, #1843 /
  * #1849): a pattern lets the name of any program through, so a shell that runs
  * it, or a list that a shell joins after `;` or `|`, keeps `command_injection`.
- * Starting a plain program as a single command stays quiet.
+ * A value of safe characters is dangerous only where it is the program: the
+ * first word, after `sh -c` or `env`, or after a separator under a shell. As
+ * an argument it stays quiet, whatever the program (#1894 review).
  */
 
 import { describe, it, beforeAll, expect } from 'vitest';
@@ -100,6 +102,60 @@ describe('cognium-dev #1848 an inline pattern check and a named one agree on com
   it('a literal list check: the value may be the program', async () => {
     const r = await analyze(handler("  if (!['ls', 'pwd'].includes(name)) return;", 'spawn(name, [], { shell: true });'), 'h.js', 'javascript');
     expect(commandFlows(r)).toHaveLength(0);
+  });
+
+  // #1894 review: a value limited to letters and digits is an argument here,
+  // whatever program runs it; main is quiet on all of these.
+  const SAFE_INLINE = '  if (!/^[a-z0-9]+$/.test(name)) return res.status(400).end();';
+  const SAFE_NAMED = '  const re = /^[a-z0-9]+$/; if (!re.test(name)) return res.status(400).end();';
+  const argumentOnly: Array<[string, string]> = [
+    ['exec("git log " + name)', "exec('git log ' + name, () => {});"],
+    ['exec("sort -k " + name + " data.txt")', "exec('sort -k ' + name + ' data.txt', () => {});"],
+    ['execSync("npm view " + name)', "require('child_process').execSync('npm view ' + name + ' version');"],
+    ['exec("systemctl status " + name)', "exec('systemctl status ' + name);"],
+    ['execFile("docker", ["logs", name])', "execFile('docker', ['logs', name], () => {});"],
+    ['spawn("ls", [name], { shell: true })', "spawn('ls', [name], { shell: true });"],
+    ['spawn with { shell: SH } and SH false', "const SH = false; spawn('git', ['log', name], { shell: SH });"],
+    ['spawn with options in a local', "const opts = { cwd: '/tmp' }; spawn('git', ['log', name], opts);"],
+    ['exec("tar ... /tmp/" + name + ".tgz")', 'exec(`tar -czf /tmp/${name}.tgz /data/${name}`, () => {});'],
+    ['spawn("sh", ["-c", "git log " + name])', "spawn('sh', ['-c', 'git log ' + name]);"],
+  ];
+  for (const [label, sink] of argumentOnly) {
+    it(`quiet, inline and named, a value of letters and digits as an argument: ${label}`, async () => {
+      const inline = await analyze(handler(SAFE_INLINE, sink), 'h.js', 'javascript');
+      const named = await analyze(handler(SAFE_NAMED, sink), 'h.js', 'javascript');
+      expect(commandFlows(inline)).toHaveLength(0);
+      expect(commandFlows(named)).toHaveLength(0);
+    });
+  }
+
+  const asProgram: Array<[string, string]> = [
+    ['spawn("sh", ["-c", name])', "spawn('sh', ['-c', name]);"],
+    ['spawn(name, [], { shell: true })', 'spawn(name, [], { shell: true });'],
+    ['spawn("ls", [";", name], { shell: true })', "spawn('ls', [';', name], { shell: true });"],
+    ['a second command after ";" in exec', "exec('git log; ' + name);"],
+    ['a command in $( ) in exec', "exec('echo $(' + name + ')');"],
+    ['after env and a variable', "exec('env A=1 ' + name);"],
+    ['the program of execFile', 'execFile(name, []);'],
+  ];
+  for (const [label, sink] of asProgram) {
+    it(`reported, inline and named, a value of letters and digits as the program: ${label}`, async () => {
+      const inline = await analyze(handler(SAFE_INLINE, sink), 'h.js', 'javascript');
+      const named = await analyze(handler(SAFE_NAMED, sink), 'h.js', 'javascript');
+      expect(commandFlows(inline).length).toBeGreaterThan(0);
+      expect(commandFlows(named).length).toBeGreaterThan(0);
+    });
+  }
+
+  it('a pattern that lets a leading "-" through: inline as an argument stays quiet, as on main', async () => {
+    const r = await analyze(handler(INLINE, "exec('git log ' + name, () => {});"), 'h.js', 'javascript');
+    expect(commandFlows(r)).toHaveLength(0);
+  });
+
+  it('a pattern that lets a leading "-" through: the named form keeps its answer from main', async () => {
+    // `--output=…` is no word of `[\w-]`, but `-` can still start an option, and main reports this.
+    const r = await analyze(handler(NAMED, "exec('git log ' + name, () => {});"), 'h.js', 'javascript');
+    expect(commandFlows(r).length).toBeGreaterThan(0);
   });
 
   it('a pattern with a space before a plain program stays quiet (#1332)', async () => {

@@ -40,6 +40,12 @@ const PLAIN_PROGRAMS = new Set([
   'ls', 'cat', 'head', 'tail', 'stat', 'file', 'du', 'df', 'wc', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'touch', 'echo', 'printf', 'grep',
   'ping', 'dig', 'host', 'nslookup', 'whois', 'convert', 'identify', 'ffmpeg', 'ffprobe', 'pdftotext', 'zip', 'unzip', 'gzip', 'gunzip',
 ]);
+/** Shells: `-c` runs the next word as a script, and a first plain word is a script file to run. */
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'csh', 'tcsh', 'cmd', 'cmd.exe', 'powershell', 'pwsh']);
+/** Programs that run the program named after their own options. */
+const WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'nice', 'ionice', 'timeout', 'time', 'xargs', 'exec', 'command', 'stdbuf', 'setsid', 'chroot', 'npx', 'eval', 'source', '.']);
+/** Stands for a held value in the text of a command (`programTakesHeld`). */
+const HELD = '\u0000';
 const LEAVES = new Set(['return_statement', 'throw_statement', 'continue_statement', 'break_statement']);
 const BLOCKS = new Set(['program', 'statement_block', 'switch_case', 'switch_default']);
 
@@ -96,6 +102,8 @@ const propertyOf = (member: SyntaxNode | null): string => (member?.type === 'mem
 
 class CheckedValues {
   private readonly kept = new Map<JsBinding, boolean>();
+  /** Names a pattern that lets a leading `-` through checked somewhere: they can be an option. */
+  private readonly dashed = new Set<JsBinding>();
 
   constructor(private readonly names: JsBindings) {}
 
@@ -107,18 +115,136 @@ class CheckedValues {
     const checked = this.checkedAt(found[0]);
     const used = new Set<JsBinding>();
     return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
-      && !(command && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args, method));
+      && !(command && this.onlyByPattern(used, checked) && this.patternValueMayRun(args, method, used, checked));
   }
 
   /**
-   * Does the one call of `method` at this row and column start one of the
-   * plain programs as a single command (`runsPlainProgram`)? False when the
-   * call is not found.
+   * A value only a pattern checked is a word of safe characters: it is
+   * dangerous only where it is the program (`programTakesHeld`). A pattern
+   * that lets a leading `-` through can also be an option, so there only one
+   * of the plain programs started as a single command is safe, as before.
    */
-  runsPlain(row: number, column: number | undefined, method: string): boolean {
+  private patternValueMayRun(args: SyntaxNode[], method: string, used: ReadonlySet<JsBinding>, checked: Checked): boolean {
+    const byPattern = [...used].filter((name) => checked.get(name) !== 'list');
+    if (byPattern.some((name) => this.dashed.has(name))) return !this.runsPlainProgram(args, method);
+    const held = new Set(byPattern);
+    return this.programTakesHeld(args, method, (node) => {
+      const binding = node.type === 'identifier' ? this.names.of(node) : undefined;
+      return !!binding && held.has(binding);
+    });
+  }
+
+  /**
+   * Can the one call of `method` at this row and column run one of the `held`
+   * names, or a member of one, as a program (`programTakesHeld`)? True when
+   * the call is not found, so the caller keeps the sink.
+   */
+  takesAsProgram(row: number, column: number | undefined, method: string, held: ReadonlySet<string>): boolean {
     const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && calledName(c) === method);
-    if (found.length !== 1) return false;
-    return this.runsPlainProgram(callArguments(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type)), method);
+    if (found.length !== 1) return true;
+    const args = callArguments(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
+    return this.programTakesHeld(args, method, (node) => {
+      let root: SyntaxNode | null = node;
+      while (root?.type === 'member_expression') root = unwrap(root.childForFieldName('object'));
+      // A local the guard rules count as clean because it holds a literal (`const SH = false`) is no held value.
+      return root?.type === 'identifier' && held.has(root.text)
+        && !/^(?:string|number|true|false|null|undefined)$/.test(this.constantValue(root)?.type ?? '');
+    });
+  }
+
+  /**
+   * cognium-dev#1848: can the command call run a held value (`isHeld`) as a
+   * program? A held value is a word of safe characters; it is the program when
+   * it is the first word, the program after `env`, `sudo` and the like, the
+   * script or script file of a shell, or the first word after `;`, `|`, `&`,
+   * `$(` or a backtick where a shell reads the command. `exec` always uses a
+   * shell; `spawn` and `execFile` use one when `shell` is set, and when the
+   * options cannot be read both readings are tried.
+   */
+  private programTakesHeld([command, ...rest]: SyntaxNode[], method: string, isHeld: (node: SyntaxNode) => boolean): boolean {
+    if (!command) return true;
+    const program = this.heldText(command, isHeld);
+    if (/^exec(?:Sync)?$/.test(method)) {
+      const options = rest.find((a) => a.type !== 'array');
+      return shellTakesHeld(program) || (!!options && this.shellOption(options, isHeld) === 'held');
+    }
+    let list: SyntaxNode | undefined;
+    let options: SyntaxNode | undefined;
+    for (const argument of rest) {
+      const value = this.constantValue(argument);
+      if (value?.type === 'array' && !list && !options) list = value;
+      else if (!options) options = argument;
+    }
+    if (rest.length > 0 && !list && !options) return true;
+    const words = list ? list.namedChildren.filter((c) => !!c && c.type !== 'comment').map((c) => c!.type === 'spread_element' ? '?' : this.heldText(c, isHeld)) : [];
+    if (list?.namedChildren.some((c) => c?.type === 'spread_element' && this.heldText(c.namedChild(0), isHeld).includes(HELD))) return true;
+    const shell = options ? this.shellOption(options, isHeld) : 'no';
+    if (shell === 'held') return true;
+    const plain = wordsTakeHeld([program, ...words], false);
+    if (shell === 'no') return plain;
+    const viaShell = shellTakesHeld([program, ...words].join(' '));
+    return shell === 'yes' ? viaShell : plain || viaShell;
+  }
+
+  /** Does `{ shell: … }` start a shell: no, yes, unknown, or with a held value as the shell? */
+  private shellOption(options: SyntaxNode, isHeld: (node: SyntaxNode) => boolean): 'no' | 'yes' | 'unknown' | 'held' {
+    const object = this.constantValue(options);
+    if (object?.type !== 'object') return 'unknown';
+    let found: 'no' | 'yes' | 'unknown' | 'held' = 'no';
+    for (const part of object.namedChildren) {
+      if (!part || part.type === 'comment') continue;
+      if (part.type === 'spread_element') { if (found === 'no') found = 'unknown'; continue; }
+      if (part.type !== 'pair') continue;
+      const key = part.childForFieldName('key');
+      if (key?.type === 'computed_property_name') { if (found === 'no') found = 'unknown'; continue; }
+      if (key?.text.replace(/["']/g, '') !== 'shell') continue;
+      const value = part.childForFieldName('value');
+      const text = value ? this.heldText(value, isHeld) : '?';
+      if (text.includes(HELD)) return 'held';
+      const fixed = this.constantValue(value);
+      if (fixed?.type === 'false' || (fixed?.type === 'string' && fixed.text.length === 2) || fixed?.type === 'undefined') found = 'no';
+      else if (fixed?.type === 'true' || fixed?.type === 'string' || fixed?.type === 'template_string') found = 'yes';
+      else found = 'unknown';
+    }
+    return found;
+  }
+
+  /** The expression, or what a name declared once from it holds. */
+  private constantValue(expression: SyntaxNode | null | undefined, depth = 0): SyntaxNode | null {
+    const node = unwrap(expression ?? null);
+    if (!node || depth > 8 || node.type !== 'identifier') return node;
+    const binding = this.names.of(node);
+    return binding?.kind === 'value' && !binding.part && !binding.changes && binding.init ? this.constantValue(binding.init, depth + 1) : node;
+  }
+
+  /** The literal text of an expression, with `HELD` for a held value and `?` for anything else that is not literal. */
+  private heldText(expression: SyntaxNode | null, isHeld: (node: SyntaxNode) => boolean, depth = 0): string {
+    const node = unwrap(expression);
+    if (!node || depth > 12) return '?';
+    if ((node.type === 'identifier' || node.type === 'member_expression') && isHeld(node)) return HELD;
+    if (node.type === 'string') return node.text.slice(1, -1);
+    if (node.type === 'template_string') {
+      let text = '';
+      let from = node.startIndex + 1;
+      for (const part of node.namedChildren) {
+        if (part?.type !== 'template_substitution') continue;
+        text += node.text.slice(from - node.startIndex, part.startIndex - node.startIndex) + this.heldText(part.namedChild(0), isHeld, depth + 1);
+        from = part.endIndex;
+      }
+      return text + node.text.slice(from - node.startIndex, -1);
+    }
+    if (node.type === 'binary_expression' && node.childForFieldName('operator')?.text === '+') {
+      return this.heldText(node.childForFieldName('left'), isHeld, depth + 1) + this.heldText(node.childForFieldName('right'), isHeld, depth + 1);
+    }
+    if (node.type === 'call_expression') {
+      // `String(n)`, `n.trim()`, `n.toLowerCase()`: still the held value.
+      const callee = unwrap(node.childForFieldName('function'));
+      const inner = callee?.text === 'String' ? callArguments(node)[0]
+        : /^(?:trim|toLowerCase|toUpperCase|toString)$/.test(propertyOf(callee)) ? callee?.childForFieldName('object') ?? null : null;
+      return inner ? this.heldText(inner, isHeld, depth + 1) : '?';
+    }
+    const binding = node.type === 'identifier' ? this.names.of(node) : undefined;
+    return binding?.kind === 'value' && !binding.part && !binding.changes && binding.init ? this.heldText(binding.init, isHeld, depth + 1) : '?';
   }
 
   /**
@@ -203,6 +329,7 @@ class CheckedValues {
     const [argument, second] = callArguments(call);
     if (!owner || !argument || second) return; // `_.includes(name, ".pdf")` looks into the name
     let by: Check = 'list';
+    let dashed = false;
     let names: SyntaxNode[] = [];
     if (argument.type === 'identifier') names = [argument];
     else if (method !== 'test' && argument.type === 'template_string') {
@@ -215,12 +342,14 @@ class CheckedValues {
       const pattern = binding ? (binding.kind === 'value' && !binding.part && !binding.changes ? unwrap(binding.init) : null) : owner;
       if (pattern?.type !== 'regex' || !matchesPlainWordsOnly(pattern.text) || (binding && !this.keepsItsContent(binding))) return;
       by = pattern.text.includes('.') ? 'dotted' : 'pattern';
+      if (admitsLeadingDash(pattern.text)) dashed = true;
     } else if (method === 'includes' ? this.isText(owner) || !this.known(owner, NONE, new Set()) : method !== 'has' || !this.known(owner, NONE, new Set())) return;
     for (const name of names) {
       const binding = this.names.of(name);
       if (!binding || binding.changes || (binding.kind !== 'value' && binding.kind !== 'param')) continue;
       const before = checked.get(binding);
       if (before !== 'list' && (by !== 'dotted' || !before)) checked.set(binding, by);
+      if (dashed) this.dashed.add(binding);
     }
   }
 
@@ -465,11 +594,68 @@ export function jsCheckedValues(names: () => JsBindings): (row: number, column: 
 
 /**
  * Returns a test for a command call, by the row and column it starts at (from
- * 0) and its name: does it start one of the programs that run nothing they are
- * given, as a single command? A value only a pattern checked is safe there and
- * nowhere else in a command (cognium-dev#1848).
+ * 0) and its name: can it run one of the given names, which only a pattern
+ * checked, as a program? A word of safe characters is harmless as an argument
+ * and dangerous only there (cognium-dev#1848).
  */
-export function jsRunsPlainProgram(names: () => JsBindings): (row: number, column: number | undefined, method: string) => boolean {
+export function jsCommandTakesAsProgram(names: () => JsBindings): (row: number, column: number | undefined, method: string, held: ReadonlySet<string>) => boolean {
   let values: CheckedValues | undefined;
-  return (row, column, method) => (values ??= new CheckedValues(names())).runsPlain(row, column, method);
+  return (row, column, method, held) => (values ??= new CheckedValues(names())).takesAsProgram(row, column, method, held);
+}
+
+/** Does the anchored pattern match some text that starts with `-`? */
+function admitsLeadingDash(literal: string): boolean {
+  const m = /^\/(.*)\/([a-z]*)$/.exec(literal.trim());
+  if (!m) return true;
+  try {
+    const re = new RegExp(m[1], m[2].replace(/[gy]/g, ''));
+    return ['-a', '-1', '-_', '--a', '-x1', '-ab'].some((t) => re.test(t));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Does a shell reading `text` take a held value (`HELD`) as a program? Each
+ * command starts at the beginning, or after `;`, `&`, `|`, a newline, `$(`,
+ * `(` or a backtick.
+ */
+function shellTakesHeld(text: string, depth = 0): boolean {
+  if (!text.includes(HELD)) return false;
+  if (depth > 4) return true;
+  return text.split(/\$\(|[;&|\n\r`()]/).some((command) => wordsTakeHeld(command.trim().split(/\s+/).filter(Boolean), true, depth));
+}
+
+/** The words of one command, program first: is a held value the program, after any `env`, `sudo` and the like, or the script of a shell? */
+function wordsTakeHeld(words: string[], underShell: boolean, depth = 0): boolean {
+  let i = 0;
+  if (underShell) while (i < words.length && /^\w+=/.test(words[i]!)) { if (words[i]!.includes(HELD)) return true; i++; }
+  while (i < words.length) {
+    const word = words[i]!;
+    if (word.includes(HELD)) return true;
+    const name = word.replace(/["']/g, '').replace(/^.*[\\/]/, '').toLowerCase();
+    if (SHELLS.has(name)) {
+      // `-c`, `-lc`, `-ec`, or `/c` for cmd.
+      const runsScript = (w: string): boolean => /^\/c$/i.test(w) || (/^-[a-z]+$/i.test(w) && /c/i.test(w));
+      const flag = words.findIndex((w, j) => j > i && runsScript(w.replace(/["']/g, '')));
+      if (flag >= 0) {
+        const script = words.slice(flag + 1).join(' ').trim().replace(/^(["'])(.*)\1$/s, '$2');
+        return shellTakesHeld(script, depth + 1);
+      }
+      // `bash script.sh n`: the first word that is no option is the script file.
+      i++;
+      while (i < words.length && words[i]!.startsWith('-')) { if (words[i]!.includes(HELD)) return true; i++; }
+      continue;
+    }
+    if (WRAPPERS.has(name)) {
+      i++;
+      while (i < words.length && (/^-/.test(words[i]!) || /^\w+=/.test(words[i]!) || /^\d+(?:\.\d+)?[smhd]?$/.test(words[i]!))) {
+        if (words[i]!.includes(HELD)) return true;
+        i++;
+      }
+      continue;
+    }
+    return false;
+  }
+  return false;
 }
