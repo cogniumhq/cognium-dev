@@ -141,6 +141,7 @@ import { projectExpressHandlers } from './analysis/js-express-handlers.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
 // Pass classes
+import { jsSanitizerWrappers } from './analysis/js-sanitizer-wrapper.js';
 import { TaintMatcherPass } from './analysis/passes/taint-matcher-pass.js';
 import { ConstantPropagationPass } from './analysis/passes/constant-propagation-pass.js';
 import { LanguageSourcesPass } from './analysis/passes/language-sources-pass.js';
@@ -1651,7 +1652,8 @@ async function analyzeFile(
   const pipeline = new AnalysisPipeline();
 
   // Core taint analysis passes (always enabled)
-  pipeline.add(new TaintMatcherPass());
+  const jsNames = language === 'javascript' || language === 'typescript' ? lazyJsBindings(tree.rootNode) : undefined;
+  pipeline.add(new TaintMatcherPass(jsNames && jsSanitizerWrappers(tree.rootNode, jsNames)));
   pipeline.add(new ConstantPropagationPass(tree));
   pipeline.add(new LanguageSourcesPass(storedContent));
   // cognium-dev #138: tags sources with constant/spi/demoPath booleans;
@@ -1672,7 +1674,6 @@ async function analyzeFile(
   // filter sees the added sinks. Java-only; no-op on other languages.
   if (!disabledPasses.has('mybatis-annotation-sql-sink'))
     pipeline.add(new MyBatisAnnotationSqlSinkPass());
-  const jsNames = language === 'javascript' || language === 'typescript' ? lazyJsBindings(tree.rootNode) : undefined;
   pipeline.add(new SinkFilterPass(
     options.javaOpensResponseStream === true,
     jsNames && jsResponseDataSinkLines(tree.rootNode, code),
@@ -2483,7 +2484,8 @@ export async function analyzeForAPI(
   // #1728: no C taint rules exist yet; unscoped patterns would match C calls by bare name.
   const taint: Taint = language === 'c'
     ? { sources: [], sinks: [], sanitizers: [] }
-    : analyzeTaint(calls, types, config, undefined, language, code);
+    : analyzeTaint(calls, types, config, undefined, language, code, undefined,
+      language === 'javascript' || language === 'typescript' ? jsSanitizerWrappers(tree.rootNode, lazyJsBindings(tree.rootNode)) : undefined);
 
   // Filter sinks in dead code
   let filteredSinks = taint.sinks.filter(sink => !constPropResult.unreachableLines.has(sink.line));
