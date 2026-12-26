@@ -11,6 +11,7 @@ import type {
   CircleIR,
   TaintSource,
   TaintSink,
+  DFGChain,
   DFGDef,
   DFGUse,
   TypeInfo,
@@ -25,6 +26,7 @@ import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
 import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
+import { maskJsLiterals } from '../analysis/js-operand-text.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
@@ -4438,14 +4440,21 @@ export class CrossFileResolver {
     sourceVar: string,
     filePath: string,
   ): { names: Set<string>; defIds: Set<number> } {
-    const reachable = this.collectTaintReachable(ir, sourceVar, source.line, filePath);
-    if (source.variable || (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript')) return reachable;
+    if (source.variable || (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript')) {
+      return this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+    }
     const text = this.sourceLines?.get(filePath)?.[source.line - 1] ?? '';
-    if (!/^\s*for\s*(?:await\s*)?\(/.test(text)) return reachable;
+    if (!/^\s*for\s*(?:await\s*)?\(/.test(text)) return this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+    // The chains of one line link every use on it to every def on it, so in a
+    // one-line body `const a = v.length; const n = ledger.next()` ties `n` to
+    // `v`. A local the body defines is reached only through a use inside its
+    // own statement (#1846).
+    const admit = jsOneLineChainFilter(ir, source.line, text);
+    const reachable = this.computeTaintReachable(ir, sourceVar, source.line, filePath, admit);
     for (const d of ir.dfg.defs) {
       if (d.line !== source.line || d.kind !== 'local' || !d.variable || d.variable === sourceVar) continue;
       if (!jsLoopBindingAt(text, d.column)) continue;
-      const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
+      const more = this.computeTaintReachable(ir, d.variable, source.line, filePath, admit);
       for (const n of more.names) reachable.names.add(n);
       for (const id of more.defIds) reachable.defIds.add(id);
     }
@@ -4460,10 +4469,10 @@ export class CrossFileResolver {
       grew = false;
       for (const d of bodyDefs) {
         if (reachable.defIds.has(d.id)) continue;
-        if (!chains.some(ch => ch.to_def === d.id && reachable.defIds.has(ch.from_def))) continue;
+        if (!chains.some(ch => ch.to_def === d.id && reachable.defIds.has(ch.from_def) && admit(ch))) continue;
         reachable.defIds.add(d.id);
         reachable.names.add(d.variable);
-        const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
+        const more = this.computeTaintReachable(ir, d.variable, source.line, filePath, admit);
         for (const n of more.names) reachable.names.add(n);
         for (const id of more.defIds) reachable.defIds.add(id);
         grew = true;
@@ -4565,6 +4574,7 @@ export class CrossFileResolver {
     sourceVar: string,
     sourceLine: number,
     filePath: string,
+    admit?: (chain: DFGChain) => boolean,
   ): { names: Set<string>; defIds: Set<number> } {
     // Seed with the source's OWN def — line-anchored so a later same-named
     // redefinition is not treated as the source (cognium-dev #266). Prefer
@@ -4580,7 +4590,7 @@ export class CrossFileResolver {
       if (named.length > 0) seedDefs = [named[0]];
     }
 
-    const defIds = this.forwardReachableDefs(ir, seedDefs.map(d => d.id), filePath);
+    const defIds = this.forwardReachableDefs(ir, seedDefs.map(d => d.id), filePath, admit);
     const names = new Set<string>([sourceVar]);
     for (const d of defs) {
       if (d.variable && defIds.has(d.id)) names.add(d.variable);
@@ -4599,6 +4609,7 @@ export class CrossFileResolver {
     ir: CircleIR,
     seedDefIds: number[],
     filePath: string,
+    admit?: (chain: DFGChain) => boolean,
   ): Set<number> {
     const defIds = new Set<number>(seedDefIds);
     const chains = ir.dfg.chains;
@@ -4625,6 +4636,7 @@ export class CrossFileResolver {
       const cur = frontier.shift()!;
       for (const ch of chains) {
         if (ch.from_def !== cur || visited.has(ch.to_def)) continue;
+        if (admit && !admit(ch)) continue;
         visited.add(ch.to_def);
         const toLine = lineByDefId.get(ch.to_def);
         if (toLine !== undefined && crossFileCallLines.has(toLine)) continue;
@@ -5350,3 +5362,48 @@ function literalOnlyAssignment(line: string, variable: string): boolean {
   return m !== null && LITERAL_RHS.test(m[1]!.trim());
 }
 
+/**
+ * For a JS/TS loop written on one line: a chain into a local the body defines
+ * on that line holds only when the chain's value is read inside that local's
+ * own assignment (`const n = 'x' + v`), not elsewhere on the line (#1846).
+ * Chains into the header's names, into other lines, and into defs whose
+ * assignment cannot be read here are kept.
+ */
+function jsOneLineChainFilter(ir: CircleIR, line: number, text: string): (chain: DFGChain) => boolean {
+  const masked = maskJsLiterals(text);
+  const byId = new Map<number, DFGDef>();
+  for (const d of ir.dfg.defs) if (d.line === line) byId.set(d.id, d);
+  const spans = new Map<number, [number, number] | undefined>();
+  return (chain) => {
+    const to = byId.get(chain.to_def);
+    if (!to || masked === undefined || !to.variable || jsLoopBindingAt(text, to.column)) return true;
+    if (!spans.has(to.id)) spans.set(to.id, jsAssignedValueSpan(masked, to.column, to.variable));
+    const span = spans.get(to.id);
+    if (!span) return true;
+    return ir.dfg.uses.some(u => u.line === line && u.def_id === chain.from_def &&
+      u.column !== undefined && u.column >= span[0] && u.column < span[1]);
+  };
+}
+
+/**
+ * The columns of `name = value` when `name` at `column` of the masked line is
+ * assigned with a plain `=`: from the name to the `;` or `,` that ends the
+ * value, or to the bracket that closes around it. Undefined otherwise.
+ */
+function jsAssignedValueSpan(masked: string, column: number | undefined, name: string): [number, number] | undefined {
+  if (column === undefined || masked.slice(column, column + name.length) !== name) return undefined;
+  let i = column + name.length;
+  while (masked[i] === ' ' || masked[i] === '\t') i++;
+  if (masked[i] === ':') {
+    while (i < masked.length && masked[i] !== '=' && masked[i] !== ';') i++;
+  }
+  if (masked[i] !== '=' || masked[i + 1] === '=' || masked[i + 1] === '>') return undefined;
+  let depth = 0;
+  for (i++; i < masked.length; i++) {
+    const c = masked[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') { if (depth === 0) break; depth--; }
+    else if ((c === ';' || c === ',') && depth === 0) break;
+  }
+  return [column, i];
+}
