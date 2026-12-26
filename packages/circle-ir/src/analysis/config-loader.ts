@@ -3771,12 +3771,11 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   // =========================================================================
 
   // XSS - encoding/escaping. Both percent-encode CR and LF, so neither leaves a
-  // line break for a header value (`crlf`, #1754).
-  { method: 'encodeURIComponent', removes: ['xss', 'ssrf', 'path_traversal', 'crlf'] },
-  { method: 'encodeURI', removes: ['xss', 'ssrf', 'crlf'] },
+  // line break for a header value (`crlf`, #1754) or a log line (#1778).
+  { method: 'encodeURIComponent', removes: ['xss', 'ssrf', 'path_traversal', 'crlf', 'log_injection'] },
+  { method: 'encodeURI', removes: ['xss', 'ssrf', 'crlf', 'log_injection'] },
   { method: 'escape', removes: ['xss'] },
-  { method: 'sanitize', removes: ['xss', 'sql_injection', 'nosql_injection'], languages: ['java', 'c', 'cpp', 'csharp', 'python', 'rust', 'bash', 'html', 'vue', 'go'] },
-  { method: 'sanitize', removes: ['xss', 'nosql_injection'], languages: ['javascript', 'typescript', 'tsx'] },
+  { method: 'sanitize', removes: ['xss', 'sql_injection', 'nosql_injection'] },
 
   // DOMPurify and similar
   { method: 'sanitize', class: 'DOMPurify', removes: ['xss'] },

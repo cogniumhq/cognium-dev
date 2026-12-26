@@ -18,7 +18,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -1077,7 +1077,7 @@ export function jsRawReachFinder(
           const dropped = operandDropped(value.text, pred.variable, def.line);
           if (dropped === 'all' || dropped?.has(sinkType)) continue;
         }
-        if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(blankStringLiterals(masked), pred.variable)) continue;
+        if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(maskJsLiterals(masked) ?? blankStringLiterals(masked), pred.variable)) continue;
         kept.push(pred);
       }
       if (def.line === sourceLine) {
@@ -1447,7 +1447,7 @@ const VALUE_REMOVING_SANITIZER_TAILS = new Set([
  * one keeps the taint and records the call, as for `JSON.*` (#1372), so the
  * sink check credits it only for the sink types it covers.
  */
-function isValuePreservingSanitizer(san: TaintSanitizer): boolean {
+export function isValuePreservingSanitizer(san: TaintSanitizer): boolean {
   if (san.type !== 'method_call' && san.type !== 'derived_html_encoder' && san.type !== 'derived_wrapper') return false;
   const tail = sanitizerMethodTail(san);
   return !VALUE_REMOVING_SANITIZER_TAILS.has(tail) && !/^is[A-Z]/.test(tail);
@@ -1565,6 +1565,12 @@ function propagateThroughChains(
     if (!yieldsToRealSource(taintInfoByDefId.get(t.defId), t)) taintInfoByDefId.set(t.defId, t);
   }
 
+  // #1778: definitions a source on their own line taints (`f = basename(req.query.f)`).
+  const seededOnOwnLine = new Set<number>();
+  for (const t of initialTaint) {
+    if (t.sourceLine === t.line) seededOnOwnLine.add(t.defId);
+  }
+
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
   const visited = new Set<number>(queue);
@@ -1655,6 +1661,13 @@ function propagateThroughChains(
           ...(jsonCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, jsonCalls) ? jsonCalls : []),
           ...(sanitizerCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, sanitizerCalls) ? sanitizerCalls : []),
         ];
+        // #1778: a definition whose own line reads a source inside the
+        // sanitizer is reported from that source. Another source reaching it
+        // through the sanitizer from an earlier line (the handler's `req`)
+        // stops here, as before. A value made on the same line
+        // (`{ const s = escapeHtml(p); parts.push(s); }`) still goes on.
+        if (jsonHop.some(s => !isPartialValueTransform(s)) && seededOnOwnLine.has(targetDef.id) &&
+          currentTaint.sourceLine !== targetDef.line && currentTaint.line < targetDef.line) continue;
         const jsonTransforms = [...(currentTaint.jsonTransforms ?? []), ...jsonHop];
         const newTaint: TaintedVariable = {
           variable: targetDef.variable,
@@ -1803,20 +1816,27 @@ function sanitizerCallRefsForTextMask(
 
 function maskSanitizerCalls(expr: string, refs: SanitizerCallRef[]): string {
   let out = expr;
-  for (const ref of refs) {
-    const needles = ref.receiver
-      ? [`${ref.receiver}.${ref.methodName}`, ref.methodName]
-      : [ref.methodName];
-    for (const needle of needles) {
-      const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
-      for (let guard = 0; guard < 8; guard++) {
-        const m = re.exec(out);
-        if (!m) break;
-        const open = m.index + m[0].length - 1;
-        const arg = readBalancedArg(out, open);
-        if (arg === null) break;
-        out = out.slice(0, m.index) + ' ' + out.slice(open + arg.length + 2);
+  // Every `receiver.method` first: a bare `replace` would otherwise mask only
+  // the call part of `b.replace(…)` and leave its receiver `b` behind. The
+  // member chain before a match goes with it: `req.query.n.replace(…)` (#1778).
+  const needles = [
+    ...refs.flatMap(ref => ref.receiver ? [`${ref.receiver}.${ref.methodName}`] : []),
+    ...refs.map(ref => ref.methodName),
+  ];
+  for (const needle of needles) {
+    const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
+    for (let guard = 0; guard < 8; guard++) {
+      const m = re.exec(out);
+      if (!m) break;
+      const open = m.index + m[0].length - 1;
+      const arg = readBalancedArg(out, open);
+      if (arg === null) break;
+      let start = m.index;
+      while (out[start - 1] === '.' && /[\w$]/.test(out[start - 2] ?? '')) {
+        start--;
+        while (start > 0 && /[\w$]/.test(out[start - 1]!)) start--;
       }
+      out = out.slice(0, start) + ' ' + out.slice(open + arg.length + 2);
     }
   }
   return out;
