@@ -105,27 +105,53 @@ describe('cognium-dev #1848 an inline pattern check and a named one agree on com
   });
 
   // #1894 review: a value limited to letters and digits is an argument here,
-  // whatever program runs it; main is quiet on all of these.
+  // whatever program runs it. The inline form is quiet on all of these, as
+  // main is. The named form clears it only in one simple command whose
+  // program is known not to run its arguments ('quiet'); elsewhere it keeps
+  // main's answer, which reports ('main').
   const SAFE_INLINE = '  if (!/^[a-z0-9]+$/.test(name)) return res.status(400).end();';
   const SAFE_NAMED = '  const re = /^[a-z0-9]+$/; if (!re.test(name)) return res.status(400).end();';
-  const argumentOnly: Array<[string, string]> = [
-    ['exec("git log " + name)', "exec('git log ' + name, () => {});"],
-    ['exec("sort -k " + name + " data.txt")', "exec('sort -k ' + name + ' data.txt', () => {});"],
-    ['execSync("npm view " + name)', "require('child_process').execSync('npm view ' + name + ' version');"],
-    ['exec("systemctl status " + name)', "exec('systemctl status ' + name);"],
-    ['execFile("docker", ["logs", name])', "execFile('docker', ['logs', name], () => {});"],
-    ['spawn("ls", [name], { shell: true })', "spawn('ls', [name], { shell: true });"],
-    ['spawn with { shell: SH } and SH false', "const SH = false; spawn('git', ['log', name], { shell: SH });"],
-    ['spawn with options in a local', "const opts = { cwd: '/tmp' }; spawn('git', ['log', name], opts);"],
-    ['exec("tar ... /tmp/" + name + ".tgz")', 'exec(`tar -czf /tmp/${name}.tgz /data/${name}`, () => {});'],
-    ['spawn("sh", ["-c", "git log " + name])', "spawn('sh', ['-c', 'git log ' + name]);"],
+  const argumentOnly: Array<[string, string, 'quiet' | 'main']> = [
+    ['exec("git log " + name)', "exec('git log ' + name, () => {});", 'quiet'],
+    ['exec("sort -k " + name + " data.txt")', "exec('sort -k ' + name + ' data.txt', () => {});", 'main'],
+    ['execSync("npm view " + name)', "require('child_process').execSync('npm view ' + name + ' version');", 'quiet'],
+    ['exec("systemctl status " + name)', "exec('systemctl status ' + name);", 'quiet'],
+    ['execFile("docker", ["logs", name])', "execFile('docker', ['logs', name], () => {});", 'quiet'],
+    ['spawn("ls", [name], { shell: true })', "spawn('ls', [name], { shell: true });", 'quiet'],
+    ['spawn with { shell: SH } and SH false', "const SH = false; spawn('git', ['log', name], { shell: SH });", 'quiet'],
+    ['spawn with options in a local', "const opts = { cwd: '/tmp' }; spawn('git', ['log', name], opts);", 'quiet'],
+    ['exec("tar ... /tmp/" + name + ".tgz")', 'exec(`tar -czf /tmp/${name}.tgz /data/${name}`, () => {});', 'main'],
+    ['spawn("sh", ["-c", "git log " + name])', "spawn('sh', ['-c', 'git log ' + name]);", 'main'],
   ];
-  for (const [label, sink] of argumentOnly) {
-    it(`quiet, inline and named, a value of letters and digits as an argument: ${label}`, async () => {
+  for (const [label, sink, named] of argumentOnly) {
+    it(`a value of letters and digits as an argument, inline quiet, named ${named}: ${label}`, async () => {
       const inline = await analyze(handler(SAFE_INLINE, sink), 'h.js', 'javascript');
-      const named = await analyze(handler(SAFE_NAMED, sink), 'h.js', 'javascript');
+      const byName = await analyze(handler(SAFE_NAMED, sink), 'h.js', 'javascript');
       expect(commandFlows(inline)).toHaveLength(0);
-      expect(commandFlows(named)).toHaveLength(0);
+      if (named === 'quiet') expect(commandFlows(byName)).toHaveLength(0);
+      else expect(commandFlows(byName).length).toBeGreaterThan(0);
+    });
+  }
+
+  // #1894 review, round 3: the named form reports these, as main does: the
+  // value is still the program, or the program may run it.
+  const namedStillProgram: Array<[string, string]> = [
+    ['after sudo -u', "exec('sudo -u app ' + name);"],
+    ['after find -exec', "exec('find . -name x -exec ' + name + ' {} \\\\;');"],
+    ['after an escaped newline', "exec('echo hi\\n' + name);"],
+    ['after if … then', "exec('if true; then ' + name + '; fi');"],
+    ['after while … do', "exec('while true; do ' + name + '; done');"],
+    ['in a group', "exec('{ ' + name + '; }');"],
+    ['after !', "exec('! ' + name);"],
+    ['after ssh host', "exec('ssh host ' + name);"],
+    ['after watch -n1', "exec('watch -n1 ' + name);"],
+    ['as a git subcommand that is not listed', "exec('git checkout ' + name);"],
+    ['as the value of an option', "exec('git log --format=' + name);"],
+  ];
+  for (const [label, sink] of namedStillProgram) {
+    it(`reported in the named form, as on main: ${label}`, async () => {
+      const r = await analyze(handler(SAFE_NAMED, sink), 'h.js', 'javascript');
+      expect(commandFlows(r).length).toBeGreaterThan(0);
     });
   }
 

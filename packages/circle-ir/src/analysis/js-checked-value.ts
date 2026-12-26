@@ -130,19 +130,53 @@ class CheckedValues {
   }
 
   /**
-   * A value only a pattern checked is a word of safe characters: it is
-   * dangerous only where it is the program (`programTakesHeld`). A pattern
-   * that lets a leading `-` through can also be an option, so there only one
-   * of the plain programs started as a single command is safe, as before.
+   * The named form (`const re = …; if (!re.test(n))`, #1894 review): a value
+   * only a pattern checked is cleared, as on main, when one of the plain
+   * programs runs as a single command (`runsPlainProgram`). Beyond that it is
+   * cleared only as an argument of one simple command whose program is known
+   * not to run its arguments (`runsListedProgram`), and only by a pattern that
+   * keeps a leading `-` out. Anything else keeps the sink, as on main.
    */
   private patternValueMayRun(args: SyntaxNode[], method: string, used: ReadonlySet<JsBinding>, checked: Checked): boolean {
+    if (this.runsPlainProgram(args, method)) return false;
     const byPattern = [...used].filter((name) => /^(?:pattern|dotted)$/.test(checked.get(name) ?? ''));
-    if (byPattern.some((name) => this.dashed.has(name))) return !this.runsPlainProgram(args, method);
+    if (byPattern.some((name) => this.dashed.has(name))) return true;
     const held = new Set(byPattern);
-    return this.programTakesHeld(args, method, (node) => {
+    return !this.runsListedProgram(args, method, (node) => {
       const binding = node.type === 'identifier' ? this.names.of(node) : undefined;
       return !!binding && held.has(binding);
     });
+  }
+
+  /**
+   * Is the command one simple command (`simpleListedCommand`) whose program is
+   * on the list, with every held value (`isHeld`) an argument of it? The
+   * words of a `spawn` / `execFile` list are read as one text with it, and a
+   * held value as the shell keeps the sink.
+   */
+  private runsListedProgram([command, ...rest]: SyntaxNode[], method: string, isHeld: (node: SyntaxNode) => boolean): boolean {
+    if (!command) return false;
+    const words = [this.heldText(command, isHeld)];
+    let options: SyntaxNode | undefined;
+    if (/^exec(?:Sync)?$/.test(method)) {
+      if (rest.length > 1 || rest.some((a) => this.constantValue(a)?.type === 'array')) return false;
+      options = rest[0];
+    } else {
+      let list: SyntaxNode | undefined;
+      for (const argument of rest) {
+        const value = this.constantValue(argument);
+        if (value?.type === 'array' && !list && !options) list = value;
+        else if (!options) options = argument;
+        else return false;
+      }
+      for (const item of list?.namedChildren ?? []) {
+        if (!item || item.type === 'comment') continue;
+        if (item.type === 'spread_element') return false;
+        words.push(this.heldText(item, isHeld));
+      }
+    }
+    if (options && this.shellOption(options, isHeld) === 'held') return false;
+    return simpleListedCommand(words.join(' '));
   }
 
   /**
@@ -736,4 +770,32 @@ function wordsTakeHeld(words: string[], underShell: boolean, depth = 0): boolean
     return false;
   }
   return false;
+}
+
+/** Programs with a subcommand that runs none of its arguments: only these subcommands. */
+const LISTED_SUBCOMMANDS = new Map<string, readonly string[]>([
+  ['git', ['log', 'show', 'status', 'diff', 'blame', 'ls-files', 'rev-parse', 'cat-file']],
+  ['npm', ['view', 'info', 'show']],
+  ['docker', ['logs', 'inspect', 'ps']],
+  ['systemctl', ['status', 'is-active', 'is-enabled', 'show']],
+  ['kubectl', ['get', 'logs', 'describe']],
+]);
+
+/**
+ * One simple command (no separator, grouping, keyword, redirection, escape,
+ * newline or value that is not literal) whose program is a plain program or
+ * one of the listed subcommands, with each held value (`HELD`) after them, not
+ * an option and not the value of one (`--x=` + value).
+ */
+function simpleListedCommand(text: string): boolean {
+  if (/[;&|`$(){}<>!#*?~[\]\\\n\r]/.test(text)) return false;
+  const words = text.trim().split(/\s+/);
+  const program = (words[0] ?? '').replace(/["']/g, '').replace(/^(?:\/usr)?(?:\/local)?\/bin\//, '');
+  if (program.includes(HELD)) return false;
+  const subcommands = PLAIN_PROGRAMS.has(program) ? null : LISTED_SUBCOMMANDS.get(program);
+  if (subcommands === undefined) return false;
+  if (subcommands && !subcommands.includes(words[1] ?? '')) return false;
+  const from = subcommands ? 2 : 1;
+  return words.every((word, i) => !word.includes(HELD)
+    || (i >= from && !/^["']?-/.test(word) && !word.slice(0, word.indexOf(HELD)).includes('=')));
 }
