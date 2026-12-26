@@ -26,6 +26,10 @@ const FINDS_NODE_RE = /^(?:querySelector|closest|cloneNode)$/;
 const DOCUMENT_NODE_RE = /^(?:getElementById|createElement)$/;
 const EDITOR_SETTING_RE = /^process\.env\.(?:EDITOR|VISUAL|PAGER)$/;
 const EDITOR_RE = /^["'](?:\/usr\/bin\/)?(?:vim?|nvim|nano|pico|emacs|micro|less|more|code|notepad(?:\.exe)?)["']$/;
+/** Names that hold what a client sent: `req.query.file`, `ctx.params.id`, `url.searchParams`. */
+const REQUEST_RE = /^(?:req|request|ctx|query|body|params|headers|cookies|searchParams|queryStringParameters)$/;
+/** The names followed for one parameter before the call simply stays a sink. */
+const MAX_NAMES = 200;
 const EDITOR_NAME_RE = /^(?:EDITOR|VISUAL|PAGER)$/;
 
 const isFunction = (node: SyntaxNode | null): boolean => /^(?:arrow_function|function_expression|function)$/.test(node?.type ?? '');
@@ -79,7 +83,7 @@ class LookalikeCalls {
     return (this.settingsKept ??= this.keepsSettings());
   }
 
-  /** A plain text, a parameter, or a path made of these by `path` or by a module of the project (`config.userPath(name)`); what a request holds is read from an object and is none. */
+  /** A plain text, a parameter that no call in the file gives request data, or a path made of these by `path` or by a module of the project (`config.userPath(name)`); what a request holds is read from an object and is none. */
   private isFileName(expression: SyntaxNode | null, depth: number): boolean {
     const node = unwrap(expression);
     if (!node || depth > 8) return false;
@@ -91,7 +95,8 @@ class LookalikeCalls {
     if (node.type === 'identifier') {
       const binding = this.names.of(node);
       if (!binding || binding.changes) return false;
-      return binding.kind === 'param' || (binding.kind === 'value' && !binding.part && this.isFileName(binding.init ?? null, depth + 1));
+      if (binding.kind === 'param') return !this.givenRequest(binding, new Set([binding]));
+      return (binding.kind === 'value' && !binding.part && this.isFileName(binding.init ?? null, depth + 1));
     }
     if (node.type !== 'call_expression') return false;
     const callee = unwrap(node.childForFieldName('function'));
@@ -99,6 +104,79 @@ class LookalikeCalls {
     const module = owner?.module ?? /^require\(\s*["']([\w:./-]+)["']\s*\)$/.exec(owner?.init?.text ?? '')?.[1] ?? '';
     const makesPath = /^(?:node:)?path$/.test(module) ? /^(?:join|resolve)$/ : /^\.{1,2}\//.test(module) ? /[a-z](?:Path|File|Filename)$/ : null;
     return !!owner && !owner.changes && !!makesPath?.test(calledName(node)) && callArguments(node).every((a) => this.isFileName(a, depth + 1));
+  }
+
+  /**
+   * `open(req.query.file)`: does this file give the function of this parameter
+   * request data? A file name that begins with `+` or `-` is a command to vi.
+   */
+  private givenRequest(parameter: JsBinding, seen: Set<JsBinding>): boolean {
+    if (!parameter.owner) return false;
+    // `req.body.files.forEach((f) => open(f))`
+    const list = this.names.parent(parameter.owner);
+    const callee = list?.type === 'arguments' ? unwrap(this.names.parent(list)?.childForFieldName('function')) : null;
+    const from = callee?.type === 'member_expression' ? callee.childForFieldName('object') : null;
+    return (!!from && this.holdsRequest(from, seen)) || this.functionNames(parameter.owner).some((name) => this.nameGetsRequest(name, seen));
+  }
+
+  /** `open(x)` anywhere, and `files.forEach(open)`, `open.call(null, x)` and `const go = open` where `open` is a name of the file. */
+  private nameGetsRequest(name: SyntaxNode, seen: Set<JsBinding>): boolean {
+    if (this.names.callsNamed(name.text).some((call) => callArguments(call).some((a) => this.holdsRequest(a, seen)))) return true;
+    const binding = name.type === 'identifier' ? this.names.declaredAt(name) : undefined;
+    if (!binding || seen.has(binding)) return false;
+    seen.add(binding);
+    return binding.uses.some((use) => {
+      const around = this.names.parent(use);
+      if (around?.type === 'call_expression' && around.childForFieldName('function')?.id === use.id) return false;
+      // `const go = open`, `const go = open.bind(null)`
+      const bind = around?.type === 'member_expression' && around.childForFieldName('property')?.text === 'bind' ? this.names.parent(around) : undefined;
+      const set = bind?.type === 'call_expression' ? this.names.parent(bind) : around;
+      const other = set?.type === 'variable_declarator' ? set.childForFieldName('name') : null;
+      return other ? this.nameGetsRequest(other, seen) : this.holdsRequest(this.statementOf(use), seen);
+    });
+  }
+
+  /** `open` for `function open() {}`, `const open = () => {}`, `{ open: () => {} }` and `api.open = () => {}`. */
+  private functionNames(made: SyntaxNode): SyntaxNode[] {
+    const around = this.names.parent(made);
+    const names = [made.childForFieldName('name'), ...['name', 'key', 'left', 'property'].map((field) => around?.childForFieldName(field))];
+    return names.map((name) => (name?.type === 'member_expression' ? name.childForFieldName('property') : name)).filter((name): name is SyntaxNode => !!name);
+  }
+
+  /** The statement around a node, or the body of `(x) => body`. */
+  private statementOf(node: SyntaxNode): SyntaxNode {
+    let at = node;
+    for (let up = this.names.parent(at); up && !/^(?:statement_block|program)$/.test(up.type) && !isFunction(up); up = this.names.parent(at)) at = up;
+    return at;
+  }
+
+  /** Is request data read anywhere in the expression, here or where its names are set? */
+  private holdsRequest(node: SyntaxNode, seen: Set<JsBinding>): boolean {
+    if (isFunction(node)) return false;
+    if (node.type === 'property_identifier') return REQUEST_RE.test(node.text);
+    // `{ body: text }` and `job.body = text` only name what is set.
+    const given = node.type === 'pair' ? node.childForFieldName('value') : node.type === 'assignment_expression' ? node.childForFieldName('right') : null;
+    if (given) return this.holdsRequest(given, seen);
+    if (/^(?:identifier|shorthand_property_identifier)$/.test(node.type)) {
+      const binding = this.names.of(node);
+      if (binding && seen.has(binding)) return false;
+      if (binding) seen.add(binding);
+      if (seen.size > MAX_NAMES) return true;
+      if (binding?.init && !binding.changes) {
+        // `job.file = req.query.file` and `list.push(req.query.file)` fill it later.
+        return this.holdsRequest(binding.init, seen) || binding.uses.some((use) => {
+          const statement = this.statementOf(use);
+          return statement.type === 'expression_statement' && statement.startIndex === use.startIndex && this.holdsRequest(statement, seen);
+        });
+      }
+      if (binding?.owner?.type === 'for_in_statement') {
+        const list = binding.owner.childForFieldName('right');
+        return !!list && this.holdsRequest(list, seen);
+      }
+      return REQUEST_RE.test(node.text) || binding?.kind === 'value' && binding.changes
+        || binding?.kind === 'param' && this.givenRequest(binding, seen);
+    }
+    return node.namedChildren.some((child) => !!child && this.holdsRequest(child, seen));
   }
 
   /** Is `process.env` only read in this file, setting by setting, and under no other name? */

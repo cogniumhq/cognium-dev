@@ -107,7 +107,7 @@ class CheckedValues {
     const checked = this.checkedAt(found[0]);
     const used = new Set<JsBinding>();
     return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
-      && !(command && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args));
+      && !(command && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args, method));
   }
 
   /**
@@ -115,11 +115,14 @@ class CheckedValues {
    * `exec("env " + name)` and `spawn("sh", ["-c", name])` leave the sender the
    * choice. Only one of the programs listed, started as a single command, does
    * not run what it is given; with `{ shell: true }` the list can hold a
-   * second command, so options have to be written out.
+   * second command, so options have to be written out. `exec` always uses a
+   * shell, so there naming one (`{ shell: "/bin/bash" }`) changes nothing.
    */
-  private runsPlainProgram([command, ...rest]: SyntaxNode[]): boolean {
+  private runsPlainProgram([command, ...rest]: SyntaxNode[], method: string): boolean {
     const text = this.fixedText(command);
-    if (!rest.every((a) => a.type === 'array' || (a.type === 'object' && a.namedChildren.every((p) => p?.type === 'pair' && !/shell|\[/.test(p.childForFieldName('key')?.text ?? ''))))) return false;
+    const option = (p: SyntaxNode | null): boolean => p?.type === 'pair' && (!/shell|\[/.test(p.childForFieldName('key')?.text ?? '')
+      || (/^exec(?:Sync)?$/.test(method) && /^["'](?:\/usr)?\/bin\/(?:ba|da|z)?sh["']$/.test(p.childForFieldName('value')?.text ?? '')));
+    if (!rest.every((a) => a.type === 'array' || (a.type === 'object' && a.namedChildren.every(option)))) return false;
     const program = /^\s*(?:\/(?:usr\/)?(?:local\/)?bin\/)?([\w-]+)(?=\s|$)/.exec(text)?.[1] ?? '';
     return PLAIN_PROGRAMS.has(program) && !/[;&|`$()<>\n\r\\]/.test(text);
   }

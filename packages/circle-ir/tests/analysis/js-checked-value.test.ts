@@ -194,6 +194,12 @@ describe('a value checked before it is used', () => {
     expect(await reported(`${name}${plain}spawn("ls", [name], { cwd: "/srv" });`, cp)).toBe(false);
   });
 
+  it('accepts a named shell for exec, which always uses one, and not for spawn', async () => {
+    expect(await reported(`${name}${plain}exec("ls " + name, { shell: "/bin/bash" });`, cp)).toBe(false);
+    expect(await reported(`${name}${plain}exec("ls " + name, { shell: name });`, cp)).toBe(true);
+    expect(await reported(`${name}${plain}spawn("ls", [name], { shell: "/bin/bash" });`, cp)).toBe(true);
+  });
+
   it.each([
     ['name.split("-").join("/")'], ['name.replaceAll("_", "/")'], ['name.slice(0, 2)'], ['name[0], name[1]'], ['name.toLowerCase().replace("_", "/")'], ['LZ.decompress(name)'],
   ])('keeps the finding when text checked by a pattern is made into other text: %s', async (text) => {

@@ -17,6 +17,8 @@ export interface JsBinding {
   /** An import: the module, and the name it has there (not given for a default or namespace import). */
   module?: string;
   exported?: string;
+  /** A parameter: the function (or `catch`) it belongs to. A loop variable: the `for … of` / `for … in`. */
+  owner?: SyntaxNode;
   /** Where the name stands besides its declaration. */
   uses: SyntaxNode[];
 }
@@ -72,6 +74,7 @@ export class JsBindings {
   private readonly scopes = new Map<number, Map<string, JsBinding>>();
   /** Calls and `new` by the row they start on. */
   private readonly calls = new Map<number, SyntaxNode[]>();
+  private callsByName: Map<string, SyntaxNode[]> | undefined;
   private readonly byUse = new Map<number, JsBinding>();
 
   constructor(root: SyntaxNode) {
@@ -112,6 +115,22 @@ export class JsBindings {
 
   /** The declaration a use of a name means; undefined for a global. */
   of(use: SyntaxNode): JsBinding | undefined { return this.byUse.get(use.id); }
+
+  /** The calls of anything named `name`: `open(…)`, `this.open(…)`. */
+  callsNamed(name: string): readonly SyntaxNode[] {
+    if (!this.callsByName) {
+      this.callsByName = new Map();
+      for (const call of [...this.calls.values()].flat()) {
+        const called = calledName(call);
+        const same = this.callsByName.get(called);
+        if (same) same.push(call); else this.callsByName.set(called, [call]);
+      }
+    }
+    return this.callsByName.get(name) ?? [];
+  }
+
+  /** What a declared name is bound to, given the name where it is declared. */
+  declaredAt(name: SyntaxNode): JsBinding | undefined { return this.find(name); }
 
   callsOnRow(row: number): readonly SyntaxNode[] { return this.calls.get(row) ?? []; }
 
@@ -163,16 +182,16 @@ export class JsBindings {
       const left = patternNames(node.childForFieldName('left'));
       const kind = node.childForFieldName('kind');
       if (!kind) written.push(...left);
-      else for (const n of left) bind(kind.text === 'var' ? this.scopeOf(node, true) : node, n, 'value', null, true);
+      else for (const n of left) bind(kind.text === 'var' ? this.scopeOf(node, true) : node, n, 'value', null, true).owner = node;
     } else if (node.type === 'catch_clause') {
-      for (const n of patternNames(node.childForFieldName('parameter'))) bind(node, n, 'param');
+      for (const n of patternNames(node.childForFieldName('parameter'))) bind(node, n, 'param').owner = node;
     } else if (node.type === 'import_specifier') {
       const name = node.childForFieldName('alias') ?? node.childForFieldName('name');
       if (name) this.fromModule(node, bind(this.scopeOf(node, true), name, 'import'), node.childForFieldName('name')?.text);
     } else if (node.type === 'import_clause' || node.type === 'namespace_import') {
       for (const n of node.namedChildren) if (n?.type === 'identifier') this.fromModule(node, bind(this.scopeOf(node, true), n, 'import'));
     } else if (FUNCTIONS.has(node.type)) {
-      for (const field of ['parameters', 'parameter']) for (const n of patternNames(node.childForFieldName(field))) bind(node, n, 'param');
+      for (const field of ['parameters', 'parameter']) for (const n of patternNames(node.childForFieldName(field))) bind(node, n, 'param').owner = node;
       const name = node.childForFieldName('name');
       if (name?.type === 'identifier') bind(node.type.endsWith('_declaration') ? this.scopeOf(node) : node, name, 'function');
     } else if (/^(?:abstract_)?class_declaration$|^enum_declaration$/.test(node.type)) {
