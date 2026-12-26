@@ -20,6 +20,40 @@ const LOGIN_CALL_RE = new RegExp(
   `(?<![\\w])(?:${LOGIN_NAME}|method_decorator\\s{0,9}\\(\\s{0,9}${LOGIN_NAME}[^()]{0,99}\\))\\s*\\(`, 'gi');
 /** Django REST Framework: a view of it, and the two lists that say who may call. */
 const REST_VIEW_RE = /^@(?:\w+\.)*(?:api_view|action|permission_classes)\b|^class\b[^]*\b\w*(?:APIView|ViewSet)\b|^permission_classes\s*=/;
+const FROM_IMPORT_RE = /^[ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+(\([^)]*\)|(?:[^\n\\]|\\\n)*)/gm;
+/** A DRF view base imported under another local name (`APIView as Base`). */
+const DRF_VIEW_MEMBER_RE = /^(?:APIView|ViewSet|\w*ViewSet)$/;
+
+/** Local identifiers that name a DRF `APIView` / `ViewSet` (directly or via `as`). */
+function drfViewLocalNames(code: string): Set<string> {
+  const names = new Set<string>();
+  for (const m of code.matchAll(FROM_IMPORT_RE)) {
+    const module = m[1];
+    for (const part of m[2].replace(/[()\\]/g, ' ').split(/[,;]/)) {
+      const bits = part.trim().split(/\s+/).filter(Boolean);
+      if (bits.length === 0 || bits[0] === '*') continue;
+      const member = bits[0];
+      const local = bits[1] === 'as' && bits[2] ? bits[2] : member;
+      const dotted = `${module}.${member}`;
+      if (
+        DRF_VIEW_MEMBER_RE.test(member) ||
+        /\.views\.(?:APIView|ViewSet)$/.test(dotted) ||
+        /\.viewsets\./.test(dotted)
+      ) {
+        names.add(local);
+      }
+    }
+  }
+  return names;
+}
+
+function statementIsDrfView(text: string, drfNames: ReadonlySet<string>): boolean {
+  if (REST_VIEW_RE.test(text)) return true;
+  if (!/^class\b/.test(text)) return false;
+  const bases = text.replace(/^class\s+\w+/, '').split(')')[0] ?? '';
+  for (const word of bases.match(/\w+/g) ?? []) if (drfNames.has(word)) return true;
+  return false;
+}
 const REST_AUTH_RE = /^(?:@(?:\w+\.)*authentication_classes\b|authentication_classes\s*(?::[^=]*)?=)([^]*)$/;
 /** A way to sign in that a browser does not add to a request by itself. */
 const OWN_TOKEN_RE = /^(?!\w*(?:cookie|session))\w*(?:Token|JWT|Api_?Key|Signature|HMAC|OAuth2?)\w*$/i;
@@ -83,7 +117,9 @@ function blocksOf(statements: readonly Statement[]): Block[] {
  * file. True as well when the view can't be read, so that the severity stays.
  */
 export function djangoSessionUse(source: string): (at: number) => boolean {
-  const code = pythonCodeOnly(source).split('\n');
+  const codeOnly = pythonCodeOnly(source);
+  const code = codeOnly.split('\n');
+  const drfViewNames = drfViewLocalNames(codeOnly);
   // With its strings: an f-string can read the session too.
   const withStrings = pythonCodeOnly(source, 'keep').split('\n');
   const statements = statementsOf(code);
@@ -138,7 +174,7 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
       const token = lists.every((t) => (t.match(/[\w.]+/g) ?? []).every((n) => OWN_TOKEN_RE.test(n.slice(n.lastIndexOf('.') + 1))));
       known = {
         session: signs || !token || SESSION_RE.test(full),
-        rest: inside.some((t) => REST_VIEW_RE.test(t)),
+        rest: inside.some((t) => statementIsDrfView(t, drfViewNames)),
         token: lists.length > 0 && token,
         names,
       };

@@ -14,6 +14,9 @@ export interface JsBinding {
   part: boolean;
   /** Set again somewhere, or declared twice in one place: its value is not that of `init`. */
   changes: boolean;
+  /** An import: the module, and the name it has there (not given for a default or namespace import). */
+  module?: string;
+  exported?: string;
   /** Where the name stands besides its declaration. */
   uses: SyntaxNode[];
 }
@@ -39,6 +42,29 @@ function patternNames(pattern: SyntaxNode | null, out: SyntaxNode[] = []): Synta
 function hasDefault(pattern: SyntaxNode): boolean {
   return /^(?:object_assignment_pattern|assignment_pattern|computed_property_name)$/.test(pattern.type)
     || pattern.namedChildren.some((child) => !!child && hasDefault(child));
+}
+
+/** Without the brackets, `await`, `!` and type annotations around an expression. */
+export function unwrapJs(node: SyntaxNode | null | undefined): SyntaxNode | null {
+  let at = node ?? null;
+  while (at && /^(?:parenthesized|non_null|as|satisfies|await)_expression$/.test(at.type)) at = at.namedChild(0);
+  return at;
+}
+
+export function callArguments(call: SyntaxNode): SyntaxNode[] {
+  return (call.childForFieldName('arguments')?.namedChildren ?? []).filter((a): a is SyntaxNode => !!a && a.type !== 'comment');
+}
+
+/** `join` for `path.join(…)`, `Set` for `new Set(…)`. */
+export function calledName(call: SyntaxNode): string {
+  const callee = unwrapJs(call.childForFieldName(call.type === 'new_expression' ? 'constructor' : 'function'));
+  return (callee?.type === 'member_expression' ? callee.childForFieldName('property')?.text : callee?.text) ?? '';
+}
+
+/** The declarations of a file, read when first asked for. */
+export function lazyJsBindings(root: SyntaxNode): () => JsBindings {
+  let bindings: JsBindings | undefined;
+  return () => (bindings ??= new JsBindings(root));
 }
 
 export class JsBindings {
@@ -106,14 +132,26 @@ export class JsBindings {
     return at;
   }
 
+  private fromModule(node: SyntaxNode, binding: JsBinding, exported?: string): void {
+    let at: SyntaxNode | undefined = node;
+    while (at && at.type !== 'import_statement') at = this.parents.get(at.id);
+    binding.module = at?.childForFieldName('source')?.text.slice(1, -1);
+    binding.exported = exported;
+  }
+
   private declare(node: SyntaxNode, declared: Set<number>, written: SyntaxNode[]): void {
-    const bind = (scope: SyntaxNode, name: SyntaxNode, kind: JsBinding['kind'], init?: SyntaxNode | null, part = false): void => {
+    const bind = (scope: SyntaxNode, name: SyntaxNode, kind: JsBinding['kind'], init?: SyntaxNode | null, part = false): JsBinding => {
       declared.add(name.id);
       let names = this.scopes.get(scope.id);
       if (!names) this.scopes.set(scope.id, (names = new Map()));
       const before = names.get(name.text);
-      if (before) before.changes = true;
-      else names.set(name.text, { kind, init: init ?? undefined, part, changes: false, uses: [] });
+      if (before) {
+        before.changes = true;
+        return before;
+      }
+      const made: JsBinding = { kind, init: init ?? undefined, part, changes: false, uses: [] };
+      names.set(name.text, made);
+      return made;
     };
     if (node.type === 'variable_declarator') {
       const name = node.childForFieldName('name');
@@ -130,9 +168,9 @@ export class JsBindings {
       for (const n of patternNames(node.childForFieldName('parameter'))) bind(node, n, 'param');
     } else if (node.type === 'import_specifier') {
       const name = node.childForFieldName('alias') ?? node.childForFieldName('name');
-      if (name) bind(this.scopeOf(node, true), name, 'import');
+      if (name) this.fromModule(node, bind(this.scopeOf(node, true), name, 'import'), node.childForFieldName('name')?.text);
     } else if (node.type === 'import_clause' || node.type === 'namespace_import') {
-      for (const n of node.namedChildren) if (n?.type === 'identifier') bind(this.scopeOf(node, true), n, 'import');
+      for (const n of node.namedChildren) if (n?.type === 'identifier') this.fromModule(node, bind(this.scopeOf(node, true), n, 'import'));
     } else if (FUNCTIONS.has(node.type)) {
       for (const field of ['parameters', 'parameter']) for (const n of patternNames(node.childForFieldName(field))) bind(node, n, 'param');
       const name = node.childForFieldName('name');
