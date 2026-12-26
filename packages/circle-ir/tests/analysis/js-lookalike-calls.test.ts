@@ -25,6 +25,13 @@ describe('look-alike calls', () => {
     ['the user\'s editor on a path of the file', `${child}import path from "path";\nconst open = (dir) => { const f = path.join(dir, "notes.txt"); child.spawn(process.env.EDITOR || "vi", ["notes", f], { cwd: dir }); };`, 'command_injection:spawn'],
     ['the user\'s editor on a path of the project', `${child}import settings from "./settings.js";\nconst open = (name) => child.spawn(process.env.EDITOR || "vi", [settings.userFilePath(name)], { stdio: "inherit" });`, 'command_injection:spawn'],
     ['the user\'s editor beside other settings', `${child}const { HOME } = process.env;\nconst open = (file) => { child.fork("a.js", [], { env: { ...process.env, HOME } }); child.spawn(process.env.EDITOR || "vi", [file]); };`, 'command_injection:spawn'],
+    ['the user\'s editor on a file the program names', `${child}import path from "path";\nfunction edit(file) {\n  child.spawn(process.env.EDITOR || "vi", [file]);\n}\nconst notes = path.join(home, "notes.txt");\nedit(notes);\napp.get("/x", (req, res) => res.json(req.query));`, 'command_injection:spawn'],
+    ['the user\'s editor on an item of a command line tool', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\nprogram.command("edit").action((item) => open(item.path));`, 'command_injection:spawn'],
+    ['the user\'s editor passed on by name', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\nconst names = ["a", "b"];\nnames.forEach(open);\nmodule.exports = { open };\napp.get("/x", (req, res) => res.json(req.query));`, 'command_injection:spawn'],
+    ['the user\'s editor on a draft with a body', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\nconst draft = {};\ndraft.path = tmp;\ndraft.body = "";\nopen(draft.path);`, 'command_injection:spawn'],
+    ['the user\'s editor on a job with headers', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\nconst jobs = [];\njobs.push({ path: tmp, headers: false });\nopen(jobs[0].path);`, 'command_injection:spawn'],
+    ['the user\'s editor in a list of commands', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\nconst commands = { edit: open, body: "Edit a file" };\nrun(commands);`, 'command_injection:spawn'],
+    ['the user\'s editor on each file of the program', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\nfor (const f of ["a", "b"]) open(f);\n["c"].forEach((f) => open(f));\nconst go = open.bind(null);\ngo("d");`, 'command_injection:spawn'],
     ['a lit template with a part of a parameter', 'import { html } from "lit";\nconst a = (tag) => { const { name } = tag; const owner = tag.owner; return html`<p>${name} ${owner.name}</p>`; };', 'xss:html'],
     ['a lit template with words of the file', 'import { html } from "lit";\nconst words = { yes: "Yes" };\nconst a = () => html`<p>${words.yes}</p>`;', 'xss:html'],
     ['nodes of a new element', 'const panel = document.createElement("div");\nbox.append(...panel.children);', 'xss:append'],
@@ -65,6 +72,29 @@ describe('look-alike calls', () => {
     ['a command for the editor put together', `${child}child.spawn(process.env.EDITOR || "vi", ["+" + cmd]);`, 'command_injection:spawn'],
     ['a command for the editor in a template', `${child}child.spawn(process.env.EDITOR || "vi", [\`-c\${cmd}\`]);`, 'command_injection:spawn'],
     ['a command for the editor behind a path', `${child}import path from "path";\nchild.spawn(process.env.EDITOR || "vi", [path.join("+", cmd)]);`, 'command_injection:spawn'],
+    ['the editor on a file from the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { open(req.query.file); res.end(); });`, 'command_injection:spawn'],
+    ['the editor on a file from the request, in a function', `${child}function edit(file) {\n  child.spawn(process.env.EDITOR || "vi", [file]);\n}\napp.post("/x", (req, res) => { edit(req.body.file); });`, 'command_injection:spawn'],
+    ['the editor on a file from the request under a name', `${child}function edit(file) { child.spawn(process.env.EDITOR || "vi", [file]); }\napp.post("/x", (req, res) => { const { name } = req.body; const f = name.trim(); edit(f); });`, 'command_injection:spawn'],
+    ['the editor on a file from the request through another function', `${child}function edit(file) { child.spawn(process.env.EDITOR || "vi", [file]); }\nconst show = (f) => edit(f);\napp.post("/x", (req, res) => { show(req.params.f); });`, 'command_injection:spawn'],
+    ['the editor on a file from the request, in a method', `${child}class A {\n  open(file) { child.spawn(process.env.EDITOR || "vi", [file]); }\n  post(ctx) { this.open(ctx.query.file); }\n}`, 'command_injection:spawn'],
+    ['the editor on a file from the request, in an object', `${child}const tools = { open: (file) => { child.spawn(process.env.EDITOR || "vi", [file]); } };\napp.post("/x", (req, res) => { tools.open(req.query.file); });`, 'command_injection:spawn'],
+    ['the editor on a file from the request, in an options object', `${child}const open = ({ file }) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { open({ file: req.query.file }); });`, 'command_injection:spawn'],
+    ['the editor on each file of the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { req.body.files.forEach(open); });`, 'command_injection:spawn'],
+    ['the editor on each file of a list of the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { const files = req.body.files; files.map(open); });`, 'command_injection:spawn'],
+    ['the editor on a promised file of the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { Promise.resolve(req.query.file).then(open); });`, 'command_injection:spawn'],
+    ['the editor through call', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { open.call(null, req.query.file); });`, 'command_injection:spawn'],
+    ['the editor through bind', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { open.bind(null)(req.query.file); });`, 'command_injection:spawn'],
+    ['the editor under another name', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { const go = open; go(req.query.file); });`, 'command_injection:spawn'],
+    ['the editor on a file of an object filled from the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { const job = {}; job.file = req.query.file; open(job.file); });`, 'command_injection:spawn'],
+    ['the editor on a file of a list filled from the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { const list = []; list.push(req.query.file); open(list[0]); });`, 'command_injection:spawn'],
+    ['the editor in a function with two names', `${child}const a = function b(file) { child.spawn(process.env.EDITOR || "vi", [file]); };\napp.post("/x", (req, res) => { a(req.query.f); });`, 'command_injection:spawn'],
+    ['the editor on a lambda parameter', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\nexports.handler = async (event) => { open(event.queryStringParameters.file); };`, 'command_injection:spawn'],
+    ['the editor on a file of a loop over the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { for (const f of req.body.files) open(f); });`, 'command_injection:spawn'],
+    ['the editor in a callback over files of the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { req.body.files.forEach((f) => open(f)); });`, 'command_injection:spawn'],
+    ['the editor bound to another name', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { const go = open.bind(null); go(req.query.file); });`, 'command_injection:spawn'],
+    ['the editor on a job set from the request', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { const job = { file: req.query.file }; open(job.file); });`, 'command_injection:spawn'],
+    ['the editor on a job given the body', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\napp.post("/x", (req, res) => { const job = {}; job.body = req.body.file; open(job.body); });`, 'command_injection:spawn'],
+    ['the editor on a file set twice', `${child}const open = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\nlet f = "a";\nf = req.query.f;\nopen(f);`, 'command_injection:spawn'],
     ['a path of the project made from the request', `${child}import settings from "./settings.js";\nchild.spawn(process.env.EDITOR || "vi", [settings.userFilePath(req.query.n)]);`, 'command_injection:spawn'],
     ['another answer of a module of the project', `${child}import settings from "./settings.js";\nconst open = (name) => child.spawn(process.env.EDITOR || "vi", [settings.command(name)]);`, 'command_injection:spawn'],
     ['settings under another name', `${child}const e = process.env;\ne.EDITOR = req.body.e;\nchild.spawn(process.env.EDITOR || "vi", ["a"]);`, 'command_injection:spawn'],
@@ -99,5 +129,10 @@ describe('look-alike calls', () => {
     ['the editor through a shell', `${child}child.spawn(process.env.EDITOR, ["a"], { shell: true });`, 'command_injection:spawn'],
   ])('keeps %s', async (_what, code, sink) => {
     expect(await sinks(code)).toContain(sink);
+  });
+
+  it('follows a long chain of functions without running out of stack', async () => {
+    const chain = Array.from({ length: 400 }, (_, i) => `const f${i + 1} = (x) => f${i}(x);`).join('\n');
+    expect(await sinks(`${child}const f0 = (file) => child.spawn(process.env.EDITOR || "vi", [file]);\n${chain}`)).toContain('command_injection:spawn');
   });
 });
