@@ -19,6 +19,31 @@ describe('a script of a page', () => {
     expect(await ssrf(`${post}document.addEventListener("click", (e) => send(e.target.dataset.url));`)).toBe(false);
     expect(await ssrf(url)).toBe(false);
     expect(await ssrf(`import { a } from "./a.js";\n${url}`)).toBe(false);
+    expect(
+      await ssrf(
+        `document.getElementById('go').addEventListener('click', () => { try { const u = document.getElementById('u').value; fetch(u); } catch (e) {} });`,
+      ),
+    ).toBe(false);
+    expect(
+      await ssrf(
+        `try { const u = location.hash.slice(1); document.querySelector('#out').textContent = 'x'; fetch(u); } catch (e) {}`,
+      ),
+    ).toBe(false);
+    expect(
+      await ssrf(
+        `document.getElementById('go').onclick = () => { try { const el = document.body; fetch(location.hash.slice(1)); } catch (e) {} };`,
+      ),
+    ).toBe(false);
+    expect(
+      await ssrf(
+        `document.getElementById('go').addEventListener('click', () => { try { const el = document.body; fetch(location.hash.slice(1)); } catch (e) {} });`,
+      ),
+    ).toBe(false);
+    expect(
+      await ssrf(
+        `document.getElementById('go').addEventListener('click', () => { try { const t = document.title; fetch(location.hash.slice(1)); } catch (e) {} });`,
+      ),
+    ).toBe(false);
   });
 
   it.each([
@@ -34,6 +59,7 @@ describe('a script of a page', () => {
     ['reads a document it parsed', `${post}const document = parse(text);\ndocument.querySelector("a");`],
     ['is given a document', `${post}function links(document) { return document.querySelector("a"); }`],
     ['does not touch the page', post],
+    ['probes document inside try/catch', `const url = location.hash.slice(1);\ntry { document.body; fetch(url); } catch {}`],
     ['asks whether there is a page', `function send(url) {\n  const t = typeof document !== 'undefined' ? document.cookie : '';\n  return fetch(url, { headers: { t } });\n}`],
     ['asks whether there is a window', `${post}if (typeof window !== "undefined") document.addEventListener("click", send);`],
     ['asks the global object for a page', `${post}if (globalThis.document) document.body.append("x");`],
