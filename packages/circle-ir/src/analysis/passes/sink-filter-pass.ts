@@ -2455,6 +2455,44 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint
   return jsGuardCoveredLines(lines, guards, taint);
 }
 
+/** The sanitizers that a Python reject guard gives the lines below it (Stage 19a). */
+const PYTHON_PATH_GUARDS: ReadonlySet<string> = new Set([
+  'python_traversal_reject_guard', 'python_literal_membership_guard', 'python_netloc_allowlist_guard',
+]);
+
+/** Python: the line of the `def` around `line`, or 1. */
+function pythonFunctionStart(code: string, line: number): number {
+  const lines = code.split('\n');
+  const indentOf = (text: string): number => text.length - text.trimStart().length;
+  let indent = indentOf(lines[line - 1] ?? '');
+  for (let i = line - 2; i >= 0; i--) {
+    const text = lines[i]!;
+    if (text.trim() === '' || indentOf(text) >= indent) continue;
+    if (/^\s*(?:async\s+)?def\s/.test(text)) return i + 1;
+    indent = indentOf(text);
+  }
+  return 1;
+}
+
+/** Python: first and last line of each function that tests for `'..' in x`. */
+function pythonParentTestedFunctions(code: string): Array<[number, number]> {
+  const lines = code.split('\n');
+  const found = new Map<number, [number, number]>();
+  lines.forEach((text, i) => {
+    if (!/(['"])\.\.[\\/]{0,2}\1\s+(?:not\s+)?in\b/.test(text)) return;
+    const from = pythonFunctionStart(code, i + 1);
+    if (found.has(from)) return;
+    const indent = lines[from - 1]!.length - lines[from - 1]!.trimStart().length;
+    let to = lines.length;
+    if (/^\s*(?:async\s+)?def\s/.test(lines[from - 1]!)) {
+      const end = lines.findIndex((l, j) => j > i && l.trim() !== '' && l.length - l.trimStart().length <= indent);
+      if (end >= 0) to = end;
+    }
+    found.set(from, [from, to]);
+  });
+  return [...found.values()];
+}
+
 /**
  * Stage 19b (#1347) — Python: `if not re.fullmatch(<allowlist>, var): return`
  * before subprocess / exec-shaped sinks. Covers interop IL-77 safe mirrors
@@ -3619,7 +3657,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    * @param jsLookalike JS/TS: does the call at this row and column only share
    *   its name with a sink of this type (`jsLookalikeCalls`)?
    * @param guardedValues Java, Python: which checked and unchecked values does
-   *   a sink read (`guardedValues`)? Stages 15d and 19b ask it.
+   *   a sink read (`guardedValues`)? Stages 15d, 19a and 19b ask it.
    * @param pythonReboundNames Python: framework functions that a star import of
    *   another project module replaces in this file (`pythonStarNames`); Stage 20.
    */
@@ -4695,7 +4733,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       });
     }
 
-    // Stages 15d and 19b: a guard covers a sink on its line only when the sink
+    // Stages 15d, 19a and 19b: a guard covers a sink on its line only when the sink
     // reads a checked value and no unchecked request value next to it (#1867).
     const guardedSinks: GuardedSink[] = [];
     let valuesOf: GuardedSinkLookup | undefined;
@@ -5433,6 +5471,41 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       });
     }
 
+    // Stage 19a — Python path_traversal (#1904): `if '..' in n: return` and
+    // `if n not in ALLOWED: abort(404)` clean the lines that read `n`. A sink that
+    // also reads a value that nothing checked keeps its flow; one that reads
+    // checked values only is dropped.
+    let creditedSanitizers = sanitizers;
+    if (language === 'python' && this.guardedValues) {
+      const guards = sanitizers.filter(s => PYTHON_PATH_GUARDS.has(s.type));
+      const guardedLines = new Set(guards.map(s => s.line));
+      const functions = pythonParentTestedFunctions(ctx.code);
+      if (guardedLines.size > 0 || functions.length > 0) {
+        const pathValuesOf = this.guardedValues(sources, sanitizers.filter(s => !PYTHON_PATH_GUARDS.has(s.type)));
+        const open: GuardedSink[] = [];
+        const covered = new Set<number>();
+        filtered = filtered.filter(sink => {
+          if (sink.type !== 'path_traversal') return true;
+          const inTested = functions.some(([from, to]) => sink.line >= from && sink.line <= to);
+          const values = inTested || guardedLines.has(sink.line) ? pathValuesOf(sink) : undefined;
+          if (values && readsUnchecked(values)) {
+            open.push(values);
+            return true;
+          }
+          covered.add(sink.line);
+          return !values || !inTested || values.mayEscape || values.checked.length === 0;
+        });
+        guardedSinks.push(...open);
+        // The guard on `n` says nothing about `m`: no credit on the way to such a sink.
+        const uncredited = open.map(v => [pythonFunctionStart(ctx.code, v.line), v.lines[1]] as const);
+        if (uncredited.length > 0) {
+          creditedSanitizers = sanitizers.map(s => PYTHON_PATH_GUARDS.has(s.type) && !covered.has(s.line)
+            && uncredited.some(([from, to]) => s.line >= from && s.line <= to)
+            ? { ...s, sanitizes: s.sanitizes.filter(t => t !== 'path_traversal') } : s);
+        }
+      }
+    }
+
     // Stage 19b — Python command/code injection: inline `re.fullmatch` reject-guard
     // (#1347 interop IL-77 safe py→node mirror).
     if (language === 'python') {
@@ -5453,7 +5526,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     }
 
     return {
-      sources, sinks: filtered, sanitizers,
+      sources, sinks: filtered, sanitizers: creditedSanitizers,
       ...(guardedSinks.length > 0 && { guardedSinks }),
       ...(jsGuardedNames.length > 0 && { jsGuardedNames }),
     };

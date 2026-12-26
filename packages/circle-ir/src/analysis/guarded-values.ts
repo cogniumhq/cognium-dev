@@ -43,6 +43,8 @@ interface Root {
   text?: boolean;
   /** The request read as written, and its function: the same read gives the same value. */
   read?: string;
+  /** Python: not a value, but the fact that this one is no absolute path. */
+  relative?: Root;
 }
 
 type Roots = ReadonlySet<Root>;
@@ -65,6 +67,12 @@ export interface GuardedSink {
   unchecked: GuardedValue[];
   /** Every value that was checked on the way to the call, read there or not. */
   passed: GuardedValue[];
+  /**
+   * Python paths: a checked value can still leave the directory, as `..` or as
+   * an absolute path that the whole path starts with (`open(n)`,
+   * `os.path.join('/data', n)`).
+   */
+  mayEscape: boolean;
 }
 
 interface GuardedValue {
@@ -83,7 +91,11 @@ export type GuardedValues = (sources: readonly TaintSource[], sanitizers: readon
 interface ReadArgument { position: number; keyword?: string; roots: Map<Root, string | undefined> }
 /** Is an argument checked after the call: always, when it answers true, when it answers false? */
 type Verdict = [always: boolean, whenTrue: boolean, whenFalse: boolean];
-interface CallRecord { rows: [number, number]; column: number; method: string; args: ReadArgument[]; unchecked: Set<Root>; passed: Set<Root> }
+interface CallRecord {
+  rows: [number, number]; column: number; method: string; args: ReadArgument[]; unchecked: Set<Root>; passed: Set<Root>;
+  /** Python: an argument starts with a value that can be an absolute path. */
+  startsAbsolute: boolean;
+}
 
 /** Calls whose result is a number, a flag or a position: no text gets through. */
 const PLAIN_RESULT: ReadonlySet<string> = new Set([
@@ -171,6 +183,9 @@ function isLiteral(node: SyntaxNode | null): boolean {
   return LITERALS.has(node.type);
 }
 
+/** Python: `allowed_names`, `VALID` */
+const ALLOW_LIST_NAME = /allowed|accepted|whitelist|permitted|valid|approved/i;
+
 /** Python: `ALLOWED`, `('a', 'b')` */
 function isFixedList(node: SyntaxNode): boolean {
   return /^[A-Z][A-Z0-9_]*$/.test(node.text) || (/^(?:tuple|list|set)$/.test(node.type) && children(node).every(isLiteral));
@@ -213,6 +228,21 @@ function fixedText(node: SyntaxNode): string | undefined {
   if (node.type !== 'character_literal' && node.type !== 'string_literal') return undefined;
   const text = node.text.replace(/^(?:"""|["'])|(?:"""|["'])$/g, '');
   return /\\[u0-7]/.test(text) ? undefined : text;
+}
+
+/**
+ * Python: which `..` does a text that matches the pattern allow: none, one that
+ * is the whole text (`[\\w.-]+`), or any (`[\\w./]+`)?
+ */
+function parentsLeft(pattern: string): 'none' | 'last' | 'any' {
+  // A class with a `[` in it is not taken apart.
+  if (/\[[^[\]]*\[/.test(pattern)) return 'any';
+  const classes = pattern.match(/\[(?:[^[\]\\]|\\.)+\]|\\[A-Zs]/g) ?? [];
+  const takes = (char: string): boolean => classes.some(c => {
+    try { return new RegExp(`^${c}$`).test(char); } catch { return true; }
+  });
+  if (!takes('.') && !/\\\.[+*{]|\\\.\\\./.test(pattern)) return 'none';
+  return takes('/') || takes('\\') || pattern.replace(/\[(?:[^[\]\\]|\\.)+\]/g, '').includes('/') ? 'any' : 'last';
 }
 
 function unwrap(node: SyntaxNode): SyntaxNode {
@@ -274,9 +304,13 @@ function join(a: State, b: State): State {
   const sides = [a, b].map(st => ({ st, holds: held(st) }));
   const names = new Map(a.names);
   for (const [name, roots] of b.names) names.set(name, union(names.get(name) ?? NONE, roots));
+  // A side that did not assign the name knows its value only.
+  const startIn = (st: State, name: string): Roots => st.names.get(name) ?? st.names.get(name.slice(1)) ?? NONE;
+  for (const name of names.keys()) if (name.startsWith('^')) names.set(name, union(startIn(a, name), startIn(b, name)));
   // A value that one of the ways does not hold needs no check there.
   const checked = new Set<Root>();
   for (const r of new Set([...a.checked, ...b.checked, ...sides[0]!.holds, ...sides[1]!.holds])) {
+    if (r.relative && !sides.every(({ st, holds }) => st.checked.has(r) || !holds.has(r.relative!))) continue;
     if (sides.some(({ st }) => isChecked(r, st.checked))
       && sides.every(({ st, holds }) => isChecked(r, st.checked) || !holds.has(r))) checked.add(r);
   }
@@ -312,6 +346,11 @@ class ValueWalk {
   private declared: Map<string, boolean> | undefined;
   /** The calls on a receiver that holds a value from outside. */
   private readonly onHeld = new Set<number>();
+  /** Python: values whose check lets `..` through, but no separator. */
+  readonly mayBeParent = new Set<Root>();
+  /** Python: values whose check looked for `..` only. */
+  private readonly mayBeAbsolute = new Set<Root>();
+  private readonly relatives = new Map<Root, Root>();
   /** Python: the test is one of every character of a text (`all(… for c in m)`). */
   private perCharacter = false;
   /** The function that the walk is in. */
@@ -1028,11 +1067,14 @@ class ValueWalk {
     if (!record) {
       record = {
         rows: [node.startPosition.row + 1, node.endPosition.row + 1], column: node.startPosition.column, method: name,
-        args: [], unchecked: new Set(), passed: new Set(),
+        args: [], unchecked: new Set(), passed: new Set(), startsAbsolute: false,
       };
       this.calls.set(node.id, record);
     }
-    for (const r of st.checked) record.passed.add(r);
+    for (const r of st.checked) if (!r.relative) record.passed.add(r);
+    if (this.python && this.sinkType === 'path_traversal') {
+      record.startsAbsolute ||= args.some(a => [...this.startOf(a, st)].some(r => this.canBeAbsolute(r, st)));
+    }
     // `new File(m).getName()` opens nothing.
     const outer = node.parent;
     const nameOnly = !this.python && outer?.type === 'method_invocation' && outer.childForFieldName('object')?.id === node.id
@@ -1116,7 +1158,10 @@ class ValueWalk {
     }
     this.compiled(left.text, right);
     const roots = this.read(right, left.text, st);
+    const start = this.python && this.sinkType === 'path_traversal' && !adds ? this.startOf(right, st) : undefined;
     for (const t of targets) this.store(t, roots, st, adds);
+    const key = this.keyOf(left, st);
+    if (start && key !== undefined) st.names.set(`^${key}`, start);
     return roots;
   }
 
@@ -1150,6 +1195,60 @@ class ValueWalk {
       key = `this.${target.text}`;
     }
     st.names.set(key, adds ? union(st.names.get(key) ?? NONE, new Set(held)) : new Set(held));
+    st.names.delete(`^${key}`);
+  }
+
+  /** Python: the values that a path can start with; `os.path.join` starts at its last absolute part. */
+  private startOf(node: SyntaxNode, st: State): Roots {
+    const inner = unwrap(node);
+    if (isLiteral(inner)) return NONE;
+    const key = this.keyOf(inner, st);
+    if (key !== undefined && st.names.has(key)) return st.names.get(`^${key}`) ?? st.names.get(key)!;
+    const left = inner.childForFieldName('left');
+    const right = inner.childForFieldName('right');
+    if (inner.type === 'binary_operator' && left && right) {
+      const operator = inner.childForFieldName('operator')?.text;
+      const text = literalText(left);
+      if (operator === '+') return text === '' ? this.startOf(right, st) : this.startOf(left, st);
+      if (operator === '/') return union(this.startOf(left, st), this.startOf(right, st));
+      if (operator === '%' && text !== undefined && /^[^%]/.test(text)) return NONE;
+    }
+    if (inner.type === 'string') {
+      // `f'{n}/x'` starts with `n`, `f'/data/{n}'` does not.
+      const first = children(inner).find(c => c.type === 'interpolation' || c.type === 'string_content');
+      const value = first?.type === 'interpolation' ? first.namedChild(0) : null;
+      return value ? this.startOf(value, st) : NONE;
+    }
+    if (inner.type === 'call') {
+      const { name, receiver, args } = callParts(inner);
+      if (/^(?:abspath|normpath|realpath|str|Path|PurePath|joinpath)$/.test(name) || (name === 'join' && /(?:^|\.)path$/.test(receiver?.text ?? ''))) {
+        return union(name === 'joinpath' && receiver ? this.startOf(receiver, st) : NONE, ...args.map(a => this.startOf(a, st)));
+      }
+      if (name === 'format' && /^[^{]/.test(literalText(receiver) ?? '')) return NONE;
+    }
+    const neutral = this.neutral;
+    const roots = this.value(inner, st);
+    this.neutral = neutral;
+    return roots;
+  }
+
+  /** Python: `n.startswith('/')`, `os.path.isabs(n)`, `'/' in n` is false: `n` is no absolute path. */
+  private relative(text: SyntaxNode, st: State): Roots {
+    return new Set([...this.tester(text, st)].map(r => {
+      let known = this.relatives.get(r);
+      if (!known) this.relatives.set(r, known = { id: -1 - this.relatives.size, at: -1, line: r.line, relative: r });
+      return known;
+    }));
+  }
+
+  private canBeAbsolute(root: Root, st: State): boolean {
+    let only = false;
+    for (let r: Root | undefined = root; r; r = r.parent) {
+      const known = this.relatives.get(r);
+      if (known && st.checked.has(known)) return false;
+      only ||= this.mayBeAbsolute.has(r);
+    }
+    return only;
   }
 
   /** The value of the right side of an assignment, with the engine source named for the line. */
@@ -1249,7 +1348,17 @@ class ValueWalk {
       return same && isLiteral(other) && this.isPlainCharacter(other) ? this.tester(test, st) : NONE;
     }
     if (/^(?:in|notin)$/.test(operator)) {
-      return isFixedList(b) && this.arePlainCharacters(b) && (operator === 'in') === holds ? this.tester(a, st) : NONE;
+      if (this.python && this.sinkType === 'path_traversal' && /^\.\.[\\/]{0,2}$/.test(literalText(a) ?? '')) {
+        // `'..' in m`, `'..' in m.split('/')`
+        const parts = CALLS.has(b.type) ? callParts(b) : undefined;
+        if ((operator === 'in') === holds) return NONE;
+        const checked = this.tester(parts?.name === 'split' && parts.receiver ? parts.receiver : b, st);
+        for (const r of checked) this.mayBeAbsolute.add(r);
+        return checked;
+      }
+      if (this.python && this.sinkType === 'path_traversal' && literalText(a) === '/') return (operator === 'in') === holds ? NONE : this.relative(b, st);
+      const listed = isFixedList(b) || (this.python && this.sinkType === 'path_traversal' && !this.perCharacter && b.type === 'identifier' && ALLOW_LIST_NAME.test(b.text));
+      return listed && this.arePlainCharacters(b) && (operator === 'in') === holds ? this.tester(a, st) : NONE;
     }
     if (!this.position(a)) return NONE;
     const limit = squeeze(b.text);
@@ -1271,8 +1380,17 @@ class ValueWalk {
   private tested(node: SyntaxNode, holds: boolean, st: State): Roots {
     const { name, receiver, args } = callParts(node);
     const told = this.checkedBy(node, st, holds ? 1 : 2);
-    if (told.size > 0) return told;
+    if (told.size > 0) {
+      // What the function looked for is not known here.
+      for (const r of told) { this.mayBeAbsolute.add(r); this.mayBeParent.add(r); }
+      return told;
+    }
     if (this.python) {
+      if (this.sinkType === 'path_traversal' && !holds) {
+        if (name === 'startswith' && receiver && children(args[0]?.type === 'tuple' ? args[0] : node.childForFieldName('arguments')!)
+          .some(c => literalText(c) === '/')) return this.relative(receiver, st);
+        if (name === 'isabs' && args[0]) return this.relative(args[0], st);
+      }
       if (!receiver && holds && name === 'any' && args[0]?.type === 'generator_expression') return this.equalsOne(args[0], st);
       if (!receiver && name === (holds ? 'all' : 'any') && args[0]?.type === 'generator_expression') return this.testedEach(args[0], holds, st);
       if (holds && /^(?:fullmatch|match)$/.test(name) && receiver) {
@@ -1281,7 +1399,12 @@ class ValueWalk {
         // `match` alone tests how the text starts.
         const pattern = name === 'fullmatch' || /(?:\$|\\Z)$/.test(given ?? '') ? given : undefined;
         const text = receiver.text === 're' ? args[1] : args[0];
-        return pattern !== undefined && text && this.isAllowList(pattern) && this.isPlainClass(pattern) ? this.tester(text, st) : NONE;
+        if (pattern === undefined || !text || !this.isAllowList(pattern) || !this.isPlainClass(pattern)) return NONE;
+        const left = this.sinkType === 'path_traversal' ? parentsLeft(pattern) : 'none';
+        if (left === 'any') return NONE;
+        const checked = this.tester(text, st);
+        if (left === 'last') for (const r of checked) this.mayBeParent.add(r);
+        return checked;
       }
       return holds && receiver && /^(?:isalnum|isdigit|isalpha|isidentifier|isnumeric|isdecimal)$/.test(name)
         ? this.tester(receiver, st) : NONE;
@@ -1401,8 +1524,10 @@ function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
   const checked = new Map<string, GuardedValue>();
   const unchecked = new Map<string, GuardedValue>();
   const passed: GuardedValue[] = [];
+  let mayEscape = false;
   const positions = sink.argPositions ?? [];
   for (const call of matching) {
+    mayEscape ||= call.startsAbsolute;
     for (const root of call.passed) {
       for (let r: Root | undefined = root; r; r = r.parent) passed.push({ line: r.line, names: r.name === undefined ? [] : [r.name], source: r.source });
     }
@@ -1414,13 +1539,14 @@ function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
         if (open && !dangerous) continue;
         const names = [root.name, via].filter((n): n is string => n !== undefined);
         const into = open ? unchecked : checked;
+        if (!open) for (let r: Root | undefined = root; r; r = r.parent) mayEscape ||= walk.mayBeParent.has(r);
         const key = `${root.line}:${names.join()}:${root.source ? 's' : ''}`;
         if (!into.has(key)) into.set(key, { line: root.line, names, source: root.source });
       }
     }
   }
   const lines: [number, number] = [Math.min(...matching.map(c => c.rows[0])), Math.max(...matching.map(c => c.rows[1]))];
-  return { type: sink.type, line: sink.line, lines, checked: [...checked.values()], unchecked: [...unchecked.values()], passed };
+  return { type: sink.type, line: sink.line, lines, checked: [...checked.values()], unchecked: [...unchecked.values()], passed, mayEscape };
 }
 
 /** True when a request value that nothing checked reaches the sink. */
