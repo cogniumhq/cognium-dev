@@ -237,6 +237,7 @@ import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pa
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
 import { CsrfProtectionDisabledPass } from './analysis/passes/csrf-protection-disabled-pass.js';
+import { pythonStarNames, type PythonStarNames } from './analysis/python-star-imports.js';
 import { pythonFixedImports, type PythonFixedImports } from './analysis/python-project-constants.js';
 import { XmlEntityExpansionPass } from './analysis/passes/xml-entity-expansion-pass.js';
 import { MassAssignmentPass } from './analysis/passes/mass-assignment-pass.js';
@@ -615,6 +616,16 @@ export interface AnalyzerOptions {
    * a write in another file is not seen.
    */
   pythonFixedImports?: PythonFixedImports;
+
+  /**
+   * Python: the files where a star import of another project module replaces
+   * the framework's `url_for` or `reverse` (`pythonStarNames(files)`), so that
+   * a redirect to what it returns need not stay on the site. `analyzeProject`
+   * sets it from its files when the caller leaves it unset; a caller that
+   * passes `analyzeFile` sets it itself. Omitted: a star import replaces
+   * nothing.
+   */
+  pythonStarNames?: PythonStarNames;
 
   /**
    * Enable the Tier 1/2/3 entry-point classifier gate that suppresses
@@ -1667,6 +1678,7 @@ async function analyzeFile(
     jsNames && jsResponseDataSinkLines(tree.rootNode, code),
     jsNames && jsCheckedValues(jsNames),
     jsNames && jsLookalikeCalls(tree.rootNode, jsNames),
+    options.pythonStarNames?.get(filePath),
   ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
   // with the curated <Class>#<method> registry (configs/sink-semantics.json).
@@ -2782,6 +2794,8 @@ async function analyzeProjectKeepingTrees(
     ...(options.pythonFixedImports === undefined && !options.analyzeFile && !(options.disabledPasses ?? []).includes('xml-entity-expansion')
       ? { pythonFixedImports: await pythonFixedImports(files) }
       : {}),
+    // Python: a `url_for` of the project that a star import brings in (#1812).
+    ...(options.pythonStarNames === undefined && !options.analyzeFile ? { pythonStarNames: pythonStarNames(files) } : {}),
     // The Flask IDOR rule needs to know which models are owned, which another
     // module (`models.py`) usually declares.
     ...(options.includeSpeculative === true && options.pythonOwnedModels === undefined

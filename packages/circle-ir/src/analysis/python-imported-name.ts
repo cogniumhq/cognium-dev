@@ -28,7 +28,8 @@ export function pythonCodeOnly(source: string, strings: 'blank' | 'keep' = 'blan
   return out.join('');
 }
 
-const FROM_IMPORT_RE = /^[ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+(\([^)]*\)|(?:[^\n\\]|\\\n)*)/gm;
+/** Matches `from m import …` statements: the module, then the list. */
+export const FROM_IMPORT_RE = /^[ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+(\([^)]*\)|(?:[^\n\\]|\\\n)*)/gm;
 const IMPORT_RE = /^[ \t]*import[ \t]+([^\n]*)/gm;
 
 const codeOf = new WeakMap<readonly string[], string>();
