@@ -163,6 +163,18 @@ describe('#1842 a handler on one line', () => {
     });
 
     it.each<[string, string]>([
+      ['the test of an if', `const u = req.query.a; if (res.write(u)) res.end(${clean}(u));`],
+      ['a part of the test of an if', `const u = req.query.a; if (u && res.send('<p>' + u)) return; res.end(${clean}(u));`],
+      ['the test of an else if', `const u = req.query.a; if (!u) { res.end(); } else if (res.write(u)) { res.end(${clean}(u)); }`],
+      ['the test of a while', `const u = req.query.a; while (res.write(u)) { res.write(${clean}(u)); }`],
+      ['the test of a for', `const u = req.query.a; for (let i = 0; res.write(u); i++) { res.write(${clean}(u)); }`],
+      ['the value of a switch', `const u = req.query.a; switch (res.write(u)) { case true: res.end(${clean}(u)); }`],
+      ['the test of a conditional value', `const u = req.query.a; const ok = res.write(u) ? 1 : 2; res.end(${clean}(u));`],
+    ])('is reported with the sink in %s', async (_name, body) => {
+      expect(await sinks(`${defs}${route(body)}`, 'javascript')).toEqual(['xss']);
+    });
+
+    it.each<[string, string]>([
       ['a later statement writes the raw value', `const u = req.query.user;\n  res.write(${clean}(u)); res.write(u);\n  res.end();`],
     ])('is reported on one line of a longer handler: %s', async (_name, body) => {
       expect(await sinks(`${defs}${route(body)}`, 'javascript')).toEqual(['xss']);
@@ -188,6 +200,13 @@ describe('#1842 a handler on one line', () => {
     ['the raw value beside the call', `res.send(clean(req.query.a) + req.query.b);`],
   ])('is reported with a wrapper, from the request itself: %s', async (_name, body) => {
     expect(await sinks(`${CLEAN}${route(body)}`, 'javascript')).toEqual(['xss']);
+  });
+
+  it.each<[string, string]>([
+    ['the file is looked up', "const u = req.query.f; if (!fs.existsSync('/data/' + u)) return res.status(404).end(); fs.createReadStream('/data/' + path.basename(u)).pipe(res);"],
+    ['the file is read', "const u = req.query.f; if (fs.readFileSync('/data/' + u, 'utf8').length > 0) res.download('/data/' + path.basename(u));"],
+  ])('is reported for a path in a test: %s', async (_name, body) => {
+    expect(await sinks(`const fs = require('fs');\nconst path = require('path');\n${route(body)}`, 'javascript')).toEqual(['path_traversal']);
   });
 
   it.each<[string, string]>([

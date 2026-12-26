@@ -2206,7 +2206,8 @@ function closingParen(text: string, open: number): number {
  * (`app.get('/x', (req, res) => { …; res.send(clean(req.query.a)); … })`)?
  * Undefined when `expr` is no callback.
  *
- * The parameters and the tests of an `if` put nothing into a sink. Neither does
+ * The parameters and the test of an `if` put nothing into a sink that is not in
+ * the test itself. Neither does
  * a plain call on something that no sink of this type is called on
  * (`count(req.query.id);`), but what it is called on may keep the value (`rows.push(a);`), as a local does
  * (`const b = req.query.b;`). A raw read anywhere else counts.
@@ -2214,7 +2215,8 @@ function closingParen(text: string, open: number): number {
 function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: string, sinkMethods: ReadonlySet<string>): boolean | undefined {
   const head = /^\s*(?:async\s+)?(?:function\b[^(]*\([^()]*\)|(?:\([^()]*\)|[\w$]+)\s*=>)/.exec(expr);
   if (!head) return undefined;
-  const statements = blankStringLiterals(expr.slice(head[0].length)).split(';').map((statement) => {
+  const statements = blankStringLiterals(expr.slice(head[0].length)).split(';').flatMap((statement) => {
+    const tests: Array<{ text: string; sanitizes: boolean; isTest: boolean }> = [];
     let text = maskSanitizerCalls(statement, refs);
     const sanitizes = text !== statement;
     for (;;) {
@@ -2222,9 +2224,10 @@ function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: st
       const test = /^if\s*\(/.exec(text);
       const end = test ? closingParen(text, test[0].length - 1) : -1;
       if (end < 0) break;
+      tests.push({ text: text.slice(test![0].length, end), sanitizes: false, isTest: true });
       text = text.slice(end + 1);
     }
-    return { text, sanitizes };
+    return [...tests, { text, sanitizes, isTest: false }];
   });
   // What a sink on the line is called on (`res`): another call on it may write too.
   const isSink = (path: readonly string[]): boolean => sinkMethods.has(path[path.length - 1]!);
@@ -2232,9 +2235,13 @@ function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: st
   const names = new Set([variable]);
   // Twice: in a loop, a statement can read what a later one keeps.
   for (let pass = 0; pass < 2; pass++) {
-    for (const { text, sanitizes } of statements) {
+    for (const { text, sanitizes, isTest } of statements) {
       if (![...names].some((name) => readsName(text, name))) continue;
       if (sanitizes || calledPaths(text).some((path) => isSink(path) || (path.length > 1 && written.has(path[0]!)))) return true;
+      if (isTest) {
+        if (/(?<![=!<>])=(?![=>])/.test(text)) return true;
+        continue;
+      }
       const local = /^(?:const|let|var)\s+([\w$]+|\{[\w$\s,:]*\}|\[[\w$\s,]*\])\s*=([^=;,{}]*)$/.exec(text);
       const call = local ? null : /^(?:await\s+)?([\w$]+)(?:\.[\w$]+)*\s*\([^{}=]*\)[\s}]*$/.exec(text);
       if (local) for (const name of local[1]!.match(/[\w$]+/g) ?? []) names.add(name);
