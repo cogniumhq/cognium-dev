@@ -855,7 +855,7 @@ export class CrossFileResolver {
     if (lang === 'python') {
       const ofModule = (): ResolvedCall | undefined => this.resolveByMethodName(call, fromFile, 'function', receiver.split('.').pop());
       if (!this.isPythonModuleReceiver(fromFile, receiver)) return this.resolveByMethodName(call, fromFile, 'method') ?? ofModule();
-      return ofModule() ?? this.resolveByMethodName(call, fromFile);
+      return (this.isPythonImportedObject(fromFile, receiver) ? undefined : ofModule()) ?? this.resolveByMethodName(call, fromFile);
     }
 
     // Fallback: search by method name
@@ -867,6 +867,12 @@ export class CrossFileResolver {
     if (!/^\w+(?:\.\w+)*$/.test(receiver)) return false;
     const parts = receiver.split('.');
     return this.importsPythonName(file, parts[0], new Set()) || this.importsPythonName(file, parts[parts.length - 1], new Set());
+  }
+
+  /** `from app.db import store`, where the project has no module `app.db.store`: an object or a class. */
+  private isPythonImportedObject(file: string, name: string): boolean {
+    const found = this.fileIRs.get(file)?.imports.find(i => !i.is_wildcard && (i.alias ?? i.imported_name) === name);
+    return !!found?.from_package && !this.resolvePythonModuleFile(file, joinPythonModuleSpec(found.from_package, found.imported_name));
   }
 
   /**

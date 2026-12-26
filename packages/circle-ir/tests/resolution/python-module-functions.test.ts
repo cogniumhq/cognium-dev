@@ -57,6 +57,15 @@ describe('Python module functions', () => {
     expect(found).toContain('app/views.py -> app/storage/impl.py');
   });
 
+  const store = 'import os\n\nclass Store:\n    def load(self, name):\n        with open(os.path.join("data", name)) as f:\n            return f.readline()\n\nstore = Store()\n';
+  const safe = 'def load(name):\n    return 1\n';
+  it.each<[string, string, string, [string, string][]]>([
+    ['another module', 'app.db', 'app/db.py', [['lib/store.py', safe], ['app/db.py', store]]],
+    ['its own module', 'app.store', 'app/store.py', [['app/store.py', safe + store]]],
+  ])('do not hide the method of an imported object with the name of %s', async (_what, from, file, others) => {
+    expect(await project(`from ${from} import store\n` + view('', 'store.load'), ...others)).toContain(`app/views.py -> ${file}`);
+  });
+
   it.each<[string, string, [string, string][]]>([
     ['a package outside the project', 'from helpers import *\n', []],
     ['a module of the project', 'from app.helpers import *\n', [['app/helpers.py', 'import app.names as names\n\ndef clean(v):\n    return v\n']]],
