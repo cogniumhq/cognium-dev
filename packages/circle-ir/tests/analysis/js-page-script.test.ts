@@ -34,6 +34,7 @@ describe('a script of a page', () => {
     ['reads a document it parsed', `${post}const document = parse(text);\ndocument.querySelector("a");`],
     ['is given a document', `${post}function links(document) { return document.querySelector("a"); }`],
     ['does not touch the page', post],
+    ['probes document inside try/catch', `const url = location.hash.slice(1);\ntry { document.body; fetch(url); } catch {}`],
     ['asks whether there is a page', `function send(url) {\n  const t = typeof document !== 'undefined' ? document.cookie : '';\n  return fetch(url, { headers: { t } });\n}`],
     ['asks whether there is a window', `${post}if (typeof window !== "undefined") document.addEventListener("click", send);`],
     ['asks the global object for a page', `${post}if (globalThis.document) document.body.append("x");`],
