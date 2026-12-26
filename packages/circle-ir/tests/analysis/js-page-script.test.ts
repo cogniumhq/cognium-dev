@@ -19,6 +19,16 @@ describe('a script of a page', () => {
     expect(await ssrf(`${post}document.addEventListener("click", (e) => send(e.target.dataset.url));`)).toBe(false);
     expect(await ssrf(url)).toBe(false);
     expect(await ssrf(`import { a } from "./a.js";\n${url}`)).toBe(false);
+    expect(
+      await ssrf(
+        `document.getElementById('go').addEventListener('click', () => { try { const u = document.getElementById('u').value; fetch(u); } catch (e) {} });`,
+      ),
+    ).toBe(false);
+    expect(
+      await ssrf(
+        `try { const u = location.hash.slice(1); document.querySelector('#out').textContent = 'x'; fetch(u); } catch (e) {}`,
+      ),
+    ).toBe(false);
   });
 
   it.each([
