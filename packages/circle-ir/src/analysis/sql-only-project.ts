@@ -24,10 +24,10 @@ const SQL_LIBRARY_RE =
 
 /** Any word or call that hints at a store or library queried with objects, in code, a comment or a name. */
 const OBJECT_QUERY_STORE_RE =
-  /mongo|mongoose|\bbson\b|nedb|marsdb|tingodb|minimongo|meteor\/|couch|pouch|cosmos|documentdb|dynamo|firestore|firebase|\belastic(?:search)?\b|\bopensearch\b|rethink|arango|surreal|ravendb|orientdb|waterline|feathers|parse-server|beanie|odmantic|tinydb|\bmotor\b|pymodm|rxdb|typegoose|@loopback\/|cloudant|\bsequelize\b|typeorm|mikro-orm|@prisma\/|\b(?:from|require\s*\(|import\s*\(?)\s*['"](?:(?!drizzle-orm\/)[\w@/-]*mysql[\w/-]*|payload)['"]|\bstrapi\b|@directus\/|@keystone(?:-6|js)\/|@payloadcms\/|cassandra|scylla|astra-db|datastore|\bObjectId\b|\bget_collection\b|\.\s*collection\s*[(<]|['"](?:monk|nano|camo|mingo|sift|lokijs|lowdb)['"]|\$(?:where|ne|gt|regex|in|or)\b/i;
+  /mongo|mongoose|\bbson\b|nedb|marsdb|tingodb|minimongo|meteor\/|couch|pouch|cosmos|documentdb|dynamo|firestore|firebase|\belastic(?:search)?\b|\bopensearch\b|rethink|arango|surreal|ravendb|orientdb|waterline|feathers|parse-server|beanie|odmantic|tinydb|\bmotor\b|pymodm|rxdb|typegoose|@loopback\/|cloudant|\bsequelize\b|typeorm|mikro-orm|@prisma\/|\b(?:from|require\s*\(|import(?:\s*\()?)\s*['"](?:(?!drizzle-orm\/)[\w@/-]{0,40}mysql|payload['"])|\bstrapi\b|@directus\/|@keystone(?:-6|js)\/|@payloadcms\/|cassandra|scylla|astra-db|datastore|\bObjectId\b|\bget_collection\b|\.\s*collection\s*[(<]|['"](?:monk|nano|camo|mingo|sift|lokijs|lowdb)['"]|\$(?:where|ne|gt|regex|in|or)\b/i;
 
 /** The package of an import, JavaScript and TypeScript or Python. */
-const IMPORTED_RE = /\b(?:from|require\s*\(|import\s*\(?)\s*['"]([^'"\n]{1,80})['"]|^[ \t]*(?:from|import)[ \t]+([\w.]{1,80})/gm;
+const IMPORTED_RE = /\b(?:from|require\s*\(|import(?:\s*\()?)\s*['"]([^'"\n]{1,80})['"]|^[ \t]*(?:from|import)[ \t]+([\w.]{1,80})/gm;
 
 /** Does an import name such a store? For a file whose other words say little: a bundled library, or code beside one very long row. */
 function importsStore(code: string): boolean {
