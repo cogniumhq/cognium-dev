@@ -1765,7 +1765,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // PropertyValue.evaluateAttributeExpressions(...) runs NiFi EL against
   // user-controlled property values — if the property is attacker-influenced
   // the EL evaluation is a code-injection sink.
-  { method: 'evaluateAttributeExpressions', class: 'PropertyValue', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [] },
+  { method: 'evaluateAttributeExpressions', class: 'PropertyValue', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [], languages: ['java'] },
   { method: 'evaluateAttributeExpressions', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [], languages: ['java'] },
   // Groovy script execution
   { method: 'evaluate', class: 'GroovyShell', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },

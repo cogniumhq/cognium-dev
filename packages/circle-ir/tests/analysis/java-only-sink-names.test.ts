@@ -19,22 +19,33 @@ app.post('/f', (req, res) => {
 });
 `;
 
-  it.each([
-    ['a schedule check', 'if (!cron.validate(value)) return res.sendStatus(400);'],
-    ['a schema check', 'if (!schema.validator.isValid(value)) return res.sendStatus(400);'],
-    ['a message topic', 'admin.createTopic(value);'],
-    ['a click handler', 'menu.handleLink(value);'],
-  ])('JavaScript: %s', async (_what, body) => {
-    expect(await sinks(js(body), 'app.js', 'javascript')).toEqual([]);
+  // Each call is a sink of the type in Java.
+  const calls: Array<[call: string, sink: string]> = [
+    ['cron.validate(value)', 'xss validate'],
+    ['validator.isValid(value)', 'code_injection isValid'],
+    ['validator.isValid(value)', 'xss isValid'],
+    ['filter.isValid(value)', 'path_traversal isValid'],
+    ['admin.createTopic(value)', 'path_traversal createTopic'],
+    ['loader.resolveURI(value)', 'path_traversal resolveURI'],
+    ['builder.forFile(value)', 'path_traversal forFile'],
+    ['menu.handleLink(value)', 'xss handleLink'],
+    ['menu.handleDiv(value)', 'xss handleDiv'],
+    ['menu.handleImage(value)', 'xss handleImage'],
+    ['menu.handleHyperlinks(value)', 'xss handleHyperlinks'],
+    ['property.evaluateAttributeExpressions(value)', 'code_injection evaluateAttributeExpressions'],
+  ];
+
+  it.each(calls)('JavaScript: %s is no %s', async (call) => {
+    expect(await sinks(js(`${call};`), 'app.js', 'javascript')).toEqual([]);
+  });
+
+  it.each(calls)('Java: %s is %s', async (call, sink) => {
+    const code = `class A { void f(javax.servlet.http.HttpServletRequest request) throws Exception { String value = request.getParameter("s"); ${call}; } }`;
+    expect(await sinks(code, 'A.java', 'java')).toContain(sink);
   });
 
   it('Python: a form check', async () => {
     const code = 'from flask import request\n\ndef save(field, form):\n    name = request.form.get("name")\n    if name in request.form and not field.validate(name):\n        return None\n';
     expect(await sinks(code, 'app.py', 'python')).toEqual([]);
-  });
-
-  it('Java keeps them', async () => {
-    const code = 'class A { void f(javax.servlet.http.HttpServletRequest request, Validator v) { String s = request.getParameter("s"); v.validate(s); } }';
-    expect(await sinks(code, 'A.java', 'java')).toContain('xss validate');
   });
 });
