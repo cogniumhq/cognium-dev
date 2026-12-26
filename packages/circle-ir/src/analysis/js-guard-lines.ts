@@ -633,7 +633,7 @@ function depthChange(code: string): number {
  * The masked text of the statement that starts on line `l`, over the lines its
  * brackets span and the lines that go on with it: a next line that starts with
  * `.`, `?.`, `(` or `[` continues the expression (`await axios` then
- * `.get(u + m)`, #1897 review).
+ * `.get(u + m)`, #1897 review), also after empty and comment rows.
  */
 function statementFrom(code: readonly string[], l: number): string {
   let text = code[l]!;
@@ -644,7 +644,11 @@ function statementFrom(code: readonly string[], l: number): string {
       if (c === '(' || c === '[') open++;
       else if (c === ')' || c === ']') open--;
     }
-    if (open <= 0 && !/^\s*(?:\?\.(?!\d)|\.(?!\.)|[([])/.test(code[k + 1] ?? '')) break;
+    if (open > 0) continue;
+    // Empty rows and comment rows (blank in `code`) can sit before the continuation.
+    let next = k + 1;
+    while (next < Math.min(code.length, l + 20) && code[next]!.trim() === '') next++;
+    if (!/^\s*(?:\?\.(?!\d)|\.(?!\.)|[([])/.test(code[next] ?? '')) break;
   }
   return text;
 }
