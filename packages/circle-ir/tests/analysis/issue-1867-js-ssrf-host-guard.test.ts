@@ -29,6 +29,17 @@ describe('#1867 JS/TS ssrf host guard', () => {
       ['a value made only of it', ['const u = req.query.u;', START, "const target = u + '/v1';", 'await axios.get(target);']],
       ['a URL built from it', ['const u = req.query.u;', "if (!u.startsWith('https://api.example.com/')) {", '  return res.status(400).end();', '}', 'const url = new URL(u);', 'await axios.get(url.href);']],
       ['the tested value, another value used on its own line', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await axios.get(u);', 'res.send(String(m.length));']],
+      // A request value outside the URL and the options that form the target cannot move the request (#1897 review).
+      ['request headers passed on', ['const u = req.query.u;', START, 'await fetch(u, { headers: req.headers });']],
+      ['one request header passed on', ['const u = req.query.u;', START, 'await axios.get(u, { headers: { authorization: req.headers.authorization } });']],
+      ['query parameters from the request', ['const u = req.query.u;', START, 'await axios.get(u, { params: req.query });']],
+      ['a request body', ['const u = req.query.u;', START, 'await axios.post(u, { id: req.params.id });']],
+      ['a body built from another value', ['const u = req.query.u;', 'const m = req.query.m;', START, "await fetch(u, { method: 'POST', body: JSON.stringify({ m }) });"]],
+      ['a timeout from the request', ['const u = req.query.u;', START, 'await axios.get(u, { timeout: Number(req.query.t) });']],
+      ['a body written after the call', ['const u = req.query.u;', 'const m = req.query.m;', START, "require('https').request(u, { method: 'POST' }).end(m);"]],
+      ['a call on the client module', ['const u = req.query.u;', START, "require('https').get(u, (r) => r.pipe(res));"]],
+      ['options given by name', ['const u = req.query.u;', 'const opts = { headers: req.headers };', START, 'await axios.get(u, opts);']],
+      ['the URL in an options object', ['const u = req.query.u;', START, "await axios({ method: 'get', url: u, headers: req.headers });"]],
     ])('%s', async (_label, body) => {
       expect(await ssrf(handler(body))).toEqual([]);
     });
@@ -48,6 +59,15 @@ describe('#1867 JS/TS ssrf host guard', () => {
     });
     it('a local made of the checked value and another one', async () => {
       expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, 'const target = u + m;', 'await axios.get(target);']))).not.toEqual([]);
+    });
+    it('another value as the host in the options', async () => {
+      expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, 'await require(\'https\').request({ host: m, path: u });']))).not.toEqual([]);
+    });
+    it('a request value as the base URL in the options', async () => {
+      expect(await ssrf(handler(['const u = req.query.u;', START, 'await axios.get(u, { baseURL: req.query.b });']))).not.toEqual([]);
+    });
+    it('two URLs on one line, one of them unchecked', async () => {
+      expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, 'await Promise.all([axios.get(u), axios.get(m)]);']))).not.toEqual([]);
     });
     it('the checked name set again from the request', async () => {
       expect(await ssrf(handler(['let u = req.query.u;', START, 'u = req.query.v;', 'await axios.get(u);']))).not.toEqual([]);

@@ -2478,7 +2478,11 @@ function pythonFullmatchRejectGuardedLines(code: string): Set<number> {
  * made only of it, in its own block; a line that also reads another request
  * value or tainted name keeps its sink (#1867).
  */
-function jsSsrfHostGuardedLines(code: string, taint: JsGuardTaint): JsGuardLines {
+function jsSsrfHostGuardedLines(
+  code: string,
+  taint: JsGuardTaint,
+  focus?: (line: number, statement: string) => string | undefined,
+): JsGuardLines {
   const guards: JsRejectGuard[] = [];
   const lines = code.split('\n');
   const codeLines = jsCodeLines(lines);
@@ -2518,7 +2522,104 @@ function jsSsrfHostGuardedLines(code: string, taint: JsGuardTaint): JsGuardLines
     }
     guards.push({ startLine: i, endLine, names: [guardedVar] });
   }
-  return jsGuardCoveredLines(lines, guards, taint);
+  return jsGuardCoveredLines(lines, guards, taint, focus);
+}
+
+/** Options of an HTTP client that form the request's target (#1867). */
+const REQUEST_TARGET_KEYS = new Set(['url', 'uri', 'href', 'origin', 'protocol', 'host', 'hostname', 'port', 'path', 'pathname', 'baseurl', 'proxy', 'socketpath', 'agent']);
+
+/**
+ * The parts of the request call starting at `column` of the statement (masked
+ * text) that form its target: the first argument, and in an object literal
+ * argument the values of `url`, `host`, `path`, `baseURL`, `proxy` and the
+ * like. A spread or an options object given by name adds nothing. Undefined
+ * when the call cannot be read.
+ */
+function jsRequestTargetText(statement: string, column: number): string | undefined {
+  let i = column;
+  let args: string[] | undefined;
+  // The callee may be a chain with calls in it: `require('https').get(`.
+  for (;;) {
+    while (i < statement.length && /[\w$.?\s]/.test(statement[i]!)) i++;
+    if (statement[i] !== '(') return undefined;
+    const close = jsClosingBracket(statement, i);
+    if (close < 0) return undefined;
+    if (!/^\s*\??\.\s*[A-Za-z_$]/.test(statement.slice(close + 1))) { args = jsTopLevelParts(statement, i + 1); break; }
+    // `.get(u)` follows; but a client called as `request(u).on(…)` keeps its own arguments.
+    if (/^\s*\??\.\s*(?:on|once|end|then|catch|finally|pipe|write|setTimeout|abort|destroy)\b/.test(statement.slice(close + 1))) {
+      args = jsTopLevelParts(statement, i + 1);
+      break;
+    }
+    i = close + 1;
+  }
+  if (!args) return undefined;
+  const out: string[] = [];
+  args.forEach((arg, k) => {
+    const text = arg.trim();
+    if (text.startsWith('{')) {
+      const target = jsObjectTargetValues(text);
+      if (target === undefined) out.push(text);
+      else out.push(...target);
+    } else if (k === 0) out.push(text);
+  });
+  return out.join(' ');
+}
+
+/** The index of the bracket that closes the one at `open`, or -1. */
+function jsClosingBracket(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if ((c === ')' || c === ']' || c === '}') && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** The comma-separated parts from `from` up to the bracket that closes the list; undefined if it does not close. */
+function jsTopLevelParts(text: string, from: number): string[] | undefined {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = from;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0) { parts.push(text.slice(start, i)); return parts.filter(p => p.trim() !== ''); }
+      depth--;
+    } else if (c === ',' && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; }
+  }
+  return undefined;
+}
+
+/** The values of an object literal's target keys (`REQUEST_TARGET_KEYS`); a key that cannot be read counts. */
+function jsObjectTargetValues(object: string): string[] | undefined {
+  const entries = jsTopLevelParts(object, 1);
+  if (!entries) return undefined;
+  const out: string[] = [];
+  for (const entry of entries) {
+    const text = entry.trim();
+    if (text.startsWith('...')) continue;
+    const colon = jsTopLevelColon(text);
+    const key = (colon < 0 ? text : text.slice(0, colon)).trim();
+    const value = colon < 0 ? text : text.slice(colon + 1);
+    if (/^[A-Za-z_$][\w$]*$/.test(key)) {
+      if (REQUEST_TARGET_KEYS.has(key.toLowerCase())) out.push(value);
+    } else if (!/^(?:async\s+)?[A-Za-z_$][\w$]*\s*\(/.test(key)) out.push(value);
+  }
+  return out;
+}
+
+/** The index of the first `:` outside brackets, or -1. */
+function jsTopLevelColon(text: string): number {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ':' && depth === 0) return i;
+  }
+  return -1;
 }
 
 /**
@@ -4988,10 +5089,24 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // constrain the destination.
     if (['javascript', 'typescript'].includes(language)) {
       // #1867: only the tested value and values made of it; another request value on the line keeps the sink.
+      // Only the URL argument and the options that form the target count: a
+      // request value in the headers or the body cannot move the request.
+      const ssrfCalls = new Map<number, Array<number | undefined>>();
+      for (const sink of filtered) {
+        if (sink.type !== 'ssrf') continue;
+        const at = ssrfCalls.get(sink.line - 1) ?? [];
+        at.push(sink.callColumn);
+        ssrfCalls.set(sink.line - 1, at);
+      }
       const hostGuarded = jsSsrfHostGuardedLines(ctx.code, jsGuardTaint(
         ctx.code, langSources.jsTaintedVars.keys(), sources,
         text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
-      ));
+      ), (line, statement) => {
+        const columns = ssrfCalls.get(line);
+        if (!columns) return undefined;
+        const parts = columns.map(c => (c === undefined ? undefined : jsRequestTargetText(statement, c)));
+        return parts.every(p => p !== undefined) ? parts.join(' ') : undefined;
+      });
       if (hostGuarded.covered.size > 0) {
         filtered = filtered.filter(
           sink => !(sink.type === 'ssrf' && hostGuarded.covered.has(sink.line)),

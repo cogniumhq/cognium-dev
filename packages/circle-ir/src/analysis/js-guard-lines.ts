@@ -570,12 +570,15 @@ export interface JsGuardLines {
  * guarded through assignments made only of guarded names (`const q = n`,
  * `const p = 'x' + n`); an assignment of anything else ends it, the tested
  * name included. Names guarded by several guards add up. Also gives the names guarded on each line, so the flows of a line that is not
- * covered whole can still be told apart (`jsGuardedFlow`).
+ * covered whole can still be told apart (`jsGuardedFlow`). `focus`, given the
+ * 0-based line and the statement's text (literals blanked, columns kept on
+ * its first line), may return the part of it that counts for that line.
  */
 export function jsGuardCoveredLines(
   lines: readonly string[],
   guards: readonly JsRejectGuard[],
   taint: JsGuardTaint,
+  focus?: (line: number, statement: string) => string | undefined,
 ): JsGuardLines {
   const covered = new Set<number>();
   const guardedOut = new Map<number, Set<string>>();
@@ -670,7 +673,8 @@ export function jsGuardCoveredLines(
     // itself holds stays, as a sink of its own may sit there (`() => res.send(m)`).
     const whole = statementFrom(code, l);
     const first = whole.indexOf('\n');
-    const text = jsWithoutFunctions(whole, first < 0 ? whole.length : first);
+    // `focus`: the part of the statement that matters to the sinks there (#1867).
+    const text = ((t: string): string => focus?.(l, t) ?? t)(jsWithoutFunctions(whole, first < 0 ? whole.length : first));
     const clean = new Set([...names, ...(fixedAt.get(l) ?? [])]);
     if (clean.size > 0) guardedOut.set(l + 1, clean);
     if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, clean, taint)) covered.add(l + 1);
