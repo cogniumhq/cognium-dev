@@ -19,6 +19,8 @@ export interface JsBinding {
   exported?: string;
   /** A parameter: the function (or `catch`) it belongs to. A loop variable: the `for … of` / `for … in`. */
   owner?: SyntaxNode;
+  /** Where the name can be used: a function, a block, a loop or the whole file. */
+  scope: SyntaxNode;
   /** Where the name stands besides its declaration. */
   uses: SyntaxNode[];
 }
@@ -168,7 +170,7 @@ export class JsBindings {
         before.changes = true;
         return before;
       }
-      const made: JsBinding = { kind, init: init ?? undefined, part, changes: false, uses: [] };
+      const made: JsBinding = { kind, init: init ?? undefined, part, changes: false, scope, uses: [] };
       names.set(name.text, made);
       return made;
     };
