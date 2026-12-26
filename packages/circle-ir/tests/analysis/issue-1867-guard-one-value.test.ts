@@ -197,12 +197,20 @@ describe('#1867 Python: a second value next to a guarded one is reported', () =>
   });
 
   it('has the name of a guarded value in another function', async () => {
-    const other = `@app.route('/y')
-def y():
+    expect(await reported(`import os, re
+from flask import Flask, request
+app = Flask(__name__)
+@app.route('/x')
+def x():
     n = request.args.get('n')
+${indent(PG, '    ')}    os.system('ls ' + n)
+    return 'ok'
+@app.route('/y')
+def y():
+    n = request.args.get('k')
     os.system('ls ' + n)
-`;
-    expect(await python(`${PG}os.system('ls ' + n)`, other)).toEqual(['n']);
+    return 'ok'
+`, 'python')).toEqual(['n']);
   });
 
   it('is a parameter of the route', async () => {
