@@ -24,6 +24,7 @@ import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
 import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
+import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
@@ -2169,7 +2170,7 @@ export class CrossFileResolver {
         // via `dfg.chains`. Computed once per source (independent of the
         // call being tested).
         const reachable = sourceVar
-          ? this.collectTaintReachable(ir, sourceVar, source.line, filePath)
+          ? this.inlineSourceReachable(ir, source, sourceVar, filePath)
           : undefined;
         // Python has no data-flow graph: follow the source variable through
         // the locals the enclosing function derives from it, by text
@@ -2791,7 +2792,7 @@ export class CrossFileResolver {
         if (source.type === 'interprocedural_param') continue;
         const sourceVar = source.variable ?? this.inlineSourceLocalDef(ir, source, filePath);
         if (!sourceVar) continue;
-        const reachable = this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+        const reachable = this.inlineSourceReachable(ir, source, sourceVar, filePath);
         for (const call of ir.calls) {
           if (call.location.line < source.line || call.arguments.length < 2) continue;
           const carried = this.carriedArgPositions(ir, call, reachable);
@@ -4383,6 +4384,53 @@ export class CrossFileResolver {
     return this.getLocalDefVarAt(ir, source.line);
   }
 
+  /**
+   * The names and defs a source's value reaches. A JS/TS loop header with an
+   * inline source (`for (const [k, v] of Object.entries(req.query))`) binds
+   * every name of its pattern from it, not only the first (#1771). Only the
+   * names the header binds: a local the loop body defines on the same line
+   * (`{ const n = ledger.next(); … }`) is reached only through them.
+   */
+  private inlineSourceReachable(
+    ir: CircleIR,
+    source: TaintSource,
+    sourceVar: string,
+    filePath: string,
+  ): { names: Set<string>; defIds: Set<number> } {
+    const reachable = this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+    if (source.variable || (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript')) return reachable;
+    const text = this.sourceLines?.get(filePath)?.[source.line - 1] ?? '';
+    if (!/^\s*for\s*(?:await\s*)?\(/.test(text)) return reachable;
+    for (const d of ir.dfg.defs) {
+      if (d.line !== source.line || d.kind !== 'local' || !d.variable || d.variable === sourceVar) continue;
+      if (!jsLoopBindingAt(text, d.column)) continue;
+      const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
+      for (const n of more.names) reachable.names.add(n);
+      for (const id of more.defIds) reachable.defIds.add(id);
+    }
+    // A local a one-line body builds from a bound name (`{ const n = 'x' + v;
+    // run(n) }`). The chain walk stops at defs on a line with a cross-file
+    // call, so follow these here.
+    const bodyDefs = ir.dfg.defs.filter(d =>
+      d.line === source.line && d.kind === 'local' && !!d.variable && !jsLoopBindingAt(text, d.column));
+    if (bodyDefs.length === 0) return reachable;
+    const chains = ir.dfg.chains ?? [];
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const d of bodyDefs) {
+        if (reachable.defIds.has(d.id)) continue;
+        if (!chains.some(ch => ch.to_def === d.id && reachable.defIds.has(ch.from_def))) continue;
+        reachable.defIds.add(d.id);
+        reachable.names.add(d.variable);
+        const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
+        for (const n of more.names) reachable.names.add(n);
+        for (const id of more.defIds) reachable.defIds.add(id);
+        grew = true;
+      }
+    }
+    return reachable;
+  }
+
   private getLocalDefVarAt(ir: CircleIR, line: number): string | undefined {
     for (const def of ir.dfg.defs) {
       if (def.line === line && def.kind === 'local' && def.variable) return def.variable;
@@ -4589,7 +4637,15 @@ export class CrossFileResolver {
       u => u.line === callLine && u.variable === varName && u.def_id !== null,
     );
     if (!use || use.def_id === null) return false;
-    return !taintDefIds.has(use.def_id);
+    if (taintDefIds.has(use.def_id)) return false;
+    // JS/TS: a use after a loop or branch that may not run has a use record
+    // per reaching def at the same place (`let v = 'x'; for (v of q) {}
+    // run(v)`, #1771). Clobbered only when none of them carries the taint.
+    if (ir.meta.language === 'javascript' || ir.meta.language === 'typescript') {
+      return !ir.dfg.uses.some(u => u.line === callLine && u.column === use.column && u.variable === varName &&
+        u.def_id !== null && taintDefIds.has(u.def_id));
+    }
+    return true;
   }
 
   /**
@@ -5252,3 +5308,4 @@ function literalOnlyAssignment(line: string, variable: string): boolean {
   const m = new RegExp(`(?:^|[^\\w$.])${escapeRegExp(variable)}\\s*(?::[^=]+)?=(?!=)\\s*(.+?);?\\s*$`).exec(line);
   return m !== null && LITERAL_RHS.test(m[1]!.trim());
 }
+

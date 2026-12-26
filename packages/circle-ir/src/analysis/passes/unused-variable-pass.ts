@@ -25,6 +25,8 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import { isCompoundAssignmentDef } from '../../graph/scope-graph.js';
+import type { DFGDef } from '../../types/index.js';
+import { jsLoopBindingAt } from '../js-loop-binding.js';
 
 /** Variable names that are intentionally declared-but-not-read. */
 const SKIP_NAMES = new Set([
@@ -93,6 +95,18 @@ export class UnusedVariablePass implements AnalysisPass<UnusedVariableResult> {
       }
     }
 
+    // A `for (const …)` / `for (let …)` binding is gone after its loop, so it
+    // does not overwrite an outer variable of the same name read after the
+    // loop (#1771). Loops are looked up by their header line.
+    let loops: Array<{ start_line: number; end_line: number }> | undefined;
+    const loopBindingGoneBy = (d: DFGDef, line: number): boolean => {
+      const binding = jsLoopBindingAt(codeLines[d.line - 1] ?? '', d.column);
+      if (!binding?.blockScoped) return false;
+      loops ??= graph.loopBodies();
+      const ends = loops.filter(l => l.start_line === d.line).map(l => l.end_line);
+      return ends.length > 0 && Math.max(...ends) < line;
+    };
+
     for (const def of defs) {
       if (def.kind !== 'local') continue;
 
@@ -158,12 +172,12 @@ export class UnusedVariablePass implements AnalysisPass<UnusedVariableResult> {
           const usedBeforeNextDef = idxLines !== null
             ? idxLines.some(ln =>
                 ln !== def.line && !otherDefLines.has(ln) &&
-                !otherDefs.some(d => d.line > def.line && d.line < ln))
+                !otherDefs.some(d => d.line > def.line && d.line < ln && !loopBindingGoneBy(d, ln)))
             : codeLines.some((line, idx) => {
                 const lineNum = idx + 1;
                 if (lineNum === def.line || otherDefLines.has(lineNum)) return false;
                 if (!namePattern!.test(line)) return false;
-                return !otherDefs.some(d => d.line > def.line && d.line < lineNum);
+                return !otherDefs.some(d => d.line > def.line && d.line < lineNum && !loopBindingGoneBy(d, lineNum));
               });
           if (usedBeforeNextDef) continue;
         } else {

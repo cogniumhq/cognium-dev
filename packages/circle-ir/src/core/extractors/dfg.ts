@@ -339,12 +339,10 @@ function insideJavaBody(node: Node): boolean {
  */
 function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
   jsUpdateOwnUses = new Map();
-  jsPatternBindings = collectJsPatternBindings(tree.rootNode);
   try {
     return buildJavaScriptDFGBody(tree, cache);
   } finally {
     jsUpdateOwnUses = new Map();
-    jsPatternBindings = new Map();
   }
 }
 
@@ -531,54 +529,13 @@ let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
 let jsUpdateOwnUses = new Map<number, Set<number>>();
 
 /**
- * JS/TS: line → the names a destructuring pattern on that line binds
- * (`for (const [k, v] of …)`, `const { a } = …`, `({ name }) => …`). The graph
- * makes no definition for these.
- */
-let jsPatternBindings = new Map<number, Set<string>>();
-
-/** Parents under which an identifier in a pattern is a name the pattern binds. */
-const JS_PATTERN_BINDING_PARENTS = new Set([
-  'array_pattern', 'object_pattern', 'pair_pattern', 'rest_pattern', 'assignment_pattern', 'object_assignment_pattern',
-]);
-
-function collectJsPatternBindings(root: Node): Map<number, Set<string>> {
-  const out = new Map<number, Set<string>>();
-  const add = (n: Node) => {
-    const line = n.startPosition.row + 1;
-    const names = out.get(line) ?? new Set<string>();
-    names.add(getNodeText(n));
-    out.set(line, names);
-  };
-  for (const type of ['object_pattern', 'array_pattern']) {
-    for (const pattern of findNodes(root, type)) {
-      walkTree(pattern, (n) => {
-        const parent = n.parent;
-        if (!parent || !JS_PATTERN_BINDING_PARENTS.has(parent.type)) return;
-        if (n.type === 'shorthand_property_identifier_pattern') add(n);
-        else if (n.type === 'identifier') {
-          // `{ key: name }` binds `name`; `a = DEFAULT` binds `a`, not `DEFAULT`.
-          if (parent.type === 'pair_pattern' && parent.childForFieldName('value')?.id !== n.id) return;
-          if ((parent.type === 'assignment_pattern' || parent.type === 'object_assignment_pattern')
-            && parent.childForFieldName('left')?.id !== n.id) return;
-          add(n);
-        }
-      });
-    }
-  }
-  return out;
-}
-
-/**
  * The uses an in-place update links to, or undefined to link every use on its
- * line. Every use stays linked when the update reads a name the same line
- * binds without a link to its value:
- * - a destructuring pattern's name (`for (const { name } of req.body.items)
- *   h += name;`), which has no definition;
- * - a callback parameter (`items.forEach(({ name }) => { h += name; })`),
- *   whose value comes from the call on the line.
- * A name with no definition for another reason (a global, an undeclared
- * constant, a called function) keeps the update to its own uses (#1766).
+ * line. Every use stays linked when the update reads a callback parameter
+ * bound on the same line (`items.forEach(({ name }) => { h += name; })`),
+ * whose value comes from the call on the line. A name with no definition (a
+ * global, an undeclared constant, a called function) keeps the update to its
+ * own uses (#1766). A name a loop pattern binds (`for (const [k, v] of …)`)
+ * has a definition linked to the iterated value (#1771).
  */
 function restrictedOwnUses(
   defId: number,
@@ -588,7 +545,7 @@ function restrictedOwnUses(
   const own = jsUpdateOwnUses.get(defId);
   if (!own) return undefined;
   const lineBound = (u: DFGUse): boolean => {
-    if (u.def_id === null) return jsPatternBindings.get(u.line)?.has(u.variable) ?? false;
+    if (u.def_id === null) return false;
     const d = defById.get(u.def_id);
     return d?.kind === 'param' && d.line === u.line;
   };
@@ -776,6 +733,7 @@ function processStatement(
     case 'while_statement':
     case 'do_statement': {
       // Process loop variable definitions (Java: enhanced for, JS: for-in/for-of)
+      let loopScopePushed = false;
       if (stmt.type === 'enhanced_for_statement') {
         const varName = stmt.childForFieldName('name');
         if (varName) {
@@ -798,6 +756,31 @@ function processStatement(
       } else if (isJavaScript && (stmt.type === 'for_in_statement' || stmt.type === 'for_of_statement')) {
         // Handle for-in/for-of in JavaScript
         const left = stmt.childForFieldName('left');
+        // The iterated value is read before the loop binds its names, so a
+        // name it reads is the one from outside the loop (#1771).
+        const right = stmt.childForFieldName('right');
+        if (right) {
+          const rightUses = extractUses(right, useId, scopeStack, isJavaScript);
+          uses.push(...rightUses.uses);
+          useId = rightUses.nextId;
+        }
+        // The loop binds its names in a scope of its own. `for (const …)` /
+        // `for (let …)` declares them there: after the loop, a name it shadowed
+        // is the outer binding again. `var` and a bare target (`for (v of …)`,
+        // `for ({ name } of …)`) assign the enclosing binding, and the loop may
+        // not run, so after it the loop's value sits beside the earlier one.
+        const kind = stmt.childForFieldName('kind');
+        const kindText = kind ? getNodeText(kind) : '';
+        const blockScoped = kindText === 'const' || kindText === 'let' || left?.type === 'lexical_declaration';
+        if (left) {
+          scopeStack.push(new Map());
+          loopScopePushed = true;
+        }
+        const bind = (def: DFGDef): void => {
+          defs.push(def);
+          currentScope(scopeStack).set(def.variable, def.id);
+          if (blockScoped) markDeclared(currentScope(scopeStack), def.variable);
+        };
         if (left) {
           if (left.type === 'identifier') {
             const def: DFGDef = {
@@ -807,8 +790,14 @@ function processStatement(
               column: left.startPosition.column,
               kind: 'local',
             };
-            defs.push(def);
-            currentScope(scopeStack).set(def.variable, def.id);
+            bind(def);
+          } else if (left.type === 'object_pattern' || left.type === 'array_pattern') {
+            // `for (const [k, v] of …)`, `for (const { name } of …)`: each name
+            // the pattern binds is defined on the loop line, so it is linked
+            // to the iterated value like a plain loop variable (#1771).
+            const patternDefs = extractDestructuringDefs(left, defId);
+            defId += patternDefs.length;
+            for (const def of patternDefs) bind(def);
           } else if (left.type === 'lexical_declaration' || left.type === 'variable_declaration') {
             // const x of array
             const declarators = findNodes(left, 'variable_declarator');
@@ -822,19 +811,12 @@ function processStatement(
                   column: nameNode.startPosition.column,
                   kind: 'local',
                 };
-                defs.push(def);
-                currentScope(scopeStack).set(def.variable, def.id);
+                bind(def);
               }
             }
           }
         }
 
-        const right = stmt.childForFieldName('right');
-        if (right) {
-          const rightUses = extractUses(right, useId, scopeStack, isJavaScript);
-          uses.push(...rightUses.uses);
-          useId = rightUses.nextId;
-        }
       }
 
       // Process condition
@@ -853,6 +835,16 @@ function processStatement(
         uses.push(...result.uses);
         defId = result.nextDefId;
         useId = result.nextUseId;
+      }
+      if (loopScopePushed) {
+        const popped = scopeStack.pop()!;
+        // A `var` / bare loop name with no earlier binding is first bound by
+        // the loop; it stays bound after it.
+        const top = currentScope(scopeStack);
+        for (const [name, id] of popped) {
+          if (!declaredNames.get(popped)?.has(name) && !scopeStack.some((scope) => scope.has(name))) top.set(name, id);
+        }
+        carryBranchDefsOut(popped, scopeStack, false);
       }
       break;
     }
@@ -1658,6 +1650,28 @@ function isDestructuringDefaultPattern(type: string): boolean {
 }
 
 /**
+ * The definitions one element of a destructuring pattern makes: a name, a
+ * name or nested pattern with a default (`b = ''`, `{ c } = {}`), or a nested
+ * pattern (#1771).
+ */
+function patternElementDefs(node: Node, startId: number): DFGDef[] {
+  if (node.type === 'identifier') {
+    return [{
+      id: startId,
+      variable: getNodeText(node),
+      line: node.startPosition.row + 1,
+      column: node.startPosition.column,
+      kind: 'local',
+    }];
+  }
+  if (node.type === 'assignment_pattern') {
+    const left = node.childForFieldName('left');
+    return left ? patternElementDefs(left, startId) : [];
+  }
+  return extractDestructuringDefs(node, startId);
+}
+
+/**
  * Extract definitions from destructuring patterns.
  */
 function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
@@ -1680,20 +1694,12 @@ function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
         });
       } else if (child.type === 'pair_pattern') {
         // { key: value }
+        // `{ key: b }`, `{ key: b = '' }`, `{ key: { c } = {} }` (#1771)
         const valueNode = child.childForFieldName('value');
-        if (valueNode && valueNode.type === 'identifier') {
-          defs.push({
-            id: id++,
-            variable: getNodeText(valueNode),
-            line: valueNode.startPosition.row + 1,
-            column: valueNode.startPosition.column,
-            kind: 'local',
-          });
-        } else if (valueNode) {
-          // Nested destructuring
-          const nestedDefs = extractDestructuringDefs(valueNode, id);
-          defs.push(...nestedDefs);
-          id += nestedDefs.length;
+        if (valueNode) {
+          const elementDefs = patternElementDefs(valueNode, id);
+          defs.push(...elementDefs);
+          id += elementDefs.length;
         }
       } else if (child.type === 'rest_pattern') {
         // { ...rest }
@@ -1754,17 +1760,10 @@ function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
           });
         }
       } else if (isDestructuringDefaultPattern(child.type)) {
-        // [x = defaultValue]
-        const leftNode = child.childForFieldName('left');
-        if (leftNode && leftNode.type === 'identifier') {
-          defs.push({
-            id: id++,
-            variable: getNodeText(leftNode),
-            line: leftNode.startPosition.row + 1,
-            column: leftNode.startPosition.column,
-            kind: 'local',
-          });
-        }
+        // [x = defaultValue], [{ c } = {}] (#1771)
+        const elementDefs = patternElementDefs(child, id);
+        defs.push(...elementDefs);
+        id += elementDefs.length;
       } else if (child.type === 'object_pattern' || child.type === 'array_pattern') {
         // Nested destructuring
         const nestedDefs = extractDestructuringDefs(child, id);
