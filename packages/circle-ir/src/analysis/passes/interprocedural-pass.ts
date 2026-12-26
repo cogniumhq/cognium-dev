@@ -31,7 +31,7 @@ import { attachSourceLineCode } from '../taint-matcher.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { reportUncheckedValues } from '../guarded-values.js';
-import { identifierOutsideSanitizerCalls } from '../taint-propagation.js';
+import { identifierOutsideSanitizerCalls, jsInlineReadOutsideSanitizerCalls } from '../taint-propagation.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
 
 export interface InterproceduralPassResult {
@@ -463,10 +463,12 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
           // operand beside it still flows (#641).
           if (
             sinkVar &&
-            identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type)
+            identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type, ctx.language === 'javascript' || ctx.language === 'typescript' ? sinks : undefined)
           ) {
             continue;
           }
+          if ((ctx.language === 'javascript' || ctx.language === 'typescript') && sinkVar === '<inline>' &&
+            jsInlineReadOutsideSanitizerCalls(f, sources, callsAtSink, sansAtSink, sinks)) continue;
           return false;
         }
         return true;

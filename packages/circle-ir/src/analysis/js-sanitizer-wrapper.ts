@@ -46,9 +46,10 @@ interface Definitions {
   extended: Map<string, string>;
 }
 
-const REQUEST_NAMES = /^(?:req|request|res|response|reply|ctx|context|event)$/;
-/** How many names and properties are followed to find what a receiver is. */
-const MAX_RECEIVER_STEPS = 8;
+/** How many names and properties are read to find what the receiver of one call is; past that it is unknown. */
+const MAX_RECEIVER_READS = 400;
+/** A member name with more definitions than this is not followed. */
+const MAX_MEMBERS = 50;
 
 function definitions(root: SyntaxNode, names: JsBindings): Definitions {
   const found: Definitions = { free: new Map(), members: new Map(), extended: new Map() };
@@ -111,48 +112,87 @@ function className(names: JsBindings, node: SyntaxNode): string | undefined {
   return up?.type === 'variable_declarator' ? up.childForFieldName('name')?.text : undefined;
 }
 
-/** Can the receiver of a call be the object or class that has the member? */
-function canBe(names: JsBindings, defined: Definitions, receiver: SyntaxNode | null | undefined, holder: Holder, steps = MAX_RECEIVER_STEPS): boolean {
-  const node = unwrap(receiver ?? null);
-  if (!node || steps === 0) return false;
-  const again = (next: SyntaxNode | null | undefined): boolean => canBe(names, defined, next, holder, steps - 1);
-  const isClass = (name: string | undefined): boolean => {
-    const wanted = typeof holder === 'string' ? /^([\w$]+)\.prototype$/.exec(holder)?.[1] : className(names, holder);
-    for (let at = name, n = 0; at && n < MAX_RECEIVER_STEPS; at = defined.extended.get(at), n++) if (at === wanted) return true;
-    return false;
+/** What the receiver of a call can be. */
+interface Receiver {
+  /** Anything: `this`, or a value that comes from outside the file's view. */
+  unknown: boolean;
+  /** Object literals and other values, by node. */
+  nodes: Set<number>;
+  /** Instances of these classes, or the classes themselves. */
+  classes: Set<string>;
+  /** Members as they are written: `req.app.locals`. */
+  members: string[];
+}
+
+function receiverOf(names: JsBindings, defined: Definitions, receiver: SyntaxNode): Receiver {
+  const is: Receiver = { unknown: false, nodes: new Set(), classes: new Set(), members: [] };
+  const open: SyntaxNode[] = [receiver];
+  const read = (next: SyntaxNode | null | undefined): void => {
+    if (next && open.length < MAX_RECEIVER_READS) open.push(next);
+  };
+  const isA = (name: string): void => {
+    for (let at: string | undefined = name; at && !is.classes.has(at); at = defined.extended.get(at)) is.classes.add(at);
   };
   /** What a property of the name is given anywhere in the file. */
-  const property = (name: string | undefined): boolean =>
-    (defined.members.get(name ?? '') ?? []).some(({ value }) => again(value));
-  if (typeof holder === 'string' && (node.text === holder || node.text.endsWith(`.${holder}`))) return true;
-  if (typeof holder !== 'string' && node.id === holder.id) return true;
-  switch (node.type) {
-    case 'this': return true;
-    case 'identifier':
-    case 'shorthand_property_identifier': {
+  const property = (name: string | undefined): void => {
+    const given = defined.members.get(name ?? '') ?? [];
+    if (given.length <= MAX_MEMBERS) for (const { value } of given) read(value);
+  };
+  /** What the calls in the file give a parameter, and its type. A callback's parameter is known from neither. */
+  const parameter = (name: string, fn: SyntaxNode | undefined): void => {
+    const list = fn?.childForFieldName('parameters')?.namedChildren.filter((p) => p && p.type !== 'comment') ?? [];
+    const at = list.findIndex((p) => (p!.childForFieldName('pattern') ?? p!.childForFieldName('left') ?? p!).text === name);
+    if (!fn || at < 0) return;
+    const type = /^:\s*([\w$]+)$/.exec(list[at]!.childForFieldName('type')?.text ?? '')?.[1];
+    if (type) isA(type);
+    const called = className(names, fn);
+    const calls = called ? names.callsNamed(called) : [];
+    if (calls.length <= MAX_MEMBERS) for (const call of calls) read(callArguments(call)[at]);
+  };
+  while (open.length > 0 && !is.unknown && is.nodes.size < MAX_RECEIVER_READS) {
+    const node = unwrap(open.pop()!);
+    if (!node || is.nodes.has(node.id)) continue;
+    is.nodes.add(node.id);
+    if (node.type === 'this') is.unknown = true;
+    else if (NAME.test(node.type)) {
       const binding = names.of(node);
-      if (!binding || binding.kind === 'import' || binding.kind === 'function') return false;
-      if (binding.kind === 'class') return isClass(node.text);
-      if (binding.kind === 'param') return !REQUEST_NAMES.test(node.text);
-      if (binding.part) return property(node.text);
+      is.members.push(node.text);
+      if (!binding || binding.kind === 'import' || binding.kind === 'function') continue;
+      if (binding.kind === 'class') isA(node.text);
+      else if (binding.kind === 'param') parameter(node.text, binding.owner);
+      else if (binding.part) property(node.text);
       // `let u; u = new U();`
-      return !binding.init || /^(?:null|undefined)$/.test(binding.init.text) || again(binding.init);
-    }
-    case 'new_expression': return isClass(calledName(node));
-    case 'member_expression': {
-      const on = unwrap(node.childForFieldName('object'));
-      return on?.type === 'this' || property(node.childForFieldName('property')?.text);
-    }
-    case 'call_expression': {
+      else if (!binding.init || /^(?:null|undefined)$/.test(binding.init.text)) is.unknown = true;
+      else read(binding.init);
+    } else if (node.type === 'new_expression') isA(calledName(node));
+    else if (node.type === 'member_expression') {
+      is.members.push(node.text);
+      if (unwrap(node.childForFieldName('object'))?.type === 'this') is.unknown = true;
+      else property(node.childForFieldName('property')?.text);
+    } else if (node.type === 'call_expression') {
       const callee = unwrap(node.childForFieldName('function'));
-      if (/^Object\.(?:freeze|seal|assign|create)$/.test(callee?.text ?? '')) return callArguments(node).some(again);
+      if (/^Object\.(?:freeze|seal|assign|create)$/.test(callee?.text ?? '')) callArguments(node).forEach(read);
       // `makeHelpers()` of this file.
-      return callee?.type === 'identifier' && defined.free.has(callee.text);
+      else if (callee?.type === 'identifier' && defined.free.has(callee.text)) is.unknown = true;
+    } else if (node.type === 'ternary_expression') {
+      read(node.childForFieldName('consequence'));
+      read(node.childForFieldName('alternative'));
+    } else if (node.type === 'binary_expression') {
+      read(node.childForFieldName('left'));
+      read(node.childForFieldName('right'));
     }
-    case 'ternary_expression': return again(node.childForFieldName('consequence')) || again(node.childForFieldName('alternative'));
-    case 'binary_expression': return again(node.childForFieldName('left')) || again(node.childForFieldName('right'));
-    default: return false;
   }
+  return is;
+}
+
+/** Can the receiver of a call be the object or class that has the member? */
+function canBe(names: JsBindings, is: Receiver, holder: Holder): boolean {
+  if (is.unknown) return true;
+  if (typeof holder === 'string') {
+    const prototype = /^([\w$]+)\.prototype$/.exec(holder)?.[1];
+    return prototype ? is.classes.has(prototype) : is.members.some((text) => text === holder || text.endsWith(`.${holder}`));
+  }
+  return is.nodes.has(holder.id) || is.classes.has(className(names, holder) ?? '');
 }
 
 /** The expressions a function returns, without those of the functions in it. */
@@ -236,16 +276,18 @@ export function jsSanitizerWrappers(root: SyntaxNode, bindings: () => JsBindings
     // `lib.clean(x)`, or a `clean` that is a parameter or comes from elsewhere.
     if (!callee || binding?.kind === 'import' || /^require\(/.test(binding?.init?.text ?? '')) return [];
     if (!owner && (binding?.kind === 'param' || binding?.part)) return [];
-    const meant: SyntaxNode[] = owner ? [] : free.get(method) ?? [];
-    for (const { value, holder } of owner ? members.get(method) ?? [] : []) {
-      if (!canBe(names, defined, owner, holder)) continue;
-      // `{ clean }`, `exports.clean = clean`
-      if (NAME.test(value.type) && free.has(value.text)) meant.push(...free.get(value.text)!);
-      else meant.push(value);
-    }
-    return meant.map((fn) => {
+    const wrapper = (fn: SyntaxNode): JsWrapper | null => {
       if (!known.has(fn.id)) known.set(fn.id, wrapperOf(names, fn));
       return known.get(fn.id)!;
-    });
+    };
+    if (!owner) return (free.get(method) ?? []).map(wrapper);
+    // `{ clean }`, `exports.clean = clean`
+    const sameName = members.get(method) ?? [];
+    if (sameName.length > MAX_MEMBERS) return [null];
+    const candidates = sameName.map(({ value, holder }) =>
+      ({ holder, found: ((NAME.test(value.type) && free.get(value.text)) || [value]).map(wrapper) }));
+    if (!candidates.some(({ found }) => found.some((w) => w))) return [null];
+    const is = receiverOf(names, defined, owner);
+    return candidates.filter(({ holder }) => canBe(names, is, holder)).flatMap(({ found }) => found);
   };
 }

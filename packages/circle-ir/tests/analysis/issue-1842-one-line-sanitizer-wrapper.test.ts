@@ -66,6 +66,7 @@ describe.each<[Language]>([['javascript'], ['typescript']])('#1842 %s: a short w
     ['function set on the exports', 'exports.clean = (s) => escapeHtml(s);', 'exports.clean(name)'],
     ['function set on the app', 'app.locals.clean = (s) => escapeHtml(s);', 'req.app.locals.clean(name)'],
     ['method of an object set on the request', 'const u = { clean: (s) => escapeHtml(s) };\napp.use((req, res, next) => { req.helpers = u; next(); });', 'req.helpers.clean(name)'],
+    ['method of an object given to a function', 'const o = { clean: (s) => escapeHtml(s) };\nfunction use(u, x) { return u.clean(x); }', 'use(o, name)'],
     ['method of the right one of two classes', 'class A { clean(s) { return escapeHtml(s); } }\nclass B { clean(s) { return s; } }\nconst u = new A();', 'u.clean(name)'],
     ['number', 'const clean = (s) => Number(s);', 'clean(name)', `${HTML}\n  ${SQL}`],
     ['only listed characters', "const clean = (s) => s.replace(/[^a-z0-9]/g, '');", 'clean(name)', `${HTML}\n  ${SQL}`],
@@ -97,6 +98,8 @@ describe.each<[Language]>([['javascript'], ['typescript']])('#1842 %s: a short w
     ['a member of a request value', 'function clean(s) { return escapeHtml(s); }', 'name.clean(name)'],
     ['a member of a request value, beside an object', 'const o = { clean(s) { return escapeHtml(s); } };', 'name.clean(name)'],
     ['a member of the request, beside a class', 'class U { clean(s) { return escapeHtml(s); } }', 'req.clean(name)'],
+    ['a member of a parameter, beside an object', 'const o = { clean(s) { return escapeHtml(s); } };\nconst use = (u, x) => u.clean(x);', 'use(other, name)'],
+    ['a member of the parameter of a callback', 'const o = { clean(s) { return escapeHtml(s); } };', 'await load((u) => u.clean(name))'],
     ['another object has a member of the name', 'const o = { clean(s) { return escapeHtml(s); } };\nconst u = { clean: (s) => s };', 'u.clean(name)'],
     ['two functions that only call each other', 'const clean = (s) => again(s);\nconst again = (s) => clean(s);'],
     ['a raw value beside the call', 'const clean = (s) => escapeHtml(s);', 'clean(name) + id'],
@@ -127,27 +130,71 @@ it('#1842 the wrapper is listed like one with a line for its return', async () =
   expect(short).toEqual(await listed('function clean(s) {\n  return escapeHtml(s);\n}'));
 });
 
-describe('#1842 source, wrapper and sink in a handler on one line', () => {
+describe('#1842 a handler on one line', () => {
   const REDACT = "function redact(s) { return String(s).replace(/[\\r\\n\\t]/g, '_'); }\n";
   const LINES = "function redact(s) {\n  return String(s).replace(/[\\r\\n\\t]/g, '_');\n}\n";
-  const route = (body: string): string => `app.get('/x', (req, res) => { ${body} res.end('ok'); });\n`;
+  const CLEAN = 'function clean(s) { return escapeHtml(s); }\n';
+  const route = (body: string): string => `app.get('/x', (req, res) => { ${body} });\n`;
 
   it.each<[string, string]>([
-    ['one line', `${REDACT}${route("console.log('user=%s', redact(req.query.user));")}`],
-    ['three lines', `${LINES}${route("console.log('user=%s', redact(req.query.user));")}`],
+    ['one line', `${REDACT}${route("console.log('user=%s', redact(req.query.user)); res.end('ok');")}`],
+    ['three lines', `${LINES}${route("console.log('user=%s', redact(req.query.user)); res.end('ok');")}`],
     ['function expression', `${REDACT}app.get('/x', function (req, res) { console.log('user=%s', redact(req.query.user)); res.end('ok'); });\n`],
-    ['the request is read again elsewhere', `${REDACT}${route("console.log('user=%s', redact(req.query.user)); count(req.query.id);")}`],
-    ['HTML', `const clean = (s) => escapeHtml(s);\n${route("res.send('<p>' + clean(req.query.user));")}`],
+    ['async handler', `${REDACT}app.get('/x', async (req, res) => { console.log('user=%s', redact(req.query.user)); await save(1); res.end('ok'); });\n`],
+    ['another call reads the request', `${REDACT}${route("console.log('user=%s', redact(req.query.user)); count(req.query.id);")}`],
+    ['the test of an if reads the request', `${REDACT}${route("if (req.query.user) { console.log('user=%s', redact(req.query.user)); }")}`],
+    ['a local reads the request', `${REDACT}${route("const id = req.query.id; console.log('user=%s', redact(req.query.user)); count(id);")}`],
+    ['HTML', `${CLEAN}${route("res.send('<p>' + clean(req.query.user));")}`],
+    ['HTML without a wrapper', route("res.send('<p>' + escapeHtml(req.query.user));")],
+    ['HTML from a local', `${CLEAN}${route("const u = req.query.user; res.send('<p>' + clean(u));")}`],
   ])('is quiet: %s', async (_name, code) => {
     expect(await sinks(code, 'javascript')).toEqual([]);
   });
 
-  it.each<[string, string, string]>([
-    ['the raw value beside the call', "console.log('user=%s', redact(req.query.user) + req.query.id);", 'log_injection'],
-    ['the raw value in another argument', "console.log('user=%s', redact(req.query.user), req.query.id);", 'log_injection'],
-    ['another call without the wrapper', "count(redact(req.query.id)); exec('ls ' + req.query.user);", 'command_injection'],
-  ])('is reported: %s', async (_name, body, want) => {
-    expect(await sinks(`${REDACT}${route(body)}`, 'javascript')).toEqual([want]);
+  describe.each<[string, string, string]>([['with a wrapper', CLEAN, 'clean'], ['without a wrapper', '', 'escapeHtml']])('%s', (_kind, defs, clean) => {
+    it.each<[string, string]>([
+      ['a later statement writes the raw value', `const u = req.query.user; res.write(${clean}(u)); res.write(u); res.end();`],
+      ['the raw value stands beside a cleaned local', `const u = req.query.user; const v = ${clean}(u); res.send('<p>' + v + u);`],
+      ['the cleaned local is written first', `const u = req.query.user; const v = ${clean}(u); res.send('<p>' + v); res.write(u);`],
+      ['the value from a pattern', `const { a } = req.query; res.write(${clean}(a)); res.write(a); res.end();`],
+    ])('is reported: %s', async (_name, body) => {
+      expect(await sinks(`${defs}${route(body)}`, 'javascript')).toEqual(['xss']);
+    });
+
+    it.each<[string, string]>([
+      ['a later statement writes the raw value', `const u = req.query.user;\n  res.write(${clean}(u)); res.write(u);\n  res.end();`],
+    ])('is reported on one line of a longer handler: %s', async (_name, body) => {
+      expect(await sinks(`${defs}${route(body)}`, 'javascript')).toEqual(['xss']);
+    });
+
+    it('is reported: an async handler', async () => {
+      const code = `${defs}app.post('/x', async function (req, res) { const u = req.body.user; await db.save(${clean}(u)); res.send('<b>' + u + '</b>'); });\n`;
+      expect(await sinks(code, 'javascript')).toEqual(['xss']);
+    });
+
+    it('is reported: another kind of sink', async () => {
+      expect(await sinks(`${defs}${route(`res.write(${clean}(req.query.a)); exec('ls ' + req.query.a); res.end();`)}`, 'javascript')).toEqual(['command_injection']);
+    });
+  });
+
+  // The request is read in the sink call itself. Without a wrapper the name
+  // `escapeHtml` on the line is enough to drop the sink, as before.
+  it.each<[string, string]>([
+    ['an earlier statement writes the raw value', `res.write('<p>' + req.query.user); res.end(clean(req.query.user));`],
+    ['after a loop', `for (let i = 0; i < 2; i++) { res.write(clean(req.query.a)); } res.end(req.query.a);`],
+    ['in the other branch', `if (req.query.x) { res.write(clean(req.query.a)); } else { res.write(req.query.a); }`],
+    ['through a list', `const rows = []; rows.push(req.query.a); res.write(clean(req.query.a)); res.write(rows.join(''));`],
+    ['the raw value beside the call', `res.send(clean(req.query.a) + req.query.b);`],
+  ])('is reported with a wrapper, from the request itself: %s', async (_name, body) => {
+    expect(await sinks(`${CLEAN}${route(body)}`, 'javascript')).toEqual(['xss']);
+  });
+
+  it.each<[string, string]>([
+    ['the raw value beside the call', "console.log('user=%s', redact(req.query.user) + req.query.id);"],
+    ['the raw value in another argument', "console.log('user=%s', redact(req.query.user), req.query.id);"],
+    ['the raw value in a later statement', "console.log('user=%s', redact(req.query.user)); console.log('raw=' + req.query.user);"],
+  ])('is reported in a log: %s', async (_name, body) => {
+    expect(await sinks(`${REDACT}${route(body)}`, 'javascript')).toEqual(['log_injection']);
   });
 });
 

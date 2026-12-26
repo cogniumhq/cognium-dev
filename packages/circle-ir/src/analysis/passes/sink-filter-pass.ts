@@ -3819,7 +3819,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           );
           const rawOperand = sources.some(s =>
             !!s.variable &&
-            identifierOutsideSanitizerCalls(s.variable, callsAtSink, covering, sink.type),
+            identifierOutsideSanitizerCalls(s.variable, callsAtSink, covering, sink.type, filtered),
           );
           if (!rawOperand) return false;
         }
@@ -6128,10 +6128,10 @@ export function filterSanitizedSinks(
     // A raw source operand keeps the sink (#641). The fully wrapped twin,
     // and a sanitizer call with no known source operand, still drops it.
     for (const variable of sourceVars) {
-      if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type)) return true;
+      if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type, jsLike ? sinks : undefined)) return true;
     }
     for (const root of inlineRoots.get(sink.line) ?? []) {
-      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type)) return true;
+      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type, jsLike ? sinks : undefined)) return true;
     }
 
     for (const san of covering) {
