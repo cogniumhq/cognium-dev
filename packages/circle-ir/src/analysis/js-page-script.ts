@@ -22,7 +22,8 @@ const RUNS_ELSEWHERE_RE = new RegExp([
   /\b(?:app|router|server|fastify|http|https)\s*\.\s*(?:get|post|put|patch|delete|all|use|route|listen|on)\s*\(/,
   /\.\s*on\s*\(\s*['"]request['"]/,
   /\btypeof\s{0,3}(?:\(\s{0,3})?(?:document|window|globalThis|self)\b|\bglobalThis\b/,
-  /\btry\s*\{[^}]{0,400}\bdocument(?:\.\w+)?\s*;/,
+  /\btry\s*\{\s*document(?:\.\w+)?\s*;/,
+  /\btry\s*\{[^}]{0,400};\s*document(?:\.\w+)?\s*;/,
   /\.\s*(?:evaluate\w*|\$\$?eval|waitForFunction|executeScript|executeAsyncScript|addInitScript)\s*\(/,
   /\.\s*execute(?:Async)?\s*\(\s*(?:async\b|function\b|\()/,
 ].map((r) => r.source).join('|'));

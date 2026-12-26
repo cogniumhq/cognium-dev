@@ -29,6 +29,21 @@ describe('a script of a page', () => {
         `try { const u = location.hash.slice(1); document.querySelector('#out').textContent = 'x'; fetch(u); } catch (e) {}`,
       ),
     ).toBe(false);
+    expect(
+      await ssrf(
+        `document.getElementById('go').onclick = () => { try { const el = document.body; fetch(location.hash.slice(1)); } catch (e) {} };`,
+      ),
+    ).toBe(false);
+    expect(
+      await ssrf(
+        `document.getElementById('go').addEventListener('click', () => { try { const el = document.body; fetch(location.hash.slice(1)); } catch (e) {} });`,
+      ),
+    ).toBe(false);
+    expect(
+      await ssrf(
+        `document.getElementById('go').addEventListener('click', () => { try { const t = document.title; fetch(location.hash.slice(1)); } catch (e) {} });`,
+      ),
+    ).toBe(false);
   });
 
   it.each([
