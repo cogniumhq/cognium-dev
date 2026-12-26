@@ -837,6 +837,35 @@ export function jsCallbackMayStore(text: string | undefined): boolean {
   return false;
 }
 
+/**
+ * What the object literal `text` holds under `name`: the text of the value
+ * (the name itself for a shorthand), `null` when it holds no such property.
+ * Undefined when `text` is no object literal, or one that cannot be read:
+ * a spread, a computed key or a method.
+ */
+export function jsObjectLiteralMember(text: string, name: string): string | null | undefined {
+  const masked = maskJsLiterals(text);
+  if (masked === undefined) return undefined;
+  const open = skipSpace(masked, 0);
+  const close = masked[open] === '{' ? closingBracket(masked, open) : -1;
+  if (close < 0 || masked.slice(close + 1).trim() !== '') return undefined;
+  const inner = masked.slice(open + 1, close);
+  let from = 0;
+  let value: string | null = null;
+  for (const to of [...topLevelCommas(inner), inner.length]) {
+    const entry = inner.slice(from, to);
+    const at = open + 1 + from;
+    from = to + 1;
+    if (entry.trim() === '') continue;
+    const key = /^\s*(?:([A-Za-z_$][\w$]*)|(['"])[^'"]*\2)\s*(:|$)/.exec(entry);
+    if (!key) return undefined;
+    const written = text.slice(at, at + entry.length);
+    const isIt = (key[1] ?? /^\s*['"]([^'"]*)/.exec(written)?.[1]) === name;
+    if (isIt) value = key[3] === ':' ? written.slice(key[0].length).trim() : name;
+  }
+  return value;
+}
+
 /** Where a JS/TS value is assigned: the name written and its 0-based column on `line`. */
 export type JsValueAt = Pick<DFGDef, 'variable' | 'line' | 'column'>;
 

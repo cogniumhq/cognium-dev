@@ -18,7 +18,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsSingleCallCallee, maskJsLiterals, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsObjectLiteralMember, jsOperandVerdict, jsSingleCallCallee, maskJsLiterals, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -339,6 +339,24 @@ export function propagateTaint(
     if (!yieldsToRealSource(taintByDefId.get(tv.defId), tv)) taintByDefId.set(tv.defId, tv);
   }
 
+  /**
+   * #1928: whether the member read `path` (`o.html`) reads the value `use`
+   * holds. A parameter does not count: `req` carries more than its input. Nor
+   * does a property an object literal fills with something else.
+   */
+  const memberOf = (path: string, use: DFGUse): boolean => {
+    const [root, name] = path.split(/\??\./, 2);
+    if (root !== use.variable || !name || use.def_id === null) return false;
+    const def = defById.get(use.def_id);
+    if (!def || def.kind === 'param') return false;
+    const value = jsAssignedValueText(def, lineText);
+    const held = value === undefined ? undefined : jsObjectLiteralMember(value, name);
+    if (held === undefined) return true;
+    if (held === null) return false;
+    const read = blankStringLiterals(held);
+    return (graph.chainsByToDef.get(def.id) ?? []).some(c => allTaintedDefIds.has(c.from_def) && readsName(read, c.via));
+  };
+
   // Step 3: Check which sinks are reachable from tainted variables
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
@@ -385,7 +403,8 @@ export function propagateTaint(
         const candidateUses = arg.variable && !compoundConcat
           ? usesOfArg.filter(u => u.variable === arg.variable ||
               (jsLike && /^(?:global|globalThis)\./.test(u.variable) &&
-                u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)))
+                u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)) ||
+              (jsLike && memberOf(arg.variable!, u)))
           : usesOfArg;
         {
           // Find if this variable use is tainted
