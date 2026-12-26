@@ -2279,6 +2279,11 @@ function isJsAnchoredFiniteAllowlistRegexBody(src: string): boolean {
   return !cleaned.includes('.');
 }
 
+/** Whether an anchored regex body can match `%`: a literal `%`, or a negated or wide class. */
+function regexBodyAdmitsPercent(src: string): boolean {
+  return /%|\[\^|\\[WSDB]/.test(src);
+}
+
 /**
  * Returns 1-indexed lines whose sinks are covered by a reject-guard that
  * returns or throws, then uses `var` (or a value made only of it) below, in
@@ -2318,9 +2323,12 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint
     let guardedVar: string | undefined;
     let guardLine = i;
     const extraGuarded: string[] = [];
+    // The pattern lets `%` through, so `decodeURIComponent` can make new characters (#1856).
+    let admitsPercent = false;
     const rm = rejectRegexTest.exec(line);
     if (rm && isJsAnchoredFiniteAllowlistRegexBody(rm[1] ?? '')) {
       guardedVar = rm[2];
+      admitsPercent = regexBodyAdmitsPercent(rm[1] ?? '');
     } else {
       const am = rejectArrayIncludes.exec(line);
       if (am) {
@@ -2339,6 +2347,7 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint
         }
         if (found < 0) continue;
         guardedVar = zm[3];
+        admitsPercent = regexBodyAdmitsPercent(zm[2] ?? '');
         guardLine = found;
         extraGuarded.push(parsed);
       }
@@ -2363,7 +2372,7 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint
       for (const ch of c) depth += ch === '{' ? 1 : ch === '}' ? -1 : 0;
       if (depth <= 0 && j >= terminatorLine) { endLine = j; break; }
     }
-    guards.push({ startLine: i, endLine, names: [guardedVar, ...extraGuarded] });
+    guards.push({ startLine: i, endLine, names: [guardedVar, ...extraGuarded], admitsPercent });
   }
   // #1856: a guard covers only the lines that read what it tested (or a value
   // made only of it) and no other request value or tainted name.

@@ -18,6 +18,11 @@ export interface JsRejectGuard {
   endLine: number;
   /** The names the guard tests. */
   names: readonly string[];
+  /**
+   * The checked value can hold `%`, so a URI decoding of it can hold any
+   * character. A list, or a pattern of letters and digits, cannot.
+   */
+  admitsPercent?: boolean;
 }
 
 /** The names guards clean on a line, for the sink types they clean them for. */
@@ -99,13 +104,103 @@ export function jsReadsName(code: string, name: string): boolean {
   return false;
 }
 
+/** What a masked text reads: a source, and the tainted names. Kept per text, as many guards ask. */
+interface Reads {
+  source: boolean;
+  names: string[];
+}
+
+const readsCache = new WeakMap<JsGuardTaint, Map<string, Reads>>();
+
+function readsOf(code: string, taint: JsGuardTaint): Reads {
+  let cache = readsCache.get(taint);
+  if (!cache) readsCache.set(taint, (cache = new Map()));
+  let r = cache.get(code);
+  if (!r) {
+    r = { source: taint.readsSource(code), names: [...taint.tainted].filter(n => jsReadsName(code, n)) };
+    cache.set(code, r);
+  }
+  return r;
+}
+
 /** Whether `code` (already masked) reads a source, or a tainted name outside `guarded`. */
 function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGuardTaint): boolean {
-  if (taint.readsSource(code)) return true;
-  for (const name of taint.tainted) {
-    if (!guarded.has(name) && jsReadsName(code, name)) return true;
+  const r = readsOf(code, taint);
+  return r.source || r.names.some(n => !guarded.has(n));
+}
+
+/**
+ * A call's masked text with every function passed to it blanked, parameters
+ * and body (`(err, rows) => { … }`, `function () { … }`, `{ cb() { … } }`):
+ * what a callback reads is not an argument of the call. A body is blanked only
+ * from `bodyFrom` on, so a callback written on the call's own line, which may
+ * hold a sink of its own (`() => res.send(m)`), keeps its body.
+ */
+export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
+  const out = text.split('');
+  const closeOf = (open: number): number => {
+    let depth = 0;
+    for (let k = open; k < text.length; k++) {
+      const c = text[k];
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') { depth--; if (depth === 0) return k; }
+    }
+    return text.length - 1;
+  };
+  const openOf = (close: number): number => {
+    let depth = 0;
+    for (let k = close; k >= 0; k--) {
+      const c = text[k];
+      if (c === ')' || c === ']' || c === '}') depth++;
+      else if (c === '(' || c === '[' || c === '{') { depth--; if (depth === 0) return k; }
+    }
+    return 0;
+  };
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k <= to && k < out.length; k++) if (out[k] !== '\n') out[k] = ' ';
+  };
+  const blankBody = (from: number, to: number): void => blank(Math.max(from, bodyFrom), to);
+  const skipBlank = (k: number): number => { while (k < text.length && /\s/.test(text[k]!)) k++; return k; };
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '=' && text[i + 1] === '>') {
+      // Parameters: `(a, b) =>` or `a =>`.
+      let start = i - 1;
+      while (start >= 0 && /\s/.test(text[start]!)) start--;
+      if (text[start] === ')') start = openOf(start);
+      else while (start > 0 && /[\w$]/.test(text[start - 1]!)) start--;
+      const body = skipBlank(i + 2);
+      blank(start, i + 1);
+      let end: number;
+      if (text[body] === '{') end = closeOf(body);
+      else {
+        // An expression body runs to the `,` or closing bracket of the argument.
+        let depth = 0;
+        end = body;
+        for (; end < text.length; end++) {
+          const c = text[end];
+          if (c === '(' || c === '[' || c === '{') depth++;
+          else if (c === ')' || c === ']' || c === '}') { if (depth === 0) break; depth--; }
+          else if (c === ',' && depth === 0) break;
+        }
+        end--;
+      }
+      blankBody(body, end);
+      i = Math.max(i, end);
+    } else if (text[i] === ')') {
+      // `function (a) {`, `cb(a) {`: a parameter list followed by a body.
+      const body = skipBlank(i + 1);
+      if (text[body] !== '{') continue;
+      let start = openOf(i);
+      const keyword = /(?:^|[^\w$.])(?:if|for|while|switch|catch|with)\s*$/.exec(text.slice(Math.max(0, start - 12), start));
+      if (keyword) continue; // `if (c) {`: a block, not a function
+      while (start > 0 && /[\s\w$]/.test(text[start - 1]!)) start--;
+      const end = closeOf(body);
+      blank(start, body - 1);
+      blankBody(body, end);
+      i = end;
+    }
   }
-  return false;
+  return out.join('');
 }
 
 /** `[const] name [: T] [op]= value`: 1 the name, 2 a compound operator, 3 the value. */
@@ -115,9 +210,14 @@ const ASSIGN =
 const INNER_ASSIGN =
   /(?:^|[^\w$.!=<>])([A-Za-z_$][\w$]*)\s*(\*\*|<<|>>>?|\?\?|&&|\|\||[-+*/%&|^])?=(?![=>])(.*)$/;
 /** A destructuring assignment: `({ n } = req.body)`, `[n] = list`: 1 the pattern, 2 the value. */
-const DESTRUCTURE = /^\s*(?:(?:const|let|var)\s+)?\(?\s*([{[][^=]*[}\]])\s*=(?![=>])(.*)$/;
+const DESTRUCTURE = /^\s*(?:(?:const|let|var)\s+)?(?:\(\s*)?([{[][^=]*[}\]])\s*=(?![=>])(.*)$/;
 /** Calls whose answer can hold characters the value they decode did not (`%27` → `'`). */
-const DECODES = /\b(?:decodeURI(?:Component)?|unescape|atob|Buffer\s*\.\s*from|JSON\s*\.\s*parse)\s*\(/;
+const DECODES = /\b(?:atob|Buffer\s*\.\s*from|JSON\s*\.\s*parse)\s*\(/;
+/** URI decoding: new characters only from a `%` escape. */
+const URI_DECODES = /\b(?:decodeURI(?:Component)?|unescape)\s*\(/;
+
+/** `m === 'desc' ? 'DESC' : 'ASC'`: whatever the condition, the value is one of two literals (masked text). */
+const FIXED_CHOICE = /^[^?]*\?\s*(?:'[^']*'|"[^"]*"|-?\d+|true|false|null)\s*:\s*(?:'[^']*'|"[^"]*"|-?\d+|true|false|null)\s*(?:;\s*)?$/;
 
 const LITERAL_WORDS = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity']);
 
@@ -128,6 +228,7 @@ const LITERAL_WORDS = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Inf
  */
 function isFixedValue(value: string, fixed: ReadonlySet<string>): boolean {
   if (value.trim() === '') return false;
+  if (FIXED_CHOICE.test(value)) return true;
   const names = /[A-Za-z_$][\w$]*/g;
   for (let m = names.exec(value); m; m = names.exec(value)) {
     let k = m.index - 1;
@@ -219,6 +320,23 @@ export function jsGuardCoveredLines(
   const readsBelow = new Set<number>();
   if (guards.length === 0) return { covered, guarded: guardedOut, readsBelow };
   const code = jsCodeLines(lines);
+  // The statements of each line, read once for all guards.
+  type Stmt = { pattern: string } | { assign: NonNullable<ReturnType<typeof assignmentIn>> };
+  const stmtCache = new Map<number, Stmt[]>();
+  const stmtsAt = (l: number): Stmt[] => {
+    let list = stmtCache.get(l);
+    if (!list) {
+      list = [];
+      for (const stmt of continuedFrom(code, l).split(';')) {
+        const d = DESTRUCTURE.exec(stmt);
+        if (d) { list.push({ pattern: d[1]! }); continue; }
+        const a = assignmentIn(stmt);
+        if (a) list.push({ assign: a });
+      }
+      stmtCache.set(l, list);
+    }
+    return list;
+  };
   const guardedAt = new Map<number, Set<string>>();
   const fixedAt = new Map<number, Set<string>>();
   for (const g of guards) {
@@ -231,6 +349,7 @@ export function jsGuardCoveredLines(
       else fixed.delete(a.name);
     };
     const reads = (text: string): boolean => [...guarded].some(n => jsReadsName(text, n));
+    const decodes = (value: string): boolean => DECODES.test(value) || (!!g.admitsPercent && URI_DECODES.test(value));
     // Aliases made before the guard, in its block.
     let depth = 0;
     let blockStart = 0;
@@ -241,11 +360,12 @@ export function jsGuardCoveredLines(
     // The tested names hold what the guard tested, whatever they held before.
     const tested = new Set(g.names);
     for (let p = blockStart; p < g.startLine; p++) {
-      for (const stmt of continuedFrom(code, p).split(';')) {
-        const a = assignmentIn(stmt);
-        if (!a || tested.has(a.name)) continue;
+      for (const stmt of stmtsAt(p)) {
+        if (!('assign' in stmt)) continue;
+        const a = stmt.assign;
+        if (tested.has(a.name)) continue;
         track(a);
-        const clean = !readsUnguarded(a.value, known(), taint) && !DECODES.test(a.value);
+        const clean = !readsUnguarded(a.value, known(), taint) && !decodes(a.value);
         if (a.op) {
           if (!clean) guarded.delete(a.name);
         } else if (clean && reads(a.value)) guarded.add(a.name);
@@ -257,18 +377,16 @@ export function jsGuardCoveredLines(
     for (let l = g.startLine; l <= g.endLine; l++) depth += depthChange(code[l]!);
     for (let l = g.endLine + 1; l < lines.length; l++) {
       const text = code[l]!;
-      for (const stmt of continuedFrom(code, l).split(';')) {
-        const d = DESTRUCTURE.exec(stmt);
-        if (d) {
+      for (const stmt of stmtsAt(l)) {
+        if ('pattern' in stmt) {
           // `({ n } = req.body)`: every name in the pattern gets a new value.
-          for (const n of [...guarded]) if (jsReadsName(d[1]!, n)) guarded.delete(n);
-          for (const n of [...fixed]) if (jsReadsName(d[1]!, n)) fixed.delete(n);
+          for (const n of [...guarded]) if (jsReadsName(stmt.pattern, n)) guarded.delete(n);
+          for (const n of [...fixed]) if (jsReadsName(stmt.pattern, n)) fixed.delete(n);
           continue;
         }
-        const a = assignmentIn(stmt);
-        if (!a) continue;
+        const a = stmt.assign;
         track(a);
-        const clean = !readsUnguarded(a.value, known(), taint) && !DECODES.test(a.value);
+        const clean = !readsUnguarded(a.value, known(), taint) && !decodes(a.value);
         if (a.op) {
           // `q += …` keeps what `q` held: it stays guarded while it adds nothing unguarded.
           if (!clean) guarded.delete(a.name);
@@ -286,7 +404,11 @@ export function jsGuardCoveredLines(
     }
   }
   for (const [l, names] of guardedAt) {
-    const text = statementFrom(code, l);
+    // A callback's body below the line is not part of the call; what the line
+    // itself holds stays, as a sink of its own may sit there (`() => res.send(m)`).
+    const whole = statementFrom(code, l);
+    const first = whole.indexOf('\n');
+    const text = jsWithoutFunctions(whole, first < 0 ? whole.length : first);
     const clean = new Set([...names, ...(fixedAt.get(l) ?? [])]);
     if (clean.size > 0) guardedOut.set(l + 1, clean);
     if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, clean, taint)) covered.add(l + 1);

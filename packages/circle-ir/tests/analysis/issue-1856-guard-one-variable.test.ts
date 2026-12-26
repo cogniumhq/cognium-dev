@@ -168,6 +168,41 @@ ${SQL_GUARD}
     });
   });
 
+  describe('the body of a callback is not part of the call', () => {
+    const quiet: Array<[string, string, string]> = [
+      ['a call over two lines with a callback', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n +\n    " LIMIT 5", (err, rows) => {\n    res.json(rows);\n  });`],
+      ['a callback body that compares with m', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.json(rows.filter((r) => r.a === m));\n  });`],
+      ['a callback body that reads req.query.page', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    if (err) return res.status(500).end();\n    res.json({ rows, page: req.query.page });\n  });`],
+      ['a callback body that reads req.user', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.render('list', { rows, user: req.user });\n  });`],
+      ['exec with a callback body that uses m.length', 'command_injection',
+        `${SQL_GUARD}\n  exec('sort -k ' + n + ' data.txt', (err, out) => {\n    res.type('text').send(out + m.length);\n  });`],
+      ['a function expression as the callback', 'sql_injection',
+        `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, function (err, rows) {\n    res.json({ rows, m });\n  });`],
+    ];
+    for (const [name, type, body] of quiet) {
+      it(`quiet: ${name}`, async () => {
+        const r = await analyze(handler(body), 'h.js', 'javascript');
+        expect(flowsOf(r, type)).toHaveLength(0);
+      });
+    }
+
+    it('reported: m in an argument beside the callback', async () => {
+      const body = `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n +\n    " WHERE a = '" + m + "'", (err, rows) => {\n    res.json(rows);\n  });`;
+      const r = await analyze(handler(body), 'h.js', 'javascript');
+      expect(flowsOf(r, 'sql_injection').length).toBeGreaterThan(0);
+    });
+
+    it('reported: a sink inside a callback written on the call line', async () => {
+      const body = `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, () => res.send('<p>' + m + '</p>'));`;
+      const r = await analyze(handler(body), 'h.js', 'javascript');
+      expect(flowsOf(r, 'xss').length).toBeGreaterThan(0);
+    });
+  });
+
   describe('clean: every value the sink reads is checked', () => {
     const cases: Array<[string, string, string]> = [
       ['regex guard, n in the query', 'sql_injection',
