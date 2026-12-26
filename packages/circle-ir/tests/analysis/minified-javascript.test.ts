@@ -53,6 +53,15 @@ describe('minified JavaScript', () => {
     expect(r.taint.flows?.length).toBeGreaterThan(0);
   });
 
+  it.each([
+    ['one route a row', `const cp = require('child_process'), app = require('express')();\n${Array.from({ length: 22 }, (_, i) => `app.get('/limit/${i}', (req, res) => cp.exec('limit --min ' + req.query.v, (err, out) => res.end(out)));\n`).join('')}`],
+    ['a table below a handler', `const cp = require('child_process'), app = require('express')();\napp.get('/limit', (req, res) => {\n  cp.exec('limit --min ' + req.query.v, (err, out) => res.end(out));\n});\n${Array.from({ length: 60 }, (_, i) => `exports.limit${i} = { name: 'limit number ${i}', lowest: 1, highest: 10, unit: 'seconds' };\n`).join('')}`],
+  ])('reports a hand-written file of such a name with %s', async (_what, code) => {
+    for (const file of ['routes/rate-min.js', 'routes/rate.min.js']) {
+      expect((await analyze(code, file, 'javascript')).taint.flows?.length).toBeGreaterThan(0);
+    }
+  });
+
   it('holds for analyzeForAPI', async () => {
     expect((await analyzeForAPI(FLOW, 'lib.js', 'javascript')).analysis.vulnerabilities.length).toBeGreaterThan(0);
     expect((await analyzeForAPI(BUILT, 'lib.min.js', 'javascript')).analysis.vulnerabilities).toEqual([]);
