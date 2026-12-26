@@ -55,6 +55,7 @@ import {
   type JsGuardedNames,
   type JsGuardLines,
   type JsGuardTaint,
+  type JsGuardTaintScope,
   type JsRejectGuard,
 } from '../js-guard-lines.js';
 import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
@@ -2374,7 +2375,7 @@ function regexBodyAdmitsPercent(src: string): boolean {
  *   `if (!p.success) { … return|throw; … }`; `p.data` then carries the
  *   guarded value.
  */
-function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint): JsGuardLines {
+function jsAnchoredAllowlistRejectGuardedLines(code: string, scope: JsGuardTaintScope): JsGuardLines {
   const guards: JsRejectGuard[] = [];
   const lines = code.split('\n');
   const codeLines = jsCodeLines(lines);
@@ -2454,7 +2455,8 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint
   }
   // #1856: a guard covers only the lines that read what it tested (or a value
   // made only of it) and no other request value or tainted name.
-  return jsGuardCoveredLines(lines, guards, taint);
+  const taint = jsGuardTaint(code, scope.tracked, scope.sources, scope.readsSource);
+  return jsGuardCoveredLines(lines, guards, taint, { code, ...scope });
 }
 
 /** Is all of `expr` one `io.BytesIO(…)`? */
@@ -5156,10 +5158,12 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // the guarded (or one-hop derived) variable.
     if (['javascript', 'typescript'].includes(language)) {
       // The tracked names, and every name a source assigns (`const m = req.get('x-m')`).
-      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code, jsGuardTaint(
-        ctx.code, langSources.jsTaintedVars.keys(), sources,
-        text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
-      ));
+      const guardScope: JsGuardTaintScope = {
+        tracked: langSources.jsTaintedVars.keys(),
+        sources,
+        readsSource: text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+      };
+      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code, guardScope);
       const CREDITED: SinkType[] = [
         'command_injection',
         'xpath_injection',

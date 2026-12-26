@@ -10897,10 +10897,14 @@ function findJsCommandAllowlistGuardSanitizers(
 
   // #1856: a line the guard covers reads the tested name (or a value made
   // only of it) and no other request value or tainted name.
+  const guardScope = {
+    tracked: jsTaintedVars.keys(),
+    sources,
+    readsSource: (text: string) => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+  };
   const { covered, guarded, readsBelow } = jsGuardCoveredLines(lines, guards, jsGuardTaint(
-    code, jsTaintedVars.keys(), sources,
-    text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
-  ));
+    code, guardScope.tracked, guardScope.sources, guardScope.readsSource,
+  ), { code, ...guardScope });
   const sinkTypes: SinkType[] = ['command_injection', 'external_taint_escape'];
   for (const [line, names] of guarded) guardedOut.push({ line, names, sinkTypes, readsBelow: readsBelow.get(line) });
   for (const line of [...covered].sort((a, b) => a - b)) {
