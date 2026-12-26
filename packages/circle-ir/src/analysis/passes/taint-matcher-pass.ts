@@ -6,6 +6,7 @@
  * extracts @sanitizer-annotated method names from type declarations.
  */
 
+import type { JsWrapperLookup } from '../js-sanitizer-wrapper.js';
 import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.js';
 import type { TaintConfig } from '../../types/config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
@@ -26,6 +27,9 @@ export interface TaintMatcherResult {
 export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
   readonly name = 'taint-matcher';
   readonly category = 'security' as const;
+
+  /** @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`). */
+  constructor(private readonly jsWrappers?: JsWrapperLookup) {}
 
   run(ctx: PassContext): TaintMatcherResult {
     const { graph, language, config, code } = ctx;
@@ -82,6 +86,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
       language as import('../../types/index.js').SupportedLanguage,
       code,
       imports,
+      this.jsWrappers,
     );
 
     // Extract method names annotated with @sanitizer (Javadoc comments).
