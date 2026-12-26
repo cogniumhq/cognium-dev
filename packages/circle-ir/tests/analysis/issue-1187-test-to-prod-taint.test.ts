@@ -61,6 +61,11 @@ test('writes', () => {
     expect(await sources('app/test_mail.py', 'from flask import request\nfrom app.report import write_report\n\nclass Mail(MethodView):\n    def post(self):\n        write_report(request.form.get("n"), "x")\n    def test(self):\n        pass\n')).toContain('app/test_mail.py');
     expect(await sources('app/speed_test.py', `from unittest import mock\n${caller.replace('def test_it', '@app.route("/test")\ndef test_it')}`)).toContain('app/speed_test.py');
     expect(await sources('app/make_report.py')).toContain('app/make_report.py');
+    const upload = caller.replace('request.args.get("name")', 'request.files["f"].filename');
+    expect(await sources('app/test_upload.py', `${upload}\napp.add_url_rule("/t", view_func=test_it)\n`)).toContain('app/test_upload.py');
+    expect(await sources('app/upload_test.py', upload.replace('from flask', 'from app.web').replace('test_it', 'page'))).toContain('app/upload_test.py');
+    expect(await sources('app/test_mail.py', `from unittest import mock\n${caller}\napp.add_url_rule("/t", view_func=test_it)\n`)).toContain('app/test_mail.py');
+    expect(await sources('app/test_mail.py', `from unittest import mock\n${caller.replace('from flask', 'from tests.fakes')}`)).toEqual([]);
     // A handler can have a test's name.
     expect(await sources('app/test_report.py', caller.replace('def test_it', '@app.route("/test")\ndef test_it'))).toContain('app/test_report.py');
     expect(await sources('app/speed_test.py', caller.replace('test_it', 'speed'))).toContain('app/speed_test.py');

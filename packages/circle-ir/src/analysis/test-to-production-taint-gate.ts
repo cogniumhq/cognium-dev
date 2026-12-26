@@ -59,11 +59,15 @@ function holdsPythonTests(lines: readonly string[], source: SourceType): boolean
   const imports = lines.filter((l) => PYTHON_TEST_IMPORT.test(l));
   if (imports.some((l) => !PYTHON_MOCK_IMPORT.test(l))) return true;
   if (lines.some((l) => PYTHON_HANDLER.test(l))) return false;
-  if (imports.length > 0) return true;
+  const web = lines.some((l) => PYTHON_READS_REQUEST.test(l));
+  const testFunction = lines.some((l) => PYTHON_TEST_FUNCTION.test(l));
+  if (imports.length > 0 && testFunction && !web) return true;
+  const noRequest = !web && !lines.some((l) => PYTHON_REQUEST_NAME.test(l));
   // `requests.get(…).json()` has the type of a request body: the answer a load test gets.
-  const answer = lines.some((l) => PYTHON_ASKS_SERVER.test(l)) && !lines.some((l) => PYTHON_READS_REQUEST.test(l) || PYTHON_REQUEST_NAME.test(l));
-  return (answer || SCRIPT_SOURCES.has(source))
-    && (lines.some((l) => PYTHON_TEST_FUNCTION.test(l)) || !lines.some((l) => PYTHON_READS_REQUEST.test(l)));
+  const answer = noRequest && lines.some((l) => PYTHON_ASKS_SERVER.test(l));
+  // An uploaded file (`request.files["f"]`) has the type of a file the script opens.
+  return (answer || (SCRIPT_SOURCES.has(source) && (source !== 'file_input' || noRequest)))
+    && (testFunction || !web);
 }
 
 /**
