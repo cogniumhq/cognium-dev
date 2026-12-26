@@ -674,8 +674,9 @@ function onlySelects(text: string, masked: string, from: number, end: number, sc
       // The next argument or branch.
       ternary = and = false;
     } else if (c === '=') {
-      // An assignment, or an arrow whose parameter this is.
-      if (next !== '=') return false;
+      // An assignment, or an arrow whose parameter this is (not a callback in a later argument).
+      if (next === '>' && !ternary && !and) i++;
+      else if (next !== '=') return false;
       while (masked[i + 1] === '=') i++;
     } else if ((c === '!' || c === '<' || c === '>') && next === '=') {
       while (masked[i + 1] === '=') i++;

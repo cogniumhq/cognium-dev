@@ -24,6 +24,7 @@ import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
 import type { InPlaceUpdateSpan } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
+import { callsDecidingSink } from './bound-query.js';
 import { constLookupTables } from './const-table-lookup.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
@@ -345,7 +346,7 @@ export function propagateTaint(
   // Step 3: Check which sinks are reachable from tainted variables
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], graph.ir.meta.language);
 
     // Check if any argument to the sink call is tainted
     for (const call of callsAtSink) {

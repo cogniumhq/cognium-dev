@@ -4,6 +4,7 @@
  * Matches method calls and annotations against taint configurations.
  */
 
+import { bindsArray } from './bound-query.js';
 import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
@@ -1124,16 +1125,6 @@ function isJsLanguage(language: string | undefined): boolean {
 function isFixedText(arg: ArgumentInfo | undefined): boolean {
   const text = (arg?.expression ?? arg?.literal ?? '').trim();
   return /^(?:"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|`(?:[^`\\$]|\\[^]|\$(?!\{))*`)$/.test(text);
-}
-
-/**
- * Is the second argument a non-empty array literal, as in `db.query(sql, [id])`?
- * Its values are bound; the query text beside them is not. An **empty** `[]`
- * binds nothing: `conn.execute(&sql, [])` is judged like a call without it (#251).
- */
-function bindsArray(call: CallInfo): boolean {
-  const values = call.arguments.find(a => a.position === 1)?.expression?.trim() ?? '';
-  return values.startsWith('[') && !/^\[\s*\]$/.test(values);
 }
 
 /**

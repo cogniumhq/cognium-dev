@@ -37,6 +37,7 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
+import { boundQueryCalls, callsDecidingSink } from '../bound-query.js';
 import { jsCallbackMayStore } from '../js-operand-text.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
@@ -1157,7 +1158,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // distinct sink-types at the same call site (e.g. `res.redirect` registered
     // as both `open_redirect` and `crlf`) both survive instead of the second
     // being silently dropped.
-    const arrayFlows = detectArrayElementFlows(calls, sources, sinks, constProp.taintedArrayElements, constProp.unreachableLines, types) ?? [];
+    const arrayFlows = detectArrayElementFlows(calls, sources, sinks, constProp.taintedArrayElements, constProp.unreachableLines, types, ctx.language) ?? [];
     for (const f of arrayFlows) {
       pushIfNew(f);
     }
@@ -2543,7 +2544,7 @@ function detectCollectionFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -2761,6 +2762,7 @@ function detectArrayElementFlows(
   taintedArrayElements: Map<string, Set<string>>,
   unreachableLines: Set<number>,
   types?: CircleIR['types'],
+  language?: string,
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
   const callsByLine = new Map<number, typeof calls>();
@@ -2772,7 +2774,7 @@ function detectArrayElementFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -2955,7 +2957,7 @@ function detectParameterSinkFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       // Rust call extraction leaves `in_method` unset. Only the #818 channel
@@ -4093,6 +4095,38 @@ function redosColocatedInPatternArg(
     c.location.line === sink.line &&
     c.method_name === sink.method &&
     c.arguments.some(a => positions.includes(a.position) && (a.expression ?? '').includes(expr)));
+}
+
+/**
+ * #1893: for a JS/TS source and a query with an array of bound values on the
+ * same line (`db.query(sql, [req.query.id])`): the source is read outside the
+ * query text, as a bound value or in another statement of the line. A source
+ * named by its assignment (`rows = await db.query(…)`) is judged by the reads
+ * that `lineSources` name.
+ */
+function readBesideQueryText(
+  source: CircleIR['taint']['sources'][number],
+  sink: CircleIR['taint']['sinks'][number],
+  calls: CircleIR['calls'],
+  lineSources: CircleIR['taint']['sources'],
+): boolean {
+  const bound = boundQueryCalls(sink, calls);
+  if (bound.length === 0) return false;
+  const readOf = (s: CircleIR['taint']['sources'][number]): string => {
+    const loc = s.location ?? '';
+    const at = loc.lastIndexOf(' in ');
+    return (at >= 0 ? loc.slice(0, at) : loc).replace(/\.\.\.$/, '').trim();
+  };
+  const isAssignment = (expr: string): boolean => /^[\w$]+\s*=(?![=>])/.test(expr);
+  const holds = (query: boolean, expr: string): boolean => bound.some(c => c.arguments.some(a =>
+    (sink.argPositions ?? []).includes(a.position) === query && (a.expression ?? '').includes(expr)));
+  const expr = readOf(source);
+  if (expr.length < 3) return false;
+  if (isAssignment(expr)) {
+    const reads = lineSources.map(readOf).filter(e => !isAssignment(e));
+    return reads.length > 0 && !reads.some(r => holds(true, r));
+  }
+  return !holds(true, expr) && (holds(false, expr) || /^[\w$]+(?:\??\.[\w$]+|\[[^\]]*\])+$/.test(expr));
 }
 
 /**
@@ -5243,7 +5277,7 @@ function detectExpressionScanFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -5585,6 +5619,8 @@ function detectExpressionScanFlows(
       // argument: `new RegExp(req.query.p)`, not `req.query.p.match(/x/)` or
       // Java `request.getParameter("x").matches("[a-z]+")`.
       if (sink.type === 'redos' && !redosColocatedInPatternArg(source, sink, calls)) continue;
+      // #1893: beside an array of bound values only the query text counts.
+      if ((language === 'javascript' || language === 'typescript') && readBesideQueryText(source, sink, calls, colocSources)) continue;
       // cognium-dev#1156 — sink nested only inside `.parse(` args (same line).
       const colocLineText = (sink as { code?: string }).code ?? '';
       if (
