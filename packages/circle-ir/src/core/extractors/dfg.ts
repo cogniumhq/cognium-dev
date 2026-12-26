@@ -355,6 +355,9 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   // Track definitions by variable name and scope for reaching definitions
   const scopeStack: Map<string, number>[] = [new Map()];
 
+  // #1768: element parameters of synchronous callbacks, bound to the receiver.
+  const elementParams: Array<{ receiver: Node; defIds: number[] }> = [];
+
   // Find all function bodies (function declarations, arrow functions, method definitions)
   const functions = [
     ...getNodesFromCache(tree.rootNode, 'function_declaration', cache),
@@ -377,6 +380,8 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
         currentScope(scopeStack).set(def.variable, def.id);
         defIdCounter++;
       }
+      const elements = jsSyncCallbackElementParams(func, params, paramDefs);
+      if (elements) elementParams.push(elements);
     }
 
     // Process function body
@@ -384,6 +389,14 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
     if (body) {
       if (body.type === 'statement_block') {
         const result = processBlock(body, defIdCounter, useIdCounter, scopeStack, true);
+        defs.push(...result.defs);
+        uses.push(...result.uses);
+        defIdCounter = result.nextDefId;
+        useIdCounter = result.nextUseId;
+      } else if (jsSyncCallbackCall(func) !== null) {
+        // #1768: `items.forEach((p) => parts.push(p))` writes `parts` as a
+        // statement body would.
+        const result = processExpression(body, defIdCounter, useIdCounter, scopeStack, true);
         defs.push(...result.defs);
         uses.push(...result.uses);
         defIdCounter = result.nextDefId;
@@ -399,6 +412,8 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
     // Pop function scope
     scopeStack.pop();
   }
+
+  useIdCounter = linkSyncCallbackWrites(functions, defs, uses, useIdCounter);
 
   // Process top-level variable declarations
   const topLevelDecls = [
@@ -466,6 +481,7 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   // Compute def-use chains
   const chains = computeChains(defs, uses);
   linkMultiLineValues(chains, uses);
+  linkElementParams(elementParams, defs, uses, chains);
 
   return { defs, uses, chains };
 }
@@ -1161,7 +1177,8 @@ function processExpression(
     jsUpdateOwnUses.set(def.id, new Set(valueUses.map(u => u.id)));
     if (right) recordMultiLineValue(right, def.id, valueUses, isJavaScript, def.line);
   } else if (isJavaScript && jsArrayAppendReceiver(expr) !== null &&
-             findReachingDef(jsArrayAppendReceiver(expr)!, scopeStack) !== null) {
+             (findReachingDef(jsArrayAppendReceiver(expr)!, scopeStack) !== null ||
+              jsCapturedInSyncCallback(expr, jsArrayAppendReceiver(expr)!))) {
     // JS/TS `arr.push(v)` / `arr.unshift(v)` on a local or parameter: the array
     // now holds `v`, so a later `arr.join('')` reads it. Recorded as a def of
     // `arr` at the receiver, which reads the array and every argument.
@@ -1208,6 +1225,8 @@ function processExpression(
       };
       defs.push(def);
       currentScope(scopeStack).set(name, def.id);
+      // #1768: `n++` makes a number; nothing else on its line feeds it.
+      if (isJavaScript) jsUpdateOwnUses.set(def.id, new Set());
     }
   } else {
     // Other expressions - just extract uses
@@ -1217,6 +1236,291 @@ function processExpression(
   }
 
   return { defs, uses, nextDefId: defId, nextUseId: useId };
+}
+
+/**
+ * #1768: array methods that call a callback passed as their first argument
+ * synchronously, before they return.
+ */
+const JS_SYNC_CALLBACK_METHODS: ReadonlySet<string> = new Set([
+  'forEach', 'map', 'filter', 'reduce', 'reduceRight', 'some', 'every', 'find', 'findIndex',
+  'findLast', 'findLastIndex', 'flatMap', 'sort',
+]);
+
+const JS_FUNCTION_NODES: ReadonlySet<string> = new Set([
+  'arrow_function', 'function_expression', 'function', 'generator_function', 'function_declaration',
+  'method_definition', 'generator_function_declaration',
+]);
+
+function sameNode(a: Node | null | undefined, b: Node | null | undefined): boolean {
+  return !!a && !!b && a.startIndex === b.startIndex && a.endIndex === b.endIndex && a.type === b.type;
+}
+
+/** The nearest function node that encloses `node` (not `node` itself), or null at the top level. */
+function jsEnclosingFunction(node: Node): Node | null {
+  for (let p = node.parent; p; p = p.parent) if (JS_FUNCTION_NODES.has(p.type)) return p;
+  return null;
+}
+
+/**
+ * #1768: the call a JS/TS function is passed to inline, as the first argument
+ * of a synchronous array method (`items.forEach((v) => { … })`), or null.
+ */
+function jsSyncCallbackCall(fn: Node): Node | null {
+  if (fn.type !== 'arrow_function' && fn.type !== 'function_expression' && fn.type !== 'function') return null;
+  const args = fn.parent;
+  if (args?.type !== 'arguments' || !sameNode(args.namedChild(0), fn)) return null;
+  const call = args.parent;
+  if (call?.type !== 'call_expression') return null;
+  const callee = call.childForFieldName('function');
+  if (callee?.type !== 'member_expression') return null;
+  const prop = callee.childForFieldName('property');
+  return prop && JS_SYNC_CALLBACK_METHODS.has(getNodeText(prop)) ? call : null;
+}
+
+/** Identifiers a binding pattern declares (`a`, `{ a, b: c }`, `[a, ...b]`), without default values. */
+function jsPatternNames(pattern: Node, out: Set<string>): void {
+  switch (pattern.type) {
+    case 'identifier':
+    case 'shorthand_property_identifier_pattern':
+      out.add(getNodeText(pattern));
+      return;
+    case 'assignment_pattern':
+    case 'object_assignment_pattern': {
+      const left = pattern.childForFieldName('left') ?? pattern.namedChild(0);
+      if (left) jsPatternNames(left, out);
+      return;
+    }
+    case 'pair_pattern': {
+      const value = pattern.childForFieldName('value');
+      if (value) jsPatternNames(value, out);
+      return;
+    }
+    case 'required_parameter':
+    case 'optional_parameter': {
+      const inner = pattern.childForFieldName('pattern') ?? pattern.namedChild(0);
+      if (inner) jsPatternNames(inner, out);
+      return;
+    }
+    default:
+      if (pattern.type.endsWith('pattern') || pattern.type === 'formal_parameters' || pattern.type === 'rest_pattern') {
+        for (const child of pattern.namedChildren) if (child) jsPatternNames(child, out);
+      }
+  }
+}
+
+/** Names a JS/TS function declares itself: its parameters and the bindings in its body outside nested functions. */
+const jsDeclaredNamesCache = new WeakMap<Node, Set<string>>();
+function jsDeclaredNames(fn: Node): Set<string> {
+  const names = new Set<string>();
+  const params = fn.childForFieldName('parameters') ?? fn.childForFieldName('parameter');
+  if (params) jsPatternNames(params, names);
+  const visit = (node: Node): void => {
+    for (const child of node.namedChildren) {
+      if (!child) continue;
+      if (child.type === 'variable_declarator') {
+        const name = child.childForFieldName('name');
+        if (name) jsPatternNames(name, names);
+      } else if ((child.type === 'function_declaration' || child.type === 'class_declaration' ||
+          child.type === 'generator_function_declaration')) {
+        const name = child.childForFieldName('name');
+        if (name) names.add(getNodeText(name));
+        continue;
+      } else if (child.type === 'catch_clause') {
+        const param = child.childForFieldName('parameter');
+        if (param) jsPatternNames(param, names);
+      } else if ((child.type === 'for_in_statement' || child.type === 'for_of_statement')) {
+        const left = child.childForFieldName('left');
+        if (left && child.childForFieldName('kind')) jsPatternNames(left, names);
+      }
+      if (JS_FUNCTION_NODES.has(child.type) || child.type === 'class' || child.type === 'class_body') continue;
+      visit(child);
+    }
+  };
+  const body = fn.childForFieldName('body');
+  if (body) {
+    if (body.type === 'statement_block') visit(body);
+  }
+  return names;
+}
+function jsDeclares(fn: Node, name: string): boolean {
+  let names = jsDeclaredNamesCache.get(fn);
+  if (!names) { names = jsDeclaredNames(fn); jsDeclaredNamesCache.set(fn, names); }
+  return names.has(name);
+}
+
+/** True when an enclosing function of `fn` (or the program) declares `name`. */
+function jsCapturedName(fn: Node, name: string): boolean {
+  for (let outer = jsEnclosingFunction(fn); outer; outer = jsEnclosingFunction(outer)) {
+    if (jsDeclares(outer, name)) return true;
+  }
+  return false;
+}
+
+/**
+ * #1768: `parts.push(p)` inside a synchronous callback, where `parts` is
+ * declared by an enclosing function: an array write, not a call on some
+ * global object such as `window.history`.
+ */
+function jsCapturedInSyncCallback(expr: Node, name: string): boolean {
+  const fn = jsEnclosingFunction(expr);
+  return !!fn && jsSyncCallbackCall(fn) !== null && !jsDeclares(fn, name) && jsCapturedName(fn, name);
+}
+
+/**
+ * #1768: the parameters of a synchronous callback that receive the elements
+ * of the array it is called on (`v` in `items.forEach((v, i) => …)`, `v` in
+ * `items.reduce((acc, v) => …)`, both in `sort`), with the receiver.
+ */
+function jsSyncCallbackElementParams(
+  fn: Node, params: Node, paramDefs: readonly DFGDef[],
+): { receiver: Node; defIds: number[] } | null {
+  const call = jsSyncCallbackCall(fn);
+  if (!call) return null;
+  const callee = call.childForFieldName('function');
+  const receiver = callee?.childForFieldName('object');
+  const method = callee?.childForFieldName('property');
+  if (!receiver || !method) return null;
+  const list = params.type === 'identifier' ? [params] : params.namedChildren.filter((c): c is Node => !!c);
+  const name = getNodeText(method);
+  const indexes = name === 'reduce' || name === 'reduceRight' ? [1] : name === 'sort' ? [0, 1] : [0];
+  const names = new Set<string>();
+  for (const i of indexes) {
+    const p = list[i];
+    if (p) jsPatternNames(p, names);
+  }
+  const defIds = paramDefs.filter((d) => names.has(d.variable)).map((d) => d.id);
+  return defIds.length > 0 ? { receiver, defIds } : null;
+}
+
+/** #1768: link each element parameter to the definitions its receiver reads. */
+function linkElementParams(
+  elementParams: ReadonlyArray<{ receiver: Node; defIds: number[] }>,
+  defs: readonly DFGDef[],
+  uses: readonly DFGUse[],
+  chains: DFGChain[],
+): void {
+  if (elementParams.length === 0) return;
+  const defById = new Map<number, DFGDef>();
+  for (const d of defs) defById.set(d.id, d);
+  const usesByLine = new Map<number, DFGUse[]>();
+  for (const u of uses) {
+    if (u.def_id === null || u.column === undefined) continue;
+    const list = usesByLine.get(u.line) ?? [];
+    list.push(u);
+    usesByLine.set(u.line, list);
+  }
+  const seen = new Set(chains.map((c) => `${c.from_def}\0${c.to_def}\0${c.via}`));
+  for (const { receiver, defIds } of elementParams) {
+    const startLine = receiver.startPosition.row + 1;
+    const endLine = receiver.endPosition.row + 1;
+    for (let line = startLine; line <= endLine; line++) {
+      for (const u of usesByLine.get(line) ?? []) {
+        if (before(u.line, u.column!, startLine, receiver.startPosition.column)) continue;
+        if (!before(u.line, u.column!, endLine, receiver.endPosition.column)) continue;
+        const from = defById.get(u.def_id!);
+        // A use inside a callback within the receiver reads that callback's own names.
+        if (!from || from.column === undefined || !before(from.line, from.column, startLine, receiver.startPosition.column)) continue;
+        for (const to of defIds) {
+          const key = `${from.id}\0${to}\0${u.variable}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          chains.push({ from_def: from.id, to_def: to, via: u.variable });
+        }
+      }
+    }
+  }
+  chains.sort((a, b) => a.from_def - b.from_def || a.to_def - b.to_def);
+}
+
+/** (line, column) ordering of DFG positions (1-based line, 0-based column). */
+function before(lineA: number, colA: number, lineB: number, colB: number): boolean {
+  return lineA < lineB || (lineA === lineB && colA < colB);
+}
+
+/**
+ * #1768: a synchronous callback (`items.forEach((v) => { html += v; })`) has
+ * run when its call returns, so what it wrote to a variable of the enclosing
+ * function may be what a read after the call sees. Each such write is added as
+ * a possible definition of every read after the call that the definition from
+ * before the call reaches, beside that definition: the callback may not run.
+ * A write in a nested function counts only through synchronous callbacks.
+ */
+function linkSyncCallbackWrites(functions: Node[], defs: DFGDef[], uses: DFGUse[], nextUseId: number): number {
+  const callbacks = functions.filter((fn) => jsSyncCallbackCall(fn) !== null);
+  if (callbacks.length === 0) return nextUseId;
+  const defById = new Map<number, DFGDef>();
+  for (const d of defs) defById.set(d.id, d);
+  const locals = defs
+    .filter((d) => d.kind === 'local' && d.column !== undefined)
+    .sort((a, b) => a.line - b.line || a.column! - b.column!);
+  let usesByName: Map<string, DFGUse[]> | undefined;
+  const added: DFGUse[] = [];
+  const inside = (node: Node, line: number, col: number): boolean =>
+    !before(line, col, node.startPosition.row + 1, node.startPosition.column) &&
+    before(line, col, node.endPosition.row + 1, node.endPosition.column);
+  for (const cb of callbacks) {
+    const call = jsSyncCallbackCall(cb)!;
+    const outer = jsEnclosingFunction(call);
+    if (!outer) continue;
+    // Writes made by the callback itself, or by synchronous callbacks nested in it.
+    const writes = new Map<string, number[]>();
+    const startLine = cb.startPosition.row + 1;
+    const startCol = cb.startPosition.column;
+    let lo = 0;
+    let hi = locals.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (before(locals[mid]!.line, locals[mid]!.column!, startLine, startCol)) lo = mid + 1; else hi = mid;
+    }
+    for (let k = lo; k < locals.length; k++) {
+      const d = locals[k]!;
+      if (!inside(cb, d.line, d.column!)) break;
+      const at = cb.descendantForPosition({ row: d.line - 1, column: d.column! });
+      let owner = at && JS_FUNCTION_NODES.has(at.type) ? at : (at ? jsEnclosingFunction(at) : null);
+      let ok = true;
+      while (owner && !sameNode(owner, cb)) {
+        if (jsSyncCallbackCall(owner) === null || jsDeclares(owner, d.variable)) { ok = false; break; }
+        owner = jsEnclosingFunction(owner);
+      }
+      if (!ok || !owner || jsDeclares(cb, d.variable) || !jsCapturedName(cb, d.variable)) continue;
+      const list = writes.get(d.variable) ?? [];
+      list.push(d.id);
+      writes.set(d.variable, list);
+    }
+    if (writes.size === 0) continue;
+    if (!usesByName) {
+      usesByName = new Map();
+      for (const u of uses) {
+        const list = usesByName.get(u.variable) ?? [];
+        list.push(u);
+        usesByName.set(u.variable, list);
+      }
+    }
+    const callStartLine = call.startPosition.row + 1;
+    const callStartCol = call.startPosition.column;
+    const callEndLine = call.endPosition.row + 1;
+    const callEndCol = call.endPosition.column;
+    for (const [name, ids] of writes) {
+      const seen = new Set<string>();
+      for (const u of usesByName.get(name) ?? []) {
+        if (u.def_id === null || u.column === undefined) continue;
+        if (before(u.line, u.column, callEndLine, callEndCol) || !inside(outer, u.line, u.column)) continue;
+        const reaching = defById.get(u.def_id);
+        if (!reaching || reaching.column === undefined) continue;
+        // Only a read that the definition from before the call still reaches.
+        if (!before(reaching.line, reaching.column, callStartLine, callStartCol)) continue;
+        for (const id of ids) {
+          const key = `${u.line}:${u.column}:${id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          added.push({ id: nextUseId++, variable: name, line: u.line, column: u.column, def_id: id });
+        }
+      }
+    }
+  }
+  uses.push(...added);
+  return nextUseId;
 }
 
 /**

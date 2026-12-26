@@ -5415,6 +5415,36 @@ export function buildJavaScriptTaintedVars(
         }
       }
     }
+    // #1768: the element parameter of a synchronous callback takes the values
+    // of the array it is called on: `items.forEach((v) => { h += v; })`.
+    jsSyncCallbackRe.lastIndex = 0;
+    for (const m of line.matchAll(jsSyncCallbackRe)) {
+      const at = m.index ?? 0;
+      if (isInsideStringLiteral(line, at)) continue;
+      const receiver = jsReceiverText(line, at);
+      if (!JS_TAINTED_PATTERNS.some((p) => p.pattern.test(receiver)) && ![...tainted.keys()].some((v) => mentionsName(receiver, v))) continue;
+      for (const name of jsCallbackElementNames(line.slice(at + m[0].length), m[1]!)) {
+        if (!tainted.has(name)) {
+          tainted.set(name, i + 1);
+          viaContainer.add(name);
+        }
+      }
+    }
+    // #1768: the element parameter of a synchronous callback takes the values
+    // of the array it is called on: `items.forEach((v) => { h += v; })`.
+    jsSyncCallbackRe.lastIndex = 0;
+    for (const m of line.matchAll(jsSyncCallbackRe)) {
+      const at = m.index ?? 0;
+      if (isInsideStringLiteral(line, at)) continue;
+      const receiver = jsReceiverText(line, at);
+      if (!JS_TAINTED_PATTERNS.some((p) => p.pattern.test(receiver)) && ![...tainted.keys()].some((v) => mentionsName(receiver, v))) continue;
+      for (const name of jsCallbackElementNames(line.slice(at + m[0].length), m[1]!)) {
+        if (!tainted.has(name)) {
+          tainted.set(name, i + 1);
+          viaContainer.add(name);
+        }
+      }
+    }
     assignmentRe.lastIndex = 0;
     for (const assignmentMatch of line.matchAll(assignmentRe)) {
       const matchIndex = assignmentMatch.index ?? 0;
@@ -5535,6 +5565,71 @@ function jsReadsOnlyThroughConversions(text: string, mentioned: readonly string[
  * or a destructuring pattern whose names are all bound).
  */
 const jsForOfHeaderRe = /\bfor\s*(?:await\s*)?\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*|\[[^\]]*\]|\{[^}]*\})\s+(?:of|in)\s/;
+
+/** #1768: `.forEach(` and the other array methods that run their callback before they return. */
+const jsSyncCallbackRe = /\.\s*(forEach|map|filter|reduce|reduceRight|some|every|find|findIndex|findLast|findLastIndex|flatMap|sort)\s*\(/g;
+
+/** The receiver text before `.method(` at `at`: back to the start of its statement or value. */
+function jsReceiverText(line: string, at: number): string {
+  let start = 0;
+  for (let k = at - 1; k >= 0; k--) {
+    const c = line[k];
+    if (c === ';' || c === '{' || c === '}') { start = k + 1; break; }
+    if (c === '=' && line[k + 1] !== '>' && line[k + 1] !== '=' && line[k - 1] !== '=' && line[k - 1] !== '!') { start = k + 1; break; }
+  }
+  return line.slice(start, at);
+}
+
+/**
+ * #1768: the names bound to the elements by the callback that starts `text`
+ * (just after `.forEach(`): `v` of `(v, i) =>`, `v =>`, `function (v)`, the
+ * names of `([k, v]) =>`; the second parameter for `reduce`, both for `sort`.
+ */
+function jsCallbackElementNames(text: string, method: string): string[] {
+  let t = text.trimStart();
+  if (t.startsWith('async ')) t = t.slice(6).trimStart();
+  let params: string;
+  if (t.startsWith('function')) {
+    const open = t.indexOf('(');
+    const close = open < 0 ? -1 : t.indexOf(')', open);
+    if (close < 0) return [];
+    params = t.slice(open + 1, close);
+  } else if (t.startsWith('(')) {
+    let depth = 0;
+    let close = -1;
+    for (let k = 0; k < t.length; k++) {
+      const c = t[k];
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if ((c === ')' || c === ']' || c === '}') && --depth === 0 && c === ')') { close = k; break; }
+    }
+    if (close < 0 || !t.slice(close + 1).trimStart().replace(/^:[^=]*/, '').trimStart().startsWith('=>')) return [];
+    params = t.slice(1, close);
+  } else {
+    const name = /^[A-Za-z_$][\w$]*/.exec(t)?.[0];
+    if (!name || !t.slice(name.length).trimStart().startsWith('=>')) return [];
+    params = name;
+  }
+  const parts: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let k = 0; k <= params.length; k++) {
+    const c = params[k];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if ((c === ',' && depth === 0) || k === params.length) { parts.push(params.slice(from, k)); from = k + 1; }
+  }
+  const indexes = method === 'reduce' || method === 'reduceRight' ? [1] : method === 'sort' ? [0, 1] : [0];
+  const names: string[] = [];
+  for (const i of indexes) {
+    const part = parts[i]?.trim();
+    if (!part) continue;
+    // A plain name loses its type annotation and default; a pattern keeps its names.
+    const plain = /^[A-Za-z_$][\w$]*/.exec(part)?.[0];
+    if (plain) names.push(plain);
+    else for (const n of part.replace(/=[^,\]}]*/g, '').match(/[A-Za-z_$][\w$]*/g) ?? []) names.push(n);
+  }
+  return names;
+}
 
 /** `name.push(` / `name.unshift(` on a plain identifier. */
 const jsArrayAppendRe = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(?:push|unshift)\s*\(/g;

@@ -154,6 +154,14 @@ function jsConcatOutsideStrings(expression: string): boolean {
   return concatOutsideStrings(expression.replace(/`(?:\\.|[^`\\])*`/g, ' '));
 }
 
+/** #1768: true when `name` at `column` of `line` is the operand of `++` or `--`. */
+function jsIsCountUpdate(line: string | undefined, column: number, name: string): boolean {
+  if (!line || !line.startsWith(name, column)) return false;
+  const after = line.slice(column + name.length).trimStart();
+  const beforeText = line.slice(0, column).trimEnd();
+  return after.startsWith('++') || after.startsWith('--') || beforeText.endsWith('++') || beforeText.endsWith('--');
+}
+
 export function propagateTaint(
   graphOrDfg: CodeGraph | DFG,
   callsOrSources: CallInfo[] | TaintSource[],
@@ -257,6 +265,8 @@ export function propagateTaint(
       const def = defById.get(tv.defId);
       const value = def ? jsAssignedValueText(def, lineText) : undefined;
       if (value !== undefined && jsValueIsConverted(value)) return false;
+      // #1768: `n++` / `--n` on the source line makes a number.
+      if (def && def.column !== undefined && jsIsCountUpdate(lineText(def.line), def.column, def.variable)) return false;
     }
     if (tv.line === tv.sourceLine) return true;
     if (graph.taintBarrierDefIds.has(tv.defId)) return false;
