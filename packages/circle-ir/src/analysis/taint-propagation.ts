@@ -300,12 +300,14 @@ export function propagateTaint(
   // are not general taint, so they stay out of the reported `taintedVars`; they
   // still seed the sink check below, which lets them reach only the sink types
   // the encoder does not clean (`trust_boundary`).
-  taintedVars.push(...propagatedTaint.filter(tv => !tv.survivesOnlyFor));
+  // #1778: so do values that went through a value-preserving sanitizer: they
+  // are clean for the sink types it covers, which the sink check credits.
+  taintedVars.push(...propagatedTaint.filter(tv => !tv.survivesOnlyFor && !passedSanitizer(tv)));
 
   // Combine all tainted definitions
   const allTaintedDefIds = new Set<number>();
   const taintByDefId = new Map<number, TaintedVariable>();
-  for (const tv of [...taintedVars, ...propagatedTaint.filter(tv => tv.survivesOnlyFor)]) {
+  for (const tv of [...taintedVars, ...propagatedTaint.filter(tv => tv.survivesOnlyFor || passedSanitizer(tv))]) {
     allTaintedDefIds.add(tv.defId);
     if (!yieldsToRealSource(taintByDefId.get(tv.defId), tv)) taintByDefId.set(tv.defId, tv);
   }
@@ -422,7 +424,7 @@ export function propagateTaint(
                   );
                   // #1372: a JSON call earlier on this value's path, before a
                   // later assignment the walk above starts from.
-                  const jsonCredit = taintInfo.jsonTransforms?.some(s => sanitizerCoversSink(s, sink.type)) ?? false;
+                  const jsonCredit = taintInfo.jsonTransforms?.some(s => transformCoversSink(s, sink.type)) ?? false;
                   if (!isSanitized.sanitized && !jsonCredit) {
                     // Find the source
                     const source = sources.find(s => s.line === taintInfo.sourceLine);
@@ -1060,7 +1062,10 @@ export function jsRawReachFinder(
     }
     let result = false;
     if (value) sans = sans.filter(san => sanitizerCalledIn(san, value.text));
-    if (value || sans.length === 0) {
+    // #1778: a sanitizer called in a callback written in the value
+    // (`.map((c) => escapeHtml(c))`) may clean every element; unsure.
+    const inCallback = !!value && sans.some(san => !isJsNumericConversion(san)) && /=>|\bfunction\b/.test(value.text);
+    if (!inCallback && (value || sans.length === 0)) {
       const masked = sans.length > 0 && value ? maskSanitizerCalls(value.text, callRefsOf(sans)) : undefined;
       const kept: DFGDef[] = [];
       for (const chain of graph.chainsByToDef.get(defId) ?? []) {
@@ -1423,8 +1428,57 @@ function isPartialValueTransform(san: TaintSanitizer): boolean {
   return san.type === 'js_csv_formula_prefix' || /^JSON\.(?:parse|stringify)\b/.test(san.method ?? '');
 }
 
-function jsonTransformsAt(sans: TaintSanitizer[] | undefined): TaintSanitizer[] {
-  return sans ? sans.filter(isPartialValueTransform) : [];
+/**
+ * #1778: sanitizers whose result is no longer the value (a number, a boolean,
+ * a hash, a fresh id): they stop the taint for every sink type.
+ */
+const VALUE_REMOVING_SANITIZER_TAILS = new Set([
+  'Number', 'parseInt', 'parseFloat', 'BigInt', 'Boolean', 'int', 'float', 'bool', 'parse',
+  'includes', 'has', 'contains', 'indexOf', 'test', 'matcher', 'starts_with', 'ends_with',
+  'randomUUID', 'encodeToString', 'encodeHexString', 'isAllowedHost', 'isInternalHost', 'IsLocalUrl',
+  'createHash', 'digest', 'hash', 'hashSync', 'md5', 'sha1', 'sha256', 'sha512', 'hmac',
+  'min', 'max', 'floor', 'ceil', 'round', 'abs', 'trunc', 'sign',
+]);
+
+/**
+ * #1778: a JS/TS sanitizer that returns the value it was given, changed only
+ * for the sink types its row names (`encodeURIComponent`, `escapeHtml`,
+ * `name.replace(/[\r\n]/g, '')`, a same-file wrapper of one). A hop through
+ * one keeps the taint and records the call, as for `JSON.*` (#1372), so the
+ * sink check credits it only for the sink types it covers.
+ */
+function isValuePreservingSanitizer(san: TaintSanitizer): boolean {
+  if (san.type !== 'method_call' && san.type !== 'derived_html_encoder' && san.type !== 'derived_wrapper') return false;
+  const tail = sanitizerMethodTail(san);
+  return !VALUE_REMOVING_SANITIZER_TAILS.has(tail) && !/^is[A-Z]/.test(tail);
+}
+
+/** The value transforms of a language: JSON calls, and in JS/TS every value-preserving sanitizer. */
+function valueTransformTest(jsLike: boolean): (san: TaintSanitizer) => boolean {
+  return jsLike ? (san) => isPartialValueTransform(san) || isValuePreservingSanitizer(san) : isPartialValueTransform;
+}
+
+function jsonTransformsAt(sans: TaintSanitizer[] | undefined, isTransform = isPartialValueTransform): TaintSanitizer[] {
+  return sans ? sans.filter(isTransform) : [];
+}
+
+/**
+ * A recorded transform that cleans `sinkType` (an HTML encoder never cleans
+ * `trust_boundary`, #589). #1778: a value-preserving sanitizer is credited by
+ * its row only for the sink types whose coverage the rows describe
+ * (`KNOWN_SINK_TYPES`). For any other sink type (`open_redirect`,
+ * `nosql_injection`, `trust_boundary`, …) every sanitizer counts, as it does
+ * in `checkSanitized` and as the hop that stopped the taint did before.
+ */
+function transformCoversSink(san: TaintSanitizer, sinkType: string): boolean {
+  if (HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(sinkType) && isHtmlContextEncoder(san)) return false;
+  if (!KNOWN_SINK_TYPES.has(sinkType) && !isPartialValueTransform(san)) return san.sanitizes.length > 0;
+  return sanitizerCoversSink(san, sinkType);
+}
+
+/** #1778: did the value pass through a sanitizer other than a JSON call on its way here? */
+function passedSanitizer(tv: TaintedVariable): boolean {
+  return !!tv.jsonTransforms?.some(s => !isPartialValueTransform(s));
 }
 
 /** `tv` with `added` appended to the JSON calls its value passed through. */
@@ -1454,6 +1508,13 @@ function identifierOutsideJsonCalls(
     const m = /^JSON\.(\w+)/.exec(san.method ?? '');
     // Whole `JSON.<m>` as the needle, so `qs.stringify(raw)` is not masked.
     if (m?.[1]) refs.push({ methodName: `JSON.${m[1]}` });
+    else if (isValuePreservingSanitizer(san)) {
+      // `name.replace(…)` masks its receiver too, so `name` is inside the call.
+      const tail = sanitizerMethodTail(san);
+      const full = (san.method ?? '').replace(/\(\)$/, '');
+      const receiver = full.length > tail.length + 1 ? full.slice(0, full.length - tail.length - 1) : '';
+      if (tail) refs.push(/^[\w$.]+$/.test(receiver) ? { receiver, methodName: tail } : { methodName: tail });
+    }
   }
   const masked = maskSanitizerCalls(rhs, refs);
   if (masked === rhs) return false;
@@ -1465,12 +1526,13 @@ function identifierOutsideJsonCalls(
 
 function withoutJsonValueTransforms(
   sanitizersByLine: Map<number, TaintSanitizer[]>,
+  isTransform: (san: TaintSanitizer) => boolean = isPartialValueTransform,
 ): Map<number, TaintSanitizer[]> {
-  const hasJson = [...sanitizersByLine.values()].some(sans => sans.some(isPartialValueTransform));
+  const hasJson = [...sanitizersByLine.values()].some(sans => sans.some(isTransform));
   if (!hasJson) return sanitizersByLine;
   const out = new Map<number, TaintSanitizer[]>();
   for (const [line, sans] of sanitizersByLine) {
-    const kept = sans.filter(s => !isPartialValueTransform(s));
+    const kept = sans.filter(s => !isTransform(s));
     if (kept.length > 0) out.set(line, kept);
   }
   return out;
@@ -1494,7 +1556,8 @@ function propagateThroughChains(
   operandDropped?: (def: DFGDef, via: string) => 'all' | ReadonlySet<string> | undefined,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
-  const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine);
+  const isTransform = valueTransformTest(jsLike);
+  const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine, isTransform);
   const taintedDefIds = new Set<number>(initialTaint.map(t => t.defId));
   const taintInfoByDefId = new Map<number, TaintedVariable>();
 
@@ -1578,10 +1641,20 @@ function propagateThroughChains(
         const jsonAtTarget = jsonTransformsAt(
           span?.update ? updateSanitizers(sanitizersByLine, targetDef.line, span)
             : span ? sanitizersInSpan(sanitizersByLine, targetDef.line, span.endLine) : sanitizersByLine.get(targetDef.line),
+          isTransform,
         );
-        const jsonHop = jsonAtTarget.length > 0 &&
-          !identifierOutsideJsonCalls(viaName, targetDef, span?.text ?? targetDef.expression ?? lineText?.(targetDef.line), jsonAtTarget)
-          ? jsonAtTarget : [];
+        const hopText = span?.text ?? targetDef.expression ?? lineText?.(targetDef.line);
+        const jsonCalls = jsonAtTarget.filter(isPartialValueTransform);
+        // #1778: a sanitizer counts for this hop only when the definition's own
+        // value calls it and reads the value only inside it. What an in-place
+        // update (`parts.push(escape(p))`, `h += escape(p)`) keeps of the old
+        // value did not go through it.
+        const keptOld = keepsOld || (!!span?.update && viaName === targetDef.variable);
+        const sanitizerCalls = keptOld ? [] : jsonAtTarget.filter(s => !isPartialValueTransform(s) && !!hopText && sanitizerCalledIn(s, hopText));
+        const jsonHop = [
+          ...(jsonCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, jsonCalls) ? jsonCalls : []),
+          ...(sanitizerCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, sanitizerCalls) ? sanitizerCalls : []),
+        ];
         const jsonTransforms = [...(currentTaint.jsonTransforms ?? []), ...jsonHop];
         const newTaint: TaintedVariable = {
           variable: targetDef.variable,
@@ -1611,8 +1684,10 @@ function propagateThroughChains(
           const widensJson = !!existing?.jsonTransforms && !newTaint.jsonTransforms &&
             (!newTaint.survivesOnlyFor || !!existing.survivesOnlyFor);
           // See `cleanedSeed`: the raw value `h` held must win.
+          // #1778: a chain that went through a value-preserving sanitizer is
+          // still the value, so it widens a cleaned seed too.
           const widensOld = !!existing?.cleanedSeed && !newTaint.cleanedSeed && !newTaint.survivesOnlyFor &&
-            (!!existing.jsonTransforms || !newTaint.jsonTransforms);
+            (!!existing.jsonTransforms || !newTaint.jsonTransforms || passedSanitizer(newTaint));
           if (!widensEncoder && !widensJson && !widensOld) continue;
           const idx = propagated.findIndex(t => t.defId === targetDef.id);
           if (idx >= 0) propagated[idx] = newTaint;
@@ -2245,7 +2320,10 @@ function checkSanitized(
       if (ctx.keepsRaw?.()) break;
       for (const san of sansAtLine) {
         if (HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(sinkType) && isHtmlContextEncoder(san)) continue;
-        if (ctx.rawPathExists && isJsNumericConversion(san) && ctx.rawPathExists()) continue;
+        // #1778: likewise a value-preserving sanitizer (one `if` arm) for a sink
+        // type whose coverage is known.
+        if (ctx.rawPathExists && (isJsNumericConversion(san) || (isKnownSinkType && isValuePreservingSanitizer(san))) &&
+          ctx.rawPathExists()) continue;
         if (isKnownSinkType) {
           // H8 (#254 3.171.0): Set-backed lookup — O(1) after first call.
           if (sanitizerCoversSink(san, sinkType)) {
