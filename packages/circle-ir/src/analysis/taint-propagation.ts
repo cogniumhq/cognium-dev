@@ -648,6 +648,57 @@ function paramsReadBySource(source: TaintSource, defsOnLine: readonly DFGDef[]):
   return out.size > 0 ? out : null;
 }
 
+/** #1768: whether `text` is a list or object of literals only. */
+function isJsLiteralList(text: string): boolean {
+  let t = text.trim().replace(/;$/, '').replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g, '0');
+  if (t.startsWith('Object.freeze(') && t.endsWith(')')) t = t.slice('Object.freeze('.length, -1).trim();
+  if (!t.startsWith('[') && !t.startsWith('{')) return false;
+  // Only brackets, commas, numbers, blanked strings and `key:` names.
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i]!;
+    if (/[\s[\]{},:0-9.-]/.test(c)) continue;
+    if (!/[A-Za-z_$]/.test(c)) return false;
+    while (i + 1 < t.length && /[\w$]/.test(t[i + 1]!)) i++;
+    while (i + 1 < t.length && /\s/.test(t[i + 1]!)) i++;
+    if (t[i + 1] !== ':') return false;
+  }
+  return true;
+}
+
+/**
+ * #1768: whether every entry of `text` is an entry of a constant list: a
+ * literal list, or a `const` initialised with one on its own line, past steps
+ * that only keep or reorder entries.
+ */
+function isJsConstantListReceiver(
+  text: string,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): boolean {
+  const receiver = jsPassThroughRoot(text);
+  if (receiver.startsWith('[')) return isJsLiteralList(receiver);
+  if (!/^[A-Za-z_$][\w$]*$/.test(receiver)) return false;
+  let found = false;
+  for (const defs of defsByLine.values()) {
+    for (const d of defs) {
+      if (d.variable !== receiver) continue;
+      const m = new RegExp(`^\\s*(?:export\\s+)?const\\s+${receiver.replace(/\$/g, '\\$')}\\s*=(.*)$`).exec(lineText(d.line) ?? '');
+      if (!m || !isJsLiteralList(m[1]!)) return false;
+      found = true;
+    }
+  }
+  return found;
+}
+
+/** #1768: those of `params` that the callback text `fn` binds in its parameter list. */
+function jsCallbackHeadParams(fn: string, params: readonly DFGDef[]): string[] {
+  // The parameter list: the text before `=>`, or before the body of a `function`.
+  const arrow = fn.indexOf('=>');
+  const head = fn.slice(0, arrow >= 0 ? arrow : Math.max(0, fn.indexOf('{')));
+  return params.map(p => p.variable).filter(v =>
+    new RegExp(String.raw`(?<![\w$])${v.replace(/\$/g, '\\$')}(?![\w$])`).test(head));
+}
+
 /**
  * #1768: the parameters of a callback that a call-argument source on its line
  * stands for, when the call is a synchronous array method over a constant
@@ -667,50 +718,46 @@ function jsConstantListCallbackParams(
   if (source.variable || !calls || !lineText) return null;
   const params = defsOnLine.filter(d => d.kind === 'param');
   if (params.length === 0) return null;
-  const literalList = (text: string): boolean => {
-    let t = text.trim().replace(/;$/, '').replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g, '0');
-    if (t.startsWith('Object.freeze(') && t.endsWith(')')) t = t.slice('Object.freeze('.length, -1).trim();
-    if (!t.startsWith('[') && !t.startsWith('{')) return false;
-    // Only brackets, commas, numbers, blanked strings and `key:` names.
-    for (let i = 0; i < t.length; i++) {
-      const c = t[i]!;
-      if (/[\s[\]{},:0-9.-]/.test(c)) continue;
-      if (!/[A-Za-z_$]/.test(c)) return false;
-      while (i + 1 < t.length && /[\w$]/.test(t[i + 1]!)) i++;
-      while (i + 1 < t.length && /\s/.test(t[i + 1]!)) i++;
-      if (t[i + 1] !== ':') return false;
-    }
-    return true;
-  };
-  const constantReceiver = (text: string): boolean => {
-    const receiver = jsPassThroughRoot(text);
-    if (receiver.startsWith('[')) return literalList(receiver);
-    if (!/^[A-Za-z_$][\w$]*$/.test(receiver)) return false;
-    let found = false;
-    for (const defs of defsByLine.values()) {
-      for (const d of defs) {
-        if (d.variable !== receiver) continue;
-        const m = new RegExp(`^\\s*(?:export\\s+)?const\\s+${receiver.replace(/\$/g, '\\$')}\\s*=(.*)$`).exec(lineText(d.line) ?? '');
-        if (!m || !literalList(m[1]!)) return false;
-        found = true;
-      }
-    }
-    return found;
-  };
   const out = new Set<string>();
   for (const call of calls) {
     if (!JS_SYNC_CALLBACK_METHODS.has(call.method_name) || !call.receiver) continue;
     const fn = call.arguments.find(a => a.position === 0);
     if (!fn || source.location !== `${fn.expression} in ${call.in_method || 'anonymous'}`) continue;
-    if (!constantReceiver(call.receiver.trim())) continue;
-    // The parameter list: the text before `=>`, or before the body of a `function`.
-    const arrow = fn.expression.indexOf('=>');
-    const head = fn.expression.slice(0, arrow >= 0 ? arrow : Math.max(0, fn.expression.indexOf('{')));
-    for (const p of params) {
-      if (new RegExp(String.raw`(?<![\w$])${p.variable.replace(/\$/g, '\\$')}(?![\w$])`).test(head)) out.add(p.variable);
-    }
+    if (!isJsConstantListReceiver(call.receiver, defsByLine, lineText)) continue;
+    for (const v of jsCallbackHeadParams(fn.expression, params)) out.add(v);
   }
   return out.size > 0 ? out : null;
+}
+
+/**
+ * #1768: the parameters of a callback opened on the line after a callback over
+ * a constant list, when its own call is over constant entries too: the same or
+ * another constant list, or the local that line keeps from one
+ * (`const present = FIELDS.filter((f) => f in req.body);`). Any other receiver
+ * (`req.body.extra`, a local that `map` fills) keeps the seed.
+ */
+function jsConstantListParamsAfter(
+  line: number,
+  calls: readonly CallInfo[] | undefined,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): Set<string> {
+  const out = new Set<string>();
+  const seeded = new Set<string>();
+  const params = (defsByLine.get(line + 1) ?? []).filter(d => d.kind === 'param');
+  if (params.length === 0) return out;
+  const kept = /^\s*const\s+([A-Za-z_$][\w$]*)\s*=(.*)$/.exec(lineText(line) ?? '');
+  const keptIsConstant = !!kept && isJsConstantListReceiver(kept[2]!.trim().replace(/;$/, ''), defsByLine, lineText);
+  for (const call of calls ?? []) {
+    if (!JS_SYNC_CALLBACK_METHODS.has(call.method_name) || !call.receiver) continue;
+    const fn = call.arguments.find(a => a.position === 0);
+    if (!fn) continue;
+    const constant = (keptIsConstant && jsPassThroughRoot(call.receiver) === kept![1])
+      || isJsConstantListReceiver(call.receiver, defsByLine, lineText);
+    for (const v of jsCallbackHeadParams(fn.expression, params)) (constant ? out : seeded).add(v);
+  }
+  for (const v of seeded) out.delete(v);
+  return out;
 }
 
 /** #1768: array methods whose result holds entries of their receiver and nothing else. */
@@ -1017,11 +1064,15 @@ function findInitialTaint(
     // requests share, and SecuriBench StrongUpdates4 expects that flow kept.
     // #1768: nor, after a callback over a constant list
     // (`FIELDS.filter((f) => f in req.body);`), is a parameter of a callback
-    // opened there (`present.forEach((f) => {`): its call binds it.
+    // opened there, when that call is over constant entries too
+    // (`present.forEach((f) => {`).
     const closesOwnStatement = jsLike && defsOnLine.length > 0 && /;\s*(?:\/\/.*)?$/.test(source.code ?? '');
+    const nextLineConstantParams = constantListParams && lineText
+      ? jsConstantListParamsAfter(source.line, callsByLine.get(source.line + 1), defsByLine, lineText)
+      : null;
     const defsNextLine = isCompleteConditionHeader(source.code)
       ? []
-      : (defsByLine.get(source.line + 1) ?? []).filter(d => !(closesOwnStatement && (d.kind === 'local' || (d.kind === 'param' && constantListParams))));
+      : (defsByLine.get(source.line + 1) ?? []).filter(d => !(closesOwnStatement && (d.kind === 'local' || nextLineConstantParams?.has(d.variable))));
     // cognium-dev#490: a source with no binding of its own (a handler signature)
     // seeds the first body line by adjacency. When that line holds several
     // statements, a definition whose own statement reads nothing defined on the

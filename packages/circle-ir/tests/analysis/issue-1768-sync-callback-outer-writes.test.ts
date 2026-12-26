@@ -97,3 +97,28 @@ describe('#1768: what stays unreported', () => {
     });
   }
 });
+
+describe('#1768: a callback on the line after a constant-list statement is judged by its own call', () => {
+  const FIELDS = "  const FIELDS = ['name', 'city'];\n";
+  const REPORT: Array<[string, string]> = [
+    ['request list, one-line body', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  req.body.extra.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });\n  res.json(present);"],
+    ['request list, multi-line body', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  req.body.extra.forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });\n  res.json(present);"],
+    ['a constant and a request list on one line', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  FIELDS.forEach((f) => log(f)); req.body.extra.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });\n  res.json(present);"],
+    ['values mapped from the request', FIELDS + "  const vals = FIELDS.map((f) => req.body[f]);\n  vals.forEach((v) => {\n    db.query('SELECT ' + v + ' FROM t');\n  });"],
+  ];
+  for (const [label, body] of REPORT) {
+    it(`still reports ${label}`, async () => {
+      expect((await flowsOf(body, 'sql_injection')).length).toBeGreaterThan(0);
+    });
+  }
+  const CLEAN: Array<[string, string]> = [
+    ['the filtered local', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  present.forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });"],
+    ['the constant list again', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  FIELDS.forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });\n  res.json(present);"],
+    ['the filtered local, sorted', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  present.sort().forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });"],
+  ];
+  for (const [label, body] of CLEAN) {
+    it(`does not report ${label}`, async () => {
+      expect(await flowsOf(body, 'sql_injection')).toEqual([]);
+    });
+  }
+});
