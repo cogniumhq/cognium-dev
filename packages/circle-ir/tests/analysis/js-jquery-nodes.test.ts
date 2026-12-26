@@ -30,6 +30,7 @@ describe('jQuery', () => {
     ['a name that is compared', `var $l = $('<li></li>').text(q);\nif ($l !== old && $l == last) { $('#a').append($l); }`],
     ['a function that builds it in steps', `function cell(t) {\n  var c = $('<b></b>');\n  c.text(t);\n  return c;\n}\nfunction row(t) {\n  var r = $('<li></li>');\n  r.append(cell(t));\n  r.attr('title', t);\n  return r;\n}\n$('#a').append(row(q));`],
     ['a function that also places it', `function row(t) {\n  var r = $('<li></li>').text(t);\n  r.appendTo('#list');\n  return r;\n}\n$('#a').append(row(q));`],
+    ['a function that places it in the body', `function row(t) {\n  var r = $('<li></li>').text(t);\n  r.appendTo(document.body);\n  return r;\n}\n$('#a').append(row(q));`],
     ['a function that builds it with the DOM', `function row(t) {\n  var d = document.createElement('li');\n  d.textContent = t;\n  d.onclick = function () { go(t); };\n  return d;\n}\n$('#a').append(row(q));`],
   ])('leaves out %s', async (_name, code) => {
     expect(await xss(code)).toEqual([]);

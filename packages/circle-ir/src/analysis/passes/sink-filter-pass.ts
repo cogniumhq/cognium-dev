@@ -18,6 +18,7 @@
 
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
+import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
 import type {
@@ -4784,6 +4785,24 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     if (['javascript', 'typescript', 'html'].includes(language) && filtered.some(sink => sink.type === 'xss')) {
       const takesNodes = jqueryTakesNodes(ctx.code);
       filtered = filtered.filter(sink => sink.type !== 'xss' || !takesNodes(sink.method ?? '', sink.line));
+    }
+
+    // Stage 15j2 — JS/TS: a page's own script. Its requests leave from the
+    // visitor's browser (no ssrf), `$(function () { … })` runs code when the page
+    // is ready, and going to a link's own `href` is what a click on it does.
+    if (['javascript', 'typescript'].includes(language)) {
+      const lines = ctx.code.split('\n');
+      const starts = [0];
+      for (const text of lines) starts.push(starts[starts.length - 1]! + text.length + 1);
+      if (filtered.some(sink => sink.type === 'ssrf') && isPageScript(ctx.code)) {
+        filtered = filtered.filter(sink => sink.type !== 'ssrf');
+      }
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'xss') return true;
+        if (sink.method === 'href') return !followsOwnLink(lines[sink.line - 1] ?? '', ctx.code);
+        if (sink.method !== '$' && sink.method !== 'jQuery') return true;
+        return sink.callColumn === undefined || !isReadyHandler(ctx.code, starts[sink.line - 1]! + sink.callColumn);
+      });
     }
 
     // Stage 15i — JS/TS ssrf: fixed-host URL template. (cognium-ai#279 R-6)
