@@ -394,6 +394,41 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
         } else if (c === ')' || c === ']' || c === '}') depth--;
       }
     }
+    if (text[a] === '[' && closeOf(a) === b) {
+      for (const [pa, pb] of parts(a + 1, b - 1)) argument(pa, pb);
+      return;
+    }
+    {
+      let qAt = -1;
+      let depth = 0;
+      for (let j = a; j <= b; j++) {
+        const c = text[j]!;
+        if (c === '(' || c === '[' || c === '{') depth++;
+        else if (c === ')' || c === ']' || c === '}') depth--;
+        else if (depth === 0 && c === '?') {
+          qAt = j;
+          break;
+        }
+      }
+      if (qAt >= 0) {
+        depth = 0;
+        let colon = -1;
+        for (let j = qAt + 1; j <= b; j++) {
+          const c = text[j]!;
+          if (c === '(' || c === '[' || c === '{') depth++;
+          else if (c === ')' || c === ']' || c === '}') depth--;
+          else if (depth === 0 && c === ':') {
+            colon = j;
+            break;
+          }
+        }
+        if (colon >= 0) {
+          argument(skipBlank(qAt + 1), backBlank(colon - 1));
+          argument(skipBlank(colon + 1), b);
+          return;
+        }
+      }
+    }
     if (text[a] !== '{' || closeOf(a) !== b) return;
     // An options object: its methods and its properties set to a function.
     for (const [pa, pb] of parts(a + 1, b - 1)) {
