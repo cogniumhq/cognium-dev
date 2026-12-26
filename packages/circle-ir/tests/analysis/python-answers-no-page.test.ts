@@ -28,6 +28,18 @@ describe('Python answers that are no page', () => {
     expect(await reported(view(answer))).toBe(false);
   });
 
+  it('accepts a dictionary only from a function that answers a request', async () => {
+    const head = 'from flask import Flask, request, render_template\nfrom flask.views import MethodView\napp = Flask(__name__)\n\n';
+    const body = (pad: string): string => `${pad}name = request.args.get("name")\n${pad}if name:\n${pad}    return {"b": f"<b>{name}</b>"}\n`;
+    expect(await reported(`${head}@app.route(\n    "/v",\n)\n@login_required\ndef view(\n    page=1,\n):\n${body('    ')}`)).toBe(false);
+    expect(await reported(`${head}class View(MethodView):\n    def get(self):\n${body('        ')}`)).toBe(false);
+    const page = '\n@app.route("/v")\ndef view():\n    return render_template("p.html", **ctx())\n';
+    expect(await reported(`${head}def ctx():\n${body('    ')}${page}`)).toBe(true);
+    expect(await reported(`${head}@app.context_processor\ndef ctx():\n${body('    ')}${page}`)).toBe(true);
+    expect(await reported(`${head}class Page:\n    def get(self):\n${body('        ')}`)).toBe(true);
+    expect(await reported(`${head}@app.route("/v")\ndef view():\n    def ctx():\n${body('        ')}    return render_template("p.html", **ctx())\n`)).toBe(true);
+  });
+
   it('accepts text returned by a Flask-RESTful resource', async () => {
     expect(await reported(resource('return f"No {name} here", 400'))).toBe(false);
   });

@@ -5120,14 +5120,14 @@ const PY_NO_PAGE_CALLS: Record<string, string[]> = {
 
 /**
  * Does the `return` on this row answer with JSON or a redirect: a dictionary
- * (`return {"error": f"…"}, 400`), `jsonify(…)`, `make_response(jsonify(…), 400)`
+ * from a handler (`return {"error": f"…"}, 400`), `jsonify(…)`, `make_response(jsonify(…), 400)`
  * or `redirect(…)`? Text returned by a method of a Flask-RESTful `Resource` is
  * sent as JSON too. Anything that can carry another content type stays reported.
  */
 function pythonAnswersNoPage(lines: readonly string[], row: number): boolean {
   const m = /^(\s*return\s+)(?:(\{)|([A-Za-z_]\w*)\s*\(|[rR]?[fF][rR]?["'])/.exec(lines[row] ?? '');
   if (!m) return false;
-  if (m[2]) return pythonBracketText(lines, row, m[1].length, PY_THEN_STATUS_RE) !== undefined;
+  if (m[2]) return pythonBracketText(lines, row, m[1].length, PY_THEN_STATUS_RE) !== undefined && pythonInHandler(lines, row);
   if (!m[3]) {
     // The text has to be the whole answer: `f"…"` or `f"…", 404`.
     const text = /^[rR]?[fF][rR]?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/.exec(lines[row].slice(m[1].length));
@@ -5135,6 +5135,32 @@ function pythonAnswersNoPage(lines: readonly string[], row: number): boolean {
   }
   const args = pythonBracketText(lines, row, m[0].length - 1, PY_THEN_STATUS_RE);
   return args !== undefined && pythonCallIsNoPage(lines, m[3], splitTopLevel(args, ','));
+}
+
+/**
+ * Is this row in a function that a framework calls for an answer: one with a
+ * route decorator, or a method `get`, `post`, … of a class with a base? A
+ * dictionary from any other function can be what a template is filled with.
+ */
+function pythonInHandler(lines: readonly string[], row: number): boolean {
+  /** The nearest row above `from` with less indentation, past the end of a bracket (`) -> dict:`). */
+  const outer = (from: number): number => {
+    const indent = /^\s*/.exec(lines[from])![0].length;
+    if (indent === 0) return -1;
+    for (let k = from - 1; k >= 0; k--) {
+      const text = lines[k].trimStart();
+      if (text && !/^[#)\]}]/.test(text) && lines[k].length - text.length < indent) return k;
+    }
+    return -1;
+  };
+  let def = outer(row);
+  while (def >= 0 && !/^\s*(?:async\s+)?def\s/.test(lines[def])) def = outer(def);
+  if (def < 0) return false;
+  if (/^\s*(?:async\s+)?def\s+(?:get|post|put|patch|delete)\b/.test(lines[def]) && /^\s*class\s+\w+\s*\(\s*\w/.test(lines[outer(def)] ?? '')) return true;
+  for (let k = def - 1; k >= 0 && lines[k].trim() && !/^\s*(?:(?:async\s+)?def|class|return)\b/.test(lines[k]); k--) {
+    if (/^\s*@(?:[\w.]+\.)?(?:route|api_route|get|post|put|patch|delete)\s*\(/.test(lines[k])) return true;
+  }
+  return false;
 }
 
 function pythonCallIsNoPage(lines: readonly string[], name: string, args: readonly string[]): boolean {
