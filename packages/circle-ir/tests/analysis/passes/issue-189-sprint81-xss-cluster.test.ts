@@ -69,19 +69,25 @@ describe('#189 Sprint 81 — xss cluster pattern detectors (6 new)', () => {
     expect(countXss(r)).toBeGreaterThanOrEqual(1);
   });
 
-  it('TN-A2 go xss — io.WriteString to stderr must NOT fire', async () => {
+  it.each([
+    ['stderr', 'io.WriteString(os.Stderr, msg)'],
+    ['a buffer', 'var b bytes.Buffer', 'io.WriteString(&b, msg)', '_ = b'],
+  ])('TN-A2 go xss — io.WriteString to %s in a handler must NOT fire', async (_n, ...body) => {
     const code = [
       'package main',
       'import (',
+      '    "bytes"',
       '    "io"',
+      '    "net/http"',
       '    "os"',
       ')',
-      'func logLine(line string) {',
-      '    io.WriteString(os.Stderr, line)',
+      'func handler(w http.ResponseWriter, r *http.Request) {',
+      '    msg := r.FormValue("msg")',
+      ...body.map((l) => '    ' + l),
       '}',
       '',
     ].join('\n');
-    const r = await analyze(code, 'tn_io_stderr.go', 'go');
+    const r = await analyze(code, 'tn_io_writestring_gate.go', 'go');
     expect(countXss(r)).toBe(0);
   });
 
