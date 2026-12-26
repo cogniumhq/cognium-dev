@@ -165,13 +165,47 @@ function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGua
   return r.source || r.names.some(n => !guarded.has(n));
 }
 
-/** A name given to an HTML encoder. */
+/** A name given to an HTML encoder; group 1 is the name the call goes to. */
 const HTML_ENCODED =
-  /(?<![\w$.])(?:escapeHtml|escapeHTML|validator\.escape|he\.encode|sanitizeHtml)\s*\(\s*[A-Za-z_$][\w$]*\s*\)/g;
+  /(?<![\w$.])(?:(escapeHtml|escapeHTML|sanitizeHtml)|(validator)\s*\.\s*escape|(he)\s*\.\s*encode)\s*\(\s*[A-Za-z_$][\w$]*\s*\)/g;
+/** What can turn encoded text back: a decoder, or a replacement in the text. */
+const UNDOES_ENCODING = /(?:decode\w*|unescape\w*|parse\w*|replace(?:All)?)\s*\(/i;
+/** HTML where encoding a value does not make it safe: a script, a style, an event handler, an attribute without quotes. */
+const ENCODING_IS_NOT_ENOUGH = /<\s*(?:script|style)\b|\bon[a-z]+\s*=|=\s*(?:\$\{|["'`]\s*\+)/i;
 
-/** `code` without the values an HTML encoder is given. Holds for HTML output only: such a value is still raw in a query or a command. */
-function withoutHtmlEncoded(code: string): string {
-  return code.replace(HTML_ENCODED, "''");
+/**
+ * Whether the file makes `name` something else than the encoder of a library:
+ * declared other than by `require`, or a parameter.
+ */
+function isOwnName(code: string, name: string): boolean {
+  return new RegExp(String.raw`\b(?:function\*?|class)\s+${name}\b`
+    + String.raw`|\b(?:const|let|var)\s+${name}\b(?!\s*=\s*(?:await\s+)?(?:require|import)\s*\()`
+    + String.raw`|(?<![\w$.])${name}\s*=>|\([^()]*(?<![\w$.])${name}\b[^()]*\)\s*(?:=>|\{)`).test(code);
+}
+
+/**
+ * `text` from `below` on, without the values that reach the output only
+ * through an HTML encoder; undefined where that cannot be told. An encoder
+ * counts when it is a library's, stands directly in the argument of the sink
+ * (not in another call, which could undo it) and nothing in the statement
+ * decodes. This holds for HTML output only: in a query or a command such a
+ * value is still raw.
+ */
+function withoutHtmlEncoded(text: string, below: number, raw: string, isOwn: (name: string) => boolean): string | undefined {
+  if (UNDOES_ENCODING.test(text) || ENCODING_IS_NOT_ENOUGH.test(raw)) return undefined;
+  const masked = text.replace(HTML_ENCODED, (call: string, a: string | undefined, b: string | undefined, c: string | undefined, at: number) => {
+    if (/^\s*(?:\?\.|\.|\[)/.test(text.slice(at + call.length)) || isOwn((a ?? b ?? c)!)) return call;
+    // The calls around it: only the sink's own.
+    let depth = 0;
+    let calls = 0;
+    for (let k = at - 1; k >= 0; k--) {
+      if (text[k] === ')') depth++;
+      else if (text[k] === '(' && depth > 0) depth--;
+      else if (text[k] === '(' && /[\w$)\].]\s*$/.test(text.slice(0, k))) calls++;
+    }
+    return calls > 1 ? call : ' '.repeat(call.length);
+  });
+  return masked.slice(below);
 }
 
 /** Words before `(` that open a condition or a group, not a call. */
@@ -677,6 +711,12 @@ export function jsGuardCoveredLines(
       if (depth < 0) break;
     }
   }
+  const own = new Map<string, boolean>();
+  const isOwn = (name: string): boolean => {
+    let known = own.get(name);
+    if (known === undefined) own.set(name, (known = isOwnName(code.join('\n'), name)));
+    return known;
+  };
   for (const [l, names] of guardedAt) {
     // A callback's body below the line is not part of the call; what the line
     // itself holds stays, as a sink of its own may sit there (`() => res.send(m)`).
@@ -688,8 +728,9 @@ export function jsGuardCoveredLines(
     if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, clean, taint)) covered.add(l + 1);
     const below = text.indexOf('\n');
     if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) {
-      const html = withoutHtmlEncoded(text.slice(below));
-      readsBelow.set(l + 1, readsUnguarded(html, clean, taint) ? 'raw' : 'html-encoded');
+      const raw = lines.slice(l, l + whole.split('\n').length).join('\n');
+      const html = withoutHtmlEncoded(text, below, raw, isOwn);
+      readsBelow.set(l + 1, html === undefined || readsUnguarded(html, clean, taint) ? 'raw' : 'html-encoded');
     }
   }
   return { covered, guarded: guardedOut, readsBelow };

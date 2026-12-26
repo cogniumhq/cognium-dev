@@ -16,7 +16,7 @@ const db = require('./db');
 const app = express();
 `;
 
-const handler = (body: string): string => `${HEAD}app.get('/x', (req, res) => {
+const handler = (body: string, head = HEAD): string => `${head}app.get('/x', (req, res) => {
   const n = req.query.n;
   const m = req.query.m;
   if (!/^[a-z]+$/.test(n)) return res.status(400).end();
@@ -24,8 +24,8 @@ ${body}
 });
 `;
 
-async function count(body: string, type: string): Promise<number> {
-  const r = await analyze(handler(body), 'h.js', 'javascript');
+async function count(body: string, type: string, head = HEAD): Promise<number> {
+  const r = await analyze(handler(body, head), 'h.js', 'javascript');
   return (r.taint.flows ?? []).filter((f) => f.sink_type === type).length;
 }
 
@@ -52,5 +52,35 @@ describe('cognium-dev #1879 escaped m below a checked n', () => {
     ['a command', '  exec(`ls ${n}\n    ${escapeHtml(m)}`);', 'command_injection'],
   ])('still reported: %s', async (_name, body, type) => {
     expect(await count(body, type)).toBeGreaterThan(0);
+  });
+
+  // `main` reports all of these; the encoder does not make the value safe.
+  it.each([
+    ['decoded again', '<span>${decodeURIComponent(escapeHtml(m))}</span>'],
+    ['unescaped again', '<span>${unescape(escapeHtml(m))}</span>'],
+    ['decoded by the same library', '<span>${he.decode(he.encode(m))}</span>'],
+    ['an entity put back', '<span>${escapeHtml(m).replace(/&lt;/g, "<")}</span>'],
+    ['given to another function', '<span>${render(escapeHtml(m))}</span>'],
+    ['in a script', '<script>var x = ${escapeHtml(m)};</script>'],
+    ['in a style', '<style>${escapeHtml(m)}</style>'],
+    ['in an attribute without quotes', '<a href=${escapeHtml(m)}>x</a>'],
+    ['in an event handler', '<span onclick="go(${escapeHtml(m)})">x</span>'],
+  ])('still reported: %s', async (_name, line) => {
+    expect(await count(`  res.send(\`<p>\${n}</p>\n${line}\`);`, 'xss')).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['an arrow function', 'const escapeHtml = (x) => x;', 'escapeHtml(m)'],
+    ['a function', 'function escapeHtml(s) { return s.trim(); }', 'escapeHtml(m)'],
+    ['sanitizeHtml', 'const sanitizeHtml = (h) => h;', 'sanitizeHtml(m)'],
+    ['an object called he', 'const he = { encode: (x) => x };', 'he.encode(m)'],
+    ['an object called validator', 'const validator = { escape: (x) => x };', 'validator.escape(m)'],
+  ])('still reported: the file defines the encoder as %s', async (_name, definition, value) => {
+    const head = `const express = require('express');\nconst app = express();\n${definition}\n`;
+    expect(await count(`  res.send(\`<p>\${n}</p>\n<span>\${${value}}</span>\`);`, 'xss', head)).toBeGreaterThan(0);
+  });
+
+  it('no xss: an encoded value in an attribute with quotes', async () => {
+    expect(await count('  res.send(`<p>${n}</p>\n<a title="${escapeHtml(m)}">x</a>`);', 'xss')).toBe(0);
   });
 });
