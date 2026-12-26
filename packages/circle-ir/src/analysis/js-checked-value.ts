@@ -35,6 +35,11 @@ const HANDS_ALL_OUT = new Set(['values', 'entries', 'forEach', 'map', 'filter', 
 /** Methods that leave text without a `.` in it as plain as it was; `replace` can put a `.` in. */
 const CUTS = new Set(['slice', 'substring', 'substr', 'at', 'charAt']);
 const SAME_TEXT = new Set(['toString', 'toLowerCase', 'toUpperCase', 'trim']);
+/** Programs that read or write what they are given and run none of it. */
+const PLAIN_PROGRAMS = new Set([
+  'ls', 'cat', 'head', 'tail', 'stat', 'file', 'du', 'df', 'wc', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'touch', 'echo', 'printf', 'grep',
+  'ping', 'dig', 'host', 'nslookup', 'whois', 'convert', 'identify', 'ffmpeg', 'ffprobe', 'pdftotext', 'zip', 'unzip', 'gzip', 'gunzip',
+]);
 const LEAVES = new Set(['return_statement', 'throw_statement', 'continue_statement', 'break_statement']);
 const BLOCKS = new Set(['program', 'statement_block', 'switch_case', 'switch_default']);
 
@@ -112,28 +117,41 @@ class CheckedValues {
     const checked = this.checkedAt(found[0]);
     const used = new Set<JsBinding>();
     return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
-      && !(command && !this.startIsFixed(args[0], checked));
+      && !(command && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args[0]));
   }
 
-  /** `exec(name)`, `` exec(`${name} -v`) ``: a pattern does not say which program runs. */
-  private startIsFixed(expression: SyntaxNode | null, checked: Checked, depth = 0): boolean {
+  /**
+   * A pattern lets the name of any program through, so `exec(name)`,
+   * `exec("env " + name)` and `spawn("sh", ["-c", name])` leave the sender the
+   * choice. Only one of the programs listed, started as a single command, does
+   * not run what it is given.
+   */
+  private runsPlainProgram(command: SyntaxNode | null): boolean {
+    const text = this.fixedText(command);
+    const program = /^\s*(?:\/(?:usr\/)?(?:local\/)?bin\/)?([\w-]+)(?=\s|$)/.exec(text)?.[1] ?? '';
+    return PLAIN_PROGRAMS.has(program) && !/[;&|`$()<>\n\r\\]/.test(text);
+  }
+
+  /** The literal text of an expression, with `?` for whatever is not literal. */
+  private fixedText(expression: SyntaxNode | null, depth = 0): string {
     const node = unwrap(expression);
-    if (!node || depth > 12) return false;
-    const next = (n: SyntaxNode | null): boolean => this.startIsFixed(n, checked, depth + 1);
-    if (node.type === 'string') return node.namedChildCount > 0;
+    if (!node || depth > 12) return '?';
+    if (node.type === 'string') return node.text.slice(1, -1);
     if (node.type === 'template_string') {
-      const first = node.namedChild(0);
-      return !!first && (first.type !== 'template_substitution' || (first.startIndex === node.startIndex + 1 && next(first.namedChild(0))));
+      let text = '';
+      let from = node.startIndex + 1;
+      for (const part of node.namedChildren) {
+        if (part?.type !== 'template_substitution') continue;
+        text += node.text.slice(from - node.startIndex, part.startIndex - node.startIndex) + this.fixedText(part.namedChild(0), depth + 1);
+        from = part.endIndex;
+      }
+      return text + node.text.slice(from - node.startIndex, -1);
     }
-    if (node.type === 'binary_expression') return next(node.childForFieldName('left'));
-    if (node.type === 'identifier') {
-      const binding = this.names.of(node);
-      if (binding && !checked.has(binding) && binding.kind === 'value' && !binding.part) return next(binding.init ?? null);
-    } else if (node.type === 'call_expression' && /^path\.(?:join|resolve)$/.test(node.childForFieldName('function')?.text ?? '')) {
-      return next(argumentsOf(node)[0] ?? null);
+    if (node.type === 'binary_expression' && node.childForFieldName('operator')?.text === '+') {
+      return this.fixedText(node.childForFieldName('left'), depth + 1) + this.fixedText(node.childForFieldName('right'), depth + 1);
     }
-    const used = new Set<JsBinding>();
-    return this.known(node, checked, used) && !this.onlyByPattern(used, checked);
+    const binding = node.type === 'identifier' ? this.names.of(node) : undefined;
+    return binding?.kind === 'value' && !binding.part && !binding.changes && binding.init ? this.fixedText(binding.init, depth + 1) : '?';
   }
 
   private onlyByPattern(used: ReadonlySet<JsBinding>, checked: Checked): boolean {
@@ -435,7 +453,8 @@ class CheckedValues {
 /**
  * Returns a test for a call, by the row and column it starts at (from 0) and
  * its name: are all its arguments built only from checked values and from
- * values the program sets itself, and for a `command` its start as well?
+ * values the program sets itself, and does a `command` run no program that
+ * only a pattern checked?
  * `root` is the file's JS/TS syntax tree.
  */
 export function jsCheckedValues(root: SyntaxNode): (row: number, column: number | undefined, method: string, command: boolean) => boolean {

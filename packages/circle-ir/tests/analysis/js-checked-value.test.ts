@@ -175,13 +175,17 @@ describe('a value checked before it is used', () => {
     expect(await reported(`${name}if (!${test}) return res.end();\n${send}`, 'import _ from "lodash";')).toBe(true);
   });
 
-  const cp = 'import { exec, spawn } from "child_process";';
+  const cp = 'import { exec, execFile, spawn, spawnSync } from "child_process";';
   const plain = 'const re = /^[\\w-]+$/;\nif (!re.test(name)) return res.end();\n';
-  it.each([['exec(name);'], ['exec(`${name} --version`);'], ['spawn(name, []);'], ['const cmd = name + " -v";\nexec(cmd);'], ['exec([name, "-v"].join(" "));']])(
-    'keeps the finding when a pattern leaves the program open: %s', async (run) => {
-      expect(await reported(name + plain + run, cp)).toBe(true);
-      expect(await reported(name + check + run, cp)).toBe(false);
-    });
+  it.each([
+    ['exec(name);'], ['exec(`${name} --version`);'], ['spawn(name, []);'], ['const cmd = name + " -v";\nexec(cmd);'], ['exec([name, "-v"].join(" "));'],
+    ['exec(" " + name);'], ['exec(` ${name} -v`);'], ['spawn("sh", ["-c", name]);'], ['spawn("/bin/bash", ["-c", name]);'], ['spawnSync("sh", ["-c", name]);'],
+    ['execFile("bash", ["-c", name]);'], ['exec("sh -c " + name);'], ['exec(`sh -c ${name}`);'], ['exec("env " + name);'], ['exec("npx " + name);'],
+    ['exec(`ls; ${name}`);'], ['exec(`ls && ${name}`);'], ['exec(`ls | ${name}`);'], ['exec("ls $(" + name + ")");'], ['exec(`cat x\n${name}`);'],
+  ])('keeps the finding when a pattern leaves the program open: %s', async (run) => {
+    expect(await reported(name + plain + run, cp)).toBe(true);
+    expect(await reported(name + check + run, cp)).toBe(false);
+  });
 
   it('accepts a checked argument of a fixed program', async () => {
     expect(await reported(`${name}${plain}exec(\`ls \${name}\`);`, cp)).toBe(false);
