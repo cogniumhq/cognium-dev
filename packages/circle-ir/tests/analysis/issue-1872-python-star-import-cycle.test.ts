@@ -12,9 +12,11 @@ const OWN = 'def url_for(name, **values):\n    return values["id"]\n';
 const FLASK = 'from flask import url_for\n';
 const HIDE = "__all__ = ['other']\n";
 const star = (...modules: string[]): string => modules.map((m) => `from app.${m} import *\n`).join('');
+/** The names of `app/__init__.py`. */
+const APP = 'from app import *\n';
+const USE = "\n@app.route('/x')\ndef x():\n    return redirect(url_for('index', id=request.args.get('u')))\n";
 /** A view that has Flask's `url_for` and then the names of `app/<module>.py`. */
-const view = (module: string): string =>
-  `from flask import request, redirect, url_for\n${star(module)}\n@app.route('/x')\ndef x():\n    return redirect(url_for('index', id=request.args.get('u')))\n`;
+const view = (module: string): string => `from flask import request, redirect, url_for\n${star(module)}${USE}`;
 
 /** The views, by name, in which `url_for` is replaced. */
 const replaced = (files: Files, order: readonly string[]): string[] =>
@@ -60,6 +62,20 @@ describe('star imports in a cycle (#1872)', () => {
       { a: view('m') + star('q'), m: OWN + star('q') + HIDE, q: star('m') }, ['a']],
     ['`__all__` above the import hides it in the cycle as well',
       { a: view('m') + star('q'), m: OWN + HIDE + star('q'), q: star('m') }, []],
+    // Python runs the `__init__.py` of each package above a module first.
+    ['the package stars a module that stars the package',
+      { __init__: OWN + star('models'), models: FLASK + APP, a: view('models'), b: FLASK + APP + USE }, ['a', 'b', 'models']],
+    ['the package of the module, not the one of the view, comes first',
+      { 'api/__init__': star('core.m'), 'api/a': view('core.m'), b: view('core.m'), 'core/__init__': OWN + star('core.m'), 'core/m': FLASK + star('core') }, ['api/a', 'b', 'core/m']],
+    ['a package inside another one, with a relative import',
+      { __init__: FLASK + star('core'), 'core/__init__': OWN + 'from .helpers import *\n', 'core/helpers': FLASK + star('core'),
+        a: FLASK + APP + USE, b: view('core'), c: view('core.helpers') }, ['__init__', 'a', 'b', 'c', 'core/helpers']],
+    ['the package as `.`', { __init__: OWN + 'from .m import *\n', m: FLASK + 'from . import *\n', a: view('m') }, ['a', 'm']],
+    ['the package binds the name after the import', { __init__: star('m') + OWN, m: FLASK + APP, a: view('m') }, []],
+    ['the package has the name of Flask', { __init__: FLASK + star('m'), m: APP, a: view('m'), b: FLASK + APP + USE }, []],
+    ['a folder without an `__init__.py`', { __init__: OWN + star('api.m'), 'api/m': FLASK + APP, 'api/a': view('api.m') }, ['api/a', 'api/m']],
+    ['a module that has the name itself', { __init__: FLASK, url_for: 'X = 1\n', m: star('url_for') + APP, a: view('m'), b: view('url_for') }, []],
+    ['a function in a module of its name', { url_for: OWN, m: 'from app.url_for import url_for\n', a: view('m') }, ['a']],
   ])('%s: the same in any file order', (_name, files, want) => {
     const seen = new Set(permutations(Object.keys(files)).map((order) => replaced(files, order).join()));
     expect([...seen]).toEqual([want.join()]);

@@ -37,6 +37,8 @@ interface Outcome { origin: Origin; hidden: boolean }
 /** A module of the project, for one name. */
 interface Module {
   id: number;
+  /** The packages it lies in, outermost first: Python runs their `__init__.py` before it. */
+  packages: Module[];
   /** In the order of the file. */
   steps: Step[];
   /** The modules that reach each other through these imports; set once all of them are read. */
@@ -65,7 +67,7 @@ function exportList(source: string): string[] | null | undefined {
   return [...list.matchAll(/["'](\w+)["']/g)].map((m) => m[1]);
 }
 
-const nextOf = ({ steps }: Module): Module[] => steps.flatMap((step) => ('from' in step ? [step.from] : []));
+const nextOf = ({ packages, steps }: Module): Module[] => [...packages, ...steps.flatMap((step) => ('from' in step ? [step.from] : []))];
 
 /**
  * Finds the import cycles among the modules that `start` reaches (Tarjan's
@@ -108,7 +110,13 @@ function close(members: readonly Module[]): void {
   const group: Group = { cycle: members.length > 1, binds: false, replaces: false };
   for (const member of members) member.group = group;
   let settled = true;
-  for (const { steps } of members) {
+  for (const { packages, steps } of members) {
+    for (const { group: above, settled: known } of packages) {
+      if (above === group) group.cycle = true;
+      settled &&= known !== undefined;
+      group.binds ||= above!.binds;
+      group.replaces ||= above!.replaces;
+    }
     for (const step of steps) {
       if (step.does === 'bind') {
         group.binds = true;
@@ -129,14 +137,20 @@ function close(members: readonly Module[]): void {
 
 /**
  * Runs the imports as Python does when `start` is the first module: a module
- * runs once, when it is first imported, and one that is still running shows
- * what it has bound so far.
+ * runs once, when it is first imported and after the packages it lies in, and
+ * one that is still running shows what it has bound so far.
  */
 function run(start: Module): Outcome {
-  const result: Outcome = { origin: undefined, hidden: false };
-  start.latest = { run: start, now: result, step: 0 };
-  const open = [start];
-  while (open.length > 0) {
+  const open: Module[] = [];
+  const isNew = (module: Module): boolean => !module.settled && module.latest?.run !== start;
+  /** Starts the module, or first a package above it. A package can import the module itself. */
+  const enter = (module: Module): void => {
+    const next = module.packages.find(isNew) ?? module;
+    next.latest = { run: start, now: { origin: undefined, hidden: false }, step: 0 };
+    open.push(next);
+  };
+  while (open.length > 0 || start.latest?.run !== start) {
+    if (open.length === 0) { enter(start); continue; }
     const { steps, latest } = open[open.length - 1];
     const { now, step } = latest!;
     if (step === steps.length) { open.pop(); continue; }
@@ -144,20 +158,15 @@ function run(start: Module): Outcome {
     if (todo.does === 'bind') now.origin = todo.origin;
     else if (todo.does === 'hide') now.hidden = true;
     else {
-      const { from } = todo;
-      if (!from.settled && from.latest?.run !== start) {
-        // The step is taken once the module that it imports has run.
-        from.latest = { run: start, now: { origin: undefined, hidden: false }, step: 0 };
-        open.push(from);
-        continue;
-      }
-      const seen = from.settled ?? from.latest!.now;
+      // The step is taken once the module that it imports has run.
+      if (isNew(todo.from)) { enter(todo.from); continue; }
+      const seen = todo.from.settled ?? todo.from.latest!.now;
       if (todo.does === 'name') now.origin = seen.origin ?? 'other';
       else if (!seen.hidden) now.origin = seen.origin ?? now.origin;
     }
     latest!.step++;
   }
-  return result;
+  return start.latest!.now;
 }
 
 /**
@@ -189,7 +198,7 @@ export function pythonStarNames(
   const moduleAt = (at: Follow, targets: readonly string[]): Module => {
     const key = `${at.file}\n${at.name}\n${targets[0]}`;
     let entry = modules.get(key);
-    if (!entry) modules.set(key, (entry = { at, module: { id: modules.size, steps: [] }, read: false }));
+    if (!entry) modules.set(key, (entry = { at, module: { id: modules.size, packages: [], steps: [] }, read: false }));
     if (!entry.read) unread.push(entry);
     return entry.module;
   };
@@ -202,14 +211,15 @@ export function pythonStarNames(
     for (let next = unread.pop(); next; next = unread.pop()) {
       if (next.read) continue;
       next.read = true;
+      next.module.packages = index.packagesAbove(next.at.file).map((above) => moduleAt({ file: above, name: next.at.name }, targets));
       next.module.steps = stepsOf(next.at, targets);
     }
     findCycles(start);
     if (start.settled) return start.settled.origin === 'other';
     if (!start.group!.replaces) return false;
     // A module of a cycle can be imported again while it runs, so its result is its own.
-    const key = start.group!.cycle ? `${start.id}`
-      : start.steps.map((step) => ('from' in step ? `${step.does} ${step.from.id}` : step.does === 'bind' ? step.origin : step.does)).join();
+    const key = start.group!.cycle ? `${start.id}` : [start.packages.map(({ id }) => id).join(' '),
+      ...start.steps.map((step) => ('from' in step ? `${step.does} ${step.from.id}` : step.does === 'bind' ? step.origin : step.does))].join();
     let result = results.get(key);
     if (!result) results.set(key, (result = run(start)));
     return result.origin === 'other';
@@ -218,6 +228,7 @@ export function pythonStarNames(
   /** The statements at the top level of a module that matter for `name`. */
   const stepsOf = ({ file, name }: Follow, targets: readonly string[]): Step[] => {
     const code = codeOf(file);
+    if (!code.includes(name) && !STAR_RE.test(code)) return [];
     const found: Array<{ at: number; what: Origin | Follow | 'hide'; star?: boolean }> = [];
     for (const m of code.matchAll(new RegExp(`^(?:(?:async[ \\t]+)?(?:def|class)[ \\t]+${name}\\b|${name}[ \\t]*(?::[^=\\n]*)?=(?!=))`, 'gm'))) {
       found.push({ at: m.index, what: 'other' });
@@ -240,19 +251,22 @@ export function pythonStarNames(
     });
   };
 
+  /** The file of the project that `file` imports as `module`. */
+  const fileOf = (file: string, module: string): string | undefined =>
+    /^\.+$/.test(module) ? index.packageAt(file, module.length) : index.resolve(file, module)?.file;
+
   /** What `from module import name` in `file` stands for: a module of the project may only pass it on. */
   const throughName = (file: string, module: string, name: string, targets: readonly string[]): Origin | Follow => {
     if (FRAMEWORK_RE.test(module)) return targets.some((target) => target.endsWith(`.${name}`)) ? 'framework' : 'other';
-    const from = index.resolve(file, module)?.file;
+    const from = fileOf(file, module);
     return from === undefined ? 'other' : { file: from, name };
   };
 
   /** What `from module import *` in `file` binds `name` to; undefined when the module is not of the project. */
   const throughStar = (file: string, module: string, name: string, targets: readonly string[]): Origin | Follow => {
     if (targets.includes(`${module}.${name}`)) return 'framework';
-    const from = index.resolve(file, module)?.file;
-    if (from === undefined || !(codeOf(from).includes(name) || STAR_RE.test(codeOf(from)))) return undefined;
-    return { file: from, name };
+    const from = fileOf(file, module);
+    return from === undefined ? undefined : { file: from, name };
   };
 
   for (const { filePath, code } of users) {
