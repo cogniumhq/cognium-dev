@@ -2184,6 +2184,12 @@ function blankStringLiterals(expr: string): string {
     .replace(/'(?:[^'\\]|\\.)*'/g, "''");
 }
 
+/** The statements of a JS/TS callback written as an argument, without its parameters; undefined for another argument. */
+function jsCallbackStatements(expr: string): string[] | undefined {
+  const head = /^\s*(?:async\s+)?(?:function\b[^(]*\([^()]*\)|(?:\([^()]*\)|[\w$]+)\s*=>)/.exec(expr);
+  return head ? blankStringLiterals(expr.slice(head[0].length)).split(';') : undefined;
+}
+
 /**
  * True when `variable` still appears in a sink-call argument after covering
  * sanitizer calls on that line are removed (cognium-dev#641).
@@ -2212,6 +2218,14 @@ export function identifierOutsideSanitizerCalls(
     // sibling argument of the same call (`Printf("%s %s", clean(a), b)`).
     const masked = call.arguments.map(arg => {
       const expr = arg.expression ?? '';
+      const callback = jsCallbackStatements(expr);
+      // #1842: `app.get('/x', (req, res) => { …; log(clean(req.query.a)); … })`
+      // on one line: only the statement with the sanitizer call says what
+      // stands beside it.
+      if (callback) {
+        const kept = callback.filter(part => maskSanitizerCalls(part, refs) !== part).join(';');
+        return { expr: kept, masked: kept ? maskSanitizerCalls(kept, refs) : kept };
+      }
       return { expr, masked: expr ? maskSanitizerCalls(expr, refs) : expr };
     });
     if (!masked.some(m => m.masked !== m.expr)) continue;

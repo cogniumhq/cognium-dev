@@ -58,6 +58,15 @@ describe.each<[Language]>([['javascript'], ['typescript']])('#1842 %s: a short w
     ['function in an object', 'const u = { clean: (s) => escapeHtml(s) };', 'u.clean(name)'],
     ['method of a class', 'class U { clean(s) { return escapeHtml(s); } }\nconst u = new U();', 'u.clean(name)'],
     ['static method', 'class U { static clean(s) { return escapeHtml(s); } }', 'U.clean(name)'],
+    ['method of a base class', 'class A { clean(s) { return escapeHtml(s); } }\nclass B extends A {}\nconst u = new B();', 'u.clean(name)'],
+    ['method of an object made in a function', 'function make() { return { clean(s) { return escapeHtml(s); } }; }\nconst u = make();', 'u.clean(name)'],
+    ['method of a frozen object', 'const u = Object.freeze({ clean: (s) => escapeHtml(s) });', 'u.clean(name)'],
+    ['method of an object in an object', 'const u = { text: { clean: (s) => escapeHtml(s) } };', 'u.text.clean(name)'],
+    ['function put into an object', 'function clean(s) { return escapeHtml(s); }\nconst u = { clean };', 'u.clean(name)'],
+    ['function set on the exports', 'exports.clean = (s) => escapeHtml(s);', 'exports.clean(name)'],
+    ['function set on the app', 'app.locals.clean = (s) => escapeHtml(s);', 'req.app.locals.clean(name)'],
+    ['method of an object set on the request', 'const u = { clean: (s) => escapeHtml(s) };\napp.use((req, res, next) => { req.helpers = u; next(); });', 'req.helpers.clean(name)'],
+    ['method of the right one of two classes', 'class A { clean(s) { return escapeHtml(s); } }\nclass B { clean(s) { return s; } }\nconst u = new A();', 'u.clean(name)'],
     ['number', 'const clean = (s) => Number(s);', 'clean(name)', `${HTML}\n  ${SQL}`],
     ['only listed characters', "const clean = (s) => s.replace(/[^a-z0-9]/g, '');", 'clean(name)', `${HTML}\n  ${SQL}`],
     ['escape of the MySQL driver in a query', 'const clean = (s) => mysql.escape(s);', 'clean(name)', SQL],
@@ -81,6 +90,14 @@ describe.each<[Language]>([['javascript'], ['typescript']])('#1842 %s: a short w
     ['the function is replaced', 'let clean = (s) => escapeHtml(s);\nclean = (s) => s;'],
     ['another class has a method of the name', 'class A { clean(s) { return escapeHtml(s); } }\nclass B { clean(s) { return s; } }\nconst u = new B();', 'u.clean(name)'],
     ['another module has a function of the name', "const u = require('./u');\nconst clean = (s) => escapeHtml(s);", 'u.clean(name)'],
+    ['a member of the app, beside a function', 'function clean(s) { return escapeHtml(s); }', 'req.app.locals.clean(name)'],
+    ['a member of the app, beside a function of three lines', 'function clean(s) {\n  return escapeHtml(s);\n}', 'req.app.locals.clean(name)'],
+    ['a member of the request, beside an object', 'const o = { clean(s) { return escapeHtml(s); } };', 'req.helpers.clean(name)'],
+    ['a member of the request, beside an object of three lines', 'const o = { clean(s) {\n  return escapeHtml(s);\n} };', 'req.helpers.clean(name)'],
+    ['a member of a request value', 'function clean(s) { return escapeHtml(s); }', 'name.clean(name)'],
+    ['a member of a request value, beside an object', 'const o = { clean(s) { return escapeHtml(s); } };', 'name.clean(name)'],
+    ['a member of the request, beside a class', 'class U { clean(s) { return escapeHtml(s); } }', 'req.clean(name)'],
+    ['another object has a member of the name', 'const o = { clean(s) { return escapeHtml(s); } };\nconst u = { clean: (s) => s };', 'u.clean(name)'],
     ['two functions that only call each other', 'const clean = (s) => again(s);\nconst again = (s) => clean(s);'],
     ['a raw value beside the call', 'const clean = (s) => escapeHtml(s);', 'clean(name) + id'],
     ['escape of the MySQL driver', 'const clean = (s) => mysql.escape(s);'],
@@ -108,4 +125,36 @@ it('#1842 the wrapper is listed like one with a line for its return', async () =
   const short = await listed('function clean(s) { return escapeHtml(s); }');
   expect(short).toHaveLength(1);
   expect(short).toEqual(await listed('function clean(s) {\n  return escapeHtml(s);\n}'));
+});
+
+describe('#1842 source, wrapper and sink in a handler on one line', () => {
+  const REDACT = "function redact(s) { return String(s).replace(/[\\r\\n\\t]/g, '_'); }\n";
+  const LINES = "function redact(s) {\n  return String(s).replace(/[\\r\\n\\t]/g, '_');\n}\n";
+  const route = (body: string): string => `app.get('/x', (req, res) => { ${body} res.end('ok'); });\n`;
+
+  it.each<[string, string]>([
+    ['one line', `${REDACT}${route("console.log('user=%s', redact(req.query.user));")}`],
+    ['three lines', `${LINES}${route("console.log('user=%s', redact(req.query.user));")}`],
+    ['function expression', `${REDACT}app.get('/x', function (req, res) { console.log('user=%s', redact(req.query.user)); res.end('ok'); });\n`],
+    ['the request is read again elsewhere', `${REDACT}${route("console.log('user=%s', redact(req.query.user)); count(req.query.id);")}`],
+    ['HTML', `const clean = (s) => escapeHtml(s);\n${route("res.send('<p>' + clean(req.query.user));")}`],
+  ])('is quiet: %s', async (_name, code) => {
+    expect(await sinks(code, 'javascript')).toEqual([]);
+  });
+
+  it.each<[string, string, string]>([
+    ['the raw value beside the call', "console.log('user=%s', redact(req.query.user) + req.query.id);", 'log_injection'],
+    ['the raw value in another argument', "console.log('user=%s', redact(req.query.user), req.query.id);", 'log_injection'],
+    ['another call without the wrapper', "count(redact(req.query.id)); exec('ls ' + req.query.user);", 'command_injection'],
+  ])('is reported: %s', async (_name, body, want) => {
+    expect(await sinks(`${REDACT}${route(body)}`, 'javascript')).toEqual([want]);
+  });
+});
+
+it.each<[string, string]>([
+  ['as an escape', '\\n'],
+  ['as itself', '\n'],
+])('#1842 a wrapper that strips only line feeds does not clean a log line: written %s', async (_name, lf) => {
+  const code = `const strip = (v) => String(v || '').replace(/${lf}/g, '');\n${handler('strip(name)', "console.warn('user=' + v);")}`;
+  expect(await sinks(code, 'javascript')).toEqual(['log_injection']);
 });
