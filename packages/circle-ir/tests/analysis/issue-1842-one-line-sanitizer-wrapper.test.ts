@@ -146,6 +146,7 @@ describe('#1842 a handler on one line', () => {
     ['a local reads the request', `${REDACT}${route("const id = req.query.id; console.log('user=%s', redact(req.query.user)); count(id);")}`],
     ['HTML', `${CLEAN}${route("res.send('<p>' + clean(req.query.user));")}`],
     ['HTML without a wrapper', route("res.send('<p>' + escapeHtml(req.query.user));")],
+    ['a number that picks from a table', `const T = { 0: 'a', 1: 'b' };\n${route('res.send(String(T[Number(req.query.x)] ?? 0));')}`],
     ['HTML from a local', `${CLEAN}${route("const u = req.query.user; res.send('<p>' + clean(u));")}`],
   ])('is quiet: %s', async (_name, code) => {
     expect(await sinks(code, 'javascript')).toEqual([]);

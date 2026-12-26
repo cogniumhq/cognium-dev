@@ -2185,6 +2185,11 @@ function blankStringLiterals(expr: string): string {
     .replace(/'(?:[^'\\]|\\.)*'/g, "''");
 }
 
+/** The calls in `text`, by the parts of what is called: `['res', 'write']`; `['', 'send']` after a call. */
+function calledPaths(text: string): string[][] {
+  return [...text.matchAll(/([\w$.]+)\s*(\()?/g)].filter((word) => word[2]).map((word) => word[1]!.split('.'));
+}
+
 /** The end of the `(…)` that opens at `open`, or -1. */
 function closingParen(text: string, open: number): number {
   let depth = 0;
@@ -2222,15 +2227,14 @@ function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: st
     return { text, sanitizes };
   });
   // What a sink on the line is called on (`res`): another call on it may write too.
-  const written = new Set(statements.flatMap(({ text }) => [...text.matchAll(/(?<![\w$.])([\w$]+)(?:\.[\w$]+)*\.([\w$]+)\s*\(/g)]
-    .filter((call) => sinkMethods.has(call[2]!)).map((call) => call[1]!)));
+  const isSink = (path: readonly string[]): boolean => sinkMethods.has(path[path.length - 1]!);
+  const written = new Set(statements.flatMap(({ text }) => calledPaths(text)).filter((path) => path.length > 1 && isSink(path)).map((path) => path[0]!));
   const names = new Set([variable]);
   // Twice: in a loop, a statement can read what a later one keeps.
   for (let pass = 0; pass < 2; pass++) {
     for (const { text, sanitizes } of statements) {
       if (![...names].some((name) => readsName(text, name))) continue;
-      const calls = [...text.matchAll(/([\w$]+(?:\.[\w$]+)*)\s*\(/g)].map((call) => call[1]!.split('.'));
-      if (sanitizes || calls.some((path) => sinkMethods.has(path[path.length - 1]!) || (path.length > 1 && written.has(path[0]!)))) return true;
+      if (sanitizes || calledPaths(text).some((path) => isSink(path) || (path.length > 1 && written.has(path[0]!)))) return true;
       const local = /^(?:const|let|var)\s+([\w$]+|\{[\w$\s,:]*\}|\[[\w$\s,]*\])\s*=([^=;,{}]*)$/.exec(text);
       const call = local ? null : /^(?:await\s+)?([\w$]+)(?:\.[\w$]+)*\s*\([^{}=]*\)[\s}]*$/.exec(text);
       if (local) for (const name of local[1]!.match(/[\w$]+/g) ?? []) names.add(name);
@@ -2246,8 +2250,8 @@ function sinkMethodsOn(sinks: readonly TaintSink[], line: number, sinkType: stri
   const methods = new Set<string>();
   for (const sink of sinks) {
     if (sink.line !== line || sink.type !== sinkType) continue;
-    const name = /([\w$]+)(?:\(\))?$/.exec(sink.method ?? '')?.[1];
-    if (!name) return undefined;
+    const name = (sink.method ?? '').replace('()', '').split('.').pop()!;
+    if (!/^[\w$]+$/.test(name)) return undefined;
     methods.add(name);
   }
   return methods.size > 0 ? methods : undefined;
@@ -2330,7 +2334,7 @@ export function jsInlineReadOutsideSanitizerCalls(
   const roots = new Set<string>();
   for (const source of sources) {
     const root = source.line === flow.source_line && !source.variable
-      ? /^([A-Za-z_$][\w$]*)\s*[.[]/.exec(source.location ?? '')?.[1] : undefined;
+      ? /^([A-Za-z_$][\w$]*)[?.[][^\s()]*(?:\(\))?(?: in |$)/.exec(source.location ?? '')?.[1] : undefined;
     if (root) roots.add(root);
   }
   return [...roots].some(root => identifierOutsideSanitizerCalls(root, calls, sanitizers, flow.sink_type, sinks));
