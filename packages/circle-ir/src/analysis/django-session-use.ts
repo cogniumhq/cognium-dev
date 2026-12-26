@@ -130,6 +130,8 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
   // Classes by what they are built from, values by what they are another name of.
   const namedIn = new Map<string, Block[]>();
   const builtOn = new Map<Block, Set<string>>();
+  /** `w, x = v, 2` — same session alias as `w = v` for `login_required(w)`. */
+  const unpackAliases = new Map<string, Set<string>>();
   const atRow = new Map(blocks.map((b) => [b.row, b]));
   for (const s of statements) {
     const b = atRow.get(s.row);
@@ -138,6 +140,40 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
     const words = new Set(from.match(/\w+/g));
     if (b.kind === 'class') builtOn.set(b, words);
     for (const word of words) namedIn.set(word, [...(namedIn.get(word) ?? []), b]);
+  }
+  for (const s of statements) {
+    if (!atRow.get(s.row)) {
+      const eq = s.text.indexOf('=');
+      if (eq <= 0 || s.text.slice(eq, eq + 2) === '==') continue;
+      const lhs = s.text.slice(0, eq).trim();
+      const rhs = s.text.slice(eq + 1).trim();
+      if (!lhs.includes(',')) continue;
+      const splitComma = (text: string): string[] => {
+        const parts: string[] = [];
+        let depth = 0;
+        let start = 0;
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i];
+          if (ch === '(' || ch === '[' || ch === '{') depth++;
+          else if (ch === ')' || ch === ']' || ch === '}') depth--;
+          else if (ch === ',' && depth === 0) {
+            parts.push(text.slice(start, i).trim());
+            start = i + 1;
+          }
+        }
+        parts.push(text.slice(start).trim());
+        return parts;
+      };
+      const targets = splitComma(lhs);
+      const values = splitComma(rhs);
+      if (targets.length !== values.length) continue;
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        const source = /^(\w+)/.exec(values[i])?.[1];
+        if (!/^\w+$/.test(target) || !source) continue;
+        unpackAliases.set(source, new Set([...(unpackAliases.get(source) ?? []), target]));
+      }
+    }
   }
 
   // `login_required(view)` in the list of addresses, `user_passes_test(f)(View.as_view())`.
@@ -193,6 +229,10 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
     if (!view.parent) {
       const family = new Set([view.name]);
       for (const name of family) {
+        for (const alias of unpackAliases.get(name) ?? []) {
+          names.add(alias);
+          family.add(alias);
+        }
         for (const b of namedIn.get(name) ?? []) {
           if (b.name === name) continue;
           names.add(b.name);
