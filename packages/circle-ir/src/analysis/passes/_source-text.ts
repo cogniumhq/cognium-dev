@@ -27,19 +27,31 @@ export function identifierWords(name: string): string[] {
   return words;
 }
 
-/** Build output: named `*.min.js` / `*-min.js`, or with one very long line. */
-export function isMinified(file: string, code: string): boolean {
-  if (/[.-]min\.[cm]?js$/i.test(file)) return true;
-  if (code.length < 5000) return false;
+/** `*.min.js`, `*-min.js`: the usual name of build output, but `rate-min.js` is a minimum. */
+const MINIFIED_NAME_RE = /[.-]min\.[cm]?js$/i;
+
+/** Is more than half of the text on rows longer than `width`? */
+function mostlyOnLongRows(code: string, width: number): boolean {
   let start = 0;
   let long = 0;
   for (let i = 0; i <= code.length; i++) {
     if (i === code.length || code[i] === '\n') {
-      if (i - start > 1000) long += i - start;
+      if (i - start > width) long += i - start;
       start = i + 1;
     }
   }
   return long * 2 > code.length;
+}
+
+/** Build output for certain: named as minified, and written in long rows. */
+export function isMinifiedBuild(file: string, code: string): boolean {
+  return MINIFIED_NAME_RE.test(file) && mostlyOnLongRows(code, 200);
+}
+
+/** Build output: named `*.min.js` / `*-min.js`, or with one very long line. */
+export function isMinified(file: string, code: string): boolean {
+  if (MINIFIED_NAME_RE.test(file)) return true;
+  return code.length >= 5000 && mostlyOnLongRows(code, 1000);
 }
 
 /** Index just past the string or template literal that starts at `i`; a template's `${…}` parts are balanced. */
