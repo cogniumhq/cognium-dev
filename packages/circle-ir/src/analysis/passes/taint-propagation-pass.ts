@@ -18,7 +18,7 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
+import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
@@ -1546,7 +1546,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
               // (`mixed = shown + b`, then `copy = mixed`) must not let an
               // encoder on one operand drop unrestricted taint from another.
               if (isHtmlContextEncoderSanitizer(san) && !htmlEncoderCoversEveryChain()) continue;
-              if (isJsNumericConversion(san) && rawReachesPastConversion()) continue;
+              // #1778: so is a value-preserving sanitizer (`x.replace(/[^a-z]/g, '')`)
+              // when another operand of the value carries the raw taint past it.
+              if ((isJsNumericConversion(san) || isValuePreservingSanitizer(san)) && rawReachesPastConversion()) continue;
               return false;
             }
           }

@@ -173,16 +173,18 @@ function judgedSteps(chainText: string): ReplaceStep[] | null {
  * cleans a sink type only when every character it keeps is in that type's set.
  * `.` and `/` stay out of the path set (`..`, `a/b`), space and `-` out of the
  * command set (a split argument, a leading option), `.`, `/`, `:` and `@` out of
- * the request-target set, and only digits are safe in code.
+ * the request-target set, and only digits are safe in code. Space and `-` stay
+ * out of the SQL and XPath sets: a value written unquoted keeps `1 OR 1` and
+ * `1--`, and the strip cannot see whether the sink quotes it.
  */
 const STRIP_SAFE_FOR: ReadonlyArray<readonly [SinkType, RegExp]> = [
-  ['sql_injection', /^[A-Za-z0-9_ .-]*$/],
+  ['sql_injection', /^[A-Za-z0-9_.]*$/],
   ['xss', /^[A-Za-z0-9_ .,-]*$/],
   ['path_traversal', /^[A-Za-z0-9_ -]*$/],
   ['command_injection', /^[A-Za-z0-9_.]*$/],
   ['ssrf', /^[A-Za-z0-9_-]*$/],
   ['ldap_injection', /^[A-Za-z0-9_ .-]*$/],
-  ['xpath_injection', /^[A-Za-z0-9_ .-]*$/],
+  ['xpath_injection', /^[A-Za-z0-9_.]*$/],
   ['template_injection', /^[A-Za-z0-9_ .-]*$/],
   ['format_string', /^[A-Za-z0-9_ .-]*$/],
   ['redos', /^[A-Za-z0-9_ -]*$/],
@@ -206,8 +208,8 @@ const STRIP_PROBE: readonly string[] = [
  * what it keeps. Only a global literal regex that is one negated class or
  * `\D` / `\W` counts, with an empty or plain replacement, and only when every
  * later step of the chain also has a plain replacement. Anything else
- * (no `g` flag, a pattern or replacement that is not a literal, a function
- * replacement) gives nothing.
+ * (no `g` flag, a sticky `y` flag, a pattern or replacement that is not a
+ * literal, a function replacement) gives nothing.
  */
 export function jsReplaceStripCredit(chainText: string): SinkType[] {
   const steps = judgedSteps(chainText);
@@ -215,12 +217,13 @@ export function jsReplaceStripCredit(chainText: string): SinkType[] {
   let last = -1;
   for (let i = 0; i < steps.length; i++) {
     const st = steps[i]!;
-    if (st.pattern instanceof RegExp && st.pattern.global && ALLOW_LIST_PATTERN.test(st.pattern.source) &&
+    // A sticky regex (`y`) stops at the first character it does not match.
+    if (st.pattern instanceof RegExp && st.pattern.global && !st.pattern.sticky && ALLOW_LIST_PATTERN.test(st.pattern.source) &&
       SAFE_REPLACEMENT.test(st.replacement)) last = i;
   }
   if (last < 0) return [];
   const strip = steps[last]!.pattern as RegExp;
-  const single = new RegExp(strip.source, strip.flags.replace(/[gy]/g, ''));
+  const single = new RegExp(strip.source, strip.flags.replace('g', ''));
   let kept = STRIP_PROBE.filter((c) => !single.test(c)).join('');
   for (const later of steps.slice(last)) {
     if (!SAFE_REPLACEMENT.test(later.replacement)) return [];

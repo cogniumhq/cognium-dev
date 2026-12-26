@@ -18,7 +18,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -1077,7 +1077,7 @@ export function jsRawReachFinder(
           const dropped = operandDropped(value.text, pred.variable, def.line);
           if (dropped === 'all' || dropped?.has(sinkType)) continue;
         }
-        if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(blankStringLiterals(masked), pred.variable)) continue;
+        if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(maskJsLiterals(masked) ?? blankStringLiterals(masked), pred.variable)) continue;
         kept.push(pred);
       }
       if (def.line === sourceLine) {
@@ -1447,7 +1447,7 @@ const VALUE_REMOVING_SANITIZER_TAILS = new Set([
  * one keeps the taint and records the call, as for `JSON.*` (#1372), so the
  * sink check credits it only for the sink types it covers.
  */
-function isValuePreservingSanitizer(san: TaintSanitizer): boolean {
+export function isValuePreservingSanitizer(san: TaintSanitizer): boolean {
   if (san.type !== 'method_call' && san.type !== 'derived_html_encoder' && san.type !== 'derived_wrapper') return false;
   const tail = sanitizerMethodTail(san);
   return !VALUE_REMOVING_SANITIZER_TAILS.has(tail) && !/^is[A-Z]/.test(tail);
@@ -1816,20 +1816,27 @@ function sanitizerCallRefsForTextMask(
 
 function maskSanitizerCalls(expr: string, refs: SanitizerCallRef[]): string {
   let out = expr;
-  for (const ref of refs) {
-    const needles = ref.receiver
-      ? [`${ref.receiver}.${ref.methodName}`, ref.methodName]
-      : [ref.methodName];
-    for (const needle of needles) {
-      const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
-      for (let guard = 0; guard < 8; guard++) {
-        const m = re.exec(out);
-        if (!m) break;
-        const open = m.index + m[0].length - 1;
-        const arg = readBalancedArg(out, open);
-        if (arg === null) break;
-        out = out.slice(0, m.index) + ' ' + out.slice(open + arg.length + 2);
+  // Every `receiver.method` first: a bare `replace` would otherwise mask only
+  // the call part of `b.replace(…)` and leave its receiver `b` behind. The
+  // member chain before a match goes with it: `req.query.n.replace(…)` (#1778).
+  const needles = [
+    ...refs.flatMap(ref => ref.receiver ? [`${ref.receiver}.${ref.methodName}`] : []),
+    ...refs.map(ref => ref.methodName),
+  ];
+  for (const needle of needles) {
+    const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
+    for (let guard = 0; guard < 8; guard++) {
+      const m = re.exec(out);
+      if (!m) break;
+      const open = m.index + m[0].length - 1;
+      const arg = readBalancedArg(out, open);
+      if (arg === null) break;
+      let start = m.index;
+      while (out[start - 1] === '.' && /[\w$]/.test(out[start - 2] ?? '')) {
+        start--;
+        while (start > 0 && /[\w$]/.test(out[start - 1]!)) start--;
       }
+      out = out.slice(0, start) + ' ' + out.slice(open + arg.length + 2);
     }
   }
   return out;

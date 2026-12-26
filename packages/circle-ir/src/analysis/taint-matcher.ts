@@ -19,7 +19,7 @@ import type { TypeHierarchyResolver } from '../resolution/type-hierarchy.js';
 import { getDefaultConfig } from './config-loader.js';
 import { javaReplaceCrLfCoverage } from './java-crlf-strip.js';
 import { jsChainTextAt, jsReplaceChainVerdict, jsReplaceStripCredit } from './js-crlf-strip.js';
-import { jsCallsHtmlOnlyLibrary, jsHtmlOnlyLibraryNames } from './js-html-only-library.js';
+import { jsNarrowLibraryCovers, jsNarrowLibraryNames } from './js-html-only-library.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from './constant-propagation/patterns.js';
 import { jsHelperCallCleansHtml } from './js-html-escape-helper.js';
 import {
@@ -5315,11 +5315,20 @@ function findSanitizers(
             ? findJsNoopHelpers(types, sourceLines)
             : new Set<string>();
   const jsLikeLanguage = language === 'javascript' || language === 'typescript' || language === 'tsx';
-  // #1778: names bound to DOMPurify and other HTML-only libraries, read once.
-  let htmlOnlyNames: Set<string> | undefined;
+  // #1778: names bound to DOMPurify and other one-purpose libraries, read once.
+  let narrowLibraries: Map<string, readonly string[]> | undefined;
+
+  // #1778: `decodeURIComponent(x.replace(/[\r\n]/g, ''))` turns `%0d%0a`
+  // back into CR LF, and `decodeURIComponent(encodeURIComponent(x))` is `x`:
+  // a sanitizer called inside a URL decode cleans nothing.
+  const jsDecodes = jsLikeLanguage ? calls.filter(c => JS_URL_DECODERS.has(c.method_name) && c.arguments.length > 0) : [];
+  const insideJsDecode = (call: CallInfo): boolean => jsDecodes.some(d =>
+    d !== call && d.location.line === call.location.line && d.location.column < call.location.column &&
+    callsName(d.arguments[0]!.expression, call.method_name));
 
   // Check method calls for sanitizer methods
   for (const call of calls) {
+    if (jsDecodes.length > 0 && insideJsDecode(call)) continue;
     // Check if this call is to a method with @sanitizer annotation
     if (sanitizerMethods.has(call.method_name)) {
       sanitizers.push({
@@ -5361,11 +5370,14 @@ function findSanitizers(
         }
         let removes = pattern.removes;
         // #1778: a class-less row credits a helper by name (`sanitize` also for
-        // SQL); a call into DOMPurify or another HTML-only library cleans HTML only.
-        if (!pattern.class && jsLikeLanguage && sourceLines && removes.some(r => r !== 'xss') &&
-            jsCallsHtmlOnlyLibrary(htmlOnlyNames ??= jsHtmlOnlyLibraryNames(sourceLines), call.receiver, call.method_name)) {
-          removes = removes.filter(r => r === 'xss');
-          if (removes.length === 0) continue;
+        // SQL); a call into DOMPurify or `sanitize-filename` cleans only HTML or
+        // a file name.
+        if (!pattern.class && jsLikeLanguage && sourceLines) {
+          const covers = jsNarrowLibraryCovers(narrowLibraries ??= jsNarrowLibraryNames(sourceLines), call.receiver, call.method_name);
+          if (covers && removes.some(r => !covers.includes(r))) {
+            removes = removes.filter(r => covers.includes(r));
+            if (removes.length === 0) continue;
+          }
         }
         // A same-file helper named like an HTML escape (`escapeHtml`) is credited
         // for XSS only where what it escapes covers the place its result is
@@ -5406,6 +5418,21 @@ function findSanitizers(
   }
 
   return sanitizers;
+}
+
+/** JS/TS calls that undo URL encoding (`querystring.unescape` too). */
+const JS_URL_DECODERS: ReadonlySet<string> = new Set(['decodeURIComponent', 'decodeURI', 'unescape']);
+
+/** Does `text` call a function or method named `name` (`name(`, `.name (`)? */
+function callsName(text: string, name: string): boolean {
+  const isIdent = (c: string | undefined): boolean => c !== undefined && /[\w$]/.test(c);
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) {
+    if (isIdent(text[at - 1])) continue;
+    let i = at + name.length;
+    while (text[i] === ' ' || text[i] === '\t') i++;
+    if (text[i] === '(') return true;
+  }
+  return false;
 }
 
 /**

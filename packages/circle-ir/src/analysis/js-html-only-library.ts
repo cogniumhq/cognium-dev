@@ -1,12 +1,19 @@
 /**
- * JS/TS: names a file binds to an HTML-only sanitizer library (DOMPurify,
- * sanitize-html, xss, …). A class-less sanitizer row such as `sanitize`
- * credits a project helper by name for SQL as well; a call into one of these
- * libraries cleans HTML only (#1778).
+ * JS/TS: names a file binds to a sanitizer library that cleans HTML or a
+ * file name and nothing else: an HTML sanitizer (DOMPurify, sanitize-html,
+ * xss, …) or `sanitize-filename`. A class-less sanitizer row such as `sanitize` credits a
+ * project helper by name for SQL as well; a call into one of these libraries
+ * cleans only what the library is for (#1778).
  */
 
-const HTML_ONLY_MODULES = new Set([
-  'dompurify', 'isomorphic-dompurify', 'sanitize-html', 'xss', 'xss-filters', 'insane',
+const HTML_ONLY = ['xss'] as const;
+
+/** Module → the sink types a call into it cleans. */
+const NARROW_MODULES = new Map<string, readonly string[]>([
+  ...['dompurify', 'isomorphic-dompurify', 'sanitize-html', 'xss', 'xss-filters', 'insane']
+    .map((m): [string, readonly string[]] => [m, HTML_ONLY]),
+  // Drops `/ \ ? < > : * | "`, control characters and `..`; keeps `'`.
+  ['sanitize-filename', ['path_traversal', 'xss']],
 ]);
 
 /** Factories whose result is a DOMPurify instance (`const purify = DOMPurify(window)`). */
@@ -43,16 +50,23 @@ function leadingIdentifier(text: string): [string, string] | undefined {
   return IDENT.test(name) ? [name, t.slice(i)] : undefined;
 }
 
-/** Names bound in `lines` to an HTML-only sanitizer library or a DOMPurify instance. */
-export function jsHtmlOnlyLibraryNames(lines: readonly string[]): Set<string> {
-  const names = new Set<string>(['DOMPurify']);
-  for (const line of lines) {
-    const t = line.trim();
+/**
+ * Names bound in `lines` to a narrow sanitizer library or a DOMPurify
+ * instance, each with the sink types a call into it cleans. A declaration is
+ * read on its line, or on two when the first ends with `=`
+ * (`const clean =` / `require('dompurify');`).
+ */
+export function jsNarrowLibraryNames(lines: readonly string[]): Map<string, readonly string[]> {
+  const names = new Map<string, readonly string[]>([['DOMPurify', HTML_ONLY]]);
+  for (let n = 0; n < lines.length; n++) {
+    let t = lines[n]!.trim();
+    if (t.endsWith('=') && n + 1 < lines.length) t = `${t} ${lines[n + 1]!.trim()}`;
     if (t.startsWith('import ')) {
       const from = t.lastIndexOf(' from ');
       if (from < 0) continue;
       const spec = leadingString(t.slice(from + ' from '.length));
-      if (spec !== undefined && HTML_ONLY_MODULES.has(spec)) for (const n of boundNames(t.slice('import '.length, from))) names.add(n);
+      const covers = spec === undefined ? undefined : NARROW_MODULES.get(spec);
+      if (covers) for (const n of boundNames(t.slice('import '.length, from))) names.set(n, covers);
       continue;
     }
     const decl = /^(?:const|let|var)\s/.exec(t);
@@ -66,18 +80,26 @@ export function jsHtmlOnlyLibraryNames(lines: readonly string[]): Set<string> {
     if (!rest.trimStart().startsWith('(')) continue;
     if (name === 'require') {
       const spec = leadingString(rest.trimStart().slice(1));
-      if (spec !== undefined && HTML_ONLY_MODULES.has(spec)) for (const n of boundNames(binding)) names.add(n);
+      const covers = spec === undefined ? undefined : NARROW_MODULES.get(spec);
+      if (covers) for (const n of boundNames(binding)) names.set(n, covers);
     } else if (DOMPURIFY_FACTORIES.has(name)) {
       const local = binding.split(':')[0]!.trim();
-      if (IDENT.test(local)) names.add(local);
+      if (IDENT.test(local)) names.set(local, HTML_ONLY);
     }
   }
   return names;
 }
 
-/** Is a call with this receiver (or, without one, this callee) a call into an HTML-only library? */
-export function jsCallsHtmlOnlyLibrary(names: ReadonlySet<string>, receiver: string | null, method: string): boolean {
-  if (!receiver) return names.has(method);
+/**
+ * The sink types a call with this receiver (or, without one, this callee)
+ * cleans when it is a call into a narrow library; undefined otherwise.
+ */
+export function jsNarrowLibraryCovers(
+  names: ReadonlyMap<string, readonly string[]>,
+  receiver: string | null,
+  method: string,
+): readonly string[] | undefined {
+  if (!receiver) return names.get(method);
   const root = receiver.replace(/^(?:window|globalThis|self)\./, '').split('.')[0]!;
-  return names.has(root);
+  return names.get(root);
 }
