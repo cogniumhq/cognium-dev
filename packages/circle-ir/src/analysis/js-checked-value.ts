@@ -14,8 +14,8 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { JsBindings, type JsBinding } from './js-bindings.js';
 
 /** Hold what a client sent, whatever the file calls their owner. */
-const REQUEST_NAME_RE = /^(?:req|request|ctx|context|event|params|param|query|body|headers?|cookies?|searchParams|location|process)$/i;
-const REQUEST_CALL_RE = /param|query|body|header|cookie|request|getStore|prompt|argv/i;
+const REQUEST_NAME_RE = /^(?:req|request|ctx|context|event|params|param|query|body|headers?|cookies?|searchParams|location|process|argv|axios|got)$/i;
+const REQUEST_CALL_RE = /param|query|body|header|cookie|request|getStore|prompt|argv|input|formData|readFile|fetch/i;
 /** Make other text out of checked text. */
 const DECODES_RE = /decode|decrypt|unescape|unzip|inflate|atob|^from|parse/i;
 /** Globals that only compute, called or as the owner of a method. */
@@ -26,6 +26,15 @@ const COLLECTIONS = new Set(['Set', 'Map', 'Array']);
 const FILLS_RE = /^(?:add|set|push|unshift|splice|fill|append|prepend|insert|assign|merge|register|put|save|store|update|upsert|enqueue|copyWithin|defineProp)/;
 /** Calls whose answer is text, in which `includes` looks for a part. */
 const TEXT_METHODS = new Set(['join', 'toString', 'stringify', 'readFile', 'readFileSync', 'trim', 'concat', 'toLowerCase', 'toUpperCase', 'replace', 'replaceAll', 'slice', 'substring', 'resolve', 'normalize', 'basename', 'dirname', 'relative', 'get', 'find', 'at', 'pop', 'shift']);
+/** Methods whose answer is a number, a yes or no, or text; they hand out nothing that can be filled. */
+const TELLS = new Set(['has', 'includes', 'indexOf', 'lastIndexOf', 'join', 'keys', 'toString', 'delete', 'clear', 'startsWith', 'endsWith', 'test']);
+/** Methods that answer with an entry, or with the list itself. */
+const HANDS_OUT = new Set(['get', 'at', 'find', 'pop', 'shift', 'sort', 'reverse']);
+/** Methods that hand every entry on. */
+const HANDS_ALL_OUT = new Set(['values', 'entries', 'forEach', 'map', 'filter', 'some', 'every', 'reduce', 'findIndex', 'slice', 'concat', 'flat', 'flatMap']);
+/** Methods that leave text without a `.` in it as plain as it was; `replace` can put a `.` in. */
+const CUTS = new Set(['slice', 'substring', 'substr', 'at', 'charAt']);
+const SAME_TEXT = new Set(['toString', 'toLowerCase', 'toUpperCase', 'trim']);
 const LEAVES = new Set(['return_statement', 'throw_statement', 'continue_statement', 'break_statement']);
 const BLOCKS = new Set(['program', 'statement_block', 'switch_case', 'switch_default']);
 
@@ -59,6 +68,25 @@ export function matchesPlainWordsOnly(literal: string): boolean {
   return sequence(false) && !new RegExp(`^${p}$`, m[2].replace(/[gy]/g, '')).test('..');
 }
 
+/**
+ * What a name was checked by. A `list` fixes the value. A `pattern` fixes its
+ * letters only, and a `dotted` pattern lets `.` through as one of them.
+ */
+type Check = 'list' | 'pattern' | 'dotted';
+type Checked = Map<JsBinding, Check>;
+const NONE: Checked = new Map();
+
+/** What a declared name holds, for `useIsHarmless`. */
+interface Content {
+  /** Made in this file, or handed to it by a call: it can be filled under another name too. */
+  made: boolean;
+  /** The answer of a call. */
+  answer: boolean;
+  /** Its entries are texts or numbers, which cannot be filled. */
+  flat: boolean;
+  init: SyntaxNode | null;
+}
+
 function unwrap(node: SyntaxNode | null | undefined): SyntaxNode | null {
   let at = node ?? null;
   while (at && /^(?:parenthesized|non_null|as|satisfies|await)_expression$/.test(at.type)) at = at.namedChild(0);
@@ -77,13 +105,39 @@ class CheckedValues {
   constructor(root: SyntaxNode) { this.names = new JsBindings(root); }
 
   /** Is every argument of the call built from checked values and from what the program sets itself? */
-  accepts(row: number, column: number | undefined, method: string): boolean {
+  accepts(row: number, column: number | undefined, method: string, command: boolean): boolean {
     const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && this.calledName(c) === method);
     if (found.length !== 1) return false;
     const args = argumentsOf(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
     const checked = this.checkedAt(found[0]);
     const used = new Set<JsBinding>();
-    return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0;
+    return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
+      && !(command && !this.startIsFixed(args[0], checked));
+  }
+
+  /** `exec(name)`, `` exec(`${name} -v`) ``: a pattern does not say which program runs. */
+  private startIsFixed(expression: SyntaxNode | null, checked: Checked, depth = 0): boolean {
+    const node = unwrap(expression);
+    if (!node || depth > 12) return false;
+    const next = (n: SyntaxNode | null): boolean => this.startIsFixed(n, checked, depth + 1);
+    if (node.type === 'string') return node.namedChildCount > 0;
+    if (node.type === 'template_string') {
+      const first = node.namedChild(0);
+      return !!first && (first.type !== 'template_substitution' || (first.startIndex === node.startIndex + 1 && next(first.namedChild(0))));
+    }
+    if (node.type === 'binary_expression') return next(node.childForFieldName('left'));
+    if (node.type === 'identifier') {
+      const binding = this.names.of(node);
+      if (binding && !checked.has(binding) && binding.kind === 'value' && !binding.part) return next(binding.init ?? null);
+    } else if (node.type === 'call_expression' && /^path\.(?:join|resolve)$/.test(node.childForFieldName('function')?.text ?? '')) {
+      return next(argumentsOf(node)[0] ?? null);
+    }
+    const used = new Set<JsBinding>();
+    return this.known(node, checked, used) && !this.onlyByPattern(used, checked);
+  }
+
+  private onlyByPattern(used: ReadonlySet<JsBinding>, checked: Checked): boolean {
+    return [...used].some((name) => checked.get(name) !== 'list');
   }
 
   private calledName(call: SyntaxNode): string {
@@ -92,8 +146,8 @@ class CheckedValues {
   }
 
   /** The names that have passed a check wherever control reaches `node`. */
-  private checkedAt(node: SyntaxNode): Set<JsBinding> {
-    const checked = new Set<JsBinding>();
+  private checkedAt(node: SyntaxNode): Checked {
+    const checked: Checked = new Map();
     for (let at = node, up = this.names.parent(at); up; at = up, up = this.names.parent(at)) {
       // A declared function can be called from above the check.
       if (/^(?:generator_)?function_declaration$/.test(at.type)) break;
@@ -107,7 +161,7 @@ class CheckedValues {
   }
 
   /** `if (!list.includes(name) || …) return …;`: adds what the rows below it can rely on. */
-  private refusals(branch: SyntaxNode, checked: Set<JsBinding>): void {
+  private refusals(branch: SyntaxNode, checked: Checked): void {
     const body = branch.childForFieldName('consequence');
     if (!body || !(LEAVES.has(body.type) || (body.type === 'statement_block' && body.namedChildren.some((r) => !!r && LEAVES.has(r.type))))) return;
     const parts = [unwrap(branch.childForFieldName('condition'))];
@@ -123,12 +177,13 @@ class CheckedValues {
     }
   }
 
-  private passes(call: SyntaxNode, checked: Set<JsBinding>): void {
+  private passes(call: SyntaxNode, checked: Checked): void {
     const callee = call.childForFieldName('function');
     const owner = unwrap(callee?.type === 'member_expression' ? callee.childForFieldName('object') : null);
     const method = propertyOf(callee);
-    const argument = argumentsOf(call)[0];
-    if (!owner || !argument) return;
+    const [argument, second] = argumentsOf(call);
+    if (!owner || !argument || second) return; // `_.includes(name, ".pdf")` looks into the name
+    let by: Check = 'list';
     let names: SyntaxNode[] = [];
     if (argument.type === 'identifier') names = [argument];
     else if (method !== 'test' && argument.type === 'template_string') {
@@ -139,11 +194,14 @@ class CheckedValues {
     if (method === 'test') {
       const binding = owner.type === 'identifier' ? this.names.of(owner) : undefined;
       const pattern = binding ? (binding.kind === 'value' && !binding.part && !binding.changes ? unwrap(binding.init) : null) : owner;
-      if (pattern?.type !== 'regex' || !matchesPlainWordsOnly(pattern.text)) return;
-    } else if (method === 'includes' ? this.isText(owner) || !this.known(owner, new Set(), new Set()) : method !== 'has' || !this.known(owner, new Set(), new Set())) return;
+      if (pattern?.type !== 'regex' || !matchesPlainWordsOnly(pattern.text) || (binding && !this.keepsItsContent(binding))) return;
+      by = pattern.text.includes('.') ? 'dotted' : 'pattern';
+    } else if (method === 'includes' ? this.isText(owner) || !this.known(owner, NONE, new Set()) : method !== 'has' || !this.known(owner, NONE, new Set())) return;
     for (const name of names) {
       const binding = this.names.of(name);
-      if (binding && !binding.changes && (binding.kind === 'value' || binding.kind === 'param')) checked.add(binding);
+      if (!binding || binding.changes || (binding.kind !== 'value' && binding.kind !== 'param')) continue;
+      const before = checked.get(binding);
+      if (before !== 'list' && (by !== 'dotted' || !before)) checked.set(binding, by);
     }
   }
 
@@ -172,7 +230,7 @@ class CheckedValues {
   }
 
   /** `used` collects the checked names an accepted expression rests on. */
-  private known(expression: SyntaxNode | null, checked: ReadonlySet<JsBinding>, used: Set<JsBinding>, depth = 0): boolean {
+  private known(expression: SyntaxNode | null, checked: Checked, used: Set<JsBinding>, depth = 0): boolean {
     const node = unwrap(expression);
     if (!node || depth > 12) return false;
     const inside = (n: SyntaxNode | null): boolean => this.known(n, checked, used, depth + 1);
@@ -187,7 +245,8 @@ class CheckedValues {
       case 'member_expression':
         return !REQUEST_NAME_RE.test(propertyOf(node)) && inside(node.childForFieldName('object'));
       case 'subscript_expression':
-        return inside(node.childForFieldName('object')) && inside(node.childForFieldName('index'));
+        return this.staysPlain(node.childForFieldName('object'), 'at', checked, depth)
+          && inside(node.childForFieldName('object')) && inside(node.childForFieldName('index'));
       case 'binary_expression':
         return inside(node.childForFieldName('left')) && inside(node.childForFieldName('right'));
       case 'ternary_expression':
@@ -203,7 +262,7 @@ class CheckedValues {
         return !!made && COLLECTIONS.has(made.text) && !this.names.of(made) && all(argumentsOf(node));
       }
       case 'call_expression':
-        return this.answerIsKnown(node, inside) && all(argumentsOf(node));
+        return this.answerIsKnown(node, inside) && all(argumentsOf(node)) && this.keepsPlain(node, checked, depth);
       default:
         return false;
     }
@@ -224,7 +283,27 @@ class CheckedValues {
     return owner?.type === 'identifier' && !this.names.of(owner) && PURE_GLOBALS.has(owner.text) ? true : inside(owner);
   }
 
-  private nameIsKnown(name: SyntaxNode, checked: ReadonlySet<JsBinding>, used: Set<JsBinding>, depth: number): boolean {
+  /**
+   * Text checked by a pattern only is plain as long as it stays as it is:
+   * `name.split("-").join("/")` and `LZ.decompress(name)` can give any path.
+   */
+  private keepsPlain(call: SyntaxNode, checked: Checked, depth: number): boolean {
+    const callee = unwrap(call.childForFieldName('function'));
+    const method = propertyOf(callee);
+    if (callee?.type === 'member_expression' && !this.staysPlain(callee.childForFieldName('object'), method, checked, depth)) return false;
+    if (/^(?:String|(?:path\.)?(?:join|resolve|basename|normalize))$/.test(callee?.text ?? '')) return true;
+    return argumentsOf(call).every((a) => this.staysPlain(a, '', checked, depth));
+  }
+
+  /** Is the text still plain after `method`, or not of a pattern-checked name at all? */
+  private staysPlain(text: SyntaxNode | null, method: string, checked: Checked, depth: number): boolean {
+    const used = new Set<JsBinding>();
+    this.known(text, checked, used, depth + 1);
+    if (SAME_TEXT.has(method) || !this.onlyByPattern(used, checked)) return true;
+    return CUTS.has(method) && ![...used].some((name) => checked.get(name) === 'dotted');
+  }
+
+  private nameIsKnown(name: SyntaxNode, checked: Checked, used: Set<JsBinding>, depth: number): boolean {
     const binding = this.names.of(name);
     if (!binding) return FIXED_GLOBALS.has(name.text);
     if (checked.has(binding)) { used.add(binding); return true; }
@@ -243,8 +322,9 @@ class CheckedValues {
     if (keeps === undefined) {
       this.kept.set(binding, true); // `names.push(...names)`
       const init = binding.kind === 'value' ? unwrap(binding.init) : null;
-      const made = !!init && this.canBeFilled(init);
-      keeps = !(init && this.filledElsewhere(init)) && binding.uses.every((use) => this.useIsHarmless(use, made, init?.type === 'call_expression'));
+      const answer = init?.type === 'call_expression';
+      const content = { init, answer, made: !!init && this.canBeFilled(init), flat: answer || this.isFlat(init) };
+      keeps = !(init && this.filledElsewhere(init)) && binding.uses.every((use) => this.useIsHarmless(use, content));
       this.kept.set(binding, keeps);
     }
     return keeps;
@@ -266,8 +346,19 @@ class CheckedValues {
     return callee?.text !== 'require' && callee?.text !== 'String' && !TEXT_METHODS.has(propertyOf(callee));
   }
 
-  private useIsHarmless(use: SyntaxNode, made: boolean, answer: boolean): boolean {
-    const fixed = (n: SyntaxNode | null): boolean => this.known(n, new Set(), new Set());
+  /** `["a", "b"]`, `new Set(["a"])`, `new Set()`: no lists or objects in it. */
+  private isFlat(init: SyntaxNode | null): boolean {
+    if (init?.type === 'new_expression') return init.childForFieldName('constructor')?.text === 'Set' && argumentsOf(init).every((a) => this.isFlat(a));
+    return init?.type === 'array' && init.namedChildren.every((e) => /^(?:string|number|template_string|comment)$/.test(e?.type ?? ''));
+  }
+
+  /**
+   * Can nothing unknown get into the content through this use of its name?
+   * For what the file made itself only the uses listed here count as harmless.
+   */
+  private useIsHarmless(use: SyntaxNode, content: Content): boolean {
+    const fixed = (n: SyntaxNode | null): boolean => this.known(n, NONE, new Set());
+    const { made } = content;
     let at = use;
     let up = this.names.parent(at);
     let indexFixed = true;
@@ -279,49 +370,75 @@ class CheckedValues {
       if (up.childForFieldName('object')?.id !== at.id) return true; // `other[name]`
       if (up.type === 'subscript_expression') indexFixed &&= fixed(up.childForFieldName('index'));
     }
-    if (up.type === 'call_expression' && up.childForFieldName('function')?.id === at.id) {
-      if (at.id === use.id) return true;
-      const method = propertyOf(at);
-      if (/^(?:call|apply|bind)$/.test(method)) return false;
-      if (!FILLS_RE.test(method)) return true;
-      if (!argumentsOf(up).every(fixed)) return false;
-      const next = this.names.parent(up); // `seen.add("a").add(x)`
-      return next?.type !== 'member_expression' || this.useIsHarmless(up, made, answer);
-    }
+    if (up.type === 'call_expression' && up.childForFieldName('function')?.id === at.id) return at.id === use.id || this.callIsHarmless(up, at, content);
     if (/assignment_expression$/.test(up.type) && up.childForFieldName('left')?.id === at.id) {
-      return at.id === use.id || (indexFixed && fixed(up.childForFieldName('right')));
+      if (at.id === use.id) return true;
+      if (!indexFixed || !fixed(up.childForFieldName('right'))) return false;
+      return !made || this.names.parent(up)?.type === 'expression_statement' || this.useIsHarmless(up, content); // `(store.names ||= []).push(…)`
     }
-    if (/_pattern$|^(?:update_expression)$/.test(up.type)) return false;
-    if (up.type === 'for_in_statement') return up.childForFieldName('left')?.id !== at.id;
+    if (/_pattern$|^update_expression$/.test(up.type)) return false;
+    if (up.type === 'for_in_statement') return up.childForFieldName('left')?.id !== at.id && (!made || content.flat);
     if (up.type === 'arguments') {
       const call = this.names.parent(up);
       const callee = call && unwrap(call.childForFieldName(call.type === 'new_expression' ? 'constructor' : 'function'));
       // `Object.assign(names, …)`, `push.apply(names, …)`, `forEach(seen.add, seen)`
       if (/^(?:assign|definePropert(?:y|ies)|setPrototypeOf|apply|call|set)$/.test(propertyOf(callee ?? null))) return false;
       if (FILLS_RE.test(propertyOf(at))) return false;
-      return !made || at.id !== use.id || (!!callee && this.onlyReads(callee));
+      if (!made || this.isPlainPart(at, use, content)) return true;
+      if (callee?.text === 'Object.freeze') return this.useIsHarmless(call!, content);
+      return !!callee && this.onlyReads(callee, content.flat && at.id === use.id);
     }
+    if (!made || this.isPlainPart(at, use, content)) return true;
     // `Config.values.color = theme.color`: one part of a call's answer, copied into something else.
-    if (answer && at.id !== use.id && up.type === 'assignment_expression' && up.childForFieldName('left')?.type === 'member_expression') return true;
-    // Under another name, or kept in something else, it can be filled from there.
-    if (/^(?:variable_declarator|assignment_expression|pair|array|export_specifier|return_statement|arrow_function|object|yield_expression)$/.test(up.type)) return !made;
-    return true;
+    if (content.answer && at.id !== use.id && up.type === 'assignment_expression' && up.childForFieldName('left')?.type === 'member_expression') return true;
+    if (up.type === 'binary_expression') return !/^(?:\|\||&&|\?\?)$/.test(up.childForFieldName('operator')?.text ?? '') || this.useIsHarmless(up, content);
+    if (up.type === 'ternary_expression') return up.childForFieldName('condition')?.id === at.id || this.useIsHarmless(up, content);
+    if (up.type === 'spread_element') return content.flat && at.id === use.id;
+    return /^(?:expression_statement|template_substitution|if_statement|while_statement|unary_expression|type_query)$/.test(up.type);
   }
 
-  /** `Object.keys(list)`, `path.join(dir, …)`, `new Set(list)` do not change what they are given. */
-  private onlyReads(callee: SyntaxNode): boolean {
-    if (callee.type === 'identifier') return !this.names.of(callee) && (PURE_GLOBALS.has(callee.text) || COLLECTIONS.has(callee.text));
+  /** `names.push("a")`, `names.join()`: a call of a method of the content, or of a part of it. */
+  private callIsHarmless(call: SyntaxNode, callee: SyntaxNode, content: Content): boolean {
+    const method = propertyOf(callee);
+    if (/^(?:call|apply|bind)$/.test(method)) return false;
+    const chained = this.names.parent(call)?.type !== 'expression_statement';
+    if (!method || FILLS_RE.test(method)) { // `names["push"](x)`
+      return argumentsOf(call).every((a) => this.known(a, NONE, new Set())) && (!chained || this.useIsHarmless(call, content)); // `seen.add("a").add(x)`
+    }
+    if (!content.made || TELLS.has(method)) return true;
+    if (method === 'sort' || method === 'reverse') return this.useIsHarmless(call, content);
+    if (HANDS_OUT.has(method)) return content.flat || this.useIsHarmless(call, content);
+    // A method of a call's answer computes, as that of an imported module does.
+    return HANDS_ALL_OUT.has(method) ? content.flat : content.answer;
+  }
+
+  /** `names.length`, `cfg.dir` of `{ dir: "a" }`: a text or a number, which cannot be filled. */
+  private isPlainPart(at: SyntaxNode, use: SyntaxNode, content: Content): boolean {
+    if (/^(?:length|size)$/.test(propertyOf(at))) return true;
+    if (at.id === use.id || content.answer) return false;
+    if (content.flat) return true;
+    const pair = content.init?.type === 'object' && this.names.parent(use)?.id === at.id
+      ? content.init.namedChildren.find((c) => c?.type === 'pair' && c.childForFieldName('key')?.text === propertyOf(at)) : null;
+    return /^(?:string|number|template_string|true|false)$/.test(pair?.childForFieldName('value')?.type ?? '');
+  }
+
+  /** `Object.keys(list)`, `path.join(dir, …)` do not change what they are given; copies of it hold the same entries. */
+  private onlyReads(callee: SyntaxNode, flat: boolean): boolean {
+    if (callee.type === 'identifier') return !this.names.of(callee) && (COLLECTIONS.has(callee.text) ? flat : PURE_GLOBALS.has(callee.text) && callee.text !== 'Object');
     const owner = unwrap(callee.childForFieldName('object'));
-    return owner?.type === 'identifier' && (/^(?:path|fs|console)$/.test(owner.text) || (!this.names.of(owner) && PURE_GLOBALS.has(owner.text)));
+    if (owner?.type !== 'identifier') return false;
+    if (/^(?:path|fs|console)$/.test(owner.text)) return true;
+    return !this.names.of(owner) && PURE_GLOBALS.has(owner.text) && (flat || /^(?:keys|isArray|stringify|is|hasOwn)$/.test(propertyOf(callee)));
   }
 }
 
 /**
  * Returns a test for a call, by the row and column it starts at (from 0) and
  * its name: are all its arguments built only from checked values and from
- * values the program sets itself? `root` is the file's JS/TS syntax tree.
+ * values the program sets itself, and for a `command` its start as well?
+ * `root` is the file's JS/TS syntax tree.
  */
-export function jsCheckedValues(root: SyntaxNode): (row: number, column: number | undefined, method: string) => boolean {
+export function jsCheckedValues(root: SyntaxNode): (row: number, column: number | undefined, method: string, command: boolean) => boolean {
   let values: CheckedValues | undefined;
-  return (row, column, method) => (values ??= new CheckedValues(root)).accepts(row, column, method);
+  return (row, column, method, command) => (values ??= new CheckedValues(root)).accepts(row, column, method, command);
 }

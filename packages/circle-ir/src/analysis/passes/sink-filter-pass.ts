@@ -3522,7 +3522,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
   constructor(
     private readonly javaOpensResponseStream = false,
     private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
-    private readonly jsChecked?: (row: number, column: number | undefined, method: string) => boolean,
+    private readonly jsChecked?: (row: number, column: number | undefined, method: string, command: boolean) => boolean,
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -4686,7 +4686,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     if (this.jsChecked && /\bif\b/.test(ctx.code) && /\.\s*(?:includes|has|test)\s*\(/.test(ctx.code)) {
       const checked = this.jsChecked;
       filtered = filtered.filter(sink => (sink.type !== 'path_traversal' && sink.type !== 'command_injection')
-        || !checked(sink.line - 1, sink.callColumn, sink.method ?? ''));
+        || !checked(sink.line - 1, sink.callColumn, sink.method ?? '', sink.type === 'command_injection'));
     }
 
     // Stage 15f2 — JS/TS: spawn / spawnSync / execFile / execFileSync with a

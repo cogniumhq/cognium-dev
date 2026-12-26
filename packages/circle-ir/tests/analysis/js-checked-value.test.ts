@@ -9,7 +9,7 @@ describe('a value checked before it is used', () => {
   const reported = async (body: string, top = ''): Promise<boolean> => {
     const code = `import express from "express";\nimport path from "path";\nimport { files, dir } from "./store.js";\n${top}\nconst app = express();\napp.get("/f/:pkg/:name", async (req, res) => {\n${body}\n});\n`;
     const ir = await analyze(code, 'src/app.js', 'javascript');
-    return (ir.taint.flows ?? []).some((f) => f.sink_type === 'path_traversal');
+    return (ir.taint.flows ?? []).some((f) => f.sink_type === 'path_traversal' || f.sink_type === 'command_injection');
   };
   const name = 'const name = req.params.name;\n';
   const no = '{\n  return res.status(404).send("no");\n}\n';
@@ -143,6 +143,55 @@ describe('a value checked before it is used', () => {
     ['the name decoded after the check', `${name}const re = /^[\\w-]+$/;\nif (!re.test(name)) return res.end();\nres.sendFile(path.join(dir, Buffer.from(name, "base64url").toString()));`],
   ])('is not misled by %s', async (_what, body) => {
     expect(await reported(body)).toBe(true);
+  });
+
+  it.each([
+    ['(names || []).push(req.body.id);'], ['(req.body.a ? names : other).push(req.body.id);'], ['names.sort().push(req.body.id);'],
+    ['names?.["push"](req.body.id);'], ['append(names, req.body.id);'], ['Object.values({ names })[0].push(req.body.id);'],
+  ])('sees a list filled by %s', async (fill) => {
+    expect(await reported(`${name}if (!names.includes(name)) return res.end();\n${send}`, `const names = ["a"];\nfunction put(req) { ${fill} }`)).toBe(true);
+  });
+
+  it.each([
+    ['(store.a.names ||= []).push(req.body.id);'], ['append(store.a.names, req.body.id);'], ['Object.values(store)[0].names.push(req.body.id);'],
+    ['for (const x of Object.values(store)) x.names.push(req.body.id);'], ['class K { list = store; }'],
+  ])('sees a list in an object filled by %s', async (fill) => {
+    expect(await reported(`${name}if (!store.a.names.includes(name)) return res.end();\n${send}`, `const store = { a: { names: ["a"] } };\nfunction put(req) { ${fill} }`)).toBe(true);
+  });
+
+  it.each([
+    ['rooms.get("a").add(req.body.id);'], ['rooms.forEach((r) => r.add(req.body.id));'], ['for (const [, r] of rooms) r.add(req.body.id);'],
+  ])('sees a set in a map filled by %s', async (fill) => {
+    expect(await reported(`${name}if (!rooms.get("a").has(name)) return res.end();\n${send}`, `const rooms = new Map([["a", new Set()]]);\nfunction put(req) { ${fill} }`)).toBe(true);
+  });
+
+  it('accepts a list that the file only reads', async () => {
+    const top = 'const names = ["a"];\nconst cfg = { dir: "x", names };\nlog(names.length, names.join());\nfor (const n of names) log(n);\nmkdir(...names);';
+    expect(await reported(`${name}if (!names.includes(name)) return res.end();\n${send}`, top.replace(', names }', ' }'))).toBe(false);
+    expect(await reported(`${name}if (!names.includes(name)) return res.end();\n${send}`, top)).toBe(true);
+  });
+
+  it.each([['_.includes(name, ".pdf")'], ['_.has(name, "length")']])('is not misled by a helper that looks into the name: %s', async (test) => {
+    expect(await reported(`${name}if (!${test}) return res.end();\n${send}`, 'import _ from "lodash";')).toBe(true);
+  });
+
+  const cp = 'import { exec, spawn } from "child_process";';
+  const plain = 'const re = /^[\\w-]+$/;\nif (!re.test(name)) return res.end();\n';
+  it.each([['exec(name);'], ['exec(`${name} --version`);'], ['spawn(name, []);'], ['const cmd = name + " -v";\nexec(cmd);'], ['exec([name, "-v"].join(" "));']])(
+    'keeps the finding when a pattern leaves the program open: %s', async (run) => {
+      expect(await reported(name + plain + run, cp)).toBe(true);
+      expect(await reported(name + check + run, cp)).toBe(false);
+    });
+
+  it('accepts a checked argument of a fixed program', async () => {
+    expect(await reported(`${name}${plain}exec(\`ls \${name}\`);`, cp)).toBe(false);
+    expect(await reported(`${name}${plain}spawn("ls", [name]);`, cp)).toBe(false);
+  });
+
+  it.each([
+    ['name.split("-").join("/")'], ['name.replaceAll("_", "/")'], ['name.slice(0, 2)'], ['name[0], name[1]'], ['name.toLowerCase().replace("_", "/")'], ['LZ.decompress(name)'],
+  ])('keeps the finding when text checked by a pattern is made into other text: %s', async (text) => {
+    expect(await reported(`${name}const re = /^[\\w.-]{3,}$/;\nif (!re.test(name)) return res.end();\nconst p = path.join(dir, ${text});\nres.sendFile(p);`, 'import LZ from "lz";')).toBe(true);
   });
 
   it.each([
