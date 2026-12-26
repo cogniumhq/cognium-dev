@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Python: `url_for(...)` plus a query marker that is `.replace`d is not an own-site redirect (#1813).** `redirect(url_for('i') + '?x'.replace('?x', u))` was not reported as `open_redirect`, although the replacement can take the `?` away and put request data in its place. `url_for` / `reverse` followed by a literal that starts with `?` or `#` is still taken as the own site, and so are `.format` on that literal (`'?next={}'.format(u)`) and any call on what comes after it (`'?q=' + q.replace(' ', '+')`).
 - **JS/TS: spawn-family proximity pairings honor options-only shape (#1810).** `execFileSync(CONST_BIN, ['--version'], { env: { ...process.env, … } })` no longer reports `command_injection` when the only credited source is `process.env` inside the options object and the taint layer emitted no flow.
 - **Python: DRF views declared with an `APIView` import alias stay `critical` under `@csrf_exempt` (#1826).** `from rest_framework.views import APIView as Base` then `class V(Base):` with `@csrf_exempt` was lowered to `medium`, unlike `class V(APIView):`. Import aliases of `APIView` / `ViewSet` are now treated like the direct base name.
 - **JS/TS: probing `document` inside `try`/`catch` is not a page script (#1834).** `try { document.body; fetch(url); } catch {}` with `url` from `location.hash` was classified as a browser-only page script and dropped the `ssrf` sink; the same pattern as `typeof document` for isomorphic bundles is now treated as running elsewhere.
