@@ -17,6 +17,7 @@
  */
 
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
+import { laterArgumentRows } from '../argument-rows.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
 import { balancedEnd, expressionAt, skipLiteral } from './_source-text.js';
@@ -3955,12 +3956,17 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
       const sourceLines = ctx.code.split('\n');
 
+      const laterRowsOfSink = (sink: TaintSink): number[] => {
+        const own = (callsByLine.get(sink.line) ?? []).filter(c => !sink.method || c.method_name === sink.method.split('.').pop());
+        return [...new Set(own.flatMap(c => [...laterArgumentRows(c, sourceLines).values()].flat()))].sort((a, z) => a - z);
+      };
+
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
-        const sinkLineText = sourceLines[sink.line - 1] ?? '';
+        const ownRow = sourceLines[sink.line - 1] ?? '';
 
         // 6a-pre. Probe / codegen text that only mentions `.innerHTML =` in literals (#1652).
-        if (jsInnerHtmlSinkTextOnlyInStringLiterals(sinkLineText)) return false;
+        if (jsInnerHtmlSinkTextOnlyInStringLiterals(ownRow)) return false;
 
         // 6a. If a sanitizer is used on this line, suppress the finding.
         // The sanitizer covers its own operand. A source operand that is
@@ -3971,7 +3977,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         const uncovering = (callsByLine.get(sink.line) ?? []).some(c =>
           !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
           && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
-        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
+        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
@@ -3982,6 +3988,12 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           );
           if (!rawOperand) return false;
         }
+
+        // #1924: from here on, the arguments written below the sink's row
+        // (`document.write(⏎ html⏎ )`) count with it, the rows as one line. A
+        // sanitizer among them is the flow's to judge.
+        const laterRows = laterRowsOfSink(sink);
+        const sinkLineText = [ownRow, ...laterRows.map(row => (sourceLines[row - 1] ?? '').trim())].join(' ');
 
         // 6b. If the RHS is a pure string literal, suppress (e.g., `.innerHTML = "<div>Hello</div>"`)
         //     Match: `.innerHTML = "..."` or `.innerHTML = '...'` or `.innerHTML = `...``

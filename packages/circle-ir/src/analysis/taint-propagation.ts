@@ -29,6 +29,7 @@ import { isPythonWebParamSource } from './python-web-params.js';
 import { jsTemplateContinuation } from './js-source-text.js';
 import { JS_PASS_THROUGH_STEPS, JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
 import { jsPassThroughRoot } from './js-array-steps.js';
+import { laterArgumentRows } from './argument-rows.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -204,6 +205,7 @@ export function propagateTaint(
   const flows: TaintFlow[] = [];
   const javaConcat = graph.ir.meta.language === 'java';
   const jsLike = graph.ir.meta.language === 'javascript' || graph.ir.meta.language === 'typescript';
+  const readsArgumentRows = jsLike || graph.ir.meta.language === 'go';
   const reachableSinks = new Map<TaintSink, TaintSource[]>();
 
   // Use pre-computed indexes from CodeGraph — no local map building needed
@@ -344,6 +346,7 @@ export function propagateTaint(
 
     // Check if any argument to the sink call is tainted
     for (const call of callsAtSink) {
+      const laterRows = readsArgumentRows ? laterArgumentRows(call, sourceLines) : undefined;
       for (const arg of call.arguments) {
         // Skip safe argument positions when the sink specifies dangerous ones.
         // execSync(cmd, opts) has arg_positions: [0] — only arg 0 (the
@@ -374,11 +377,16 @@ export function propagateTaint(
           (jsLike && (templateInterpolationCount(expr) > 1 || jsConcatOutsideStrings(expr))));
         // A `global.x` read names `global` as its variable; the use the DFG
         // records for it is `global.x` (#1372).
+        // #1924: an argument written below the call's row (`db.query(⏎ sql⏎ )`)
+        // has its uses, and the sanitizers around them, on its own rows.
+        const rows = laterRows?.get(arg.position) ?? [];
+        const usesOfArg = rows.length === 0 ? usesAtSink : [...usesAtSink, ...rows.flatMap(r => usesByLine.get(r) ?? [])];
+        const callsOfArg = rows.length === 0 ? callsAtSink : [...callsAtSink, ...rows.flatMap(r => callsByLine.get(r) ?? [])];
         const candidateUses = arg.variable && !compoundConcat
-          ? usesAtSink.filter(u => u.variable === arg.variable ||
+          ? usesOfArg.filter(u => u.variable === arg.variable ||
               (jsLike && /^(?:global|globalThis)\./.test(u.variable) &&
                 u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)))
-          : usesAtSink;
+          : usesOfArg;
         {
           // Find if this variable use is tainted
           for (const use of candidateUses) {
@@ -413,17 +421,21 @@ export function propagateTaint(
                   // every operand (#641). `escape(a) + b` still reaches the
                   // sink through `b`. An earlier `b = escape(b)` still credits.
                   let sanMap = sanitizersWithSpans();
+                  const sanitizersOfArg = [sink.line, ...rows].flatMap(r => sanitizersByLine.get(r) ?? []);
+                  if (rows.length > 0 && sanitizersOfArg.length > 0) {
+                    sanMap = new Map(sanMap).set(sink.line, sanitizersOfArg);
+                  }
                   if (
                     identifierOutsideSanitizerCalls(
                       use.variable,
-                      callsAtSink,
-                      sanitizersByLine.get(sink.line) ?? [],
+                      callsOfArg,
+                      sanitizersOfArg,
                       sink.type,
                       jsLike ? sinks : undefined,
                     )
                   ) {
                     const stripped = new Map(sanMap);
-                    const kept = (sanitizersByLine.get(sink.line) ?? []).filter(
+                    const kept = sanitizersOfArg.filter(
                       s => !sanitizerCoversSink(s, sink.type),
                     );
                     if (kept.length === 0) stripped.delete(sink.line);
