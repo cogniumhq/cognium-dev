@@ -164,6 +164,57 @@ function jsIsCountUpdate(line: string | undefined, column: number, name: string)
   return after.startsWith('++') || after.startsWith('--') || beforeText.endsWith('++') || beforeText.endsWith('--');
 }
 
+/**
+ * JS/TS (cognium-dev#1823): the calls on a sink's line that are part of the
+ * sink call: the call itself and the calls inside it (`path.join(DIR, key)` in
+ * `fs.readFileSync(path.join(DIR, key))`). A call before it on the line
+ * (`file.startsWith(key)` in `if (file.startsWith(key)) out.push(fs.readFileSync(p))`)
+ * or after its closing bracket passes nothing to the sink. Every call on the
+ * line when the sink call is not found by its method and column.
+ */
+export function jsSinkCallParts<C extends Pick<CallInfo, 'method_name' | 'location'>>(
+  calls: readonly C[],
+  sink: Pick<TaintSink, 'method' | 'callColumn'>,
+  line: string | undefined,
+): readonly C[] {
+  const method = sink.method?.replace(/\(\)$/, '').split('.').pop();
+  if (!method || sink.callColumn === undefined || line === undefined) return calls;
+  const own = calls.filter(c => c.method_name === method && c.location.column === sink.callColumn);
+  if (own.length !== 1) return calls;
+  const start = sink.callColumn;
+  const end = callEnd(line, start, method);
+  return calls.filter(c => c === own[0] || (c.location.column !== undefined && c.location.column >= start && c.location.column < end));
+}
+
+/** The column after the argument list of the call of `method` that starts at `from`; the line's end when it is not closed on the line. */
+function callEnd(line: string, from: number, method: string): number {
+  let at = from;
+  for (;;) {
+    at = line.indexOf(method, at);
+    if (at < 0) return Number.POSITIVE_INFINITY;
+    const before = line[at - 1];
+    let open = at + method.length;
+    while (line[open] === ' ' || line[open] === '\t') open++;
+    if ((before === undefined || !/[\w$]/.test(before)) && (line[open] === '(' || line[open] === '`')) { at = open; break; }
+    at += method.length;
+  }
+  if (line[at] === '`') return Number.POSITIVE_INFINITY;
+  let depth = 0;
+  let quote = '';
+  for (let i = at; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
+    else if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return i + 1;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
 export function propagateTaint(
   graphOrDfg: CodeGraph | DFG,
   callsOrSources: CallInfo[] | TaintSource[],
@@ -341,9 +392,10 @@ export function propagateTaint(
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
     const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const sinkCalls = jsLike ? jsSinkCallParts(callsAtSink, sink, lineText(sink.line)) : callsAtSink;
 
     // Check if any argument to the sink call is tainted
-    for (const call of callsAtSink) {
+    for (const call of sinkCalls) {
       for (const arg of call.arguments) {
         // Skip safe argument positions when the sink specifies dangerous ones.
         // execSync(cmd, opts) has arg_positions: [0] — only arg 0 (the
