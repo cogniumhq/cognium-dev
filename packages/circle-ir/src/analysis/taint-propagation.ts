@@ -18,7 +18,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsSingleCallCallee, maskJsLiterals, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -27,7 +27,8 @@ import { sanitizerCoversSink } from './sanitizer-index.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
 import { jsTemplateContinuation } from './js-source-text.js';
-import { JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
+import { JS_PASS_THROUGH_STEPS, JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
+import { jsPassThroughRoot } from './js-array-steps.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -235,7 +236,8 @@ export function propagateTaint(
       const walk = walkBackwardDefs(defId, graph.chainsByToDef, defById);
       v = walk.hopCapReached || [...walk.visited].some(id => {
         const def = defById.get(id);
-        if (!def) return false;
+        // #1768: a parameter's line is its function's header, not a value.
+        if (!def || def.kind === 'param') return false;
         const span = defValueSpan(def, lineText);
         return jsCallbackMayStore(span && !span.open ? span.text : lineText(def.line));
       });
@@ -252,6 +254,8 @@ export function propagateTaint(
   let spanSanitizers: Map<number, TaintSanitizer[]> | undefined;
   const sanitizersWithSpans = (): Map<number, TaintSanitizer[]> =>
     (spanSanitizers ??= jsLike ? withValueSpanSanitizers(graph, lineText, sanitizersByLine) : sanitizersByLine);
+
+  const barrierDefIds = jsLike ? jsWithConstantEntryBarriers(graph, defsByLine, lineText) : graph.taintBarrierDefIds;
 
   // Step 1: Identify initial tainted definitions (from sources)
   const rawInitialTaint = findInitialTaint(sources, callsByLine, defsByLine, graph.chainsByFromDef, jsLike, lineText);
@@ -270,7 +274,7 @@ export function propagateTaint(
       if (def && def.column !== undefined && jsIsCountUpdate(lineText(def.line), def.column, def.variable)) return false;
     }
     if (tv.line === tv.sourceLine) return true;
-    if (graph.taintBarrierDefIds.has(tv.defId)) return false;
+    if (barrierDefIds.has(tv.defId)) return false;
     const sanCheck = checkSanitized(tv.sourceLine, tv.line, tv.sourceType, sanitizersByLine);
     return !sanCheck.sanitized;
   });
@@ -286,7 +290,8 @@ export function propagateTaint(
     ...filteredInitialTaint.filter(tv => tv.sourceType !== 'interprocedural_param'),
     ...filteredInitialTaint.filter(tv => tv.sourceType === 'interprocedural_param'),
   ].map(tv => withJsonTransforms(tv, jsonTransformsAt(sanitizersByLine.get(tv.line))))
-    .map(tv => isCleanedSeed(tv, graph.chainsByToDef, defById, sanitizersByLine, lineText) ? { ...tv, cleanedSeed: true } : tv);
+    .map(tv => isCleanedSeed(tv, graph.chainsByToDef, defById, sanitizersByLine, lineText) ? { ...tv, cleanedSeed: true } : tv)
+    .flatMap(tv => operandDropped ? jsMappedSeed(tv, defById, lineText, operandDropped) : [tv]);
   taintedVars.push(...initialTaint);
 
   // Step 2: Propagate taint through def-use chains
@@ -296,13 +301,22 @@ export function propagateTaint(
     graph.chainsByFromDef,
     defById,
     sanitizersByLine,
-    graph.taintBarrierDefIds,
+    barrierDefIds,
     lineText,
     jsLike && sourceLines.length > 0 ? jsTemplateSpanFinder(sourceLines) : undefined,
     jsLike,
     operandDropped
-      ? (def, via) => {
+      ? (def, via, from) => {
+        // #1768: an element parameter after a `map` step holds what its
+        // callback returns (`escapeHtml(v)`), set as its expression.
+        if (def.kind === 'param' && def.expression !== undefined) {
+          return operandDropped(def.expression, via, jsExpressionLine(def.expression, def.line, lineText), true);
+        }
         const value = jsAssignedValueText(def, lineText);
+        // #1768: a parameter of a callback inside the value (`v` in
+        // `safe = items.map((v) => escapeHtml(v))`) feeds it only through
+        // what the callback returns, which the receiver's own link judges.
+        if (value !== undefined && from?.kind === 'param' && from.line === def.line && paramOfCallbackIn(value, via)) return 'all';
         return value === undefined || jsCallbackMayStore(value) ? undefined : operandDropped(value, via, def.line);
       }
       : undefined,
@@ -751,6 +765,88 @@ function isJsConstantListReceiver(
   return found && isJsListNeverChanged(receiver, defsByLine, lineText);
 }
 
+/**
+ * #1768: the graph's barrier definitions, and the JS/TS locals assigned a step
+ * over a constant list (`const cols = FIELDS.filter((f) => req.body[f])`):
+ * the graph links them to every name on their line, the callback's included,
+ * but they hold entries of the list only.
+ */
+function jsWithConstantEntryBarriers(
+  graph: CodeGraph,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): ReadonlySet<number> {
+  let out: Set<number> | undefined;
+  for (const [line, defs] of defsByLine) {
+    const text = lineText(line);
+    if (!text || ![...JS_PASS_THROUGH_STEPS].some(m => text.includes(`.${m}(`))) continue;
+    for (const def of defs) {
+      if (def.kind !== 'local' || !jsHoldsConstantEntries(def, defsByLine, lineText)) continue;
+      out ??= new Set(graph.taintBarrierDefIds);
+      out.add(def.id);
+    }
+  }
+  return out ?? graph.taintBarrierDefIds;
+}
+
+/** #1768: `text` is one member and call chain, with no operator outside its brackets. */
+function jsIsOneChain(text: string): boolean {
+  const masked = maskJsLiterals(text);
+  if (masked === undefined) return false;
+  let depth = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const c = masked[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth === 0 && '+-*/%?:|&,<>=!~^`'.includes(c) && !(c === '?' && masked[i + 1] === '.')) return false;
+    else if (depth === 0 && isSpace(c) && i + 1 < masked.length && !isSpace(masked[i + 1]!) && masked[i + 1] !== '.' && i > 0 && masked[i - 1] !== '.') return false;
+  }
+  return depth === 0;
+}
+
+/**
+ * #1768: a seed whose value maps the request read
+ * through a function (`const safe = req.body.items.map((v) => escapeHtml(v))`)
+ * holds what that function returns: it survives only for the sink types the
+ * function does not clean, as a hop through such a value does (#1773), and
+ * not at all when it returns numbers (`map((n) => parseFloat(n))`).
+ */
+function jsMappedSeed(
+  tv: TaintedVariable,
+  defById: ReadonlyMap<number, DFGDef>,
+  lineText: (line: number) => string | undefined,
+  operandDropped: JsOperandDropped,
+): TaintedVariable[] {
+  const def = defById.get(tv.defId);
+  const value = def ? jsAssignedValueText(def, lineText)?.trim() : undefined;
+  if (!value || !(value.includes('.map(') || value.includes('.flatMap(')) || !jsIsOneChain(value)) return [tv];
+  let end = 0;
+  while (end < value.length && /[\w$]/.test(value[end]!)) end++;
+  const dropped = end > 0 ? operandDropped(value, value.slice(0, end), tv.line) : undefined;
+  if (dropped === 'all') return [];
+  if (!dropped) return [tv];
+  return [{ ...tv, survivesOnlyFor: new Set([...(tv.survivesOnlyFor ?? SINK_TYPES)].filter(t => !dropped.has(t))) }];
+}
+
+/** #1768: the line at or above `from` where `expression` starts (`from` when not found). */
+function jsExpressionLine(expression: string, from: number, lineText: (line: number) => string | undefined): number {
+  const first = expression.split('\n', 1)[0]!.trim();
+  for (let line = from; line > 0 && line > from - 50; line--) {
+    if (lineText(line)?.includes(first)) return line;
+  }
+  return from;
+}
+
+/** #1768: `def` is assigned a value that holds only entries of a constant list. */
+function jsHoldsConstantEntries(
+  def: DFGDef,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): boolean {
+  const value = jsAssignedValueText(def, lineText)?.trim();
+  return value !== undefined && isJsConstantListReceiver(value.endsWith(';') ? value.slice(0, -1) : value, defsByLine, lineText);
+}
+
 /** #1768: those of `params` that the callback text `fn` binds in its parameter list. */
 function jsCallbackHeadParams(fn: string, params: readonly DFGDef[]): string[] {
   // The parameter list: the text before `=>`, or before the body of a `function`.
@@ -821,39 +917,8 @@ function jsConstantListParamsAfter(
   return out;
 }
 
-/** #1768: array methods whose result holds entries of their receiver and nothing else. */
-const JS_PASS_THROUGH_STEPS: ReadonlySet<string> = new Set(['filter', 'sort', 'slice', 'reverse', 'toSorted', 'toReversed']);
-
 const isIdentChar = (c: string | undefined): boolean =>
   c !== undefined && (c === '_' || c === '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
-
-/**
- * #1768: the receiver an array chain starts from, past steps that only keep
- * or reorder its entries: `FIELDS` for `FIELDS.filter((f) => f in req.body)`.
- * What the step's callback reads does not become an entry.
- */
-function jsPassThroughRoot(receiver: string): string {
-  let text = receiver.trim();
-  for (;;) {
-    const masked = maskJsLiterals(text);
-    if (masked === undefined || !masked.endsWith(')')) return text;
-    let depth = 0;
-    let open = -1;
-    for (let i = masked.length - 1; i >= 0 && open < 0; i--) {
-      const c = masked[i];
-      if (c === ')' || c === ']' || c === '}') depth++;
-      else if ((c === '(' || c === '[' || c === '{') && --depth === 0) open = i;
-    }
-    let end = open;
-    while (end > 0 && isSpace(masked[end - 1]!)) end--;
-    let start = end;
-    while (start > 0 && isIdentChar(masked[start - 1])) start--;
-    let dot = start;
-    while (dot > 0 && isSpace(masked[dot - 1]!)) dot--;
-    if (open <= 0 || masked[dot - 1] !== '.' || !JS_PASS_THROUGH_STEPS.has(masked.slice(start, end))) return text;
-    text = text.slice(0, dot - 1).trim();
-  }
-}
 
 /**
  * True when `code` (one trimmed source line) is an `if` / `else if` / `while`
@@ -1038,6 +1103,9 @@ function findInitialTaint(
       if (seedable && !seedable.has(def.id)) continue;
       if (consumedParams?.has(def.variable)) continue;
       if (def.kind === 'param' && (constantListParams?.has(def.variable) || keyParams?.has(def.variable))) continue;
+      // #1768: `const present = FIELDS.filter((f) => f in req.body)` holds
+      // entries of `FIELDS` only, whatever the callback reads.
+      if (jsLike && lineText && def.kind === 'local' && jsHoldsConstantEntries(def, defsByLine, lineText)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
       // cognium-dev #308 (from cognium-ai#326 / #289): an
       // `interprocedural_param` source names exactly one parameter
@@ -1815,7 +1883,7 @@ function propagateThroughChains(
   templateSpan?: (def: DFGDef) => TemplateSpan | undefined,
   jsLike = false,
   /** #1773: the sink types the value of `def` no longer carries `via` to. */
-  operandDropped?: (def: DFGDef, via: string) => 'all' | ReadonlySet<string> | undefined,
+  operandDropped?: (def: DFGDef, via: string, from?: DFGDef) => 'all' | ReadonlySet<string> | undefined,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
   const isTransform = valueTransformTest(jsLike);
@@ -1865,7 +1933,7 @@ function propagateThroughChains(
       // #1773: `marks = ids.map(() => '?').join(',')` keeps none of `ids`;
       // `cells = ids.map(escapeHtml)` keeps it only for the sinks `escapeHtml`
       // does not clean.
-      const dropped = operandDropped?.(targetDef, chain.via || currentTaint.variable);
+      const dropped = operandDropped?.(targetDef, chain.via || currentTaint.variable, defById.get(currentDefId));
       if (dropped === 'all') continue;
       const pointFreeSurvivors = dropped
         ? new Set([...(currentTaint.survivesOnlyFor ?? SINK_TYPES)].filter(t => !dropped.has(t)))
@@ -2504,7 +2572,11 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
 }
 
 /** The sink types a JS/TS operand no longer reaches: all of them, a set, or none (undefined). */
-export type JsOperandDropped = (text: string | undefined, name: string, line: number) => 'all' | ReadonlySet<string> | undefined;
+export type JsOperandDropped = (
+  text: string | undefined, name: string, line: number,
+  /** #1768: `text` is what a `map` callback returns; a single call of `name` counts as the function passed by name. */
+  elementValue?: boolean,
+) => 'all' | ReadonlySet<string> | undefined;
 
 /**
  * #1773: for an operand `name` read in the JS/TS value `text` on `line`, the
@@ -2531,13 +2603,14 @@ export function jsOperandDroppedFinder(
     }
     return covered;
   };
-  return (text, name, line) => {
+  return (text, name, line, elementValue) => {
     if (!text) return undefined;
     const verdict = jsOperandVerdict(text, name, scope);
     if (verdict.kind === 'none') return 'all';
-    if (verdict.kind === 'raw') return undefined;
+    const single = elementValue && verdict.kind === 'raw' ? jsSingleCallCallee(text, name) : undefined;
+    if (verdict.kind === 'raw' && !single) return undefined;
     let covered: Set<string> | undefined;
-    for (const callee of verdict.callees) {
+    for (const callee of single ? [single] : verdict.kind === 'raw' ? [] : verdict.callees) {
       const c = pointFreeCover(callee, line);
       covered = covered ? new Set([...covered].filter(t => c.has(t))) : new Set(c);
     }

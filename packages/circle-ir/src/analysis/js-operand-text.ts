@@ -219,6 +219,19 @@ function isDottedName(text: string): boolean {
   return true;
 }
 
+/**
+ * #1768: `callee` when `text` is a single call of a (dotted) name with `name`
+ * as its only argument (`escapeHtml(v)`): the value then is what `callee`
+ * makes of `name`, as for `items.map(escapeHtml)`.
+ */
+export function jsSingleCallCallee(text: string, name: string): string | undefined {
+  const t = text.trim();
+  const open = t.indexOf('(');
+  if (open <= 0 || !t.endsWith(')') || t.slice(open + 1, -1).trim() !== name) return undefined;
+  const callee = t.slice(0, open).trim();
+  return isDottedName(callee) ? callee : undefined;
+}
+
 /** The parameter names of a callback's parameter text (`(c, i)`, `c`, `()`); undefined for patterns. */
 function parameterNames(text: string): string[] | undefined {
   let t = text.trim();
@@ -545,6 +558,11 @@ function chainVerdict(text: string, masked: string, name: string, from: number, 
           }
         } else if (isConstantCallback(argText, argMasked) || isConvertingCallback(argText, argMasked, scope)) {
           return NONE;
+        } else {
+          // #1768: `(v) => escapeHtml(v)` is `escapeHtml` passed by name.
+          const cb = callbackReturn(argText, argMasked);
+          const callee = cb?.names.length === 1 ? jsSingleCallCallee(cb.body, cb.names[0]!) : undefined;
+          if (callee && !NUMBER_COERCIONS.has(callee) && !scope.definesFunction(callee.split('.')[0]!)) mapped = callee;
         }
       } else if (member === 'fill' && single && isLiteral(argText)) {
         return NONE;
