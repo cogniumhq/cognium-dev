@@ -29,6 +29,7 @@ describe('a script of a page', () => {
     ['names the page only in a comment', `${post}// document.getElementById("a")`],
     ['reads the server environment', `${post}const base = process.env.BASE;\ndocument.body;`],
     ['reads a request', `document.body;\napp.get("/", (req, res) => fetch(req.query.url));`],
+    ['reads a request with short param names', `document.body;\nserver.on("request", (rq, rs) => fetch(rq.url));`],
     ['answers a request', `${post}const page = () => new Response(document.body);`],
     ['reads a document it parsed', `${post}const document = parse(text);\ndocument.querySelector("a");`],
     ['is given a document', `${post}function links(document) { return document.querySelector("a"); }`],
