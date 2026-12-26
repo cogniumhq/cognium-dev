@@ -11,6 +11,7 @@ import {
   JS_FUNCTION_NODES, jsCapturedInSyncCallback, jsCapturedName, jsDeclares, jsElementParamPositions,
   jsElementSource, jsEnclosingFunction, jsPatternNames, jsSyncCallbackCall, sameNode,
 } from './js-sync-callbacks.js';
+import { alwaysLeaves, assignsVouchedValue, conditionVouchesFor } from './js-skipped-arm.js';
 
 /** While `buildJavaDFG` runs, Java defs/uses gain a column like JS/TS (cognium-dev#1196). */
 let javaDefUseColumns = false;
@@ -766,6 +767,13 @@ function processStatement(
       if (armA && armB) {
         mergeIfElseDefs(armA, armB, before, scopeStack);
       }
+      if (isJavaScript && consequence) {
+        settleJsArms(
+          { node: consequence, defs: armA },
+          alternative && { node: alternative, defs: armB },
+          condition, before, scopeStack,
+        );
+      }
       break;
     }
 
@@ -873,11 +881,17 @@ function processStatement(
       // Process body
       const body = stmt.childForFieldName('body');
       if (body) {
+        const topAlts = alternateDefs.get(currentScope(scopeStack));
+        const before = new Map([...topAlts ?? []].map(([name, ids]) => [name, [...ids]]));
         const result = processArm(body, defId, useId, scopeStack, isJavaScript);
         defs.push(...result.defs);
         uses.push(...result.uses);
         defId = result.nextDefId;
         useId = result.nextUseId;
+        // `while (v.includes('..')) v = …;` ends only when the test fails.
+        if (isJavaScript && (stmt.type === 'while_statement' || stmt.type === 'for_statement')) {
+          settleJsArms({ node: body, defs: result.popped }, null, condition, before, scopeStack);
+        }
       }
       if (loopScopePushed) {
         const popped = scopeStack.pop()!;
@@ -2094,10 +2108,10 @@ function inNestedBlock(arm: Node): boolean {
 /**
  * Process the body of an `if` / `else` / loop. A braced body is a `block` and
  * pops its own scope. A braceless body (`if (c) t = x;`) is a single statement
- * that would otherwise assign in the enclosing scope as if it always ran, so for
- * Java inside an always-run block it gets a scope of its own and its defs are
- * carried out as alternates. Returns the scope the body assigned in (null
- * elsewhere), for `if` / `else` merging.
+ * that would otherwise assign in the enclosing scope as if it always ran, so in
+ * JS/TS (cognium-dev#1840), and for Java inside an always-run block, it gets a
+ * scope of its own and its defs are carried out as alternates. Returns the scope
+ * the body assigned in (null elsewhere), for `if` / `else` merging.
  */
 function processArm(
   node: Node,
@@ -2106,24 +2120,85 @@ function processArm(
   scopeStack: Map<string, number>[],
   isJavaScript: boolean,
 ): BlockResult & { popped: Map<string, number> | null } {
-  const isBlock = node.type === 'block' || node.type === 'statement_block';
-  const bracelessTopIfElse = !isBlock && isBracelessIfElseArm(node);
-  if (isJavaScript || (isBlock ? !inAlwaysRunBlock(node) : !inNestedBlock(node) && !bracelessTopIfElse)) {
+  const arm = isJavaScript ? jsArmStatement(node) : node;
+  const isBlock = arm.type === 'block' || arm.type === 'statement_block';
+  const inEnclosingScope = isJavaScript
+    // The body of `do … while` always runs.
+    ? !isBlock && arm.parent?.type === 'do_statement'
+    : isBlock ? !inAlwaysRunBlock(arm) : !inNestedBlock(arm) && !isBracelessIfElseArm(arm);
+  if (inEnclosingScope) {
     lastPoppedBlock = null;
-    const result = processStatement(node, defId, useId, scopeStack, isJavaScript);
+    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript);
     return { ...result, popped: null };
   }
   if (isBlock) {
     lastPoppedBlock = null;
-    const result = processStatement(node, defId, useId, scopeStack, isJavaScript);
+    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript);
     return { ...result, popped: lastPoppedBlock };
   }
   scopeStack.push(new Map());
-  const result = processStatement(node, defId, useId, scopeStack, isJavaScript);
+  const result = processStatement(arm, defId, useId, scopeStack, isJavaScript);
   const popped = scopeStack.pop()!;
+  // `if (c) var w = x;`: a `var` belongs to the function, not to the arm.
+  const own = isJavaScript ? declaredNames.get(popped) : undefined;
+  if (own) declaredNames.delete(popped);
   carryBranchDefsOut(popped, scopeStack, false);
+  for (const name of own ?? []) {
+    const id = popped.get(name);
+    if (id !== undefined && !scopeStack.some((scope) => scope.has(name))) currentScope(scopeStack).set(name, id);
+  }
   return { ...result, popped };
 }
+
+/** The statement an `else` holds, or the arm itself. */
+function jsArmStatement(arm: Node): Node {
+  if (arm.type !== 'else_clause') return arm;
+  return arm.namedChildren.find((c) => c !== null && c.type !== 'comment') ?? arm;
+}
+
+/**
+ * JS/TS: after an `if` or a loop, drops the earlier value of a name that one
+ * arm assigns where it cannot arrive here: the other arm never gets here,
+ * or the condition that skips a braceless arm vouches for the value
+ * (`if (!ALLOWED.includes(v)) v = 'id';`). In a braceless `if` / `else`,
+ * `if (ALLOWED.includes(q)) v = q; else v = 'id';` assigns no raw value either.
+ */
+function settleJsArms(
+  yes: JsArm,
+  no: JsArm | null,
+  condition: Node | null,
+  before: ReadonlyMap<string, number[]>,
+  scopeStack: Map<string, number>[],
+): void {
+  const top = currentScope(scopeStack);
+  const arms: [JsArm, JsArm | null, boolean][] = no ? [[yes, no, true], [no, yes, false]] : [[yes, null, true]];
+  for (const [arm, other, holds] of arms) {
+    if (!arm.defs?.size || alwaysLeaves(arm.node)) continue;
+    const braceless = jsArmStatement(arm.node).type !== 'statement_block';
+    const otherLeaves = other !== null && alwaysLeaves(other.node);
+    const declared = declaredNames.get(arm.defs);
+    for (const [name, id] of arm.defs) {
+      if (declared?.has(name) || !scopeStack.some((scope) => scope.has(name))) continue;
+      const alts = alternateDefs.get(top);
+      const otherId = other?.defs?.get(name);
+      if (otherId !== undefined && !otherLeaves) {
+        if (braceless && condition && assignsVouchedValue(jsArmStatement(arm.node), condition, holds)) {
+          // Both arms assign it, this one a value that was checked.
+          if (top.get(name) === id) top.set(name, otherId);
+          alts?.set(name, (alts.get(name) ?? []).filter((alt) => alt !== id && alt !== otherId));
+        }
+        continue;
+      }
+      if (!otherLeaves && !(braceless && condition && conditionVouchesFor(condition, name, !holds))) continue;
+      const prior = new Set(before.get(name) ?? []);
+      top.set(name, id);
+      alts?.set(name, (alts.get(name) ?? []).filter((alt) => alt !== id && alt !== otherId && !prior.has(alt)));
+    }
+  }
+}
+
+/** One arm: its node, and the names assigned directly in it. */
+interface JsArm { node: Node; defs: Map<string, number> | null }
 
 /**
  * After an `if` / `else` whose two arms both assign `name` directly, every path
