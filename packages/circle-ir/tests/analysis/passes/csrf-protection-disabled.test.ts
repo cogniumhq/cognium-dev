@@ -115,6 +115,10 @@ describe('CsrfProtectionDisabledPass', () => {
       ['a REST view with its bases on several rows', "class V(\n    Mixin,\n    APIView,\n):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a REST view with a class built on it that takes a token', "class V(APIView):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)\n\nclass W(V):\n    authentication_classes = [TokenAuthentication]"],
       ['a REST view that names another view with a token', "class V(APIView):\n    @csrf_exempt\n    def post(self, request):\n        return W().post(request)\n\nclass W(APIView):\n    authentication_classes = [TokenAuthentication]"],
+      ['a function of the project imported as a login decorator', "from app.auth import need_user as login_required\n\n@login_required\n@csrf_exempt\ndef v(request):\n    return save(request)"],
+      ['a class of the project imported as a REST view', "from app.views import Base as APIView\n\nclass V(APIView):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
+      ['a login decorator under another name', "from django.contrib.auth.decorators import (\n    login_required as lr,\n)\n\n@lr\n@csrf_exempt\ndef v(request):\n    return save(request)"],
+      ['a session sign-in under another name', "class V(APIView):\n    authentication_classes = [Token]\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)\n\nfrom rest_framework.authentication import SessionAuthentication as Token"],
       ['a class, which is not read', '@csrf_exempt\nclass V(View):\n    pass'],
     ])('is critical for a view that uses the session: %s', (_name, code) => {
       const [finding] = run(code, 'python').findings;
