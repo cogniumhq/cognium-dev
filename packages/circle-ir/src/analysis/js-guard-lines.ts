@@ -43,6 +43,39 @@ export interface JsGuardTaint {
   readsSource: (text: string) => boolean;
 }
 
+/** `[const] name =` at the start of a line: the name a source on that line assigns. */
+const ASSIGNED_NAME = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=(?![=>])/;
+
+/** A request header or parameter read by call: `req.get('x-m')`, `req.header('x-m')`, Koa's `ctx.get('x-m')`. */
+const REQUEST_READ_CALL = /\b(?:req|request|ctx)\s*\.\s*(?:get|header|param)\s*\(/;
+
+/**
+ * The unchecked values for every JS/TS reject guard of a file: the names the
+ * tracker holds as tainted (`tracked`), every name a source assigns, also a
+ * source the tracker does not follow, and every name assigned a request read
+ * by call (`const h = req.header('x-m')`), which is also read as a source in
+ * place. One set for all guards, so none of them misses a value another one
+ * counts.
+ */
+export function jsGuardTaint(
+  code: string,
+  tracked: Iterable<string>,
+  sources: ReadonlyArray<{ line: number; variable?: string | null }>,
+  readsSource: (text: string) => boolean,
+): JsGuardTaint {
+  const lines = code.split('\n');
+  const tainted = new Set(tracked);
+  for (const s of sources) {
+    const name = s.variable ?? ASSIGNED_NAME.exec(lines[s.line - 1] ?? '')?.[1];
+    if (name) tainted.add(name);
+  }
+  for (const line of lines) {
+    const assigned = ASSIGNED_NAME.exec(line);
+    if (assigned && REQUEST_READ_CALL.test(line.slice(assigned[0].length))) tainted.add(assigned[1]!);
+  }
+  return { tainted, readsSource: text => readsSource(text) || REQUEST_READ_CALL.test(text) };
+}
+
 const isIdentChar = (c: string | undefined): boolean =>
   c !== undefined && (c === '_' || c === '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
 
@@ -145,7 +178,8 @@ interface JsFunctionSpan { start: number; body: number; bodyEnd: number; end: nu
  * (`ids.map((i) => …)`) or invoked at once makes part of the value, and keeps
  * its body. A body is blanked only from `bodyFrom` on, so a callback written
  * on the call's own line, which may hold a sink of its own (`() => res.send(m)`),
- * keeps its body; so does a function whose body makes a call that starts there.
+ * keeps its body; so does a function whose body makes a call that starts there
+ * and whose arguments run on below it (`new Promise((resolve) => db.query(…`).
  */
 export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
   const out = text.split('');
@@ -228,15 +262,21 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
     }
     return text[k] === '{' || (text[k] === '=' && text[k + 1] === '>') ? k : -1;
   };
-  /** TypeScript: the `>` closing the type list a name opens with the `<` at `k` (`query<A, B>`), or -1. */
+  /**
+   * TypeScript: the `>` closing the type list opened by the `<` at `k`, or -1:
+   * after a name (`query<A, B>`), or before the parameters of a function
+   * (`<T,>(x: T) =>`).
+   */
   const typeListAfter = (k: number): number => {
-    if (k === 0 || !/[\w$]/.test(text[k - 1]!)) return -1;
+    const named = k > 0 && /[\w$]/.test(text[k - 1]!);
     let depth = 0;
     for (let j = k; j < text.length && j - k < 200; j++) {
       const c = text[j]!;
       if (c === '<') depth++;
-      else if (c === '>') { depth--; if (depth === 0) return j; }
-      else if (!/[\w$.,\s[\]{}:;|&?'"`]/.test(c)) return -1;
+      else if (c === '>') {
+        depth--;
+        if (depth === 0) return named || text[skipBlank(j + 1)] === '(' ? j : -1;
+      } else if (!/[\w$.,\s[\]{}:;|&?'"`]/.test(c)) return -1;
     }
     return -1;
   };
@@ -335,7 +375,7 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
       if (key) argument(pa + key[0].length, pb);
     }
   };
-  // The calls `from..to` makes at its own level; true when one starts before `bodyFrom`.
+  // The calls `from..to` makes at its own level; true when one starts before `bodyFrom` and runs on below it.
   function calls(from: number, to: number): boolean {
     let early = false;
     let depth = 0;
@@ -350,10 +390,12 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
       const header = bodyAfter(close) >= 0;
       // `f(`, `f<T>(`, `f?.(`, `g()(`, `a[0](`.
       const typeList = word === '' && text[p] === '>' ? typeListBefore(p, true) : -1;
-      const callee = !header && (word !== '' ? !NOT_CALLEE.has(word)
+      // A keyword only where it is no member name (`.catch(`, `?.delete(`).
+      const member = text[backBlank(p - word.length)] === '.';
+      const callee = !header && (word !== '' ? member || !NOT_CALLEE.has(word)
         : typeList >= 0 || text[p] === ')' || text[p] === ']' || (text[p] === '.' && text[p - 1] === '?'));
       if (depth > 0 || !callee) { depth++; continue; }
-      if (k < bodyFrom) early = true;
+      if (k < bodyFrom && close > bodyFrom) early = true;
       for (const [a, b] of parts(k + 1, close - 1)) argument(a, b);
       k = close;
     }
@@ -605,7 +647,9 @@ export function jsGuardedFlow(
  * The flows left once those carrying only guarded names are dropped. Where the
  * sink's statement reads an unchecked value on a line below the sink and no
  * other flow reaches that sink, the guarded flow stays: it is the one the
- * engine found for the whole call.
+ * engine found for the whole call. A flow from the call's own result
+ * (`const rows = await db.query(…)`, a database read on the sink's line) is
+ * no other flow.
  */
 export function jsDropGuardedFlows(
   flows: TaintFlowInfo[],
@@ -617,6 +661,7 @@ export function jsDropGuardedFlows(
     const g = match[i];
     if (!g) return true;
     if (!g.readsBelow) return false;
-    return !flows.some((o, j) => j !== i && !match[j] && o.sink_line === f.sink_line && o.sink_type === f.sink_type);
+    return !flows.some((o, j) => j !== i && !match[j] && o.sink_line === f.sink_line && o.sink_type === f.sink_type
+      && !(o.source_line === o.sink_line && o.source_type === 'db_input'));
   });
 }

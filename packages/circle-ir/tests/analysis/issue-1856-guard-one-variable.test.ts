@@ -246,6 +246,50 @@ ${SQL_GUARD}
     });
   });
 
+  describe('one set of unchecked values for every guard, and members named like keywords', () => {
+    const ALLOW = "  if (!ALLOWED_TOOLS.has(n)) return res.status(400).end();";
+    const commandCases: Array<[string, string, boolean]> = [
+      ['a header read with req.get beside a command allowlist', `  const h = req.get('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`, true],
+      ['a header read with req.header beside a command allowlist', `  const h = req.header('x-m');\n${ALLOW}\n  exec(n + ' ' + h);`, true],
+      ['a header read with req.header beside a pattern check', `  const h = req.header('x-m');\n${SQL_GUARD}\n  exec(n + ' ' + h);`, true],
+      ['a constant beside a command allowlist', `  const h = '-l';\n${ALLOW}\n  exec(n + ' ' + h);`, false],
+    ];
+    // A handler that reads only `n` from the query: the header is its one other value.
+    const onlyN = (body: string): string => `${HEAD}app.get('/x', (req, res) => {\n  const n = req.query.n;\n${body}\n  res.end();\n});\n`;
+    for (const [name, body, reported] of commandCases) {
+      it(`${reported ? 'reported' : 'quiet'}: ${name}`, async () => {
+        const r = await analyze(onlyN(body), 'h.js', 'javascript');
+        if (reported) expect(flowsOf(r, 'command_injection').length).toBeGreaterThan(0);
+        else expect(flowsOf(r, 'command_injection')).toHaveLength(0);
+      });
+    }
+
+    const quiet: Array<[string, string]> = [
+      ['a .catch after .then that reads req.url', `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n).then((rows) => {\n    res.json(rows);\n  }).catch((err) => {\n    logger.error(req.url, err);\n    res.status(500).end();\n  });`],
+      ['a .catch that reads m', `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n).catch((err) => {\n    res.json({ m });\n  });`],
+      ['a .finally that reads req.query.page', `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n).finally(() => {\n    res.json({ page: req.query.page });\n  });`],
+      ['a callback whose first line makes a call of its own', `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, (e, rows) => { audit(rows);\n    res.json({ rows, m });\n  });`],
+    ];
+    for (const [name, body] of quiet) {
+      it(`quiet: ${name}`, async () => {
+        const r = await analyze(handler(body), 'h.js', 'javascript');
+        expect(flowsOf(r, 'sql_injection')).toHaveLength(0);
+      });
+    }
+
+    it('reported: m on the second line of an awaited call in a try block', async () => {
+      const body = `${SQL_GUARD}\n  try {\n    const rows = await db.query("SELECT * FROM t ORDER BY " + n +\n      " AND a = '" + m + "'");\n    res.json(rows);\n  } catch (err) {\n    res.end();\n  }`;
+      const r = await analyze(handler(body), 'h.js', 'javascript');
+      expect(flowsOf(r, 'sql_injection').length).toBeGreaterThan(0);
+    });
+
+    it('quiet: a TypeScript callback with type parameters and a trailing comma', async () => {
+      const code = handler(`${SQL_GUARD}\n  conn.query("SELECT * FROM t ORDER BY " + n, <T,>(err: Error, rows: T[]) => {\n    res.json({ rows, m });\n  });`);
+      const r = await analyze(code, 'h.ts', 'typescript');
+      expect(flowsOf(r, 'sql_injection')).toHaveLength(0);
+    });
+  });
+
   describe('TypeScript: type arguments, return types and optional calls', () => {
     const TS_HEAD = `${HEAD}app.get('/x', async (req: Request, res: Response): Promise<void> => {
   const n = req.query.n as string;

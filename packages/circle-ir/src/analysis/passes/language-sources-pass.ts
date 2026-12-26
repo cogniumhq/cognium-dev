@@ -51,7 +51,7 @@ import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { jsNavigationTargets } from '../js-navigation-target.js';
-import { jsGuardCoveredLines, type JsGuardedNames, type JsRejectGuard } from '../js-guard-lines.js';
+import { jsGuardCoveredLines, jsGuardTaint, type JsGuardedNames, type JsRejectGuard } from '../js-guard-lines.js';
 
 // ---------------------------------------------------------------------------
 // Pattern tables (moved from analyzer.ts)
@@ -790,7 +790,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       // #223 REG-144-17/18/19: JS/TS command allowlist guard
       // (Set.has / Array.includes / indexOf) before execFile/spawn.
       additionalSanitizers.push(
-        ...findJsCommandAllowlistGuardSanitizers(code, jsTaintedVars, jsGuardedNames),
+        ...findJsCommandAllowlistGuardSanitizers(code, jsTaintedVars, [...ctx.getResult<TaintMatcherResult>('taint-matcher').sources, ...additionalSources], jsGuardedNames),
       );
       // cognium-dev #816 — PAT-INPUT-01 js safe mirror: Number/parseInt
       // coercion + finite/range guards before template response.
@@ -10731,6 +10731,7 @@ function findJsPathAllowlistHelperSanitizers(code: string): TaintSanitizer[] {
 function findJsCommandAllowlistGuardSanitizers(
   code: string,
   jsTaintedVars: ReadonlyMap<string, number>,
+  sources: readonly TaintSource[],
   guardedOut: JsGuardedNames[],
 ): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
@@ -10802,10 +10803,10 @@ function findJsCommandAllowlistGuardSanitizers(
 
   // #1856: a line the guard covers reads the tested name (or a value made
   // only of it) and no other request value or tainted name.
-  const { covered, guarded, readsBelow } = jsGuardCoveredLines(lines, guards, {
-    tainted: new Set(jsTaintedVars.keys()),
-    readsSource: text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
-  });
+  const { covered, guarded, readsBelow } = jsGuardCoveredLines(lines, guards, jsGuardTaint(
+    code, jsTaintedVars.keys(), sources,
+    text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+  ));
   const sinkTypes: SinkType[] = ['command_injection', 'external_taint_escape'];
   for (const [line, names] of guarded) guardedOut.push({ line, names, sinkTypes, readsBelow: readsBelow.has(line) });
   for (const line of [...covered].sort((a, b) => a - b)) {
