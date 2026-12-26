@@ -49,6 +49,17 @@ describe('spawn family: env in options is not command injection (E2)', () => {
     expect(await cmdFlows(route(`execFile(GIT, ['fetch'], { env: { ...process.env, X: v } }, () => {});`))).toHaveLength(0);
   });
 
+  it('execFileSync with a module const program and only process.env in options is not flagged (#1810)', async () => {
+    const code =
+      `import { execFileSync } from 'child_process';\n` +
+      `const QPDF_BIN = '/usr/bin/qpdf';\n` +
+      `export function version() {\n` +
+      `  return execFileSync(QPDF_BIN, ['--version'], { env: { ...process.env, LD_LIBRARY_PATH: '/qpdf/lib' } });\n` +
+      `}\n`;
+    expect(await cmdFlows(code)).toHaveLength(0);
+    expect(await cmdFindings(code)).toHaveLength(0);
+  });
+
   it('an env object built first and passed by name is not flagged', async () => {
     expect(await cmdFlows(route(`const env = { ...process.env, X: v };\n  spawn(GIT, ['status'], { env });`))).toHaveLength(0);
   });
