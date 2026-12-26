@@ -346,7 +346,9 @@ export function propagateTaint(
   // Step 3: Check which sinks are reachable from tainted variables
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
-    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], graph.ir.meta.language);
+    const callsOnLine = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsOnLine, graph.ir.meta.language);
+    const bindsValues = callsAtSink !== callsOnLine;
 
     // Check if any argument to the sink call is tainted
     for (const call of callsAtSink) {
@@ -397,8 +399,8 @@ export function propagateTaint(
                 if (!arg.variable || compoundConcat) {
                   if (typeof arg.expression !== 'string' || arg.expression.length === 0) continue;
                   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${use.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`);
-                  // #1893: `id` in the text `'… WHERE id = ? '` is no use of a variable.
-                  if (!re.test((jsLike ? maskJsLiterals(arg.expression) : undefined) ?? arg.expression)) continue;
+                  // #1893: `id` in the query text `'… WHERE id = ? '` is no use of a variable.
+                  if (!re.test((bindsValues ? maskJsLiterals(arg.expression) : undefined) ?? arg.expression)) continue;
                 }
                 // #1773: the argument keeps none of this operand's text for this
                 // sink (`ids.map(() => '?').join(',')`, `ids.length`).
