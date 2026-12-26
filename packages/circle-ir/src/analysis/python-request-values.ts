@@ -115,10 +115,18 @@ export function pythonRequestValues(source: string, code: string): (def: number,
   const passes = (open: number): boolean =>
     textAt(open) === '(' && (textAt(open - 2) === '.' ? PASSES_METHODS : PASSES_FUNCTIONS).has(textAt(open - 1));
 
-  /** What `REGIONS.get(key, other)` gives back for a key that is not there. */
+  /** `t.slug` after `t`, a field of a record; and not `t.lower()`. */
+  const isRecord = (i: number): boolean =>
+    textAt(i + 1) === '.' && !(KEEPS_VALUE.has(textAt(i + 2)) && textAt(i + 3) === '(');
+
+  /** What `REGIONS.get(key, other)` gives back for a key that is not there; `session.get(Org, id)` is a lookup. */
   const fallback = (open: number): Range | undefined => {
     if (textAt(open) !== '(' || textAt(open - 2) !== '.' || !['get', 'pop'].includes(textAt(open - 1))) return undefined;
-    const rest = splitAt(open + 1, closing.get(open) ?? open + 1, ',').slice(1);
+    const close = closing.get(open) ?? open + 1;
+    if (isRecord(close)) return undefined;
+    const [key, ...rest] = splitAt(open + 1, close, ',');
+    // A class, `Org` or `models.Org`.
+    if (key && /^[A-Z]\w*[a-z]/.test(textAt(key[1] - 1))) return undefined;
     return rest.find(([at]) => textAt(at + 1) !== '=' || textAt(at) === 'default');
   };
 
@@ -145,7 +153,7 @@ export function pythonRequestValues(source: string, code: string): (def: number,
       if (text === 'request') {
         if (textAt(i + 1) !== '.' || !NOT_A_VALUE.has(textAt(i + 2))) return true;
       } else if (known.has(text) && textAt(i - 1) !== '.') {
-        if (textAt(i + 1) !== '.' || (KEEPS_VALUE.has(textAt(i + 2)) && textAt(i + 3) === '(')) return true;
+        if (!isRecord(i)) return true;
       }
     }
     return false;
