@@ -1,17 +1,21 @@
 /**
- * JS/TS: names a file binds to a sanitizer library that cleans HTML or a
+ * JS/TS: names a file binds to a sanitizer library that cleans HTML, SQL or a
  * file name and nothing else: an HTML sanitizer (DOMPurify, sanitize-html,
- * xss, …) or `sanitize-filename`. A class-less sanitizer row such as `sanitize` credits a
+ * xss, …), the `escape` of a MySQL driver, or `sanitize-filename`. A class-less sanitizer row such as `sanitize` credits a
  * project helper by name for SQL as well; a call into one of these libraries
  * cleans only what the library is for (#1778).
  */
 
 const HTML_ONLY = ['xss'] as const;
+/** `mysql.escape('<b>')` gives `'<b>'` in quotes (#1842). */
+const SQL_ONLY = ['sql_injection'] as const;
 
 /** Module → the sink types a call into it cleans. */
 const NARROW_MODULES = new Map<string, readonly string[]>([
   ...['dompurify', 'isomorphic-dompurify', 'sanitize-html', 'xss', 'xss-filters', 'insane']
     .map((m): [string, readonly string[]] => [m, HTML_ONLY]),
+  ...['mysql', 'mysql2', 'mysql2/promise', 'promise-mysql', 'sqlstring']
+    .map((m): [string, readonly string[]] => [m, SQL_ONLY]),
   // Drops `/ \ ? < > : * | "`, control characters and `..`; keeps `'`.
   ['sanitize-filename', ['path_traversal', 'xss']],
 ]);
@@ -51,8 +55,8 @@ function leadingIdentifier(text: string): [string, string] | undefined {
 }
 
 /**
- * Names bound in `lines` to a narrow sanitizer library or a DOMPurify
- * instance, each with the sink types a call into it cleans. A declaration is
+ * Names bound in `lines` to a narrow sanitizer library, a DOMPurify
+ * instance or a MySQL connection, each with the sink types a call into it cleans. A declaration is
  * read on its line, or on two when the first ends with `=`
  * (`const clean =` / `require('dompurify');`).
  */
@@ -74,9 +78,14 @@ export function jsNarrowLibraryNames(lines: readonly string[]): Map<string, read
     const eq = t.indexOf('=');
     if (eq < 0) continue;
     const binding = t.slice(decl[0].length, eq);
-    const callee = leadingIdentifier(t.slice(eq + 1));
+    const callee = leadingIdentifier(t.slice(eq + 1).replace(/^\s*await\s/, ''));
     if (!callee) continue;
     const [name, rest] = callee;
+    if (names.get(name) === SQL_ONLY && /^\.create(?:Connection|Pool)\b/.test(rest)) {
+      const local = binding.split(':')[0]!.trim();
+      if (IDENT.test(local)) names.set(local, SQL_ONLY);
+      continue;
+    }
     if (!rest.trimStart().startsWith('(')) continue;
     if (name === 'require') {
       const spec = leadingString(rest.trimStart().slice(1));

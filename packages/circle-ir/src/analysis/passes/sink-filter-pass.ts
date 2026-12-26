@@ -19,6 +19,7 @@
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
+import { balancedEnd, expressionAt } from './_source-text.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
@@ -1794,6 +1795,8 @@ function jsTypeIsServedFileMime(code: string, expr: string, setterAt: number, si
  * may change the type: a header write we cannot read, a removal, a method not
  * known to leave the type alone, a call chained on or through a member of the
  * response, or the response (or another name for it) handed on or wrapped.
+ * With no type set, no page type set anywhere in the file, and none of those
+ * calls, an object or a list literal is sent as JSON.
  */
 function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[], sinkCall: CallInfo): boolean {
   const receiver = sinkCall.receiver;
@@ -1875,7 +1878,43 @@ function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[],
       lastSetAt = Math.max(lastSetAt, setterAt);
     }
   }
+  // Express and Fastify send an object or a list as JSON when no type is set:
+  // not in the chain of the call, and not by a hook that runs for every answer.
+  if (lastSetAt < 0 && lastChangeAt < 0 && /^[\w$]+(?:\s*\.\s*(?:status|code)\s*\([^()]*\))*$/.test(receiver) && !jsMaySetPageType(code) && sinkCall.method_name === 'send' && sinkCall.arguments.length === 1) {
+    return isObjectOrListLiteral(sinkCall.arguments[0]!.expression);
+  }
   return lastSetAt >= 0 && lastChangeAt < lastSetAt;
+}
+
+/**
+ * Does a call anywhere in the file set a page type (`res.type('html')`), or one
+ * that is not written out (`res.type(T)`, `setHeader('content-type', PAGE)`)?
+ */
+function jsMaySetPageType(code: string): boolean {
+  for (const m of code.matchAll(/\b(?:type|contentType|set|header|headers|setHeader|writeHead|append)\s*\(/g)) {
+    const from = m.index + m[0].length;
+    const args = code.slice(from, balancedEnd(code, from - 1) - 1);
+    if (/html|svg|xml/i.test(args)) return true;
+    const key = /content-type["'`]?\]?\s*[,:]/i.exec(args);
+    if (key && !isPlainText(expressionAt(args, key.index + key[0].length))) return true;
+    // A type or a set of headers held in a name: read only on what looks like a response.
+    if (key || !/\b(?:res|resp|response|reply|rep|ctx|context)\b[\w$.() ]*\.\s*$/.test(code.slice(Math.max(0, m.index - 60), m.index))) continue;
+    const first = expressionAt(args, 0);
+    const headers = m[0].startsWith('writeHead') ? expressionAt(args, first.length + 1) : first;
+    if (headers.trim() !== '' && !isPlainText(headers) && !(/^\s*\{/.test(headers) && !/\.\.\.|\[/.test(headers))) return true;
+  }
+  return false;
+}
+
+/** A text in quotes with nothing put into it. */
+function isPlainText(expr: string): boolean {
+  return /^\s*(?:"[^"]*"|'[^']*'|`[^`$]*`)\s*$/.test(expr);
+}
+
+/** Is all of `expr` one `{…}` or one `[…]`? */
+function isObjectOrListLiteral(expr: string): boolean {
+  const text = expr.trim();
+  return /^[{[]/.test(text) && balancedEnd(text, 0) === text.length;
 }
 
 // skillsregistry#49 — the classless `fetch` SSRF sink (config-loader) exists for
@@ -3707,7 +3746,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
   constructor(
     private readonly javaOpensResponseStream = false,
     private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
-    private readonly jsChecked?: (row: number, column: number | undefined, method: string, command: boolean) => boolean,
+    private readonly jsChecked?: (row: number, column: number | undefined, method: string, sinkType: string) => boolean,
     private readonly jsLookalike?: (type: string, method: string, row: number, column: number | undefined) => boolean,
     private readonly guardedValues?: GuardedValues,
     private readonly pythonReboundNames: readonly string[] = [],
@@ -3939,7 +3978,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           );
           const rawOperand = sources.some(s =>
             !!s.variable &&
-            identifierOutsideSanitizerCalls(s.variable, callsAtSink, covering, sink.type),
+            identifierOutsideSanitizerCalls(s.variable, callsAtSink, covering, sink.type, filtered),
           );
           if (!rawOperand) return false;
         }
@@ -4889,10 +4928,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // Stage 15f5 — JS/TS: every argument that matters is built from values a
     // check above in the same block has pinned (`if (!files.includes(name)) return`,
     // `if (!NAME_RE.test(name)) return`) and from values the program sets itself.
-    if (this.jsChecked && /\bif\b/.test(ctx.code) && /\.\s*(?:includes|has|test)\s*\(/.test(ctx.code)) {
+    if (this.jsChecked && /\bif\b/.test(ctx.code)) {
       const checked = this.jsChecked;
-      filtered = filtered.filter(sink => (sink.type !== 'path_traversal' && sink.type !== 'command_injection')
-        || !checked(sink.line - 1, sink.callColumn, sink.method ?? '', sink.type === 'command_injection'));
+      filtered = filtered.filter(sink => !['path_traversal', 'command_injection', 'xss'].includes(sink.type)
+        || !checked(sink.line - 1, sink.callColumn, sink.method ?? '', sink.type));
     }
 
     // Stage 15f2 — JS/TS: spawn / spawnSync / execFile / execFileSync with a
@@ -5128,7 +5167,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         );
       }
       for (const [line, names] of hostGuarded.guarded) {
-        jsGuardedNames.push({ line, names, sinkTypes: ['ssrf'], readsBelow: hostGuarded.readsBelow.has(line) });
+        jsGuardedNames.push({ line, names, sinkTypes: ['ssrf'], readsBelow: hostGuarded.readsBelow.get(line) });
       }
     }
 
@@ -5156,7 +5195,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         );
       }
       for (const [line, names] of allowlistGuarded.guarded) {
-        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.has(line) });
+        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.get(line) });
       }
     }
 
@@ -6269,10 +6308,10 @@ export function filterSanitizedSinks(
     // A raw source operand keeps the sink (#641). The fully wrapped twin,
     // and a sanitizer call with no known source operand, still drops it.
     for (const variable of sourceVars) {
-      if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type)) return true;
+      if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type, jsLike ? sinks : undefined)) return true;
     }
     for (const root of inlineRoots.get(sink.line) ?? []) {
-      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type)) return true;
+      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type, jsLike ? sinks : undefined)) return true;
     }
 
     for (const san of covering) {

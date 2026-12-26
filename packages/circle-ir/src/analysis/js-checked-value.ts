@@ -6,6 +6,10 @@
  *   if (!NAME_RE.test(name)) { … throw …; }
  *
  * Below such a check, in the same block, the value is one the program knows.
+ * So it is inside a block entered only for fixed values:
+ *
+ *   if (key === 'from' || key === 'until') { … }
+ *
  * Read from the syntax tree, and the other way round from a taint rule: a value
  * counts as known only when every part of it is of a kind listed here.
  */
@@ -74,10 +78,13 @@ export function matchesPlainWordsOnly(literal: string): boolean {
 }
 
 /**
- * What a name was checked by. A `list` fixes the value. A `pattern` fixes its
- * letters only, and a `dotted` pattern lets `.` through as one of them.
+ * What a name was checked by. A `list` written out in the file fixes the value.
+ * One the program `found` (the files of a folder, another module's store) holds
+ * names somebody else may have chosen: a path stays inside, a page does not. A
+ * `pattern` fixes the letters only, and a `dotted` one lets `.` through too.
  */
-type Check = 'list' | 'pattern' | 'dotted';
+type Check = 'list' | 'found' | 'pattern' | 'dotted';
+const STRENGTH: Record<Check, number> = { list: 3, found: 2, pattern: 1, dotted: 0 };
 type Checked = Map<JsBinding, Check>;
 const NONE: Checked = new Map();
 
@@ -95,19 +102,23 @@ interface Content {
 const propertyOf = (member: SyntaxNode | null): string => (member?.type === 'member_expression' ? member.childForFieldName('property')?.text ?? '' : '');
 
 class CheckedValues {
+  /** Did the arguments last read rest on another module, which may hold what somebody stored? */
+  private imports = false;
   private readonly kept = new Map<JsBinding, boolean>();
 
   constructor(private readonly names: JsBindings) {}
 
   /** Is every argument of the call built from checked values and from what the program sets itself? */
-  accepts(row: number, column: number | undefined, method: string, command: boolean): boolean {
+  accepts(row: number, column: number | undefined, method: string, sinkType: string): boolean {
     const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && calledName(c) === method);
     if (found.length !== 1) return false;
     const args = callArguments(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
     const checked = this.checkedAt(found[0]);
     const used = new Set<JsBinding>();
+    this.imports = false;
     return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
-      && !(command && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args, method));
+      && !(sinkType === 'xss' && (this.imports || [...used].some((name) => checked.get(name) === 'found')))
+      && !(sinkType === 'command_injection' && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args, method));
   }
 
   /**
@@ -150,7 +161,7 @@ class CheckedValues {
   }
 
   private onlyByPattern(used: ReadonlySet<JsBinding>, checked: Checked): boolean {
-    return [...used].some((name) => checked.get(name) !== 'list');
+    return [...used].some((name) => /^(?:pattern|dotted)$/.test(checked.get(name) ?? ''));
   }
 
   /** The names that have passed a check wherever control reaches `node`. */
@@ -159,6 +170,7 @@ class CheckedValues {
     for (let at = node, up = this.names.parent(at); up; at = up, up = this.names.parent(at)) {
       // A declared function can be called from above the check.
       if (/^(?:generator_)?function_declaration$/.test(at.type)) break;
+      if (up.type === 'if_statement' && up.childForFieldName('consequence')?.id === at.id) this.equals(up, checked);
       if (!BLOCKS.has(up.type)) continue;
       for (const row of up.namedChildren) {
         if (!row || row.startIndex >= at.startIndex) break;
@@ -185,6 +197,22 @@ class CheckedValues {
     }
   }
 
+  /** `if (key === 'a' || key === 'b')`: adds the name compared with fixed text and nothing else. */
+  private equals(branch: SyntaxNode, checked: Checked): void {
+    const parts = [unwrap(branch.childForFieldName('condition'))];
+    const names = new Set<JsBinding | undefined>();
+    while (parts.length > 0) {
+      const part = parts.pop();
+      const operator = part?.type === 'binary_expression' ? part.childForFieldName('operator')?.text : '';
+      const left = part?.childForFieldName('left') ?? null;
+      const right = part?.childForFieldName('right') ?? null;
+      if (operator === '||') parts.push(unwrap(left), unwrap(right));
+      else names.add((operator === '===' || operator === '==') && left?.type === 'identifier' && right?.type === 'string' ? this.names.of(left) : undefined);
+    }
+    const [name] = names;
+    if (names.size === 1 && name && !name.changes && (name.kind === 'value' || name.kind === 'param')) checked.set(name, 'list');
+  }
+
   private passes(call: SyntaxNode, checked: Checked): void {
     const callee = call.childForFieldName('function');
     const owner = unwrap(callee?.type === 'member_expression' ? callee.childForFieldName('object') : null);
@@ -205,12 +233,59 @@ class CheckedValues {
       if (pattern?.type !== 'regex' || !matchesPlainWordsOnly(pattern.text) || (binding && !this.keepsItsContent(binding))) return;
       by = pattern.text.includes('.') ? 'dotted' : 'pattern';
     } else if (method === 'includes' ? this.isText(owner) || !this.known(owner, NONE, new Set()) : method !== 'has' || !this.known(owner, NONE, new Set())) return;
+    else if (!this.isWrittenOut(owner)) by = 'found';
     for (const name of names) {
       const binding = this.names.of(name);
       if (!binding || binding.changes || (binding.kind !== 'value' && binding.kind !== 'param')) continue;
       const before = checked.get(binding);
-      if (before !== 'list' && (by !== 'dotted' || !before)) checked.set(binding, by);
+      if (!before || STRENGTH[by] > STRENGTH[before]) checked.set(binding, by);
     }
+  }
+
+  /** Is every entry of this list, set or object a text or a number in the file, and is none added later? */
+  private isWrittenOut(expression: SyntaxNode | null, depth = 0): boolean {
+    const node = unwrap(expression);
+    if (!node || depth > 8) return false;
+    const all = (nodes: readonly (SyntaxNode | null)[]): boolean => nodes.every((n) => n?.type === 'comment' || this.isWrittenOut(n, depth + 1));
+    switch (node.type) {
+      case 'string': case 'number':
+        return true;
+      case 'template_string':
+        return node.namedChildren.every((c) => c?.type !== 'template_substitution');
+      case 'array': case 'object': case 'spread_element':
+        return all(node.namedChildren);
+      case 'pair':
+        return this.isWrittenOut(node.childForFieldName('value'), depth + 1);
+      case 'member_expression':
+        return this.isWrittenOut(node.childForFieldName('object'), depth + 1);
+      case 'new_expression':
+        return COLLECTIONS.has(calledName(node)) && all(callArguments(node));
+      case 'call_expression':
+        return /^Object\.(?:keys|values|freeze)$/.test(node.childForFieldName('function')?.text ?? '') && all(callArguments(node));
+      case 'identifier': {
+        const binding = this.names.of(node);
+        return binding?.kind === 'value' && !binding.part && !binding.changes && !!binding.init
+          && binding.uses.every((use) => !this.fills(use)) && this.isWrittenOut(binding.init, depth + 1);
+      }
+      default:
+        return false;
+    }
+  }
+
+  /** `names.push(…)`, `names[0] = …`, `store.names.add(…)`, `Object.assign(names, …)` */
+  private fills(use: SyntaxNode): boolean {
+    let at = use;
+    let up = this.names.parent(at);
+    while (up && /^(?:member|subscript)_expression$/.test(up.type) && up.childForFieldName('object')?.id === at.id) {
+      at = up;
+      up = this.names.parent(at);
+    }
+    if (up?.type === 'call_expression') return FILLS_RE.test(propertyOf(at));
+    if (up?.type === 'arguments') {
+      const call = this.names.parent(up);
+      return !!call && FILLS_RE.test(calledName(call));
+    }
+    return /assignment_expression$/.test(up?.type ?? '') && up?.childForFieldName('left')?.id === at.id;
   }
 
   /** Is it certain, or likely, that the expression is a text and no list? */
@@ -257,6 +332,8 @@ class CheckedValues {
           && inside(node.childForFieldName('object')) && inside(node.childForFieldName('index'));
       case 'binary_expression':
         return inside(node.childForFieldName('left')) && inside(node.childForFieldName('right'));
+      case 'unary_expression':
+        return node.childForFieldName('operator')?.text === 'typeof';
       case 'ternary_expression':
         return inside(node.childForFieldName('consequence')) && inside(node.childForFieldName('alternative'));
       case 'spread_element': case 'array': case 'object':
@@ -279,6 +356,7 @@ class CheckedValues {
   /** `path.join(…)`, `String(…)`, an imported function: the answer depends on nothing but what is handed over. */
   private answerIsKnown(call: SyntaxNode, inside: (n: SyntaxNode | null) => boolean): boolean {
     const callee = unwrap(call.childForFieldName('function'));
+    if (callee?.text === 'require') this.imports = true;
     if (callee?.type === 'identifier') {
       const binding = this.names.of(callee);
       if (REQUEST_CALL_RE.test(callee.text) || (DECODES_RE.test(callee.text) && callee.text !== 'parseInt')) return false;
@@ -316,7 +394,7 @@ class CheckedValues {
     if (!binding) return FIXED_GLOBALS.has(name.text);
     if (checked.has(binding)) { used.add(binding); return true; }
     if (binding.changes || REQUEST_NAME_RE.test(name.text)) return false;
-    if (binding.kind === 'import') return this.keepsItsContent(binding);
+    if (binding.kind === 'import') { this.imports = true; return this.keepsItsContent(binding); }
     return binding.kind === 'value' && !!binding.init && this.known(binding.init, checked, used, depth + 1) && this.keepsItsContent(binding);
   }
 
@@ -443,11 +521,11 @@ class CheckedValues {
 /**
  * Returns a test for a call, by the row and column it starts at (from 0) and
  * its name: are all its arguments built only from checked values and from
- * values the program sets itself, and does a `command` run no program that
- * only a pattern checked?
+ * values the program sets itself? A command must also run no program that only
+ * a pattern checked, and a page show no name from a list the program found.
  * `names` gives the declarations of the file.
  */
-export function jsCheckedValues(names: () => JsBindings): (row: number, column: number | undefined, method: string, command: boolean) => boolean {
+export function jsCheckedValues(names: () => JsBindings): (row: number, column: number | undefined, method: string, sinkType: string) => boolean {
   let values: CheckedValues | undefined;
-  return (row, column, method, command) => (values ??= new CheckedValues(names())).accepts(row, column, method, command);
+  return (row, column, method, sinkType) => (values ??= new CheckedValues(names())).accepts(row, column, method, sinkType);
 }

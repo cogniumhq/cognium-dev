@@ -16,9 +16,9 @@ import type { CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
-import { findJavaSpringReturnXSSSinks } from './language-sources-pass.js';
+import { findJavaSpringReturnXSSSinks, JS_TAINTED_PATTERNS } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
+import { jsInlineReadOutsideSanitizerCalls, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
@@ -37,7 +37,7 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
-import { jsCallbackMayStore } from '../js-operand-text.js';
+import { jsCallbackMayStore, maskJsLiterals } from '../js-operand-text.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
@@ -1443,6 +1443,12 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
           }
         }
         const sansAtSink = sanitizersByLine.get(f.sink_line);
+        // #1870: a handler on one line (`const id = Number(req.params.id); res.send(… id …)`)
+        // has the def and the sink on one line, where the def walk below does not look.
+        if (jsCodeLines && sansAtSink && f.path.length > 0
+          && jsOneLineDefCleaned(jsCodeLines[f.sink_line - 1] ?? '', f.path[f.path.length - 1].variable, sansAtSink, f.sink_type, constProp.tainted)) {
+          return false;
+        }
         if (sansAtSink && sansAtSink.length > 0) {
           for (const san of sansAtSink) {
             if (!sanitizerCoversSink(san, f.sink_type)) continue;
@@ -1452,10 +1458,12 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             const callsAtSink = graph.callsByLine.get(f.sink_line) ?? [];
             if (
               sinkVar &&
-              identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type)
+              identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type, jsCodeLines ? sinks : undefined)
             ) {
               continue;
             }
+            if (jsCodeLines && sinkVar === '<inline>' &&
+              jsInlineReadOutsideSanitizerCalls(f, sources, callsAtSink, sansAtSink, sinks)) continue;
             return false;
           }
         }
@@ -5900,4 +5908,33 @@ function sinkNestedInSourceCall(
   const sinks = callStarts(sink.method);
   if (sinks.length === 0) return false;
   return sinks.every(pos => ranges.some(([a, b]) => pos > a && pos < b));
+}
+
+/**
+ * #1870: on one JS/TS line, `variable` is set once, to a value that a covering
+ * sanitizer wraps whole (`const id = Number(req.params.id);`), before any use
+ * of it, and the rest of the line reads no request value itself
+ * (`res.send("<b>" + id + "</b>")`): what the sink there reads is the
+ * converted value, wherever the flow started. A line that also reads the raw
+ * value (`res.send(id + req.params.id)`) or another tainted name keeps its flow.
+ */
+function jsOneLineDefCleaned(
+  line: string, variable: string | undefined, sanitizers: TaintSanitizer[], sinkType: string, tainted: ReadonlySet<string>,
+): boolean {
+  const masked = maskJsLiterals(line);
+  if (!variable || !/^[A-Za-z_$][\w$]*$/.test(variable) || masked === undefined) return false;
+  const assign = new RegExp(`(?:^|[;{(]|\\b(?:const|let|var))\\s*(?:const\\s+|let\\s+|var\\s+)?${variable.replace(/\$/g, '\\$')}\\s*=(?![=>])`, 'g');
+  const defs = [...masked.matchAll(assign)];
+  if (defs.length !== 1) return false;
+  const at = defs[0]!.index! + defs[0]![0].length;
+  const before = masked.slice(0, defs[0]!.index!);
+  if (new RegExp(`(?:^|[^\\w$.])${variable.replace(/\$/g, '\\$')}(?![\\w$])`).test(before)) return false;
+  const end = masked.indexOf(';', at);
+  if (end < 0) return false;
+  const value = line.slice(at, end);
+  if (!expressionFullyWrappedBySanitizer(value, sanitizers, sinkType)) return false;
+  const rest = masked.slice(0, at) + masked.slice(end);
+  if (JS_TAINTED_PATTERNS.some(p => p.pattern.test(rest))) return false;
+  const names = rest.match(/[A-Za-z_$][\w$]*/g) ?? [];
+  return !names.some(n => n !== variable && tainted.has(n));
 }
