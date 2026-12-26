@@ -165,6 +165,12 @@ function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGua
 /** Words before `(` that open a condition or a group, not a call. */
 const NOT_CALLEE = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'function', 'return', 'typeof', 'await', 'yield', 'void', 'delete', 'in', 'of', 'new', 'case', 'throw', 'else', 'do']);
 
+/** Array/string callbacks whose body can change a value built in the same argument. */
+const DATA_TRANSFORM_CALLEE = new Set([
+  'map', 'flatMap', 'filter', 'reduce', 'reduceRight', 'find', 'findIndex', 'every', 'some',
+  'sort', 'toSorted', 'flat', 'replace', 'replaceAll',
+]);
+
 /** A function in masked text: where it starts (`async`, its name or its parameters), its body, and where both end. */
 interface JsFunctionSpan { start: number; body: number; bodyEnd: number; end: number }
 
@@ -366,6 +372,27 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
       const inner = text[f.body] === '{' ? [f.body + 1, f.bodyEnd - 1] : [f.body, f.bodyEnd];
       if (!calls(inner[0]!, inner[1]!)) callbacks.add(f);
       return;
+    }
+    // `wrap(cb)` on a separate sink argument: still a callback, not a data transform.
+    {
+      let depth = 0;
+      for (let j = a; j <= b; j++) {
+        const c = text[j]!;
+        if (c === '(' || c === '[' || c === '{') {
+          if (c === '(' && depth === 0) {
+            const p = backBlank(j - 1);
+            const word = wordBefore(p + 1);
+            const member = text[backBlank(p - word.length)] === '.';
+            const callee = word !== '' && (member || !NOT_CALLEE.has(word));
+            const close = closeOf(j);
+            if (callee && close === b && !DATA_TRANSFORM_CALLEE.has(word)) {
+              for (const [ia, ib] of parts(j + 1, close - 1)) argument(ia, ib);
+              return;
+            }
+          }
+          depth++;
+        } else if (c === ')' || c === ']' || c === '}') depth--;
+      }
     }
     if (text[a] !== '{' || closeOf(a) !== b) return;
     // An options object: its methods and its properties set to a function.
