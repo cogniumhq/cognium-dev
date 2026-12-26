@@ -92,13 +92,35 @@ function isRunAtOnce(names: JsBindings, fn: SyntaxNode): boolean {
   });
 }
 
-/** Can something that outlives the function get hold of the Map through this use of its name? */
-function canBeKept(names: JsBindings, use: SyntaxNode): boolean {
+/**
+ * Can something that outlives the function get hold of the Map through this use
+ * of its name, or through this call that returns it? `returning` holds the
+ * functions whose results are being followed.
+ */
+function canBeKept(names: JsBindings, use: SyntaxNode, returning: ReadonlySet<number> = new Set()): boolean {
   let node = use;
   for (let around = names.parent(node); around; node = around, around = names.parent(node)) {
     if (/^(?:object|array|pair|parenthesized_expression|as_expression|satisfies_expression|non_null_expression|ternary_expression|binary_expression|await_expression)$/.test(around.type)) continue;
+    if (around.type === 'member_expression') {
+      const call = names.parent(around);
+      const called = call?.type === 'call_expression' && call.childForFieldName('function')?.id === around.id;
+      const member = around.childForFieldName('property')?.text ?? '';
+      // `make(req).then((m) => { … })` gives it to the callback.
+      if (use.type === 'call_expression' && RUNS_CALLBACK_NOW.test(member)) return true;
+      // `last = named.set(k, v)`: `set` returns the Map.
+      if (called && member === 'set') { around = call; continue; }
+      return false;
+    }
     // `[...named]` copies what is in it.
-    if (around.type === 'spread_element' || around.type === 'member_expression' || around.type === 'subscript_expression') return false;
+    if (around.type === 'spread_element' || around.type === 'subscript_expression') return false;
+    if (around.type === 'return_statement' || (around.type === 'arrow_function' && around.childForFieldName('body')?.id === node.id)) {
+      return resultCanBeKept(names, functionAround(names, node), returning);
+    }
+    if (use.type === 'call_expression' && around.type === 'variable_declarator') {
+      const name = around.childForFieldName('name');
+      const held = name?.type === 'identifier' ? names.declaredAt(name) : undefined;
+      return !held || !!held.changes || !declaringFunction(names, held) || held.uses.some((other) => canBeKept(names, other, returning));
+    }
     if (around.type === 'arguments') {
       const call = names.parent(around)!;
       const callee = call.childForFieldName(call.type === 'new_expression' ? 'constructor' : 'function')?.text ?? '';
@@ -111,6 +133,22 @@ function canBeKept(names: JsBindings, use: SyntaxNode): boolean {
     return around.type === 'variable_declarator' || around.type === 'yield_expression' || around.type === 'augmented_assignment_expression';
   }
   return false;
+}
+
+/** Is a Map that `fn` returns kept by a caller? Yes, when not every caller is seen. */
+function resultCanBeKept(names: JsBindings, fn: SyntaxNode | undefined, returning: ReadonlySet<number>): boolean {
+  if (!fn) return true;
+  if (returning.has(fn.id)) return false;
+  const up = names.parent(fn);
+  const name = fn.type.endsWith('_declaration') ? fn.childForFieldName('name') : up?.type === 'variable_declarator' ? up.childForFieldName('name') : null;
+  const binding = name?.type === 'identifier' ? names.declaredAt(name) : undefined;
+  const statement = up?.type === 'variable_declarator' ? names.parent(names.parent(up)!) : up;
+  if (!binding || binding.changes || binding.uses.length === 0 || statement?.type === 'export_statement') return true;
+  const open = new Set([...returning, fn.id]);
+  return binding.uses.some((use) => {
+    const call = names.parent(use);
+    return call?.type !== 'call_expression' || call.childForFieldName('function')?.id !== use.id || canBeKept(names, call, open);
+  });
 }
 
 /**
