@@ -27,6 +27,16 @@ import { javaArrayElementStorageKey } from '../java-array-element-keys.js';
  * - Detects dead/unreachable code via if/switch/ternary evaluation
  * - Integrates with taint analysis to skip false positives
  */
+/** #1768: a JS/TS value that is a boolean: `true`, `!x`, a comparison (`typeof v === 'number'`). */
+function jsIsBooleanValue(node: Node): boolean {
+  if (node.type === 'true' || node.type === 'false') return true;
+  if (node.type === 'parenthesized_expression') return !!node.namedChild(0) && jsIsBooleanValue(node.namedChild(0)!);
+  if (node.type === 'unary_expression') return node.childForFieldName('operator')?.text === '!';
+  if (node.type !== 'binary_expression') return false;
+  const op = node.childForFieldName('operator')?.text ?? '';
+  return ['===', '!==', '==', '!=', '<', '>', '<=', '>=', 'instanceof', 'in'].includes(op);
+}
+
 export class ConstantPropagator {
   private symbols: Map<string, ConstantValue> = new Map();
   private tainted: Set<string> = new Set();
@@ -2281,7 +2291,9 @@ export class ConstantPropagator {
       // #1768: a synchronous callback (`items.map((v) => { last = v; })`)
       // may write a variable of the function around it, or may not run: after
       // it the variable holds no known value, and this is no proof it is clean.
+      // A number or a boolean (`ok = typeof v === 'number'`) is clean either way.
       if (this.jsLike && left.type === 'identifier' && !this.isSanitizerMethodCall(right) &&
+          !isNumberValue(right) && !jsIsBooleanValue(right) &&
           jsCapturedInSyncCallback(node, varName)) {
         this.symbols.delete(scopedName);
         this.sanitizedVars.delete(scopedName);

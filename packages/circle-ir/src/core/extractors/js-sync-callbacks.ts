@@ -137,3 +137,84 @@ export function jsCapturedInSyncCallback(expr: Node, name: string): boolean {
   const fn = jsEnclosingFunction(expr);
   return !!fn && jsSyncCallbackCall(fn) !== null && !jsDeclares(fn, name) && jsCapturedName(fn, name);
 }
+
+/**
+ * #1768: array methods whose result holds entries of their receiver and
+ * nothing else; what their callback reads does not become an entry.
+ */
+export const JS_PASS_THROUGH_STEPS: ReadonlySet<string> = new Set([
+  'filter', 'sort', 'find', 'findLast', 'slice', 'reverse', 'toSorted', 'toReversed',
+]);
+
+/** #1768: array methods whose result holds what their callback returns. */
+export const JS_RETURNING_STEPS: ReadonlySet<string> = new Set(['map', 'flatMap', 'reduce', 'reduceRight']);
+
+/**
+ * #1768: the positions of the parameters that receive the entries of the
+ * array, for a callback passed to `method`: the second for `reduce` (the
+ * first is the accumulator), both for `sort`, the first otherwise. The index
+ * and the array itself are never among them.
+ */
+export function jsElementParamPositions(method: string): readonly number[] {
+  if (method === 'reduce' || method === 'reduceRight') return [1];
+  if (method === 'sort') return [0, 1];
+  return [0];
+}
+
+function unwrapExpression(node: Node | null): Node | null {
+  let at = node;
+  while (at && (at.type === 'parenthesized_expression' || at.type === 'non_null_expression' ||
+      at.type === 'as_expression' || at.type === 'satisfies_expression' || at.type === 'await_expression')) {
+    at = at.namedChild(0);
+  }
+  return at;
+}
+
+/** The values a function returns: its expression body, or the arguments of its own `return`s. */
+function returnedValues(fn: Node): Node[] {
+  const body = fn.childForFieldName('body');
+  if (!body) return [];
+  if (body.type !== 'statement_block') return [body];
+  const out: Node[] = [];
+  const visit = (node: Node): void => {
+    for (const child of node.namedChildren) {
+      if (!child || JS_FUNCTION_NODES.has(child.type) || child.type === 'class' || child.type === 'class_body') continue;
+      if (child.type === 'return_statement') {
+        const value = child.namedChild(0);
+        if (value) out.push(value);
+      } else visit(child);
+    }
+  };
+  visit(body);
+  return out;
+}
+
+/**
+ * #1768: where the entries a synchronous callback receives come from. Past
+ * steps that pass entries through (`FIELDS.filter((f) => f in req.body)`)
+ * this is the root of the receiver chain, `FIELDS`; after a `map` /
+ * `flatMap` / `reduce` step it is what that step's callback returns
+ * (`escapeHtml(v)` in `.map((v) => escapeHtml(v))`), or the whole step when
+ * the callback is passed by name (`items.map(escapeHtml)`). `returns` is set
+ * in the last two cases. Names read inside the callbacks of the steps that
+ * were passed are not part of it.
+ */
+export function jsElementSource(call: Node): { nodes: Node[]; returns: boolean } | null {
+  let at = unwrapExpression(call.childForFieldName('function')?.childForFieldName('object') ?? null);
+  while (at && at.type === 'call_expression') {
+    const callee = at.childForFieldName('function');
+    if (callee?.type !== 'member_expression') break;
+    const name = getNodeText(callee.childForFieldName('property') ?? callee);
+    if (JS_PASS_THROUGH_STEPS.has(name)) {
+      at = unwrapExpression(callee.childForFieldName('object'));
+      continue;
+    }
+    if (!JS_RETURNING_STEPS.has(name)) break;
+    const fn = at.childForFieldName('arguments')?.namedChild(0) ?? null;
+    if (fn && (fn.type === 'arrow_function' || fn.type === 'function_expression' || fn.type === 'function')) {
+      return { nodes: returnedValues(fn), returns: true };
+    }
+    return { nodes: [at], returns: true };
+  }
+  return at ? { nodes: [at], returns: false } : null;
+}

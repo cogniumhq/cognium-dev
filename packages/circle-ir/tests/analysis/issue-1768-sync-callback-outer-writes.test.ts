@@ -11,9 +11,8 @@
  * call beside the definition from before it (the callback may not run): a
  * compound update, a `push` on a captured array, or a plain `=`. A deferred
  * callback (`setTimeout`, `then`, `fs.readFile`, an event handler) is left
- * as it was. The element parameter is not linked to the array here, so a
- * write that reads only the element (`forEach((v) => { html += v; })`) is
- * not covered yet.
+ * as it was. The element parameter is linked to the array in
+ * issue-1768-element-param-link.test.ts.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
@@ -80,9 +79,8 @@ describe('#1768: what stays unreported', () => {
     ["outer value in a deferred callback", "  let html = '';\n  const q = req.query.q;\n  setTimeout(() => {\n    html += q;\n  }, 10);\n  res.send(html);", "xss"],
     ["outer value escaped on its own line", "  let html = '';\n  const who = escapeHtml(req.query.who);\n  ['a', 'b'].forEach((k) => {\n    html += '<p>' + k + ' ' + who + '</p>';\n  });\n  res.send(html);", "xss"],
     ["fields from a constant list, values bound", "  const params = [];\n  let sql = 'UPDATE t SET ';\n  ['name', 'date'].forEach((f) => {\n    if (req.body[f] !== undefined) {\n      sql += f + ' = ?, ';\n      params.push(req.body[f]);\n    }\n  });\n  db.query(sql.slice(0, -2), params);", "sql_injection"],
-    // Shapes that read only the element, or nothing from the request, or
-    // entries of a constant list kept by `filter`.
-    ["element only, one line", "  let html = '';\n  req.query.items.split(',').forEach((v) => { html += v; });\n  res.send(html);", "xss"],
+    // Shapes that read nothing from the request, or entries of a constant
+    // list kept by `filter`.
     ["index only", "  let h = '';\n  req.body.items.forEach((v, i) => { h += '<li>' + i + '</li>'; });\n  res.send(h);", "xss"],
     ["escaped by map, then joined", "  let h = '';\n  req.body.items.map((v) => escapeHtml(v)).forEach((s) => { h += '<li>' + s + '</li>'; });\n  res.send(h);", "xss"],
     ["literal written under a test of the element", "  let status = 'none';\n  req.body.items.forEach((v) => { if (v.done) status = 'done'; });\n  res.send('<b>' + status + '</b>');", "xss"],

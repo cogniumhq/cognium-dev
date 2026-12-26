@@ -34,6 +34,8 @@ import { constLookupTables, isConstTableLookup } from '../const-table-lookup.js'
 import { stripPythonTrailingComment } from '../branch-arms.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
 import { jsTemplateContinuation } from '../js-source-text.js';
+import { jsCallbackElementNames, jsElementValueText, jsReceiverText } from '../js-array-steps.js';
+import { JS_SYNC_CALLBACK_METHODS } from '../../core/extractors/js-sync-callbacks.js';
 import { jsReplaceChainVerdict } from '../js-crlf-strip.js';
 import { jsHelperReturnsNoParam } from '../js-helper-return.js';
 import { jsAssignedValueText, jsValueIsConverted, maskJsLiterals, type JsValueAt } from '../js-operand-text.js';
@@ -5415,6 +5417,29 @@ export function buildJavaScriptTaintedVars(
         }
       }
     }
+    // #1768: the parameter of a synchronous callback that receives the
+    // entries of the array, from where they come: the root of the receiver
+    // chain past `filter` / `sort` / `find` / `slice` / `reverse`, or what a
+    // `map` / `flatMap` / `reduce` step returns. Never the index.
+    jsSyncCallbackRe.lastIndex = 0;
+    for (const m of line.matchAll(jsSyncCallbackRe)) {
+      const at = m.index ?? 0;
+      if (isInsideStringLiteral(line, at)) continue;
+      let receiver = jsReceiverText(line, at).trim();
+      // A chain continued from the lines above (`items` then `.map(…)`).
+      for (let k = i - 1; k >= 0 && k >= i - 5 && (receiver === '' || receiver.startsWith('.')); k--) {
+        const above = lines[k]!;
+        receiver = jsReceiverText(above, above.length).trim() + receiver;
+      }
+      const value = jsElementValueText(receiver);
+      if (!JS_TAINTED_PATTERNS.some((p) => p.pattern.test(value)) && ![...tainted.keys()].some((v) => mentionsName(value, v))) continue;
+      for (const name of jsCallbackElementNames(line.slice(at + m[0].length), m[1]!)) {
+        if (!tainted.has(name)) {
+          tainted.set(name, i + 1);
+          viaContainer.add(name);
+        }
+      }
+    }
     assignmentRe.lastIndex = 0;
     for (const assignmentMatch of line.matchAll(assignmentRe)) {
       const matchIndex = assignmentMatch.index ?? 0;
@@ -5535,6 +5560,9 @@ function jsReadsOnlyThroughConversions(text: string, mentioned: readonly string[
  * or a destructuring pattern whose names are all bound).
  */
 const jsForOfHeaderRe = /\bfor\s*(?:await\s*)?\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*|\[[^\]]*\]|\{[^}]*\})\s+(?:of|in)\s/;
+
+/** #1768: `.forEach(` and the other array methods that run their callback before they return. */
+const jsSyncCallbackRe = new RegExp(String.raw`\.\s*(${[...JS_SYNC_CALLBACK_METHODS].join('|')})\s*\(`, 'g');
 
 /** `name.push(` / `name.unshift(` on a plain identifier. */
 const jsArrayAppendRe = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(?:push|unshift)\s*\(/g;

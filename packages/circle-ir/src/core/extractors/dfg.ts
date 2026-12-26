@@ -8,8 +8,8 @@ import type { Node, Tree } from 'web-tree-sitter';
 import type { DFG, DFGDef, DFGUse, DFGChain, SupportedLanguage } from '../../types/index.js';
 import { findNodes, walkTree, getNodeText, findAncestor, getNodesFromCache, type NodeCache } from '../parser.js';
 import {
-  JS_FUNCTION_NODES, jsCapturedInSyncCallback, jsCapturedName, jsDeclares, jsEnclosingFunction,
-  jsSyncCallbackCall, sameNode,
+  JS_FUNCTION_NODES, jsCapturedInSyncCallback, jsCapturedName, jsDeclares, jsElementParamPositions,
+  jsElementSource, jsEnclosingFunction, jsPatternNames, jsSyncCallbackCall, sameNode,
 } from './js-sync-callbacks.js';
 
 /** While `buildJavaDFG` runs, Java defs/uses gain a column like JS/TS (cognium-dev#1196). */
@@ -361,6 +361,9 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   // Track definitions by variable name and scope for reaching definitions
   const scopeStack: Map<string, number>[] = [new Map()];
 
+  // #1768: the parameters of synchronous callbacks that receive array entries.
+  const elementParams: Array<{ call: Node; defIds: number[] }> = [];
+
   // Find all function bodies (function declarations, arrow functions, method definitions)
   const functions = [
     ...getNodesFromCache(tree.rootNode, 'function_declaration', cache),
@@ -383,6 +386,8 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
         currentScope(scopeStack).set(def.variable, def.id);
         defIdCounter++;
       }
+      const elements = jsElementParams(func, params, paramDefs);
+      if (elements) elementParams.push(elements);
     }
 
     // Process function body
@@ -482,6 +487,7 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   // Compute def-use chains
   const chains = computeChains(defs, uses);
   linkMultiLineValues(chains, uses);
+  linkElementParams(elementParams, defs, uses, chains);
 
   return { defs, uses, chains };
 }
@@ -1257,6 +1263,83 @@ function processExpression(
   }
 
   return { defs, uses, nextDefId: defId, nextUseId: useId };
+}
+
+/**
+ * #1768: the parameters of a synchronous callback that receive the entries of
+ * the array (`v` in `items.forEach((v, i) => …)`), with the call.
+ */
+function jsElementParams(fn: Node, params: Node, paramDefs: readonly DFGDef[]): { call: Node; defIds: number[] } | null {
+  const call = jsSyncCallbackCall(fn);
+  const method = call?.childForFieldName('function')?.childForFieldName('property');
+  if (!call || !method) return null;
+  const list = params.type === 'formal_parameters' ? params.namedChildren.filter((c): c is Node => !!c && c.type !== 'comment') : [params];
+  const names = new Set<string>();
+  for (const i of jsElementParamPositions(getNodeText(method))) {
+    const p = list[i];
+    if (p) jsPatternNames(p, names);
+  }
+  const defIds = paramDefs.filter((d) => names.has(d.variable)).map((d) => d.id);
+  return defIds.length > 0 ? { call, defIds } : null;
+}
+
+/**
+ * #1768: link each element parameter to the definitions read where its
+ * entries come from (`jsElementSource`): the root of the receiver chain, or
+ * what a `map` step returns. When that is one returned value, it becomes the
+ * parameter's `expression`, so a sanitizer around it (`escapeHtml(v)`) counts.
+ */
+function linkElementParams(
+  elementParams: ReadonlyArray<{ call: Node; defIds: number[] }>,
+  defs: readonly DFGDef[],
+  uses: readonly DFGUse[],
+  chains: DFGChain[],
+): void {
+  if (elementParams.length === 0) return;
+  const defById = new Map<number, DFGDef>();
+  for (const d of defs) defById.set(d.id, d);
+  const usesByLine = new Map<number, DFGUse[]>();
+  for (const u of uses) {
+    if (u.def_id === null || u.column === undefined) continue;
+    const list = usesByLine.get(u.line) ?? [];
+    list.push(u);
+    usesByLine.set(u.line, list);
+  }
+  const seen = new Set(chains.map((c) => `${c.from_def}\0${c.to_def}\0${c.via}`));
+  const inside = (node: Node, line: number, col: number): boolean =>
+    !before(line, col, node.startPosition.row + 1, node.startPosition.column) &&
+    before(line, col, node.endPosition.row + 1, node.endPosition.column);
+  let added = false;
+  for (const { call, defIds } of elementParams) {
+    const source = jsElementSource(call);
+    if (!source) continue;
+    for (const node of source.nodes) {
+      const nested = [...JS_FUNCTION_NODES].flatMap((t) => findNodes(node, t));
+      const startLine = node.startPosition.row + 1;
+      for (let line = startLine; line <= node.endPosition.row + 1; line++) {
+        for (const u of usesByLine.get(line) ?? []) {
+          if (!inside(node, u.line, u.column!) || nested.some((fn) => inside(fn, u.line, u.column!))) continue;
+          const from = defById.get(u.def_id!);
+          // A name defined inside the value is not one the entries come from.
+          if (!from || from.column === undefined || !before(from.line, from.column, startLine, node.startPosition.column)) continue;
+          for (const to of defIds) {
+            const key = `${from.id}\0${to}\0${u.variable}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            chains.push({ from_def: from.id, to_def: to, via: u.variable });
+            added = true;
+          }
+        }
+      }
+    }
+    if (source.returns && source.nodes.length === 1) {
+      for (const id of defIds) {
+        const d = defById.get(id);
+        if (d) d.expression = getNodeText(source.nodes[0]!);
+      }
+    }
+  }
+  if (added) chains.sort((a, b) => a.from_def - b.from_def || a.to_def - b.to_def);
 }
 
 /** (line, column) ordering of DFG positions (1-based line, 0-based column). */
