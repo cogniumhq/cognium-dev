@@ -2652,6 +2652,9 @@ function localMapReceiverDoesNotEscape(lines: string[], recv: string): boolean {
   return true;
 }
 
+/** The `Map` methods that store their second argument (#1855). */
+const JS_MAP_WRITES: ReadonlySet<string> = new Set(['set', 'getOrInsert', 'getOrInsertComputed']);
+
 /** True when `receiver` is declared as `new Map()` / typed Map in this file (#985, #900). */
 function isJsMapTypedReceiver(
   receiver: string | null | undefined,
@@ -3317,6 +3320,7 @@ function findSinks(
         (pattern.type === 'cache_poisoning' &&
           pattern.class === 'Map' &&
           pattern.method === 'set' &&
+          JS_MAP_WRITES.has(call.method_name) &&
           isJsMapTypedReceiver(call.receiver, sourceLines));
       if (patternMatches) {
         // Shared-cache writes only — drop function-local Maps that never escape (#900 S1).
@@ -3332,7 +3336,7 @@ function findSinks(
           const recv = (lastDot >= 0 ? raw.slice(lastDot + 1) : raw).trim();
           // Top-level binding only — indented `const x = new Map()` inside a function is local.
           const moduleScope = sourceLines.some((l) =>
-            new RegExp(`^(?:export\\s+)?(?:const|let|var)\\s+${recv}\\s*=`).test(l),
+            new RegExp(`^(?:export\\s+)?(?:const|let|var)\\s+${recv}\\s*(?::[^=]*)?=`).test(l),
           );
           if (!moduleScope && localMapReceiverDoesNotEscape(sourceLines, recv)) {
             continue;
