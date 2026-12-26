@@ -162,6 +162,14 @@ function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGua
   return r.source || r.names.some(n => !guarded.has(n));
 }
 
+/** HTML encoders on a lone identifier: not an unchecked read on a line below the sink. */
+const HTML_ENCODER_SOLE_ARG =
+  /\b(?:escapeHtml|escapeHTML|validator\.escape|he\.encode|sanitizeHtml)\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/g;
+
+function jsMaskHtmlEncoderArgs(code: string): string {
+  return code.replace(HTML_ENCODER_SOLE_ARG, "''");
+}
+
 /** Words before `(` that open a condition or a group, not a call. */
 const NOT_CALLEE = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'function', 'return', 'typeof', 'await', 'yield', 'void', 'delete', 'in', 'of', 'new', 'case', 'throw', 'else', 'do']);
 
@@ -643,7 +651,9 @@ export function jsGuardCoveredLines(
     if (clean.size > 0) guardedOut.set(l + 1, clean);
     if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, clean, taint)) covered.add(l + 1);
     const below = text.indexOf('\n');
-    if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) readsBelow.add(l + 1);
+    if (below >= 0 && readsUnguarded(jsMaskHtmlEncoderArgs(text.slice(below)), clean, taint)) {
+      readsBelow.add(l + 1);
+    }
   }
   return { covered, guarded: guardedOut, readsBelow };
 }
