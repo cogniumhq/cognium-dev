@@ -2,13 +2,15 @@
  * cognium-dev#1793: a JS/TS parameter or block local that shadows a request
  * value of the same name was treated as the request value.
  *
- * A read is cleared only when the binding it resolves to is proven to hold no
- * request data: a `const` (or a `let` never assigned again) with a literal
- * value, `catch`, a `for…of` or element callback over a literal array, or a
- * parameter of a function that is only ever called, where the call can be
- * seen, with literal arguments. Every other binding keeps the report, since
- * the name match is also what joins a closure's parameter to its call
- * argument (`const run = (file) => exec('cat ' + file); run(file)`).
+ * A flow is cleared only when every identifier its sink call reads, over the
+ * call's whole span, is the sink's receiver, a function taken from elsewhere,
+ * or a binding proven to hold no request data: a `const` (or a `let` never
+ * assigned again) with a primitive literal value, `catch`, a `for…of` or
+ * element callback over an inline array of primitive literals, or a parameter
+ * of a function that is only ever called with primitive literals in that
+ * place. Everything else keeps the report, since the name match is also what
+ * joins a closure's parameter to its call argument
+ * (`const run = (file) => exec('cat ' + file); run(file)`).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { initAnalyzer, analyze } from '../../src/analyzer.js';
@@ -41,7 +43,8 @@ describe('#1793: a binding proven free of request data is not the request value'
     ['a catch binding', "  try { risky(); } catch (name) { db.query('SELECT ' + name.code); }"],
     ['a closure only called with literals', "  const show = (name) => { db.query('SELECT ' + name); };\n  show('a');\n  show('b');"],
     ['a function declaration only called with literals', "  function show(name) { db.query('SELECT ' + name); }\n  show('a');"],
-    ['an expression-body callback over literal objects', "  [{ name: 'a' }, { name: 'b' }].map(({ name }) => db.query('SELECT ' + name));"],
+    ['an expression-body callback over a literal array', "  ['a', 'b'].map((name) => db.query('SELECT ' + name));"],
+    ['a closure whose every parameter is only given literals', "  const show = (name, extra) => { db.query('SELECT ' + name + extra); };\n  show('a', 'b');"],
     ['a typed callback over a literal array', "  ['a'].forEach((name: string) => { db.query('SELECT ' + name); });", 'typescript'],
   ];
   for (const [label, body, lang] of CLEAN) {
@@ -86,10 +89,34 @@ describe('#1793: every other shadowing binding keeps the report', () => {
     ['the outer name beside a shadowing callback', "  ['a'].forEach((name) => audit(name)); db.query('SELECT ' + name);"],
     ['the outer name after a catch of the same name', "  try { risky(); } catch (name) { audit(name); }\n  db.query('SELECT ' + name);"],
     ['a var in a block, which does not shadow', "  var v = req.query.v;\n  if (req.query.c) {\n    var v = v.trim();\n  }\n  db.query('SELECT ' + v);"],
+    // Another parameter of the same helper carries the value.
+    ['a second parameter given the request value', "  const show = (name, extra) => { db.query('SELECT ' + name + extra); };\n  show('x', name);"],
+    ['a second parameter of a function declaration', "  function show(name, extra) { db.query('SELECT ' + name + extra); }\n  show('x', name);"],
+    ['a callback argument that returns the request value', "  const run = (name, cb) => { db.query('SELECT ' + name + cb()); };\n  run('x', () => name);"],
+    ['a typed optional second parameter', "  const show = (name: string, extra?: string): void => { db.query('SELECT ' + name + extra); };\n  show('x', name);", 'sql_injection', 'typescript'],
+    // A tainted read on a continuation line of the sink call.
+    ['a raw value on the next line of the sink call', "  const copy = name;\n  ['a'].forEach((name) => {\n    db.query('SELECT ' + name +\n      copy);\n  });"],
+    ['a raw value on the next line of a sink call in a block', "  const copy = name;\n  {\n    const name = 'fixed';\n    db.query('SELECT ' + name +\n      copy);\n  }"],
+    // A literal array or object can be changed after it is written.
+    ['a literal array that is pushed to', "  {\n    const name = ['a'];\n    name.push(req.query.x);\n    db.query('SELECT ' + name);\n  }"],
+    ['a named literal array that is iterated after a push', "  const list = ['a'];\n  list.push(req.query.x);\n  for (const name of list) { db.query('SELECT ' + name); }"],
+    ['a literal object whose property is set', "  {\n    const name = { v: 'a' };\n    name.v = req.query.x;\n    db.query('SELECT ' + name.v);\n  }"],
+    ['a callback row over literal objects that is changed', "  [{ v: 'a' }].forEach((name) => { name.v = req.query.x; db.query('SELECT ' + name.v); });"],
+    // An enclosing function that reads `arguments`, or a file with `eval`.
+    ['a function that changes arguments', "  function show(name) { arguments[0] = req.query.other; db.query('SELECT ' + name); }\n  show('x');"],
+    ['a file with eval', "  ['a'].forEach((name) => { eval('name = req.query.x'); db.query('SELECT ' + name); });"],
+    ['a block function declaration called after its block', "  if (req.query.k) {\n    function show(name) { db.query('SELECT ' + name); }\n    show('x');\n  }\n  show(name);"],
   ];
   for (const [label, body, type, lang] of REPORT) {
     it(`reports ${label}`, async () => {
       expect((await flowsOf(body, type ?? 'sql_injection', lang)).length).toBeGreaterThan(0);
     });
   }
+});
+
+describe('#1793: a default value is part of the binding', () => {
+  it('keeps the row from the outer name for a literal-array callback parameter with a request default', async () => {
+    const flows = await flowsOf("  [undefined].forEach((name = req.query.other) => { db.query('SELECT ' + name); });", 'sql_injection');
+    expect(flows.some((f) => f.source_line === 6 && f.sink_line === 7)).toBe(true);
+  });
 });

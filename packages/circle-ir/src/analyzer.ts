@@ -1910,11 +1910,11 @@ async function analyzeFile(
     taint.flows = taint.flows.filter(f => !isCommentOnlyLine(f.sink_line) && !isCommentOnlyLine(f.source_line));
   }
 
-  // #1793: a read of the source's name that resolves to a same-named binding
-  // proven to hold no request data (a literal const, catch, a callback over
-  // a literal array, ...) is not the request value.
+  // #1793: a sink call that reads only values proven to hold no request data
+  // (a literal const, catch, a callback over a literal array, ...) is clean,
+  // though it reads a same-named binding of the source variable.
   if ((language === 'javascript' || language === 'typescript') && taint.flows && taint.flows.length > 0) {
-    taint.flows = dropJsShadowedNameFlows(taint.flows, taint.sources, tree.rootNode, dfg);
+    taint.flows = dropJsShadowedNameFlows(taint.flows, taint.sources, taint.sinks, tree.rootNode);
   }
 
   // `<a href={x}>` / `<iframe src={x}>` / `<script src={x}>` are sinks for
