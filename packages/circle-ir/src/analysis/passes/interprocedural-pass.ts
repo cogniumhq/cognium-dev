@@ -30,6 +30,7 @@ import {
 import { attachSourceLineCode } from '../taint-matcher.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
+import { reportUncheckedValues } from '../guarded-values.js';
 import { identifierOutsideSanitizerCalls } from '../taint-propagation.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
 
@@ -514,6 +515,11 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
       filteredAdditionalFlows = filteredAdditionalFlows.filter(f =>
         (f.sink_type !== 'xxe' && f.sink_type !== 'path_traversal') ||
         !isInJavaSanitizedMethod(code, graph.ir.types, f.sink_line, f.sink_type));
+    }
+
+    // The helper that a checked and an unchecked value are passed to (#1867).
+    if (sinkFilter.guardedSinks) {
+      filteredAdditionalFlows = reportUncheckedValues(filteredAdditionalFlows, sinkFilter.guardedSinks, () => false);
     }
 
     return { additionalSinks: filteredAdditionalSinks, additionalFlows: filteredAdditionalFlows, interprocedural };

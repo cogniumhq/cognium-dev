@@ -50,6 +50,7 @@ import {
   identifierOutsideSanitizerCallsInConcatOperand,
 } from '../taint-propagation.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
+import { readsUnchecked, type GuardedSink, type GuardedSinkLookup, type GuardedValues } from '../guarded-values.js';
 import {
   resolveIdentifierType,
   resolveCallReturnType,
@@ -3031,7 +3032,7 @@ function splitJavaConcatTokens(rhs: string): string[] {
  * characters. Mirrors `propagator.ts:isStrictAnchoredRegex` minus the
  * `^…$` requirement (which is implicit for `String.matches`).
  */
-function isImplicitlyAnchoredAllowlistRegex(re: string): boolean {
+export function isImplicitlyAnchoredAllowlistRegex(re: string): boolean {
   if (re === '') return false;
   const stripped = re.replace(/\[(?:[^\]\\]|\\.)*\]/g, '');
   const cleaned = stripped.replace(/\\./g, '');
@@ -3148,6 +3149,11 @@ export interface SinkFilterResult {
   /** Filtered sinks. */
   sinks: TaintSink[];
   sanitizers: TaintSanitizer[];
+  /**
+   * Java, Python: sinks on a line that a reject guard covers, kept because they
+   * also read a value that nothing checked (`reportUncheckedValues`).
+   */
+  guardedSinks?: GuardedSink[];
 }
 
 /**
@@ -3520,12 +3526,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    *   values that were checked above it (`jsCheckedValues`)?
    * @param jsLookalike JS/TS: does the call at this row and column only share
    *   its name with a sink of this type (`jsLookalikeCalls`)?
+   * @param guardedValues Java, Python: which checked and unchecked values does
+   *   a sink read (`guardedValues`)? Stages 15d and 19b ask it.
    */
   constructor(
     private readonly javaOpensResponseStream = false,
     private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
     private readonly jsChecked?: (row: number, column: number | undefined, method: string, command: boolean) => boolean,
     private readonly jsLookalike?: (type: string, method: string, row: number, column: number | undefined) => boolean,
+    private readonly guardedValues?: GuardedValues,
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -4590,6 +4599,23 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       });
     }
 
+    // Stages 15d and 19b: a guard covers a sink on its line only when the sink
+    // reads a checked value and no unchecked request value next to it (#1867).
+    const guardedSinks: GuardedSink[] = [];
+    let valuesOf: GuardedSinkLookup | undefined;
+    const coveredByGuard = (sink: TaintSink, guardedLines: ReadonlySet<number>): boolean => {
+      if (!this.guardedValues) return guardedLines.has(sink.line);
+      valuesOf ??= this.guardedValues(sources, sanitizers);
+      const values = valuesOf(sink);
+      if (!values) return guardedLines.has(sink.line);
+      let onGuardedLine = false;
+      for (let line = values.lines[0]; line <= values.lines[1]; line++) onGuardedLine ||= guardedLines.has(line);
+      if (!onGuardedLine) return false;
+      if (values.checked.length > 0 && !readsUnchecked(values)) return true;
+      guardedSinks.push(values);
+      return false;
+    };
+
     // Stage 15d — Java path_traversal: `if (x.contains("..")) throw/return`
     // reject-guard. (cognium-dev#269 CWE-22 review) A user path checked for a
     // `..` traversal token and rejected before any filesystem use cannot carry
@@ -4602,7 +4628,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const guardedLines = javaTraversalRejectGuardedLines(ctx.code);
       if (guardedLines.size > 0) {
         filtered = filtered.filter(
-          sink => !(sink.type === 'path_traversal' && guardedLines.has(sink.line)),
+          sink => sink.type !== 'path_traversal' || !coveredByGuard(sink, guardedLines),
         );
       }
     }
@@ -5312,7 +5338,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       if (guardedLines.size > 0) {
         const CREDITED = new Set(['command_injection', 'code_injection']);
         filtered = filtered.filter(
-          sink => !(CREDITED.has(sink.type) && guardedLines.has(sink.line)),
+          sink => !CREDITED.has(sink.type) || !coveredByGuard(sink, guardedLines),
         );
       }
     }
@@ -5324,7 +5350,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       filtered = filtered.filter(sink => sink.type !== 'open_redirect' || !isOwnAddress(sink.method ?? '', sink.line));
     }
 
-    return { sources, sinks: filtered, sanitizers };
+    return { sources, sinks: filtered, sanitizers, ...(guardedSinks.length > 0 && { guardedSinks }) };
   }
 }
 
