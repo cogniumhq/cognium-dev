@@ -27,6 +27,7 @@ import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, walkBackwardDe
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { reportUncheckedValues } from '../guarded-values.js';
+import { jsDropGuardedFlows } from '../js-guard-lines.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
 import { javaCanonicalStartsWithAllBare } from '../java-canonical-prefix.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
@@ -1867,6 +1868,15 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     if (sinkFilter.guardedSinks) {
       finalFlows = reportUncheckedValues(finalFlows, sinkFilter.guardedSinks,
         (variable, sink, sourceLine) => isVetoed({ variable, line: sink.line }, sourceLine, sink.line, sink.type));
+    }
+
+    // #1856 — a JS/TS reject guard cleans the value it tests: where it leaves
+    // a sink in place for an unchecked value beside it, the flow that carries
+    // only guarded names is dropped.
+    const guardedNames = sinkFilter.jsGuardedNames;
+    if (guardedNames && guardedNames.length > 0) {
+      const defsAt = (line: number): string[] => (graph.defsByLine.get(line) ?? []).map(d => d.variable);
+      finalFlows = jsDropGuardedFlows(finalFlows, guardedNames, defsAt);
     }
 
     return { flows: finalFlows };

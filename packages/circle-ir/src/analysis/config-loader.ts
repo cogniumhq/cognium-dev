@@ -654,7 +654,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
 
   // aiohttp sources
   { method: 'json', class: 'Request', type: 'http_body', severity: 'high', return_tainted: true },
-  { method: 'post', class: 'Request', type: 'http_param', severity: 'high', return_tainted: true },
+  // JS/TS: AdonisJS reads the body with `request.post()`; with an address it sends one (`matchesSourcePattern`).
+  { method: 'post', class: 'Request', type: 'http_param', severity: 'high', return_tainted: true, languages: ['python', 'javascript', 'typescript'] },
   { method: 'text', class: 'Request', type: 'http_body', severity: 'high', return_tainted: true },
   { property: 'query', object: 'request', type: 'http_param', severity: 'high', property_tainted: true },
   { property: 'match_info', object: 'request', type: 'http_path', severity: 'high', property_tainted: true },
@@ -1361,7 +1362,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // this over-matched ASP.NET `ControllerBase.File(stream|bytes, contentType)` —
   // a result helper that returns a file, not a path sink (cognium-ai#326 B).
   // Excluded for JS/TS too: the web `File(bits, name)` wraps bytes in memory and opens no path.
-  { method: 'File', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0, 1], exclude_languages: ['csharp', 'javascript', 'typescript'] },
+  { method: 'File', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0, 1], exclude_languages: ['csharp', 'javascript', 'typescript', 'python'] },
   { method: 'FileInputStream', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'FileOutputStream', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'FileReader', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
