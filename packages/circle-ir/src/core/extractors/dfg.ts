@@ -1650,6 +1650,28 @@ function isDestructuringDefaultPattern(type: string): boolean {
 }
 
 /**
+ * The definitions one element of a destructuring pattern makes: a name, a
+ * name or nested pattern with a default (`b = ''`, `{ c } = {}`), or a nested
+ * pattern (#1771).
+ */
+function patternElementDefs(node: Node, startId: number): DFGDef[] {
+  if (node.type === 'identifier') {
+    return [{
+      id: startId,
+      variable: getNodeText(node),
+      line: node.startPosition.row + 1,
+      column: node.startPosition.column,
+      kind: 'local',
+    }];
+  }
+  if (node.type === 'assignment_pattern') {
+    const left = node.childForFieldName('left');
+    return left ? patternElementDefs(left, startId) : [];
+  }
+  return extractDestructuringDefs(node, startId);
+}
+
+/**
  * Extract definitions from destructuring patterns.
  */
 function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
@@ -1672,20 +1694,12 @@ function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
         });
       } else if (child.type === 'pair_pattern') {
         // { key: value }
+        // `{ key: b }`, `{ key: b = '' }`, `{ key: { c } = {} }` (#1771)
         const valueNode = child.childForFieldName('value');
-        if (valueNode && valueNode.type === 'identifier') {
-          defs.push({
-            id: id++,
-            variable: getNodeText(valueNode),
-            line: valueNode.startPosition.row + 1,
-            column: valueNode.startPosition.column,
-            kind: 'local',
-          });
-        } else if (valueNode) {
-          // Nested destructuring
-          const nestedDefs = extractDestructuringDefs(valueNode, id);
-          defs.push(...nestedDefs);
-          id += nestedDefs.length;
+        if (valueNode) {
+          const elementDefs = patternElementDefs(valueNode, id);
+          defs.push(...elementDefs);
+          id += elementDefs.length;
         }
       } else if (child.type === 'rest_pattern') {
         // { ...rest }
@@ -1746,17 +1760,10 @@ function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
           });
         }
       } else if (isDestructuringDefaultPattern(child.type)) {
-        // [x = defaultValue]
-        const leftNode = child.childForFieldName('left');
-        if (leftNode && leftNode.type === 'identifier') {
-          defs.push({
-            id: id++,
-            variable: getNodeText(leftNode),
-            line: leftNode.startPosition.row + 1,
-            column: leftNode.startPosition.column,
-            kind: 'local',
-          });
-        }
+        // [x = defaultValue], [{ c } = {}] (#1771)
+        const elementDefs = patternElementDefs(child, id);
+        defs.push(...elementDefs);
+        id += elementDefs.length;
       } else if (child.type === 'object_pattern' || child.type === 'array_pattern') {
         // Nested destructuring
         const nestedDefs = extractDestructuringDefs(child, id);

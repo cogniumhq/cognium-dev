@@ -36,6 +36,9 @@ describe('#1771: a raw destructured loop value beside an escaped one', () => {
     ['a renamed property', '  for (const { name: n, bio: b } of req.body.items) h += escapeHtml(n) + b;'],
     ['a nested pattern', '  for (const { user: { name, bio } } of req.body.items) h += escapeHtml(name) + bio;'],
     ['a default value', "  for (const { name, bio = '' } of req.body.items) h += escapeHtml(name) + bio;"],
+    ['a renamed property with a default', "  for (const { bio: b = '' } of req.body.items) h += escapeHtml('k') + b;"],
+    ['a nested pattern with a default', "  for (const { user: { bio: b = '' } = {} } of req.body.items) h += escapeHtml('k') + b;"],
+    ['an array element pattern with a default', "  for (const [{ bio } = {}] of req.body.rows) h += escapeHtml('k') + bio;"],
     ['a rest element', '  for (const [k, ...rest] of req.body.rows) h += escapeHtml(k) + rest;'],
     ['a let pattern', '  for (let [k, v] of Object.entries(req.query)) h += escapeHtml(k) + v;'],
     ['a braced body', '  for (const [k, v] of Object.entries(req.query)) {\n    h += escapeHtml(k) + v;\n  }'],
@@ -55,6 +58,7 @@ describe('#1771: a raw destructured loop value beside an escaped one', () => {
   const CLEAN: Array<[string, string]> = [
     ['both array-pattern values escaped', '  for (const [k, v] of Object.entries(req.query)) h += escapeHtml(k) + escapeHtml(v);'],
     ['both object-pattern values escaped', '  for (const { name, bio } of req.body.items) h += escapeHtml(name) + escapeHtml(bio);'],
+    ['a renamed property with a default, escaped', "  for (const { bio: b = '' } of req.body.items) h += escapeHtml('k') + escapeHtml(b);"],
     ['a pattern over a literal list', "  for (const [k, v] of [['a', 'b']]) h += k + v;"],
   ];
   for (const [label, body] of CLEAN) {
@@ -102,6 +106,13 @@ ${body}
   });
   it('still reports a local built from the second pattern name', async () => {
     expect(await paths("  for (const [k, v] of Object.entries(req.query)) { const s = 'SELECT ' + v; run(s); }")).toHaveLength(1);
+  });
+  it('still reports a local built from a local built from a pattern name', async () => {
+    expect(await paths("  for (const [k, v] of Object.entries(req.query)) { const s = 'SELECT ' + v; const t = s.trim(); run(t); }")).toHaveLength(1);
+  });
+  // Only the names the header binds are followed, not every local on its line.
+  it('does not report a local of the loop body that no pattern name reaches', async () => {
+    expect(await paths("  for (const [k, v] of Object.entries(req.query)) { const n = ledger.next(); run('SELECT ' + n); }")).toEqual([]);
   });
 });
 
@@ -184,6 +195,29 @@ ${body}
       expect((await sqlFlows(body)).length).toBeGreaterThan(0);
     });
   }
+
+  const lib = "const db = require('./db');\nexports.run = (sql) => db.query(sql);\n";
+  const paths = async (body: string) => {
+    const r = await analyzeProject([
+      { code: `const { run } = require('./lib');\n${route(body)}`, filePath: 'app.js', language: 'javascript' },
+      { code: lib, filePath: 'lib.js', language: 'javascript' },
+    ]);
+    return (r.taint_paths ?? []).filter((p) => p.sink?.type === 'sql_injection' && p.sink?.file === 'lib.js');
+  };
+  const PROJECT: Array<[string, string]> = [
+    ['a bare identifier declared without a value', "  let v;\n  for (v of Object.values(req.query)) { }\n  run('SELECT ' + v);"],
+    ['a bare identifier with a clean value', "  let v = 'x';\n  for (v of Object.values(req.query)) { }\n  run('SELECT ' + v);"],
+    ['a var loop over a var with a clean value', "  var v = 'x';\n  for (var v of Object.values(req.query)) { }\n  run('SELECT ' + v);"],
+    ['a bare identifier, the value passed beside a sink', "  let v = 'x';\n  for (v of Object.values(req.query)) { }\n  db.query('SELECT ' + v); run('SELECT ' + v);"],
+  ];
+  for (const [label, body] of PROJECT) {
+    it(`keeps the cross-file path of ${label} read after the loop`, async () => {
+      expect(await paths(body)).toHaveLength(1);
+    });
+  }
+  it('has no cross-file path when the value read after the loop is the clean one', async () => {
+    expect(await paths("  let v = 'x';\n  for (const v of Object.values(req.query)) { }\n  run('SELECT ' + v);")).toEqual([]);
+  });
 
   it('keeps the earlier value beside the loop value: the loop may not run', async () => {
     expect(await findings("  let name = 'x';\n  for ({ name } of req.body.items) { }\n  db.query('SELECT ' + name);", 'unused-variable')).not.toContain(5);
