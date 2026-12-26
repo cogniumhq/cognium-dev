@@ -3516,10 +3516,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    * @param jsResponseDataLines JS/TS lines that write HTTP client response
    *   data into an HTML or URL sink (`jsResponseDataSinkLines`); Stage 7 keeps
    *   their XSS sinks for the response-data rule to decide.
+   * @param jsChecked JS/TS: is the call at this row and column given only
+   *   values that were checked above it (`jsCheckedValues`)?
    */
   constructor(
     private readonly javaOpensResponseStream = false,
     private readonly jsResponseDataLines: ReadonlySet<number> = new Set(),
+    private readonly jsChecked?: (row: number, column: number | undefined, method: string, command: boolean) => boolean,
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -4675,6 +4678,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
             && !jsExpressionReadsTaint(root, options.text, options.startLine, options.endLine, constProp.tainted, executableSources);
         });
       });
+    }
+
+    // Stage 15f5 — JS/TS: every argument that matters is built from values a
+    // check above in the same block has pinned (`if (!files.includes(name)) return`,
+    // `if (!NAME_RE.test(name)) return`) and from values the program sets itself.
+    if (this.jsChecked && /\bif\b/.test(ctx.code) && /\.\s*(?:includes|has|test)\s*\(/.test(ctx.code)) {
+      const checked = this.jsChecked;
+      filtered = filtered.filter(sink => (sink.type !== 'path_traversal' && sink.type !== 'command_injection')
+        || !checked(sink.line - 1, sink.callColumn, sink.method ?? '', sink.type === 'command_injection'));
     }
 
     // Stage 15f2 — JS/TS: spawn / spawnSync / execFile / execFileSync with a
