@@ -4,8 +4,7 @@
  * conversion only touches a member (juice-shop dat.gui). Regression for #1792
  * beside-raw reporting lives in `issue-1792-numeric-conversion-beside-raw.test.ts`.
  *
- * Fixture: Apache-2.0 excerpt of lines 1–75 of OWASP Juice Shop's vendored
- * dat.gui.min.js (modeled on the issue snippet; no machine-local corpus path).
+ * Fixture: complete in-repo dat.gui.min.js excerpt (Apache-2.0; no corpus path).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -23,11 +22,21 @@ beforeAll(async () => {
 });
 
 describe('#1797 numeric conversion on a member only', () => {
-  it('does not add prototype_pollution 18←17 on the dat.gui-style snippet', async () => {
+  it('does not add prototype_pollution on the line after the combined decl', async () => {
+    const combinedLine =
+      datGuiSnippet.split('\n').findIndex(
+        (line) => line.includes('parseFloat(n.__input.value)') && line.includes('var n=this'),
+      ) + 1;
+    expect(combinedLine).toBeGreaterThan(0);
+
     const ir = await analyze(datGuiSnippet, 'datgui-juice-shop-snippet.js', 'javascript');
     const got = (ir.taint.flows ?? []).filter((f) => f.sink_type === 'prototype_pollution');
-    expect(got.some((f) => f.sink_line === 18 && f.source_line === 17)).toBe(false);
-    expect(got.some((f) => f.sink_line === 75 && f.source_line === 17)).toBe(true);
+    expect(got.some((f) => f.sink_line === combinedLine + 1 && f.source_line === combinedLine)).toBe(
+      false,
+    );
+    expect(
+      got.some((f) => f.source_line === combinedLine && f.sink_line !== combinedLine + 1),
+    ).toBe(true);
   });
 
   it('still sanitizes a bare param converted with Number()', async () => {

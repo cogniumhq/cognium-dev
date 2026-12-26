@@ -3792,6 +3792,12 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   { method: 'parseInt', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'xss', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
   { method: 'parseFloat', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
   { method: 'Number', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
+  // #1818: a number holds no HTML, so JS/TS `Number`, `parseFloat` and
+  // `BigInt` clean xss as `parseInt` does. Scoped to JS/TS: the rows above
+  // have no class, so they also match a same-named method of another API.
+  { method: 'Number', removes: ['xss'], languages: ['javascript', 'typescript', 'tsx'] },
+  { method: 'parseFloat', removes: ['xss'], languages: ['javascript', 'typescript', 'tsx'] },
+  { method: 'BigInt', removes: ['xss'], languages: ['javascript', 'typescript', 'tsx'] },
 
   // Sprint 29 (#113): bounds-clamp Math.min / Math.max — when used to bound
   // a numeric/size value (e.g. `Math.min(size, MAX_BYTES)`), the result is
