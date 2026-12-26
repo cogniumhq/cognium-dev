@@ -26,6 +26,8 @@ export interface JsGuardedNames {
   line: number;
   names: ReadonlySet<string>;
   sinkTypes: readonly SinkType[];
+  /** The sink's statement reads, on a line below it, a value no guard cleans (`JsGuardLines.readsBelow`). */
+  readsBelow?: boolean;
 }
 
 /** What a line reads that a guard does not clean. */
@@ -109,6 +111,19 @@ function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGua
 /** `[const] name [: T] [op]= value`: 1 the name, 2 a compound operator, 3 the value. */
 const ASSIGN =
   /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*(?::[^=]*)?(\*\*|<<|>>>?|\?\?|&&|\|\||[-+*/%&|^])?=(?![=>])(.*)$/;
+/** An assignment later in a statement: `if (c) n = …`, `{ n = …`. */
+const INNER_ASSIGN =
+  /(?:^|[^\w$.!=<>])([A-Za-z_$][\w$]*)\s*(\*\*|<<|>>>?|\?\?|&&|\|\||[-+*/%&|^])?=(?![=>])(.*)$/;
+/** A destructuring assignment: `({ n } = req.body)`, `[n] = list`: 1 the pattern, 2 the value. */
+const DESTRUCTURE = /^\s*(?:(?:const|let|var)\s+)?\(?\s*([{[][^=]*[}\]])\s*=(?![=>])(.*)$/;
+/** Calls whose answer can hold characters the value they decode did not (`%27` → `'`). */
+const DECODES = /\b(?:decodeURI(?:Component)?|unescape|atob|Buffer\s*\.\s*from|JSON\s*\.\s*parse)\s*\(/;
+
+/** The assignment a statement makes: the name, a compound operator, the value. */
+function assignmentIn(stmt: string): { name: string; op: string | undefined; value: string } | undefined {
+  const a = ASSIGN.exec(stmt) ?? INNER_ASSIGN.exec(stmt);
+  return a ? { name: a[1]!, op: a[2], value: a[3]! } : undefined;
+}
 
 /** Brace depth change of a masked line. */
 function depthChange(code: string): number {
@@ -135,12 +150,36 @@ function statementFrom(code: readonly string[], l: number): string {
   return text;
 }
 
+/**
+ * The masked text from line `l` on, over the lines an unfinished value runs
+ * on to (`const sql = "…" + n +` then `"… " + m;`).
+ */
+function continuedFrom(code: readonly string[], l: number): string {
+  let text = code[l]!;
+  let open = 0;
+  for (let k = l; k < Math.min(code.length, l + 20); k++) {
+    if (k > l) text += ' ' + code[k]!;
+    for (const c of code[k]!) {
+      if (c === '(' || c === '[') open++;
+      else if (c === ')' || c === ']') open--;
+    }
+    if (open <= 0 && !/(?:[-+*/%&|^,?:=]|\?\?)\s*$/.test(code[k]!)) break;
+  }
+  return text;
+}
+
 /** What `jsGuardCoveredLines` finds. */
 export interface JsGuardLines {
   /** 1-based lines a guard covers whole. */
   covered: Set<number>;
   /** 1-based line → the names guarded on it, covered or not. */
   guarded: Map<number, Set<string>>;
+  /**
+   * 1-based lines whose statement goes on below them and reads there a value
+   * no guard cleans: the flows found for such a sink may name only the
+   * checked value (`db.query(\n "… " + m +\n n)`).
+   */
+  readsBelow: Set<number>;
 }
 
 /**
@@ -158,7 +197,8 @@ export function jsGuardCoveredLines(
 ): JsGuardLines {
   const covered = new Set<number>();
   const guardedOut = new Map<number, Set<string>>();
-  if (guards.length === 0) return { covered, guarded: guardedOut };
+  const readsBelow = new Set<number>();
+  if (guards.length === 0) return { covered, guarded: guardedOut, readsBelow };
   const code = jsCodeLines(lines);
   const guardedAt = new Map<number, Set<string>>();
   for (const g of guards) {
@@ -171,10 +211,17 @@ export function jsGuardCoveredLines(
       depth -= depthChange(code[p]!);
       if (depth < 0) { blockStart = p + 1; break; }
     }
+    // The tested names hold what the guard tested, whatever they held before.
+    const tested = new Set(g.names);
     for (let p = blockStart; p < g.startLine; p++) {
-      for (const stmt of code[p]!.split(';')) {
-        const a = ASSIGN.exec(stmt);
-        if (a && !a[2] && reads(a[3]!) && !readsUnguarded(a[3]!, guarded, taint)) guarded.add(a[1]!);
+      for (const stmt of continuedFrom(code, p).split(';')) {
+        const a = assignmentIn(stmt);
+        if (!a || tested.has(a.name)) continue;
+        const clean = !readsUnguarded(a.value, guarded, taint) && !DECODES.test(a.value);
+        if (a.op) {
+          if (!clean) guarded.delete(a.name);
+        } else if (clean && reads(a.value)) guarded.add(a.name);
+        else guarded.delete(a.name); // `v = v + req.query.raw`
       }
     }
     // The lines below the guard, up to the end of its block.
@@ -182,15 +229,21 @@ export function jsGuardCoveredLines(
     for (let l = g.startLine; l <= g.endLine; l++) depth += depthChange(code[l]!);
     for (let l = g.endLine + 1; l < lines.length; l++) {
       const text = code[l]!;
-      for (const stmt of text.split(';')) {
-        const a = ASSIGN.exec(stmt);
+      for (const stmt of continuedFrom(code, l).split(';')) {
+        const d = DESTRUCTURE.exec(stmt);
+        if (d) {
+          // `({ n } = req.body)`: every name in the pattern gets a new value.
+          for (const n of [...guarded]) if (jsReadsName(d[1]!, n)) guarded.delete(n);
+          continue;
+        }
+        const a = assignmentIn(stmt);
         if (!a) continue;
-        const clean = !readsUnguarded(a[3]!, guarded, taint);
-        if (a[2]) {
+        const clean = !readsUnguarded(a.value, guarded, taint) && !DECODES.test(a.value);
+        if (a.op) {
           // `q += …` keeps what `q` held: it stays guarded while it adds nothing unguarded.
-          if (!clean) guarded.delete(a[1]!);
-        } else if (clean && reads(a[3]!)) guarded.add(a[1]!);
-        else guarded.delete(a[1]!);
+          if (!clean) guarded.delete(a.name);
+        } else if (clean && reads(a.value)) guarded.add(a.name);
+        else guarded.delete(a.name);
       }
       let at = guardedAt.get(l);
       if (!at) guardedAt.set(l, (at = new Set()));
@@ -203,8 +256,10 @@ export function jsGuardCoveredLines(
     const text = statementFrom(code, l);
     if (names.size > 0) guardedOut.set(l + 1, names);
     if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, names, taint)) covered.add(l + 1);
+    const below = text.indexOf('\n');
+    if (below >= 0 && readsUnguarded(text.slice(below), names, taint)) readsBelow.add(l + 1);
   }
-  return { covered, guarded: guardedOut };
+  return { covered, guarded: guardedOut, readsBelow };
 }
 
 /**
@@ -217,11 +272,34 @@ export function jsGuardedFlow(
   flow: TaintFlowInfo,
   guarded: readonly JsGuardedNames[],
   defsAt: (line: number) => readonly string[],
-): boolean {
-  if (flow.path.length === 0 || flow.source_file !== undefined) return false;
+): JsGuardedNames | undefined {
+  if (flow.path.length === 0 || flow.source_file !== undefined) return undefined;
   const vars = flow.path.map(s => s.variable);
-  if (vars.some(v => !v || !/^[A-Za-z_$][\w$]*$/.test(v))) return false;
-  return guarded.some(g => g.line === flow.sink_line && g.sinkTypes.includes(flow.sink_type)
+  if (vars.some(v => !v || !/^[A-Za-z_$][\w$]*$/.test(v))) return undefined;
+  // A name the sink's own line defines (`[n, m].forEach((n) => db.query(n))`) is another binding.
+  const atSink = defsAt(flow.sink_line);
+  if (vars.some(v => atSink.includes(v))) return undefined;
+  return guarded.find(g => g.line === flow.sink_line && g.sinkTypes.includes(flow.sink_type)
     && vars.every(v => g.names.has(v))
     && flow.path.every(s => s.type === 'sink' || defsAt(s.line).every(d => g.names.has(d))));
+}
+
+/**
+ * The flows left once those carrying only guarded names are dropped. Where the
+ * sink's statement reads an unchecked value on a line below the sink and no
+ * other flow reaches that sink, the guarded flow stays: it is the one the
+ * engine found for the whole call.
+ */
+export function jsDropGuardedFlows(
+  flows: TaintFlowInfo[],
+  guarded: readonly JsGuardedNames[],
+  defsAt: (line: number) => readonly string[],
+): TaintFlowInfo[] {
+  const match = flows.map(f => jsGuardedFlow(f, guarded, defsAt));
+  return flows.filter((f, i) => {
+    const g = match[i];
+    if (!g) return true;
+    if (!g.readsBelow) return false;
+    return !flows.some((o, j) => j !== i && !match[j] && o.sink_line === f.sink_line && o.sink_type === f.sink_type);
+  });
 }

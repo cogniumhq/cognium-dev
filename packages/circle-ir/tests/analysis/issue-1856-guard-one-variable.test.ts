@@ -110,6 +110,51 @@ app.get('/b', (req, res) => {
     });
   });
 
+  describe('reported: a sink call over several lines, and values the guard no longer holds', () => {
+    const cases: Array<[string, string, string]> = [
+      ['m on the line after the call, n on the last', 'sql_injection',
+        `${SQL_GUARD}\n  db.query(\n    "SELECT * FROM t WHERE a = '" + m + "'" +\n    " ORDER BY " + n\n  );`],
+      ['n on the line after the call, m on the last', 'sql_injection',
+        `${SQL_GUARD}\n  db.query(\n    "SELECT * FROM t ORDER BY " + n +\n    " WHERE a = '" + m + "'"\n  );`],
+      ['a multi-line template, m before n', 'sql_injection',
+        `${SQL_GUARD}\n  db.query(\`\n    SELECT * FROM t\n    WHERE a = '\${m}'\n    ORDER BY \${n}\`);`],
+      ['a multi-line template, n before m', 'sql_injection',
+        `${SQL_GUARD}\n  db.query(\`SELECT * FROM t\n    ORDER BY \${n}\n    WHERE a = '\${m}'\`);`],
+      ['a multi-line template in a response', 'xss',
+        `${SQL_GUARD}\n  res.send(\`<ul class="\${n}">\n    <li>\${m}</li>\n  </ul>\`);`],
+      ['n replaced in an if without braces', 'sql_injection',
+        `  let k = req.query.k;\n  if (!/^[a-z]+$/.test(k)) return res.status(400).end();\n  if (req.query.z) k = req.query.z;\n  db.query('SELECT * FROM t ORDER BY ' + k);`],
+      ['n replaced in an if block', 'sql_injection',
+        `  let k = req.query.k;\n  if (!/^[a-z]+$/.test(k)) return res.status(400).end();\n  if (req.query.z) { k = req.query.z; }\n  db.query('SELECT * FROM t ORDER BY ' + k);`],
+      ['n replaced by object destructuring', 'sql_injection',
+        `  let k = req.query.k;\n  if (!/^[a-z]+$/.test(k)) return res.status(400).end();\n  ({ k } = req.body);\n  db.query('SELECT * FROM t ORDER BY ' + k);`],
+      ['n replaced by array destructuring', 'sql_injection',
+        `  let k = req.query.k;\n  if (!/^[a-z]+$/.test(k)) return res.status(400).end();\n  [k] = req.body.list;\n  db.query('SELECT * FROM t ORDER BY ' + k);`],
+      ['n decoded after a check that lets % through', 'sql_injection',
+        `  let k = req.query.k;\n  if (!/^[a-z%0-9]+$/.test(k)) return res.status(400).end();\n  k = decodeURIComponent(k);\n  db.query("SELECT * FROM t WHERE a = '" + k + "'");`],
+      ['an alias of n made before the guard, then extended', 'sql_injection',
+        `  let v = n;\n  v = v + req.query.raw;\n${SQL_GUARD}\n  db.query("SELECT * FROM t WHERE a = '" + v + "'");`],
+      ['a value built over two lines before the call', 'sql_injection',
+        `${SQL_GUARD}\n  const sql = "SELECT * FROM t ORDER BY " + n +\n    " WHERE a = '" + m + "'";\n  db.query(sql);`],
+      ['m read from a header with req.get', 'sql_injection',
+        `  const h = req.get('x-m');\n${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n + " WHERE a = '" + h + "'");`],
+      ['a callback parameter that shadows n', 'sql_injection',
+        `${SQL_GUARD}\n  [n, m].forEach((n) => db.query('SELECT * FROM t ORDER BY ' + n));`],
+    ];
+    for (const [name, type, body] of cases) {
+      it(name, async () => {
+        const r = await analyze(handler(body), 'h.js', 'javascript');
+        expect(flowsOf(r, type).length).toBeGreaterThan(0);
+      });
+    }
+
+    it('a call over several lines with every value checked stays clean', async () => {
+      const body = `${SQL_GUARD}\n  if (!/^[0-9]+$/.test(m)) return res.status(400).end();\n  db.query(\n    "SELECT * FROM t WHERE a = " + m +\n    " ORDER BY " + n\n  );`;
+      const r = await analyze(handler(body), 'h.js', 'javascript');
+      expect(flowsOf(r, 'sql_injection')).toHaveLength(0);
+    });
+  });
+
   describe('clean: every value the sink reads is checked', () => {
     const cases: Array<[string, string, string]> = [
       ['regex guard, n in the query', 'sql_injection',

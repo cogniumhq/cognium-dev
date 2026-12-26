@@ -4922,8 +4922,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // before cmdi/xpathi/sqli/xss sinks drops the sink when the line references
     // the guarded (or one-hop derived) variable.
     if (['javascript', 'typescript'].includes(language)) {
+      // The tracked names, and every name a source assigns (`const m = req.get('x-m')`).
+      const codeLines = ctx.code.split('\n');
+      const sourceNames = sources.flatMap(s => {
+        if (s.variable) return [s.variable];
+        const assigned = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=(?![=>])/.exec(codeLines[s.line - 1] ?? '');
+        return assigned ? [assigned[1]!] : [];
+      });
       const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code, {
-        tainted: new Set(langSources.jsTaintedVars.keys()),
+        tainted: new Set([...langSources.jsTaintedVars.keys(), ...sourceNames]),
         readsSource: text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
       });
       const CREDITED: SinkType[] = [
@@ -4939,7 +4946,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           sink => !(CREDITED.includes(sink.type) && allowlistGuarded.covered.has(sink.line)),
         );
       }
-      for (const [line, names] of allowlistGuarded.guarded) jsGuardedNames.push({ line, names, sinkTypes: CREDITED });
+      for (const [line, names] of allowlistGuarded.guarded) {
+        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.has(line) });
+      }
     }
 
     // Stage 15f2 — JS/TS ssrf: supertest drives an in-process Express app, not a

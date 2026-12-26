@@ -26,7 +26,7 @@ import { canSourceReachSink, sourceSemanticsAllowed } from '../findings.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, walkBackwardDefs } from '../dfg-walk.js';
 import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMethodSuffix } from '../js-spawn-argv.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
-import { jsGuardedFlow } from '../js-guard-lines.js';
+import { jsDropGuardedFlows } from '../js-guard-lines.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
 import { javaCanonicalStartsWithAllBare } from '../java-canonical-prefix.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
@@ -1869,7 +1869,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     const guardedNames = sinkFilter.jsGuardedNames;
     if (guardedNames && guardedNames.length > 0) {
       const defsAt = (line: number): string[] => (graph.defsByLine.get(line) ?? []).map(d => d.variable);
-      finalFlows = finalFlows.filter(f => !jsGuardedFlow(f, guardedNames, defsAt));
+      finalFlows = jsDropGuardedFlows(finalFlows, guardedNames, defsAt);
     }
 
     return { flows: finalFlows };
