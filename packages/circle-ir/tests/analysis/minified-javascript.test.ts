@@ -15,6 +15,9 @@ const LONG = `${FLOW}var t=[${'1,'.repeat(2600)}1];\n`;
 // The same as a build tool writes it: one row.
 const BUILT = `${FLOW.replace(/\n\s*/g, '')}${'function a(b,c){return b+c}'.repeat(20)}`;
 
+// Some minifiers break a row at every statement.
+const SPLIT = `/**\n * lib 1.0\n */\n${FLOW.replace(/\n\s*/g, '')}\n${'function a(b,c){return b+c}function d(e){return a(e,1)}var f=d(2)\n'.repeat(30)}`;
+
 describe('minified JavaScript', () => {
   it('reports the flows of ordinary code', async () => {
     const r = await analyze(FLOW, 'server.js', 'javascript');
@@ -29,6 +32,7 @@ describe('minified JavaScript', () => {
   it.each([
     ['a .min.js name', BUILT, 'static/lib.min.js'],
     ['a banner above it', `/*!\n * lib 1.0\n */\n${BUILT}\n`, 'static/lib.min.js'],
+    ['a row for every statement', SPLIT, 'static/lib.min.js'],
     ['a -min.js name', BUILT, 'static/lib-min.js'],
   ])('has none for %s', async (_name, code, file) => {
     const r = await analyze(code, file, 'javascript');
@@ -42,6 +46,20 @@ describe('minified JavaScript', () => {
     const r = await analyze(FLOW, file, 'javascript');
     expect(r.meta.minified).toBeUndefined();
     expect(r.taint.flows?.length).toBeGreaterThan(0);
+  });
+
+  it('reports a longer hand-written file of such a name', async () => {
+    const r = await analyze(`${FLOW}${'function a(b, c) {\n  return b + c + 1000000000000000000 + 2000000000000000000 + 3000000000000000000 + b + c;\n}\n'.repeat(30)}`, 'routes/rate-min.js', 'javascript');
+    expect(r.taint.flows?.length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['one route a row', `const cp = require('child_process'), app = require('express')();\n${Array.from({ length: 22 }, (_, i) => `app.get('/limit/${i}', (req, res) => cp.exec('limit --min ' + req.query.v, (err, out) => res.end(out)));\n`).join('')}`],
+    ['a table below a handler', `const cp = require('child_process'), app = require('express')();\napp.get('/limit', (req, res) => {\n  cp.exec('limit --min ' + req.query.v, (err, out) => res.end(out));\n});\n${Array.from({ length: 60 }, (_, i) => `exports.limit${i} = { name: 'limit number ${i}', lowest: 1, highest: 10, unit: 'seconds' };\n`).join('')}`],
+  ])('reports a hand-written file of such a name with %s', async (_what, code) => {
+    for (const file of ['routes/rate-min.js', 'routes/rate.min.js']) {
+      expect((await analyze(code, file, 'javascript')).taint.flows?.length).toBeGreaterThan(0);
+    }
   });
 
   it('holds for analyzeForAPI', async () => {
