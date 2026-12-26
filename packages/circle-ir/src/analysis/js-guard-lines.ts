@@ -25,6 +25,9 @@ export interface JsRejectGuard {
   admitsPercent?: boolean;
 }
 
+/** How a statement reads a value no guard cleans: as it is, or only through an HTML encoder. */
+export type ReadsBelow = 'raw' | 'html-encoded';
+
 /** The names guards clean on a line, for the sink types they clean them for. */
 export interface JsGuardedNames {
   /** 1-based line. */
@@ -32,7 +35,7 @@ export interface JsGuardedNames {
   names: ReadonlySet<string>;
   sinkTypes: readonly SinkType[];
   /** The sink's statement reads, on a line below it, a value no guard cleans (`JsGuardLines.readsBelow`). */
-  readsBelow?: boolean;
+  readsBelow?: ReadsBelow;
 }
 
 /** What a line reads that a guard does not clean. */
@@ -160,6 +163,115 @@ function readsOf(code: string, taint: JsGuardTaint): Reads {
 function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGuardTaint): boolean {
   const r = readsOf(code, taint);
   return r.source || r.names.some(n => !guarded.has(n));
+}
+
+/** A name given to an HTML encoder; group 1 is the name the call goes to. */
+const HTML_ENCODED =
+  /(?<![\w$.])(?:(escapeHtml|escapeHTML|sanitizeHtml)|(validator)\s*\.\s*escape|(he)\s*\.\s*encode)\s*\(\s*[A-Za-z_$][\w$]*\s*\)/g;
+/** What can turn encoded text back or build text that is not read here: a decoder, a replacement, `.concat(…)`. */
+const UNDOES_ENCODING = /(?:decode\w*|unescape\w*|parse\w*|replace(?:All)?|split|concat|join)\s*\(/i;
+/**
+ * HTML where encoding a value does not make it safe: a script, a style, an
+ * event handler, an attribute without quotes, and one that holds a URL when
+ * the value is the start of it (`javascript:…`).
+ */
+const ENCODING_IS_NOT_ENOUGH = /<\s*(?:script|style)\b|\bstyle\s*=|\bon[a-z]+\s*=|\bsrcdoc\s*=|\burl\s*=|javascript\s*:|[\s"'`][\w:-]+\s*=\s*(?:\$\{|["'`]\s*\+)|\b(?:href|src|action|formaction|data|content|cite|poster|background|to|from|values)\s*=\s*\\?["']\s*(?:\$\{|["'`]\s*\+)/i;
+/** A tag or attribute whose name is a value: `<${n}>`, `<a ${n}="…">`, `'<' + n`. */
+const NAMED_BY_A_VALUE = /<\/?\s*(?:\$\{|["'`]\s*\+)|\}\s*=|\+\s*\\?["'`]\s*=/;
+/** Text written in pieces: `'<scr' + 'ipt>'`. */
+const JOINED_TEXT = /(["'`])\s*\+\s*(["'`])/g;
+
+/** Can this source text put a value in a place where encoding it is not enough? */
+function encodingIsNotEnough(raw: string): boolean {
+  if (/\.\s*(?:concat|join)\s*\(/.test(raw)) return true;
+  return [raw, raw.replace(JOINED_TEXT, '')].some((text) => ENCODING_IS_NOT_ENOUGH.test(text) || NAMED_BY_A_VALUE.test(text));
+}
+
+/**
+ * Whether the file makes `name` something else than the encoder of a library:
+ * declared or set other than by `require`, renamed on import, a parameter, or
+ * with a member replaced (`validator.escape = …`).
+ */
+function isOwnName(code: string, name: string): boolean {
+  const loaded = new RegExp(String.raw`\b(?:const|let|var)\s+${name}\s*=\s*(?:await\s+)?(?:require|import)\s*\(`, 'g');
+  return new RegExp(String.raw`\b(?:function\*?|class|const|let|var|as)\s+${name}\b`
+    + String.raw`|(?<![\w$.])${name}\s*(?:\.\s*\w+\s*)?=(?!=)|:\s*${name}\b(?!\s*[(.])`
+    + String.raw`|\([^()]*(?<![\w$.])${name}\b[^()]*\)\s*(?:=>|\{)`).test(code.replace(loaded, '('));
+}
+
+/**
+ * `text` from `below` on, without the values that reach the output only
+ * through an HTML encoder; undefined where that cannot be told. An encoder
+ * counts when it is a library's, stands directly in the argument of the sink
+ * (not in another call, which could undo it) and nothing in the statement
+ * decodes. The rest of the argument has to be known: text, and the names in
+ * `known` where no assignment of them opens a script or the like
+ * (`const open = '<script>'`). This holds for HTML output only: in a query or
+ * a command such a value is still raw.
+ */
+function withoutHtmlEncoded(text: string, below: number, raw: string, known: ReadonlySet<string>, file: JsEncoderFile): string | undefined {
+  if (UNDOES_ENCODING.test(text) || encodingIsNotEnough(raw)) return undefined;
+  const masked = text.replace(HTML_ENCODED, (call: string, a: string | undefined, b: string | undefined, c: string | undefined, at: number) => {
+    if (/^\s*(?:\?\.|\.|\[)/.test(text.slice(at + call.length)) || file.isOwn((a ?? b ?? c)!)) return call;
+    // The calls around it: only the sink's own.
+    let depth = 0;
+    let calls = 0;
+    for (let k = at - 1; k >= 0; k--) {
+      if (text[k] === ')') depth++;
+      else if (text[k] === '(' && depth > 0) depth--;
+      else if (text[k] === '(' && /[\w$)\].]\s*$/.test(text.slice(0, k))) calls++;
+    }
+    return calls > 1 ? call : ' '.repeat(call.length);
+  });
+  // The argument starts at the last `(` still open where the lines below start.
+  let from = 0;
+  for (let k = below - 1, depth = 0; k >= 0; k--) {
+    if (masked[k] === ')') depth++;
+    else if (masked[k] === '(' && depth-- === 0) { from = k + 1; break; }
+  }
+  for (const [name] of masked.slice(from).matchAll(/(?<![\w$.])(?!\$\{)[A-Za-z_$][\w$]*/g)) {
+    if (!LITERAL_WORDS.has(name) && (!known.has(name) || file.opensContext(name))) return undefined;
+  }
+  return masked.slice(below);
+}
+
+/** What the rest of the file says about the names around an encoder call. */
+interface JsEncoderFile {
+  /** `isOwnName` for an encoder. */
+  isOwn: (name: string) => boolean;
+  /** Is the name assigned text in which encoding a value is not enough? */
+  opensContext: (name: string) => boolean;
+  /**
+   * May a part of the page be written before line `l` (0-based)? A `write(…)`
+   * above can have opened a script or a tag that this line goes on in.
+   */
+  writtenBefore: (l: number) => boolean;
+}
+
+function jsEncoderFile(lines: readonly string[], code: readonly string[]): JsEncoderFile {
+  const own = new Map<string, boolean>();
+  const opens = new Map<string, boolean>();
+  let firstWrite: number | undefined;
+  const once = (cache: Map<string, boolean>, name: string, find: () => boolean): boolean => {
+    let answer = cache.get(name);
+    if (answer === undefined) cache.set(name, (answer = find()));
+    return answer;
+  };
+  return {
+    writtenBefore: (l) => {
+      if (firstWrite === undefined) {
+        const at = code.findIndex((line) => /\.\s*write\s*\(/.test(line));
+        firstWrite = at < 0 ? Infinity : at;
+      }
+      return firstWrite < l;
+    },
+    isOwn: (name) => once(own, name, () => isOwnName(code.join('\n'), name)),
+    opensContext: (name) => once(opens, name, () => {
+      const assigned = new RegExp(String.raw`(?<![\w$.])${name.replace(/\$/g, '\\$')}\s*(?::[^=]*)?[-+*/%&|^?]*=(?![=>])`);
+      return code.some((line, l) => assigned.test(line)
+        && encodingIsNotEnough(lines.slice(l, l + continuedFrom(code, l, '\n').split('\n').length).join('\n')));
+    }),
+  };
 }
 
 /** Words before `(` that open a condition or a group, not a call. */
@@ -536,11 +648,11 @@ function statementFrom(code: readonly string[], l: number): string {
  * The masked text from line `l` on, over the lines an unfinished value runs
  * on to (`const sql = "…" + n +` then `"… " + m;`).
  */
-function continuedFrom(code: readonly string[], l: number): string {
+function continuedFrom(code: readonly string[], l: number, join = ' '): string {
   let text = code[l]!;
   let open = 0;
   for (let k = l; k < Math.min(code.length, l + 20); k++) {
-    if (k > l) text += ' ' + code[k]!;
+    if (k > l) text += join + code[k]!;
     for (const c of code[k]!) {
       if (c === '(' || c === '[') open++;
       else if (c === ')' || c === ']') open--;
@@ -561,7 +673,7 @@ export interface JsGuardLines {
    * no guard cleans: the flows found for such a sink may name only the
    * checked value (`db.query(\n "… " + m +\n n)`).
    */
-  readsBelow: Set<number>;
+  readsBelow: Map<number, ReadsBelow>;
 }
 
 /**
@@ -579,7 +691,7 @@ export function jsGuardCoveredLines(
 ): JsGuardLines {
   const covered = new Set<number>();
   const guardedOut = new Map<number, Set<string>>();
-  const readsBelow = new Set<number>();
+  const readsBelow = new Map<number, ReadsBelow>();
   if (guards.length === 0) return { covered, guarded: guardedOut, readsBelow };
   const code = jsCodeLines(lines);
   // The statements of each line, read once for all guards.
@@ -665,6 +777,7 @@ export function jsGuardCoveredLines(
       if (depth < 0) break;
     }
   }
+  const encoders = jsEncoderFile(lines, code);
   for (const [l, names] of guardedAt) {
     // A callback's body below the line is not part of the call; what the line
     // itself holds stays, as a sink of its own may sit there (`() => res.send(m)`).
@@ -675,7 +788,12 @@ export function jsGuardCoveredLines(
     if (clean.size > 0) guardedOut.set(l + 1, clean);
     if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, clean, taint)) covered.add(l + 1);
     const below = text.indexOf('\n');
-    if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) readsBelow.add(l + 1);
+    if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) {
+      const raw = lines.slice(l, l + whole.split('\n').length).join('\n');
+      const html = encoders.writtenBefore(l) || /\.\s*write\s*\(.*\.\s*(?:write|send|end)\s*\(/.test(text.slice(0, below))
+        ? undefined : withoutHtmlEncoded(text, below, raw, clean, encoders);
+      readsBelow.set(l + 1, html === undefined || readsUnguarded(html, clean, taint) ? 'raw' : 'html-encoded');
+    }
   }
   return { covered, guarded: guardedOut, readsBelow };
 }
@@ -719,7 +837,8 @@ export function jsDropGuardedFlows(
   return flows.filter((f, i) => {
     const g = match[i];
     if (!g) return true;
-    if (!g.readsBelow) return false;
+    // `${escapeHtml(m)}` below is no raw value in HTML; in a query or a command it is.
+    if (!g.readsBelow || (g.readsBelow === 'html-encoded' && f.sink_type === 'xss')) return false;
     return !flows.some((o, j) => j !== i && !match[j] && o.sink_line === f.sink_line && o.sink_type === f.sink_type
       && !(o.source_line === o.sink_line && o.source_type === 'db_input'));
   });

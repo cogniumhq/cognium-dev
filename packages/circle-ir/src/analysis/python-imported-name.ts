@@ -32,7 +32,8 @@ export function pythonCodeOnly(source: string, strings: 'blank' | 'keep' = 'blan
 export const FROM_IMPORT_RE = /^[ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+(\([^)]*\)|(?:[^\n\\]|\\\n)*)/gm;
 const IMPORT_RE = /^[ \t]*import[ \t]+([^\n]*)/gm;
 
-const codeOf = new WeakMap<readonly string[], string>();
+/** The code of a file, and what was asked about its names already. */
+const filesRead = new WeakMap<readonly string[], { code: string; answers: Map<string, boolean> }>();
 
 /**
  * Does `name` mean `target` (`django.shortcuts.render`) wherever the file uses
@@ -40,8 +41,15 @@ const codeOf = new WeakMap<readonly string[], string>();
  * the same name: no other import, function, class, parameter or assignment.
  */
 export function pythonNameIsOnly(lines: readonly string[], name: string, target: string): boolean {
-  let code = codeOf.get(lines);
-  if (code === undefined) codeOf.set(lines, (code = pythonCodeOnly(lines.join('\n'))));
+  let file = filesRead.get(lines);
+  if (!file) filesRead.set(lines, (file = { code: pythonCodeOnly(lines.join('\n')), answers: new Map() }));
+  const question = `${name} ${target}`;
+  let answer = file.answers.get(question);
+  if (answer === undefined) file.answers.set(question, (answer = nameIsOnly(file.code, name, target)));
+  return answer;
+}
+
+function nameIsOnly(code: string, name: string, target: string): boolean {
   let bound = false;
   const binds = (what: string): boolean => {
     if (what === target) bound = true;

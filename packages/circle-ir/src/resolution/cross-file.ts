@@ -11,6 +11,7 @@ import type {
   CircleIR,
   TaintSource,
   TaintSink,
+  DFGChain,
   DFGDef,
   DFGUse,
   TypeInfo,
@@ -26,6 +27,7 @@ import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
 import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
 import { boundQueryCalls } from '../analysis/bound-query.js';
+import { jsCodeLines } from '../analysis/js-guard-lines.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
@@ -4454,14 +4456,21 @@ export class CrossFileResolver {
     sourceVar: string,
     filePath: string,
   ): { names: Set<string>; defIds: Set<number> } {
-    const reachable = this.collectTaintReachable(ir, sourceVar, source.line, filePath);
-    if (source.variable || (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript')) return reachable;
+    if (source.variable || (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript')) {
+      return this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+    }
     const text = this.sourceLines?.get(filePath)?.[source.line - 1] ?? '';
-    if (!/^\s*for\s*(?:await\s*)?\(/.test(text)) return reachable;
+    if (!/^\s*for\s*(?:await\s*)?\(/.test(text)) return this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+    // The chains of one line link every use on it to every def on it, so in a
+    // one-line body `const a = v.length; const n = ledger.next()` ties `n` to
+    // `v`. A local the body defines is reached only through a use inside its
+    // own statement (#1846).
+    const admit = jsOneLineChainFilter(ir, source.line, text);
+    const reachable = this.computeTaintReachable(ir, sourceVar, source.line, filePath, admit);
     for (const d of ir.dfg.defs) {
       if (d.line !== source.line || d.kind !== 'local' || !d.variable || d.variable === sourceVar) continue;
       if (!jsLoopBindingAt(text, d.column)) continue;
-      const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
+      const more = this.computeTaintReachable(ir, d.variable, source.line, filePath, admit);
       for (const n of more.names) reachable.names.add(n);
       for (const id of more.defIds) reachable.defIds.add(id);
     }
@@ -4476,10 +4485,10 @@ export class CrossFileResolver {
       grew = false;
       for (const d of bodyDefs) {
         if (reachable.defIds.has(d.id)) continue;
-        if (!chains.some(ch => ch.to_def === d.id && reachable.defIds.has(ch.from_def))) continue;
+        if (!chains.some(ch => ch.to_def === d.id && reachable.defIds.has(ch.from_def) && admit(ch))) continue;
         reachable.defIds.add(d.id);
         reachable.names.add(d.variable);
-        const more = this.collectTaintReachable(ir, d.variable, source.line, filePath);
+        const more = this.computeTaintReachable(ir, d.variable, source.line, filePath, admit);
         for (const n of more.names) reachable.names.add(n);
         for (const id of more.defIds) reachable.defIds.add(id);
         grew = true;
@@ -4581,6 +4590,7 @@ export class CrossFileResolver {
     sourceVar: string,
     sourceLine: number,
     filePath: string,
+    admit?: (chain: DFGChain) => boolean,
   ): { names: Set<string>; defIds: Set<number> } {
     // Seed with the source's OWN def — line-anchored so a later same-named
     // redefinition is not treated as the source (cognium-dev #266). Prefer
@@ -4596,7 +4606,7 @@ export class CrossFileResolver {
       if (named.length > 0) seedDefs = [named[0]];
     }
 
-    const defIds = this.forwardReachableDefs(ir, seedDefs.map(d => d.id), filePath);
+    const defIds = this.forwardReachableDefs(ir, seedDefs.map(d => d.id), filePath, admit);
     const names = new Set<string>([sourceVar]);
     for (const d of defs) {
       if (d.variable && defIds.has(d.id)) names.add(d.variable);
@@ -4615,6 +4625,7 @@ export class CrossFileResolver {
     ir: CircleIR,
     seedDefIds: number[],
     filePath: string,
+    admit?: (chain: DFGChain) => boolean,
   ): Set<number> {
     const defIds = new Set<number>(seedDefIds);
     const chains = ir.dfg.chains;
@@ -4641,6 +4652,7 @@ export class CrossFileResolver {
       const cur = frontier.shift()!;
       for (const ch of chains) {
         if (ch.from_def !== cur || visited.has(ch.to_def)) continue;
+        if (admit && !admit(ch)) continue;
         visited.add(ch.to_def);
         const toLine = lineByDefId.get(ch.to_def);
         if (toLine !== undefined && crossFileCallLines.has(toLine)) continue;
@@ -5366,3 +5378,118 @@ function literalOnlyAssignment(line: string, variable: string): boolean {
   return m !== null && LITERAL_RHS.test(m[1]!.trim());
 }
 
+/**
+ * For a JS/TS loop written on one line: a chain into a local the body defines
+ * on that line holds only when one statement of the body reads both that
+ * local and the chain's value (`const n = 'x' + v`, `o.q = v`,
+ * `Object.assign(o, { q: v })`), not when they only share the line (#1846).
+ * Chains into the header's names and into other lines are kept.
+ */
+function jsOneLineChainFilter(ir: CircleIR, line: number, text: string): (chain: DFGChain) => boolean {
+  const byId = new Map<number, DFGDef>();
+  for (const d of ir.dfg.defs) byId.set(d.id, d);
+  let headerEnd: number | undefined;
+  for (const d of ir.dfg.defs) {
+    if (d.line !== line) continue;
+    const binding = jsLoopBindingAt(text, d.column);
+    if (binding?.headerEnd !== undefined) { headerEnd = binding.headerEnd; break; }
+  }
+  // The names each statement of the body reads, worked out once for the line.
+  const statements = headerEnd === undefined ? undefined
+    : jsBodyStatements(withoutJsComments(jsCodeLines([text.slice(headerEnd + 1)])[0] ?? '')).map(jsNamesIn);
+  return (chain) => {
+    const to = byId.get(chain.to_def);
+    if (!to || to.line !== line || !to.variable || jsLoopBindingAt(text, to.column)) return true;
+    const from = byId.get(chain.from_def)?.variable;
+    if (!statements || !from) return true;
+    return statements.some(names => names.has(to.variable!) && names.has(from));
+  };
+}
+
+/**
+ * The statements of masked code: split at a `;`, at the braces of a block and
+ * between the declarators of `const` / `let` / `var`, not inside brackets, an
+ * object literal or the body of a function written in a statement.
+ */
+function jsBodyStatements(code: string): string[] {
+  const out: string[] = [];
+  const stack: Array<'paren' | 'object' | 'block'> = [];
+  const parenWords: string[] = [];
+  let closedAfter = '';
+  let current = '';
+  let last = '';
+  const flush = (): void => { if (current.trim() !== '') out.push(...jsDeclarators(current)); current = ''; };
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    const top = stack[stack.length - 1];
+    if (c === '(' || c === '[') {
+      stack.push('paren');
+      parenWords.push(lastWordOf(current));
+      current += c;
+    } else if (c === ')' || c === ']') {
+      if (top === 'paren') { stack.pop(); closedAfter = parenWords.pop() ?? ''; }
+      current += c;
+    } else if (c === '{') {
+      // A block: after `;`, `{`, `}`, at the start, after `else` / `do` / `try` /
+      // `finally`, or after the condition of `if`, `for`, `while`, `switch`,
+      // `catch`. Braces after `=>` or a function's parameters are its body.
+      const block = top !== 'paren' && top !== 'object' && (last === '' || /[;{}]/.test(last)
+        || (last === ')' && /^(?:if|for|while|switch|catch|with)$/.test(closedAfter))
+        || /\b(?:else|do|try|finally)\s*$/.test(current));
+      if (block) { stack.push('block'); flush(); } else { stack.push('object'); current += c; }
+    } else if (c === '}') {
+      if (stack.pop() === 'block') flush(); else current += c;
+    } else if (c === ';' && top !== 'paren' && top !== 'object') flush();
+    else current += c;
+    if (!/\s/.test(c)) last = c;
+  }
+  flush();
+  return out;
+}
+
+/** The word that `text` ends with, before any blanks (`if ` → `if`). */
+function lastWordOf(text: string): string {
+  let end = text.length;
+  while (end > 0 && /\s/.test(text[end - 1]!)) end--;
+  let start = end;
+  while (start > 0 && /[\w$]/.test(text[start - 1]!)) start--;
+  return text.slice(start, end);
+}
+
+/** Masked code (strings blanked) without its `/* … *\/` and `//` comments, so a `;` in one ends nothing. */
+function withoutJsComments(code: string): string {
+  let out = '';
+  for (let i = 0; i < code.length;) {
+    if (code.startsWith('/*', i)) {
+      const end = code.indexOf('*/', i + 2);
+      out += ' ';
+      i = end < 0 ? code.length : end + 2;
+    } else if (code.startsWith('//', i)) break;
+    else out += code[i++];
+  }
+  return out;
+}
+
+/** `const a = 1, n = 2` as one piece per declarator; any other statement whole. */
+function jsDeclarators(statement: string): string[] {
+  if (!/^\s*(?:const|let|var)\s/.test(statement)) return [statement];
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < statement.length; i++) {
+    const c = statement[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ',' && depth === 0) { parts.push(statement.slice(start, i)); start = i + 1; }
+  }
+  parts.push(statement.slice(start));
+  return parts;
+}
+
+/** The names a piece of masked code reads, not counting properties after a `.`. */
+function jsNamesIn(code: string): Set<string> {
+  const names = new Set<string>();
+  // `...v` reads `v`; `o.v` does not.
+  for (const m of code.replace(/\.\.\./g, '   ').matchAll(/(?<![\w$.])[A-Za-z_$][\w$]*/g)) names.add(m[0]);
+  return names;
+}

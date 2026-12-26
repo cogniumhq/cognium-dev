@@ -50,6 +50,7 @@ import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
+import { pythonNameIsOnly } from '../python-imported-name.js';
 import { jsNavigationTargets } from '../js-navigation-target.js';
 import { jsGuardCoveredLines, jsGuardTaint, type JsGuardedNames, type JsRejectGuard } from '../js-guard-lines.js';
 
@@ -5043,10 +5044,13 @@ export function javaWikiTagInheritedContextReceiver(
 
 /**
  * The bracketed text that opens at `open`, without comments and up to six
- * lines on. Undefined when it does not close there, or when anything but a
- * comment follows on the line where it closes (`… if raw else HttpResponse(x)`).
+ * lines on. Undefined when it does not close there, or when anything but
+ * `after` (by default a comment) follows on the line where it closes
+ * (`… if raw else HttpResponse(x)`).
  */
-function pythonBracketText(lines: readonly string[], row: number, open: number): string | undefined {
+function pythonBracketText(
+  lines: readonly string[], row: number, open: number, after = /^[ \t]*(?:#|\n|$)/,
+): string | undefined {
   const text = lines.slice(row, row + 6).join('\n');
   let out = '';
   let depth = 0;
@@ -5063,7 +5067,7 @@ function pythonBracketText(lines: readonly string[], row: number, open: number):
     } else if (ch === '"' || ch === "'") quote = ch;
     else if (ch === '(' || ch === '[' || ch === '{') depth++;
     else if ((ch === ')' || ch === ']' || ch === '}') && --depth === 0) {
-      return /^[ \t]*(?:#|\n|$)/.test(text.slice(i + 1)) ? out.slice(1) : undefined;
+      return after.test(text.slice(i + 1)) ? out.slice(1) : undefined;
     }
     out += text[i] ?? '';
   }
@@ -5099,6 +5103,96 @@ function pythonAnswersPlainData(lines: readonly string[], row: number): boolean 
     else computed = true;
   }
   return !computed && types.length === 1 && PY_DATA_TYPE_RE.test(types[0].trim());
+}
+
+const PY_STATUS = '(?:\\d{3}|HTTPStatus\\.\\w+(?:\\.value)?)';
+const PY_STATUS_ONLY_RE = new RegExp(`^${PY_STATUS}$`);
+const PY_THEN_STATUS_RE = new RegExp(`^[ \\t]*(?:,[ \\t]*${PY_STATUS}[ \\t]*)?(?:#|\\n|$)`);
+/** Calls that answer with JSON or with an address to go to, and where they come from. */
+const PY_NO_PAGE_CALLS: Record<string, string[]> = {
+  jsonify: ['flask.jsonify', 'quart.jsonify'],
+  redirect: ['flask.redirect', 'quart.redirect', 'werkzeug.utils.redirect', 'django.shortcuts.redirect'],
+  JsonResponse: ['django.http.JsonResponse'],
+  HttpResponseRedirect: ['django.http.HttpResponseRedirect'],
+  JSONResponse: ['fastapi.responses.JSONResponse', 'starlette.responses.JSONResponse'],
+  RedirectResponse: ['fastapi.responses.RedirectResponse', 'starlette.responses.RedirectResponse'],
+};
+
+/**
+ * Does the `return` on this row answer with JSON or a redirect: a dictionary
+ * from a handler (`return {"error": f"…"}, 400`), `jsonify(…)`, `make_response(jsonify(…), 400)`
+ * or `redirect(…)`? Text returned by a method of a Flask-RESTful `Resource` is
+ * sent as JSON too. Anything that can carry another content type stays reported.
+ */
+function pythonAnswersNoPage(lines: readonly string[], row: number): boolean {
+  const m = /^(\s*return\s+)(?:(\{)|([A-Za-z_]\w*)\s*\(|[rR]?[fF][rR]?["'])/.exec(lines[row] ?? '');
+  if (!m) return false;
+  if (m[2]) return pythonBracketText(lines, row, m[1].length, PY_THEN_STATUS_RE) !== undefined && pythonInHandler(lines, row);
+  if (!m[3]) {
+    // The text has to be the whole answer: `f"…"` or `f"…", 404`.
+    const text = /^[rR]?[fF][rR]?(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/.exec(lines[row].slice(m[1].length));
+    return !!text && PY_THEN_STATUS_RE.test(lines[row].slice(m[1].length + text[0].length)) && pythonInRestResource(lines, row);
+  }
+  const args = pythonBracketText(lines, row, m[0].length - 1, PY_THEN_STATUS_RE);
+  return args !== undefined && pythonCallIsNoPage(lines, m[3], splitTopLevel(args, ','));
+}
+
+/**
+ * Is this row in a function that a framework calls for an answer: one with a
+ * route decorator, or a method `get`, `post`, … of a class with a base? A
+ * dictionary from any other function can be what a template is filled with.
+ */
+function pythonInHandler(lines: readonly string[], row: number): boolean {
+  /** The nearest row above `from` with less indentation, past the end of a bracket (`) -> dict:`). */
+  const outer = (from: number): number => {
+    const indent = /^\s*/.exec(lines[from])![0].length;
+    if (indent === 0) return -1;
+    for (let k = from - 1; k >= 0; k--) {
+      const text = lines[k].trimStart();
+      if (text && !/^[#)\]}]/.test(text) && lines[k].length - text.length < indent) return k;
+    }
+    return -1;
+  };
+  let def = outer(row);
+  while (def >= 0 && !/^\s*(?:async\s+)?def\s/.test(lines[def])) def = outer(def);
+  if (def < 0) return false;
+  if (/^\s*(?:async\s+)?def\s+(?:get|post|put|patch|delete)\b/.test(lines[def]) && /^\s*class\s+\w+\s*\(\s*\w/.test(lines[outer(def)] ?? '')) return true;
+  for (let k = def - 1; k >= 0 && lines[k].trim() && !/^\s*(?:(?:async\s+)?def|class|return)\b/.test(lines[k]); k--) {
+    if (/^\s*@(?:[\w.]+\.)?(?:route|api_route|get|post|put|patch|delete)\s*\(/.test(lines[k])) return true;
+  }
+  return false;
+}
+
+function pythonCallIsNoPage(lines: readonly string[], name: string, args: readonly string[]): boolean {
+  if (name === 'make_response') {
+    const inner = /^\s*([A-Za-z_]\w*)\s*\(([\s\S]*)\)\s*$/.exec(args[0] ?? '');
+    return !!inner && args.length <= 2 && (args.length === 1 || PY_STATUS_ONLY_RE.test(args[1].trim()))
+      && pythonNameIsOnly(lines, name, 'flask.make_response')
+      && inner[1] === 'jsonify' && pythonCallIsNoPage(lines, inner[1], splitTopLevel(inner[2], ','));
+  }
+  // `JSONResponse(data, 200, headers)`
+  if (name === 'JSONResponse' && args.length > 2 && !args.slice(2).every((a) => /^\s*(?:\w+\s*=(?!=)|$)/.test(a))) return false;
+  return Object.hasOwn(PY_NO_PAGE_CALLS, name)
+    && (name === 'jsonify' || !args.some((a) => /^\s*(?:\*\*|(?:headers|content_type|media_type)\s*=)/.test(a)))
+    && PY_NO_PAGE_CALLS[name].some((target) => pythonNameIsOnly(lines, name, target));
+}
+
+/** Is this row in a method of a class made from Flask-RESTful's (or RESTX's) `Resource`? */
+function pythonInRestResource(lines: readonly string[], row: number): boolean {
+  let limit = /^\s*/.exec(lines[row])![0].length;
+  for (let k = row - 1, defs = 0; k >= 0 && limit > 0; k--) {
+    const text = lines[k];
+    if (!text.trim() || text.trimStart().startsWith('#')) continue;
+    const at = /^\s*/.exec(text)![0].length;
+    if (at >= limit) continue;
+    limit = at;
+    if (/^\s*(?:async\s+)?def\s/.test(text) && ++defs > 1) return false;
+    if (/^\s*class\s/.test(text)) {
+      return defs === 1 && !lines.some((l) => /\b(?:representations?|default_mediatype)\b/.test(l)) && /^\s*class\s+\w+\s*\(\s*Resource\s*\)\s*:/.test(text)
+        && ['flask_restful.Resource', 'flask_restx.Resource'].some((t) => pythonNameIsOnly(lines, 'Resource', t));
+    }
+  }
+  return false;
 }
 
 /**
@@ -5161,7 +5255,7 @@ export function findPythonReturnXSSSinks(
     if (!looksLikeHTML) continue;
     // #147 — Jinja2 safe render-context: skip safe literal-template shapes.
     if (isSafeJinjaReturnExpr(expr)) continue;
-    if (/^\s*yield\b/.test(line) ? pythonYieldsPlainData(lines, i) : pythonAnswersPlainData(lines, i)) continue;
+    if (/^\s*yield\b/.test(line) ? pythonYieldsPlainData(lines, i) : pythonAnswersPlainData(lines, i) || pythonAnswersNoPage(lines, i)) continue;
     sinks.push({ sinkLine: i + 1 });
   }
 
@@ -10808,7 +10902,7 @@ function findJsCommandAllowlistGuardSanitizers(
     text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
   ));
   const sinkTypes: SinkType[] = ['command_injection', 'external_taint_escape'];
-  for (const [line, names] of guarded) guardedOut.push({ line, names, sinkTypes, readsBelow: readsBelow.has(line) });
+  for (const [line, names] of guarded) guardedOut.push({ line, names, sinkTypes, readsBelow: readsBelow.get(line) });
   for (const line of [...covered].sort((a, b) => a - b)) {
     sanitizers.push({
       type: 'js_command_allowlist_guard',
@@ -13445,7 +13539,7 @@ export function findPythonFlaskStringConcatXssFindings(
 
       if (!hasTaintedVar && !inlineSource) continue;
       if (escapeWrapRe.test(expr)) continue;
-      if (/^yield\b/.test(trimmed) ? pythonYieldsPlainData(lines, li) : pythonAnswersPlainData(lines, li)) continue;
+      if (/^yield\b/.test(trimmed) ? pythonYieldsPlainData(lines, li) : pythonAnswersPlainData(lines, li) || pythonAnswersNoPage(lines, li)) continue;
 
       const buildsHtml =
         (/['"`]\s*\+/.test(expr) || /\+\s*['"`]/.test(expr)) ||
