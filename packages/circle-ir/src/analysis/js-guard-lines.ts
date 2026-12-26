@@ -169,18 +169,24 @@ function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGua
 const HTML_ENCODED =
   /(?<![\w$.])(?:(escapeHtml|escapeHTML|sanitizeHtml)|(validator)\s*\.\s*escape|(he)\s*\.\s*encode)\s*\(\s*[A-Za-z_$][\w$]*\s*\)/g;
 /** What can turn encoded text back: a decoder, or a replacement in the text. */
-const UNDOES_ENCODING = /(?:decode\w*|unescape\w*|parse\w*|replace(?:All)?)\s*\(/i;
-/** HTML where encoding a value does not make it safe: a script, a style, an event handler, an attribute without quotes. */
-const ENCODING_IS_NOT_ENOUGH = /<\s*(?:script|style)\b|\bon[a-z]+\s*=|=\s*(?:\$\{|["'`]\s*\+)/i;
+const UNDOES_ENCODING = /(?:decode\w*|unescape\w*|parse\w*|replace(?:All)?|split)\s*\(/i;
+/**
+ * HTML where encoding a value does not make it safe: a script, a style, an
+ * event handler, an attribute without quotes, and one that holds a URL when
+ * the value is the start of it (`javascript:…`).
+ */
+const ENCODING_IS_NOT_ENOUGH = /<\s*(?:script|style)\b|\bon[a-z]+\s*=|\bsrcdoc\s*=|\burl\s*=|javascript\s*:|[\s"'`][\w:-]+\s*=\s*(?:\$\{|["'`]\s*\+)|\b(?:href|src|action|formaction|data|content|cite|poster|background|to|from|values)\s*=\s*\\?["']\s*(?:\$\{|["'`]\s*\+)/i;
 
 /**
  * Whether the file makes `name` something else than the encoder of a library:
- * declared other than by `require`, or a parameter.
+ * declared or set other than by `require`, renamed on import, a parameter, or
+ * with a member replaced (`validator.escape = …`).
  */
 function isOwnName(code: string, name: string): boolean {
-  return new RegExp(String.raw`\b(?:function\*?|class)\s+${name}\b`
-    + String.raw`|\b(?:const|let|var)\s+${name}\b(?!\s*=\s*(?:await\s+)?(?:require|import)\s*\()`
-    + String.raw`|(?<![\w$.])${name}\s*=>|\([^()]*(?<![\w$.])${name}\b[^()]*\)\s*(?:=>|\{)`).test(code);
+  const loaded = new RegExp(String.raw`\b(?:const|let|var)\s+${name}\s*=\s*(?:await\s+)?(?:require|import)\s*\(`, 'g');
+  return new RegExp(String.raw`\b(?:function\*?|class|const|let|var|as)\s+${name}\b`
+    + String.raw`|(?<![\w$.])${name}\s*(?:\.\s*\w+\s*)?=(?!=)|:\s*${name}\b(?!\s*[(.])`
+    + String.raw`|\([^()]*(?<![\w$.])${name}\b[^()]*\)\s*(?:=>|\{)`).test(code.replace(loaded, '('));
 }
 
 /**

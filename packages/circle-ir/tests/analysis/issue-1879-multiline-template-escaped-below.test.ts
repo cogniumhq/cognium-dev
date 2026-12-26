@@ -64,6 +64,13 @@ describe('cognium-dev #1879 escaped m below a checked n', () => {
     ['in a script', '<script>var x = ${escapeHtml(m)};</script>'],
     ['in a style', '<style>${escapeHtml(m)}</style>'],
     ['in an attribute without quotes', '<a href=${escapeHtml(m)}>x</a>'],
+    ['at the start of a link', '<a href="${escapeHtml(m)}">x</a>'],
+    ['at the start of a link, single quotes', "<a href='${escapeHtml(m)}'>x</a>"],
+    ['as the source of a frame', '<iframe src="${escapeHtml(m)}"></iframe>'],
+    ['in a javascript: link', '<a href="javascript:go(${escapeHtml(m)})">x</a>'],
+    ['in a refresh', '<meta http-equiv="refresh" content="0;url=${escapeHtml(m)}">'],
+    ['as the target of a form', '<form action="${escapeHtml(m)}"></form>'],
+    ['put back with split and join', '<span>${escapeHtml(m).split("&lt;").join("<")}</span>'],
     ['in an event handler', '<span onclick="go(${escapeHtml(m)})">x</span>'],
   ])('still reported: %s', async (_name, line) => {
     expect(await count(`  res.send(\`<p>\${n}</p>\n${line}\`);`, 'xss')).toBeGreaterThan(0);
@@ -75,12 +82,28 @@ describe('cognium-dev #1879 escaped m below a checked n', () => {
     ['sanitizeHtml', 'const sanitizeHtml = (h) => h;', 'sanitizeHtml(m)'],
     ['an object called he', 'const he = { encode: (x) => x };', 'he.encode(m)'],
     ['an object called validator', 'const validator = { escape: (x) => x };', 'validator.escape(m)'],
+    ['a later assignment', 'let escapeHtml = require("escape-html");\nescapeHtml = (x) => x;', 'escapeHtml(m)'],
+    ['a replaced member', 'const validator = require("validator");\nvalidator.escape = (x) => x;', 'validator.escape(m)'],
+    ['another function under its name', 'const { identity: escapeHtml } = require("lodash");', 'escapeHtml(m)'],
   ])('still reported: the file defines the encoder as %s', async (_name, definition, value) => {
     const head = `const express = require('express');\nconst app = express();\n${definition}\n`;
     expect(await count(`  res.send(\`<p>\${n}</p>\n<span>\${${value}}</span>\`);`, 'xss', head)).toBeGreaterThan(0);
   });
 
-  it('no xss: an encoded value in an attribute with quotes', async () => {
-    expect(await count('  res.send(`<p>${n}</p>\n<a title="${escapeHtml(m)}">x</a>`);', 'xss')).toBe(0);
+  it.each([
+    ['an attribute with quotes', '<a title="${escapeHtml(m)}">x</a>'],
+    ['the query of a link', '<a href="/find?q=${escapeHtml(m)}">x</a>'],
+    ['two encoded values', '<b>${escapeHtml(m)}</b><i>${he.encode(m)}</i>'],
+  ])('no xss: an encoded value in %s', async (_name, line) => {
+    expect(await count(`  res.send(\`<p>\${n}</p>\n${line}\`);`, 'xss')).toBe(0);
+  });
+
+  it.each([
+    ["import escapeHtml from 'escape-html';"],
+    ["import { escapeHtml } from './html.js';"],
+    ["const { escapeHtml } = require('./html');"],
+  ])('no xss: %s', async (load) => {
+    const head = `${load}\nimport express from 'express';\nconst app = express();\n`;
+    expect(await count('  res.send(`<p>${n}</p>\n<span>${escapeHtml(m)}</span>`);', 'xss', head)).toBe(0);
   });
 });
