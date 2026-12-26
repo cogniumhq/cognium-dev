@@ -38,6 +38,7 @@ import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
 import { jsCallbackMayStore, maskJsLiterals } from '../js-operand-text.js';
+import { jsDomHrefFlows } from '../js-dom-href-writes.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
@@ -1245,6 +1246,13 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       if (isFP) continue;
 
       pushIfNew(f);
+    }
+
+    // Supplement: `el.href = x` where `x` starts with input of the page (#1915).
+    if ((ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string') {
+      for (const f of jsDomHrefFlows(ctx.code, sinks)) {
+        if (!constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
+      }
     }
 
     // Supplement: Go package-scope var flows (cognium-dev #243).

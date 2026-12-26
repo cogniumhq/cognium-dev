@@ -1,0 +1,422 @@
+/**
+ * `el.href = x` in a page script, where `x` starts with something another
+ * party writes (#1915).
+ *
+ * A link runs a `javascript:` address when it is clicked, so what matters is
+ * the start of the value: `next` and `next + '?a=1'` are the attacker's,
+ * `'/items/' + id`, `` `${API}/items/${id}` `` and the page's own address
+ * (`location.pathname + location.search`, `location.href.split('?')[0]`) are
+ * not. The start of the assigned expression is followed through locals, the
+ * arms of `?:`, `||` and `??`, and functions of the file, back to one of:
+ *
+ *   - a parameter of the page's address (`new URLSearchParams(location.search).get('u')`),
+ *   - a part cut out of it (`location.hash.slice(1)`, `location.href.split('u=')[1]`),
+ *   - a query or path parameter of the router (`route.query.u`),
+ *   - the payload of a window `message` event whose sender is not checked.
+ *
+ * A value the function checks is left alone, as is a write to something that
+ * is no link: an object, a `URL`, a `<link>`, or an `<a>` made only to read
+ * the parts of an address (`a.href = u; return a.hostname`).
+ */
+
+import type { SourceType, TaintFlowInfo, TaintSink } from '../types/index.js';
+import { windowMessageHandlers, readsMessageData, type WindowMessageHandler } from './js-message-events.js';
+import { isJavascriptSchemeBlocklist } from './jsx-url-attribute-gate.js';
+import { balancedEnd, expressionAt, maskComments, skipLiteral } from './passes/_source-text.js';
+import { findFunctions, maskLiterals, tokenize } from './passes/prototype-pollution-pass.js';
+import { jsAssignmentMayBeSkipped } from './passes/unused-variable-pass.js';
+
+const READS_PAGE_INPUT = /\blocation\b|\$route\b|\buse(?:Route|Router|SearchParams)\b|\bmessage\b/;
+const MAX_DEPTH = 14;
+const MAX_CODE_LENGTH = 1_000_000;
+
+/** Calls that give back the text they are given, for its start. */
+const SAME_TEXT_CALL = /^(?:(?:window|self|globalThis)\.)?(?:String|decodeURIComponent|decodeURI|unescape|atob|new\s+URL)\s*\(/;
+/** Members at the end of a value that leave its start as it is. */
+const SAME_START = /(?:\s*\??\.\s*(?:(?:trim|trimStart|trimEnd|toString|toLowerCase|normalize|valueOf)\s*\(\s*\)|href(?![\w$])))+$/;
+
+const LOCATION_PART = /^(?:(?:window|self|globalThis|document|top|parent)\s*\.\s*)*location\s*\.\s*(hash|search|href)(?![\w$])\s*/;
+const PAGE_ADDRESS = /(?<![\w$])location\s*(?:\.\s*(?:hash|search|href)(?![\w$])|$|\))/;
+/** A piece from further on: `[1]`, `.pop()`. */
+const LATER_PIECE = /^\s*(?:\?\.)?\s*(?:\[\s*[1-9]\d*\s*\]|\.\s*pop\s*\()/;
+
+const NO_LINK = /^(?:\{|\[|new\s|Object\s*\.|(?:window\.)?document\s*\.\s*createElement\(\s*(['"`])(?!a\1|area\1)|[^;\n]*\bquerySelector\(\s*['"`]\s*(?:link|base)(?![\w-]))/i;
+const MADE_LINK = /^(?:window\.)?document\s*\.\s*createElement\(\s*(['"`])a(?:rea)?\1/i;
+const FINDS_ELEMENT = /\b(?:getElement(?:s?By\w+)|querySelector(?:All)?|closest|createElement)\s*\(|^(?:\$|jQuery)\s*\(/;
+const ELEMENT_NAME = /^(?:a|el|elem|element|link|anchor|btn|button)\d*$|(?:El|Elem|Element|Link|Anchor|Button|Btn)$/;
+/** After the name of an `<a>`: a part of its address is read, or the address is written. */
+const READS_ADDRESS = /^\s*\??\.\s*(?:href|protocol|host|hostname|port|pathname|search|hash|origin|username|password|toString)(?![\w$])/;
+
+const escaped = (name: string): string => name.replace(/\$/g, '\\$');
+const IDENT = /^[A-Za-z_$][\w$]*/;
+
+interface Found { line: number; type: SourceType; steps: Array<{ variable: string; line: number }> }
+interface Binding { at: number; text: string }
+
+/** Where the operators of `text` outside brackets and literals start. */
+function operators(text: string): Array<{ at: number; op: string }> {
+  const out: Array<{ at: number; op: string }> = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') { i = skipLiteral(text, i) - 1; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') { i = balancedEnd(text, i) - 1; continue; }
+    if (ch === '/') {
+      // A regex literal, where an operand can start.
+      if (/(?:^|[(,=:[!&|?{;+])\s*$/.test(text.slice(0, i))) {
+        const end = /^\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*/.exec(text.slice(i));
+        if (end) i += end[0].length - 1;
+      }
+      continue;
+    }
+    const op = /^(?:\?\?|\?(?!\.\D)|:|\|\||&&|===?|!==?|=>|<=?|>=?|\+\+|\+)/.exec(text.slice(i, i + 3))?.[0];
+    if (!op) continue;
+    out.push({ at: i, op });
+    i += op.length - 1;
+  }
+  return out;
+}
+
+/** The operands `text` can start with, `&&` and conditions left out: `a ? b + 'x' : c || d` gives `b`, `c` and `d`. */
+function starts(expr: string, depth = 0): string[] {
+  let text = expr.trim().replace(/^(?:await|return)\s+/, '').replace(/\s+as\s+[\w$.<>[\]| ]+$/, '').replace(/!$/, '').trim();
+  if (text === '' || depth > MAX_DEPTH) return [];
+  const ops = operators(text);
+  const question = ops.findIndex((o) => o.op === '?');
+  if (question >= 0) {
+    let open = 0;
+    for (const o of ops.slice(question)) {
+      if (o.op === '?') open++;
+      else if (o.op === ':' && --open === 0) {
+        return [...starts(text.slice(ops[question]!.at + 1, o.at), depth + 1), ...starts(text.slice(o.at + 1), depth + 1)];
+      }
+    }
+    return [];
+  }
+  const either = ops.filter((o) => o.op === '||' || o.op === '??');
+  if (either.length > 0) {
+    const cuts = [0, ...either.map((o) => o.at + 2)];
+    return cuts.flatMap((from, i) => starts(text.slice(from, either[i]?.at ?? text.length), depth + 1));
+  }
+  const and = ops.filter((o) => o.op === '&&').pop();
+  if (and) return starts(text.slice(and.at + 2), depth + 1);
+  if (ops.some((o) => /^(?:[=!]==?|<=?|>=?|=>|\+\+)$/.test(o.op))) return [];
+  const plus = ops.find((o) => o.op === '+' && o.at > 0);
+  if (plus) {
+    const first = text.slice(0, plus.at).trim();
+    return starts(/^(?:''|""|``)$/.test(first) ? text.slice(plus.at + 1) : first, depth + 1);
+  }
+  if (text[0] === '`') {
+    return text.startsWith('`${') ? starts(text.slice(3, balancedEnd(text, 2) - 1), depth + 1) : [];
+  }
+  if (text[0] === '(') {
+    const end = balancedEnd(text, 0);
+    const rest = text.slice(end);
+    return starts(text.slice(1, end - 1), depth + 1).map((s) => s + rest);
+  }
+  text = text.replace(SAME_START, '');
+  const call = SAME_TEXT_CALL.exec(text);
+  if (call && balancedEnd(text, call[0].length - 1) === text.length) {
+    return starts(expressionAt(text, call[0].length), depth + 1);
+  }
+  return [text];
+}
+
+/** One page script, read once for all its `.href` writes. */
+class PageScript {
+  readonly text: string;
+  private readonly masked: string;
+  private readonly fns: Array<{ name: string | null; from: number; to: number; params: string[] }>;
+  private readonly lineStarts: number[] = [0];
+  private readonly handlers: WindowMessageHandler[];
+  private maySkip?: ReturnType<typeof jsAssignmentMayBeSkipped>;
+  private readonly bindingCache = new Map<string, Array<Binding & { declares: boolean }>>();
+
+  constructor(private readonly code: string) {
+    this.text = maskComments(code);
+    this.masked = maskLiterals(code);
+    const toks = tokenize(this.masked);
+    this.fns = findFunctions(toks).map((f) => ({ name: f.name, from: toks[f.open]!.pos, to: toks[f.close]!.pos, params: f.params }));
+    for (let i = code.indexOf('\n'); i >= 0; i = code.indexOf('\n', i + 1)) this.lineStarts.push(i + 1);
+    this.handlers = windowMessageHandlers(code);
+  }
+
+  lineAt(at: number): number {
+    let low = 0;
+    let high = this.lineStarts.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (this.lineStarts[mid]! <= at) low = mid; else high = mid - 1;
+    }
+    return low + 1;
+  }
+
+  startOf(line: number): number {
+    return this.lineStarts[line - 1] ?? this.text.length;
+  }
+
+  /** The functions around `at`, innermost first. */
+  private around(at: number): Array<{ from: number; to: number; params: string[] }> {
+    return this.fns.filter((f) => f.from < at && at < f.to).sort((a, b) => b.from - a.from);
+  }
+
+  /** The text of the function around `at`, or the whole file. */
+  functionText(at: number): string {
+    const fn = this.around(at)[0];
+    return fn ? this.text.slice(fn.from, fn.to) : this.text;
+  }
+
+  /** Every `name = …` of the file, in order; a name out of a pattern is read as the property (`{ hash: h } = location` → `(location).hash`). */
+  private assignments(name: string): Array<Binding & { declares: boolean }> {
+    let all = this.bindingCache.get(name);
+    if (all) return all;
+    all = [];
+    const n = escaped(name);
+    for (const m of this.masked.matchAll(new RegExp(`(?<![\\w$.])${n}\\s{0,9}(?::\\s{0,9}[\\w$.<>[\\]| ]{1,60})?=(?![=>])`, 'g'))) {
+      const declares = /\b(?:const|let|var)\s+$/.test(this.masked.slice(Math.max(0, m.index - 20), m.index));
+      all.push({ at: m.index, text: expressionAt(this.text, m.index + m[0].length).trim(), declares });
+    }
+    for (const m of this.masked.matchAll(new RegExp(`\\b(?:const|let|var)\\s+([{[])([^{}[\\]=]{0,200}(?<![\\w$])${n}(?![\\w$])[^{}[\\]=]{0,200})[}\\]]\\s*=(?![=>])`, 'g'))) {
+      const value = expressionAt(this.text, m.index + m[0].length).trim();
+      const parts = m[2]!.split(',');
+      const i = parts.findIndex((p) => new RegExp(`(?:^|:)\\s*${n}\\s*$`).test(p));
+      if (i < 0) continue;
+      const key = IDENT.exec(parts[i]!.trim())?.[0];
+      all.push({ at: m.index, text: m[1] === '{' ? `(${value}).${key}` : `(${value})[${i}]`, declares: true });
+    }
+    for (const m of this.masked.matchAll(new RegExp(`\\b(?:let|var)\\s+${n}\\s*(?::[^=;\\n]{1,60})?;`, 'g'))) {
+      all.push({ at: m.index, text: '', declares: true });
+    }
+    all.sort((a, b) => a.at - b.at);
+    this.bindingCache.set(name, all);
+    return all;
+  }
+
+  /** The function (its start) whose `name` is meant at `at`; -1 for the file's. */
+  private scopeOf(name: string, at: number): { from: number; to: number; param: boolean } {
+    const all = this.assignments(name).filter((b) => b.declares);
+    for (const f of this.around(at)) {
+      if (f.params.includes(name)) return { ...f, param: true };
+      if (all.some((b) => this.around(b.at)[0]?.from === f.from)) return { ...f, param: false };
+    }
+    return { from: -1, to: this.text.length, param: false };
+  }
+
+  /** The values `name` can have at `at`: the last one that is sure to be assigned, and those after it that may be. */
+  bindings(name: string, at: number): Binding[] {
+    const scope = this.scopeOf(name, at);
+    const out: Binding[] = [];
+    const place = (p: number): { line: number; column: number } => {
+      const line = this.lineAt(p);
+      return { line, column: p - this.startOf(line) };
+    };
+    const own = this.assignments(name).filter((b) => b.at > scope.from && b.at < at && this.scopeOf(name, b.at).from === scope.from);
+    for (const b of own.reverse()) {
+      if (b.text !== '') out.push(b);
+      const sameFunction = this.around(b.at)[0]?.from === this.around(at)[0]?.from;
+      if (sameFunction && !(this.maySkip ??= jsAssignmentMayBeSkipped(this.code))(place(b.at), place(at))) break;
+    }
+    // Set later in the file, before this function runs.
+    if (out.length === 0 && !scope.param && this.around(at).length > 0 && scope.from < (this.around(at)[0]?.from ?? 0)) {
+      out.push(...this.assignments(name).filter((b) => b.at > at && b.text !== '' && this.scopeOf(name, b.at).from === scope.from));
+    }
+    return out;
+  }
+
+  /** What the function `name` of the file gives back. */
+  private returnsOf(name: string): Binding[] {
+    const out: Binding[] = [];
+    for (const f of this.fns.filter((g) => g.name === name)) {
+      for (const m of this.masked.slice(f.from, f.to).matchAll(/(?<![\w$.])return(?![\w$])/g)) {
+        const at = f.from + m.index;
+        if (this.around(at)[0]?.from === f.from) out.push({ at, text: expressionAt(this.text, at + 6).trim() });
+      }
+    }
+    for (const b of this.assignments(name)) {
+      const arrow = /^(?:async\s+)?(?:\([^()]*\)|[\w$]+)\s*(?::\s*[\w$.<>| ]+)?=>\s*(?!\{)/.exec(b.text);
+      if (arrow) out.push({ at: b.at, text: b.text.slice(arrow[0].length) });
+    }
+    return out;
+  }
+
+  /** Whether `text` holds the parameters of the page's address. */
+  private isPageParams(text: string, at: number, depth = 0): boolean {
+    if (depth > 5) return false;
+    const value = text.trim();
+    if (/^useSearchParams\s*\(/.test(value) || /^\(useSearchParams\s*\(\s*\)\)\[0\]$/.test(value)) return true;
+    const made = /^new\s+(?:window\.)?(?:URLSearchParams|URL)\s*\(/.exec(value);
+    const inside = made ? value.slice(made[0].length, balancedEnd(value, made[0].length - 1) - 1) : value.replace(/\s*\??\.\s*searchParams$/, '');
+    if (made && PAGE_ADDRESS.test(inside)) return true;
+    if (made || inside !== value) {
+      const sub = inside.trim();
+      if (sub !== value && !IDENT.test(sub)) return false;
+      if (/^new\s/.test(sub)) return this.isPageParams(sub, at, depth + 1);
+    }
+    const root = IDENT.exec(inside.trim())?.[0];
+    if (!root) return false;
+    const rest = inside.trim().slice(root.length);
+    if (made && !/^(?:\s*\.\s*(?:slice|substring|substr|replace|toString)\s*\([^()]*\))*$/.test(rest)) return false;
+    if (!made && rest !== '') return false;
+    return this.bindings(root, at).some((b) => (made && PAGE_ADDRESS.test(b.text)) || this.isPageParams(b.text, b.at, depth + 1));
+  }
+
+  /** Whether `operand` is itself something the attacker writes from its first character. */
+  private source(operand: string, at: number): SourceType | undefined {
+    const get = /^([\s\S]*?)\s*\??\.\s*(?:get|getAll)\s*\(\s*(?:['"`][^'"`]*['"`]|[\w$.]+)\s*\)(?:\s*\[\s*\d+\s*\])?$/.exec(operand);
+    if (get && this.isPageParams(get[1]!, at)) return 'http_param';
+    if (/^(?:this\s*\.\s*)?(?:\$route|\$router\s*\.\s*currentRoute|useRoute(?:r)?\s*\(\s*\))\s*\.\s*(?:query|params)\s*(?:\.\s*[A-Za-z_$]|\[)/.test(operand)) return 'http_param';
+    const part = LOCATION_PART.exec(operand);
+    if (part) {
+      const rest = operand.slice(part[0].length);
+      const step = /^\??\.\s*(slice|substring|substr|replace|split|match)\s*\(/.exec(rest);
+      if (!step) return undefined;
+      const end = balancedEnd(rest, step[0].length - 1);
+      const args = rest.slice(step[0].length, end - 1).trim();
+      const after = rest.slice(end);
+      if (step[1] === 'split' || step[1] === 'match') return LATER_PIECE.test(after) ? 'http_param' : undefined;
+      if (part[1] === 'href') return undefined;
+      if (step[1] === 'replace') return /^(?:(['"`])[#?]\1|\/\^?\\?(?:[#?]|\[[^\]]*\])\S*?\/[a-z]*)\s*,\s*(?:''|""|``)$/.test(args) ? 'http_param' : undefined;
+      return /^[1-9]/.test(args) ? 'http_param' : undefined;
+    }
+    const exec = /^\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\/[a-z]*\s*\.\s*exec\s*\(/.exec(operand);
+    if (exec) {
+      const end = balancedEnd(operand, exec[0].length - 1);
+      return PAGE_ADDRESS.test(operand.slice(exec[0].length, end - 1)) && LATER_PIECE.test(operand.slice(end)) ? 'http_param' : undefined;
+    }
+    if (this.handlers.length > 0 && IDENT.test(operand)) {
+      const root = IDENT.exec(operand)![0];
+      const scope = this.scopeOf(root, at);
+      if (readsMessageData(this.handlers.filter((h) => this.startOf(h.line) <= at && at < this.startOf(h.endLine + 1)), operand, this.handlerLine(at, root)) && (scope.param || scope.from < 0)) return 'dom_input';
+    }
+    return undefined;
+  }
+
+  private handlerLine(at: number, root: string): number {
+    const inside = this.handlers.filter((h) => (h.event ?? h.data) === root && this.startOf(h.line) <= at && at < this.startOf(h.endLine + 1));
+    return inside.sort((a, b) => b.line - a.line)[0]?.line ?? -1;
+  }
+
+  /** Follow the start of `expr`, read at `at`, to what the attacker writes. */
+  follow(expr: string, at: number, steps: Found['steps'] = []): Found | undefined {
+    if (steps.length > MAX_DEPTH) return undefined;
+    for (const operand of starts(expr)) {
+      const type = this.source(operand, at);
+      if (type) return { line: this.lineAt(at), type, steps };
+      const name = IDENT.exec(operand)?.[0];
+      if (!name || name === 'new') continue;
+      const rest = operand.slice(name.length);
+      const called = /^\s*\(/.test(rest);
+      const values = called ? this.returnsOf(name) : this.bindings(name, at);
+      const tail = called ? rest.slice(balancedEnd(rest, rest.indexOf('('))) : rest;
+      for (const b of values.slice(0, 8)) {
+        if (steps.some((s) => s.variable === name && s.line === this.lineAt(b.at))) continue;
+        const found = this.follow(tail === '' ? b.text : `(${b.text})${tail}`, b.at, [{ variable: name, line: this.lineAt(b.at) }, ...steps]);
+        if (found) return found;
+      }
+    }
+    return undefined;
+  }
+
+  /** Whether the code around the write checks one of `names`. */
+  checks(names: readonly string[], at: number): boolean {
+    const text = this.functionText(at);
+    return names.some((name) => {
+      const n = `(?<![\\w$.])${escaped(name)}`;
+      const tests = [
+        `${n}\\s*\\??\\.\\s*(?:protocol|origin|host|hostname)(?![\\w$])`,
+        `${n}\\s*\\??\\.\\s*startsWith\\(\\s*['"\`](?:/|https?:)`,
+        `${n}\\s*(?:\\[0\\]|\\.charAt\\(0\\))\\s*[!=]==?\\s*['"\`]/`,
+        `${n}\\s*\\.\\s*(?:match|search)\\(\\s*/\\^`,
+        `${n}\\s*===?\\s*['"\`]`,
+        `(?:includes|has|test|indexOf|hasOwn(?:Property)?|is\\w*|valid\\w*|allow\\w*|safe\\w*|check\\w*|assert\\w*|sanitize\\w*)\\(\\s*${n}\\s*[,)]`,
+      ];
+      const re = new RegExp(tests.join('|'), 'gi');
+      return [...text.matchAll(re)].some((m) => {
+        const from = text.lastIndexOf('\n', m.index) + 1;
+        const end = text.indexOf('\n', m.index);
+        return !isJavascriptSchemeBlocklist(text.slice(from, end < 0 ? undefined : end));
+      });
+    });
+  }
+
+  /** Whether `receiver`, written to at `at`, can be a link the visitor clicks. */
+  isLink(receiver: string, at: number): boolean {
+    const text = receiver.replace(/\s+as\s+[\w$.<>[\]| ]+(?=\)|$)/, '').replace(/^\(([\s\S]*)\)$/, '$1').trim();
+    if (/(?:^|\.)location$/.test(text) || NO_LINK.test(text)) return false;
+    if (text === 'this') {
+      const fn = this.around(at)[0];
+      return !!fn && /\.\s*(?:each|on|click|addEventListener)\s*\([^{}]*$/.test(this.masked.slice(Math.max(0, fn.from - 120), fn.from));
+    }
+    if (FINDS_ELEMENT.test(text)) return true;
+    if (!/^[A-Za-z_$][\w$]*$/.test(text)) {
+      // `this.link`, `ref.current`, `links[0]`: judged by what the root is known to hold.
+      const root = IDENT.exec(text)?.[0];
+      return !root || root === 'this' || !this.bindings(root, at).some((b) => /^[[{]/.test(b.text));
+    }
+    const values = this.bindings(text, at);
+    if (values.length === 0) return ELEMENT_NAME.test(text);
+    if (values.every((b) => NO_LINK.test(b.text))) return false;
+    return !values.every((b) => MADE_LINK.test(b.text)) || !this.onlyReadsAddress(text, at);
+  }
+
+  private onlyReadsAddress(name: string, at: number): boolean {
+    const scope = this.scopeOf(name, at);
+    const re = new RegExp(`(?<![\\w$.])${escaped(name)}(?![\\w$])`, 'g');
+    re.lastIndex = Math.max(0, scope.from);
+    for (let m = re.exec(this.masked); m && m.index < scope.to; m = re.exec(this.masked)) {
+      const after = this.masked.slice(m.index + name.length, m.index + name.length + 40);
+      if (READS_ADDRESS.test(after) || /^\s*(?::[^=;,]+)?(?:=(?!=)|;)/.test(after) && !/[=(,:]\s*$|return\s+$/.test(this.masked.slice(Math.max(0, m.index - 12), m.index))) continue;
+      if (/\{[^{}]*\}\s*=\s*$/.test(this.masked.slice(Math.max(0, m.index - 120), m.index))) continue;
+      if (this.scopeOf(name, m.index).from !== scope.from) continue;
+      return false;
+    }
+    return true;
+  }
+}
+
+/** The chain that ends at `end`: what `.href` is written on. */
+function receiverBefore(text: string, end: number): string {
+  let i = end;
+  let depth = 0;
+  while (i > 0) {
+    const ch = text[i - 1]!;
+    if (ch === ')' || ch === ']') depth++;
+    else if (ch === '(' || ch === '[') { if (depth === 0) break; depth--; }
+    else if (depth === 0 && !/[\w$.?!]/.test(ch) && !(/\s/.test(ch) && /^\s*\??\./.test(text.slice(i, i + 40)))) break;
+    i--;
+  }
+  return text.slice(i, end).trim();
+}
+
+/** The flows into the `.href` writes among `sinks` whose value starts with input of the page. */
+export function jsDomHrefFlows(code: string, sinks: readonly TaintSink[]): TaintFlowInfo[] {
+  const writes = sinks.filter((s) => s.type === 'xss' && s.method === 'href');
+  if (writes.length === 0 || code.length > MAX_CODE_LENGTH || !READS_PAGE_INPUT.test(code)) return [];
+  const page = new PageScript(code);
+  const out: TaintFlowInfo[] = [];
+  for (const line of new Set(writes.map((s) => s.line))) {
+    const from = page.startOf(line);
+    const row = page.text.slice(from, page.startOf(line + 1));
+    for (const m of row.matchAll(/\.\s*href\s*=(?!=)/g)) {
+      const at = from + m.index;
+      const found = page.follow(expressionAt(page.text, at + m[0].length), at);
+      if (!found || !page.isLink(receiverBefore(page.text, at), at)) continue;
+      if (page.checks([...new Set(found.steps.map((s) => s.variable))], at)) continue;
+      const last = found.steps[found.steps.length - 1]?.variable ?? '<inline>';
+      out.push({
+        source_line: found.line,
+        sink_line: line,
+        source_type: found.type,
+        sink_type: 'xss',
+        path: [
+          { variable: found.steps[0]?.variable ?? '<inline>', line: found.line, type: 'source' },
+          ...found.steps.slice(1).map((s) => ({ variable: s.variable, line: s.line, type: 'assignment' as const })),
+          { variable: last, line, type: 'sink' },
+        ],
+        confidence: 0.8,
+        sanitized: false,
+      });
+      break;
+    }
+  }
+  return out;
+}
