@@ -104,6 +104,14 @@ describe('#1768: a callback on the line after a constant-list statement is judge
     ['request list, one-line body', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  req.body.extra.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });\n  res.json(present);"],
     ['request list, multi-line body', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  req.body.extra.forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });\n  res.json(present);"],
     ['a constant and a request list on one line', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  FIELDS.forEach((f) => log(f)); req.body.extra.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });\n  res.json(present);"],
+    ['a list pushed to in a callback', FIELDS + "  ['a'].forEach(() => { FIELDS.push(req.body.col); });\n  const present = FIELDS.filter((x) => x in req.body);\n  present.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });"],
+    ['an entry replaced by index', FIELDS + "  FIELDS[1] = req.body.col;\n  const present = FIELDS.filter((x) => x in req.body);\n  present.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });"],
+    ['a splice', FIELDS + "  FIELDS.splice(0, 1, req.body.col);\n  const present = FIELDS.filter((x) => x in req.body);\n  present.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });"],
+    ['a push through an alias', FIELDS + "  const more = FIELDS; more.push(req.body.col);\n  const present = FIELDS.filter((x) => x in req.body);\n  present.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });"],
+    ['a push through what sort returns', FIELDS + "  const more = FIELDS.sort(); more.push(req.body.col);\n  const present = FIELDS.filter((x) => x in req.body);\n  present.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });"],
+    ['a sort callback that writes to the list', FIELDS + "  FIELDS.sort((a, b) => { FIELDS[0] = req.body.col; return 0; });\n  const present = FIELDS.filter((x) => x in req.body);\n  present.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });"],
+    ['a callback that writes through its list parameter', FIELDS + "  FIELDS.forEach((x, i, all) => { all[i] = req.body.col; });\n  const present = FIELDS.filter((x) => x in req.body);\n  present.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });"],
+    ['a list passed to a function', FIELDS + "  addColumns(FIELDS, req.body.col);\n  const present = FIELDS.filter((x) => x in req.body);\n  present.forEach((f) => { db.query('SELECT ' + f + ' FROM t'); });"],
     ['values mapped from the request', FIELDS + "  const vals = FIELDS.map((f) => req.body[f]);\n  vals.forEach((v) => {\n    db.query('SELECT ' + v + ' FROM t');\n  });"],
   ];
   for (const [label, body] of REPORT) {
@@ -114,6 +122,7 @@ describe('#1768: a callback on the line after a constant-list statement is judge
   const CLEAN: Array<[string, string]> = [
     ['the filtered local', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  present.forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });"],
     ['the constant list again', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  FIELDS.forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });\n  res.json(present);"],
+    ['a list that is only read elsewhere', FIELDS + "  // FIELDS are the columns a client may name.\n  const ok = FIELDS.includes(req.body.sort) && FIELDS.length > 1 && FIELDS[0] === 'name';\n  const all = [...FIELDS, 'id'].join(',');\n  const present = FIELDS.filter((f) => f in req.body);\n  present.forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });\n  res.json({ ok, all });"],
     ['the filtered local, sorted', FIELDS + "  const present = FIELDS.filter((f) => f in req.body);\n  present.sort().forEach((f) => {\n    db.query('SELECT ' + f + ' FROM t');\n  });"],
   ];
   for (const [label, body] of CLEAN) {

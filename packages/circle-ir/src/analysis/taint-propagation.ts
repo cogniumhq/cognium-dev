@@ -665,6 +665,67 @@ function isJsLiteralList(text: string): boolean {
   return true;
 }
 
+/** #1768: array methods that neither change the list they are called on nor return it. */
+const JS_READ_ONLY_LIST_METHODS: ReadonlySet<string> = new Set([
+  'at', 'concat', 'entries', 'every', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap',
+  'forEach', 'includes', 'indexOf', 'join', 'keys', 'lastIndexOf', 'map', 'reduce', 'reduceRight', 'slice', 'some',
+  'toReversed', 'toSorted', 'toSpliced', 'values', 'with',
+]);
+
+/** #1768: answers of `isJsListNeverChanged`, per propagation run. */
+const jsListNeverChangedCache = new WeakMap<object, Map<string, boolean>>();
+
+/**
+ * #1768: whether no use of the list `name` in the file can change its entries.
+ * A `const` keeps the array, not what is in it: `FIELDS.push(x)`,
+ * `FIELDS[1] = x`, `const more = FIELDS; more.push(x)` and a callback that
+ * writes to it all do. Only uses known to leave it alone are accepted: its
+ * declaration, a read-only method, `.length`, an entry read by index, a spread,
+ * `for (… of name)` and `new Set(name)`. The text is read as it is, so a use in
+ * a string counts too; that only keeps a finding.
+ */
+function isJsListNeverChanged(
+  name: string,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): boolean {
+  let byName = jsListNeverChangedCache.get(defsByLine);
+  if (!byName) { byName = new Map(); jsListNeverChangedCache.set(defsByLine, byName); }
+  const known = byName.get(name);
+  if (known !== undefined) return known;
+  const lines: string[] = [];
+  for (let n = 1, line = lineText(n); line !== undefined; line = lineText(++n)) {
+    lines.push(/^\s*(?:\/\/|\/?\*)/.test(line) ? '' : line);
+  }
+  const text = lines.join('\n');
+  let unchanged = true;
+  for (let at = text.indexOf(name); at >= 0 && unchanged; at = text.indexOf(name, at + name.length)) {
+    if (isIdentChar(text[at - 1]) || isIdentChar(text[at + name.length])) continue;
+    unchanged = jsUseLeavesList(text.slice(Math.max(0, at - 40), at).trimEnd(), text.slice(at + name.length, at + name.length + 200).trimStart());
+  }
+  byName.set(name, unchanged);
+  return unchanged;
+}
+
+/** #1768: whether a list name between `before` and `after` is a use that cannot change the list. */
+function jsUseLeavesList(before: string, after: string): boolean {
+  if (before.endsWith('...')) return true;
+  // `other.NAME` is another object's property.
+  if (before.endsWith('.')) return true;
+  if (/(?:^|[^\w$.])const$/.test(before)) return true;
+  if (after.startsWith('[')) return /^\[[^[\]]*\](?!\s*(?:[.[]|[-+*/%&|^?<>]*=(?!=)|\+\+|--))/.test(after);
+  const member = /^\??\.\s*([A-Za-z]+)\s*(\(?)/.exec(after);
+  if (member) {
+    if (member[1] === 'length') return member[2] === '';
+    if (!JS_READ_ONLY_LIST_METHODS.has(member[1]!) || member[2] === '') return false;
+    // A callback's third parameter (`reduce`: fourth) is the list itself.
+    const params = /^\s*(?:async\s*)?(?:function\b[^(]*)?\(([^()]*)\)/.exec(after.slice(member[0].length));
+    return !params || params[1]!.split(',').length < 3;
+  }
+  if (!after.startsWith(')')) return false;
+  return /(?:^|[^\w$])(?:of|new\s+Set\s*\()$/.test(before);
+}
+
 /**
  * #1768: whether every entry of `text` is an entry of a constant list: a
  * literal list, or a `const` initialised with one on its own line, past steps
@@ -687,7 +748,7 @@ function isJsConstantListReceiver(
       found = true;
     }
   }
-  return found;
+  return found && isJsListNeverChanged(receiver, defsByLine, lineText);
 }
 
 /** #1768: those of `params` that the callback text `fn` binds in its parameter list. */
