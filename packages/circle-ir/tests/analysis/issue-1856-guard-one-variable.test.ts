@@ -7,7 +7,7 @@
 
 import { describe, it, beforeAll, expect } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/index.js';
-import { jsCodeLines, jsGuardCoveredLines, jsReadsName } from '../../src/analysis/js-guard-lines.js';
+import { jsCodeLines, jsGuardCoveredLines, jsReadsName, jsWithoutFunctions } from '../../src/analysis/js-guard-lines.js';
 
 const HEAD = `const express = require('express');
 const db = require('./db');
@@ -243,6 +243,56 @@ ${SQL_GUARD}
       const body = `${SQL_GUARD}\n  db.query("SELECT * FROM t ORDER BY " + n, () => res.send('<p>' + m + '</p>'));`;
       const r = await analyze(handler(body), 'h.js', 'javascript');
       expect(flowsOf(r, 'xss').length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('TypeScript: type arguments, return types and optional calls', () => {
+    const TS_HEAD = `${HEAD}app.get('/x', async (req: Request, res: Response): Promise<void> => {
+  const n = req.query.n as string;
+  const m = req.query.m as string;
+  const ids: number[] = [1, 2];
+${SQL_GUARD}
+`;
+    const ts = (body: string): string => `${TS_HEAD}${body}\n});\n`;
+    const quiet: Array<[string, string]> = [
+      ['a call with type arguments', `  conn.query<RowDataPacket[]>("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.json({ rows, m });\n  });`],
+      ['a call with type arguments over two lines', `  conn.query<RowDataPacket[]>("SELECT * FROM t ORDER BY " + n +\n    " LIMIT 5", (err, rows) => {\n    res.json({ rows, page: req.query.page });\n  });`],
+      ['nested type arguments', `  db.query<Map<string, { a: number[] }>>("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.json({ rows, m });\n  });`],
+      ['a tuple type argument', `  db.query<[Row, Field[]]>("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.json({ rows, m });\n  });`],
+      ['a callback with a return type', `  db.query("SELECT * FROM t ORDER BY " + n, (err: Error | null, rows: any[]): void => {\n    res.json({ rows, m });\n  });`],
+      ['an async callback with a return type', `  db.query("SELECT * FROM t ORDER BY " + n, async (err: Error | null, rows: Row[]): Promise<void> => {\n    res.json({ rows, m });\n  });`],
+      ['a generic callback', `  db.query("SELECT * FROM t ORDER BY " + n, <T>(err: Error | null, rows: T[]): void => {\n    res.json({ rows, m });\n  });`],
+      ['a function expression with a return type', `  db.query("SELECT * FROM t ORDER BY " + n, function (err: Error | null, rows: Row[]): void {\n    res.json({ rows, m });\n  });`],
+      ['a method with a return type in an options object', `  db.query({ sql: "SELECT * FROM t ORDER BY " + n, done(): void {\n    res.json({ m });\n  } });`],
+      ['optional chaining', `  db?.query?.("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.json({ rows, m });\n  });`],
+      ['a non-null assertion', `  db!.query("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.json({ rows, m });\n  });`],
+      ['typed callbacks inside a promise', `  await new Promise((resolve: (v: unknown) => void): void => db.query<Map<string, { a: number[] }>>("SELECT * FROM t ORDER BY " + n, (e: Error | null, r: Row[]): void => {\n    resolve(r + m);\n  }));`],
+    ];
+    for (const [name, body] of quiet) {
+      it(`quiet: ${name}`, async () => {
+        const r = await analyze(ts(body), 'h.ts', 'typescript');
+        expect(flowsOf(r, 'sql_injection')).toHaveLength(0);
+      });
+    }
+
+    const reported: Array<[string, string]> = [
+      ['a typed function inside an argument of a call with type arguments', `  db.query<Row[]>("SELECT * FROM t ORDER BY " + n + ids.map((i: number): string => {\n    return i + m;\n  }).join());`],
+      ['m beside a typed callback', `  db.query<Row[]>("SELECT * FROM t ORDER BY " + n +\n    " WHERE a = '" + m + "'", (err: Error | null, rows: Row[]): void => {\n    res.json(rows);\n  });`],
+      ['m after a callback, with optional chaining', `  db?.query?.("SELECT * FROM t ORDER BY " + n, (err, rows) => {\n    res.json(rows);\n  }, "x" + m);`],
+    ];
+    for (const [name, body] of reported) {
+      it(`reported: ${name}`, async () => {
+        const r = await analyze(ts(body), 'h.ts', 'typescript');
+        expect(flowsOf(r, 'sql_injection').length).toBeGreaterThan(0);
+      });
+    }
+
+    it('a comparison before a group is no call with type arguments', () => {
+      const strip = (text: string): string => jsWithoutFunctions(text, text.indexOf('\n'));
+      const typeArgs = strip('x = a<b>(n, () => {\n  m;\n})');
+      const compare = strip('x = a < b > (n, () => {\n  m;\n})');
+      expect(typeArgs).not.toMatch(/\bm\b/);
+      expect(compare).toMatch(/\bm\b/);
     });
   });
 

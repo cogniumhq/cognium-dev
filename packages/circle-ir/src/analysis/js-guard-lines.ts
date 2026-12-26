@@ -182,13 +182,81 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
     const k = backBlank(start - 1);
     return wordBefore(k + 1) === 'async' ? k - 4 : start;
   };
+  /**
+   * TypeScript: the `<` of the type list that ends with the `>` at `p`
+   * (`query<Row[]>`, `<T,>`, `Map<string, { a: X }>`), or -1. With `named`,
+   * the list must follow a name, so `a < b > (c)` is no type list.
+   */
+  const typeListBefore = (p: number, named: boolean): number => {
+    let depth = 0;
+    for (let k = p; k >= 0 && p - k < 200; k--) {
+      const c = text[k]!;
+      if (c === '>') depth++;
+      else if (c === '<') {
+        depth--;
+        if (depth === 0) return !named || (k > 0 && /[\w$]/.test(text[k - 1]!)) ? k : -1;
+      } else if (!/[\w$.,\s[\]{}:;|&?'"`]/.test(c)) return -1;
+    }
+    return -1;
+  };
+  /**
+   * TypeScript: the `)` of the parameters of an arrow with a return type
+   * (`(err: Error | null): void =>`, `(x): Promise<T[]> =>`), from the `=` of
+   * its `=>`, or -1.
+   */
+  const paramsBeforeReturnType = (i: number): number => {
+    let depth = 0;
+    for (let k = i - 1; k >= 0 && i - k < 200; k--) {
+      const c = text[k]!;
+      if (c === ')' || c === ']' || c === '}' || (c === '>' && text[k - 1] !== '=')) depth++;
+      else if (c === '(' || c === '[' || c === '{' || c === '<') { if (depth === 0) return -1; depth--; }
+      else if (depth === 0 && c === ':') {
+        const q = backBlank(k - 1);
+        return text[q] === ')' ? q : -1;
+      } else if (depth === 0 && (c === ',' || c === ';' || (c === '=' && text[k + 1] !== '>'))) return -1;
+    }
+    return -1;
+  };
+  /** After a parameter list's `)`: where its body or `=>` starts, past a TypeScript return type (`): void {`), or -1. */
+  const bodyAfter = (close: number): number => {
+    let k = skipBlank(close + 1);
+    if (text[k] === ':') {
+      const from = k + 1;
+      k = from;
+      while (k < text.length && /[\w$.,\s[\]|&?<>]/.test(text[k]!) && !(text[k] === '=' && text[k + 1] === '>')) k++;
+      if (!/[\w$]/.test(text.slice(from, k))) return -1;
+    }
+    return text[k] === '{' || (text[k] === '=' && text[k + 1] === '>') ? k : -1;
+  };
+  /** TypeScript: the `>` closing the type list a name opens with the `<` at `k` (`query<A, B>`), or -1. */
+  const typeListAfter = (k: number): number => {
+    if (k === 0 || !/[\w$]/.test(text[k - 1]!)) return -1;
+    let depth = 0;
+    for (let j = k; j < text.length && j - k < 200; j++) {
+      const c = text[j]!;
+      if (c === '<') depth++;
+      else if (c === '>') { depth--; if (depth === 0) return j; }
+      else if (!/[\w$.,\s[\]{}:;|&?'"`]/.test(c)) return -1;
+    }
+    return -1;
+  };
+  /** Steps back over TypeScript type parameters before `(` (`<T>(x: T) =>`, `function <T>(`). */
+  const pastTypeParams = (open: number): number => {
+    const k = backBlank(open - 1);
+    if (text[k] !== '>') return open;
+    const lt = typeListBefore(k, false);
+    return lt < 0 ? open : lt;
+  };
   // Every function, by where it starts; parameters are never reads.
   const fnAt = new Map<number, JsFunctionSpan>();
   for (let i = 0; i < text.length; i++) {
     if (text[i] === '=' && text[i + 1] === '>') {
-      // Parameters: `(a, b) =>` or `a =>`.
+      // Parameters: `(a, b) =>`, `a =>`, `(a: T): R =>`, `<T>(a: T) =>`.
       let start = backBlank(i - 1);
-      if (text[start] === ')') start = openOf(start);
+      const typed = text[start] === ')' ? -1 : paramsBeforeReturnType(i);
+      if (typed >= 0 && !/[\w$]/.test(text[backBlank(openOf(typed) - 1)] ?? '') ) start = pastTypeParams(openOf(typed));
+      else if (typed >= 0 && wordBefore(backBlank(openOf(typed) - 1) + 1) === 'async') start = openOf(typed);
+      else if (text[start] === ')') start = pastTypeParams(openOf(start));
       else while (start > 0 && /[\w$]/.test(text[start - 1]!)) start--;
       const body = skipBlank(i + 2);
       blank(start, i + 1);
@@ -200,7 +268,9 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
         bodyEnd = body;
         for (; bodyEnd < text.length; bodyEnd++) {
           const c = text[bodyEnd];
-          if (c === '(' || c === '[' || c === '{') depth++;
+          const typeEnd = c === '<' ? typeListAfter(bodyEnd) : -1;
+          if (typeEnd >= 0) bodyEnd = typeEnd;
+          else if (c === '(' || c === '[' || c === '{') depth++;
           else if (c === ')' || c === ']' || c === '}') { if (depth === 0) break; depth--; }
           else if ((c === ',' || c === ';') && depth === 0) break;
         }
@@ -209,12 +279,13 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
       fnAt.set(withAsync(start), { start: withAsync(start), body, bodyEnd, end: bodyEnd });
       i++;
     } else if (text[i] === ')') {
-      // `function (a) {`, `cb(a) {`: a parameter list followed by a body.
-      const body = skipBlank(i + 1);
-      if (text[body] !== '{') continue;
+      // `function (a) {`, `cb(a) {`, `cb(a): void {`: a parameter list followed by a body.
+      const body = bodyAfter(i);
+      if (body < 0 || text[body] !== '{') continue;
       let start = openOf(i);
       const keyword = /(?:^|[^\w$.])(?:if|for|while|switch|catch|with)\s*$/.exec(text.slice(Math.max(0, start - 12), start));
       if (keyword) continue; // `if (c) {`: a block, not a function
+      start = pastTypeParams(start);
       while (start > 0 && /[\s\w$]/.test(text[start - 1]!)) start--;
       start = skipBlank(start);
       const bodyEnd = closeOf(body);
@@ -230,7 +301,9 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
     let at = from;
     for (let k = from; k <= to + 1; k++) {
       const c = k <= to ? text[k] : ',';
-      if (c === '(' || c === '[' || c === '{') depth++;
+      const typeEnd = c === '<' ? typeListAfter(k) : -1;
+      if (typeEnd >= 0) k = typeEnd;
+      else if (c === '(' || c === '[' || c === '{') depth++;
       else if (c === ')' || c === ']' || c === '}') depth--;
       else if (c === ',' && depth === 0) {
         const a = skipBlank(at);
@@ -274,9 +347,11 @@ export function jsWithoutFunctions(text: string, bodyFrom = 0): string {
       const close = closeOf(k);
       const p = backBlank(k - 1);
       const word = wordBefore(p + 1);
-      const after = skipBlank(close + 1);
-      const header = text[after] === '{' || (text[after] === '=' && text[after + 1] === '>');
-      const callee = !header && (word !== '' ? !NOT_CALLEE.has(word) : text[p] === ')' || text[p] === ']');
+      const header = bodyAfter(close) >= 0;
+      // `f(`, `f<T>(`, `f?.(`, `g()(`, `a[0](`.
+      const typeList = word === '' && text[p] === '>' ? typeListBefore(p, true) : -1;
+      const callee = !header && (word !== '' ? !NOT_CALLEE.has(word)
+        : typeList >= 0 || text[p] === ')' || text[p] === ']' || (text[p] === '.' && text[p - 1] === '?'));
       if (depth > 0 || !callee) { depth++; continue; }
       if (k < bodyFrom) early = true;
       for (const [a, b] of parts(k + 1, close - 1)) argument(a, b);
