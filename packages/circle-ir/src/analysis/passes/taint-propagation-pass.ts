@@ -37,7 +37,7 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
-import { jsCallbackMayStore, maskJsLiterals } from '../js-operand-text.js';
+import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
 import { jsDomHrefFlows } from '../js-dom-href-writes.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
@@ -5268,7 +5268,7 @@ function detectExpressionScanFlows(
             !sink.argPositions.includes(arg.position)) {
           continue;
         }
-        const expr = arg.expression;
+        const expr = (language === 'javascript' || language === 'typescript') && sink.type === 'ssrf' ? jsRequestAddressText(arg.expression ?? '') : arg.expression;
         if (!expr) continue;
 
         // Gather only the sources whose variable name occurs as an identifier

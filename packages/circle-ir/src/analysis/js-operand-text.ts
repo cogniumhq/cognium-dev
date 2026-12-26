@@ -935,3 +935,29 @@ function jsCodeAfter(lineText: (line: number) => string | undefined, line: numbe
   // follows them is not known.
   return undefined;
 }
+
+/** Request options that do not say where the request goes. */
+const NOT_THE_ADDRESS = new Set([
+  'headers', 'method', 'body', 'data', 'json', 'form', 'formData', 'timeout', 'auth', 'agent', 'signal', 'responseType',
+]);
+
+/**
+ * The options object `text` of an HTTP request without the properties that do
+ * not say where it goes (`headers`, `body`, …); any other text as it is.
+ */
+export function jsRequestAddressText(text: string): string {
+  const masked = maskJsLiterals(text);
+  if (masked === undefined) return text;
+  const open = skipSpace(masked, 0);
+  const close = masked[open] === '{' ? closingBracket(masked, open) : -1;
+  if (close < 0) return text;
+  const inner = masked.slice(open + 1, close);
+  const kept: string[] = [];
+  let from = 0;
+  for (const to of [...topLevelCommas(inner), inner.length]) {
+    const key = readIdentifier(inner, skipSpace(inner, from));
+    if (!key || !NOT_THE_ADDRESS.has(key)) kept.push(text.slice(open + 1 + from, open + 1 + to));
+    from = to + 1;
+  }
+  return `{${kept.join(',')}}`;
+}
