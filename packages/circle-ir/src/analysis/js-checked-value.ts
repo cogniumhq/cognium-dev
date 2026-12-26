@@ -102,6 +102,8 @@ interface Content {
 const propertyOf = (member: SyntaxNode | null): string => (member?.type === 'member_expression' ? member.childForFieldName('property')?.text ?? '' : '');
 
 class CheckedValues {
+  /** Did the arguments last read rest on another module, which may hold what somebody stored? */
+  private imports = false;
   private readonly kept = new Map<JsBinding, boolean>();
 
   constructor(private readonly names: JsBindings) {}
@@ -113,8 +115,9 @@ class CheckedValues {
     const args = callArguments(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
     const checked = this.checkedAt(found[0]);
     const used = new Set<JsBinding>();
+    this.imports = false;
     return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
-      && !(sinkType === 'xss' && [...used].some((name) => checked.get(name) === 'found'))
+      && !(sinkType === 'xss' && (this.imports || [...used].some((name) => checked.get(name) === 'found')))
       && !(sinkType === 'command_injection' && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args, method));
   }
 
@@ -353,6 +356,7 @@ class CheckedValues {
   /** `path.join(…)`, `String(…)`, an imported function: the answer depends on nothing but what is handed over. */
   private answerIsKnown(call: SyntaxNode, inside: (n: SyntaxNode | null) => boolean): boolean {
     const callee = unwrap(call.childForFieldName('function'));
+    if (callee?.text === 'require') this.imports = true;
     if (callee?.type === 'identifier') {
       const binding = this.names.of(callee);
       if (REQUEST_CALL_RE.test(callee.text) || (DECODES_RE.test(callee.text) && callee.text !== 'parseInt')) return false;
@@ -390,7 +394,7 @@ class CheckedValues {
     if (!binding) return FIXED_GLOBALS.has(name.text);
     if (checked.has(binding)) { used.add(binding); return true; }
     if (binding.changes || REQUEST_NAME_RE.test(name.text)) return false;
-    if (binding.kind === 'import') return this.keepsItsContent(binding);
+    if (binding.kind === 'import') { this.imports = true; return this.keepsItsContent(binding); }
     return binding.kind === 'value' && !!binding.init && this.known(binding.init, checked, used, depth + 1) && this.keepsItsContent(binding);
   }
 

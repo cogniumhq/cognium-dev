@@ -48,6 +48,8 @@ describe('answers sent as JSON and answers with known words', () => {
     ['an object where a header held in a name is set', `${u}res.send({ next: u });`, "app.use((req, res, next) => { res.setHeader('content-type', PAGE); next(); });\n"],
     ['an object where headers with a call in them are set', `${u}res.send({ next: u });`, "app.use((req, res, next) => { res.set({ 'X-A': f(1), 'Content-Type': 'text/html' }); next(); });\n"],
     ['an object where all headers come from a name', `${u}res.send({ next: u });`, "app.use((req, res, next) => { res.set(HEADERS); next(); });\n"],
+    ['what a store holds under a known key', `${u}if (u === 'bio') {\nres.send('<p>' + store.get(u) + '</p>');\n}`, "const store = require('./store');\n"],
+    ['what an imported store holds under a listed key', `${n}res.send('<p>' + store.notes[name]);`, "import store from './store';\nconst known = ['a', 'b'];\n"],
     ['the name of a file somebody put there', `${n}res.send('<b>' + name);`, "const known = require('fs').readdirSync('/up');\n"],
     ['a name on a list of another module', `${n}res.send('<b>' + name);`, "const known = require('./known');\n"],
     ['a name on a list filled from a folder', `${n}res.send('<b>' + name);`, "const known = ['a'];\nknown.push(...require('fs').readdirSync('/up'));\n"],
