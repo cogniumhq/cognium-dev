@@ -733,6 +733,7 @@ function processStatement(
     case 'while_statement':
     case 'do_statement': {
       // Process loop variable definitions (Java: enhanced for, JS: for-in/for-of)
+      let loopScopePushed = false;
       if (stmt.type === 'enhanced_for_statement') {
         const varName = stmt.childForFieldName('name');
         if (varName) {
@@ -755,6 +756,31 @@ function processStatement(
       } else if (isJavaScript && (stmt.type === 'for_in_statement' || stmt.type === 'for_of_statement')) {
         // Handle for-in/for-of in JavaScript
         const left = stmt.childForFieldName('left');
+        // The iterated value is read before the loop binds its names, so a
+        // name it reads is the one from outside the loop (#1771).
+        const right = stmt.childForFieldName('right');
+        if (right) {
+          const rightUses = extractUses(right, useId, scopeStack, isJavaScript);
+          uses.push(...rightUses.uses);
+          useId = rightUses.nextId;
+        }
+        // The loop binds its names in a scope of its own. `for (const …)` /
+        // `for (let …)` declares them there: after the loop, a name it shadowed
+        // is the outer binding again. `var` and a bare target (`for (v of …)`,
+        // `for ({ name } of …)`) assign the enclosing binding, and the loop may
+        // not run, so after it the loop's value sits beside the earlier one.
+        const kind = stmt.childForFieldName('kind');
+        const kindText = kind ? getNodeText(kind) : '';
+        const blockScoped = kindText === 'const' || kindText === 'let' || left?.type === 'lexical_declaration';
+        if (left) {
+          scopeStack.push(new Map());
+          loopScopePushed = true;
+        }
+        const bind = (def: DFGDef): void => {
+          defs.push(def);
+          currentScope(scopeStack).set(def.variable, def.id);
+          if (blockScoped) markDeclared(currentScope(scopeStack), def.variable);
+        };
         if (left) {
           if (left.type === 'identifier') {
             const def: DFGDef = {
@@ -764,18 +790,14 @@ function processStatement(
               column: left.startPosition.column,
               kind: 'local',
             };
-            defs.push(def);
-            currentScope(scopeStack).set(def.variable, def.id);
+            bind(def);
           } else if (left.type === 'object_pattern' || left.type === 'array_pattern') {
             // `for (const [k, v] of …)`, `for (const { name } of …)`: each name
             // the pattern binds is defined on the loop line, so it is linked
             // to the iterated value like a plain loop variable (#1771).
             const patternDefs = extractDestructuringDefs(left, defId);
             defId += patternDefs.length;
-            for (const def of patternDefs) {
-              defs.push(def);
-              currentScope(scopeStack).set(def.variable, def.id);
-            }
+            for (const def of patternDefs) bind(def);
           } else if (left.type === 'lexical_declaration' || left.type === 'variable_declaration') {
             // const x of array
             const declarators = findNodes(left, 'variable_declarator');
@@ -789,19 +811,12 @@ function processStatement(
                   column: nameNode.startPosition.column,
                   kind: 'local',
                 };
-                defs.push(def);
-                currentScope(scopeStack).set(def.variable, def.id);
+                bind(def);
               }
             }
           }
         }
 
-        const right = stmt.childForFieldName('right');
-        if (right) {
-          const rightUses = extractUses(right, useId, scopeStack, isJavaScript);
-          uses.push(...rightUses.uses);
-          useId = rightUses.nextId;
-        }
       }
 
       // Process condition
@@ -820,6 +835,16 @@ function processStatement(
         uses.push(...result.uses);
         defId = result.nextDefId;
         useId = result.nextUseId;
+      }
+      if (loopScopePushed) {
+        const popped = scopeStack.pop()!;
+        // A `var` / bare loop name with no earlier binding is first bound by
+        // the loop; it stays bound after it.
+        const top = currentScope(scopeStack);
+        for (const [name, id] of popped) {
+          if (!declaredNames.get(popped)?.has(name) && !scopeStack.some((scope) => scope.has(name))) top.set(name, id);
+        }
+        carryBranchDefsOut(popped, scopeStack, false);
       }
       break;
     }

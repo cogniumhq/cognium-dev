@@ -105,3 +105,112 @@ ${body}
   });
 });
 
+
+describe('#1771: a loop binding is gone after a const / let loop', () => {
+  const handler = (body: string) => `const { run } = require('./lib');
+const express = require('express');
+const app = express();
+app.post('/x', async (req, res) => {
+${body}
+});
+`;
+  const lib = "const db = require('./db');\nexports.run = (sql) => db.query(sql);\n";
+  const paths = async (body: string) => {
+    const r = await analyzeProject([
+      { code: handler(body), filePath: 'app.js', language: 'javascript' },
+      { code: lib, filePath: 'lib.js', language: 'javascript' },
+    ]);
+    return (r.taint_paths ?? []).filter((p) => p.sink?.type === 'sql_injection' && p.sink?.file === 'lib.js');
+  };
+  const file = async (body: string) => analyze(handler(body), 'app.js', 'javascript');
+  const sqlFlows = async (body: string) =>
+    ((await file(body)).taint.flows ?? []).filter((f) => f.sink_type === 'sql_injection');
+  const rows = async (body: string, rule: string) =>
+    ((await file(body)).findings ?? []).filter((f) => f.rule_id === rule).map((f) => `${f.line}:${f.message.split("'")[1] ?? ''}`);
+
+  // A request value read after a loop that shadows its name.
+  const OUTER_AFTER: Array<[string, string]> = [
+    ['an object pattern', "  const id = req.query.id;\n  for (const { id, amount } of ledger.rows()) { total(id, amount); }\n  run('SELECT ' + id);"],
+    ['an array pattern', "  const v = req.query.v;\n  for (const [k, v] of Object.entries({ a: 1 })) { console.log(k, v); }\n  run('SELECT ' + v);"],
+    ['a plain loop variable', "  const v = req.query.v;\n  for (const v of Object.values({ a: 1 })) { console.log(v); }\n  run('SELECT ' + v);"],
+    ['a let loop on one line', "  const v = req.query.v; for (let v of [1]) { console.log(v); } run('SELECT ' + v);"],
+    ['a braceless body', "  const v = req.query.v;\n  for (const v of [1]) console.log(v);\n  run('SELECT ' + v);"],
+  ];
+  for (const [label, body] of OUTER_AFTER) {
+    it(`keeps the cross-file path of the outer value after ${label}`, async () => {
+      expect(await paths(body)).toHaveLength(1);
+    });
+  }
+
+  it('does not report the loop value after the loop for a clean outer value', async () => {
+    const body = "  const name = 'report';\n  for (const { name } of req.body.items) { console.log(name); }\n  db.query('SELECT * FROM ' + name);";
+    expect(await sqlFlows(body)).toEqual([]);
+  });
+
+  it('reads the outer value in the loop header', async () => {
+    const ir = await file("  const v = req.query.v;\n  for (const [k, v] of Object.entries(JSON.parse(v))) { console.log(k, v); }");
+    const outer = ir.dfg.defs.find((d) => d.line === 5 && d.variable === 'v');
+    const headerRead = ir.dfg.uses.find((u) => u.line === 6 && u.variable === 'v' && (u.column ?? 0) > 40);
+    expect(headerRead?.def_id).toBe(outer!.id);
+  });
+
+  it('does not call the outer value unused when it is read after the loop', async () => {
+    expect(await rows("  const v = req.query.v;\n  for (const [k, v] of Object.entries({ a: 1 })) { console.log(k, v); }\n  res.json({ v });", 'unused-variable')).not.toContain('5:v');
+    expect(await rows("  const v = req.query.v;\n  for (const v of Object.values({ a: 1 })) { console.log(v); }\n  res.json({ v });", 'unused-variable')).not.toContain('5:v');
+  });
+});
+
+describe('#1771: a var or bare loop target stays visible after the loop', () => {
+  const route = (body: string) => `const express = require('express');
+const db = require('./db');
+const app = express();
+app.post('/x', async (req, res) => {
+${body}
+});
+`;
+  const sqlFlows = async (body: string) =>
+    ((await analyze(route(body), 'r.js', 'javascript')).taint.flows ?? []).filter((f) => f.sink_type === 'sql_injection');
+  const findings = async (body: string, rule: string) =>
+    ((await analyze(route(body), 'r.js', 'javascript')).findings ?? []).filter((f) => f.rule_id === rule).map((f) => f.line);
+
+  const REPORT: Array<[string, string]> = [
+    ['a bare object pattern', "  let name = 'x';\n  for ({ name } of req.body.items) { }\n  db.query('SELECT ' + name);"],
+    ['a bare array pattern', "  let k, v;\n  for ([k, v] of Object.entries(req.query)) { }\n  db.query('SELECT ' + v);"],
+    ['a var loop', "  for (var key in req.query) { }\n  db.query('SELECT ' + key);"],
+    ['a bare identifier', "  let v = 'x';\n  for (v of Object.values(req.query)) { }\n  db.query('SELECT ' + v);"],
+  ];
+  for (const [label, body] of REPORT) {
+    it(`reports the value of ${label} read after the loop`, async () => {
+      expect((await sqlFlows(body)).length).toBeGreaterThan(0);
+    });
+  }
+
+  it('keeps the earlier value beside the loop value: the loop may not run', async () => {
+    expect(await findings("  let name = 'x';\n  for ({ name } of req.body.items) { }\n  db.query('SELECT ' + name);", 'unused-variable')).not.toContain(5);
+  });
+});
+
+describe('#1771: a loop binding does not capture a call in the loop body', () => {
+  const route = (body: string) => `const express = require('express');
+const db = require('./db');
+const app = express();
+app.post('/x', async (req, res) => {
+${body}
+});
+`;
+  const missingAwait = async (body: string) =>
+    ((await analyze(route(body), 'r.js', 'javascript')).findings ?? []).filter((f) => f.rule_id === 'missing-await').map((f) => f.line);
+
+  it('reports a missing await in a one-line destructured loop', async () => {
+    expect(await missingAwait("  for (const [k, v] of Object.entries(req.query)) { db.query('SELECT ' + v); }")).toEqual([5]);
+  });
+  it('reports a missing await in a one-line plain loop', async () => {
+    expect(await missingAwait("  for (const v of Object.values(req.query)) { db.query('SELECT ' + v); }")).toEqual([5]);
+  });
+  it('does not report a call whose result is stored on the loop line', async () => {
+    expect(await missingAwait("  for (const v of [1]) { const r = db.query('SELECT ' + v); r.then(() => 1); }")).toEqual([]);
+  });
+  it('does not report a call the loop header iterates', async () => {
+    expect(await missingAwait("  for (const row of db.query('SELECT 1')) { console.log(row); }")).toEqual([]);
+  });
+});
