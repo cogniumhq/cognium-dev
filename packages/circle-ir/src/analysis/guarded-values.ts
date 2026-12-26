@@ -1,0 +1,1103 @@
+/**
+ * Which values of a sink call did a reject guard check? (Java, Python)
+ *
+ * `if (n.contains("..")) return;` and `if not re.fullmatch(r'[a-z]+', n): return`
+ * vouch for `n` and for what is made of `n` and fixed text. They do not vouch
+ * for a second request value in the same call (`"/data/" + n + "/" + m`), for
+ * the same name in another function, or for a new value `n` gets below the
+ * guard.
+ *
+ * The walk below runs the statements of each function in order and keeps, for
+ * every name, the values it may hold (`Root`), and the values that were
+ * checked on every way to the current statement. For each sink call it records
+ * which checked and which unchecked values the call reads. It only refines the
+ * line based guard rules of the sink filter: a call that no such rule covers is
+ * not looked at.
+ */
+
+import type { Node as SyntaxNode } from 'web-tree-sitter';
+import type { SinkType, TaintFlowInfo, TaintSanitizer, TaintSink, TaintSource } from '../types/index.js';
+import { canSourceReachSink, sourceSemanticsAllowed } from './findings.js';
+import { sanitizerCoversSink } from './sanitizer-index.js';
+
+/** A value from outside: a request read, a parameter, or another checked name. */
+interface Root {
+  id: number;
+  /** The syntax node that made the value. */
+  at: number;
+  /** The engine source of the value; absent for a bare parameter or name. */
+  source?: TaintSource;
+  line: number;
+  /** The first name that held the value. */
+  name?: string;
+  /** The value this one was computed from: a check of that one covers it too. */
+  parent?: Root;
+  /** A canonical path: a check of how it starts keeps it in its directory. */
+  canonical?: boolean;
+}
+
+type Roots = ReadonlySet<Root>;
+const NONE: Roots = new Set<Root>();
+
+interface State {
+  names: Map<string, Roots>;
+  checked: Set<Root>;
+  /** The statements so far always leave the block (`return`, `throw`, …). */
+  ended: boolean;
+}
+
+/** The checked and unchecked values that one sink reads. */
+export interface GuardedSink {
+  type: SinkType;
+  line: number;
+  /** First and last line of the sink call. */
+  lines: [number, number];
+  checked: GuardedValue[];
+  unchecked: GuardedValue[];
+  /** Every value that was checked on the way to the call, read there or not. */
+  passed: GuardedValue[];
+}
+
+interface GuardedValue {
+  line: number;
+  /** The names of the value: where it was read first, and in the sink call. */
+  names: string[];
+  source?: TaintSource;
+}
+
+/** What the guards in the file say about a sink. */
+export type GuardedSinkLookup = (sink: TaintSink) => GuardedSink | undefined;
+
+/** Builds the lookup for the sources and sanitizers of a file. */
+export type GuardedValues = (sources: readonly TaintSource[], sanitizers: readonly TaintSanitizer[]) => GuardedSinkLookup;
+
+interface ReadArgument { position: number; keyword?: string; roots: Map<Root, string | undefined> }
+/** Is an argument checked after the call: always, when it answers true, when it answers false? */
+type Verdict = [always: boolean, whenTrue: boolean, whenFalse: boolean];
+interface CallRecord { rows: [number, number]; column: number; method: string; args: ReadArgument[]; unchecked: Set<Root>; passed: Set<Root> }
+
+/** Calls whose result is a number, a flag or a position: no text gets through. */
+const PLAIN_RESULT: ReadonlySet<string> = new Set([
+  'length', 'size', 'equals', 'equalsIgnoreCase', 'isEmpty', 'isBlank', 'contains', 'containsKey', 'startsWith', 'endsWith',
+  'matches', 'indexOf', 'lastIndexOf', 'hashCode', 'exists', 'compareTo', 'parseInt', 'parseLong', 'parseBoolean',
+  'parseDouble', 'fromString', 'len', 'int', 'float', 'bool', 'isinstance', 'startswith', 'endswith', 'isdigit', 'isalnum',
+  'isalpha', 'isidentifier', 'hash', 'hexdigest', 'ord', 'UUID', 'ObjectId',
+]);
+/** Calls that can bring a rejected text back out of a checked one. */
+const DECODING = /decode|unescape|unquote|^loads?$|^parse$|decrypt|decompress|inflate|fromHex/i;
+/** Java: calls that give a path without `..`. */
+const CANONICAL = /^(?:getCanonicalFile|getCanonicalPath|toRealPath|normalize)$/;
+/** Calls that hand the text on as it is, so a check of the result checks the argument. */
+const SAME_TEXT: ReadonlySet<string> = new Set([
+  'File', 'String', 'StringBuilder', 'StringBuffer', 'of', 'format', 'formatted', 'concat', 'join', 'append', 'toString',
+  'valueOf', 'trim', 'strip', 'toLowerCase', 'toUpperCase', 'str', 'Path', 'PurePath', 'lower', 'upper',
+]);
+/** Calls that store their arguments in the receiver. */
+const STORING: ReadonlySet<string> = new Set(['append', 'add', 'addAll', 'extend', 'insert', 'put', 'update', 'push']);
+const EXITING: ReadonlySet<string> = new Set(['abort', 'exit', '_exit', 'quit']);
+const LEAVING: ReadonlySet<string> = new Set([
+  'return_statement', 'throw_statement', 'raise_statement', 'break_statement', 'continue_statement',
+]);
+const CALLS: ReadonlySet<string> = new Set(['method_invocation', 'object_creation_expression', 'call']);
+const READS: ReadonlySet<string> = new Set([
+  ...CALLS, 'attribute', 'subscript', 'field_access', 'array_access', 'await',
+]);
+const FUNCTIONS: ReadonlySet<string> = new Set([
+  'method_declaration', 'constructor_declaration', 'compact_constructor_declaration', 'function_definition',
+]);
+const TYPES: ReadonlySet<string> = new Set([
+  'class_declaration', 'enum_declaration', 'record_declaration', 'interface_declaration', 'class_definition',
+]);
+const LITERALS: ReadonlySet<string> = new Set([
+  'string_literal', 'character_literal', 'decimal_integer_literal', 'null_literal', 'integer', 'float', 'none', 'true', 'false',
+]);
+/** Python: `request.args['q']`; the engine names the whole statement as the source. */
+const REQUEST_READ = /^(?:self\.)?request\.(?:args|form|values|json|data|cookies|headers|files|GET|POST|query_params|path_params)\b/;
+const NUMERIC_TYPE = /^(?:int|long|short|byte|float|double|boolean|Integer|Long|Short|Byte|Float|Double|Boolean|UUID|bool)$/;
+
+const children = (node: SyntaxNode): SyntaxNode[] => node.namedChildren.filter((c): c is SyntaxNode => c !== null);
+const lineOf = (node: SyntaxNode): number => node.startPosition.row + 1;
+const squeeze = (text: string): string => text.replace(/\s+/g, '');
+
+function isLiteral(node: SyntaxNode | null): boolean {
+  if (!node) return false;
+  if (node.type === 'string') return !children(node).some(c => c.type === 'interpolation');
+  return LITERALS.has(node.type);
+}
+
+function literalText(node: SyntaxNode | null | undefined): string | undefined {
+  if (!node || (node.type !== 'string' && node.type !== 'string_literal') || !isLiteral(node)) return undefined;
+  return node.text.replace(/^[A-Za-z]*(?:"""|'''|["'])/, '').replace(/(?:"""|'''|["'])$/, '');
+}
+
+function unwrap(node: SyntaxNode): SyntaxNode {
+  let n = node;
+  while (n.type === 'parenthesized_expression' && n.namedChild(0)) n = n.namedChild(0)!;
+  return n;
+}
+
+/** The name, receiver and arguments of a call. */
+function callParts(node: SyntaxNode): { name: string; receiver: SyntaxNode | null; args: SyntaxNode[]; callee: string } {
+  const list = node.childForFieldName('arguments');
+  const args = list ? children(list).filter(c => !c.type.includes('comment')) : [];
+  if (node.type === 'call') {
+    const fn = node.childForFieldName('function') ?? node;
+    const attribute = fn.type === 'attribute' ? fn.childForFieldName('attribute') : null;
+    return {
+      name: (attribute ?? fn).text, args, callee: fn.text,
+      receiver: attribute ? fn.childForFieldName('object') : null,
+    };
+  }
+  if (node.type === 'object_creation_expression') {
+    const type = node.childForFieldName('type') ?? node;
+    const name = type.text.split('<')[0]!.split('.').pop() ?? '';
+    return { name, receiver: null, args, callee: type.text };
+  }
+  const name = (node.childForFieldName('name') ?? node).text;
+  const receiver = node.childForFieldName('object');
+  return { name, receiver, args, callee: receiver ? `${receiver.text}.${name}` : name };
+}
+
+/** `break` leaves the switch only. */
+function endsWithBreak(node: SyntaxNode): boolean {
+  const last = children(node).pop();
+  return last?.type === 'break_statement' || (last?.type === 'block' && endsWithBreak(last));
+}
+
+/** A call without a receiver, or on the object itself. */
+const isOwn = (receiver: SyntaxNode | null): boolean => /^(?:this|self)$/.test(receiver?.text ?? 'this');
+
+const fork = (st: State): State => ({ names: new Map(st.names), checked: new Set(st.checked), ended: false });
+
+function isChecked(root: Root, checked: ReadonlySet<Root>): boolean {
+  for (let r: Root | undefined = root; r; r = r.parent) if (checked.has(r)) return true;
+  return false;
+}
+
+/** The state after two ways through the code; a way that left the block does not count. */
+function join(a: State, b: State): State {
+  if (a.ended !== b.ended) return a.ended ? b : a;
+  const held = (st: State): Set<Root> => new Set([...st.names.values()].flatMap(v => [...v]));
+  const sides = [a, b].map(st => ({ st, holds: held(st) }));
+  const names = new Map(a.names);
+  for (const [name, roots] of b.names) names.set(name, union(names.get(name) ?? NONE, roots));
+  // A value that one of the ways does not hold needs no check there.
+  const checked = new Set<Root>();
+  for (const r of new Set([...a.checked, ...b.checked, ...sides[0]!.holds, ...sides[1]!.holds])) {
+    if (sides.some(({ st }) => isChecked(r, st.checked))
+      && sides.every(({ st, holds }) => isChecked(r, st.checked) || !holds.has(r))) checked.add(r);
+  }
+  return { names, checked, ended: a.ended };
+}
+
+function union(...sets: Roots[]): Roots {
+  const filled = sets.filter(s => s.size > 0);
+  return filled.length <= 1 ? filled[0] ?? NONE : new Set(filled.flatMap(s => [...s]));
+}
+
+class ValueWalk {
+  readonly calls = new Map<number, CallRecord>();
+  private readonly memo = new Map<string, Root>();
+  private readonly sourcesByLine = new Map<number, TaintSource[]>();
+  /** Conversions and escapes seen so far: their result is not the request value. */
+  private neutral = 0;
+  /** What the calls in the file pass to its functions, by function and position. */
+  private passed = new Map<string, { roots: Set<Root>; unchecked: Set<Root> }>();
+  private nextPassed: ValueWalk['passed'] = new Map();
+  /** What the functions of the file say about their parameters, by function and position. */
+  private verdicts = new Map<string, Verdict>();
+  private nextVerdicts: ValueWalk['verdicts'] = new Map();
+  /** The loops around the statement. */
+  private loops = 0;
+  /** The returns of the function that the walk is in. */
+  private returns: { st: State; value: SyntaxNode | null }[] = [];
+  /** The fields as the functions of the file leave them. */
+  private fields: State = { names: new Map(), checked: new Set(), ended: false };
+  private nextFields: State | undefined;
+  private readonly python: boolean;
+
+  constructor(
+    private readonly root: SyntaxNode,
+    language: string,
+    private readonly sinkType: SinkType,
+    sources: readonly TaintSource[],
+    private readonly sanitizers: readonly TaintSanitizer[],
+    private readonly isAllowList: (pattern: string) => boolean,
+  ) {
+    this.python = language === 'python';
+    for (const s of sources) {
+      const list = this.sourcesByLine.get(s.line);
+      if (list) list.push(s); else this.sourcesByLine.set(s.line, [s]);
+    }
+  }
+
+  run(): this {
+    // The first round finds what the functions pass to each other; the later
+    // rounds use it.
+    for (let round = 0; round < 3; round++) {
+      this.calls.clear();
+      this.nextFields = undefined;
+      this.nextPassed = new Map();
+      this.nextVerdicts = new Map();
+      this.body(this.root, fork(this.fields));
+      if (this.nextFields) this.fields = this.nextFields;
+      this.passed = this.nextPassed;
+      this.verdicts = this.nextVerdicts;
+    }
+    return this;
+  }
+
+  // --- statements ---------------------------------------------------------
+
+  /** Runs the statements of a block, a class body or a module; functions last. */
+  private body(node: SyntaxNode, st: State): State {
+    const later: SyntaxNode[] = [];
+    let state = st;
+    const outer = node.type !== 'block';
+    for (const child of children(node)) {
+      if (outer && (FUNCTIONS.has(child.type) || TYPES.has(child.type) || child.type === 'decorated_definition')) {
+        later.push(child);
+        continue;
+      }
+      state = this.statement(child, state);
+      if (state.ended) break;
+    }
+    for (const child of later) this.statement(child, fork(state));
+    return state;
+  }
+
+  private statement(node: SyntaxNode, st: State): State {
+    if (FUNCTIONS.has(node.type)) { this.func(node, fork(st)); return st; }
+    if (TYPES.has(node.type)) {
+      const body = node.childForFieldName('body');
+      if (body) this.body(body, fork(st));
+      return st;
+    }
+    if (LEAVING.has(node.type)) {
+      for (const c of children(node)) this.value(c, st);
+      if (node.type === 'return_statement') this.returns.push({ st: fork(st), value: node.namedChild(0) });
+      st.ended = true;
+      return st;
+    }
+    switch (node.type) {
+      case 'decorated_definition': {
+        const inner = node.childForFieldName('definition');
+        return inner ? this.statement(inner, st) : st;
+      }
+      case 'block':
+      case 'enum_body_declarations':
+        return this.body(node, st);
+      case 'if_statement':
+        return this.branches(node, st);
+      case 'while_statement': {
+        const cond = node.childForFieldName('condition');
+        return this.loop(node, st, s => {
+          if (!cond) return s;
+          this.value(cond, s);
+          return this.assume(cond, true, s);
+        });
+      }
+      case 'do_statement':
+        return this.loop(node, st, s => s);
+      case 'for_statement':
+      case 'enhanced_for_statement': {
+        const left = node.childForFieldName('left') ?? node.childForFieldName('name');
+        const right = node.childForFieldName('right') ?? node.childForFieldName('value');
+        if (left && right) return this.loop(node, st, s => { this.assign(left, right, s); return s; });
+        for (const init of node.childrenForFieldName('init')) if (init) this.statement(init, st);
+        const cond = node.childForFieldName('condition');
+        return this.loop(node, st, s => {
+          if (!cond) return s;
+          this.value(cond, s);
+          return this.assume(cond, true, s);
+        });
+      }
+      case 'try_statement':
+      case 'try_with_resources_statement':
+        return this.tryStatement(node, st);
+      case 'with_statement': {
+        for (const c of children(node)) if (c.type === 'with_clause') this.value(c, st);
+        const body = node.childForFieldName('body');
+        return body ? this.body(body, st) : st;
+      }
+      case 'synchronized_statement':
+      case 'labeled_statement': {
+        let state = st;
+        for (const c of children(node)) state = this.statement(c, state);
+        return state;
+      }
+      case 'switch_expression':
+      case 'switch_statement':
+      case 'match_statement':
+        return this.cases(node, st);
+      case 'expression_statement': {
+        const inner = node.namedChild(0);
+        if (inner?.type === 'switch_expression') return this.cases(inner, st);
+        for (const c of children(node)) this.value(c, st);
+        const call = inner && unwrap(inner);
+        if (call && CALLS.has(call.type) && EXITING.has(callParts(call).name)) st.ended = true;
+        return st;
+      }
+      default:
+        this.value(node, st);
+        return st;
+    }
+  }
+
+  private branches(node: SyntaxNode, st: State): State {
+    const cond = node.childForFieldName('condition');
+    if (!cond) return st;
+    this.value(cond, st);
+    const body = node.childForFieldName('consequence');
+    const yes = this.assume(cond, true, fork(st));
+    const taken = body ? this.statement(body, yes) : yes;
+    let no = this.assume(cond, false, fork(st), taken.ended);
+    let result = taken;
+    for (const alt of node.childrenForFieldName('alternative')) {
+      if (!alt) continue;
+      if (alt.type === 'elif_clause') {
+        const altCond = alt.childForFieldName('condition');
+        const altBody = alt.childForFieldName('consequence');
+        if (!altCond || !altBody) continue;
+        this.value(altCond, no);
+        const done = this.statement(altBody, this.assume(altCond, true, fork(no)));
+        no = this.assume(altCond, false, no, done.ended);
+        result = join(result, done);
+      } else {
+        no = this.statement(alt.type === 'else_clause' ? alt.childForFieldName('body') ?? alt : alt, no);
+      }
+    }
+    return join(result, no);
+  }
+
+  private loop(node: SyntaxNode, st: State, enter: (s: State) => State): State {
+    const body = node.childForFieldName('body');
+    if (!body) return st;
+    let state = st;
+    // Twice, so that the end of the body is seen by its start.
+    const rounds = this.loops < 3 ? 2 : 1;
+    this.loops++;
+    for (let round = 0; round < rounds; round++) {
+      const inside = this.statement(body, enter(fork(state)));
+      for (const u of node.childrenForFieldName('update')) if (u) this.value(u, inside);
+      inside.ended = false;
+      state = join(state, inside);
+    }
+    this.loops--;
+    return state;
+  }
+
+  private tryStatement(node: SyntaxNode, st: State): State {
+    const resources = node.childForFieldName('resources');
+    if (resources) this.value(resources, st);
+    const body = node.childForFieldName('body');
+    const main = body ? this.statement(body, fork(st)) : st;
+    // A handler starts with what the block had done when it was left; a `throw`
+    // in the block can be a guard that did not leave the function.
+    const thrown = body && /\b(?:throw|raise)\b/.test(body.text) ? join(fork(st), fork(main)) : main;
+    let result = main;
+    let last: SyntaxNode | null = null;
+    for (const c of children(node)) {
+      if (c.type === 'finally_clause') last = c;
+      if (c.type === 'else_clause') result = this.statement(c.childForFieldName('body') ?? c, result);
+      if (c.type !== 'catch_clause' && c.type !== 'except_clause' && c.type !== 'except_group_clause') continue;
+      const handler = children(c).find(x => x.type === 'block');
+      if (handler) result = join(result, this.statement(handler, fork(thrown)));
+    }
+    const block = last && children(last).find(x => x.type === 'block');
+    if (!block) return result;
+    const ended = result.ended;
+    const after = this.statement(block, { ...result, ended: false });
+    after.ended ||= ended;
+    return after;
+  }
+
+  private cases(node: SyntaxNode, st: State): State {
+    const subject = node.childForFieldName('condition') ?? node.childForFieldName('subject');
+    if (subject) this.value(subject, st);
+    const body = node.childForFieldName('body');
+    let result = fork(st);
+    for (const group of body ? children(body) : []) {
+      let arm = fork(st);
+      for (const c of children(group)) {
+        arm = this.statement(c, arm);
+        if (arm.ended) break;
+      }
+      if (arm.ended && endsWithBreak(group)) arm.ended = false;
+      result = join(result, arm);
+    }
+    return result;
+  }
+
+  private func(node: SyntaxNode, st: State): void {
+    const name = node.childForFieldName('name')?.text ?? '';
+    const params = this.parameters(node.childForFieldName('parameters'), st, name, node);
+    const body = node.childForFieldName('body');
+    if (!body) return;
+    const outside = this.returns;
+    this.returns = [];
+    const end = this.body(body, st);
+    if (!end.ended) this.returns.push({ st: fork(end), value: null });
+    params.forEach((param, i) => this.verdict(`${name}:${i}`, param));
+    this.returns = outside;
+    end.ended = false;
+    const own: State = { names: new Map(), checked: end.checked, ended: false };
+    for (const [key, roots] of end.names) if (key.startsWith('this.')) own.names.set(key, roots);
+    this.nextFields = this.nextFields ? join(this.nextFields, own) : own;
+  }
+
+  /** Records whether a function rejects its parameter, or tells the caller to. */
+  private verdict(key: string, param: Root): void {
+    const all = (test: (value: SyntaxNode, st: State) => boolean): boolean => this.returns.length > 0
+      && this.returns.every(({ st, value }) => isChecked(param, st.checked) || (value !== null && test(value, st)));
+    const answers = (holds: boolean) => (value: SyntaxNode, st: State): boolean =>
+      value.text.toLowerCase() === String(!holds) || this.facts(value, holds, st).has(param);
+    const own: Verdict = [all(() => false), all(answers(true)), all(answers(false))];
+    // Two functions of one name: only what both say.
+    const other = this.nextVerdicts.get(key);
+    this.nextVerdicts.set(key, other ? [own[0] && other[0], own[1] && other[1], own[2] && other[2]] : own);
+  }
+
+  /** The values that a call to a function of this file checks. */
+  private checkedBy(node: SyntaxNode, st: State, which: 0 | 1 | 2): Roots {
+    const { name, receiver, args } = callParts(node);
+    if (!isOwn(receiver)) return NONE;
+    return union(...args.map((a, i) => this.verdicts.get(`${name}:${i}`)?.[which] ? this.value(a, st) : NONE));
+  }
+
+  private parameters(list: SyntaxNode | null, st: State, fn: string, owner: SyntaxNode): Root[] {
+    const params: Root[] = [];
+    let position = 0;
+    for (const p of list ? children(list) : []) {
+      const id = p.type === 'identifier' ? p
+        : p.childForFieldName('name') ?? children(p).find(c => c.type === 'identifier') ?? null;
+      if (!id) continue;
+      if (this.python && position === 0 && /^(?:self|cls)$/.test(id.text)) continue;
+      const param = this.rootAt(id, 'param', { line: lineOf(id), name: id.text });
+      params.push(param);
+      const roots = new Set<Root>([param]);
+      for (const source of this.sourcesByLine.get(lineOf(id)) ?? []) {
+        if (!this.isParameterSource(source, id.text, owner)) continue;
+        roots.add(this.rootAt(id, 'source', { line: source.line, name: id.text, source }));
+      }
+      const given = this.passed.get(`${fn}:${position}`);
+      for (const r of given?.roots ?? []) {
+        roots.add(r);
+        if (!given!.unchecked.has(r)) st.checked.add(r);
+      }
+      // The parameter itself is checked when each call passes a checked value.
+      if (given && given.roots.size > 0 && given.unchecked.size === 0) for (const r of roots) st.checked.add(r);
+      st.names.set(id.text, roots);
+      position++;
+    }
+    return params;
+  }
+
+  /** Does the request fill this parameter (`@RequestParam`, FastAPI, a Flask path)? */
+  private isParameterSource(source: TaintSource, name: string, owner: SyntaxNode): boolean {
+    if (source.type !== 'interprocedural_param') {
+      return source.variable === name || source.location.includes(` ${name} in `) || source.location.includes(`'${name}' in `);
+    }
+    if (!this.python || owner.parent?.type !== 'decorated_definition') return false;
+    return source.location.includes(` ${name} in `)
+      && children(owner.parent).some(d => d.type === 'decorator' && new RegExp(`<(?:string:|path:)?${name}>`).test(d.text));
+  }
+
+  // --- values -------------------------------------------------------------
+
+  private rootAt(node: SyntaxNode, kind: string, make: Omit<Root, 'id' | 'at'>): Root {
+    const key = `${node.id}:${kind}`;
+    let root = this.memo.get(key);
+    if (!root) this.memo.set(key, root = { ...make, id: this.memo.size, at: node.id });
+    return root;
+  }
+
+  /** A new value computed from `roots`; `keepsCheck` when a check of them covers it. */
+  private derive(node: SyntaxNode, roots: Roots, keepsCheck: boolean): Roots {
+    if (roots.size === 0) return NONE;
+    const out = new Set<Root>();
+    for (const parent of roots) {
+      // In a loop the value can already be the result of this call.
+      if (parent.at === node.id) { out.add(parent); continue; }
+      const { id, line, name, source } = parent;
+      out.add(this.rootAt(node, `${keepsCheck ? 'of' : 'new'}:${id}`, { line, name, source, ...(keepsCheck && { parent }) }));
+    }
+    return out;
+  }
+
+  /** The key of a name or an own field in the state. */
+  private keyOf(node: SyntaxNode, st: State): string | undefined {
+    if (node.type === 'identifier') {
+      return st.names.has(node.text) || !st.names.has(`this.${node.text}`) ? node.text : `this.${node.text}`;
+    }
+    if (node.type !== 'field_access' && node.type !== 'attribute') return undefined;
+    const field = /^(?:this|self)\.([A-Za-z_]\w*)$/.exec(node.text);
+    return field ? `this.${field[1]}` : undefined;
+  }
+
+  private all(nodes: readonly SyntaxNode[], st: State): Roots {
+    return union(...nodes.map(n => this.value(n, st)));
+  }
+
+  /** The request values that the text of an expression can carry. */
+  private value(node: SyntaxNode, st: State): Roots {
+    const key = this.keyOf(node, st);
+    if (key !== undefined && st.names.has(key)) return st.names.get(key)!;
+    if (isLiteral(node) || node.type.includes('comment')) return NONE;
+    if (CALLS.has(node.type)) return this.sourceAt(node, this.call(node, st), st);
+    switch (node.type) {
+      case 'identifier':
+        return NONE;
+      case 'assignment':
+      case 'assignment_expression':
+      case 'augmented_assignment':
+      case 'named_expression': {
+        const left = node.childForFieldName('left') ?? node.childForFieldName('name');
+        const right = node.childForFieldName('right') ?? node.childForFieldName('value');
+        if (!left || !right) return NONE;
+        const operator = node.childForFieldName('operator')?.text ?? '=';
+        return this.assign(left, right, st, operator !== '=' && operator !== ':=');
+      }
+      case 'variable_declarator':
+      case 'resource': {
+        const name = node.childForFieldName('name');
+        const init = node.childForFieldName('value');
+        const type = node.childForFieldName('type') ?? node.parent?.childForFieldName('type');
+        if (!name) return init ? this.value(init, st) : NONE;
+        if (init) this.assign(name, init, st);
+        if (!init || (type && NUMERIC_TYPE.test(type.text))) st.names.set(name.text, NONE);
+        return NONE;
+      }
+      case 'as_pattern': {
+        const target = children(node).find(c => c.type === 'as_pattern_target')?.namedChild(0);
+        const from = node.namedChild(0);
+        return target && from ? this.assign(target, from, st) : NONE;
+      }
+      case 'conditional_expression':
+      case 'ternary_expression':
+        return this.choice(node, st);
+      case 'comparison_operator':
+      case 'not_operator':
+      case 'instanceof_expression':
+        this.all(children(node), st);
+        return NONE;
+      case 'binary_expression': {
+        const roots = this.all(children(node), st);
+        return node.childForFieldName('operator')?.text === '+' ? roots : NONE;
+      }
+      case 'subscript':
+      case 'array_access': {
+        const [object, ...index] = children(node);
+        this.all(index, st);
+        return this.sourceAt(node, object ? this.derive(node, this.value(object, st), true) : NONE, st);
+      }
+      case 'attribute':
+      case 'field_access': {
+        const object = node.childForFieldName('object');
+        return this.sourceAt(node, object ? this.derive(node, this.value(object, st), true) : NONE, st);
+      }
+      case 'keyword_argument': {
+        const inner = node.childForFieldName('value');
+        return inner ? this.value(inner, st) : NONE;
+      }
+      case 'cast_expression': {
+        const roots = this.all(children(node), st);
+        return NUMERIC_TYPE.test(node.childForFieldName('type')?.text ?? '') ? NONE : roots;
+      }
+      case 'lambda':
+      case 'lambda_expression': {
+        const inner = fork(st);
+        const params = node.childForFieldName('parameters');
+        if (params?.type === 'identifier') inner.names.set(params.text, NONE);
+        else this.parameters(params, inner, '', node);
+        const body = node.childForFieldName('body');
+        const outside = this.returns;
+        this.returns = [];
+        if (body) this.statement(body, inner);
+        this.returns = outside;
+        return NONE;
+      }
+      case 'class_body':
+        this.body(node, fork(st));
+        return NONE;
+      case 'list_comprehension':
+      case 'generator_expression':
+      case 'set_comprehension':
+      case 'dictionary_comprehension': {
+        const inner = fork(st);
+        let state = inner;
+        for (const clause of children(node)) {
+          if (clause.type === 'for_in_clause') {
+            const left = clause.childForFieldName('left');
+            const right = clause.childForFieldName('right');
+            if (left && right) this.assign(left, right, state);
+          } else if (clause.type === 'if_clause') {
+            const cond = clause.namedChild(0);
+            if (cond) state = this.assume(cond, true, state);
+          }
+        }
+        const body = node.childForFieldName('body');
+        const roots = body ? this.value(body, state) : NONE;
+        return this.carryOut(node, roots, state, st);
+      }
+      default:
+        return this.all(children(node), st);
+    }
+  }
+
+  /** `c ? a : b` / `a if c else b`: an arm that runs only after a check gives a checked value. */
+  private choice(node: SyntaxNode, st: State): Roots {
+    const parts = children(node);
+    const [cond, yes, no] = this.python ? [parts[1], parts[0], parts[2]] : [parts[0], parts[1], parts[2]];
+    if (!cond || !yes || !no) return this.all(parts, st);
+    this.value(cond, st);
+    const arms: [SyntaxNode, boolean][] = [[yes, true], [no, false]];
+    return union(...arms.map(([arm, holds]) => {
+      const state = this.assume(cond, holds, fork(st));
+      return this.carryOut(arm, this.value(arm, state), state, st);
+    }));
+  }
+
+  /** The values as seen outside of `inner`: what was checked only in there becomes an own, checked value. */
+  private carryOut(node: SyntaxNode, roots: Roots, inner: State, st: State): Roots {
+    const out = new Set<Root>();
+    for (const r of roots) {
+      if (!isChecked(r, inner.checked) || isChecked(r, st.checked)) { out.add(r); continue; }
+      for (const own of this.derive(node, new Set([r]), false)) { st.checked.add(own); out.add(own); }
+    }
+    return out;
+  }
+
+  private call(node: SyntaxNode, st: State): Roots {
+    const { name, receiver, args } = callParts(node);
+    const from = receiver ? this.value(receiver, st) : NONE;
+    const given = args.map(a => this.value(a, st));
+    for (const c of children(node)) if (c.type === 'class_body') this.value(c, st);
+    this.record(node, name, args, given, from, st);
+    if (PLAIN_RESULT.has(name) || this.isEscape(name, node)) {
+      this.neutral++;
+      // A checked value stays one; an unchecked one is harmless from here on.
+      return new Set([...union(from, ...given)].filter(r => isChecked(r, st.checked)));
+    }
+    for (const r of this.checkedBy(node, st, 0)) st.checked.add(r);
+
+    // `TABLE.get(m)` gives what the table holds, not `m`.
+    const looksUp = (name === 'get' || name === 'getOrDefault') && receiver?.type === 'identifier'
+      && from.size === 0 && /^[A-Z][A-Z0-9_]*$/.test(receiver.text);
+    const passed = union(...(looksUp ? given.slice(1) : given));
+    if (receiver && STORING.has(name) && passed.size > 0) {
+      let target = receiver;
+      while (target.type === 'method_invocation' && target.childForFieldName('object')) target = target.childForFieldName('object')!;
+      const key = this.keyOf(target, st);
+      if (key !== undefined) st.names.set(key, union(st.names.get(key) ?? NONE, passed));
+    }
+    const roots = union(from, passed);
+    if (DECODING.test(name) || /^(?:Normalizer|unicodedata)$/.test(receiver?.text ?? '')) return this.derive(node, roots, false);
+    if (!this.python && CANONICAL.test(name)) {
+      const canonical = this.derive(node, roots, true);
+      for (const r of canonical) r.canonical = true;
+      return canonical;
+    }
+    return SAME_TEXT.has(name) ? roots : this.derive(node, roots, true);
+  }
+
+  private isEscape(name: string, node: SyntaxNode): boolean {
+    return this.sanitizers.some(s => s.line >= lineOf(node) && s.line <= node.endPosition.row + 1
+      && sanitizerCoversSink(s, this.sinkType)
+      && (s.method ?? '').replace(/\(\)$/, '').split('.').pop() === name);
+  }
+
+  private record(
+    node: SyntaxNode, name: string, args: SyntaxNode[], given: Roots[], from: Roots, st: State,
+  ): void {
+    const own = isOwn(callParts(node).receiver);
+    given.forEach((roots, i) => {
+      if (!own || roots.size === 0) return;
+      const key = `${name}:${i}`;
+      const entry = this.nextPassed.get(key) ?? { roots: new Set<Root>(), unchecked: new Set<Root>() };
+      for (const r of roots) {
+        entry.roots.add(r);
+        if (!isChecked(r, st.checked)) entry.unchecked.add(r);
+      }
+      this.nextPassed.set(key, entry);
+    });
+    let record = this.calls.get(node.id);
+    if (!record) {
+      record = {
+        rows: [node.startPosition.row + 1, node.endPosition.row + 1], column: node.startPosition.column, method: name,
+        args: [], unchecked: new Set(), passed: new Set(),
+      };
+      this.calls.set(node.id, record);
+    }
+    for (const r of st.checked) record.passed.add(r);
+    const read = (position: number, roots: Roots, text: SyntaxNode | null, keyword?: string): void => {
+      if (roots.size === 0) return;
+      const names = new Map<Root, string | undefined>();
+      for (const r of roots) {
+        names.set(r, text ? this.nameIn(text, r, st) : undefined);
+        if (!isChecked(r, st.checked)) record.unchecked.add(r);
+      }
+      record.args.push({ position, keyword, roots: names });
+    };
+    read(-1, from, callParts(node).receiver);
+    given.forEach((roots, i) => read(i, roots, args[i]!,
+      args[i]!.type === 'keyword_argument' ? args[i]!.childForFieldName('name')?.text : undefined));
+  }
+
+  /** The name through which an expression reads a value. */
+  private nameIn(node: SyntaxNode, root: Root, st: State): string | undefined {
+    const key = this.keyOf(node, st);
+    if (key !== undefined && st.names.has(key)) {
+      for (let r: Root | undefined = root; r; r = r.parent) if (st.names.get(key)!.has(r)) return node.text;
+      return undefined;
+    }
+    for (const c of children(node)) {
+      const name = this.nameIn(c, root, st);
+      if (name !== undefined) return name;
+    }
+    return undefined;
+  }
+
+  /** The request value read by this very expression, if the engine has a source for it. */
+  private sourceAt(node: SyntaxNode, roots: Roots, st: State): Roots {
+    if (this.sourcesByLine.size === 0) return roots;
+    const request = REQUEST_READ.test(node.text);
+    const callee = CALLS.has(node.type) ? squeeze(callParts(node).callee) : undefined;
+    for (let line = lineOf(node); line <= node.endPosition.row + 1; line++) {
+      for (const source of this.sourcesByLine.get(line) ?? []) {
+        if (source.type === 'interprocedural_param') continue;
+        if (callee === undefined && request) return new Set([this.fresh(node, source, st)]);
+        if (source.variable !== undefined) continue;
+        const text = squeeze(source.location.replace(/ in \w+$/, ''));
+        if (callee !== undefined ? text !== `${callee}()` : text !== squeeze(node.text)) continue;
+        return new Set([this.fresh(node, source, st)]);
+      }
+    }
+    return roots;
+  }
+
+  private fresh(node: SyntaxNode, source: TaintSource, st: State): Root {
+    const root = this.rootAt(node, 'source', { line: source.line, source });
+    st.checked.delete(root);
+    return root;
+  }
+
+  private assign(left: SyntaxNode, right: SyntaxNode, st: State, adds = false): Roots {
+    const targets = left.type === 'pattern_list' || left.type === 'tuple_pattern' ? children(left) : [left];
+    const values = right.type === 'expression_list' || right.type === 'tuple' ? children(right) : [];
+    if (targets.length > 1 && values.length === targets.length) {
+      const all = values.map(v => this.read(v, undefined, st));
+      targets.forEach((t, i) => this.store(t, all[i]!, st, adds));
+      return NONE;
+    }
+    const roots = this.read(right, left.text, st);
+    for (const t of targets) this.store(t, roots, st, adds);
+    return roots;
+  }
+
+  private store(target: SyntaxNode, roots: Roots, st: State, adds: boolean): void {
+    let key = this.keyOf(target, st);
+    if (key === undefined) {
+      // `d['k'] = v`, `a[0] = v`: the container now holds the value as well.
+      const object = target.type === 'subscript' || target.type === 'array_access' ? target.namedChild(0) : null;
+      key = object ? this.keyOf(object, st) : undefined;
+      if (key === undefined) return;
+      adds = true;
+    }
+    for (const r of roots) r.name ??= target.text;
+    // A Java name that is no local of the function is a field.
+    if (!this.python && target.type === 'identifier' && target.parent?.type === 'assignment_expression' && !st.names.has(key)) {
+      key = `this.${target.text}`;
+    }
+    st.names.set(key, adds ? union(st.names.get(key) ?? NONE, roots) : roots);
+  }
+
+  /** The value of the right side of an assignment, with the engine source named for the line. */
+  private read(node: SyntaxNode, target: string | undefined, st: State): Roots {
+    const before = this.neutral;
+    const roots = this.value(node, st);
+    if ([...roots].some(r => r.source) || this.neutral !== before || !READS.has(unwrap(node).type)) return roots;
+    for (let line = lineOf(node); line <= node.endPosition.row + 1; line++) {
+      const source = (this.sourcesByLine.get(line) ?? []).find(s => s.type !== 'interprocedural_param'
+        && (s.variable === undefined || s.variable === target));
+      if (source) return union(roots, new Set([this.fresh(node, source, st)]));
+    }
+    return roots;
+  }
+
+  // --- conditions ---------------------------------------------------------
+
+  /** `st` with the values marked that are harmless when `cond` is `holds`. */
+  private assume(cond: SyntaxNode, holds: boolean, st: State, rejects = false): State {
+    for (const r of this.facts(cond, holds, st)) st.checked.add(r);
+    if (rejects) {
+      // `if (n.contains("..") && strict) return`: the line rules credit the
+      // first test of a guard whatever follows it.
+      let first = unwrap(cond);
+      while (/^(?:binary_expression|boolean_operator)$/.test(first.type) && first.childForFieldName('left')) {
+        first = unwrap(first.childForFieldName('left')!);
+      }
+      if (!this.isEmptyTest(first)) for (const r of this.facts(first, holds, st)) st.checked.add(r);
+    }
+    return st;
+  }
+
+  private isEmptyTest(node: SyntaxNode): boolean {
+    const inner = node.type === 'not_operator' ? node.childForFieldName('argument') : node;
+    return !inner || !CALLS.has(inner.type) || /^(?:isEmpty|isBlank|equals)$/.test(callParts(inner).name);
+  }
+
+  private facts(node: SyntaxNode, holds: boolean, st: State): Roots {
+    return this.outcomes(node, st)[holds ? 0 : 1];
+  }
+
+  /** The values that are harmless when the condition is true, and when it is false. */
+  private outcomes(node: SyntaxNode, st: State): readonly [Roots, Roots] {
+    const cond = unwrap(node);
+    if (cond.type === 'unary_expression' || cond.type === 'not_operator') {
+      const inner = cond.childForFieldName('operand') ?? cond.childForFieldName('argument');
+      const negates = cond.type === 'not_operator' || cond.child(0)?.text === '!';
+      if (!inner || !negates) return [NONE, NONE];
+      const [yes, no] = this.outcomes(inner, st);
+      return [no, yes];
+    }
+    const left = cond.childForFieldName('left');
+    const right = cond.childForFieldName('right');
+    const operator = cond.childForFieldName('operator')?.text;
+    if (left && right && /^(?:&&|\|\||and|or)$/.test(operator ?? '')) {
+      const l = this.outcomes(left, st);
+      const r = this.outcomes(right, st);
+      const all = operator === '&&' || operator === 'and' ? 0 : 1;
+      const one = all === 0 ? 1 : 0;
+      // One of the two decides; the second only runs after the first went the other way.
+      const second = union(l[all], r[one]);
+      const either = new Set([...l[one]].filter(x => second.has(x)));
+      return all === 0 ? [union(l[0], r[0]), either] : [either, union(l[1], r[1])];
+    }
+    return [this.fact(cond, true, st), this.fact(cond, false, st)];
+  }
+
+  private fact(cond: SyntaxNode, holds: boolean, st: State): Roots {
+    const left = cond.childForFieldName('left');
+    const right = cond.childForFieldName('right');
+    const operator = cond.childForFieldName('operator')?.text;
+    if (left && right && cond.type === 'binary_expression') return this.compared(left, operator ?? '', right, holds, st);
+    if (cond.type === 'comparison_operator') {
+      const [a, b] = children(cond);
+      const op = squeeze(cond.childrenForFieldName('operators').map(o => o?.text ?? '').join(''));
+      return a && b && cond.namedChildCount === 2 ? this.compared(a, op, b, holds, st) : NONE;
+    }
+    if (CALLS.has(cond.type)) return this.tested(cond, holds, st);
+    // Python: an empty value is falsy.
+    return this.python && !holds ? this.tester(cond, st) : NONE;
+  }
+
+  private compared(a: SyntaxNode, operator: string, b: SyntaxNode, holds: boolean, st: State): Roots {
+    if (/^(?:==|is|!=|isnot)$/.test(operator)) {
+      const same = (operator === '==' || operator === 'is') === holds;
+      const [test, other] = isLiteral(a) ? [b, a] : [a, b];
+      if (this.python && other.type === 'none' && CALLS.has(test.type)) return this.tested(test, !same, st);
+      if (this.position(test) && /^-\s*1$/.test(other.text)) return same ? this.absent(test, st) : NONE;
+      return same && isLiteral(other) ? this.tester(test, st) : NONE;
+    }
+    if (/^(?:in|notin)$/.test(operator)) {
+      const fixed = /^[A-Z][A-Z0-9_]*$/.test(b.text)
+        || (/^(?:tuple|list|set)$/.test(b.type) && children(b).every(isLiteral));
+      return fixed && (operator === 'in') === holds ? this.tester(a, st) : NONE;
+    }
+    if (!this.position(a)) return NONE;
+    const limit = squeeze(b.text);
+    if ((operator === '<' && limit === '0' && holds) || (operator === '>=' && limit === '0' && !holds)
+      || (operator === '>' && limit === '-1' && !holds)) return this.absent(a, st);
+    return NONE;
+  }
+
+  /** `x.indexOf("..")` */
+  private position(node: SyntaxNode): boolean {
+    return node.type === 'method_invocation' && callParts(node).name === 'indexOf';
+  }
+
+  private absent(node: SyntaxNode, st: State): Roots {
+    const { receiver, args } = callParts(node);
+    return receiver && literalText(args[0])?.includes('..') ? this.tester(receiver, st) : NONE;
+  }
+
+  private tested(node: SyntaxNode, holds: boolean, st: State): Roots {
+    const { name, receiver, args } = callParts(node);
+    const told = this.checkedBy(node, st, holds ? 1 : 2);
+    if (told.size > 0) return told;
+    if (this.python) {
+      if (holds && /^(?:fullmatch|match)$/.test(name) && receiver?.text === 're' && args[1]) {
+        const pattern = literalText(args[0]);
+        return pattern !== undefined && this.isAllowList(pattern) ? this.tester(args[1], st) : NONE;
+      }
+      return holds && receiver && /^(?:isalnum|isdigit|isalpha|isidentifier|isnumeric|isdecimal)$/.test(name)
+        ? this.tester(receiver, st) : NONE;
+    }
+    if (!receiver) return NONE;
+    if (name === 'contains' && args[0]) {
+      if (!holds) return this.absent(node, st);
+      return /^[A-Z][A-Z0-9_]*$/.test(receiver.text) ? this.tester(args[0], st) : NONE;
+    }
+    if (!holds) return NONE;
+    if (name === 'matches' && args.length === 1) {
+      const pattern = literalText(args[0]);
+      return pattern !== undefined && this.isAllowList(pattern) ? this.tester(receiver, st) : NONE;
+    }
+    if (name === 'startsWith') {
+      const inDirectory = [...this.tester(receiver, st)].flatMap(r => {
+        const chain: Root[] = [];
+        for (let up: Root | undefined = r; up; up = up.parent) {
+          chain.push(up);
+          if (up.canonical) return chain;
+        }
+        return [];
+      });
+      return new Set(inDirectory);
+    }
+    if (/^(?:isEmpty|isBlank)$/.test(name)) return this.tester(args[0] ?? receiver, st);
+    if (/^equals(?:IgnoreCase)?$/.test(name) && args[0]) {
+      if (isLiteral(receiver)) return this.tester(args[0], st);
+      return isLiteral(args[0]) ? this.tester(receiver, st) : NONE;
+    }
+    return NONE;
+  }
+
+  /** The values of a tested expression; a name without one gets one here. */
+  private tester(node: SyntaxNode, st: State): Roots {
+    const inner = unwrap(node);
+    const neutral = this.neutral;
+    const roots = this.value(inner, st);
+    this.neutral = neutral;
+    const key = this.keyOf(inner, st);
+    if (roots.size > 0 || key === undefined) return roots;
+    const own = new Set([this.rootAt(inner, 'name', { line: lineOf(inner), name: inner.text })]);
+    st.names.set(key, own);
+    return own;
+  }
+}
+
+/** Arguments that hold the command or the code when passed by keyword. */
+const TEXT_KEYWORDS: ReadonlySet<string> = new Set(['args', 'cmd', 'command', 'source', 'code', 'popenargs']);
+
+function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
+  const method = (sink.method ?? '').split('.').pop();
+  const calls = [...walk.calls.values()].filter(c => c.method === method && sink.line >= c.rows[0] && sink.line <= c.rows[1]);
+  const exact = calls.filter(c => c.rows[0] === sink.line && c.column === sink.callColumn);
+  const matching = exact.length > 0 ? exact : calls;
+  if (matching.length === 0) return undefined;
+  const checked = new Map<string, GuardedValue>();
+  const unchecked = new Map<string, GuardedValue>();
+  const passed: GuardedValue[] = [];
+  const positions = sink.argPositions ?? [];
+  for (const call of matching) {
+    for (const r of call.passed) passed.push({ line: r.line, names: r.name === undefined ? [] : [r.name], source: r.source });
+    for (const arg of call.args) {
+      const dangerous = positions.length === 0
+        || (arg.keyword !== undefined ? TEXT_KEYWORDS.has(arg.keyword) : positions.includes(arg.position));
+      for (const [root, via] of arg.roots) {
+        const open = call.unchecked.has(root);
+        if (open && !dangerous) continue;
+        const names = [root.name, via].filter((n): n is string => n !== undefined);
+        const into = open ? unchecked : checked;
+        const key = `${root.line}:${names.join()}:${root.source ? 's' : ''}`;
+        if (!into.has(key)) into.set(key, { line: root.line, names, source: root.source });
+      }
+    }
+  }
+  const lines: [number, number] = [Math.min(...matching.map(c => c.rows[0])), Math.max(...matching.map(c => c.rows[1]))];
+  return { type: sink.type, line: sink.line, lines, checked: [...checked.values()], unchecked: [...unchecked.values()], passed };
+}
+
+/** True when a request value that nothing checked reaches the sink. */
+export function readsUnchecked(guarded: GuardedSink): boolean {
+  return guarded.unchecked.some(v => canReach(v, guarded.type));
+}
+
+/** Sources that the operator sets, not the caller: no reason to keep a guarded sink. */
+const OPERATOR_INPUT: ReadonlySet<string> = new Set(['env_input', 'env_var', 'config_param', 'constructor_field']);
+
+function canReach(value: GuardedValue, type: SinkType): value is GuardedValue & { source: TaintSource } {
+  const { source } = value;
+  if (!source || OPERATOR_INPUT.has(source.type)) return false;
+  return source.type === 'interprocedural_param' || (canSourceReachSink(source.type, type) && sourceSemanticsAllowed(source, type));
+}
+
+/**
+ * The guarded values of a Java or Python file. The walk runs on the first
+ * lookup for a sink type, so a file without a guard costs nothing.
+ *
+ * @param isAllowList does the whole pattern admit only listed characters?
+ */
+export function guardedValues(root: SyntaxNode, language: string, isAllowList: (pattern: string) => boolean): GuardedValues {
+  return (sources, sanitizers) => {
+    const walks = new Map<SinkType, ValueWalk>();
+    return sink => {
+      let walk = walks.get(sink.type);
+      if (!walk) walks.set(sink.type, walk = new ValueWalk(root, language, sink.type, sources, sanitizers, isAllowList).run());
+      return lookup(walk, sink);
+    };
+  };
+}
+
+/**
+ * Drops the flows that report a checked value at a sink that stays because of
+ * an unchecked one. The engine may have reported the sink for the checked
+ * value only; then the unchecked one takes its place, unless `isDropped` says
+ * that the engine drops a flow through this variable.
+ */
+export function reportUncheckedValues(
+  flows: TaintFlowInfo[], sinks: readonly GuardedSink[], isDropped: (variable: string, sink: GuardedSink, sourceLine: number) => boolean,
+): TaintFlowInfo[] {
+  const byPlace = new Map<string, GuardedSink>();
+  for (const sink of sinks) {
+    const key = `${sink.type}:${sink.line}`;
+    const known = byPlace.get(key);
+    byPlace.set(key, known ? {
+      ...known, passed: [...known.passed, ...sink.passed], unchecked: [...known.unchecked, ...sink.unchecked],
+    } : sink);
+  }
+  if (byPlace.size === 0) return flows;
+  const dropped = new Map<string, TaintFlowInfo>();
+  const kept = flows.filter(flow => {
+    const key = `${flow.sink_type}:${flow.sink_line}`;
+    const sink = byPlace.get(key);
+    if (!sink || !startsAt(flow, sink.passed)) return true;
+    if (startsAt(flow, sink.unchecked)) {
+      const names = flow.path.map(step => step.variable);
+      const reads = (values: GuardedValue[]): boolean => values.some(v => v.names.some(n => names.includes(n)));
+      if (!reads(sink.passed) || reads(sink.unchecked)) return true;
+    }
+    if (!dropped.has(key)) dropped.set(key, flow);
+    return false;
+  });
+  for (const [key, flow] of dropped) {
+    const sink = byPlace.get(key)!;
+    const open = sink.unchecked.filter(v => canReach(v, sink.type));
+    const within = (line: number): boolean => line >= sink.lines[0] && line <= sink.lines[1];
+    const inline = open.some(v => within(v.line));
+    if (kept.some(f => `${f.sink_type}:${f.sink_line}` === key
+      && (startsAt(f, open) || (inline && within(f.source_line))))) continue;
+    const seen = new Set<string>();
+    for (const value of open) {
+      const first = value.names[0] ?? '<inline>';
+      if (seen.has(`${value.line}:${first}`)) continue;
+      seen.add(`${value.line}:${first}`);
+      const last = value.names[value.names.length - 1] ?? first;
+      if (isDropped(last, sink, value.line)) continue;
+      kept.push({
+        ...flow,
+        source_line: value.line,
+        source_type: value.source!.type,
+        path: [
+          { variable: first, line: value.line, type: 'source' },
+          { variable: last, line: sink.line, type: 'sink' },
+        ],
+      });
+    }
+  }
+  return kept;
+}
+
+const startsAt = (flow: TaintFlowInfo, values: readonly GuardedValue[]): boolean =>
+  values.some(v => v.line === flow.source_line);
