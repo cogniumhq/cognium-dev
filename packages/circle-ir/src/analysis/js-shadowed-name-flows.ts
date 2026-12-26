@@ -192,6 +192,48 @@ function importsName(decl: SyntaxNode, name: string): boolean {
   return found;
 }
 
+/**
+ * Per-run cache of what a function body hoists and what a block declares, by
+ * scope node id and `hoists <name>` / `block <name>`. Every flow and every receiver resolves names up to
+ * the file's top level, which is otherwise walked again for each lookup.
+ */
+let scopeCache: Map<number, Map<string, Binding | null>> | null = null;
+
+function cachedInScope(scope: SyntaxNode, key: string, compute: () => Binding | null): Binding | null {
+  if (!scopeCache) return compute();
+  let byKey = scopeCache.get(scope.id);
+  if (!byKey) scopeCache.set(scope.id, byKey = new Map());
+  const hit = byKey.get(key);
+  if (hit !== undefined) return hit;
+  const value = compute();
+  byKey.set(key, value);
+  return value;
+}
+
+/** The binding `name` has among the statements of block `p` (and, for the file, its hoisted names); null when none. */
+function blockBinding(p: SyntaxNode, name: string): Binding | null {
+  const stmts = p.type === 'switch_body' ? named(p).flatMap((c) => named(c)) : named(p);
+  for (const s of stmts) {
+    const decl = s.type === 'export_statement' ? s.childForFieldName('declaration') : s;
+    if (!decl) continue;
+    if (decl.type === 'lexical_declaration') {
+      for (const d of named(decl)) {
+        if (d.type === 'variable_declarator' && patternNames(d.childForFieldName('name')).has(name)) {
+          return { kind: 'lexical', declarator: d, declaration: decl };
+        }
+      }
+    } else if ((FUNCTION_DECLARATIONS.has(decl.type) || decl.type === 'class_declaration') && decl.childForFieldName('name')?.text === name) {
+      return { kind: 'other' };
+    } else if (decl.type === 'import_statement' && importsName(decl, name)) {
+      return { kind: 'import' };
+    }
+  }
+  if (p.type === 'program' && hoists(p, name)) return { kind: 'other' };
+  return null;
+}
+
+const HOISTED: Binding = { kind: 'other' };
+
 /** The binding a read of `name` at `id` resolves to; null when the file does not declare it. */
 function resolve(id: SyntaxNode, name: string): Binding | null {
   let child = id;
@@ -203,25 +245,11 @@ function resolve(id: SyntaxNode, name: string): Binding | null {
       }
       if (p.type !== 'arrow_function' && !FUNCTION_DECLARATIONS.has(p.type) && p.childForFieldName('name')?.text === name) return { kind: 'other' };
       const body = p.childForFieldName('body');
-      if (body && hoists(body, name)) return { kind: 'other' };
+      if (body && cachedInScope(body, `hoists ${name}`, () => (hoists(body, name) ? HOISTED : null))) return { kind: 'other' };
     } else if (p.type === 'statement_block' || p.type === 'program' || p.type === 'switch_body' || p.type === 'class_body') {
-      const stmts = p.type === 'switch_body' ? named(p).flatMap((c) => named(c)) : named(p);
-      for (const s of stmts) {
-        const decl = s.type === 'export_statement' ? s.childForFieldName('declaration') : s;
-        if (!decl) continue;
-        if (decl.type === 'lexical_declaration') {
-          for (const d of named(decl)) {
-            if (d.type === 'variable_declarator' && patternNames(d.childForFieldName('name')).has(name)) {
-              return { kind: 'lexical', declarator: d, declaration: decl };
-            }
-          }
-        } else if ((FUNCTION_DECLARATIONS.has(decl.type) || decl.type === 'class_declaration') && decl.childForFieldName('name')?.text === name) {
-          return { kind: 'other' };
-        } else if (decl.type === 'import_statement' && importsName(decl, name)) {
-          return { kind: 'import' };
-        }
-      }
-      if (p.type === 'program' && hoists(p, name)) return { kind: 'other' };
+      const scope = p;
+      const found = cachedInScope(scope, `block ${name}`, () => blockBinding(scope, name));
+      if (found) return found;
     } else if (p.type === 'for_in_statement') {
       const left = p.childForFieldName('left');
       if (p.childForFieldName('right')?.id !== child.id && p.childForFieldName('kind') !== null && left && patternNames(left).has(name)) {
@@ -425,8 +453,13 @@ export function dropJsShadowedNameFlows(
   sinks: readonly TaintSink[],
   root: SyntaxNode,
 ): TaintFlowInfo[] {
+  const sourcesByLine = new Map<number, TaintSource[]>();
+  for (const s of sources) {
+    const list = sourcesByLine.get(s.line);
+    if (list) list.push(s); else sourcesByLine.set(s.line, [s]);
+  }
   const nameOf = (f: TaintFlowInfo): string | null => {
-    const vars = new Set(sources.filter((s) => s.line === f.source_line && s.type === f.source_type && s.variable).map((s) => s.variable!));
+    const vars = new Set((sourcesByLine.get(f.source_line) ?? []).filter((s) => s.type === f.source_type && s.variable).map((s) => s.variable!));
     if (vars.size !== 1) return null;
     const [v] = vars;
     return IDENT_RE.test(v) ? v : null;
@@ -439,21 +472,50 @@ export function dropJsShadowedNameFlows(
   if (opaqueFile) return flows;
 
   const argumentsCache = new Map<number, boolean>();
+  scopeCache = new Map();
+  try {
+    return filterCleared(flows, candidates, sinks, root, nameOf, argumentsCache);
+  } finally {
+    scopeCache = null;
+  }
+}
+
+function filterCleared(
+  flows: TaintFlowInfo[],
+  candidates: readonly TaintFlowInfo[],
+  sinks: readonly TaintSink[],
+  root: SyntaxNode,
+  nameOf: (f: TaintFlowInfo) => string | null,
+  argumentsCache: Map<number, boolean>,
+): TaintFlowInfo[] {
+  const callsByLine = new Map<string, SyntaxNode[]>();
+  const cleanCalls = new Map<number, boolean>();
+  const sinksByLine = new Map<number, TaintSink[]>();
+  for (const s of sinks) {
+    const list = sinksByLine.get(s.line);
+    if (list) list.push(s); else sinksByLine.set(s.line, [s]);
+  }
   const cleared = (f: TaintFlowInfo): boolean => {
     const name = nameOf(f)!;
-    const lineSinks = sinks.filter((s) => s.line === f.sink_line && s.type === f.sink_type);
+    const lineSinks = (sinksByLine.get(f.sink_line) ?? []).filter((s) => s.type === f.sink_type);
     const methods = new Set(lineSinks.filter((s) => s.method).map((s) => s.method!.replace(/\(\)$/, '').split('.').pop()!));
     if (methods.size === 0) return false;
-    const calls = sinkCalls(root, f.sink_line, methods);
+    const callsKey = `${f.sink_line}|${[...methods].sort().join(',')}`;
+    let calls = callsByLine.get(callsKey);
+    if (!calls) callsByLine.set(callsKey, calls = sinkCalls(root, f.sink_line, methods));
     if (calls.length === 0) return false;
     // Every sink of this type on the line must be one of the calls examined.
     if (!lineSinks.every((s) => sinkIsExamined(s, calls))) return false;
     for (const call of calls) {
       let readsName = false;
       walk(call, (n) => { if ((n.type === 'identifier' || n.type === 'shorthand_property_identifier') && n.text === name && !isBindingPosition(n)) readsName = true; }, true);
-      if (!readsName || readsArguments(call, argumentsCache) || !callReadsOnlyCleanValues(call)) return false;
+      if (!readsName || readsArguments(call, argumentsCache)) return false;
+      let clean = cleanCalls.get(call.id);
+      if (clean === undefined) cleanCalls.set(call.id, clean = callReadsOnlyCleanValues(call));
+      if (!clean) return false;
     }
     return true;
   };
-  return flows.filter((f) => !candidates.includes(f) || !cleared(f));
+  const isCandidate = new Set(candidates);
+  return flows.filter((f) => !isCandidate.has(f) || !cleared(f));
 }
