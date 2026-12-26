@@ -1378,29 +1378,39 @@ export function jsRawReachFinder(
     return v === null ? undefined : { text: v, endLine: endLines.get(def.id) ?? def.line };
   };
   const memo = new Map<string, boolean>();
-  const raw = (defId: number, sourceLine: number, sinkType: string, budget: { n: number; out: boolean }, onPath: Set<number>): boolean => {
-    const key = `${defId}|${sourceLine}|${sinkType}`;
-    const known = memo.get(key);
-    if (known !== undefined) return known;
-    if (onPath.has(defId)) return false;
-    if (--budget.n < 0) { budget.out = true; return false; }
-    const def = graph.defById.get(defId);
-    if (!def || def.line < sourceLine) return false;
-    onPath.add(defId);
-    const value = valueOf(def);
-    const compound = isCompoundDef(def, lineText(def.line));
-    let sans: TaintSanitizer[] = [];
-    for (let l = def.line; l <= (value?.endLine ?? def.line); l++) {
-      for (const san of sanitizersByLine.get(l) ?? []) {
-        if (isJsNumericConversion(san) || sanitizerCoversSink(san, sinkType)) sans.push(san);
+  /** A definition whose predecessors are being walked: the next one to try is `kept[next]`. */
+  interface Frame { defId: number; key: string; kept: DFGDef[]; next: number }
+  // #1908: the walk keeps its own stack, so a chain of any length cannot overflow the call stack.
+  const raw = (startId: number, sourceLine: number, sinkType: string, budget: { n: number; out: boolean }, onPath: Set<number>): boolean => {
+    const stack: Frame[] = [];
+    const finish = (defId: number, key: string, result: boolean): boolean => {
+      onPath.delete(defId);
+      if (budget.n >= 0) memo.set(key, result);
+      return result;
+    };
+    /** The answer for `defId` when it needs no walk of its predecessors; otherwise its frame is pushed. */
+    const enter = (defId: number): boolean | undefined => {
+      const key = `${defId}|${sourceLine}|${sinkType}`;
+      const known = memo.get(key);
+      if (known !== undefined) return known;
+      if (onPath.has(defId)) return false;
+      if (--budget.n < 0) { budget.out = true; return false; }
+      const def = graph.defById.get(defId);
+      if (!def || def.line < sourceLine) return false;
+      onPath.add(defId);
+      const value = valueOf(def);
+      const compound = isCompoundDef(def, lineText(def.line));
+      let sans: TaintSanitizer[] = [];
+      for (let l = def.line; l <= (value?.endLine ?? def.line); l++) {
+        for (const san of sanitizersByLine.get(l) ?? []) {
+          if (isJsNumericConversion(san) || sanitizerCoversSink(san, sinkType)) sans.push(san);
+        }
       }
-    }
-    let result = false;
-    if (value) sans = sans.filter(san => sanitizerCalledIn(san, value.text));
-    // #1778: a sanitizer called in a callback written in the value
-    // (`.map((c) => escapeHtml(c))`) may clean every element; unsure.
-    const inCallback = !!value && sans.some(san => !isJsNumericConversion(san)) && /=>|\bfunction\b/.test(value.text);
-    if (!inCallback && (value || sans.length === 0)) {
+      if (value) sans = sans.filter(san => sanitizerCalledIn(san, value.text));
+      // #1778: a sanitizer called in a callback written in the value
+      // (`.map((c) => escapeHtml(c))`) may clean every element; unsure.
+      const inCallback = !!value && sans.some(san => !isJsNumericConversion(san)) && /=>|\bfunction\b/.test(value.text);
+      if (inCallback || (!value && sans.length > 0)) return finish(defId, key, false);
       const masked = sans.length > 0 && value ? maskSanitizerCalls(value.text, callRefsOf(sans)) : undefined;
       const kept: DFGDef[] = [];
       for (const chain of graph.chainsByToDef.get(defId) ?? []) {
@@ -1415,15 +1425,22 @@ export function jsRawReachFinder(
         if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(maskJsLiterals(masked) ?? blankStringLiterals(masked), pred.variable)) continue;
         kept.push(pred);
       }
-      if (def.line === sourceLine) {
-        result = sans.length === 0 || kept.some(p => p.kind === 'param');
-      } else {
-        result = kept.some(p => raw(p.id, sourceLine, sinkType, budget, onPath));
+      if (def.line === sourceLine) return finish(defId, key, sans.length === 0 || kept.some(p => p.kind === 'param'));
+      stack.push({ defId, key, kept, next: 0 });
+      return undefined;
+    };
+    // `answer` is what the last definition entered gave, or undefined right after a frame is pushed.
+    let answer = enter(startId);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      if (answer !== true && top.next < top.kept.length) {
+        answer = enter(top.kept[top.next++]!.id);
+        continue;
       }
+      stack.pop();
+      answer = finish(top.defId, top.key, answer === true);
     }
-    onPath.delete(defId);
-    if (budget.n >= 0) memo.set(key, result);
-    return result;
+    return answer === true;
   };
   return (starts, useLine, sourceLine, sinkType) => {
     const budget = { n: RAW_REACH_BUDGET, out: false };
@@ -1440,10 +1457,7 @@ export function jsRawReachFinder(
   };
 }
 
-/**
- * Definitions `jsRawReachFinder` visits per question. Each one is a level of
- * recursion, so this also bounds the stack it uses.
- */
+/** Definitions `jsRawReachFinder` visits per question. */
 const RAW_REACH_BUDGET = 1024;
 
 /**
@@ -2605,6 +2619,9 @@ function jsBindingsWithoutDef(code: string): Set<string> {
   return names;
 }
 
+/** How many names `isCounted` judges inside one another before it answers no. */
+const MAX_COUNTED_DEPTH = 200;
+
 /** The JS/TS bindings of a file that `jsOperandVerdict` asks about. */
 function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
   const defined = new Set(graph.ir.dfg.defs.map(d => d.variable));
@@ -2643,12 +2660,18 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
   const counted = new Map<string, boolean>();
   const mayHold = new Map<string, boolean>();
   const requestRead = new Map<string, boolean>();
+  // #1908: names judged inside one another; past `MAX_COUNTED_DEPTH` a name is
+  // not counted, as for a name that reads itself, so a long chain of locals
+  // cannot overflow the call stack.
+  let countedDepth = 0;
   const scope: JsOperandScope = {
     isCounted(name) {
       let v = counted.get(name);
       if (v === undefined) {
+        if (countedDepth >= MAX_COUNTED_DEPTH) return false;
         // A value that reads the name itself is judged without it.
         counted.set(name, false);
+        countedDepth++;
         const defs = defsByName.get(name) ?? [];
         // Every definition of the name in the file, so `if (…) ids = ids.split(',')`
         // after `let ids = req.query.ids` does not qualify.
@@ -2662,6 +2685,7 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
           const value = jsAssignedValueText(d, lineText);
           return value !== undefined && jsValueIsCounted(value, scope);
         }) && assigned > 0;
+        countedDepth--;
         counted.set(name, v);
       }
       return v;

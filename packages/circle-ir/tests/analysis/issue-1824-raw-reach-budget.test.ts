@@ -3,7 +3,8 @@
  * reaches a sink beside a numeric conversion. It stopped after 256
  * definitions and then credited the conversion, so a raw value on a long chain
  * was dropped. It now visits more definitions, and when it still runs out the
- * flow is kept.
+ * flow is kept. The walk keeps its own stack, so no chain overflows the call
+ * stack (#1908 review).
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/index.js';
@@ -43,6 +44,13 @@ async function sqlFlows(code: string): Promise<number> {
 }
 
 describe('#1824 a raw value on a long chain beside a numeric conversion', () => {
+  // #1908 review: first in the file, so the call stack is as fresh as in a new
+  // process. The walk keeps its own stack, so a chain far past its budget
+  // cannot overflow the call stack.
+  it('is reported through 5,000 chained locals, far past the walk budget', async () => {
+    expect(await sqlFlows(chained(5000))).toBeGreaterThan(0);
+  }, 120_000);
+
   it.each([100, 250, 300, 600])('is reported through %i chained locals', async (n) => {
     expect(await sqlFlows(chained(n))).toBeGreaterThan(0);
   });
