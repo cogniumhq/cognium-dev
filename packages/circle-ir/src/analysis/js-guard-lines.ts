@@ -168,14 +168,24 @@ function readsUnguarded(code: string, guarded: ReadonlySet<string>, taint: JsGua
 /** A name given to an HTML encoder; group 1 is the name the call goes to. */
 const HTML_ENCODED =
   /(?<![\w$.])(?:(escapeHtml|escapeHTML|sanitizeHtml)|(validator)\s*\.\s*escape|(he)\s*\.\s*encode)\s*\(\s*[A-Za-z_$][\w$]*\s*\)/g;
-/** What can turn encoded text back: a decoder, or a replacement in the text. */
-const UNDOES_ENCODING = /(?:decode\w*|unescape\w*|parse\w*|replace(?:All)?|split)\s*\(/i;
+/** What can turn encoded text back or build text that is not read here: a decoder, a replacement, `.concat(…)`. */
+const UNDOES_ENCODING = /(?:decode\w*|unescape\w*|parse\w*|replace(?:All)?|split|concat|join)\s*\(/i;
 /**
  * HTML where encoding a value does not make it safe: a script, a style, an
  * event handler, an attribute without quotes, and one that holds a URL when
  * the value is the start of it (`javascript:…`).
  */
 const ENCODING_IS_NOT_ENOUGH = /<\s*(?:script|style)\b|\bstyle\s*=|\bon[a-z]+\s*=|\bsrcdoc\s*=|\burl\s*=|javascript\s*:|[\s"'`][\w:-]+\s*=\s*(?:\$\{|["'`]\s*\+)|\b(?:href|src|action|formaction|data|content|cite|poster|background|to|from|values)\s*=\s*\\?["']\s*(?:\$\{|["'`]\s*\+)/i;
+/** A tag or attribute whose name is a value: `<${n}>`, `<a ${n}="…">`, `'<' + n`. */
+const NAMED_BY_A_VALUE = /<\/?\s*(?:\$\{|["'`]\s*\+)|\}\s*=|\+\s*\\?["'`]\s*=/;
+/** Text written in pieces: `'<scr' + 'ipt>'`. */
+const JOINED_TEXT = /(["'`])\s*\+\s*(["'`])/g;
+
+/** Can this source text put a value in a place where encoding it is not enough? */
+function encodingIsNotEnough(raw: string): boolean {
+  if (/\.\s*(?:concat|join)\s*\(/.test(raw)) return true;
+  return [raw, raw.replace(JOINED_TEXT, '')].some((text) => ENCODING_IS_NOT_ENOUGH.test(text) || NAMED_BY_A_VALUE.test(text));
+}
 
 /**
  * Whether the file makes `name` something else than the encoder of a library:
@@ -200,7 +210,7 @@ function isOwnName(code: string, name: string): boolean {
  * a command such a value is still raw.
  */
 function withoutHtmlEncoded(text: string, below: number, raw: string, known: ReadonlySet<string>, file: JsEncoderFile): string | undefined {
-  if (UNDOES_ENCODING.test(text) || ENCODING_IS_NOT_ENOUGH.test(raw)) return undefined;
+  if (UNDOES_ENCODING.test(text) || encodingIsNotEnough(raw)) return undefined;
   const masked = text.replace(HTML_ENCODED, (call: string, a: string | undefined, b: string | undefined, c: string | undefined, at: number) => {
     if (/^\s*(?:\?\.|\.|\[)/.test(text.slice(at + call.length)) || file.isOwn((a ?? b ?? c)!)) return call;
     // The calls around it: only the sink's own.
@@ -231,22 +241,35 @@ interface JsEncoderFile {
   isOwn: (name: string) => boolean;
   /** Is the name assigned text in which encoding a value is not enough? */
   opensContext: (name: string) => boolean;
+  /**
+   * May a part of the page be written before line `l` (0-based)? A `write(…)`
+   * above can have opened a script or a tag that this line goes on in.
+   */
+  writtenBefore: (l: number) => boolean;
 }
 
 function jsEncoderFile(lines: readonly string[], code: readonly string[]): JsEncoderFile {
   const own = new Map<string, boolean>();
   const opens = new Map<string, boolean>();
+  let firstWrite: number | undefined;
   const once = (cache: Map<string, boolean>, name: string, find: () => boolean): boolean => {
     let answer = cache.get(name);
     if (answer === undefined) cache.set(name, (answer = find()));
     return answer;
   };
   return {
+    writtenBefore: (l) => {
+      if (firstWrite === undefined) {
+        const at = code.findIndex((line) => /\.\s*write\s*\(/.test(line));
+        firstWrite = at < 0 ? Infinity : at;
+      }
+      return firstWrite < l;
+    },
     isOwn: (name) => once(own, name, () => isOwnName(code.join('\n'), name)),
     opensContext: (name) => once(opens, name, () => {
       const assigned = new RegExp(String.raw`(?<![\w$.])${name.replace(/\$/g, '\\$')}\s*(?::[^=]*)?[-+*/%&|^?]*=(?![=>])`);
       return code.some((line, l) => assigned.test(line)
-        && ENCODING_IS_NOT_ENOUGH.test(lines.slice(l, l + continuedFrom(code, l, '\n').split('\n').length).join('\n')));
+        && encodingIsNotEnough(lines.slice(l, l + continuedFrom(code, l, '\n').split('\n').length).join('\n')));
     }),
   };
 }
@@ -767,7 +790,8 @@ export function jsGuardCoveredLines(
     const below = text.indexOf('\n');
     if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) {
       const raw = lines.slice(l, l + whole.split('\n').length).join('\n');
-      const html = withoutHtmlEncoded(text, below, raw, clean, encoders);
+      const html = encoders.writtenBefore(l) || /\.\s*write\s*\(.*\.\s*(?:write|send|end)\s*\(/.test(text.slice(0, below))
+        ? undefined : withoutHtmlEncoded(text, below, raw, clean, encoders);
       readsBelow.set(l + 1, html === undefined || readsUnguarded(html, clean, taint) ? 'raw' : 'html-encoded');
     }
   }

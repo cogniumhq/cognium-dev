@@ -95,6 +95,15 @@ describe('cognium-dev #1879 escaped m below a checked n', () => {
     ['a script opened from a local', "  const open = '<script>';\n  res.send(`<p>${n}</p>\n${open}${escapeHtml(m)}</script>`);"],
     ['a script opened in a value made from n', "  const top = '<p>' + n + '</p><script>';\n  res.send(`${top}\n${escapeHtml(m)}</script>`);"],
     ['a script opened in a local over two lines', "  const open = '<p>' +\n    '<script>';\n  res.send(`${n}${open}\n${escapeHtml(m)}</script>`);"],
+    ['a script opened by an earlier write', "  res.write('<script>');\n  res.send(`<p>${n}</p>\n${escapeHtml(m)}</script>`);"],
+    ['a script opened by a write on the same line', "  res.write('<script>'); res.end(`<p>${n}</p>\n${escapeHtml(m)}</script>`);"],
+    ['an attribute opened by an earlier write', "  res.write('<a href=\"');\n  res.end(`${escapeHtml(m)}\">${n}</a>\n${escapeHtml(m)}`);"],
+    ['a script written in two pieces', "  res.send('<p>' + n + '</p><scr' + 'ipt>' +\n    escapeHtml(m) + '</script>');"],
+    ['a script joined with concat', "  res.send(('<p>' + n).concat('<scr', 'ipt>') +\n    escapeHtml(m));"],
+    ['a local joined with concat', "  const top = '<p>'.concat('<scr', 'ipt>');\n  res.send(`${n}${top}\n${escapeHtml(m)}</script>`);"],
+    ['the checked value as the name of a tag', '  res.send(`<${n}>\n${escapeHtml(m)}</${n}>`);'],
+    ['the checked value as the name of an attribute', '  res.send(`<a ${n}=\n"${escapeHtml(m)}">x</a>`);'],
+    ['the name of an attribute, concatenated', '  res.send("<a " + n + "=\\"" +\n    escapeHtml(m) + "\\">x</a>");'],
     ['text that is not known', '  res.send(`<p>${n}</p>${layout.top}\n${escapeHtml(m)}`);'],
   ])('still reported: %s', async (_name, body) => {
     expect(await count(body, 'xss')).toBeGreaterThan(0);
