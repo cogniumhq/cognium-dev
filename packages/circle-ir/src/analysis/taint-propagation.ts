@@ -419,6 +419,7 @@ export function propagateTaint(
                       callsAtSink,
                       sanitizersByLine.get(sink.line) ?? [],
                       sink.type,
+                      jsLike ? sinks : undefined,
                     )
                   ) {
                     const stripped = new Map(sanMap);
@@ -2184,6 +2185,85 @@ function blankStringLiterals(expr: string): string {
     .replace(/'(?:[^'\\]|\\.)*'/g, "''");
 }
 
+/** The calls in `text`, by the parts of what is called: `['res', 'write']`; `['', 'send']` after a call. */
+function calledPaths(text: string): string[][] {
+  return [...text.matchAll(/([\w$.]+)\s*(\()?/g)].filter((word) => word[2]).map((word) => word[1]!.split('.'));
+}
+
+/** The end of the `(…)` that opens at `open`, or -1. */
+function closingParen(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * #1842: does the raw `variable` stay outside the sanitizer calls of a JS/TS
+ * callback that is written on the sink's line
+ * (`app.get('/x', (req, res) => { …; res.send(clean(req.query.a)); … })`)?
+ * Undefined when `expr` is no callback.
+ *
+ * The parameters and the test of an `if` put nothing into a sink that is not in
+ * the test itself. Neither does
+ * a plain call on something that no sink of this type is called on
+ * (`count(req.query.id);`), but what it is called on may keep the value (`rows.push(a);`), as a local does
+ * (`const b = req.query.b;`). A raw read anywhere else counts.
+ */
+function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: string, sinkMethods: ReadonlySet<string>): boolean | undefined {
+  const head = /^\s*(?:async\s+)?(?:function\b[^(]*\([^()]*\)|(?:\([^()]*\)|[\w$]+)\s*=>)/.exec(expr);
+  if (!head) return undefined;
+  const statements = blankStringLiterals(expr.slice(head[0].length)).split(';').flatMap((statement) => {
+    const tests: Array<{ text: string; sanitizes: boolean; isTest: boolean }> = [];
+    let text = maskSanitizerCalls(statement, refs);
+    const sanitizes = text !== statement;
+    for (;;) {
+      text = text.replace(/^[\s{}]+/, '').replace(/^else\b/, '').trimStart();
+      const test = /^if\s*\(/.exec(text);
+      const end = test ? closingParen(text, test[0].length - 1) : -1;
+      if (end < 0) break;
+      tests.push({ text: text.slice(test![0].length, end), sanitizes: false, isTest: true });
+      text = text.slice(end + 1);
+    }
+    return [...tests, { text, sanitizes, isTest: false }];
+  });
+  // What a sink on the line is called on (`res`): another call on it may write too.
+  const isSink = (path: readonly string[]): boolean => sinkMethods.has(path[path.length - 1]!);
+  const written = new Set(statements.flatMap(({ text }) => calledPaths(text)).filter((path) => path.length > 1 && isSink(path)).map((path) => path[0]!));
+  const names = new Set([variable]);
+  // Twice: in a loop, a statement can read what a later one keeps.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const { text, sanitizes, isTest } of statements) {
+      if (![...names].some((name) => readsName(text, name))) continue;
+      if (sanitizes || calledPaths(text).some((path) => isSink(path) || (path.length > 1 && written.has(path[0]!)))) return true;
+      if (isTest) {
+        if (/(?<![=!<>])=(?![=>])/.test(text)) return true;
+        continue;
+      }
+      const local = /^(?:const|let|var)\s+([\w$]+|\{[\w$\s,:]*\}|\[[\w$\s,]*\])\s*=([^=;,{}]*)$/.exec(text);
+      const call = local ? null : /^(?:await\s+)?([\w$]+)(?:\.[\w$]+)*\s*\([^{}=]*\)[\s}]*$/.exec(text);
+      if (local) for (const name of local[1]!.match(/[\w$]+/g) ?? []) names.add(name);
+      else if (call) names.add(call[1]!);
+      else return true;
+    }
+  }
+  return false;
+}
+
+/** The names of the calls that are sinks of `sinkType` on `line`; undefined when one is not a call by name. */
+function sinkMethodsOn(sinks: readonly TaintSink[], line: number, sinkType: string): ReadonlySet<string> | undefined {
+  const methods = new Set<string>();
+  for (const sink of sinks) {
+    if (sink.line !== line || sink.type !== sinkType) continue;
+    const name = (sink.method ?? '').replace('()', '').split('.').pop()!;
+    if (!/^[\w$]+$/.test(name)) return undefined;
+    methods.add(name);
+  }
+  return methods.size > 0 ? methods : undefined;
+}
+
 /**
  * True when `variable` still appears in a sink-call argument after covering
  * sanitizer calls on that line are removed (cognium-dev#641).
@@ -2191,12 +2271,15 @@ function blankStringLiterals(expr: string): string {
  * `println(escapeHtml4(a) + b)` keeps `b`. `escapeHtml4(a) + escapeHtml4(b)`
  * keeps nothing. The sanitizer call itself is skipped, so its own argument
  * is not a raw operand.
+ *
+ * `jsSinks`: the sinks of a JS/TS file, for a callback on the sink's line.
  */
 export function identifierOutsideSanitizerCalls(
   variable: string,
   calls: CallInfo[],
   sanitizers: TaintSanitizer[],
   sinkType: string,
+  jsSinks?: readonly TaintSink[],
 ): boolean {
   if (!/^[A-Za-z_$][\w$]*$/.test(variable)) return false;
   const refs = sanitizerCallRefs(sanitizers, sinkType);
@@ -2204,6 +2287,7 @@ export function identifierOutsideSanitizerCalls(
   const re = new RegExp(
     `(?:^|[^A-Za-z0-9_$])${variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
   );
+  let wrapped = false;
   for (const call of calls) {
     if (refs.some(r => r.methodName === call.method_name)) continue;
     // A same-line guard (`IsLocalUrl(next); Redirect(next)`) is not a
@@ -2217,13 +2301,50 @@ export function identifierOutsideSanitizerCalls(
     if (!masked.some(m => m.masked !== m.expr)) continue;
     for (const m of masked) {
       if (!m.masked) continue;
+      if (jsSinks && m.masked !== m.expr) {
+        const methods = sinkMethodsOn(jsSinks, call.location.line, sinkType);
+        const raw = methods && jsCallbackReadsRaw(m.expr, refs, variable, methods);
+        if (raw) return true;
+        if (raw === false) continue;
+      }
       // A sibling that passes only the value's length (`len(s)`,
       // `s.length()`, `s.size()`) carries no attacker-controlled text.
       const text = m.masked === m.expr ? maskLengthOf(m.masked) : m.masked;
       if (re.test(blankStringLiterals(text))) return true;
     }
+    wrapped ||= masked.some(m => m.masked !== m.expr && re.test(blankStringLiterals(m.expr)));
   }
-  return false;
+  // #1842: `res.write(clean(a)); res.write(a);` on one line. Not after
+  // `a = clean(a);`.
+  if (!wrapped || !jsSinks) return false;
+  const line = calls[0]!.location.line;
+  const methods = sinkMethodsOn(jsSinks, line, sinkType);
+  const code = jsSinks.find(s => s.line === line && s.code)?.code;
+  if (!methods || !code || new RegExp(`(?<![\\w$.])${variable.replace(/\$/g, '\\$')}\\s*=(?![=>])`).test(blankStringLiterals(code))) return false;
+  return calls.some(call => methods.has(call.method_name) && call.arguments.some(({ expression }) =>
+    !!expression && maskSanitizerCalls(expression, refs) === expression && !/=>|\bfunction\b/.test(expression) &&
+    re.test(blankStringLiterals(maskLengthOf(expression)))));
+}
+
+/**
+ * #1842: `identifierOutsideSanitizerCalls` for a JS/TS request read written in
+ * the sink call itself. It has no variable; its object (`req` of `req.query.a`)
+ * is the operand to check.
+ */
+export function jsInlineReadOutsideSanitizerCalls(
+  flow: { source_line: number; sink_type: string },
+  sources: readonly TaintSource[],
+  calls: CallInfo[],
+  sanitizers: TaintSanitizer[],
+  sinks: readonly TaintSink[],
+): boolean {
+  const roots = new Set<string>();
+  for (const source of sources) {
+    const root = source.line === flow.source_line && !source.variable
+      ? /^([A-Za-z_$][\w$]*)[?.[][^\s()]*(?:\(\))?(?: in |$)/.exec(source.location ?? '')?.[1] : undefined;
+    if (root) roots.add(root);
+  }
+  return [...roots].some(root => identifierOutsideSanitizerCalls(root, calls, sanitizers, flow.sink_type, sinks));
 }
 
 /**
