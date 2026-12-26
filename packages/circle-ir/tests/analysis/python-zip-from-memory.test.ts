@@ -61,6 +61,8 @@ describe('Python: an archive in memory', () => {
     ['read in a nested function', `def b(data):\n    def helper():\n        return zipfile.ZipFile(data).testzip()\n    return helper()\n`],
     ['over several rows, back at the margin', `def b(\n  k,\n  data,\n):\n    names = [\n1,\n]\n    return zipfile.ZipFile(data).testzip()\n`],
     ['of a function on one row', `def b(data): return zipfile.ZipFile(data).testzip()\n`],
+    ['below a row that goes on at the margin after a backslash', `def b(data):\n    n = 1 + \\\n2\n    return zipfile.ZipFile(data).testzip()\n`],
+    ['below a string with an open bracket and its own quotes in it', `M = f"{len("((((")} x"\ndef b(data):\n    return zipfile.ZipFile(data).testzip()\n`],
     ['of a method', `class V:\n    def b(self, data):\n        return zipfile.ZipFile(data).testzip()\n`],
   ])('keeps a parameter %s', async (_what, code) => {
     const alone = await pathSinks(code);

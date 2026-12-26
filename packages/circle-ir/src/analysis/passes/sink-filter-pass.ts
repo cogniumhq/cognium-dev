@@ -2500,9 +2500,12 @@ function pythonFunctionRanges(blank: string): Array<{ head: string; from: number
   const rows: Array<{ start: number; indent: number }> = [];
   let depth = 0;
   let start = 0;
+  let continued = false;
   for (const text of blank.split('\n')) {
-    // A row that is empty or goes on inside a bracket ends no function.
-    rows.push({ start, indent: depth > 0 || text.trim() === '' ? Infinity : text.length - text.trimStart().length });
+    // A row that is empty, or goes on inside a bracket or after a backslash, ends no function.
+    const goesOn = depth > 0 || continued;
+    rows.push({ start, indent: goesOn || text.trim() === '' ? Infinity : text.length - text.trimStart().length });
+    continued = /\\\r?$/.test(text);
     for (const c of text) {
       if (c === '(' || c === '[' || c === '{') depth++;
       else if ((c === ')' || c === ']' || c === '}') && depth > 0) depth--;
@@ -2513,7 +2516,8 @@ function pythonFunctionRanges(blank: string): Array<{ head: string; from: number
   let row = 0;
   for (const m of blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)) {
     while (row + 1 < rows.length && rows[row + 1]!.start <= m.index) row++;
-    let to = row + 1;
+    // A bracket that stays open was not read right (`f"{len("(")}"` of Python 3.12): then nothing ends the function.
+    let to = depth > 0 ? rows.length : row + 1;
     while (to < rows.length && rows[to]!.indent > rows[row]!.indent) to++;
     out.push({ head: blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)), from: row + 1, to });
   }
