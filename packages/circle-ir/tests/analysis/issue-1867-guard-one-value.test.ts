@@ -252,3 +252,141 @@ describe('#1867 Python: checked values stay quiet', () => {
     expect(await python(body, before)).toEqual([]);
   });
 });
+
+// --- Ordinary upload, download, export and command code ----------------------
+
+const spring = (body: string, params = '', members = ''): Promise<string[]> => reported(`import java.io.*;
+import java.nio.file.*;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.util.StringUtils;
+@RestController
+public class T {
+  enum Kind { CSV, PDF }
+  private final Path root = Paths.get("/data");
+  private ItemRepository repo;
+  @PostMapping("/up")
+  public String up(@RequestParam MultipartFile file, @RequestParam String m${params}) throws IOException {
+    String n = file.getOriginalFilename();
+    if (n.contains("..")) { throw new IllegalArgumentException("bad"); }
+${indent(body, '    ')}
+    return "ok";
+  }
+${indent(members, '  ')}
+}
+`, 'java');
+
+describe('#1867 Java: the content of an upload is not part of its path', () => {
+  it.each<[string, string, string?]>([
+    ['stream in the call', 'Files.copy(file.getInputStream(), root.resolve(n));'],
+    ['stream in a local', 'InputStream in = file.getInputStream();\nFiles.copy(in, root.resolve(n));'],
+    ['try with resources', 'try (InputStream in = file.getInputStream()) {\n  Files.copy(in, root.resolve(n), StandardCopyOption.REPLACE_EXISTING);\n}'],
+    ['wrapped stream', 'Files.copy(new BufferedInputStream(file.getInputStream()), root.resolve(n));'],
+    ['bytes as a stream', 'byte[] data = file.getBytes();\nFiles.copy(new ByteArrayInputStream(data), root.resolve(n));'],
+    ['text of a parameter as a stream', 'Files.copy(new ByteArrayInputStream(m.getBytes()), root.resolve(n));'],
+    ['bytes', 'Files.write(root.resolve(n), file.getBytes());'],
+    ['charset of a writer', 'new PrintWriter(new OutputStreamWriter(new FileOutputStream("/data/" + n), m));'],
+    ['body of the request', 'Files.copy(req.getInputStream(), root.resolve(n));', ', HttpServletRequest req'],
+  ])('%s', async (_name, body, params) => {
+    expect(await spring(body, params)).toEqual([]);
+  });
+
+  it('a cleaned name is guarded and written in a loop over the files', async () => {
+    expect(await reported(`import java.io.*;
+import java.nio.file.*;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.util.StringUtils;
+@RestController
+public class T {
+  @PostMapping("/up")
+  public String up(@RequestParam MultipartFile[] files) throws IOException {
+    for (MultipartFile f : files) {
+      String n = StringUtils.cleanPath(f.getOriginalFilename());
+      if (n.contains("..")) { throw new IllegalArgumentException("bad"); }
+      Files.copy(f.getInputStream(), Paths.get("/data").resolve(n));
+    }
+    return "ok";
+  }
+}
+`, 'java')).toEqual([]);
+  });
+
+  it.each<[string, string, string[]]>([
+    ['a second name in the target', 'Files.copy(file.getInputStream(), root.resolve(n).resolve(m));', ['m']],
+    ['a second name in the target, stream in a local', 'try (InputStream in = file.getInputStream()) {\n  Files.copy(in, root.resolve(n).resolve(m));\n}', ['m']],
+    ['a raw path to copy from', 'Files.copy(Paths.get(m), root.resolve(n));', ['m']],
+    ['a name from its re-encoded bytes', 'String k = new String(m.getBytes("ISO-8859-1"), "UTF-8");\nFiles.copy(file.getInputStream(), root.resolve(n + k));', ['m']],
+  ])('is reported: %s', async (_name, body, want) => {
+    expect(await spring(body)).toEqual(want);
+  });
+});
+
+describe('#1867 Java: a second value that no longer is the text of the request', () => {
+  it.each<[string, string, string?]>([
+    ['enum constant', 'new FileInputStream("/data/" + Kind.valueOf(m) + n);'],
+    ['enum parameter', 'new FileInputStream("/data/" + kind.name() + n);', ', @RequestParam Kind kind'],
+    ['number parameter', 'new FileInputStream("/data/" + id + n);', ', @PathVariable Long id'],
+    ['switch expression with fixed results', 'String k = switch (m) { case "a" -> "x"; default -> "y"; };\nnew FileInputStream("/data/" + k + n);'],
+    ['switch expression, value under its label', 'String k = switch (m) { case "a", "b" -> m; default -> { yield "y"; } };\nnew FileInputStream("/data/" + k + n);'],
+    ['switch statement that admits two texts', 'switch (m) {\n  case "a":\n  case "b":\n    break;\n  default:\n    throw new IllegalArgumentException();\n}\nnew FileInputStream("/data/" + m + n);'],
+    ['last part of a path', 'new FileInputStream("/data/" + n + FilenameUtils.getName(m));'],
+    ['name of a file object', 'new FileInputStream("/data/" + n + new File(m).getName());'],
+    ['record found by it', 'new FileInputStream(repo.findById(m).getPath() + n);'],
+    ['digest', 'new FileInputStream("/data/" + n + DigestUtils.sha256Hex(m));'],
+    ['date', 'new FileInputStream("/data/" + n + LocalDate.parse(m));'],
+    ['only listed characters left', 'new FileInputStream("/data/" + n + m.replaceAll("[^a-zA-Z0-9]", ""));'],
+    ['the checked name read again', 'new FileInputStream("/data/" + n + file.getOriginalFilename());'],
+    ['copied inside its check', 'String k;\nif (m.matches("[a-z]+")) { k = m; } else { k = "x"; }\nnew FileInputStream("/data/" + n + k);'],
+    ['both checked in a loop', 'for (String s : List.of(n, m)) {\n  if (s.contains("..")) { return "bad"; }\n}\nnew FileInputStream("/data/" + n + m);'],
+  ])('stays quiet: %s', async (_name, body, params) => {
+    expect(await spring(body, params)).toEqual([]);
+  });
+
+  it.each<[string, string, string?]>([
+    ['String.valueOf', 'new FileInputStream("/data/" + n + String.valueOf(m));'],
+    ['default of a lookup', 'new FileInputStream("/data/" + n + dirs.getOrDefault("k", m));'],
+    ['switch expression with the raw value', 'String k = switch (m) { case "a" -> "x"; default -> m; };\nnew FileInputStream("/data/" + k + n);'],
+    ['switch statement without a default', 'String k = m;\nswitch (m) {\n  case "a": k = "x"; break;\n}\nnew FileInputStream("/data/" + k + n);'],
+    ['copied in the arm that failed the check', 'String k;\nif (m.isEmpty()) { k = "x"; } else { k = m; }\nnew FileInputStream("/data/" + n + k);'],
+    ['a finder of this class', 'new FileInputStream("/data/" + n + findById(m));', 'private String findById(String s) { return s; }'],
+    ['separators are left', 'new FileInputStream("/data/" + n + m.replaceAll("[^a-z/.]", ""));'],
+    ['a loop that only breaks', 'for (String s : List.of(n, m)) {\n  if (s.contains("..")) { break; }\n}\nnew FileInputStream("/data/" + n + m);'],
+  ])('is reported: %s', async (_name, body, members) => {
+    // The engine calls the value `m`, or `k` when it was copied.
+    expect([['m'], ['k']]).toContainEqual(await spring(body, '', members));
+  });
+});
+
+describe('#1867 Python: a second value that no longer is the text of the request', () => {
+  it.each<[string, string, string?]>([
+    ['content of the upload as input', `${PG}subprocess.run('conv ' + n, shell=True, input=request.files['f'].read())`],
+    ['stream of the upload as input', `${PG}f = request.files['f']\nsubprocess.run('conv ' + n, shell=True, stdin=f.stream)`],
+    ['fixed table in the call', `${PG}os.system('ls ' + {'a': '-l'}.get(m, '-l') + n)`],
+    ['secure_filename', `${PG}os.system('ls ' + n + secure_filename(m))`],
+    ['record found by it', `${PG}os.system('ls ' + n + Item.query.filter_by(id=m).first().path)`],
+    ['row found by it', `${PG}row = db.execute('SELECT d FROM t WHERE id = ?', (m,)).fetchone()\nos.system('ls ' + n + row[0])`],
+    ['number read by the framework', `${PG}k = request.args.get('k', 1, type=int)\nos.system('ls ' + n + str(k))`],
+    ['numbers of a split', `${PG}w, h = map(int, m.split('x'))\nos.system(f'ls {n} {w} {h}')`],
+    ['date', `${PG}os.system('ls ' + n + datetime.strptime(m, '%Y').strftime('%Y'))`],
+    ['only listed characters left', `${PG}os.system('ls ' + n + re.sub(r'[^a-z0-9]+', '', m))`],
+    ['match with fixed texts', `${PG}match m:\n    case 'a' | 'b':\n        k = m\n    case _:\n        k = ''\nos.system('ls ' + n + k)`],
+    ['quoted one by one', `${PG}k = ' '.join(shlex.quote(x) for x in request.args.getlist('k'))\nos.system('ls ' + n + k)`],
+    ['both checked in a loop', `${PG}for v in (n, m):\n    if not re.fullmatch(r'[a-z]+', v):\n        return 'bad'\nos.system('ls ' + n + m)`],
+    ['both checked with any', `${PG}if any(not re.fullmatch(r'[a-z]+', v) for v in (n, m)):\n    return 'bad'\nos.system('ls ' + n + m)`],
+    ['compiled pattern', `${PG}if not SAFE.fullmatch(m):\n    return 'bad'\nos.system('ls ' + n + m)`, "SAFE = re.compile(r'[a-z]+')\n"],
+  ])('stays quiet: %s', async (_name, body, before) => {
+    expect(await python(body, before)).toEqual([]);
+  });
+
+  it.each<[string, string, string[], string?]>([
+    ['default of a lookup', `${PG}os.system('ls ' + n + {'a': '-l'}.get('k', m))`, ['m']],
+    ['basename in a command', `${PG}os.system('ls ' + n + os.path.basename(m))`, ['m']],
+    ['answer of a host it names', `${PG}k = requests.get(m).text\nos.system('ls ' + n + k)`, ['m']],
+    ['match with the raw value', `${PG}match m:\n    case 'a':\n        k = ''\n    case _:\n        k = m\nos.system('ls ' + n + k)`, ['m']],
+    ['pattern that tests the start only', `${PG}if not SAFE.match(m):\n    return 'bad'\nos.system('ls ' + n + m)`, ['m'], "SAFE = re.compile(r'[a-z]+')\n"],
+    ['joined one by one', `${PG}k = ' '.join(x for x in request.args.getlist('k'))\nos.system('ls ' + n + k)`, ['k']],
+  ])('is reported: %s', async (_name, body, want, before) => {
+    expect(await python(body, before)).toEqual(want);
+  });
+});
