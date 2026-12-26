@@ -102,6 +102,7 @@ describe('CsrfProtectionDisabledPass', () => {
       ['a REST view with SessionAuthentication only', "class V(APIView):\n    authentication_classes = (authentication.SessionAuthentication,)\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a REST view with IsAuthenticated only', "class V(APIView):\n    permission_classes = [IsAuthenticated]\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a REST view with the default sign-in', "class V(APIView):\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
+      ['a REST view with APIView imported as an alias', "from rest_framework.views import APIView as Base\n\nclass V(Base):\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a REST view that takes a token or the session', "class V(APIView):\n    authentication_classes = [\n        TokenAuthentication,\n        SessionAuthentication,\n    ]\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a REST view with a token out of a cookie', "class V(APIView):\n    authentication_classes = [JWTCookieAuthentication]\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a REST function view', "@csrf_exempt\n@api_view(['POST'])\ndef v(request):\n    send(request.data)"],
