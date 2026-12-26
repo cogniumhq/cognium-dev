@@ -231,7 +231,7 @@ import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
-import { hasMinifiedName } from './analysis/passes/_source-text.js';
+import { isMinifiedBuild } from './analysis/passes/_source-text.js';
 import { CsrfProtectionDisabledPass } from './analysis/passes/csrf-protection-disabled-pass.js';
 import { pythonFixedImports, type PythonFixedImports } from './analysis/python-project-constants.js';
 import { XmlEntityExpansionPass } from './analysis/passes/xml-entity-expansion-pass.js';
@@ -2074,8 +2074,10 @@ async function analyzeFile(
   // Minified JavaScript is build output, mostly a library somebody else wrote.
   // Its short names collide, so matches by name are noise, and nobody can fix
   // a line of it. It yields no taint; only credentials in it are reported.
-  // Decided by the file name: a long line may be data in hand-written code.
-  const minified = (language === 'javascript' || language === 'typescript') && hasMinifiedName(filePath);
+  // What a script does when it is loaded stays too: a dropper hides in such files.
+  // It takes the name and the long rows: `rate-min.js` is code somebody wrote, and
+  // a long row under another name may be data.
+  const minified = (language === 'javascript' || language === 'typescript') && isMinifiedBuild(filePath, code);
   if (minified) {
     meta.minified = true;
     taint.sources = [];
@@ -2084,7 +2086,7 @@ async function analyzeFile(
     taint.flows = [];
   }
   const reportedFindings = minified
-    ? dedupedFindings.filter(f => f.rule_id.startsWith('hardcoded-credential'))
+    ? dedupedFindings.filter(f => f.rule_id.startsWith('hardcoded-credential') || f.rule_id === 'module-side-effect')
     : dedupedFindings;
 
   // #142 defensive per-file finding cap. If a file produces more than
@@ -2458,6 +2460,10 @@ export async function analyzeForAPI(
 
   // Filter sinks in dead code
   let filteredSinks = taint.sinks.filter(sink => !constPropResult.unreachableLines.has(sink.line));
+  if ((language === 'javascript' || language === 'typescript') && isMinifiedBuild(filePath, code)) {
+    taint.sources = [];
+    filteredSinks = [];
+  }
 
   // Filter sinks whose arguments are proven clean (string literals, constants, etc.)
   filteredSinks = filterCleanVariableSinks(

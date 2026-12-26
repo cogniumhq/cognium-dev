@@ -35,8 +35,9 @@ export interface Meta {
   projectProfile?: ProjectProfile;
 
   /**
-   * True for JavaScript named as minified (`*.min.js`, `*-min.js`). Such a file
-   * has no taint and no findings but credentials. Absent otherwise.
+   * True for minified JavaScript: named `*.min.js` or `*-min.js`, and written in
+   * long rows. Such a file has no taint, and no findings but credentials and what
+   * it does when it is loaded. Absent otherwise.
    */
   minified?: true;
 }
