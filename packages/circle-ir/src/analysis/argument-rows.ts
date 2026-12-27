@@ -34,22 +34,37 @@ function indexOfWords(code: string, text: string, from: number): number {
 }
 
 /**
+ * Where the arguments of a call start in `code`: behind its receiver and its
+ * name, which can be written like an argument (`db.query(query)`). 0 when the
+ * name is not there.
+ */
+function behindName(call: CallInfo, code: string): number {
+  const receiver = call.receiver && code.startsWith(call.receiver) ? call.receiver.length : 0;
+  const name = call.method_name === '' ? -1 : indexOfWords(code, call.method_name, receiver);
+  return name < 0 ? receiver : name + call.method_name.length;
+}
+
+/**
  * The rows below the call's own row that each argument is written on, by
  * argument position. An argument on the call's row alone has no entry, nor has
  * one that holds a function with a body.
  */
 export function laterArgumentRows(call: CallInfo, sourceLines: readonly string[]): Map<number, number[]> {
   const out = new Map<number, number[]>();
-  const own = sourceLines[call.location.line - 1];
-  if (own === undefined || call.arguments.length === 0) return out;
-  const column = Math.max(0, call.location.column ?? 0);
+  const row1 = sourceLines[call.location.line - 1];
+  if (row1 === undefined || call.arguments.length === 0) return out;
+  const own = row1.slice(Math.max(0, call.location.column ?? 0));
   const written = (arg: ArgumentInfo): string => (typeof arg.expression === 'string' ? arg.expression : '');
-  const inOwnRow = (arg: ArgumentInfo): boolean => written(arg) === '' || indexOfWords(own, written(arg), column) >= 0;
+  let from = behindName(call, own);
+  const inOwnRow = (arg: ArgumentInfo): boolean => {
+    const at = written(arg) === '' ? from : indexOfWords(own, written(arg), from);
+    if (at >= 0) from = at + written(arg).length;
+    return at >= 0;
+  };
   if (call.arguments.every(inOwnRow)) return out;
 
-  const code = [own.slice(column), ...sourceLines.slice(call.location.line, call.location.line + MAX_ROWS)].join('\n');
-  let from = Math.max(0, code.indexOf(call.method_name));
-  if (code.startsWith(call.method_name, from)) from += call.method_name.length;
+  const code = [own, ...sourceLines.slice(call.location.line, call.location.line + MAX_ROWS)].join('\n');
+  from = behindName(call, code);
   let row = call.location.line;
   let counted = 0;
   const rowAt = (at: number): number => {
