@@ -1960,6 +1960,9 @@ function withoutJsonValueTransforms(
   return out;
 }
 
+/** A row that starts with the condition of an `if` or a loop. */
+const CONDITION_ROW = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/;
+
 /**
  * Propagate taint through def-use chains.
  * Accepts a pre-computed chainsByFromDef index (from CodeGraph) — no internal
@@ -2020,6 +2023,16 @@ function propagateThroughChains(
       if (chain.via && lineText) {
         const code = lineText(targetDef.line)?.trim();
         if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, targetDef.variable, chain.via)) continue;
+      }
+
+      // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
+      // condition and the definition on one line; what only the condition reads
+      // is not in the value.
+      if (jsLike && chain.via && lineText && chain.via !== targetDef.variable && CONDITION_ROW.test(lineText(targetDef.line) ?? '')) {
+        const value = defValueSpan(targetDef, lineText);
+        const code = value && !value.open ? maskJsLiterals(value.text) : undefined;
+        // A `/` may start a pattern whose brackets end the value too early.
+        if (code !== undefined && !code.includes('/') && !readsName(code.replaceAll('...', ' '), chain.via)) continue;
       }
 
       // #1773: `marks = ids.map(() => '?').join(',')` keeps none of `ids`;
