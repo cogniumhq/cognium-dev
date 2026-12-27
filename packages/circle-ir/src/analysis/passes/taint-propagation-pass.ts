@@ -4252,7 +4252,13 @@ function detectExpressionScanFlows(
   const goFnRanges = methodRanges(['go']);
   const goFnStart = (line: number): number => enclosingStart(goFnRanges, line);
   const pyFnRanges = methodRanges(['python']);
-  const pyFnStart = (line: number): number => enclosingStart(pyFnRanges, line);
+  // Asked for each source and sink pair of the file, so each line is looked up once.
+  const pyFnStarts = new Map<number, number>();
+  const pyFnStart = (line: number): number => {
+    let start = pyFnStarts.get(line);
+    if (start === undefined) pyFnStarts.set(line, (start = enclosingStart(pyFnRanges, line)));
+    return start;
+  };
 
   // cognium-dev#530 — the same gate for C#, used by the builder seeding below.
   // Available only since #539 made C# method ranges actually populate; before
