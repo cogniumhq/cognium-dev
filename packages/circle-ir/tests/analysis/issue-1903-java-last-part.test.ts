@@ -65,6 +65,8 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     'File f = new File("/data", PART);\nif (f.isFile()) f.delete();',
     'Path p = Paths.get("/data", PART);\nif (!Files.isRegularFile(p)) return;\nFiles.delete(p);',
     'String w = PART;\nif (w.equals("..")) return;\nnew File("/data", w).delete();',
+    'String w = PART;\nif ("..".equals(w) || w.isEmpty()) return;\nnew File("/data", w).delete();',
+    'String w = PART;\nif (!w.matches("\\\\w+\\\\.pdf")) return;\nnew File("/data", w).delete();',
   ];
   const REPORTED = [
     // another, raw value in the path
@@ -90,6 +92,12 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     'new ProcessBuilder("rm", "-r", ".").directory(new File("/data", PART)).start();',
     'String d = "/data/" + PART;\nd += "/a.txt";\nnew FileInputStream(d);',
     'File f = new File("/data", PART);\nif (f.isDirectory()) f.delete();',
+    // the comparison does not keep `..` out
+    'String w = PART;\nif (!w.equals("..")) { log(w); }\nnew File("/data", w).delete();',
+    'String w = PART;\nif (w.equals("..") && n == null) return;\nnew File("/data", w).delete();',
+    'String w = PART;\nif (w.equals("..")) { new File("/data", w).delete(); }',
+    'String w = PART;\nif (w.equalsIgnoreCase("..")) { new File("/data", w).listFiles(); }',
+    'String w = PART;\nif (w.matches("\\\\.+")) { new File("/data", w).delete(); }',
   ];
   // Who uses the path is not seen here. A local made with the JDK's own call is taken for a file name.
   const PASSED_ON = [

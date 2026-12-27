@@ -258,6 +258,15 @@ function isWholePart(texts: readonly (string | undefined)[], i: number): boolean
   return !/[^.]/.test(before + after);
 }
 
+/** Does the pattern of a whole text let `..` through? */
+function admitsParent(pattern: string): boolean {
+  try {
+    return new RegExp(`^(?:${pattern})$`).test('..');
+  } catch {
+    return false;
+  }
+}
+
 /** Does the operator of the program give this value, not a request? */
 function isOperatorInput(root: Root): boolean {
   return root.source !== undefined && /^env_/.test(root.source.type);
@@ -618,7 +627,7 @@ class ValueWalk {
     const labels = heads.flatMap(h => children(h)).flatMap(l => (l.type === 'union_pattern' ? children(l) : [l]));
     const arm = copyOf(st);
     const isDefault = heads.some(h => h.text === '_' || h.text.startsWith('default'));
-    if (subject && !isDefault && labels.length > 0 && labels.every(isLiteral)) {
+    if (subject && !isDefault && labels.length > 0 && labels.every(l => isLiteral(l) && literalText(l) !== '..')) {
       for (const r of this.tester(subject, arm)) arm.checked.add(r);
     }
     return { labels: isDefault ? [] : heads, arm };
@@ -1497,6 +1506,8 @@ class ValueWalk {
         const text = literalText(args[0]) === '..' ? receiver : literalText(receiver) === '..' ? args[0] : undefined;
         if (text) return this.isNoDirectory([...this.tester(text, st)].filter(r => r.bare));
       }
+      // Known to be `..`: a fixed text, and the harmful one.
+      if (/^equals(?:IgnoreCase)?$/.test(name) && [receiver, args[0]].some(side => literalText(side) === '..')) return NONE;
     }
     if (name === 'contains' && args[0]) {
       if (!holds) return this.absent(node, st);
@@ -1508,7 +1519,10 @@ class ValueWalk {
       const matcher = receiver.type === 'method_invocation' && callParts(receiver).name === 'matcher' ? callParts(receiver) : undefined;
       const pattern = matcher && args.length === 0 ? this.patterns.get(matcher.receiver?.text ?? '') : literalText(args[0]);
       const text = matcher ? matcher.args[0] : receiver.text === 'Pattern' ? args[1] : receiver;
-      return pattern !== undefined && text && this.isAllowList(pattern.replace(/\\\\/g, '\\')) ? this.tester(text, st) : NONE;
+      const plain = pattern?.replace(/\\\\/g, '\\');
+      if (plain === undefined || !text || !this.isAllowList(plain)) return NONE;
+      const roots = this.tester(text, st);
+      return admitsParent(plain) ? new Set([...roots].filter(r => !r.bare)) : roots;
     }
     if (name === 'startsWith') {
       const inDirectory = [...this.tester(receiver, st)].flatMap(r => {
