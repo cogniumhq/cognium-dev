@@ -17,15 +17,16 @@ describe('generateFindings sanitizer-awareness', () => {
     await initAnalyzer();
   });
 
-  // `Paths.get(x).getFileName().toString()` strips directory components — a
-  // path-traversal sanitizer emitted at the referencing (sink) line.
+  // The check of the canonical path is a path-traversal sanitizer emitted at the
+  // referencing (sink) line.
   const guarded = [
-    'import java.nio.file.*;',
+    'import java.io.*;',
     'import javax.servlet.http.*;',
     'public class C {',
     '  void h(HttpServletRequest req) throws Exception {',
-    '    String leaf = Paths.get(req.getParameter("f")).getFileName().toString();',
-    '    Files.readAllBytes(Paths.get("/base", leaf));',
+    '    File f = new File("/base", req.getParameter("f"));',
+    '    if (!f.getCanonicalPath().startsWith("/base/")) throw new SecurityException();',
+    '    new FileInputStream(f);',
     '  }',
     '}',
   ].join('\n');

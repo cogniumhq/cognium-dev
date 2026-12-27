@@ -42,14 +42,6 @@ describe('#239 3.159.0 — Java Path.getFileName() path-traversal sanitizer', ()
       '',
     ].join('\n');
     const r: any = await analyze(code, 'SafeToctou.java', 'java');
-    const sanitizers = r.taint?.sanitizers ?? [];
-    const gfn = sanitizers.filter(
-      (s: any) => s.type === 'java_path_get_filename',
-    );
-    // Sanitizer emitted at assignment line and every downstream reference.
-    expect(gfn.length).toBeGreaterThan(0);
-    expect(gfn.some((s: any) => (s.sanitizes as string[]).includes('path_traversal'))).toBe(true);
-
     const pt = (r.taint?.flows ?? []).filter(
       (f: any) => f.sink_type === 'path_traversal',
     );
@@ -73,11 +65,8 @@ describe('#239 3.159.0 — Java Path.getFileName() path-traversal sanitizer', ()
       '',
     ].join('\n');
     const r: any = await analyze(code, 'SafeToctouOf.java', 'java');
-    const sanitizers = r.taint?.sanitizers ?? [];
-    const gfn = sanitizers.filter(
-      (s: any) => s.type === 'java_path_get_filename',
-    );
-    expect(gfn.length).toBeGreaterThan(0);
+    const pt = (r.taint?.flows ?? []).filter((f: any) => f.sink_type === 'path_traversal');
+    expect(pt.length).toBe(0);
   });
 
   it('TP-1 — Part.getFileName() (multipart) does NOT emit path sanitizer', async () => {
