@@ -2177,13 +2177,15 @@ function maskSanitizerCalls(expr: string, refs: SanitizerCallRef[]): string {
   // Every `receiver.method` first: a bare `replace` would otherwise mask only
   // the call part of `b.replace(…)` and leave its receiver `b` behind. The
   // member chain before a match goes with it: `req.query.n.replace(…)` (#1778).
-  const needles = [
+  // Each name once: a dense line has one sanitizer entry for every call on it.
+  const needles = new Set([
     ...refs.flatMap(ref => ref.receiver ? [`${ref.receiver}.${ref.methodName}`] : []),
     ...refs.map(ref => ref.methodName),
-  ];
+  ]);
   for (const needle of needles) {
     const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
-    for (let guard = 0; guard < 8; guard++) {
+    // Each round takes one call out of the text.
+    for (;;) {
       const m = re.exec(out);
       if (!m) break;
       const open = m.index + m[0].length - 1;
