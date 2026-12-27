@@ -75,10 +75,7 @@ function readsRequest(call: SyntaxNode): boolean {
     .filter(p => REQUEST_TYPE.test(p?.childForFieldName('type')?.text ?? ''))
     .flatMap(p => p!.childrenForFieldName('name').map(n => n?.text ?? '')));
   const givers = scope.descendantsOfType(['short_var_declaration', 'assignment_statement', 'var_spec', 'range_clause']);
-  // `c.BindJSON(&in)`, `json.Unmarshal(body, &in)`: what the call puts in there is not seen here.
-  const filled = new Set(scope.descendantsOfType('unary_expression')
-    .filter(u => u?.childForFieldName('operator')?.text === '&' && u.parent?.type === 'argument_list')
-    .map(u => u!.childForFieldName('operand')?.text ?? ''));
+  const filled = filledNames(scope, givers);
   const seen = new Set<string>();
   const name = call.childForFieldName('function')?.text ?? '';
   const address = call.childForFieldName('arguments')?.namedChildren.filter(c => c?.type !== 'comment')[
@@ -103,6 +100,34 @@ function readsRequest(call: SyntaxNode): boolean {
     for (const child of node.namedChildren) if (child) todo.push(child);
   }
   return false;
+}
+
+/**
+ * The locals that something may be put into by their address, which is not seen
+ * here: `c.BindJSON(&in)`, `Decode(&in.Inner)`, `in := new(Input)` and `c.Bind(in)`.
+ */
+function filledNames(scope: SyntaxNode, givers: readonly (SyntaxNode | null)[]): ReadonlySet<string> {
+  const rootOf = (node: SyntaxNode | null | undefined): string | undefined => {
+    let at = node ?? null;
+    while (at && at.type !== 'identifier') {
+      at = /^(?:selector|index|parenthesized|slice)_expression$/.test(at.type) ? at.childForFieldName('operand') ?? at.namedChild(0) : null;
+    }
+    return at?.text;
+  };
+  const out = new Set<string>();
+  for (const taken of scope.descendantsOfType('unary_expression')) {
+    const name = taken?.childForFieldName('operator')?.text === '&' ? rootOf(taken.childForFieldName('operand')) : undefined;
+    if (name) out.add(name);
+  }
+  const pointers = new Set(givers.filter(g => /(?:^|=|,)\s*(?:&\s*[\w.]+\s*\{|new\()|^\w+\s+\*/.test(g?.text ?? ''))
+    .flatMap(g => (g!.type === 'var_spec' ? g!.childrenForFieldName('name') : g!.childForFieldName('left')?.namedChildren ?? []).map(n => n?.text)));
+  for (const list of scope.descendantsOfType('argument_list')) {
+    for (const given of list?.namedChildren ?? []) {
+      const name = rootOf(given);
+      if (name && pointers.has(name)) out.add(name);
+    }
+  }
+  return out;
 }
 
 /** @param whole Is the text the address itself, so that nothing before the value means that it starts it? */
