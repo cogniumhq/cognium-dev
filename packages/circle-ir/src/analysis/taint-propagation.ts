@@ -533,7 +533,7 @@ export function propagateTaint(
                         source,
                         sink,
                         taintInfo,
-                        jsLike ? nameAssignedOn(graph, source.line, taintInfo.variable) : undefined,
+                        jsLike && source.type !== 'interprocedural_param' ? nameAssignedOn(graph, source.line, taintInfo.variable) : undefined,
                       );
                       flows.push(flow);
 

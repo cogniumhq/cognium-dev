@@ -1621,7 +1621,13 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
           const sourceVar = f.path && f.path.length > 0 ? f.path[0].variable : null;
           const isHttpSource = typeof f.source_type === 'string' && f.source_type.startsWith('http_');
           const sourceVarForFilter = isHttpSource ? sourceVar : null;
-          return !isMongoValueBoundFilter(sink.code, sink.method, sourceVarForFilter);
+          if (!isMongoValueBoundFilter(sink.code, sink.method, sourceVarForFilter)) return true;
+          // A source without a name of its own (`users.get(req.query.t)`) counts
+          // by the name that reaches the filter (#1931).
+          const reaching = f.path?.[f.path.length - 1]?.variable;
+          return isHttpSource && !!reaching && reaching !== sourceVar &&
+            sources.some(s => s.line === f.source_line && s.type === f.source_type && !s.variable) &&
+            !isMongoValueBoundFilter(sink.code, sink.method, reaching);
         });
       }
     }

@@ -45,3 +45,30 @@ describe('#1931 a variable assigned after its declaration', () => {
     expect(await xss(`function f() {\n${PARAMS}${body}${WRITE}\n}`)).toEqual([]);
   });
 });
+
+describe('#1931 a source without a name of its own still reaches a MongoDB filter', () => {
+  const handler = (rows: string[]) => `export function h() {
+  return async (req: Request, res: Response) => {
+    ${rows.join('\n    ')}
+  };
+}
+`;
+  const FIND = 'const orders = await db.ordersCollection.find({ email: masked });';
+
+  it.each([
+    ['a looked-up record', ["const user = sessions.get(req.headers?.authorization?.replace('Bearer ', ''));", 'const email = user.data.email;', "const masked = email.replace(/[aeiou]/gi, '*');", FIND]],
+    ['a record assigned later', ['let user;', 'user = sessions.get(req.query.t);', 'const masked = user.data.email;', FIND]],
+    ['a call inside a try', ['try {', 'const user = sessions.get(req.headers.authorization);', 'const masked = user.data.email;', FIND, '} catch (e) { res.end(); }']],
+  ])('is reported: %s', async (_name, rows) => {
+    const r = await analyze(handler(rows), 'a.ts', 'typescript', {});
+    const flows = (r.taint.flows ?? []).filter((f) => f.sink_type === 'nosql_injection' && !f.sanitized);
+    expect(flows).toHaveLength(1);
+    expect(flows[0]!.path[0]!.variable).toBe('user');
+    expect(flows[0]!.path.at(-1)!.variable).toBe('masked');
+  });
+
+  it('is quiet when the filter holds another value', async () => {
+    const r = await analyze(handler(['const user = sessions.get(req.query.t);', 'const masked = user.data.email;', "const other = 'a';", 'const orders = await db.ordersCollection.find({ email: other });']), 'a.ts', 'typescript', {});
+    expect((r.taint.flows ?? []).filter((f) => f.sink_type === 'nosql_injection')).toEqual([]);
+  });
+});
