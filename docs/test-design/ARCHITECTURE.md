@@ -59,3 +59,4 @@ MCP server and editor plugin live in **cogniumhq/cognium-mcp** (out of tree); th
 | P1 | `dependency-calls-trust` | L2 hermetic code-facts | Covered 2026-12-08: vacuous-`covered`, unattributed quarantine, refusal names, partial fail-closed, digest binding |
 | P2 | `code-facts-cli-parity` | L2 | `depcalls` covered; remedy-class CLI surface thin |
 | P3 | `sarif-github-code-scanning` | L2+L3 doc | `sarif-conformance.test.ts`; upload action wiring needs maintainer CI doc |
+| P2 (cont.) | `pathset-diff-trust` | L2 hermetic code-facts + L1 `readTree` | Covered 2026-12-25: symlink-dir confinement, empty-pair all-zero `site`, digest binding (incl. deletion), foreign-`pathSet` refusal (#1804, fixed in #1975), listing-order determinism. `remedy-verdicts` design remains on unmerged branch `engine/qe-test-architect-2026-12-06-remedy-verdicts`; `facts@2` Arrow export skipped this run (`ahmed/code-facts-facts2-arrow` open). |
