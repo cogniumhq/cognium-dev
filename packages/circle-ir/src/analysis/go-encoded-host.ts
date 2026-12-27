@@ -10,7 +10,7 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 /** The encoders, as they are called and as the taint matcher names them. */
 export const GO_URL_ENCODER = /(?:^|\.)(?:QueryEscape|PathEscape)$/;
 /** Calls that send a request to the URL they get, or make one for it. */
-const REQUEST = /(?:^|\.)(?:Get|Head|Post|PostForm|NewRequest|NewRequestWithContext|Parse|ParseRequestURI|Dial|DialTimeout|DialContext)$/;
+const REQUEST = /^http\.(?:Get|Head|Post|PostForm|NewRequest|NewRequestWithContext)$/;
 const FORMAT = /(?:^|\.)Sprintf$/;
 /** Stands for a value in a text. */
 const VALUE = '\0';
@@ -24,45 +24,46 @@ export function goHostEncoderRows(root: SyntaxNode, code: string): ReadonlySet<n
   for (const call of root.descendantsOfType('call_expression')) {
     if (!call || !GO_URL_ENCODER.test(call.childForFieldName('function')?.text ?? '')) continue;
     const here = placeOf(call);
-    // Written in the call that gets it, it has to stand in the path or the query.
-    const open = here.place === 'host' || (here.place === 'unknown' && here.call !== undefined)
-      || usesOf(call).some(use => placeOf(use).place === 'host');
+    // Written in the request itself, it has to stand in the path or the query.
+    // Elsewhere it counts against it only where a host is written.
+    const open = here.inRequest ? here.place !== 'path' : here.place === 'host' || usesOf(call).some(use => placeOf(use).place === 'host');
     if (open) for (let row = call.startPosition.row; row <= call.endPosition.row; row++) rows.add(row + 1);
   }
   return rows;
 }
 
-/** Where `node` stands in the URL it is written into, and the function that gets the URL. */
-function placeOf(node: SyntaxNode): { place: Place; call?: string } {
-  let left = '';
+/** Where `node` stands in the text it is written into, and is that the address of a request? */
+function placeOf(node: SyntaxNode): { place: Place; inRequest: boolean } {
+  let left: string | undefined = '';
+  let place: Place | undefined;
   let n = node;
-  for (let parent = n.parent; parent; n = parent, parent = n.parent) {
-    if (parent.type === 'parenthesized_expression') continue;
+  for (let parent = n.parent; parent && !/_statement$|_declaration$|_spec$|^block$|^func_literal$/.test(parent.type); n = parent, parent = n.parent) {
+    if (parent.type === 'parenthesized_expression' || parent.type === 'argument_list' || parent.type === 'expression_list') continue;
     if (parent.type === 'binary_expression') {
       const first = parent.childForFieldName('left');
-      if (first && first.id !== n.id) left = textOf(first) + left;
+      if (left !== undefined && first && first.id !== n.id) left = textOf(first) + left;
       continue;
     }
-    const call = parent.type === 'argument_list' ? parent.parent : null;
-    if (!call) break;
-    const name = call.childForFieldName('function')?.text ?? '';
-    if (!FORMAT.test(name)) return { place: placeAfter(left, REQUEST.test(name)), call: name };
-    const args = parent.namedChildren.filter(a => a !== null && a.type !== 'comment');
-    const index = args.findIndex(a => a!.id === n.id);
-    const before = index > 0 ? textBeforeVerb(textOf(args[0]!), index) : undefined;
-    if (before === undefined) return { place: 'unknown', call: name };
-    left = before + left;
-    parent = call;
+    const name = parent.type === 'call_expression' && n.type === 'argument_list' ? parent.childForFieldName('function')?.text ?? '' : undefined;
+    if (name !== undefined && REQUEST.test(name)) return { place: place ?? (left === undefined ? 'unknown' : placeAfter(left, true)), inRequest: true };
+    if (name !== undefined && FORMAT.test(name) && left !== undefined) {
+      const args = n.namedChildren.filter((a): a is SyntaxNode => a !== null && a.type !== 'comment');
+      const before = textBeforeVerb(args, args.findIndex(a => a.startIndex <= node.startIndex && a.endIndex >= node.endIndex));
+      left = before === undefined ? undefined : before + left;
+      continue;
+    }
+    // Another function, a list, a structure: what it makes of the text is not seen here.
+    if (left !== undefined && placeAfter(left, false) === 'host') place = 'host';
+    left = undefined;
   }
-  return { place: placeAfter(left, false) };
+  return { place: place ?? (left === undefined ? 'unknown' : placeAfter(left, false)), inRequest: false };
 }
 
-function placeAfter(left: string, isRequest: boolean): Place {
-  const authority = left.replace(/^(?:[\w+.-]+:|\0:)?\/\//, '');
+/** @param whole Is the text the address itself, so that nothing before the value means that it starts it? */
+function placeAfter(left: string, whole: boolean): Place {
+  const authority = left.replace(/^(?:[\w+.-]+:|\0:?)?\/\//, '');
   if (/[/?#&=]/.test(authority)) return 'path';
-  if (left === '') return isRequest ? 'host' : 'unknown';
-  // `base + v`: what `base` ends with is not seen here.
-  return authority === left && left.includes(VALUE) ? 'unknown' : 'host';
+  return authority !== left || (whole && left === '') ? 'host' : 'unknown';
 }
 
 /** The fixed text of an expression, with {@link VALUE} for everything else. */
@@ -75,8 +76,11 @@ function textOf(node: SyntaxNode): string {
   return VALUE;
 }
 
-/** What a format writes before its `index`-th value; undefined when it has none. */
-function textBeforeVerb(format: string, index: number): string | undefined {
+/** What `Sprintf` writes before its argument `index`; undefined when that is not seen. */
+function textBeforeVerb(args: readonly SyntaxNode[], index: number): string | undefined {
+  const format = index > 0 ? textOf(args[0]!) : VALUE;
+  // `%[1]s` and `%*d` do not take the arguments one after the other.
+  if (format.includes(VALUE) || /%[-+# 0-9.]*[[*]/.test(format)) return undefined;
   let seen = 0;
   let text = '';
   let from = 0;
@@ -85,7 +89,7 @@ function textBeforeVerb(format: string, index: number): string | undefined {
     from = verb.index + verb[0].length;
     if (verb[0].endsWith('%')) text += '%';
     else if (++seen === index) return text;
-    else text += VALUE;
+    else text += args[seen] ? textOf(args[seen]!) : VALUE;
   }
   return undefined;
 }
