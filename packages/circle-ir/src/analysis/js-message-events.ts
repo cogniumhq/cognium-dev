@@ -37,7 +37,7 @@ function checksSender(body: string, sender: string): boolean {
 }
 
 /** A call's name that says it looks at who sent the event: `isTrusted(e)`. */
-const CHECK_NAME = /origin|sender|source|trust|allow|valid|verif|accept/i;
+const CHECK_NAME = /origin|sender|source|trust|allow/i;
 
 /** The names `body` gives the sender: `const o = e.origin`, `const { origin } = e`. */
 function senderNames(body: string, e: string): string[] {

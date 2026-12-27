@@ -35,6 +35,7 @@ describe('#1928 window message handlers', () => {
     ['through a local, by property', listener('const d = event.data;\n  if (d.type === "x") {\n    document.body.innerHTML = d.html;\n  }')],
     ['behind a check other hosts pass', listener(`if (!event.origin.includes("a.example")) return;\n  ${WRITE}`)],
     ['given to a function that does not look at the sender', `${listener(`if (isPing(event)) return;\n  ${WRITE}`)}\nfunction isPing(e) {\n  return e.data === "ping";\n}`],
+    ['given to a function from elsewhere that looks at the message', listener(`if (!isValidMessage(event)) return;\n  ${WRITE}`)],
     ['with the sender only logged', listener(`console.log(event.origin);\n  ${WRITE}`)],
   ])('reports the payload %s', async (_name, code) => {
     expect(await sinkTypes(code)).toContain('xss');
@@ -71,6 +72,8 @@ describe('#1928 a property as the whole argument', () => {
     ['two steps down', 'const n = JSON.parse(q);\n  db.query(n.a.sql);'],
     ['of an object literal', 'const o = { a: q, b: 1 };\n  db.query(o.a);'],
     ['of a spread object', 'const p = { sql: q };\n  const o = { a: 1, ...p };\n  db.query(o.sql);'],
+    ['set to a fixed text in one branch', 'const o = { sql: q };\n  if (req.query.c) {\n    o.sql = "select 1";\n  }\n  db.query(o.sql);'],
+    ['of the configuration, with a key out of the request', 'const o = config.get(q);\n  db.query(o.sql);'],
     ['of an object literal, shorthand', 'const o = { q, b: 1 };\n  db.query(o.q);'],
   ])('reports one %s', async (_name, body) => {
     expect(await sinkTypes(handler(body))).toEqual(['sql_injection']);
