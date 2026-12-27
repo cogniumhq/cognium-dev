@@ -3533,6 +3533,9 @@ function hasJavaImportFromPackage(
   return false;
 }
 
+/** Java: a call that keeps the last part of a path, or the listed characters of a text. */
+const JAVA_LAST_PART_RE = /\.\s*(?:getName|getBaseName|getFileName|getNameWithoutExtension|replaceAll)\s*\(/;
+
 export interface SinkFilterResult {
   /** Merged sources: taint-matcher + language-sources. */
   sources: TaintSource[];
@@ -5123,6 +5126,22 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           sink => sink.type !== 'path_traversal' || !coveredByGuard(sink, guardedLines),
         );
       }
+    }
+
+    // Stage 15d2 — Java path_traversal (#1903): the last part of a path in a fixed
+    // directory, and a call that opens a file:
+    // `new FileInputStream(new File("/data", FilenameUtils.getName(m)))`. The
+    // name has no separator, and `/data/..` is no file.
+    if (language === 'java' && this.guardedValues && JAVA_LAST_PART_RE.test(ctx.code)) {
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'path_traversal') return true;
+        valuesOf ??= this.guardedValues!(sources, sanitizers);
+        const values = valuesOf(sink);
+        if (!values?.settled) return true;
+        if (values.unchecked.length === 0) return false;
+        if (readsUnchecked(values) && !guardedSinks.includes(values)) guardedSinks.push(values);
+        return true;
+      });
     }
 
     // Stage 15e — JS/TS ssrf: `.fetch(id)` SDK/ORM entity lookup, not the global
