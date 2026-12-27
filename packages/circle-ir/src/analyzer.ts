@@ -127,6 +127,7 @@ import { jsOtherVariable } from './analysis/js-other-variable.js';
 import { jsParamReach } from './analysis/js-param-reach.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
+import { rawQueryText } from './analysis/raw-query-text.js';
 import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
@@ -1671,6 +1672,7 @@ async function analyzeFile(
     jsNames && jsSanitizerWrappers(tree.rootNode, jsNames),
     language === 'go' ? goHostEncoderRows(tree.rootNode, code) : undefined,
     jsNames && jsLineValues(tree.rootNode),
+    rawQueryText(tree.rootNode, language),
     jsHtmlEncoderCalls,
   ));
   pipeline.add(new ConstantPropagationPass(tree));
@@ -2551,7 +2553,8 @@ export async function analyzeForAPI(
   const taint: Taint = language === 'c'
     ? { sources: [], sinks: [], sanitizers: [] }
     : analyzeTaint(calls, types, config, undefined, language, code, undefined,
-      language === 'javascript' || language === 'typescript' ? jsSanitizerWrappers(tree.rootNode, lazyJsBindings(tree.rootNode)) : undefined);
+      language === 'javascript' || language === 'typescript' ? jsSanitizerWrappers(tree.rootNode, lazyJsBindings(tree.rootNode)) : undefined,
+      rawQueryText(tree.rootNode, language));
 
   // Filter sinks in dead code
   let filteredSinks = taint.sinks.filter(sink => !constPropResult.unreachableLines.has(sink.line));

@@ -5,6 +5,7 @@
  */
 
 import { bindsArray } from './bound-query.js';
+import type { RawQueryText } from './raw-query-text.js';
 import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
@@ -120,6 +121,7 @@ export function analyzeTaint(
   code?: string,
   imports?: ReadonlyArray<ImportInfo>,
   jsWrappers?: JsWrapperLookup,
+  rawQuery?: RawQueryText,
 ): Taint {
   const sourceLines = code !== undefined ? code.split('\n') : undefined;
   const sources = findSources(calls, types, config.sources, sourceLines, language, imports);
@@ -128,7 +130,7 @@ export function analyzeTaint(
   sinkPatterns = expandIndirectEvalAliases(sinkPatterns, sourceLines, language);
   const jsBindings =
     language === 'javascript' || language === 'typescript' ? jsModuleBindings(imports) : undefined;
-  const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types, jsBindings);
+  const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types, jsBindings, rawQuery);
   const gatedSinks =
     language === 'csharp' ? dropCSharpObjectCarriedWaypoints(sinks, calls) : sinks;
   const sanitizers = findSanitizers(calls, types, config.sanitizers, sourceLines, language, jsWrappers);
@@ -1083,7 +1085,7 @@ function isInterproceduralTaintableType(
  * - jdbcTemplate.query("SELECT ... WHERE id = ?", mapper)  — Java Spring
  * - stmt.executeQuery("SELECT ... WHERE id = ?")           — Java PreparedStatement
  */
-function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern, language: string | undefined): boolean {
+function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern, language: string | undefined, rawQuery?: RawQueryText): boolean {
   // Only applies to SQL injection sinks
   if (pattern.type !== 'sql_injection') return false;
 
@@ -1110,13 +1112,14 @@ function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern, language
       ? call.arguments.length >= 2
       : call.arguments.some(a => a.position > queryPos);
     if (hasPlaceholders && !hasConcatenation && hasBoundArg) {
-      return true;
+      return !rawQuery?.(call, queryPos);
     }
   }
 
-  // The values of a non-empty array are bound; in JS/TS the query text beside
-  // them is judged on its own (#1893).
-  return bindsArray(call) && (!isJsLanguage(language) || isFixedText(queryArg));
+  // The values of a non-empty array are bound; the query text beside them is
+  // judged on its own (#1893): in JS/TS it has to be fixed, in Python, Go and
+  // Rust it counts when a request value is seen to be written into it.
+  return bindsArray(call) && (isJsLanguage(language) ? isFixedText(queryArg) : !rawQuery?.(call, queryPos));
 }
 
 function isJsLanguage(language: string | undefined): boolean {
@@ -3288,6 +3291,7 @@ function findSinks(
   sourceLines?: string[],
   types?: TypeInfo[],
   jsBindings?: JsModuleBindings,
+  rawQuery?: RawQueryText,
 ): TaintSink[] {
   // #254 T2#7: pre-filter patterns by language once at function entry.
   // Previously the same language check ran inside `matchesSinkPattern`
@@ -3367,7 +3371,7 @@ function findSinks(
         }
 
         // Skip parameterized queries (safe pattern for SQL injection)
-        if (isParameterizedQueryCall(call, pattern, language)) {
+        if (isParameterizedQueryCall(call, pattern, language, rawQuery)) {
           continue;
         }
 
