@@ -38,6 +38,7 @@ import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
 import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
+import { jsDomHrefFlows } from '../js-dom-href-writes.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
@@ -1276,6 +1277,14 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       pushIfNew(f);
     }
 
+    // Supplement: `el.href = x` where `x` starts with input of the page (#1915).
+    if ((ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string') {
+      for (const f of jsDomHrefFlows(ctx.code, sinks)) {
+        const known = flows.some(g => g.sink_type === 'xss' && g.sink_line === f.sink_line && !g.sanitized);
+        if (!known && !constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
+      }
+    }
+
     // Supplement: Go package-scope var flows (cognium-dev #243).
     //
     // Cross-function taint through package-level state that the per-function
@@ -1647,7 +1656,11 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
           // req.query / req.body reaching the find filter is exploitable.
           // Non-HTTP sources (interprocedural_param, etc.) preserve the
           // Sprint 21 #105 FP-32 suppression — see repro-sprint21.test.ts.
-          const sourceVar = f.path && f.path.length > 0 ? f.path[0].variable : null;
+          //
+          // A source without a name of its own (`users.get(req.query.t)`) counts
+          // by the name that reaches the query (#1931).
+          const unnamed = sources.some(s => s.line === f.source_line && s.type === f.source_type && !s.variable);
+          const sourceVar = f.path && f.path.length > 0 ? f.path[unnamed ? f.path.length - 1 : 0].variable : null;
           const isHttpSource = typeof f.source_type === 'string' && f.source_type.startsWith('http_');
           const sourceVarForFilter = isHttpSource ? sourceVar : null;
           return !isMongoValueBoundFilter(sink.code, sink.method, sourceVarForFilter);

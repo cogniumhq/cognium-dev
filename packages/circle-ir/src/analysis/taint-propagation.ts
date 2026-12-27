@@ -361,12 +361,17 @@ export function propagateTaint(
       return readsMessageData(messageHandlers ??= windowMessageHandlers(sourceCode ?? ''), path, def.line);
     }
     const writes: string[] = [];
+    // The indent of the def's row: a fixed text written deeper is one of a branch.
+    const indentOf = (l: number): number => /^\s*/.exec(lineText(l) ?? '')![0].length;
+    let fixed = false;
     const write = new RegExp(`^\\s*${use.variable.replace(/\$/g, '\\$')}\\.${name.replace(/\$/g, '\\$')}\\s*=(?![=>])(.*)$`);
     for (let l = def.line + 1; l < line; l++) {
       const written = write.exec(lineText(l) ?? '')?.[1];
-      if (written !== undefined) writes.push(written);
+      if (written === undefined) continue;
+      writes.push(written);
+      fixed = indentOf(l) <= indentOf(def.line) && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(written.trim());
     }
-    if (writes.length > 0 && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(writes[writes.length - 1]!.trim())) return false;
+    if (fixed) return false;
     const chains = (graph.chainsByToDef.get(def.id) ?? []).filter(c => allTaintedDefIds.has(c.from_def));
     if (chains.length === 0 && !sources.some(s => s.line === def.line)) return writes.length > 0;
     const value = jsAssignedValueText(def, lineText);
@@ -382,6 +387,16 @@ export function propagateTaint(
       // `{ user: req.user }` holds a part of the request nobody sends.
       (defById.get(c.from_def)?.kind !== 'param' || jsValueIsRequestRead(read) || !new RegExp(`(?<![\\w$.])${c.via.replace(/\$/g, '\\$')}\\s*\\??\\.`).test(read)));
   };
+
+  /**
+   * `config.get('api')`: what a `get()` reads from the configuration is the
+   * operator's, no reason to follow it into its properties; with a key out of
+   * the request it is.
+   */
+  const readsOnlyConfiguration = (line: number): boolean =>
+    sources.filter(s => s.line === line).every(s => s.type === 'plugin_param' || s.type === 'config_param') &&
+    !(graph.defsByLine.get(line) ?? []).some(d => (graph.chainsByToDef.get(d.id) ?? [])
+      .some(c => allTaintedDefIds.has(c.from_def) && defById.get(c.from_def)?.line !== line));
 
   // Step 3: Check which sinks are reachable from tainted variables
   for (const sink of sinks) {
@@ -454,11 +469,7 @@ export function propagateTaint(
                 const dropped = operandDropped?.(expr, use.variable, sink.line);
                 if ((dropped === 'all' || dropped?.has(sink.type)) && !jsCallbackMayStore(expr) && !callbackStoredOnTheWay(use.def_id)) continue;
                 const taintInfo = taintByDefId.get(use.def_id);
-                // `fetch(config.get('api').url)`: what a `get()` reads from the
-                // configuration is the operator's, no reason to follow it
-                // into its properties.
-                if (jsLike && taintInfo && arg.variable?.startsWith(`${use.variable}.`) &&
-                    sources.filter(src => src.line === taintInfo.sourceLine).every(src => src.type === 'plugin_param' || src.type === 'config_param')) continue;
+                if (jsLike && taintInfo && arg.variable?.startsWith(`${use.variable}.`) && readsOnlyConfiguration(taintInfo.sourceLine)) continue;
                 // #589: taint that survived only an HTML-encoder hop is clean for
                 // every sink type except the ones it still reaches.
                 if (taintInfo?.survivesOnlyFor && !taintInfo.survivesOnlyFor.has(sink.type)) continue;
@@ -524,7 +535,8 @@ export function propagateTaint(
                       const flow = buildTaintFlow(
                         source,
                         sink,
-                        taintInfo
+                        taintInfo,
+                        jsLike && source.type !== 'interprocedural_param' ? nameAssignedOn(graph, source.line, taintInfo.variable) : undefined,
                       );
                       flows.push(flow);
 
@@ -2929,13 +2941,20 @@ function checkSanitized(
   return { sanitized: false };
 }
 
+/** The variable assigned on `line`, when `variable` is not and there is only one. */
+function nameAssignedOn(graph: CodeGraph, line: number, variable: string): string | undefined {
+  const names = new Set((graph.defsByLine.get(line) ?? []).map(d => d.variable));
+  return names.size === 1 && !names.has(variable) ? [...names][0] : undefined;
+}
+
 /**
  * Build a taint flow path from source to sink.
  */
 function buildTaintFlow(
   source: TaintSource,
   sink: TaintSink,
-  taintInfo: TaintedVariable
+  taintInfo: TaintedVariable,
+  sourceName?: string,
 ): TaintFlow {
   const path: TaintFlowStep[] = [];
 
@@ -2955,8 +2974,11 @@ function buildTaintFlow(
   // already recorded on that check — cognium-dev#77 (JS) and #104 (OOP field
   // paths) — with the fix here at the mislabelled input rather than by
   // weakening the guard. cognium-dev#287.
+  //
+  // A source without a variable of its own (`params.get("next")`) is named by
+  // what is assigned on its line, `sourceName` (#1931).
   path.push({
-    variable: source.variable ?? taintInfo.variable,
+    variable: source.variable ?? sourceName ?? taintInfo.variable,
     line: source.line,
     type: 'source',
     description: `Tainted data enters via ${source.type}`,

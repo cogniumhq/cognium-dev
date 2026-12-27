@@ -6,6 +6,7 @@ import type { Node, Tree } from 'web-tree-sitter';
 import type { CallInfo, ArgumentInfo, CallResolution } from '../../types/index.js';
 import { findNodes, findAncestor, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
 import { jsxElementRendersAnchor } from './jsx-link-components.js';
+import { jsEnclosingFunction, sameNode } from './js-sync-callbacks.js';
 import { collectCFunctions, cEnclosingFunction, cInFileScopeStatement } from './c-functions.js';
 
 // Context for tracking types in the current file
@@ -1594,59 +1595,48 @@ function extractJSLiteralValue(node: Node): string {
   return text;
 }
 
+/** Per tree: function node id → the name `findJSEnclosingFunction` gives for code in it. */
+const jsFunctionNames = new WeakMap<Tree, Map<number, string | null>>();
+
 /**
- * Find the name of the enclosing function in JS.
+ * Find the name of the enclosing function in JS. Goes from function to
+ * function, and once for each: a step up through `parent` is a walk down from
+ * the root, which is slow in a long `else if` chain (cognium-dev#1921).
  */
 function findJSEnclosingFunction(node: Node): string | null {
-  let current = node.parent;
-  while (current) {
-    if (current.type === 'function_declaration') {
-      const nameNode = current.childForFieldName('name');
-      if (nameNode) {
-        return getNodeText(nameNode);
-      }
-    }
-    if (current.type === 'method_definition') {
-      const nameNode = current.childForFieldName('name');
-      if (nameNode) {
-        return getNodeText(nameNode);
-      }
-    }
-    if (current.type === 'variable_declarator') {
-      // Arrow function assigned to variable
-      const valueNode = current.childForFieldName('value');
-      if (valueNode && (valueNode.type === 'arrow_function' || valueNode.type === 'function_expression')) {
-        const nameNode = current.childForFieldName('name');
-        if (nameNode) {
-          return getNodeText(nameNode);
-        }
-      }
-    }
-    // A function a module exports under a key (`exports.fn = …`,
-    // `module.exports = { fn: … }`, `export default function …`): the
-    // types extractor records it as a `<module>` method of that name.
-    if (current.type === 'arrow_function' || current.type === 'function_expression') {
-      const exported = jsExportedFunctionName(current);
-      if (exported) return exported;
-    }
-    // Express route handler pattern: app.get('/path', (req, res) => { ... })
-    if (current.type === 'arrow_function' || current.type === 'function_expression') {
-      const parent = current.parent;
-      if (parent?.type === 'arguments') {
-        const callExpr = parent.parent;
-        if (callExpr?.type === 'call_expression') {
-          const funcNode = callExpr.childForFieldName('function');
-          if (funcNode?.type === 'member_expression') {
-            const propNode = funcNode.childForFieldName('property');
-            if (propNode) {
-              // Return route handler name like "get" or "post"
-              return getNodeText(propNode) + '_handler';
-            }
-          }
-        }
-      }
-    }
-    current = current.parent;
+  const fn = jsEnclosingFunction(node);
+  if (!fn) return null;
+  let names = jsFunctionNames.get(node.tree);
+  if (!names) jsFunctionNames.set(node.tree, names = new Map());
+  let name = names.get(fn.id);
+  if (name === undefined) names.set(fn.id, name = jsFunctionName(fn) ?? findJSEnclosingFunction(fn));
+  return name;
+}
+
+/** The name code directly in the function `fn` is said to be in, or null when `fn` has none. */
+function jsFunctionName(fn: Node): string | null {
+  if (fn.type === 'function_declaration' || fn.type === 'method_definition') {
+    const nameNode = fn.childForFieldName('name');
+    return nameNode ? getNodeText(nameNode) : null;
+  }
+  if (fn.type !== 'arrow_function' && fn.type !== 'function_expression') return null;
+  // A function a module exports under a key (`exports.fn = …`,
+  // `module.exports = { fn: … }`, `export default function …`): the
+  // types extractor records it as a `<module>` method of that name.
+  const exported = jsExportedFunctionName(fn);
+  if (exported) return exported;
+  const parent = fn.parent;
+  // Express route handler pattern: app.get('/path', (req, res) => { ... })
+  if (parent?.type === 'arguments' && parent.parent?.type === 'call_expression') {
+    const callee = parent.parent.childForFieldName('function');
+    const property = callee?.type === 'member_expression' ? callee.childForFieldName('property') : null;
+    // The route handler's name, like "get_handler" or "post_handler".
+    if (property) return getNodeText(property) + '_handler';
+  }
+  // Arrow function assigned to variable
+  if (parent?.type === 'variable_declarator' && sameNode(parent.childForFieldName('value'), fn)) {
+    const nameNode = parent.childForFieldName('name');
+    if (nameNode) return getNodeText(nameNode);
   }
   return null;
 }
