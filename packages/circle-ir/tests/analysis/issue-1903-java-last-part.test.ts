@@ -53,6 +53,10 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     'Path p = Paths.get("/data", PART);\nFiles.readAllBytes(p);',
     'File f = new File("/data", PART);\nif (f.exists()) return;\nnew FileOutputStream(f);',
     'new File("/data/" + PART + ".txt").delete();',
+    'File f = new File("/data", PART).getCanonicalFile();\nif (!f.getPath().startsWith("/data/")) return;\nnew FileInputStream(f);',
+    'File f = new File("/data", PART).getCanonicalFile();\nif (!f.getPath().startsWith(new File("/data").getCanonicalPath())) return;\nnew FileInputStream(f);',
+    'new FileInputStream(new File("/data", PART).getCanonicalFile());',
+    'File f = new File("/data", PART).getCanonicalFile();\nif (!f.getPath().startsWith("/data/")) return;\nf.delete();',
   ];
   const REPORTED = [
     // another, raw value in the path
@@ -71,6 +75,7 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     'Files.delete(Paths.get("/data", PART));',
     'Path p = Paths.get("/data", PART);\nFiles.readAllBytes(p);\nFiles.delete(p);',
     'new File("/data", PART).listFiles();',
+    'new File("/data", PART).getCanonicalFile().delete();',
     'Files.walk(Paths.get("/data", PART));',
     'Files.move(Paths.get("/data", PART), Paths.get("/tmp/x"));',
     'new FileInputStream(new File(new File("/data", PART), "a.txt"));',

@@ -97,6 +97,8 @@ interface CallRecord {
   rows: [number, number]; column: number; method: string; args: ReadArgument[]; unchecked: Set<Root>; passed: Set<Root>;
   /** The values that are harmless here (#1903), and the path the call makes of each. */
   settled: Map<Root, Root | undefined>;
+  /** The values that were checked before the call. */
+  checked: Set<Root>;
 }
 
 /** Calls whose result is a number, a flag or a position: no text gets through. */
@@ -144,7 +146,7 @@ const SAME_PATH: ReadonlySet<string> = new Set([
 const LOOKS_AT_PATH: ReadonlySet<string> = new Set([
   'exists', 'notExists', 'isFile', 'isRegularFile', 'isDirectory', 'isReadable', 'isWritable', 'canRead', 'canWrite', 'length', 'size',
   'lastModified', 'getLastModifiedTime', 'getName', 'getFileName', 'getParent', 'getParentFile', 'equals', 'hashCode', 'startsWith',
-  'endsWith', 'contains', 'isEmpty', 'getCanonicalPath', 'getCanonicalFile', 'normalize',
+  'endsWith', 'contains', 'isEmpty',
   'trace', 'debug', 'info', 'warn', 'error', 'fine', 'println', 'print', 'printf',
 ]);
 /** Java: what follows the last dot has neither a separator nor a dot. */
@@ -415,7 +417,7 @@ class ValueWalk {
       return st;
     }
     if (LEAVING.has(node.type)) {
-      for (const c of children(node)) for (const r of this.value(c, st)) this.spread(r);
+      for (const c of children(node)) for (const r of this.value(c, st)) this.spread(r, st);
       if (node.type === 'return_statement') this.returns.push({ st: copyOf(st), value: node.namedChild(0) });
       st.ended = true;
       return st;
@@ -998,8 +1000,9 @@ class ValueWalk {
   }
 
   /** Java: a path that is used for more than opening the file. */
-  private spread(root: Root): void {
-    if (root.placed) root.spread = true;
+  private spread(root: Root, st: State): void {
+    if (isChecked(root, st.checked)) return;
+    for (let r: Root | undefined = root; r?.placed; r = r.parent) r.spread = true;
   }
 
   /**
@@ -1030,11 +1033,18 @@ class ValueWalk {
     const paths = [...held].filter(r => r.placed);
     if (paths.length === 0) return undefined;
     const opens = OPENS_FILE.has(name) && (isNew || receiver !== null);
+    if (CANONICAL.test(name) && parts.length === 0) {
+      // Still that file, or a directory. A check of the canonical path counts as for any other.
+      const canonical = this.derive(node, new Set(paths), true, st);
+      for (const r of canonical) r.placed = r.canonical = true;
+      for (const r of paths) settled.set(r, undefined);
+      return { settled, path: union(new Set([...held].filter(r => !r.placed)), canonical) };
+    }
     const same = parts.length <= 1 && SAME_PATH.has(name) && (isNew ? name === 'File' : parts.length === 1 || !/^(?:get|of)$/.test(name));
     for (const r of paths) {
       if (opens) settled.set(r, undefined);
       else if (same) settled.set(r, r);
-      else if (isNew || !LOOKS_AT_PATH.has(name)) this.spread(r);
+      else if (isNew || !LOOKS_AT_PATH.has(name)) this.spread(r, st);
     }
     return { settled, ...(same && { path: held }) };
   }
@@ -1144,7 +1154,7 @@ class ValueWalk {
     if (!record) {
       record = {
         rows: [node.startPosition.row + 1, node.endPosition.row + 1], column: node.startPosition.column, method: name,
-        args: [], unchecked: new Set(), passed: new Set(), settled: new Map(),
+        args: [], unchecked: new Set(), passed: new Set(), settled: new Map(), checked: new Set(),
       };
       this.calls.set(node.id, record);
     }
@@ -1158,9 +1168,10 @@ class ValueWalk {
       const names = new Map<Root, string | undefined>();
       for (const r of roots) {
         names.set(r, text ? this.nameIn(text, r, st) : undefined);
-        if (isChecked(r, st.checked)) continue;
-        if (nameOnly || settled?.has(r)) record.settled.set(r, settled?.get(r));
-        else record.unchecked.add(r);
+        const checked = isChecked(r, st.checked);
+        if (settled?.has(r) || (nameOnly && !checked)) record.settled.set(r, settled?.get(r));
+        if (checked) record.checked.add(r);
+        else if (!record.settled.has(r)) record.unchecked.add(r);
       }
       record.args.push({ position, keyword, roots: names });
     };
@@ -1258,7 +1269,7 @@ class ValueWalk {
     for (const r of roots) {
       r.name ??= target.text;
       // Kept in an object, or in a list: who uses it is not seen here.
-      if (key.startsWith('this.') || adds) this.spread(r);
+      if (key.startsWith('this.') || adds) this.spread(r, st);
     }
     // `if (ALLOWED.contains(m)) { k = m; }`: `k` stays checked after the block, `m` does not.
     const held = [...roots].map(r => {
@@ -1270,7 +1281,7 @@ class ValueWalk {
     // A Java name that is no local of the function is a field.
     if (!this.python && target.type === 'identifier' && target.parent?.type === 'assignment_expression' && !st.names.has(key)) {
       key = `this.${target.text}`;
-      for (const r of roots) this.spread(r);
+      for (const r of roots) this.spread(r, st);
     }
     st.names.set(key, adds ? union(st.names.get(key) ?? NONE, new Set(held)) : new Set(held));
   }
@@ -1535,7 +1546,7 @@ function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
         || (arg.keyword !== undefined ? TEXT_KEYWORDS.has(arg.keyword) : positions.includes(arg.position));
       for (const [root, via] of arg.roots) {
         const isSettled = call.settled.has(root) && !call.settled.get(root)?.spread && !call.unchecked.has(root);
-        const open = call.unchecked.has(root) || (call.settled.has(root) && !isSettled);
+        const open = call.unchecked.has(root) || (call.settled.has(root) && !isSettled && !call.checked.has(root));
         if (open && !dangerous) continue;
         for (let r: Root | undefined = root; r; r = r.parent) settled ||= r.within === true;
         if (isSettled) {
