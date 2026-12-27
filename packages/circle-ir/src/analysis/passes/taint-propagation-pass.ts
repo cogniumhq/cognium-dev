@@ -3770,6 +3770,11 @@ function isReassignedToLiteralBetween(
     // A literal assigned in one case of a switch only overwrites the value
     // when no case gives the variable anything else. `case 'A': bar = param;`
     // next to `default: bar = "safe";` leaves `bar` tainted on the 'A' path.
+    if (language === 'python') {
+      // Blocks by indentation: a `{` further up is a dict or stands in a text.
+      if (pythonSiblingBranchAssignsNonLiteral(lines, i, variable, strLit, unreachableLines)) continue;
+      return true;
+    }
     if (javaCatchLiteralHasTaintedTryArm(lines, i, variable, strLit, unreachableLines)) continue;
     if (siblingBranchAssignsNonLiteral(lines, i, variable, strLit, unreachableLines)) continue;
     return true;
