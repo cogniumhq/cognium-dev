@@ -32,6 +32,7 @@ import { jsTemplateContinuation } from './js-source-text.js';
 import { JS_PASS_THROUGH_STEPS, JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
 import { jsPassThroughRoot } from './js-array-steps.js';
 import type { JsLineValues } from './js-line-values.js';
+import { jsEncoderLeavesRaw, type JsUncoveredEncoder } from './js-html-encoder-context.js';
 import { laterArgumentRows } from './argument-rows.js';
 import { readsMessageData, windowMessageHandlers } from './js-message-events.js';
 
@@ -458,7 +459,11 @@ export function propagateTaint(
       .some(c => allTaintedDefIds.has(c.from_def) && defById.get(c.from_def)?.line !== line));
 
   // Step 3: Check which sinks are reachable from tainted variables
-  const jsLine: JsLineSinks | undefined = jsLike ? { sinks, values: options.jsLineValues, sources: jsSourceNames(sources) } : undefined;
+  const jsLine: JsLineSinks | undefined = jsLike
+    ? {
+      sinks, values: options.jsLineValues, sources: jsSourceNames(sources),
+      uncovered: options.jsHtmlEncoderUncovered, requestObjects: jsRequestObjects(sources),
+    } : undefined;
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
     const callsOnLine = callsByLine.get(sink.line) ?? [];
@@ -2544,8 +2549,26 @@ function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: st
   return false;
 }
 
-/** The sinks of a JS/TS file, and which raw values reach them on a line (#1895). */
-export interface JsLineSinks { sinks: readonly TaintSink[]; values?: JsLineValues; sources?: ReadonlySet<string> }
+/**
+ * The sinks of a JS/TS file, and which raw values reach them on a line (#1895).
+ * `uncovered`: the HTML encoder calls whose output is not clean where it lands
+ * (#1901); a value in one of them gets past the sanitizer calls of the line.
+ */
+export interface JsLineSinks {
+  sinks: readonly TaintSink[]; values?: JsLineValues; sources?: ReadonlySet<string>;
+  uncovered?: readonly JsUncoveredEncoder[];
+  /** The request objects (`req`), which a call on does not make raw (`req.csrfToken()`). */
+  requestObjects?: ReadonlySet<string>;
+}
+
+/** The objects the sources of a JS/TS file read from (`req` of `req.query.a`). */
+export function jsRequestObjects(sources: readonly TaintSource[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const { location } of sources) {
+    for (const [, object] of (location ?? '').slice(0, 300).matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\??\.(?:query|body|params|param|headers|header|get|cookies|url|originalUrl|request)\b/g)) names.add(object!);
+  }
+  return names;
+}
 
 /** The names that the sources of a JS/TS file are read into, or read from (`req`). */
 export function jsSourceNames(sources: readonly TaintSource[]): ReadonlySet<string> {
@@ -2601,6 +2624,9 @@ export function identifierOutsideSanitizerCalls(
   if (!/^[A-Za-z_$][\w$]*$/.test(variable)) return false;
   const refs = sanitizerCallRefs(sanitizers, sinkType);
   if (refs.length === 0) return false;
+  // #1901: `<script>${escapeHtml(a)}</script>`: the encoder's output is raw there.
+  if (sinkType === 'xss' && calls.length > 0
+    && jsEncoderLeavesRaw(js?.uncovered, calls[0]!.location.line, read ?? variable, read ? 'read' : js?.requestObjects?.has(variable) ? 'request' : 'name')) return true;
   const re = new RegExp(
     `(?:^|[^A-Za-z0-9_$])${variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
   );
@@ -2882,6 +2908,8 @@ export interface PropagateTaintOptions {
   pointFreeSanitizers?: (callee: string, line: number) => readonly TaintSanitizer[];
   /** #1895: which raw values reach a sink on a line of a JS/TS file that also calls a sanitizer. */
   jsLineValues?: JsLineValues;
+  /** #1901: the HTML encoder calls of a JS/TS file whose output is not clean where it lands. */
+  jsHtmlEncoderUncovered?: readonly JsUncoveredEncoder[];
 }
 
 /**

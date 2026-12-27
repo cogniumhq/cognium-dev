@@ -276,6 +276,7 @@ import { constTableLookupDefIds } from './analysis/const-table-lookup.js';
 import { honoEnvDefIds } from './analysis/hono-env.js';
 import { guardedValues } from './analysis/guarded-values.js';
 import { goHostEncoderRows } from './analysis/go-encoded-host.js';
+import { jsHtmlEncoderUncovered } from './analysis/js-html-encoder-context.js';
 import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
@@ -1664,11 +1665,15 @@ async function analyzeFile(
 
   // Core taint analysis passes (always enabled)
   const jsNames = language === 'javascript' || language === 'typescript' ? lazyJsBindings(tree.rootNode) : undefined;
+  // cognium-dev#1901: an HTML encoder in a script, a style, an event handler,
+  // an unquoted attribute or a decoder does not clean for xss.
+  const jsHtmlEncoderCalls = jsNames && jsHtmlEncoderUncovered(tree.rootNode, code);
   pipeline.add(new TaintMatcherPass(
     jsNames && jsSanitizerWrappers(tree.rootNode, jsNames),
     language === 'go' ? goHostEncoderRows(tree.rootNode, code) : undefined,
     jsNames && jsLineValues(tree.rootNode),
     rawQueryText(tree.rootNode, language),
+    jsHtmlEncoderCalls,
   ));
   pipeline.add(new ConstantPropagationPass(tree));
   pipeline.add(new LanguageSourcesPass(storedContent, jsNames && jsHostAllowlistSanitizers(tree.rootNode, code, jsNames)));

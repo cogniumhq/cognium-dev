@@ -69,8 +69,10 @@ import {
   identifierOutsideSanitizerCallsInConcatOperand,
   jsInlineReadOutsideSanitizerCalls,
   jsReadPath,
+  jsRequestObjects,
   jsSourceNames,
 } from '../taint-propagation.js';
+import { jsEncoderLeavesAnyRaw } from '../js-html-encoder-context.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { readsUnchecked, type GuardedSink, type GuardedSinkLookup, type GuardedValues } from '../guarded-values.js';
 import {
@@ -4068,9 +4070,31 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       sanitizers,
     );
 
+    // #1901: an HTML encoder call of the sink's statement whose output is not
+    // clean where it lands (a script, a style, an event handler, an unquoted
+    // attribute, a decoder) and whose arguments read a tainted name.
+    // The tainted names: source variables, tainted locals, and the request
+    // reads written inline (`req.query.m`); never the request object itself.
+    const jsUncovered = taintMatcher.jsHtmlEncoderUncovered;
+    let jsTaint: { names: ReadonlySet<string>; requestObjects: ReadonlySet<string> } | undefined;
+    const encoderLeavesTaintRaw = (sink: TaintSink): boolean => {
+      if (sink.type !== 'xss' || !jsUncovered || jsUncovered.length === 0) return false;
+      if (!jsTaint) {
+        const requestObjects = jsRequestObjects(sources);
+        jsTaint = {
+          requestObjects,
+          names: new Set([
+            ...sources.flatMap(s => (s.variable ? [s.variable] : [jsReadPath((s.location ?? '').replace(/ in .*$/, ''))])),
+            ...langSources.jsTaintedVars.keys(),
+          ].filter(n => !requestObjects.has(n))),
+        };
+      }
+      return jsEncoderLeavesAnyRaw(jsUncovered, sink.line, jsTaint.names, jsTaint.requestObjects);
+    };
+
     // Stage 4 — sanitized sinks. A sanitizer on one operand does not drop
     // the sink while another source operand is still raw (#641).
-    filtered = filterSanitizedSinks(filtered, sanitizers, calls, sources, language, taintMatcher.jsLineValues);
+    filtered = filterSanitizedSinks(filtered, sanitizers, calls, sources, language, taintMatcher.jsLineValues, encoderLeavesTaintRaw);
 
     // Stage 5 — Python XPath FP reduction
     if (language === 'python') {
@@ -4201,7 +4225,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // A same-file helper named like one (`escapeHtml`) that does not cover
         // where its result is written (a DOM-text escape inside `alt="…"`) is
         // not a sanitizer here: the flow decides.
-        const uncovering = holdsUncovering(sink.line);
+        // #1901: an HTML encoder whose output is raw where it lands, on a tainted value.
+        const uncovering = holdsUncovering(sink.line) || encoderLeavesTaintRaw(sink);
         if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
@@ -6616,6 +6641,7 @@ export function filterSanitizedSinks(
   sources?: CircleIR['taint']['sources'],
   language?: string,
   jsLineValues?: JsLineValues,
+  keepsRaw?: (sink: TaintSink) => boolean,
 ): CircleIR['taint']['sinks'] {
   if (!sanitizers || sanitizers.length === 0) return sinks;
 
@@ -6658,6 +6684,7 @@ export function filterSanitizedSinks(
   return sinks.filter(sink => {
     const lineSanitizers = sanitizersByLine.get(sink.line);
     if (!lineSanitizers || lineSanitizers.length === 0) return true;
+    if (keepsRaw?.(sink)) return true;
 
     const lineCalls = callsByLine.get(sink.line) ?? [];
     const covering = lineSanitizers.filter(san => sanitizerCoversSink(san, sink.type));

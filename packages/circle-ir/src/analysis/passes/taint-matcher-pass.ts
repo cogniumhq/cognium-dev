@@ -6,6 +6,7 @@
  * extracts @sanitizer-annotated method names from type declarations.
  */
 
+import type { JsUncoveredEncoder } from '../js-html-encoder-context.js';
 import type { JsLineValues } from '../js-line-values.js';
 import type { JsWrapperLookup } from '../js-sanitizer-wrapper.js';
 import type { RawQueryText } from '../raw-query-text.js';
@@ -28,6 +29,8 @@ export interface TaintMatcherResult {
   config: TaintConfig;
   /** JS/TS: which raw values reach a sink on a line that also calls a sanitizer (#1895). */
   jsLineValues?: JsLineValues;
+  /** JS/TS: the HTML encoder calls whose output is not clean where it lands (#1901). */
+  jsHtmlEncoderUncovered?: readonly JsUncoveredEncoder[];
 }
 
 export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
@@ -39,12 +42,14 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
    * @param goHostEncoderRows Go: the rows where the result of a URL encoder can be a host (`goHostEncoderRows`).
    * @param jsLineValues JS/TS: what a sanitizer covers on a line with several statements (`jsLineValues`).
    * @param rawQuery Python, Go, Rust: whether a query holds a request value in its text (`rawQueryText`).
+   * @param jsHtmlEncoderUncovered JS/TS: the HTML encoder calls whose output is not clean where it lands (`jsHtmlEncoderUncovered`).
    */
   constructor(
     private readonly jsWrappers?: JsWrapperLookup,
     private readonly goHostEncoderRows?: ReadonlySet<number>,
     private readonly jsLineValues?: JsLineValues,
     private readonly rawQuery?: RawQueryText,
+    private readonly jsHtmlEncoderUncovered?: readonly JsUncoveredEncoder[],
   ) {}
 
   run(ctx: PassContext): TaintMatcherResult {
@@ -126,6 +131,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
       sanitizerMethods,
       config: mergedConfig,
       jsLineValues: this.jsLineValues,
+      jsHtmlEncoderUncovered: this.jsHtmlEncoderUncovered,
     };
   }
 }
