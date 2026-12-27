@@ -3357,8 +3357,11 @@ export interface SinkFilterResult {
  */
 function hasSameOriginLiteralPrefix(text: string, method: string | undefined): boolean {
   if (!method) return false;
-  // Every redirect on the first row, and only what opens its own argument list.
-  const row = text.split('\n', 1)[0].length;
+  // Every redirect on the first row, and on the rows below that go on with its
+  // last call (`.redirect(next)`, #1926); only what opens its own argument list.
+  const rows = text.split('\n');
+  let row = rows[0]!.length;
+  for (let i = 1; i < rows.length && /^\s*\??\.\s*[A-Za-z_$]/.test(rows[i]!); i++) row += rows[i]!.length + 1;
   const calls = [...text.matchAll(new RegExp(`(?<![\\w$])${method.replace(/[^\w]/g, '\\$&')}\\s*\\(\\s*(?:\\{\\s*path\\s*:\\s*)?`, 'g'))]
     .filter(call => call.index <= row);
   return calls.length > 0 && calls.every(call => {
