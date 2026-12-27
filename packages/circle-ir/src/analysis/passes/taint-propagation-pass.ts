@@ -11,6 +11,7 @@
  * Depends on: sink-filter, constant-propagation
  */
 
+import type { TaintMatcherResult } from './taint-matcher-pass.js';
 import type { CFGBlock, DFGDef, MethodInfo, TaintFlowInfo, TaintSanitizer } from '../../types/index.js';
 import type { CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
@@ -18,7 +19,7 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks, JS_TAINTED_PATTERNS } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { jsInlineReadOutsideSanitizerCalls, jsSinkCallParts, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsLoopSource, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
+import { jsInlineReadOutsideSanitizerCalls, jsSinkCallParts, jsSourceNames, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsLoopSource, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
@@ -890,7 +891,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         callee, line, Math.max(0, (jsCodeLines[line - 1] ?? '').indexOf(callee)),
         graph.ir.types, ctx.config.sanitizers, jsCodeLines, ctx.language as 'javascript' | 'typescript')
       : undefined;
-    const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code, { pointFreeSanitizers });
+    const jsLineValues = jsCodeLines && ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues;
+    const jsLine = jsCodeLines && { sinks, values: jsLineValues, sources: jsSourceNames(sources) };
+    const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code, { pointFreeSanitizers, jsLineValues });
     const jsOperandDropped = jsCodeLines ? jsOperandDroppedFinder(graph, ctx.code, pointFreeSanitizers) : undefined;
     // cognium-dev#328 — scoped exemption from const-prop's `variable_not_tainted`
     // veto for self-derived reassignment (`x = f(x)`, `x += y`), the #287 shape.
@@ -1501,12 +1504,12 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
             const callsAtSink = graph.callsByLine.get(f.sink_line) ?? [];
             if (
               sinkVar &&
-              identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type, jsCodeLines ? sinks : undefined)
+              identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type, jsLine)
             ) {
               continue;
             }
-            if (jsCodeLines && sinkVar === '<inline>' &&
-              jsInlineReadOutsideSanitizerCalls(f, sources, callsAtSink, sansAtSink, sinks)) continue;
+            if (jsLine && sinkVar === '<inline>' &&
+              jsInlineReadOutsideSanitizerCalls(f, sources, callsAtSink, sansAtSink, jsLine)) continue;
             return false;
           }
         }

@@ -42,6 +42,7 @@ import type {
   SinkType,
 } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
+import type { JsLineValues } from '../js-line-values.js';
 import type { TaintMatcherResult } from './taint-matcher-pass.js';
 import { CSHARP_SANITIZER_RES, CSharpCredit, csharpSanitizersFor } from './csharp-sanitizer-credit.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
@@ -66,6 +67,9 @@ import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
 import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
+  jsInlineReadOutsideSanitizerCalls,
+  jsReadPath,
+  jsSourceNames,
 } from '../taint-propagation.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { readsUnchecked, type GuardedSink, type GuardedSinkLookup, type GuardedValues } from '../guarded-values.js';
@@ -4066,7 +4070,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
     // Stage 4 — sanitized sinks. A sanitizer on one operand does not drop
     // the sink while another source operand is still raw (#641).
-    filtered = filterSanitizedSinks(filtered, sanitizers, calls, sources, language);
+    filtered = filterSanitizedSinks(filtered, sanitizers, calls, sources, language, taintMatcher.jsLineValues);
 
     // Stage 5 — Python XPath FP reduction
     if (language === 'python') {
@@ -4172,6 +4176,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       // keep more sinks; alone they do not start dropping them.
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
       const sourceLines = ctx.code.split('\n');
+      const namesOfSources = jsSourceNames(sources);
+      const sourceNames = [...new Set(sources.flatMap(s => (s.variable ? [s.variable] : [])))];
 
       const callsOfSink = (sink: TaintSink): CallInfo[] =>
         (callsByLine.get(sink.line) ?? []).filter(c => !sink.method || c.method_name === sink.method.split('.').pop());
@@ -4201,10 +4207,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
           );
-          const rawOperand = sources.some(s =>
-            !!s.variable &&
-            identifierOutsideSanitizerCalls(s.variable, callsAtSink, covering, sink.type, filtered),
-          );
+          const js = { sinks: filtered, values: taintMatcher.jsLineValues, sources: namesOfSources };
+          const rawOperand = sourceNames.some(name => identifierOutsideSanitizerCalls(name, callsAtSink, covering, sink.type, js)) || jsInlineReadOutsideSanitizerCalls({ source_line: sink.line, sink_type: sink.type }, sources, callsAtSink, covering, js);
           if (!rawOperand) return false;
         }
 
@@ -4364,8 +4368,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           return false;
         }
         // 8b. Sanitized via encodeURIComponent/encodeURI on the sink line.
-        if (/\bencodeURIComponent\s*\(|\bencodeURI\s*\(/.test(sinkLineText)) {
-          return false;
+        const encodes = /\bencodeURI(?:Component)?\s*\(/;
+        if (encodes.test(sinkLineText)) {
+          // #1895: `const q = encodeURIComponent(u); res.redirect(u);`
+          const name = (sink.method ?? '').split('.').pop()!;
+          const rawInOwnStatement = sinkLineText.split(';').some(s => s.includes(`${name}(`) && !encodes.test(s))
+            && sources.some(s => !!s.variable && taintMatcher.jsLineValues?.({
+              line: sink.line, value: s.variable, sources: jsSourceNames(sources), cleaning: ['encodeURIComponent', 'encodeURI'], sinks: [{ name, positions: sink.argPositions }],
+            }));
+          if (!rawInOwnStatement) return false;
         }
         // 8c. setHeader literal value: res.setHeader('Name', '*') / 'literal'.
         // Match e.g. `res.setHeader('X-Foo', '*')` where 2nd arg is a literal.
@@ -6604,25 +6615,28 @@ export function filterSanitizedSinks(
   calls: CircleIR['calls'],
   sources?: CircleIR['taint']['sources'],
   language?: string,
+  jsLineValues?: JsLineValues,
 ): CircleIR['taint']['sinks'] {
   if (!sanitizers || sanitizers.length === 0) return sinks;
 
-  const sourceVars: string[] = [];
+  // Each name once: many handlers name their value alike.
+  const sourceVars = new Set<string>();
   for (const source of sources ?? []) {
-    if (source.variable && /^[A-Za-z_$][\w$]*$/.test(source.variable)) sourceVars.push(source.variable);
+    if (source.variable && /^[A-Za-z_$][\w$]*$/.test(source.variable)) sourceVars.add(source.variable);
   }
   // #1818: a JS/TS request read written in the sink call itself has no
   // variable; its object (`req` of `req.query.b`) is the operand to check, so
   // `'<p>' + Number(req.query.n) + req.query.b` keeps the sink.
   const jsLike = language === 'javascript' || language === 'typescript' || language === 'tsx';
-  const inlineRoots = new Map<number, Set<string>>();
+  const js = jsLike ? { sinks, values: jsLineValues, sources: jsSourceNames(sources ?? []) } : undefined;
+  const inlineRoots = new Map<number, Map<string, string>>();
   if (jsLike) {
     for (const source of sources ?? []) {
       if (source.variable) continue;
       const root = /^([A-Za-z_$][\w$]*)\s*[.[]/.exec(source.location ?? '')?.[1];
       if (!root) continue;
-      const at = inlineRoots.get(source.line) ?? new Set<string>();
-      at.add(root);
+      const at = inlineRoots.get(source.line) ?? new Map<string, string>();
+      at.set(jsReadPath(source.location.replace(/ in .*$/, '')), root);
       inlineRoots.set(source.line, at);
     }
   }
@@ -6652,10 +6666,10 @@ export function filterSanitizedSinks(
     // A raw source operand keeps the sink (#641). The fully wrapped twin,
     // and a sanitizer call with no known source operand, still drops it.
     for (const variable of sourceVars) {
-      if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type, jsLike ? sinks : undefined)) return true;
+      if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type, js)) return true;
     }
-    for (const root of inlineRoots.get(sink.line) ?? []) {
-      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type, jsLike ? sinks : undefined)) return true;
+    for (const [read, root] of inlineRoots.get(sink.line) ?? []) {
+      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type, js, read)) return true;
     }
 
     for (const san of covering) {
