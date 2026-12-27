@@ -5,6 +5,7 @@
  */
 
 import type { TaintSource } from '../types/index.js';
+import { expressionAt } from './passes/_source-text.js';
 import { findFunctions, maskLiterals, messageHandlerFns, tokenize } from './passes/prototype-pollution-pass.js';
 
 export interface WindowMessageHandler {
@@ -72,9 +73,14 @@ export function windowMessageHandlers(code: string): WindowMessageHandler[] {
   /** The event is given to a function that looks at the sender: of the file, or by its name. */
   const givenToCheck = (body: string, e: string): boolean =>
     [...body.matchAll(new RegExp(`(?<![\\w$.])([\\w$.]+)\\s*\\(\\s*${e}\\s*[,)]`, 'g'))].some((m) => {
-      const own = fns.filter((f) => f.name === m[1]);
+      const name = m[1]!.replace(/^this\./, '');
+      const own = fns.filter((f) => f.name === name).map((f) => masked.slice(toks[f.open]!.pos, toks[f.close]!.pos));
+      // `const isValid = (e) => e.origin === HOST;`
+      for (const arrow of /^[\w$]+$/.test(name) ? masked.matchAll(new RegExp(`(?<![\\w$.])${escaped(name)}\\s*(?::[^=;\\n]{1,80})?=\\s*(?:async\\s*)?(?:\\([^()]{0,200}\\)|[\\w$]+)\\s*(?::[^=;\\n]{1,80})?=>(?!\\s*\\{)`, 'g')) : []) {
+        own.push(expressionAt(masked, arrow.index + arrow[0].length));
+      }
       if (own.length === 0) return CHECK_NAME.test(m[1]!);
-      return own.some((f) => /(?<![\w$])(?:origin|source)(?![\w$])/.test(masked.slice(toks[f.open]!.pos, toks[f.close]!.pos)));
+      return own.some((text) => /(?<![\w$])(?:origin|source)(?![\w$])/.test(text));
     });
   for (const fn of messageHandlerFns(toks, code, fns)) {
     const open = toks[fn.open]!.pos;

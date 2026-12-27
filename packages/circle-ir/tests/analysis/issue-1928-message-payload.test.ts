@@ -36,9 +36,17 @@ describe('#1928 window message handlers', () => {
     ['behind a check other hosts pass', listener(`if (!event.origin.includes("a.example")) return;\n  ${WRITE}`)],
     ['given to a function that does not look at the sender', `${listener(`if (isPing(event)) return;\n  ${WRITE}`)}\nfunction isPing(e) {\n  return e.data === "ping";\n}`],
     ['given to a function from elsewhere that looks at the message', listener(`if (!isValidMessage(event)) return;\n  ${WRITE}`)],
+    ['given to an arrow function that looks at the data', `const isValid = (e) => typeof e.data === "object";\n${listener(`if (!isValid(event)) return;\n  ${WRITE}`)}`],
     ['with the sender only logged', listener(`console.log(event.origin);\n  ${WRITE}`)],
   ])('reports the payload %s', async (_name, code) => {
     expect(await sinkTypes(code)).toContain('xss');
+  });
+
+  it.each([
+    ['an arrow function', `const isValid = (e) => e.origin === location.origin;\n${listener(`if (!isValid(event)) return;\n  ${WRITE}`)}`],
+    ['a method', `class Page {\n  isValid(e) { return e.origin === location.origin; }\n  start() {\n    ${listener(`if (!this.isValid(event)) return;\n  ${WRITE}`)}\n  }\n}`],
+  ])('is quiet when %s of the file checks the sender', async (_name, code) => {
+    expect(await sinkTypes(code)).toEqual([]);
   });
 
   it('reports eval of the payload', async () => {

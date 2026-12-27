@@ -1024,6 +1024,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 // ---------------------------------------------------------------------------
 
 import type { FieldTaintInfo } from '../constant-propagation/types.js';
+import { balancedEnd, skipLiteral } from './_source-text.js';
 
 function findGetterSources(
   types: TypeInfo[],
@@ -9159,16 +9160,46 @@ function findJsSsrfAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
   const terminator =
     /\b(return|throw|res\s*\.\s*status\s*\([^)]*\)\s*\.\s*(?:send|end|json)\s*\()/;
 
+  /**
+   * `if (u.protocol !== 'https:' || !ALLOWED.has(u.hostname)) { …; return; }`:
+   * below it none of the conditions holds. The parts between `||`, and what
+   * stands on the row after the condition.
+   */
+  const guardParts = (line: string): { parts: string[]; body: string } | undefined => {
+    const at = /\bif\s*\(/.exec(line);
+    if (!at) return undefined;
+    const open = at.index + at[0].length - 1;
+    const end = balancedEnd(line, open);
+    if (line[end - 1] !== ')') return undefined;
+    const parts: string[] = [];
+    let from = open + 1;
+    for (let k = from; k < end - 1; k++) {
+      const ch = line[k];
+      if (ch === '"' || ch === "'" || ch === '`') k = skipLiteral(line, k) - 1;
+      else if (ch === '(' || ch === '[' || ch === '{') k = balancedEnd(line, k) - 1;
+      else if (ch === '|' && line[k + 1] === '|') { parts.push(line.slice(from, k)); from = k + 2; k++; }
+    }
+    parts.push(line.slice(from, end - 1));
+    return { parts, body: line.slice(end) };
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    let m = guardHas.exec(line);
+    const guard = /\.\s*(?:has|includes|indexOf)\s*\(/.test(line) ? guardParts(line) : undefined;
+    const part = guard && guard.parts.length > 1
+      ? guard.parts.map(p => `if (${p.trim()})`).find(p => {
+        const g = guardHas.exec(p) ?? guardIndexOf.exec(p);
+        return g !== null && g[0].length === p.length && allowlistName.test(g[1]);
+      })
+      : undefined;
+    let m = guardHas.exec(part ?? line);
     let allow: string | null = null;
     let guardedVar: string | null = null;
     if (m) {
       allow = m[1];
       guardedVar = m[2];
     } else {
-      m = guardIndexOf.exec(line);
+      m = guardIndexOf.exec(part ?? line);
       if (m) {
         allow = m[1];
         guardedVar = m[2];
@@ -9201,6 +9232,8 @@ function findJsSsrfAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
         }
       }
       if (started && j > i && terminator.test(ln)) bodyHasTerminator = true;
+      // The whole block on the row of the condition.
+      if (j === i && blockEnd === i && guard && /(?<![\w$.])(?:return|throw)(?![\w$])/.test(guard.body)) bodyHasTerminator = true;
       if (blockEnd !== -1) break;
     }
     if (!started) continue;

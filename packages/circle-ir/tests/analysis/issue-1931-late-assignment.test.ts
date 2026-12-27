@@ -72,3 +72,47 @@ describe('#1931 a source without a name of its own still reaches a MongoDB filte
     expect((r.taint.flows ?? []).filter((f) => f.sink_type === 'nosql_injection')).toEqual([]);
   });
 });
+
+describe('#1931 safe handlers stay quiet when the source is named', () => {
+  const flows = async (code: string, type: string) =>
+    ((await analyze(code, 'a.ts', 'typescript', {})).taint.flows ?? []).filter((f) => f.sink_type === type && !f.sanitized);
+
+  it('a value made a string in a MongoDB filter', async () => {
+    const code = `app.post('/login', (req: Request, res: Response) => {
+  const user = String(req.body.user ?? '');
+  db.collection('users').findOne({ user, active: true }).then((u) => res.json(u));
+});
+`;
+    expect(await flows(code, 'nosql_injection')).toEqual([]);
+  });
+
+  const fetching = (guard: string) => `const ALLOWED = new Set(['api.example.com', 'cdn.example.com']);
+app.get('/fetch', async (req: Request, res: Response) => {
+  const target = String(req.query.url ?? '');
+  let u: URL;
+  try { u = new URL(target); } catch { res.status(400).end(); return; }
+  ${guard}
+  const r = await fetch(u.href);
+  res.json({ ok: r.ok });
+});
+`;
+
+  it.each([
+    ['the host alone', 'if (!ALLOWED.has(u.hostname)) { res.status(403).end(); return; }'],
+    ['the scheme or the host', "if (u.protocol !== 'https:' || !ALLOWED.has(u.hostname)) { res.status(403).end(); return; }"],
+    ['the same over rows', "if (u.protocol !== 'https:' || !ALLOWED.has(u.hostname)) {\n    return res.status(403).end();\n  }"],
+  ])('a request to a listed host, checked by %s', async (_name, guard) => {
+    expect(await flows(fetching(guard), 'ssrf')).toEqual([]);
+  });
+
+  it.each([
+    ['no check', ''],
+    ['both have to fail', "if (u.protocol !== 'https:' && !ALLOWED.has(u.hostname)) { res.status(403).end(); return; }"],
+    ['a part of it has to fail with another', 'if (x || u.port && !ALLOWED.has(u.hostname)) { res.status(403).end(); return; }'],
+    ['the handler goes on', 'if (x || !ALLOWED.has(u.hostname)) { res.status(403).end(); }'],
+    ['another host is checked', 'if (x || !ALLOWED.has(other.hostname)) { res.status(403).end(); return; }'],
+    ['listed hosts are refused', 'if (x || ALLOWED.has(u.hostname)) { res.status(403).end(); return; }'],
+  ])('is reported when %s', async (_name, guard) => {
+    expect(await flows(fetching(guard), 'ssrf')).toHaveLength(1);
+  });
+});
