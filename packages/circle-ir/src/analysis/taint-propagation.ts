@@ -474,7 +474,8 @@ export function propagateTaint(
                       const flow = buildTaintFlow(
                         source,
                         sink,
-                        taintInfo
+                        taintInfo,
+                        jsLike ? nameAssignedOn(graph, source.line, taintInfo.variable) : undefined,
                       );
                       flows.push(flow);
 
@@ -2866,13 +2867,20 @@ function checkSanitized(
   return { sanitized: false };
 }
 
+/** The variable assigned on `line`, when `variable` is not and there is only one. */
+function nameAssignedOn(graph: CodeGraph, line: number, variable: string): string | undefined {
+  const names = new Set((graph.defsByLine.get(line) ?? []).map(d => d.variable));
+  return names.size === 1 && !names.has(variable) ? [...names][0] : undefined;
+}
+
 /**
  * Build a taint flow path from source to sink.
  */
 function buildTaintFlow(
   source: TaintSource,
   sink: TaintSink,
-  taintInfo: TaintedVariable
+  taintInfo: TaintedVariable,
+  sourceName?: string,
 ): TaintFlow {
   const path: TaintFlowStep[] = [];
 
@@ -2892,8 +2900,11 @@ function buildTaintFlow(
   // already recorded on that check — cognium-dev#77 (JS) and #104 (OOP field
   // paths) — with the fix here at the mislabelled input rather than by
   // weakening the guard. cognium-dev#287.
+  //
+  // A source without a variable of its own (`params.get("next")`) is named by
+  // what is assigned on its line, `sourceName` (#1931).
   path.push({
-    variable: source.variable ?? taintInfo.variable,
+    variable: source.variable ?? sourceName ?? taintInfo.variable,
     line: source.line,
     type: 'source',
     description: `Tainted data enters via ${source.type}`,
