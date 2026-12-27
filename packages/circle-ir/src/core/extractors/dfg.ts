@@ -353,6 +353,12 @@ function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
   }
 }
 
+/** Statements that hold other statements: read as those of a function body, also at the top of a file. */
+const JS_BLOCK_STATEMENTS: ReadonlySet<string> = new Set([
+  'if_statement', 'for_statement', 'for_in_statement', 'while_statement', 'do_statement',
+  'try_statement', 'switch_statement', 'statement_block', 'labeled_statement', 'with_statement',
+]);
+
 function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   const defs: DFGDef[] = [];
   const uses: DFGUse[] = [];
@@ -455,13 +461,19 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
     }
   }
 
-  // Process top-level expression statements (e.g., eval(payload), func calls)
-  // These are not inside any function body, so they need explicit handling
-  const topLevelStmts = tree.rootNode.children.filter(
-    node => node.type === 'expression_statement'
-  );
-  for (const stmt of topLevelStmts) {
-    const expr = stmt.child(0);
+  // Process the other top-level statements in the order they are written:
+  // expression statements (eval(payload), func calls) and blocks (#1923). They
+  // are not inside any function body, so they need explicit handling.
+  for (const stmt of tree.rootNode.children) {
+    if (!stmt) continue;
+    if (JS_BLOCK_STATEMENTS.has(stmt.type)) {
+      const result = processStatement(stmt, defIdCounter, useIdCounter, scopeStack, true, { defs, uses });
+      addResult(defs, uses, result);
+      defIdCounter = result.nextDefId;
+      useIdCounter = result.nextUseId;
+      continue;
+    }
+    const expr = stmt.type === 'expression_statement' ? stmt.child(0) : null;
     if (expr) {
       const result = processExpression(expr, defIdCounter, useIdCounter, scopeStack, true);
       defs.push(...result.defs);
@@ -501,6 +513,20 @@ interface BlockResult {
 }
 
 /**
+ * Where a statement adds its defs and uses. A nested statement given its
+ * parent's lists adds to them in place, in the order the parent would have
+ * copied them: copying them up level by level made a long `else if` chain,
+ * whose arms each read every earlier def of a name, cubic (cognium-dev#1888).
+ */
+interface BlockOut { defs: DFGDef[]; uses: DFGUse[] }
+
+/** Adds a nested result to the parent's lists, unless it was written into them already. */
+function addResult(defs: DFGDef[], uses: DFGUse[], result: BlockResult): void {
+  if (result.defs !== defs) for (const d of result.defs) defs.push(d);
+  if (result.uses !== uses) for (const u of result.uses) uses.push(u);
+}
+
+/**
  * Process a block of statements.
  */
 function processBlock(
@@ -508,10 +534,11 @@ function processBlock(
   startDefId: number,
   startUseId: number,
   scopeStack: Map<string, number>[],
-  isJavaScript: boolean
+  isJavaScript: boolean,
+  out?: BlockOut,
 ): BlockResult {
-  const defs: DFGDef[] = [];
-  const uses: DFGUse[] = [];
+  const defs: DFGDef[] = out?.defs ?? [];
+  const uses: DFGUse[] = out?.uses ?? [];
   let defId = startDefId;
   let useId = startUseId;
 
@@ -520,9 +547,8 @@ function processBlock(
     const stmt = block.child(i);
     if (!stmt) continue;
 
-    const result = processStatement(stmt, defId, useId, scopeStack, isJavaScript);
-    defs.push(...result.defs);
-    uses.push(...result.uses);
+    const result = processStatement(stmt, defId, useId, scopeStack, isJavaScript, { defs, uses });
+    addResult(defs, uses, result);
     defId = result.nextDefId;
     useId = result.nextUseId;
   }
@@ -639,10 +665,11 @@ function processStatement(
   startDefId: number,
   startUseId: number,
   scopeStack: Map<string, number>[],
-  isJavaScript: boolean
+  isJavaScript: boolean,
+  out?: BlockOut,
 ): BlockResult {
-  const defs: DFGDef[] = [];
-  const uses: DFGUse[] = [];
+  const defs: DFGDef[] = out?.defs ?? [];
+  const uses: DFGUse[] = out?.uses ?? [];
   let defId = startDefId;
   let useId = startUseId;
 
@@ -744,19 +771,17 @@ function processStatement(
       let armA: Map<string, number> | null = null;
       let armB: Map<string, number> | null = null;
       if (consequence) {
-        const result = processArm(consequence, defId, useId, scopeStack, isJavaScript);
+        const result = processArm(consequence, defId, useId, scopeStack, isJavaScript, { defs, uses });
         armA = result.popped;
-        defs.push(...result.defs);
-        uses.push(...result.uses);
+        addResult(defs, uses, result);
         defId = result.nextDefId;
         useId = result.nextUseId;
       }
 
       if (alternative) {
-        const result = processArm(alternative, defId, useId, scopeStack, isJavaScript);
+        const result = processArm(alternative, defId, useId, scopeStack, isJavaScript, { defs, uses });
         armB = result.popped;
-        defs.push(...result.defs);
-        uses.push(...result.uses);
+        addResult(defs, uses, result);
         defId = result.nextDefId;
         useId = result.nextUseId;
       }
@@ -949,9 +974,8 @@ function processStatement(
     case 'statement_block': {
       // New scope for block
       scopeStack.push(new Map());
-      const result = processBlock(stmt, defId, useId, scopeStack, isJavaScript);
-      defs.push(...result.defs);
-      uses.push(...result.uses);
+      const result = processBlock(stmt, defId, useId, scopeStack, isJavaScript, { defs, uses });
+      addResult(defs, uses, result);
       defId = result.nextDefId;
       useId = result.nextUseId;
       const popped = scopeStack.pop()!;
@@ -962,7 +986,7 @@ function processStatement(
       // block of an `if` / `else` / loop / `try` may not, so (#582) its defs are
       // carried out as alternates, as for Java (#692).
       const alwaysRuns = stmt.parent?.type === 'block' || stmt.parent?.type === 'synchronized_statement' ||
-        (isJavaScript && stmt.parent?.type === 'statement_block');
+        (isJavaScript && (stmt.parent?.type === 'statement_block' || stmt.parent?.type === 'program'));
       lastPoppedBlock = popped;
       carryBranchDefsOut(popped, scopeStack, alwaysRuns);
       break;
@@ -2119,6 +2143,7 @@ function processArm(
   useId: number,
   scopeStack: Map<string, number>[],
   isJavaScript: boolean,
+  out?: BlockOut,
 ): BlockResult & { popped: Map<string, number> | null } {
   const arm = isJavaScript ? jsArmStatement(node) : node;
   const isBlock = arm.type === 'block' || arm.type === 'statement_block';
@@ -2128,16 +2153,16 @@ function processArm(
     : isBlock ? !inAlwaysRunBlock(arm) : !inNestedBlock(arm) && !isBracelessIfElseArm(arm);
   if (inEnclosingScope) {
     lastPoppedBlock = null;
-    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript);
+    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out);
     return { ...result, popped: null };
   }
   if (isBlock) {
     lastPoppedBlock = null;
-    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript);
+    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out);
     return { ...result, popped: lastPoppedBlock };
   }
   scopeStack.push(new Map());
-  const result = processStatement(arm, defId, useId, scopeStack, isJavaScript);
+  const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out);
   const popped = scopeStack.pop()!;
   // `if (c) var w = x;`: a `var` belongs to the function, not to the arm.
   const own = isJavaScript ? declaredNames.get(popped) : undefined;
