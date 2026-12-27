@@ -24,6 +24,8 @@ import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
 import type { InPlaceUpdateSpan } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
+import { callsDecidingSink } from './bound-query.js';
+import { constLookupTables } from './const-table-lookup.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
 import { jsTemplateContinuation } from './js-source-text.js';
@@ -367,12 +369,16 @@ export function propagateTaint(
         if (def.kind === 'param' && def.expression !== undefined) {
           return operandDropped(def.expression, via, jsExpressionLine(def.expression, def.line, lineText), true);
         }
-        const value = jsAssignedValueText(def, lineText);
+        const added = via !== def.variable;
+        const value = jsAssignedValueText(def, lineText, { added });
         // #1768: a parameter of a callback inside the value (`v` in
         // `safe = items.map((v) => escapeHtml(v))`) feeds it only through
         // what the callback returns, which the receiver's own link judges.
         if (value !== undefined && from?.kind === 'param' && from.line === def.line && paramOfCallbackIn(value, via)) return 'all';
-        return value === undefined || jsCallbackMayStore(value) ? undefined : operandDropped(value, via, def.line);
+        if (value === undefined || jsCallbackMayStore(value)) return undefined;
+        // #1893: `value` leaves out the test of a `test ? a : b`, which may be all that reads `via`.
+        return operandDropped(value, via, def.line) ??
+          operandDropped(jsAssignedValueText(def, lineText, { added, keepTest: true }), via, def.line);
       }
       : undefined,
     jsLike || goLike,
@@ -455,7 +461,9 @@ export function propagateTaint(
   const jsLine: JsLineSinks | undefined = jsLike ? { sinks, values: options.jsLineValues, sources: jsSourceNames(sources) } : undefined;
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsOnLine = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsOnLine, graph.ir.meta.language);
+    const bindsValues = callsAtSink !== callsOnLine;
     const sinkCalls = jsLike ? jsSinkCallParts(callsAtSink, sink, lineText(sink.line)) : callsAtSink;
 
     // #1895: beside a sanitizer call, a raw value can get to the sink through
@@ -523,7 +531,8 @@ export function propagateTaint(
                 if (!arg.variable || compoundConcat || address !== expr) {
                   if (typeof arg.expression !== 'string' || arg.expression.length === 0) continue;
                   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${use.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`);
-                  if (!re.test(address)) continue;
+                  // #1893: `id` in the query text `'… WHERE id = ? '` is no use of a variable.
+                  if (!re.test((bindsValues ? maskJsLiterals(address) : undefined) ?? address)) continue;
                 }
                 if (!inSink && !jsRawOnLine(jsLine!, sink.line, use.variable, lineRefs, sink.type)) continue;
                 // #1773: the argument keeps none of this operand's text for this
@@ -2118,6 +2127,24 @@ function isLoopName(def: DFGDef, lineText: (line: number) => string | undefined)
   return def.column !== undefined && /^\s+(?:of|in)\s/.test(lineText(def.line)?.slice(def.column + def.variable.length) ?? '');
 }
 
+/** Does a line read `via` only beside the value that it gives `def`? */
+function valueLacksUse(def: DFGDef, via: string, row: RowScan, lineText: (line: number) => string | undefined, jsLike: boolean): boolean {
+  // #490: the graph links a use to every definition on its line; on a line
+  // with a second statement the link holds only when the use is in the
+  // definition's own statement.
+  if ((row.hasSecond ??= hasSecondStatement(row.code)) && lineDefinitionLacksUse(row, def.variable, via)) return true;
+
+  // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
+  // condition and the definition on one line; what only the condition reads
+  // is not in the value.
+  if (!jsLike || via === def.variable
+    || !(BRANCH_ROW.test(lineText(def.line) ?? '') || startsStatementOnConditionRow(def, lineText) || isLoopName(def, lineText))) return false;
+  const value = defValueSpan(def, lineText);
+  const text = value && !value.open ? maskJsLiterals(value.text) : undefined;
+  // A `/` may start a pattern whose brackets end the value too early.
+  return text !== undefined && !text.includes('/') && !readsName(text.replaceAll('...', ' '), via);
+}
+
 /**
  * Propagate taint through def-use chains.
  * Accepts a pre-computed chainsByFromDef index (from CodeGraph) — no internal
@@ -2153,7 +2180,20 @@ function propagateThroughChains(
     if (t.sourceLine === t.line) seededOnOwnLine.add(t.defId);
   }
 
+  // Does the value of a definition leave out what its line reads? A name with
+  // many definitions reaches each of them from all the ones before.
+  const unread = new Map<string, boolean>();
   const rows = new Map<number, RowScan>();
+  const isUnread = (def: DFGDef, via: string, lineAt: (line: number) => string | undefined): boolean => {
+    const key = `${def.id}:${via}`;
+    let known = unread.get(key);
+    if (known === undefined) {
+      let row = rows.get(def.line);
+      if (!row) rows.set(def.line, (row = rowScan((lineAt(def.line) ?? '').trim())));
+      unread.set(key, (known = valueLacksUse(def, via, row, lineAt, jsLike)));
+    }
+    return known;
+  };
 
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
@@ -2179,25 +2219,7 @@ function propagateThroughChains(
       // into the catch binding.
       if (jsLike && isInlineCatchBinding(targetDef, lineText?.(targetDef.line))) continue;
 
-      // #490: the graph links a use to every definition on its line; on a line
-      // with a second statement the link holds only when the use is in the
-      // definition's own statement.
-      if (chain.via && lineText) {
-        let row = rows.get(targetDef.line);
-        if (!row) rows.set(targetDef.line, (row = rowScan((lineText(targetDef.line) ?? '').trim())));
-        if ((row.hasSecond ??= hasSecondStatement(row.code)) && lineDefinitionLacksUse(row, targetDef.variable, chain.via)) continue;
-      }
-
-      // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
-      // condition and the definition on one line; what only the condition reads
-      // is not in the value.
-      if (jsLike && chain.via && lineText && chain.via !== targetDef.variable
-        && (BRANCH_ROW.test(lineText(targetDef.line) ?? '') || startsStatementOnConditionRow(targetDef, lineText) || isLoopName(targetDef, lineText))) {
-        const value = defValueSpan(targetDef, lineText);
-        const code = value && !value.open ? maskJsLiterals(value.text) : undefined;
-        // A `/` may start a pattern whose brackets end the value too early.
-        if (code !== undefined && !code.includes('/') && !readsName(code.replaceAll('...', ' '), chain.via)) continue;
-      }
+      if (chain.via && lineText && isUnread(targetDef, chain.via, lineText)) continue;
 
       // #1773: `marks = ids.map(() => '?').join(',')` keeps none of `ids`;
       // `cells = ids.map(escapeHtml)` keeps it only for the sinks `escapeHtml`
@@ -2935,6 +2957,7 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     for (const m of code.matchAll(writes)) if (!at.has(m.index)) return false;
     return true;
   };
+  const tables = constLookupTables(code, 'javascript');
   const counted = new Map<string, boolean>();
   const mayHold = new Map<string, boolean>();
   const requestRead = new Map<string, boolean>();
@@ -3002,6 +3025,7 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
       return v;
     },
     definesFunction,
+    isConstantTable: name => tables.has(name),
   };
   return scope;
 }

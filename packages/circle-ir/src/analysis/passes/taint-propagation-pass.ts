@@ -38,6 +38,7 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
+import { boundQueryCalls, callsDecidingSink } from '../bound-query.js';
 import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
 import { jsDomHrefFlows } from '../js-dom-href-writes.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
@@ -1194,7 +1195,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // distinct sink-types at the same call site (e.g. `res.redirect` registered
     // as both `open_redirect` and `crlf`) both survive instead of the second
     // being silently dropped.
-    const arrayFlows = detectArrayElementFlows(calls, sources, sinks, constProp.taintedArrayElements, constProp.unreachableLines, types) ?? [];
+    const arrayFlows = detectArrayElementFlows(calls, sources, sinks, constProp.taintedArrayElements, constProp.unreachableLines, types, ctx.language) ?? [];
     for (const f of arrayFlows) {
       pushIfNew(f);
     }
@@ -2600,7 +2601,7 @@ function detectCollectionFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -2818,6 +2819,7 @@ function detectArrayElementFlows(
   taintedArrayElements: Map<string, Set<string>>,
   unreachableLines: Set<number>,
   types?: CircleIR['types'],
+  language?: string,
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
   const callsByLine = new Map<number, typeof calls>();
@@ -2829,7 +2831,7 @@ function detectArrayElementFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -3014,7 +3016,7 @@ function detectParameterSinkFlows(
   const codeLines = isJs && typeof code === 'string' ? code.split('\n') : undefined;
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    let callsAtSink: readonly CircleIR['calls'][0][] = callsByLine.get(sink.line) ?? [];
+    let callsAtSink: readonly CircleIR['calls'][0][] = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
     // JS/TS (cognium-dev#1823): only the sink call, and the calls inside it,
     // pass a parameter to the sink.
     if (isJs) callsAtSink = jsSinkCallParts(callsAtSink, sink, codeLines?.[sink.line - 1]);
@@ -4155,6 +4157,45 @@ function redosColocatedInPatternArg(
     c.location.line === sink.line &&
     c.method_name === sink.method &&
     c.arguments.some(a => positions.includes(a.position) && (a.expression ?? '').includes(expr)));
+}
+
+/**
+ * #1893: for a JS/TS source and a query with an array of bound values on the
+ * same line (`db.query(sql, [req.query.id])`): the source is read outside the
+ * query text, as a bound value or in another statement of the line. A source
+ * named by its assignment (`rows = await db.query(…)`) is judged by the reads
+ * that `lineSources` name.
+ */
+function readBesideQueryText(
+  source: CircleIR['taint']['sources'][number],
+  sink: CircleIR['taint']['sinks'][number],
+  calls: CircleIR['calls'],
+  lineSources: CircleIR['taint']['sources'],
+): boolean {
+  const bound = boundQueryCalls(sink, calls);
+  if (bound.length === 0) return false;
+  const readOf = (s: CircleIR['taint']['sources'][number]): string => {
+    const loc = s.location ?? '';
+    const at = loc.lastIndexOf(' in ');
+    return (at >= 0 ? loc.slice(0, at) : loc).replace(/\.\.\.$/, '').trim();
+  };
+  const isAssignment = (expr: string): boolean => /^[\w$]+\s*=(?![=>])/.test(expr);
+  const args = (query: boolean): string[] => bound.flatMap(c => c.arguments)
+    .filter(a => (sink.argPositions ?? []).includes(a.position) === query).map(a => a.expression ?? '');
+  const holds = (query: boolean, expr: string): boolean => args(query).some(a => a.includes(expr));
+  const expr = readOf(source);
+  if (source.type === 'interprocedural_param') {
+    // `any v in run`: the parameter `v` of a one-line function.
+    const name = new RegExp(`(?<![\\w$.])${(expr.split(/\s+/).pop() ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`);
+    const reads = (query: boolean): boolean => args(query).some(a => name.test(maskJsLiterals(a) ?? a));
+    return !reads(true) && reads(false);
+  }
+  if (expr.length < 3) return false;
+  if (isAssignment(expr)) {
+    const reads = lineSources.map(readOf).filter(e => !isAssignment(e));
+    return reads.length > 0 && !reads.some(r => holds(true, r));
+  }
+  return !holds(true, expr) && (holds(false, expr) || /^[\w$]+(?:\??\.[\w$]+|\[[^\]]*\])+$/.test(expr));
 }
 
 /**
@@ -5307,7 +5348,7 @@ function detectExpressionScanFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -5652,6 +5693,8 @@ function detectExpressionScanFlows(
       // argument: `new RegExp(req.query.p)`, not `req.query.p.match(/x/)` or
       // Java `request.getParameter("x").matches("[a-z]+")`.
       if (sink.type === 'redos' && !redosColocatedInPatternArg(source, sink, calls)) continue;
+      // #1893: beside an array of bound values only the query text counts.
+      if ((language === 'javascript' || language === 'typescript') && readBesideQueryText(source, sink, calls, colocSources)) continue;
       // cognium-dev#1156 — sink nested only inside `.parse(` args (same line).
       const colocLineText = (sink as { code?: string }).code ?? '';
       if (
