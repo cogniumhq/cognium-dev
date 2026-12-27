@@ -199,3 +199,102 @@ describe('#1904 Python: a checked value that is the whole path', () => {
     expect(await reported(NEITHER + body, 'def build(v):\n    return os.path.join(ROOT, v)\n')).toBe('');
   });
 });
+
+describe('#1904 Python: a change after the check', () => {
+  const NEITHER = unless("'..' in n or n.startswith('/')");
+  const NAMES = unless("'..' in n.split('/') or n.startswith('/')");
+  const PLAIN = unless("'..' in n or '/' in n");
+  const BOTH_CHECKED = unless("'..' in n or '..' in m or n.startswith('/') or m.startswith('/')");
+  const JOINED = "open(os.path.join('/data', n))";
+  const AFTER = "open('/data/' + n)";
+  const HELPERS = `from .paths import other
+def low(v):
+    return v.lower()
+def dots(v):
+    v = v.replace('_', '.')
+    return v
+def cut(v):
+    return v.strip()
+`;
+
+  it.each([
+    ['a space cut off, joined', `${NEITHER}n = n.strip()\n${JOINED}`],
+    ['a space cut off in the call', `${NEITHER}open(os.path.join('/data', n.strip()))`],
+    ['a space cut off, `Path`', `${NEITHER}open(Path('/data') / n.strip())`],
+    ['a space cut off into another name', `${NEITHER}k = n.strip()\nopen(os.path.join('/data', k))`],
+    ['two steps', `${NEITHER}n = n.strip().lower()\n${JOINED}`],
+    ['inside the block of the check', "if '..' not in n and not n.startswith('/'):\n    k = n.strip()\n    open(os.path.join('/data', k))"],
+    ['a space cut off a name that is `..`', `${NAMES}n = n.strip()\n${AFTER}`],
+    ['dots cut off', `${NEITHER}n = n.lstrip('.')\n${JOINED}`],
+    ['dots cut off on both sides', `${NEITHER}n = n.strip('.')\n${JOINED}`],
+    ['the first characters cut off', `${NEITHER}open(os.path.join('/data', n[1:]))`],
+    ['turned round', `${NEITHER}n = n[::-1]\n${AFTER}`],
+    ['other separators', `${NEITHER}n = n.replace('\\\\', '/')\n${JOINED}`],
+    ['other separators in the call', `${NEITHER}open(os.path.join('/data', n.replace('\\\\', '/')))`],
+    ['new separators', `${PLAIN}n = n.replace('_', '/')\n${JOINED}`],
+    ['new dots', `${NEITHER}n = n.replace('_', '.')\n${AFTER}`],
+    ['decoded dots', `${NEITHER}n = n.replace('%2e', '.')\n${AFTER}`],
+    ['characters taken out', `${NEITHER}n = n.replace(' ', '')\n${AFTER}`],
+    ['`../` taken out of `....//`', `${NAMES}n = n.replace('../', '')\n${AFTER}`],
+    ['new dots by pattern', `${NEITHER}n = re.sub(r'_', '.', n)\n${AFTER}`],
+    ['characters taken out by pattern', `${NEITHER}n = re.sub(r'\\s', '', n)\n${AFTER}`],
+    ['`translate`', `${NEITHER}n = n.translate(str.maketrans('_', '.'))\n${AFTER}`],
+    ['`format` of the value', `${NEITHER}n = n.format(d='..')\n${AFTER}`],
+    ['`%` of the value', `${NEITHER}n = n % ()\n${AFTER}`],
+    ['`expandvars`', `${NEITHER}n = os.path.expandvars(n)\n${JOINED}`],
+    ['`expanduser`', `${NEITHER}n = os.path.expanduser(n)\n${JOINED}`],
+    ['the parts of a list', `${NEITHER}open(os.path.join('/data', *n.split(',')))`],
+    ['each part of a list', `${NEITHER}for k in n.split(','):\n    open(os.path.join('/data', k))`],
+    ['joined again with a dot', `${NEITHER}n = '.'.join(n.split('_'))\n${AFTER}`],
+    ['some characters only', `${NEITHER}n = ''.join(c for c in n if c != '_')\n${AFTER}`],
+    ['a matched name with new dots', `${unless("'..' in m or not re.fullmatch(r'\\w+', n)")}open('/data/' + n.replace('_', '.') + '/' + m)`],
+    ['a function that replaces', `${NEITHER}open('/data/' + dots(n))`],
+    ['a function that cuts', `${NEITHER}open(os.path.join('/data', cut(n)))`],
+    ['a function of another module', `${NEITHER}open('/data/' + other(n))`],
+    ['a function that gives the name back', `${NEITHER}open(low(n))`],
+    ['changed where the check fails', `if '..' in n or n.startswith('/'):\n    n = n.replace('..', '')\n${JOINED}`],
+  ])('is reported: %s', async (_name, body) => {
+    expect(await reported(body, HELPERS)).toBe('n');
+  });
+
+  it.each([
+    ['`+`', "open('/data/' + n + m)"],
+    ['an f-string', "open(f'/data/{n}{m}')"],
+    ['an f-string with a dot', "open(f'/data/{n}.{m}')"],
+    ['`%`', "open('/data/%s%s' % (n, m))"],
+    ['`format`', "open('/data/{}{}'.format(n, m))"],
+    ['`join`', "open('/data/' + ''.join([n, m]))"],
+    ['`+=`', "p = '/data/' + n\np += m\nopen(p)"],
+  ])('is reported: two values side by side can be `.` and `./x`, %s', async (_name, body) => {
+    expect(await reported(BOTH_CHECKED + body)).not.toBe('');
+  });
+
+  it.each([
+    ['lower case', `${NEITHER}n = n.lower()\n${JOINED}`],
+    ['a space cut off after a directory', `${NEITHER}n = n.strip()\n${AFTER}`],
+    ['a space cut off a text without separators', `${PLAIN}n = n.strip()\n${JOINED}`],
+    ['cut off at the end', `${NEITHER}n = n.rstrip('/')\n${JOINED}`],
+    ['the first characters', `${NEITHER}n = n[:20]\n${JOINED}`],
+    ['the first characters cut off after a directory', `${NEITHER}open('/data/' + n[1:])`],
+    ['separators cut off', `${NEITHER}n = n.lstrip('/')\n${JOINED}`],
+    ['separators cut off by pattern', `${NEITHER}n = re.sub(r'^/+', '', n)\n${JOINED}`],
+    ['other separators after a directory', `${NEITHER}n = n.replace('\\\\', '/')\n${AFTER}`],
+    ['`_` for a space', `${NEITHER}n = n.replace(' ', '_')\n${JOINED}`],
+    ['`_` for spaces by pattern', `${NEITHER}n = re.sub(r'\\s+', '_', n)\n${JOINED}`],
+    ['`..` taken out', `${NEITHER}n = n.replace('..', '')\n${AFTER}`],
+    ['the last part', `${NEITHER}open(os.path.join('/data', n.split('/')[-1]))`],
+    ['the parts of the path', `${NEITHER}open(os.path.join('/data', *n.split('/')))`],
+    ['changed before the check', `n = n.replace('\\\\', '/').strip()\n${NEITHER}${JOINED}`],
+    ['checked again after the change', `${NEITHER}n = n.replace('_', '.')\n${NEITHER}${JOINED}`],
+    ['the changed text is checked', `${unless("'..' in n.strip() or n.strip().startswith('/')")}open(os.path.join('/data', n.strip()))`],
+    ['one of a list, changed', `${unless("n not in ALLOWED or '..' in m")}open('/data/' + n.replace('_', '.') + '/' + m)`],
+    ['one of a list beside a checked value', `${unless("n not in ALLOWED or '..' in m")}open('/data/' + n + m)`],
+    ['text between two values', `${BOTH_CHECKED}open('/data/' + n + '-' + m)`],
+    ['a separator between two values, `+=`', `${BOTH_CHECKED}p = '/data/' + n\np += '/' + m\nopen(p)`],
+    ['below the home directory', `${NEITHER}open(os.path.expanduser('~/' + n))`],
+    ['a function that keeps the text', `${NEITHER}open('/data/' + low(n))`],
+    ['one way with the value', "k = n if '..' not in n and not n.startswith('/') else 'a'\nopen(os.path.join('/data', k))"],
+  ])('is quiet: %s', async (_name, body) => {
+    expect(await reported(body, HELPERS)).toBe('');
+  });
+});
