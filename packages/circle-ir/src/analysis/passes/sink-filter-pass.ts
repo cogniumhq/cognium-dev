@@ -2667,19 +2667,29 @@ function jsSsrfHostGuardedLines(
 }
 
 /** Options of an HTTP client that form the request's target (#1867). */
-const REQUEST_TARGET_KEYS = new Set(['url', 'uri', 'href', 'origin', 'protocol', 'host', 'hostname', 'port', 'path', 'pathname', 'baseurl', 'proxy', 'socketpath', 'agent']);
+const REQUEST_TARGET_KEYS = new Set(['url', 'uri', 'href', 'origin', 'protocol', 'host', 'hostname', 'port', 'path', 'pathname', 'baseurl', 'prefixurl', 'proxy', 'socketpath', 'agent']);
 
 /**
  * The parts of the request call that form its target: the first argument, and
  * in an object literal argument the values of `url`, `host`, `path`, `baseURL`,
- * `proxy` and the like. A spread or an options object given by name adds
- * nothing. The request call is the call of the sink's `method` in the chain
+ * `prefixUrl`, `proxy` and the like, and what a spread in it brings. An
+ * options object given by name adds nothing. The request call is the call of the sink's `method` in the chain
  * that starts at `column` of the statement (masked text): `post` in
  * `superagent.post(u).send(m)`, `get` in `require('https').get(u)`. A part on a
  * line below the statement's first line starts with a newline, so the caller
- * can tell it is below. Undefined when the call cannot be read.
+ * can tell it is below. Undefined when the call cannot be read. A quoted key
+ * (`'url': …`) is read from the source text (`raw`, by offset and length in
+ * `statement`), as the statement has its literals blanked. A first argument
+ * that wraps the target (`new Request(u, { headers })`, `new URL(p, base)`) is
+ * read through: the arguments of `URL`, and of `Request` the URL and the
+ * target keys of its options.
  */
-function jsRequestTargetText(statement: string, column: number, method: string | undefined): string | undefined {
+function jsRequestTargetText(
+  statement: string,
+  column: number,
+  method: string | undefined,
+  raw?: (offset: number, length: number) => string,
+): string | undefined {
   if (!method) return undefined;
   let i = column;
   let args: Array<{ text: string; start: number }> | undefined;
@@ -2697,16 +2707,28 @@ function jsRequestTargetText(statement: string, column: number, method: string |
   const firstBreak = statement.indexOf('\n');
   const below = (at: number): string => (firstBreak >= 0 && at > firstBreak ? '\n' : '');
   const out: string[] = [];
-  args.forEach((arg, k) => {
-    const lead = arg.text.length - arg.text.trimStart().length;
-    const text = arg.text.trim();
-    const at = arg.start + lead;
-    if (text.startsWith('{')) {
-      const target = jsObjectTargetValues(text);
-      if (target === undefined) out.push(below(at) + text);
-      else for (const v of target) out.push(below(at + v.start) + v.text);
-    } else if (k === 0) out.push(below(at) + text);
-  });
+  const read = (parts: Array<{ text: string; start: number }>, firstOnly: boolean, depth: number): void => {
+    parts.forEach((arg, k) => {
+      const lead = arg.text.length - arg.text.trimStart().length;
+      const text = arg.text.trim();
+      const at = arg.start + lead;
+      if (text.startsWith('{')) {
+        const target = jsObjectTargetValues(text, raw && ((from, length) => raw(at + from, length)));
+        if (target === undefined) out.push(below(at) + text);
+        else for (const v of target) out.push(below(at + v.start) + v.text);
+        return;
+      }
+      if (firstOnly && k > 0) return;
+      // `new Request(u, { headers })`, `new URL(p, base)`: the target is inside.
+      const wrapper = /^new\s+(Request|URL)\s*\(/.exec(text);
+      const open = wrapper ? at + wrapper[0].length - 1 : -1;
+      const inner = wrapper && depth < 3 && jsClosingBracket(statement, open) === at + text.length - 1
+        ? jsTopLevelParts(statement, open + 1) : undefined;
+      if (inner) read(inner, wrapper![1] === 'Request', depth + 1);
+      else out.push(below(at) + text);
+    });
+  };
+  read(args, true, 0);
   return out.join(' ');
 }
 
@@ -2747,7 +2769,10 @@ function jsTopLevelParts(text: string, from: number): Array<{ text: string; star
 }
 
 /** The values of an object literal's target keys (`REQUEST_TARGET_KEYS`), with their offsets in it; a key that cannot be read counts. */
-function jsObjectTargetValues(object: string): Array<{ text: string; start: number }> | undefined {
+function jsObjectTargetValues(
+  object: string,
+  raw?: (offset: number, length: number) => string,
+): Array<{ text: string; start: number }> | undefined {
   const entries = jsTopLevelParts(object, 1);
   if (!entries) return undefined;
   const out: Array<{ text: string; start: number }> = [];
@@ -2755,10 +2780,17 @@ function jsObjectTargetValues(object: string): Array<{ text: string; start: numb
     const lead = entry.text.length - entry.text.trimStart().length;
     const text = entry.text.trim();
     const at = entry.start + lead;
-    if (text.startsWith('...')) continue;
+    // A spread can bring any key, the target ones too.
+    if (text.startsWith('...')) { out.push({ text: text.slice(3), start: at + 3 }); continue; }
     const colon = jsTopLevelColon(text);
-    const key = (colon < 0 ? text : text.slice(0, colon)).trim();
+    let key = (colon < 0 ? text : text.slice(0, colon)).trim();
     const value = colon < 0 ? { text, start: at } : { text: text.slice(colon + 1), start: at + colon + 1 };
+    // `'url': u`: the key's text is blanked here; read it from the source.
+    if (raw && colon > 0 && /^(["'])\s*\1$/.test(key)) {
+      const quoted = raw(at + text.indexOf(key), key.length);
+      const name = /^(["'])([A-Za-z_$][\w$]*)\1$/.exec(quoted);
+      if (name) key = name[2]!;
+    }
     if (/^[A-Za-z_$][\w$]*$/.test(key)) {
       if (REQUEST_TARGET_KEYS.has(key.toLowerCase())) out.push(value);
     } else if (!/^(?:async\s+)?[A-Za-z_$][\w$]*\s*\(/.test(key)) out.push(value);
@@ -5342,13 +5374,21 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         at.push({ column: sink.callColumn, method: sink.method?.replace(/\(\)$/, '').split('.').pop() });
         ssrfCalls.set(sink.line - 1, at);
       }
+      const codeRows = ctx.code.split('\n');
       const hostGuarded = jsSsrfHostGuardedLines(ctx.code, jsGuardTaint(
         ctx.code, langSources.jsTaintedVars.keys(), sources,
         text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
       ), (line, statement) => {
         const columns = ssrfCalls.get(line);
         if (!columns) return undefined;
-        const parts = columns.map(c => (c.column === undefined ? undefined : jsRequestTargetText(statement, c.column, c.method)));
+        // The source text at an offset of the statement: its rows are the file's rows from `line` on, columns kept.
+        const raw = (offset: number, length: number): string => {
+          const rowStart = statement.lastIndexOf('\n', offset - 1) + 1;
+          let row = 0;
+          for (let k = 0; k < rowStart; k++) if (statement[k] === '\n') row++;
+          return (codeRows[line + row] ?? '').slice(offset - rowStart, offset - rowStart + length);
+        };
+        const parts = columns.map(c => (c.column === undefined ? undefined : jsRequestTargetText(statement, c.column, c.method, raw)));
         return parts.every(p => p !== undefined) ? parts.join(' ') : undefined;
       });
       if (hostGuarded.covered.size > 0) {

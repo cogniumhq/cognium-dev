@@ -171,4 +171,37 @@ describe('#1867 JS/TS ssrf host guard', () => {
       expect((r.taint.flows ?? []).some((f) => f.sink_type === 'command_injection')).toBe(true);
     });
   });
+
+  // #1897 review: a quoted option key is read like a bare one, a URL wrapped
+  // in `new Request(…)` or `new URL(…)` is read through, and `prefixUrl` and
+  // a spread count for the target.
+  describe('quoted keys, wrapped URLs, prefixUrl and spreads', () => {
+    const guarded = (call: string): string => "const got = require('got');\n" + handler(['const u = req.query.u;', 'const m = req.query.m;', 'const k = req.query.k;', START, call]);
+    it.each([
+      ['a quoted path key beside request headers', "require('https').request({ 'path': u, 'headers': req.headers }).end();"],
+      ['quoted keys in double quotes', 'require(\'https\').request({ "path": u, "headers": req.headers }).end();'],
+      ['a quoted fixed hostname', "require('https').request({ 'hostname': 'api.example.com', 'path': u, 'headers': req.headers }).end();"],
+      ['new Request with request headers', 'await fetch(new Request(u, { headers: req.headers }));'],
+      ['new Request with headers and a method', "await fetch(new Request(u, { headers: req.headers, method: 'POST' }));"],
+      ['new Request of new URL', 'await fetch(new Request(new URL(u), { headers: req.headers }));'],
+      ['a spread of fixed options', "require('https').request({ ...{ method: 'GET' }, path: u, headers: req.headers }).end();"],
+    ])('still clean: %s', async (_label, call) => {
+      expect(await ssrf(guarded(call))).toEqual([]);
+    });
+    it.each([
+      ['another value under a quoted key', "require('https').request({ 'path': m, 'headers': req.headers }).end();"],
+      ['another value added under a quoted key', "require('https').request({ 'path': u + m }).end();"],
+      ['another value under a quoted host key over rows', "require('https').request(\n    {\n      'path': u,\n      'host': m,\n    }).end();"],
+      ['a computed key', "require('https').request({ [k]: m, path: u }).end();"],
+      ['a spread of the request', "require('https').request({ ...req.query, path: u }).end();"],
+      ['a spread of a parsed value', "require('https').request({ ...JSON.parse(m), path: u }).end();"],
+      ['new Request of another value', 'await fetch(new Request(u + m, { headers: req.headers }));'],
+      ['new URL with another base', 'await fetch(new URL(m, u));'],
+      ['prefixUrl from the request', 'await got(u, { prefixUrl: req.query.p });'],
+      ['a quoted prefixUrl from the request', "await got(u, { 'prefixUrl': req.query.p });"],
+      ['hostname from the request', 'await got(u, { hostname: req.query.h });'],
+    ])('reported: %s', async (_label, call) => {
+      expect(await ssrf(guarded(call))).not.toEqual([]);
+    });
+  });
 });
