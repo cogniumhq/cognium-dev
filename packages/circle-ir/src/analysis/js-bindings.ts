@@ -30,7 +30,7 @@ const SCOPES = new Set([...FUNCTIONS, 'program', 'statement_block', 'for_stateme
 const NAMES = new Set(['identifier', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern']);
 
 /** The names a pattern binds or sets; the defaults in it are read, not bound. */
-function patternNames(pattern: SyntaxNode | null, out: SyntaxNode[] = []): SyntaxNode[] {
+export function patternNames(pattern: SyntaxNode | null, out: SyntaxNode[] = []): SyntaxNode[] {
   if (!pattern) return out;
   if (pattern.type === 'identifier' || pattern.type === 'shorthand_property_identifier_pattern') out.push(pattern);
   else if (pattern.type === 'assignment_pattern' || pattern.type === 'object_assignment_pattern') patternNames(pattern.childForFieldName('left'), out);
