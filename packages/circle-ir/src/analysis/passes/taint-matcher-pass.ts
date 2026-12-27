@@ -34,8 +34,13 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
   /**
    * @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`).
    * @param goHostEncoderRows Go: the rows where the result of a URL encoder can be a host (`goHostEncoderRows`).
+   * @param jsHtmlEncoderRows JS/TS: the rows where the result of an HTML encoder is not clean (`jsHtmlEncoderUncoveredRows`).
    */
-  constructor(private readonly jsWrappers?: JsWrapperLookup, private readonly goHostEncoderRows?: ReadonlySet<number>) {}
+  constructor(
+    private readonly jsWrappers?: JsWrapperLookup,
+    private readonly goHostEncoderRows?: ReadonlySet<number>,
+    private readonly jsHtmlEncoderRows?: ReadonlySet<number>,
+  ) {}
 
   run(ctx: PassContext): TaintMatcherResult {
     const { graph, language, config, code } = ctx;
@@ -112,9 +117,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
       sinks: taint.sinks,
       // cognium-dev#1901: an HTML encoder in a script, a style, an event
       // handler, an unquoted attribute or a decoder does not clean for xss.
-      sanitizers: (language === 'javascript' || language === 'typescript'
-        ? withJsHtmlEncoderContexts(taint.sanitizers ?? [], code)
-        : taint.sanitizers ?? []).map(san => (this.goHostEncoderRows?.has(san.line) && GO_URL_ENCODER.test(san.method.split('(', 1)[0]!)
+      sanitizers: withJsHtmlEncoderContexts(taint.sanitizers ?? [], this.jsHtmlEncoderRows).map(san => (this.goHostEncoderRows?.has(san.line) && GO_URL_ENCODER.test(san.method.split('(', 1)[0]!)
         ? { ...san, sanitizes: san.sanitizes.filter(type => type !== 'ssrf') } : san)),
       sanitizerMethods,
       config: mergedConfig,

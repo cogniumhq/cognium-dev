@@ -16,7 +16,6 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
-import { jsHtmlEncoderUncoveredRows } from '../js-html-encoder-context.js';
 import { builtStatementReader } from '../python-sql-builder.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { laterArgumentRows } from '../argument-rows.js';
@@ -3989,6 +3988,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    * @param jsAsProgram JS/TS: can the command call at this row and column run
    *   one of the given names as a program (`jsCommandTakesAsProgram`)? Stage
    *   15f1 keeps a value only a pattern checked there and nowhere else.
+   * @param jsHtmlEncoderRows JS/TS: the rows where the result of an HTML
+   *   encoder is not clean (`jsHtmlEncoderUncoveredRows`); Stage 7.
    */
   constructor(
     private readonly javaOpensResponseStream = false,
@@ -3998,6 +3999,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     private readonly guardedValues?: GuardedValues,
     private readonly pythonReboundNames: readonly string[] = [],
     private readonly jsAsProgram?: (row: number, column: number | undefined, method: string, held: ReadonlySet<string>) => boolean,
+    private readonly jsHtmlEncoderRows: ReadonlySet<number> = new Set(),
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -4218,9 +4220,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
       // #1901: rows where an HTML encoder's output lands in a script, a style,
       // an event handler, an unquoted attribute or a decoder.
-      let encoderUncovered: Set<number> | undefined;
+      const encoderUncovered = this.jsHtmlEncoderRows;
       const encoderUncoveredIn = (sink: TaintSink): boolean => {
-        encoderUncovered ??= jsHtmlEncoderUncoveredRows(ctx.code);
         if (encoderUncovered.size === 0) return false;
         const span = Math.max(0, ...callsOfSink(sink).flatMap(c => c.arguments.map(a => (a.expression ?? '').split('\n').length - 1)));
         for (let row = sink.line; row <= sink.line + span; row++) if (encoderUncovered.has(row)) return true;
