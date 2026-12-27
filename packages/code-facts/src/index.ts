@@ -77,7 +77,10 @@ export interface CodeFactsParams {
 export interface RemedyClassParams extends CodeFactsParams {
   /** `closed` (default) or `all` (also sinks of paths still open after the change). */
   scope?: 'closed' | 'all';
-  /** A `path-set-diff` result for the same pair and parameters, to avoid analysing twice. */
+  /**
+   * A `path-set-diff` result for the same pair and parameters, to avoid
+   * comparing twice. A result computed from other files is refused.
+   */
   pathSet?: RunResult;
   /** Observe the output context at writer sinks and hold context rows only there (off by default). */
   outputContext?: boolean;
@@ -216,6 +219,7 @@ export async function runRemedyClass(root: PinPair, views: { table: Uint8Array |
   const after = await analysePin(root.after, params);
   const diff = params.pathSet ? diffFromResult(params.pathSet) : diffOf(before, after, params);
   const pathDigests = new Map(pathSetResult(diff, before, after).anchors.map(a => [a.anchor, a.inputDigest]));
+  if (params.pathSet) refuseForeignPathSet(params.pathSet, pathDigests);
   const result = remedyClassOf(diff, before.project, after.project, loaded, {
     stableIds: { before: before.stableIds, after: after.stableIds },
     branches: { after: after.branches },
@@ -250,6 +254,23 @@ function diffFromResult(r: RunResult): PathSetDiff {
   if (!site) throw new Error('code-facts: pathSet has no site anchor');
   const s = site.observation as Pick<PathSetDiff, 'scheme' | 'cwe' | 'counts' | 'pins'>;
   return { ...s, entries: r.anchors.filter(a => a.anchor !== 'site').map(a => a.observation as PathDiffEntry) };
+}
+
+/**
+ * Throw when a caller's `path-set-diff` result was computed from other files
+ * than the pair at hand. Its paths would join to nothing in these trees, and
+ * the answer would read as "no sink closed". The `site` digest covers every
+ * file read at both versions, so another tree, another change to one or
+ * swapped versions all differ there.
+ */
+function refuseForeignPathSet(r: RunResult, expected: Map<string, string>): void {
+  const other = r.anchors.find(a => a.anchor === 'site' && a.inputDigest !== expected.get('site'))
+    ?? r.anchors.find(a => a.inputDigest !== expected.get(a.anchor));
+  if (!other) return;
+  throw new Error(
+    `code-facts: pathSet does not match this pair: its ${other.anchor} digest is ${other.inputDigest}, `
+    + `the trees give ${expected.get(other.anchor) ?? 'none'}. It was computed from different files or excludedDirs; run path-set-diff on this pair again`,
+  );
 }
 
 /**
