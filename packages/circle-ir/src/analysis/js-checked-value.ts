@@ -44,6 +44,12 @@ const PLAIN_PROGRAMS = new Set([
   'ls', 'cat', 'head', 'tail', 'stat', 'file', 'du', 'df', 'wc', 'cp', 'mv', 'rm', 'mkdir', 'rmdir', 'touch', 'echo', 'printf', 'grep',
   'ping', 'dig', 'host', 'nslookup', 'whois', 'convert', 'identify', 'ffmpeg', 'ffprobe', 'pdftotext', 'zip', 'unzip', 'gzip', 'gunzip',
 ]);
+/** Shells: `-c` runs the next word as a script, and a first plain word is a script file to run. */
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'csh', 'tcsh', 'cmd', 'cmd.exe', 'powershell', 'pwsh']);
+/** Programs that run the program named after their own options. */
+const WRAPPERS = new Set(['env', 'sudo', 'doas', 'nohup', 'nice', 'ionice', 'timeout', 'time', 'xargs', 'exec', 'command', 'stdbuf', 'setsid', 'chroot', 'npx', 'bunx', 'parallel', 'eval', 'source', '.']);
+/** Stands for a held value in the text of a command (`programTakesHeld`). */
+const HELD = '\u0000';
 const LEAVES = new Set(['return_statement', 'throw_statement', 'continue_statement', 'break_statement']);
 const BLOCKS = new Set(['program', 'statement_block', 'switch_case', 'switch_default']);
 
@@ -105,6 +111,8 @@ class CheckedValues {
   /** Did the arguments last read rest on another module, which may hold what somebody stored? */
   private imports = false;
   private readonly kept = new Map<JsBinding, boolean>();
+  /** Names a pattern that lets a leading `-` through checked somewhere: they can be an option. */
+  private readonly dashed = new Set<JsBinding>();
 
   constructor(private readonly names: JsBindings) {}
 
@@ -118,7 +126,170 @@ class CheckedValues {
     this.imports = false;
     return checked.size > 0 && args.length > 0 && args.every((a) => this.known(a, checked, used)) && used.size > 0
       && !(sinkType === 'xss' && (this.imports || [...used].some((name) => checked.get(name) === 'found')))
-      && !(sinkType === 'command_injection' && this.onlyByPattern(used, checked) && !this.runsPlainProgram(args, method));
+      && !(sinkType === 'command_injection' && this.onlyByPattern(used, checked) && this.patternValueMayRun(args, method, used, checked));
+  }
+
+  /**
+   * The named form (`const re = …; if (!re.test(n))`, #1894 review): a value
+   * only a pattern checked is cleared, as on main, when one of the plain
+   * programs runs as a single command (`runsPlainProgram`). Beyond that it is
+   * cleared only as an argument of one simple command whose program is known
+   * not to run its arguments (`runsListedProgram`), and only by a pattern that
+   * keeps a leading `-` out. Anything else keeps the sink, as on main.
+   */
+  private patternValueMayRun(args: SyntaxNode[], method: string, used: ReadonlySet<JsBinding>, checked: Checked): boolean {
+    if (this.runsPlainProgram(args, method)) return false;
+    const byPattern = [...used].filter((name) => /^(?:pattern|dotted)$/.test(checked.get(name) ?? ''));
+    if (byPattern.some((name) => this.dashed.has(name))) return true;
+    const held = new Set(byPattern);
+    return !this.runsListedProgram(args, method, (node) => {
+      const binding = node.type === 'identifier' ? this.names.of(node) : undefined;
+      return !!binding && held.has(binding);
+    });
+  }
+
+  /**
+   * Is the command one simple command (`simpleListedCommand`) whose program is
+   * on the list, with every held value (`isHeld`) an argument of it? The
+   * words of a `spawn` / `execFile` list are read as one text with it, and a
+   * held value as the shell keeps the sink.
+   */
+  private runsListedProgram([command, ...rest]: SyntaxNode[], method: string, isHeld: (node: SyntaxNode) => boolean): boolean {
+    if (!command) return false;
+    const words = [this.heldText(command, isHeld)];
+    let options: SyntaxNode | undefined;
+    if (/^exec(?:Sync)?$/.test(method)) {
+      if (rest.length > 1 || rest.some((a) => this.constantValue(a)?.type === 'array')) return false;
+      options = rest[0];
+    } else {
+      let list: SyntaxNode | undefined;
+      for (const argument of rest) {
+        const value = this.constantValue(argument);
+        if (value?.type === 'array' && !list && !options) list = value;
+        else if (!options) options = argument;
+        else return false;
+      }
+      for (const item of list?.namedChildren ?? []) {
+        if (!item || item.type === 'comment') continue;
+        if (item.type === 'spread_element') return false;
+        words.push(this.heldText(item, isHeld));
+      }
+    }
+    if (options && this.shellOption(options, isHeld) === 'held') return false;
+    return simpleListedCommand(words.join(' '));
+  }
+
+  /**
+   * Can the one call of `method` at this row and column run one of the `held`
+   * names, or a member of one, as a program (`programTakesHeld`)? True when
+   * the call is not found, so the caller keeps the sink.
+   */
+  takesAsProgram(row: number, column: number | undefined, method: string, held: ReadonlySet<string>): boolean {
+    const found = this.names.callsOnRow(row).filter((c) => (column === undefined || c.startPosition.column === column) && calledName(c) === method);
+    if (found.length !== 1) return true;
+    const args = callArguments(found[0]).filter((a) => !/^(?:arrow_function|function_expression|function)$/.test(a.type));
+    return this.programTakesHeld(args, method, (node) => {
+      let root: SyntaxNode | null = node;
+      while (root?.type === 'member_expression') root = unwrap(root.childForFieldName('object'));
+      // A local the guard rules count as clean because it holds a literal (`const SH = false`) is no held value.
+      return root?.type === 'identifier' && held.has(root.text)
+        && !/^(?:string|number|true|false|null|undefined)$/.test(this.constantValue(root)?.type ?? '');
+    });
+  }
+
+  /**
+   * cognium-dev#1848: can the command call run a held value (`isHeld`) as a
+   * program? A held value is a word of safe characters; it is the program when
+   * it is the whole first word (`wordsTakeHeld`), the program after `env`,
+   * `sudo` and the like, the script of `sh -c`, or the first word after `;`,
+   * `|`, `&`, `$(` or a backtick where a shell reads the command. `exec` always uses a
+   * shell; `spawn` and `execFile` use one when `shell` is set, and when the
+   * options cannot be read both readings are tried.
+   */
+  private programTakesHeld([command, ...rest]: SyntaxNode[], method: string, isHeld: (node: SyntaxNode) => boolean): boolean {
+    if (!command) return true;
+    const program = this.heldText(command, isHeld);
+    if (/^exec(?:Sync)?$/.test(method)) {
+      const options = rest.find((a) => a.type !== 'array');
+      return shellTakesHeld(program) || (!!options && this.shellOption(options, isHeld) === 'held');
+    }
+    let list: SyntaxNode | undefined;
+    let options: SyntaxNode | undefined;
+    for (const argument of rest) {
+      const value = this.constantValue(argument);
+      if (value?.type === 'array' && !list && !options) list = value;
+      else if (!options) options = argument;
+    }
+    if (rest.length > 0 && !list && !options) return true;
+    const words = list ? list.namedChildren.filter((c) => !!c && c.type !== 'comment').map((c) => c!.type === 'spread_element' ? '?' : this.heldText(c, isHeld)) : [];
+    if (list?.namedChildren.some((c) => c?.type === 'spread_element' && this.heldText(c.namedChild(0), isHeld).includes(HELD))) return true;
+    const shell = options ? this.shellOption(options, isHeld) : 'no';
+    if (shell === 'held') return true;
+    const plain = wordsTakeHeld([program, ...words], false);
+    if (shell === 'no') return plain;
+    const viaShell = shellTakesHeld([program, ...words].join(' '));
+    return shell === 'yes' ? viaShell : plain || viaShell;
+  }
+
+  /** Does `{ shell: … }` start a shell: no, yes, unknown, or with a held value as the shell? */
+  private shellOption(options: SyntaxNode, isHeld: (node: SyntaxNode) => boolean): 'no' | 'yes' | 'unknown' | 'held' {
+    const object = this.constantValue(options);
+    if (object?.type !== 'object') return 'unknown';
+    let found: 'no' | 'yes' | 'unknown' | 'held' = 'no';
+    for (const part of object.namedChildren) {
+      if (!part || part.type === 'comment') continue;
+      if (part.type === 'spread_element') { if (found === 'no') found = 'unknown'; continue; }
+      if (part.type !== 'pair') continue;
+      const key = part.childForFieldName('key');
+      if (key?.type === 'computed_property_name') { if (found === 'no') found = 'unknown'; continue; }
+      if (key?.text.replace(/["']/g, '') !== 'shell') continue;
+      const value = part.childForFieldName('value');
+      const text = value ? this.heldText(value, isHeld) : '?';
+      if (text.includes(HELD)) return 'held';
+      const fixed = this.constantValue(value);
+      if (fixed?.type === 'false' || (fixed?.type === 'string' && fixed.text.length === 2) || fixed?.type === 'undefined') found = 'no';
+      else if (fixed?.type === 'true' || fixed?.type === 'string' || fixed?.type === 'template_string') found = 'yes';
+      else found = 'unknown';
+    }
+    return found;
+  }
+
+  /** The expression, or what a name declared once from it holds. */
+  private constantValue(expression: SyntaxNode | null | undefined, depth = 0): SyntaxNode | null {
+    const node = unwrap(expression ?? null);
+    if (!node || depth > 8 || node.type !== 'identifier') return node;
+    const binding = this.names.of(node);
+    return binding?.kind === 'value' && !binding.part && !binding.changes && binding.init ? this.constantValue(binding.init, depth + 1) : node;
+  }
+
+  /** The literal text of an expression, with `HELD` for a held value and `?` for anything else that is not literal. */
+  private heldText(expression: SyntaxNode | null, isHeld: (node: SyntaxNode) => boolean, depth = 0): string {
+    const node = unwrap(expression);
+    if (!node || depth > 12) return '?';
+    if ((node.type === 'identifier' || node.type === 'member_expression') && isHeld(node)) return HELD;
+    if (node.type === 'string') return unescapeJs(node.text.slice(1, -1));
+    if (node.type === 'template_string') {
+      let text = '';
+      let from = node.startIndex + 1;
+      for (const part of node.namedChildren) {
+        if (part?.type !== 'template_substitution') continue;
+        text += unescapeJs(node.text.slice(from - node.startIndex, part.startIndex - node.startIndex)) + this.heldText(part.namedChild(0), isHeld, depth + 1);
+        from = part.endIndex;
+      }
+      return text + unescapeJs(node.text.slice(from - node.startIndex, -1));
+    }
+    if (node.type === 'binary_expression' && node.childForFieldName('operator')?.text === '+') {
+      return this.heldText(node.childForFieldName('left'), isHeld, depth + 1) + this.heldText(node.childForFieldName('right'), isHeld, depth + 1);
+    }
+    if (node.type === 'call_expression') {
+      // `String(n)`, `n.trim()`, `n.toLowerCase()`: still the held value.
+      const callee = unwrap(node.childForFieldName('function'));
+      const inner = callee?.text === 'String' ? callArguments(node)[0]
+        : /^(?:trim|toLowerCase|toUpperCase|toString)$/.test(propertyOf(callee)) ? callee?.childForFieldName('object') ?? null : null;
+      return inner ? this.heldText(inner, isHeld, depth + 1) : '?';
+    }
+    const binding = node.type === 'identifier' ? this.names.of(node) : undefined;
+    return binding?.kind === 'value' && !binding.part && !binding.changes && binding.init ? this.heldText(binding.init, isHeld, depth + 1) : '?';
   }
 
   /**
@@ -220,6 +391,7 @@ class CheckedValues {
     const [argument, second] = callArguments(call);
     if (!owner || !argument || second) return; // `_.includes(name, ".pdf")` looks into the name
     let by: Check = 'list';
+    let dashed = false;
     let names: SyntaxNode[] = [];
     if (argument.type === 'identifier') names = [argument];
     else if (method !== 'test' && argument.type === 'template_string') {
@@ -232,6 +404,7 @@ class CheckedValues {
       const pattern = binding ? (binding.kind === 'value' && !binding.part && !binding.changes ? unwrap(binding.init) : null) : owner;
       if (pattern?.type !== 'regex' || !matchesPlainWordsOnly(pattern.text) || (binding && !this.keepsItsContent(binding))) return;
       by = pattern.text.includes('.') ? 'dotted' : 'pattern';
+      if (admitsLeadingDash(pattern.text)) dashed = true;
     } else if (method === 'includes' ? this.isText(owner) || !this.known(owner, NONE, new Set()) : method !== 'has' || !this.known(owner, NONE, new Set())) return;
     else if (!this.isWrittenOut(owner)) by = 'found';
     for (const name of names) {
@@ -239,6 +412,7 @@ class CheckedValues {
       if (!binding || binding.changes || (binding.kind !== 'value' && binding.kind !== 'param')) continue;
       const before = checked.get(binding);
       if (!before || STRENGTH[by] > STRENGTH[before]) checked.set(binding, by);
+      if (dashed) this.dashed.add(binding);
     }
   }
 
@@ -528,4 +702,353 @@ class CheckedValues {
 export function jsCheckedValues(names: () => JsBindings): (row: number, column: number | undefined, method: string, sinkType: string) => boolean {
   let values: CheckedValues | undefined;
   return (row, column, method, sinkType) => (values ??= new CheckedValues(names())).accepts(row, column, method, sinkType);
+}
+
+/**
+ * Returns a test for a command call, by the row and column it starts at (from
+ * 0) and its name: can it run one of the given names, which only a pattern
+ * checked, as a program? A word of safe characters is harmless as an argument
+ * and dangerous only there (cognium-dev#1848).
+ */
+export function jsCommandTakesAsProgram(names: () => JsBindings): (row: number, column: number | undefined, method: string, held: ReadonlySet<string>) => boolean {
+  let values: CheckedValues | undefined;
+  return (row, column, method, held) => (values ??= new CheckedValues(names())).takesAsProgram(row, column, method, held);
+}
+
+/**
+ * Does the pattern match some text that starts with `-`? A pattern anchored
+ * with `^` is read by its first atom (`[\w-]{36}`), and by the next one while
+ * the first may match nothing; anything else is tried on samples.
+ */
+function admitsLeadingDash(literal: string): boolean {
+  const m = /^\/(.*)\/([a-z]*)$/s.exec(literal.trim());
+  if (!m) return true;
+  const flags = m[2].replace(/[gy]/g, '');
+  const matches = (source: string, text: string): boolean => {
+    try {
+      return new RegExp(source, flags).test(text);
+    } catch {
+      return true;
+    }
+  };
+  const first = firstAtoms(m[1]);
+  if (first) return first.some((atom) => matches(`^(?:${atom})$`, '-'));
+  return ['-a', '-1', '-_', '--a', '-x1', '-ab', '-aaaa', '-1111', `-${'a'.repeat(11)}`, `-${'a'.repeat(35)}`].some((t) => matches(m[1], t));
+}
+
+/**
+ * The atoms a pattern anchored with `^` can start with: the first, and the
+ * next while the ones before may match nothing (`?`, `*`, `{0,…}`). Undefined
+ * when the pattern is not anchored, has an alternative, or starts with a group
+ * or an escape that is not one character class.
+ */
+function firstAtoms(source: string): string[] | undefined {
+  if (!source.startsWith('^')) return undefined;
+  let inClass = false;
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === '\\') i++;
+    else if (source[i] === '[') inClass = true;
+    else if (source[i] === ']') inClass = false;
+    else if (source[i] === '|' && !inClass) return undefined;
+  }
+  const atoms: string[] = [];
+  let i = 1;
+  while (i < source.length) {
+    const c = source[i]!;
+    let end: number;
+    if (c === '[') {
+      end = i + 1;
+      if (source[end] === '^') end++;
+      if (source[end] === ']') end++;
+      while (end < source.length && source[end] !== ']') end += source[end] === '\\' ? 2 : 1;
+      if (end >= source.length) return undefined;
+      end++;
+    } else if (c === '\\') {
+      if (!/[dDwWsS\-.\\/_]/.test(source[i + 1] ?? '')) return undefined;
+      end = i + 2;
+    } else if ('()|^$?*+{}'.includes(c)) {
+      return undefined;
+    } else {
+      end = i + 1;
+    }
+    atoms.push(source.slice(i, end));
+    const quantifier = /^(?:[?*+]|\{(\d+)(?:,\d*)?\})/.exec(source.slice(end));
+    const optional = !!quantifier && (quantifier[0] === '?' || quantifier[0] === '*' || quantifier[1] === '0');
+    if (!optional) return atoms;
+    i = end + quantifier[0].length;
+    if (source[i] === '?') i++;
+  }
+  return atoms;
+}
+
+/** JS escapes in the text of a string literal, as the program receives it; `\0` is no held value. */
+const JS_ESCAPES: Readonly<Record<string, string>> = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '?' };
+
+function unescapeJs(raw: string): string {
+  return raw.replace(/\\(\r\n|[^])/g, (_, c: string) => (c === '\n' || c === '\r' || c === '\r\n' ? '' : JS_ESCAPES[c] ?? c));
+}
+
+/**
+ * The commands a shell reads in `text`. A command starts at the beginning, or
+ * after `;`, `&`, `|`, a newline, `(` or `)`; inside `$(…)` or backticks
+ * another one starts, and the command around it goes on after it with the
+ * output of the substitution as fixed text (`echo "$(date) ` + value + `"`).
+ * Inside single quotes nothing starts one; inside double quotes only `$(`
+ * and a backtick do. Arithmetic (`$((n + 1))`) runs no command, unless it
+ * holds a substitution itself.
+ */
+function shellCommands(text: string): string[] {
+  const commands: string[] = [];
+  /** For each open `$(` or backtick: its closer, the quote to go back to, and the command around it so far. */
+  const open: Array<{ closer: string; quote: string; outer: string }> = [];
+  let quote = '';
+  let current = '';
+  const cut = (): void => {
+    commands.push(current);
+    current = '';
+  };
+  const close = (): void => {
+    commands.push(current);
+    const outer = open.pop()!;
+    quote = outer.quote;
+    current = `${outer.outer}_`;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quote === "'") {
+      if (c === "'") quote = '';
+      current += c;
+    } else if (c === '\\') {
+      current += c + (text[i + 1] ?? '');
+      i++;
+    } else if (c === '$' && text[i + 1] === '(' && arithmeticEnd(text, i) > 0) {
+      current += '0';
+      i = arithmeticEnd(text, i) - 1;
+    } else if (c === '$' && text[i + 1] === '(') {
+      open.push({ closer: ')', quote, outer: current });
+      current = '';
+      quote = '';
+      i++;
+    } else if (c === '`' && open.at(-1)?.closer === '`' && quote === '') {
+      close();
+    } else if (c === '`') {
+      open.push({ closer: '`', quote, outer: current });
+      current = '';
+      quote = '';
+    } else if (c === ')' && quote === '' && open.at(-1)?.closer === ')') {
+      close();
+    } else if (c === "'" && quote === '') {
+      quote = "'";
+      current += c;
+    } else if (c === '"') {
+      quote = quote === '"' ? '' : '"';
+      current += c;
+    } else if (quote === '' && ';&|\n\r()'.includes(c)) {
+      cut();
+    } else {
+      current += c;
+    }
+  }
+  cut();
+  // A substitution left open: the commands around it are still read.
+  while (open.length > 0) commands.push(open.pop()!.outer);
+  return commands;
+}
+
+/** The end of the `$((…))` at `at`, after its `))`; -1 when it is no closed arithmetic or holds a substitution. */
+function arithmeticEnd(text: string, at: number): number {
+  if (text[at + 2] !== '(') return -1;
+  let depth = 0;
+  for (let i = at + 1; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '$' || c === '`' || c === '\\' || c === "'" || c === '"') {
+      if (c === '$' && text[i + 1] !== '(') continue;
+      return -1;
+    }
+    if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return text[i - 1] === ')' && i > at + 3 ? i + 1 : -1;
+  }
+  return -1;
+}
+
+/** Does a shell reading `text` take a held value (`HELD`) as a program, in any of its commands? */
+function shellTakesHeld(text: string, depth = 0): boolean {
+  if (!text.includes(HELD)) return false;
+  if (depth > 4) return true;
+  return shellCommands(text).some((command) => wordsTakeHeld(command.trim().split(/\s+/).filter(Boolean), true, depth));
+}
+
+/** Words a shell reads before the program of a command: each runs the command after it. */
+const SHELL_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', 'coproc']);
+/** Options of a wrapper or a program known to take no value; any other option may take the next word. */
+const NO_VALUE = new Map<string, readonly string[]>([
+  ['sudo', ['-E', '-H', '-n', '-i', '-s', '-b', '-k', '-K', '-S', '-P', '-A', '-l', '-v', '--preserve-env', '--login', '--shell', '--non-interactive']],
+  ['doas', ['-n', '-s', '-L']],
+  ['env', ['-i', '-0', '-v', '--ignore-environment', '--null']],
+  ['timeout', ['-v', '--verbose', '--foreground', '--preserve-status']],
+  ['xargs', ['-0', '-r', '-t', '-p', '-x', '-o', '--null', '--no-run-if-empty', '--verbose', '--interactive']],
+  ['time', ['-p', '-v', '-q', '-a', '--portability', '--verbose', '--quiet', '--append']],
+  ['setsid', ['-f', '-w', '-c', '--fork', '--wait', '--ctty']],
+  ['npx', ['-y', '-q', '--yes', '--no', '--quiet', '--no-install']],
+  ['bunx', ['--bun']],
+  ['exec', ['-c', '-l']],
+  ['command', ['-p', '-v', '-V']],
+  ['watch', ['-d', '-t', '-b', '-e', '-g', '-c', '-x', '-p', '-r', '-w', '--differences', '--no-title', '--beep', '--errexit', '--chgexit', '--color', '--exec', '--precise', '--no-wrap']],
+  ['docker', ['-i', '-t', '-it', '-ti', '-d', '--rm', '--interactive', '--tty', '--detach', '--privileged', '--init']],
+  ['kubectl', ['-i', '-t', '-it', '-ti', '-q', '--stdin', '--tty', '--quiet']],
+]);
+/** Options of `ssh` that take the next word as their value. */
+const SSH_VALUE = /^-[1-9A-Za-z]*[BbcDEeFIiJLlmOopQRSWw]$/;
+/** Programs that run code given in an option (`node -e`, `python3 -c`); a script file they run is the project's own. */
+const INTERPRETERS = /^(?:node(?:js)?|python[\d.]*|pypy3?|perl|ruby|php|lua|deno|bun|osascript)$/;
+const CODE_OPTIONS = /^(?:-[ecpr]|--eval|--print|--command)$/;
+/** Wrappers whose own operands come before the program: `chroot DIR`, `timeout DURATION`. */
+const WRAPPER_ARGUMENTS = new Map<string, number>([['chroot', 1], ['timeout', 1]]);
+/** Container commands that run a command after the container, image or pod they name. */
+const RUNS_IN_CONTAINER = new Map<string, readonly string[]>([
+  ['docker', ['exec', 'run', 'create']], ['podman', ['exec', 'run', 'create']], ['nerdctl', ['exec', 'run', 'create']],
+  ['kubectl', ['exec', 'run', 'debug']], ['oc', ['exec', 'run', 'debug', 'rsh']],
+]);
+/** Directories whose programs a held value after them can name: `/usr/bin/` + value is still any program. */
+const PROGRAM_DIRS = /^(?:\/usr)?(?:\/local)?\/s?bin\/$/;
+
+/**
+ * Where the options of `program` that start at `from` end: the index of its
+ * first word that is no option and no option's value. A held value (`HELD`)
+ * in an option word (`--user=` + value) or as an option's value with a word
+ * after it (`sudo -u ` + value + ` ls`) is that value, not the program.
+ * Unless the option is known to take none (`NO_VALUE`), the word after it is
+ * skipped as its value; a held value there as the last word may be the
+ * program, so its index is returned. Wrappers also skip variables (`env FOO=`
+ * + value).
+ */
+function skipOptions(words: string[], from: number, program: string, wrapper: boolean): number {
+  const noValue = NO_VALUE.get(program);
+  let i = from;
+  while (i < words.length) {
+    const word = words[i]!;
+    if (word === '--') return i + 1;
+    if (wrapper && /^\w+=/.test(word)) {
+      i++;
+      continue;
+    }
+    if (!word.startsWith('-') || word === '-') return i;
+    i++;
+    // `-n1`, `-P4`: the value is in the option word.
+    if (word.includes('=') || /^-\d+$/.test(word) || /^-[A-Za-z]\d/.test(word) || noValue?.includes(word) || i >= words.length) continue;
+    if (words[i]!.includes(HELD) && i === words.length - 1) return i;
+    if (!words[i]!.startsWith('-')) i++;
+  }
+  return i;
+}
+
+/** A word as a program name: no quotes, no directory, lower case. */
+function programName(word: string): string {
+  return word.replace(/["']/g, '').replace(/^.*[\\/]/, '').toLowerCase();
+}
+
+/**
+ * Is a word with a held value in it a program the value names? Only when the
+ * value is the whole word, or comes after a directory of programs
+ * (`/usr/bin/` + value). `./` + value or `scripts/` + value + `.sh` only picks
+ * among the project's own files.
+ */
+function namesProgram(word: string): boolean {
+  const text = word.replace(/["']/g, '');
+  const at = text.indexOf(HELD);
+  return text.endsWith(HELD) && (at === 0 || PROGRAM_DIRS.test(text.slice(0, at)));
+}
+
+/**
+ * The words of one command, program first: is a held value the program, after
+ * any keyword (`then`, `{`, `!`) or variable (`A=1`), after `env`, `sudo -u
+ * app` and the like once they have all their operands, the script of `sh -c`
+ * or the code of `node -e`, or a command that `find -exec`, `ssh host`,
+ * `watch` or `docker exec <name>` runs?
+ */
+function wordsTakeHeld(words: string[], underShell: boolean, depth = 0): boolean {
+  let i = 0;
+  // `NODE_ENV=` + value: the value of a variable, not a program.
+  if (underShell) while (i < words.length && (SHELL_KEYWORDS.has(words[i]!) || /^\w+=/.test(words[i]!))) i++;
+  while (i < words.length) {
+    const word = words[i]!;
+    if (word.includes(HELD)) return namesProgram(word);
+    const name = programName(word);
+    if (SHELLS.has(name)) {
+      // `-c`, `-lc`, `-ec`, or `/c` for cmd. A script file (`bash run.sh`) is the project's own.
+      const runsScript = (w: string): boolean => /^\/c$/i.test(w) || (/^-[a-z]+$/i.test(w) && /c/i.test(w));
+      const flag = words.findIndex((w, j) => j > i && runsScript(w.replace(/["']/g, '')));
+      if (flag < 0) return false;
+      const script = words.slice(flag + 1).join(' ').trim().replace(/^(["'])(.*)\1$/s, '$2');
+      return shellTakesHeld(script, depth + 1);
+    }
+    if (WRAPPERS.has(name)) {
+      const program = skipOptions(words, i + 1, name, true);
+      // `command -v` + value only looks the name up.
+      if (name === 'command' && words.slice(i + 1, program).some((w) => /^-[pvV]*[vV]/.test(w))) return false;
+      i = program;
+      // `chroot ` + value + ` ls`: an operand of the wrapper, not the program.
+      i += Math.min(WRAPPER_ARGUMENTS.get(name) ?? 0, Math.max(words.length - i - 1, 0));
+      continue;
+    }
+    const rest = words.slice(i + 1);
+    if (name === 'find') return rest.some((w, j) => /^-(?:exec|execdir|ok|okdir)$/.test(w) && wordsTakeHeld(rest.slice(j + 1), false, depth));
+    if (name === 'ssh') {
+      // `ssh [options] host command…`: a held host is an argument; what follows runs in a shell.
+      let j = 0;
+      while (j < rest.length && rest[j]!.startsWith('-')) {
+        const option = rest[j++]!;
+        if (option === '--') break;
+        if (!SSH_VALUE.test(option)) continue;
+        // `-o ProxyCommand=…` and `-F file` can name a command; a port or a user cannot.
+        if (/[oF]$/.test(option) && (rest[j] ?? '').includes(HELD)) return true;
+        j++;
+      }
+      return shellTakesHeld(rest.slice(j + 1).join(' '), depth + 1);
+    }
+    if (name === 'watch') {
+      return shellTakesHeld(rest.slice(skipOptions(rest, 0, name, false)).join(' '), depth + 1);
+    }
+    if (INTERPRETERS.test(name)) return rest.some((w, j) => j > 0 && w.includes(HELD) && CODE_OPTIONS.test(rest[j - 1]!));
+    const container = RUNS_IN_CONTAINER.get(name);
+    if (container) {
+      // `docker exec [options] name command…`: the name picks a container; the command after it runs.
+      const sub = rest.findIndex((w) => !w.startsWith('-'));
+      if (!container.includes(rest[sub] ?? '')) return false;
+      const j = skipOptions(rest, sub + 1, name, false);
+      const command = rest.slice(j + 1);
+      return wordsTakeHeld(command[0] === '--' ? command.slice(1) : command, false, depth);
+    }
+    return false;
+  }
+  return false;
+}
+
+/** Programs with a subcommand that runs none of its arguments: only these subcommands. */
+const LISTED_SUBCOMMANDS = new Map<string, readonly string[]>([
+  ['git', ['log', 'show', 'status', 'diff', 'blame', 'ls-files', 'rev-parse', 'cat-file']],
+  ['npm', ['view', 'info', 'show']],
+  ['docker', ['logs', 'inspect', 'ps']],
+  ['systemctl', ['status', 'is-active', 'is-enabled', 'show']],
+  ['kubectl', ['get', 'logs', 'describe']],
+]);
+
+/**
+ * One simple command (no separator, grouping, keyword, redirection, escape,
+ * newline or value that is not literal) whose program is a plain program or
+ * one of the listed subcommands, with each held value (`HELD`) after them, not
+ * an option and not the value of one: `--x=` + value, or the word after an
+ * option (`--output ` + value, `-H ` + value) unless that is `--`.
+ */
+function simpleListedCommand(text: string): boolean {
+  if (/[;&|`$(){}<>!#*?~[\]\\\n\r]/.test(text)) return false;
+  const words = text.trim().split(/\s+/);
+  const program = (words[0] ?? '').replace(/["']/g, '').replace(/^(?:\/usr)?(?:\/local)?\/bin\//, '');
+  if (program.includes(HELD)) return false;
+  const subcommands = PLAIN_PROGRAMS.has(program) ? null : LISTED_SUBCOMMANDS.get(program);
+  if (subcommands === undefined) return false;
+  if (subcommands && !subcommands.includes(words[1] ?? '')) return false;
+  const from = subcommands ? 2 : 1;
+  return words.every((word, i) => !word.includes(HELD)
+    || (i >= from && !/^["']?-/.test(word) && !word.slice(0, word.indexOf(HELD)).includes('=') && (words[i - 1] === '--' || !/^["']?-/.test(words[i - 1]!))));
 }
