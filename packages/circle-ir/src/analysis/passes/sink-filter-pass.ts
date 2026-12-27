@@ -69,8 +69,10 @@ import {
   identifierOutsideSanitizerCallsInConcatOperand,
   jsInlineReadOutsideSanitizerCalls,
   jsReadPath,
+  jsRequestObjects,
   jsSourceNames,
 } from '../taint-propagation.js';
+import { jsEncoderLeavesAnyRaw } from '../js-html-encoder-context.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { readsUnchecked, type GuardedSink, type GuardedSinkLookup, type GuardedValues } from '../guarded-values.js';
 import {
@@ -4071,15 +4073,23 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // #1901: an HTML encoder call of the sink's statement whose output is not
     // clean where it lands (a script, a style, an event handler, an unquoted
     // attribute, a decoder) and whose arguments read a tainted name.
+    // The tainted names: source variables, tainted locals, and the request
+    // reads written inline (`req.query.m`); never the request object itself.
     const jsUncovered = taintMatcher.jsHtmlEncoderUncovered;
-    let jsTaintNames: ReadonlySet<string> | undefined;
+    let jsTaint: { names: ReadonlySet<string>; requestObjects: ReadonlySet<string> } | undefined;
     const encoderLeavesTaintRaw = (sink: TaintSink): boolean => {
       if (sink.type !== 'xss' || !jsUncovered || jsUncovered.length === 0) return false;
-      jsTaintNames ??= new Set([
-        ...sources.flatMap(s => (s.variable ? [s.variable] : [])), ...jsSourceNames(sources), ...langSources.jsTaintedVars.keys(),
-      ]);
-      const names = jsTaintNames;
-      return jsUncovered.some(u => u.from <= sink.line && sink.line <= u.to && [...u.names].some(n => names.has(n)));
+      if (!jsTaint) {
+        const requestObjects = jsRequestObjects(sources);
+        jsTaint = {
+          requestObjects,
+          names: new Set([
+            ...sources.flatMap(s => (s.variable ? [s.variable] : [jsReadPath((s.location ?? '').replace(/ in .*$/, ''))])),
+            ...langSources.jsTaintedVars.keys(),
+          ].filter(n => !requestObjects.has(n))),
+        };
+      }
+      return jsEncoderLeavesAnyRaw(jsUncovered, sink.line, jsTaint.names, jsTaint.requestObjects);
     };
 
     // Stage 4 — sanitized sinks. A sanitizer on one operand does not drop

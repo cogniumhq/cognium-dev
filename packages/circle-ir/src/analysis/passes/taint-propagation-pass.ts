@@ -19,7 +19,7 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks, JS_TAINTED_PATTERNS } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { jsInlineReadOutsideSanitizerCalls, jsSinkCallParts, jsSourceNames, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsLoopSource, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
+import { jsInlineReadOutsideSanitizerCalls, jsRequestObjects, jsSinkCallParts, jsSourceNames, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsLoopSource, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
@@ -893,7 +893,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       : undefined;
     const jsLineValues = jsCodeLines && ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues;
     const jsHtmlEncoderUncovered = jsCodeLines ? ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsHtmlEncoderUncovered : undefined;
-    const jsLine = jsCodeLines && { sinks, values: jsLineValues, sources: jsSourceNames(sources), uncovered: jsHtmlEncoderUncovered };
+    const jsLine = jsCodeLines && {
+      sinks, values: jsLineValues, sources: jsSourceNames(sources), uncovered: jsHtmlEncoderUncovered, requestObjects: jsRequestObjects(sources),
+    };
     const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code, { pointFreeSanitizers, jsLineValues, jsHtmlEncoderUncovered });
     const jsOperandDropped = jsCodeLines ? jsOperandDroppedFinder(graph, ctx.code, pointFreeSanitizers) : undefined;
     // cognium-dev#328 — scoped exemption from const-prop's `variable_not_tainted`

@@ -33,7 +33,7 @@ import { attachSourceLineCode } from '../taint-matcher.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { reportUncheckedValues } from '../guarded-values.js';
-import { identifierOutsideSanitizerCalls, jsInlineReadOutsideSanitizerCalls, jsSourceNames } from '../taint-propagation.js';
+import { identifierOutsideSanitizerCalls, jsInlineReadOutsideSanitizerCalls, jsRequestObjects, jsSourceNames } from '../taint-propagation.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
 import type { JsParamReach } from '../js-param-reach.js';
 
@@ -465,7 +465,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
       const jsLine = ctx.language === 'javascript' || ctx.language === 'typescript'
         ? {
           sinks, values: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues, sources: jsSourceNames(sources),
-          uncovered: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsHtmlEncoderUncovered,
+          uncovered: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsHtmlEncoderUncovered, requestObjects: jsRequestObjects(sources),
         } : undefined;
       filteredAdditionalFlows = additionalFlows.filter(f => {
         // Two-tier filter (mirrors TaintPropagationPass):

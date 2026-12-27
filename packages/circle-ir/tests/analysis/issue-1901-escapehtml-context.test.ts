@@ -169,6 +169,35 @@ function show() {
   });
 });
 
+describe('#1901 at the start of a URL only a value the encoded text starts with counts', () => {
+  it.each([
+    ['a path in front, inside the encoder', "res.send(`<a href=\"${escapeHtml('/user/' + m)}\">x</a>`);", "res.send(`<a href=\"${escapeHtml(m + '/p')}\">x</a>`);"],
+    ['an origin in a template inside the encoder', 'res.send(`<a href="${escapeHtml(`https://example.com/u/${m}`)}">x</a>`);', 'res.send(`<a href="${escapeHtml(`${m}/p`)}">x</a>`);'],
+    ['a query of an encoded value inside the encoder', "res.send(`<a href=\"${escapeHtml('/s?q=' + encodeURIComponent(m))}\">x</a>`);", 'res.send(`<a href="${escapeHtml(String(m))}">x</a>`);'],
+    ['a fixed host in a + chain', "res.send('<img src=\"' + escapeHtml('https://cdn.example.com/' + m + '.png') + '\">');", "res.send('<img src=\"' + escapeHtml(' ' + m) + '\">');"],
+    ['a local with a path in front', "const url = '/user/' + m;\n  res.send(`<a href=\"${escapeHtml(url)}\">x</a>`);", 'const v = m.trim();\n  res.send(`<a href="${escapeHtml(v)}">x</a>`);'],
+    ['a local template with a path in front', 'const src = `/img/${m}.png`;\n  res.send(`<img src="${escapeHtml(src)}">`);', "let u = '/home';\n  if (n) u = m;\n  res.send(`<a href=\"${escapeHtml(u)}\">x</a>`);"],
+    ['the result of a helper', 'res.send(`<a href="${escapeHtml(userUrl(m))}">x</a>`);', "res.send(`<a href=\"${escapeHtml(req.query.next || '/')}\">x</a>`);"],
+    ['the path of the request', 'res.send(`<a href="${escapeHtml(req.baseUrl)}/home">x</a>`);', 'res.send(`<a href="${escapeHtml(req.query.u.toLowerCase())}">x</a>`);'],
+  ])('%s', async (_label, quiet, raw) => {
+    expect(await xss(page(quiet))).toBe(0);
+    expect(await xss(page(raw))).toBeGreaterThan(0);
+  });
+});
+
+describe('#1901 a call on the request object is no read of the request', () => {
+  it.each([
+    ['a csrf token in a script', 'res.send(`<script>var t = "${escapeHtml(req.csrfToken())}";</script><p>${escapeHtml(m)}</p>`);', 'res.send(`<script>var t = "${escapeHtml(req.query.m)}";</script><p>${escapeHtml(n)}</p>`);'],
+    ['an i18n text in a link', 'res.send(`<a href="${escapeHtml(req.t("home.url"))}">${escapeHtml(m)}</a>`);', "res.send(`<script>var a = ${escapeHtml(req.query['m'])};</script>`);"],
+    ['the user id in a handler', 'res.send(`<a onclick="go(${escapeHtml(String(req.user.id))})">${escapeHtml(m)}</a>`);', 'res.send(`<script>var a = ${escapeHtml(req.query.m.trim())};</script>`);'],
+    ['a session value in a script', 'res.send(`<script>var uid = ${escapeHtml(String(req.session.userId))};</script><p>${escapeHtml(m)}</p>`);', 'const { query } = req;\n  res.send(`<script>var a = ${escapeHtml(query.m)};</script>`);'],
+    ['res.locals in a link', 'res.send(`<a href="${escapeHtml(res.locals.home)}">${escapeHtml(m)}</a>`);', 'const o = req.body;\n  res.send(`<script>var a = ${escapeHtml(o.name)};</script>`);'],
+  ])('%s', async (_label, quiet, raw) => {
+    expect(await xss(page(quiet))).toBe(0);
+    expect(await xss(page(raw))).toBeGreaterThan(0);
+  });
+});
+
 describe('#1901 a script or a style ends at its end tag, whatever its quotes', () => {
   it.each([
     ['an apostrophe in a line comment', "<script>\n// don't track twice\ninit();\n</script>"],
@@ -207,11 +236,42 @@ describe('jsHtmlEncoderUncovered', () => {
   it('gives the names and reads of each call, and the rows of its statement', async () => {
     const code = 'f(\n  `<a href="${escapeHtml(req.query.u)}">${escapeHtml(m)}</a>`\n);\ng(`<p>${escapeHtml(x)}</p>`);';
     const found = jsHtmlEncoderUncovered((await parse(code, 'javascript')).rootNode, code);
-    expect(found.map(u => ({ row: u.row, from: u.from, to: u.to, names: [...u.names].sort() })))
-      .toEqual([{ row: 2, from: 1, to: 3, names: ['req', 'req.query', 'req.query.u'] }]);
-    expect(jsEncoderLeavesRaw(found, 1, 'req.query.u')).toBe(true);
-    expect(jsEncoderLeavesRaw(found, 1, 'm')).toBe(false);
-    expect(jsEncoderLeavesRaw(found, 4, 'req.query.u')).toBe(false);
+    expect(found.map(u => ({ row: u.row, from: u.from, to: u.to, names: [...u.names].sort(), roots: [...u.roots] })))
+      .toEqual([{ row: 2, from: 1, to: 3, names: ['req.query', 'req.query.u'], roots: ['req'] }]);
+    expect(jsEncoderLeavesRaw(found, 1, 'req.query.u', 'read')).toBe(true);
+    expect(jsEncoderLeavesRaw(found, 1, 'req', 'request')).toBe(true);
+    expect(jsEncoderLeavesRaw(found, 1, 'm', 'name')).toBe(false);
+    expect(jsEncoderLeavesRaw(found, 4, 'req.query.u', 'read')).toBe(false);
+  });
+  it('never gives the request object of a method call or of another read as a value', async () => {
+    const code = 'f(`<script>${escapeHtml(req.csrfToken())} ${escapeHtml(req.user.id)} ${escapeHtml(req.query.m.trim())} ${escapeHtml(o.name)}</script>`);';
+    const found = jsHtmlEncoderUncovered((await parse(code, 'javascript')).rootNode, code);
+    expect(found.map(u => ({ names: [...u.names].sort(), roots: [...u.roots] }))).toEqual([
+      { names: [], roots: ['req'] },
+      { names: ['req.user.id'], roots: ['req'] },
+      { names: ['req.query', 'req.query.m'], roots: ['req'] },
+      { names: ['o.name'], roots: ['o'] },
+    ]);
+    expect(jsEncoderLeavesRaw(found.slice(0, 2), 1, 'req', 'request')).toBe(false);
+    expect(jsEncoderLeavesRaw(found, 1, 'req', 'request')).toBe(true);
+    expect(jsEncoderLeavesRaw(found, 1, 'o', 'name')).toBe(true);
+  });
+  it('gives at the start of a URL only the values the text starts with', async () => {
+    const at = async (arg: string): Promise<string[][]> => {
+      const code = `function h(req, m) {\n  const url = '/user/' + m;\n  const v = m.trim();\n  f(\`<a href="\${escapeHtml(${arg})}">x</a>\`);\n}`;
+      return jsHtmlEncoderUncovered((await parse(code, 'javascript')).rootNode, code).map(u => [...u.names].sort());
+    };
+    expect(await at("'/user/' + m")).toEqual([]);
+    expect(await at('`https://e.com/${m}`')).toEqual([]);
+    expect(await at('url')).toEqual([]);
+    expect(await at('userUrl(m)')).toEqual([]);
+    expect(await at('req.baseUrl')).toEqual([]);
+    expect(await at("m + '/p'")).toEqual([['m']]);
+    expect(await at("' ' + m")).toEqual([['m']]);
+    expect(await at('String(m).trim()')).toEqual([['m']]);
+    expect(await at('v')).toEqual([['m', 'v']]);
+    expect(await at("req.query.next || '/'")).toEqual([['req.query', 'req.query.next']]);
+    expect(await at("n ? m : '/'")).toEqual([['m']]);
   });
   it('reads a long chain once', async () => {
     const rows = Array.from({ length: 6000 }, (_, i) => `  + '<p class="r${i}">' + escapeHtml(x) + '</p>'`);

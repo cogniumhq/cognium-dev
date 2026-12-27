@@ -28,8 +28,18 @@ export interface JsUncoveredEncoder {
   /** 1-based rows of the statement the call is part of: the sinks it can reach on the spot. */
   from: number;
   to: number;
-  /** The names and reads in its arguments (`m`, `req`, `req.query`, `req.query.m`). */
+  /**
+   * The values of its arguments: names (`m`) and member reads (`req.query.m`,
+   * with `req.query`), never the bare object of a longer read or of a method
+   * call. At the start of a URL only the values the argument starts with.
+   */
   names: ReadonlySet<string>;
+  /**
+   * The objects those reads and method calls are made on (`req` of
+   * `req.csrfToken()`, `o` of `o.name`): a value only when the object is
+   * itself one, a tainted local, never the request.
+   */
+  roots: ReadonlySet<string>;
 }
 
 /** Encoders by the name they are called by; `he.encode` and the like by the object too. */
@@ -166,6 +176,12 @@ class HtmlScanner {
    * handler or a `style` attribute, an attribute without quotes, inside a tag
    * outside any value, or at the start of a URL?
    */
+  /** Is the scanner at the start of the quoted value of a URL attribute? */
+  atUrlStart(): boolean {
+    const st = this.st;
+    return st.k === 'value' && URL_ATTRIBUTES.has(st.attr) && st.text.trim() === '';
+  }
+
   encodingIsNotEnough(): boolean {
     const st = this.st;
     switch (st.k) {
@@ -238,21 +254,69 @@ function readPath(text: string): string {
   return text.replace(/\s+/g, '').replace(/\?\./g, '.').replace(/\[(?:'([^'\]]*)'|"([^"\]]*)"|(\d+))\]/g, (_, a, b, c) => `.${a ?? b ?? c}`);
 }
 
-/** The names and member reads written in the arguments of `call`. */
-function namesIn(call: SyntaxNode): Set<string> {
-  const names = new Set<string>();
+/** Members of a request object that are reads of their own (`req.query` of `req.query.m`). */
+const REQUEST_READS = new Set(['query', 'body', 'params', 'headers', 'cookies', 'signedCookies', 'files', 'request']);
+/** Text methods whose result starts as the text they are called on. */
+const KEEPS_START = new Set([
+  'trim', 'trimStart', 'trimEnd', 'trimLeft', 'trimRight', 'toString', 'valueOf', 'normalize',
+  'toLowerCase', 'toUpperCase', 'toLocaleLowerCase', 'toLocaleUpperCase', 'padEnd', 'concat',
+]);
+/** Nodes that start a function: the scope of the locals a value is read from. */
+const FUNCTION = /^(?:function_declaration|function_expression|function|arrow_function|method_definition|generator_function_declaration|generator_function)$/;
+
+interface Values { names: Set<string>; roots: Set<string> }
+
+/** Methods of a request object that read a value of the request (`req.header('x')`). */
+const REQUEST_READ_CALLS = new Set(['get', 'header', 'param', 'cookie']);
+
+/**
+ * Adds a member read: its path, the prefixes that are request reads, and its
+ * object. For the callee of a method call (`method`), what it is called on,
+ * and the path of a request read by call (`req.header`).
+ */
+function addRead(node: SyntaxNode, values: Values, method: boolean): void {
+  if (method) {
+    const object = node.childForFieldName('object');
+    if (node.type === 'member_expression' && REQUEST_READ_CALLS.has(node.childForFieldName('property')?.text ?? '')) values.names.add(readPath(node.text));
+    if (object?.type === 'member_expression' || object?.type === 'subscript_expression') addRead(object, values, false);
+    else if (object?.type === 'identifier' || object?.type === 'this') values.roots.add(object.text);
+    return;
+  }
+  let root: SyntaxNode | null = node;
+  while (root && (root.type === 'member_expression' || root.type === 'subscript_expression')) {
+    const object: SyntaxNode | null = root.childForFieldName('object');
+    if (root !== node && root.type === 'member_expression' && REQUEST_READS.has(root.childForFieldName('property')?.text ?? '')) values.names.add(readPath(root.text));
+    root = object;
+  }
+  values.names.add(readPath(node.text));
+  if (root?.type === 'identifier' || root?.type === 'this') values.roots.add(root.text);
+}
+
+/** The values written in the arguments of `call`. */
+function valuesIn(call: SyntaxNode): Values {
+  const values: Values = { names: new Set(), roots: new Set() };
   const args = call.childForFieldName('arguments');
-  if (!args) return names;
+  if (!args) return values;
   const cursor = args.walk();
   try {
     for (;;) {
       const type = cursor.nodeType;
-      if (type === 'identifier' || type === 'shorthand_property_identifier' || type === 'this') names.add(cursor.nodeText);
-      else if (type === 'member_expression' || type === 'subscript_expression') names.add(readPath(cursor.nodeText));
+      if (type === 'identifier' || type === 'shorthand_property_identifier' || type === 'this'
+        || type === 'member_expression' || type === 'subscript_expression') {
+        const node = cursor.currentNode;
+        const parent = node.parent;
+        const field = cursor.currentFieldName;
+        const isCallee = parent?.type === 'call_expression' && field === 'function';
+        const isObject = (parent?.type === 'member_expression' || parent?.type === 'subscript_expression') && field === 'object';
+        if (type === 'member_expression' || type === 'subscript_expression') {
+          // The outermost read of a chain; a method call reads only what it is called on.
+          if (!isObject) addRead(node, values, isCallee);
+        } else if (!isCallee && !isObject) values.names.add(node.text);
+      }
       if (cursor.gotoFirstChild()) continue;
       for (;;) {
         if (cursor.gotoNextSibling()) break;
-        if (!cursor.gotoParent() || cursor.nodeId === args.id) return names;
+        if (!cursor.gotoParent()) return values;
       }
     }
   } finally {
@@ -260,11 +324,158 @@ function namesIn(call: SyntaxNode): Set<string> {
   }
 }
 
-/** Where the uncovered calls of one statement go. */
-interface Found { list: JsUncoveredEncoder[]; from: number; to: number }
+/** The definitions of the locals of a function, by name; `undefined` for a name bound in a pattern or as a parameter. */
+type Definitions = Map<string, SyntaxNode[] | undefined>;
+const definitionsOf = new WeakMap<SyntaxNode, Definitions>();
 
-function addUncovered(call: SyntaxNode, found: Found): void {
-  found.list.push({ row: call.startPosition.row + 1, from: found.from, to: found.to, names: namesIn(call) });
+function definitionsIn(scope: SyntaxNode): Definitions {
+  const cached = definitionsOf.get(scope);
+  if (cached) return cached;
+  const defs: Definitions = new Map();
+  const unknown = (name: string): void => { defs.set(name, undefined); };
+  const add = (name: string, value: SyntaxNode | null): void => {
+    if (!value) return;
+    const list = defs.has(name) ? defs.get(name) : [];
+    if (list) { list.push(value); defs.set(name, list); }
+  };
+  const cursor = scope.walk();
+  try {
+    for (;;) {
+      const type = cursor.nodeType;
+      if (type === 'variable_declarator' || type === 'assignment_expression') {
+        const node = cursor.currentNode;
+        const target = node.childForFieldName(type === 'variable_declarator' ? 'name' : 'left');
+        const value = node.childForFieldName(type === 'variable_declarator' ? 'value' : 'right');
+        if (target?.type === 'identifier') add(target.text, value);
+      } else if (type === 'object_pattern' || type === 'array_pattern' || type === 'formal_parameters' || type === 'for_in_statement') {
+        const node = cursor.currentNode;
+        const bound = type === 'for_in_statement' ? node.childForFieldName('left') : node;
+        for (const name of bound?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern']) ?? []) if (name) unknown(name.text);
+      }
+      if (cursor.gotoFirstChild()) continue;
+      for (;;) {
+        if (cursor.gotoNextSibling()) break;
+        if (!cursor.gotoParent()) { definitionsOf.set(scope, defs); return defs; }
+      }
+    }
+  } finally {
+    cursor.delete();
+  }
+}
+
+/** The request objects of Express, Koa and Node by their usual names. */
+const REQUEST_OBJECT = /^(?:req|request|ctx|context)$/;
+/** Their members that hold the path of the request, which starts with `/` (or `http:` in a proxy request). */
+const REQUEST_PATHS = new Set(['baseUrl', 'originalUrl', 'path', 'url']);
+
+/** `req.baseUrl`, `ctx.path`, `ctx.request.url`: text that starts with `/`, never `javascript:`. */
+function startsWithSlash(node: SyntaxNode): boolean {
+  if (node.type !== 'member_expression' || !REQUEST_PATHS.has(node.childForFieldName('property')?.text ?? '')) return false;
+  let object = node.childForFieldName('object');
+  if (object?.type === 'member_expression' && object.childForFieldName('property')?.text === 'request') object = object.childForFieldName('object');
+  return object?.type === 'identifier' && REQUEST_OBJECT.test(object.text);
+}
+
+/** Is `text` written in front of a value, and not only space? */
+function fixedStart(text: string): boolean {
+  return unescaped(text).trim() !== '';
+}
+
+/**
+ * The values that the text of `node` is shown to start with. Fixed text in
+ * front, or anything that is not plainly the value (another function's result),
+ * gives none.
+ */
+function leadingValues(node: SyntaxNode | null, scope: SyntaxNode, into: Values, depth = 0): void {
+  if (!node || depth > 8) return;
+  switch (node.type) {
+    case 'parenthesized_expression':
+    case 'await_expression':
+    case 'as_expression':
+    case 'non_null_expression':
+    case 'satisfies_expression':
+      leadingValues(node.namedChild(0), scope, into, depth + 1);
+      return;
+    case 'identifier': {
+      const defs = definitionsIn(scope);
+      const values = defs.has(node.text) ? defs.get(node.text) : undefined;
+      // A name bound in a pattern, as a parameter or outside the function counts as itself.
+      if (!values) { into.names.add(node.text); return; }
+      const before = into.names.size + into.roots.size;
+      for (const value of values) if (value.id !== node.id) leadingValues(value, scope, into, depth + 1);
+      if (into.names.size + into.roots.size > before) into.names.add(node.text);
+      return;
+    }
+    case 'member_expression':
+    case 'subscript_expression':
+      if (!startsWithSlash(node)) addRead(node, into, false);
+      return;
+    case 'string':
+      return;
+    case 'template_string': {
+      let at = node.startIndex + 1;
+      for (const child of node.namedChildren) {
+        if (child?.type !== 'template_substitution') continue;
+        if (fixedStart(node.text.slice(at - node.startIndex, child.startIndex - node.startIndex))) return;
+        leadingValues(child.namedChild(0), scope, into, depth + 1);
+        return;
+      }
+      return;
+    }
+    case 'binary_expression': {
+      const operator = node.childForFieldName('operator')?.type;
+      if (operator === '||' || operator === '??' || operator === '&&') {
+        leadingValues(node.childForFieldName('left'), scope, into, depth + 1);
+        leadingValues(node.childForFieldName('right'), scope, into, depth + 1);
+        return;
+      }
+      if (operator !== '+') return;
+      // The first operand that is not only space.
+      const operands: SyntaxNode[] = [];
+      let left: SyntaxNode | null = node;
+      while (left && isPlus(left)) {
+        const right = left.childForFieldName('right');
+        if (right) operands.unshift(right);
+        left = left.childForFieldName('left');
+      }
+      if (left) operands.unshift(left);
+      for (const operand of operands) {
+        if (operand.type === 'string' && !fixedStart(operand.text.slice(1, -1))) continue;
+        leadingValues(operand, scope, into, depth + 1);
+        return;
+      }
+      return;
+    }
+    case 'ternary_expression':
+      leadingValues(node.childForFieldName('consequence'), scope, into, depth + 1);
+      leadingValues(node.childForFieldName('alternative'), scope, into, depth + 1);
+      return;
+    case 'call_expression': {
+      const callee = node.childForFieldName('function');
+      if (callee?.type === 'identifier' && callee.text === 'String') {
+        leadingValues(node.childForFieldName('arguments')?.namedChild(0) ?? null, scope, into, depth + 1);
+      } else if (callee?.type === 'member_expression' && KEEPS_START.has(callee.childForFieldName('property')?.text ?? '')) {
+        leadingValues(callee.childForFieldName('object'), scope, into, depth + 1);
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+/** Where the uncovered calls of one statement go. */
+interface Found { list: JsUncoveredEncoder[]; from: number; to: number; scope: SyntaxNode }
+
+function addUncovered(call: SyntaxNode, found: Found, urlStart = false): void {
+  let values: Values;
+  if (urlStart) {
+    // At the start of a URL only a value the encoded text is shown to start with can be `javascript:`.
+    values = { names: new Set(), roots: new Set() };
+    leadingValues(call.childForFieldName('arguments')?.namedChild(0) ?? null, found.scope, values);
+    if (values.names.size === 0 && values.roots.size === 0) return;
+  } else values = valuesIn(call);
+  found.list.push({ row: call.startPosition.row + 1, from: found.from, to: found.to, ...values });
 }
 
 /**
@@ -320,7 +531,7 @@ function readMarkup(outer: SyntaxNode, scanner: HtmlScanner, uncovered: Found): 
   }
   // Any other value: one character of text, checked if it is an encoder call.
   const call = encoderCallOf(node);
-  if (call && scanner.encodingIsNotEnough()) addUncovered(call, uncovered);
+  if (call && scanner.encodingIsNotEnough()) addUncovered(call, uncovered, scanner.atUrlStart());
   scanner.feed('x');
 }
 
@@ -343,6 +554,7 @@ export function jsHtmlEncoderUncovered(root: SyntaxNode, code: string): JsUncove
   const decoded: boolean[] = [false];
   const from: number[] = [root.startPosition.row + 1];
   const to: number[] = [root.endPosition.row + 1];
+  const scope: SyntaxNode[] = [root];
   const passMarkup: boolean[] = [];
   const passDecoded: boolean[] = [];
   const isDecoder: boolean[] = [];
@@ -353,11 +565,13 @@ export function jsHtmlEncoderUncovered(root: SyntaxNode, code: string): JsUncove
     decoded[depth] = passDecoded[depth - 1]! || (isDecoder[depth - 1]! && cursor.currentFieldName === 'arguments');
     from[depth] = from[depth - 1]!;
     to[depth] = to[depth - 1]!;
+    scope[depth] = scope[depth - 1]!;
   };
   try {
     for (;;) {
       const type = cursor.nodeType;
       if (DECODER_REACH_ENDS.test(type)) decoded[depth] = false;
+      if (FUNCTION.test(type)) scope[depth] = cursor.currentNode;
       if (STATEMENT.test(type)) {
         from[depth] = cursor.startPosition.row + 1;
         to[depth] = cursor.endPosition.row + 1;
@@ -366,7 +580,7 @@ export function jsHtmlEncoderUncovered(root: SyntaxNode, code: string): JsUncove
       let decoder = false;
       if (type === 'call_expression' || type === 'template_string' || type === 'binary_expression') {
         const node = cursor.currentNode;
-        const found = { list, from: from[depth]!, to: to[depth]! };
+        const found = { list, from: from[depth]!, to: to[depth]!, scope: scope[depth]! };
         if (type === 'call_expression') {
           if (decoded[depth] && isEncoderCall(node)) addUncovered(node, found);
           decoder = DECODERS.has(calleeName(node));
@@ -391,11 +605,64 @@ export function jsHtmlEncoderUncovered(root: SyntaxNode, code: string): JsUncove
   }
 }
 
+/** The uncovered calls by the rows of their statements. */
+const byRow = new WeakMap<readonly JsUncoveredEncoder[], Map<number, JsUncoveredEncoder[]>>();
+
+function callsAt(uncovered: readonly JsUncoveredEncoder[], line: number): readonly JsUncoveredEncoder[] {
+  let index = byRow.get(uncovered);
+  if (!index) {
+    index = new Map();
+    // The calls of one statement share its rows: each row once a statement.
+    const statements = new Map<string, JsUncoveredEncoder[]>();
+    for (const u of uncovered) {
+      const key = `${u.from}:${u.to}`;
+      const list = statements.get(key);
+      if (list) list.push(u); else statements.set(key, [u]);
+    }
+    for (const list of statements.values()) {
+      for (let row = list[0]!.from; row <= list[0]!.to; row++) {
+        const at = index.get(row);
+        if (at) at.push(...list); else index.set(row, [...list]);
+      }
+    }
+    byRow.set(uncovered, index);
+  }
+  return index.get(line) ?? [];
+}
+
+/** Does `name` read a value of the request through `object` (`req.query.m`, `req.header`)? */
+function readsRequest(name: string, object: string): boolean {
+  if (!name.startsWith(`${object}.`)) return false;
+  const member = name.slice(object.length + 1).split('.', 1)[0]!;
+  return REQUEST_READS.has(member) || REQUEST_READ_CALLS.has(member);
+}
+
 /**
- * Is `value` (a name, or a read as `jsReadPath` writes it) in the arguments of
- * an uncovered encoder call of the statement at `line`?
+ * How a value is looked for in the uncovered calls: `read`, a request read as
+ * `jsReadPath` writes it (`req.query.m`); `name`, a variable, also as the
+ * object of a read or a call (`o` of `escapeHtml(o.name)`); `request`, the
+ * request object, only through a read of the request (`req.query.m`, not
+ * `req.csrfToken()` or `req.user.id`).
  */
-export function jsEncoderLeavesRaw(uncovered: readonly JsUncoveredEncoder[] | undefined, line: number, value: string): boolean {
+export type JsEncodedValue = 'read' | 'name' | 'request';
+
+/** Is `value` in the arguments of an uncovered encoder call of the statement at `line`? */
+export function jsEncoderLeavesRaw(uncovered: readonly JsUncoveredEncoder[] | undefined, line: number, value: string, kind: JsEncodedValue): boolean {
   if (!uncovered || uncovered.length === 0) return false;
-  return uncovered.some(u => u.from <= line && line <= u.to && u.names.has(value));
+  return callsAt(uncovered, line).some(u => kind === 'request'
+    ? [...u.names].some(n => readsRequest(n, value))
+    : u.names.has(value) || (kind === 'name' && u.roots.has(value)));
+}
+
+/**
+ * Does an uncovered encoder call of the statement at `line` read one of
+ * `names` (variables and request reads), or a value of the request through one
+ * of `requestObjects`?
+ */
+export function jsEncoderLeavesAnyRaw(
+  uncovered: readonly JsUncoveredEncoder[] | undefined, line: number, names: ReadonlySet<string>, requestObjects: ReadonlySet<string>,
+): boolean {
+  if (!uncovered || uncovered.length === 0) return false;
+  return callsAt(uncovered, line).some(u => [...u.names].some(n => names.has(n) || [...requestObjects].some(r => readsRequest(n, r)))
+    || [...u.roots].some(n => names.has(n) && !requestObjects.has(n)));
 }
