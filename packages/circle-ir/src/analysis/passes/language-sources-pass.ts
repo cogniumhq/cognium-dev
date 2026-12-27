@@ -1024,7 +1024,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 // ---------------------------------------------------------------------------
 
 import type { FieldTaintInfo } from '../constant-propagation/types.js';
-import { balancedEnd, skipLiteral } from './_source-text.js';
+import { balancedEnd, maskComments, skipLiteral } from './_source-text.js';
 
 function findGetterSources(
   types: TypeInfo[],
@@ -9162,10 +9162,9 @@ function findJsSsrfAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
 
   /**
    * `if (u.protocol !== 'https:' || !ALLOWED.has(u.hostname)) { …; return; }`:
-   * below it none of the conditions holds. The parts between `||`, and what
-   * stands on the row after the condition.
+   * below it none of the conditions holds. The parts between `||`.
    */
-  const guardParts = (line: string): { parts: string[]; body: string } | undefined => {
+  const guardParts = (line: string): string[] | undefined => {
     const at = /\bif\s*\(/.exec(line);
     if (!at) return undefined;
     const open = at.index + at[0].length - 1;
@@ -9180,14 +9179,62 @@ function findJsSsrfAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
       else if (ch === '|' && line[k + 1] === '|') { parts.push(line.slice(from, k)); from = k + 2; k++; }
     }
     parts.push(line.slice(from, end - 1));
-    return { parts, body: line.slice(end) };
+    return parts;
+  };
+
+  // Only a word for a list of what may pass; `seen` or `handled` is none.
+  const namedAllowlist = /^(?!.*(?:SEEN|VISITED|HANDLED|DONE|CACHE))[A-Z][A-Z0-9_]+$|[Aa]llow|ALLOW|[Aa]ccepted|[Ww]hite_?[Ll]ist|[Pp]ermitted|[Aa]pproved/;
+  const rowStarts: number[] = [0];
+  for (const l of lines) rowStarts.push(rowStarts[rowStarts.length - 1]! + l.length + 1);
+  /** The code without comments and the contents of its literals; null when it cannot be read. */
+  let bare: string | null | undefined;
+  /**
+   * The last row on which the check in the `if` on row `row` (0-based) holds
+   * for `names`: its block leaves with a `return` or `throw` of its own, and the
+   * check counts up to the end of the block around it, or up to the row where
+   * one of the names gets another value. Undefined when it does not hold at all.
+   */
+  const checkedTo = (row: number, names: ReadonlySet<string>): number | undefined => {
+    if (bare === undefined) bare = maskJsLiterals(maskComments(code)) ?? null;
+    if (bare === null) return undefined;
+    const at = /\bif\s*\(/.exec(bare.slice(rowStarts[row], rowStarts[row + 1]));
+    if (!at) return undefined;
+    const close = balancedEnd(bare, rowStarts[row]! + at.index + at[0].length - 1);
+    const from = bare.indexOf('{', close);
+    if (from < 0 || bare.slice(close, from).trim() !== '') return undefined;
+    const to = balancedEnd(bare, from);
+    // The statements of the block itself, without what stands in brackets.
+    let own = '';
+    for (let k = from + 1; k < to - 1; k++) {
+      const end = /[([{]/.test(bare[k]!) ? balancedEnd(bare, k) : k;
+      own += end > k ? (bare[k] === '{' ? '{};' : '()') : bare[k];
+      if (end > k) k = end - 1;
+    }
+    // Its last statement, and the row that statement starts on when the code has no `;`.
+    const last = own.split(';').map(part => part.trim()).filter(part => part !== '' && part !== '{}').pop();
+    const rows = (last ?? '').split('\n').map(part => part.trim()).filter(part => part !== '');
+    while (rows.length > 1 && /^[.?:+]/.test(rows[rows.length - 1]!)) rows.pop();
+    if (!/^(?:return|throw)(?![\w$])/.test(rows.pop() ?? '')) return undefined;
+    if (rows.length > 0 && /^(?:if|for|while|else)(?![\w$])|(?<![\w$])else$/.test(rows[rows.length - 1]!)) return undefined;
+    let depth = 0;
+    let end = to;
+    while (end < bare.length && depth >= 0) {
+      const ch = bare[end++];
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+    }
+    const again = new RegExp(`(?<![\\w$.])(?:${[...names].join('|')})\\s*(?:[+?|&]{0,2}=(?![=>]))`).exec(bare.slice(to, end));
+    if (again) end = to + again.index;
+    let last0 = row;
+    while (last0 + 1 < lines.length && rowStarts[last0 + 1]! < end) last0++;
+    return again ? last0 - 1 : last0;
   };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const guard = /\.\s*(?:has|includes|indexOf)\s*\(/.test(line) ? guardParts(line) : undefined;
-    const part = guard && guard.parts.length > 1
-      ? guard.parts.map(p => `if (${p.trim()})`).find(p => {
+    const part = guard && guard.length > 1
+      ? guard.map(p => `if (${p.trim()})`).find(p => {
         const g = guardHas.exec(p) ?? guardIndexOf.exec(p);
         return g !== null && g[0].length === p.length && allowlistName.test(g[1]);
       })
@@ -9232,14 +9279,10 @@ function findJsSsrfAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
         }
       }
       if (started && j > i && terminator.test(ln)) bodyHasTerminator = true;
-      // The whole block on the row of the condition.
-      if (j === i && blockEnd === i && guard && /(?<![\w$.])(?:return|throw)(?![\w$])/.test(guard.body)) bodyHasTerminator = true;
       if (blockEnd !== -1) break;
     }
     if (!started) continue;
     if (blockEnd === -1) continue;
-    if (!bodyHasTerminator) continue;
-
     // Build set of names whose subsequent references are sanitized.
     // Start with guardedVar. When the inline guard reads `.hostname` /
     // `.host` of a known `new URL(<src>)` alias, guardedVar IS the url
@@ -9255,6 +9298,10 @@ function findJsSsrfAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
     for (const [hostName, urlName] of hostFromUrl) {
       if (urlName === guardedVar) safeNames.add(hostName);
     }
+    // One of several conditions, or a block on the row of its condition.
+    const checked = part || blockEnd === i ? (namedAllowlist.test(allow) ? checkedTo(i, safeNames) : undefined) : bodyHasTerminator ? lines.length - 1 : undefined;
+    if (checked === undefined) continue;
+
     // Silence unused-var lint for the upstream-url map: it is intentionally
     // built but not directly consulted in the current emission path
     // (guardedVar covers the url alias because the guard regex matches the
@@ -9267,7 +9314,7 @@ function findJsSsrfAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
 
     // Var-aware emission: lines after the guard block referencing one of
     // the safe names get a sanitizer.
-    for (let l = blockEnd + 2; l <= lines.length; l++) {
+    for (let l = blockEnd + 2; l <= checked + 1; l++) {
       const lineText = lines[l - 1];
       if (!refRes.some((re) => re.test(lineText))) continue;
       sanitizers.push({

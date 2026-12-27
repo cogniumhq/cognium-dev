@@ -100,6 +100,8 @@ app.get('/fetch', async (req: Request, res: Response) => {
   it.each([
     ['the host alone', 'if (!ALLOWED.has(u.hostname)) { res.status(403).end(); return; }'],
     ['the scheme or the host', "if (u.protocol !== 'https:' || !ALLOWED.has(u.hostname)) { res.status(403).end(); return; }"],
+    ['the last of two statements leaves, without semicolons', "if (x || !ALLOWED.has(u.hostname)) {\n    res.status(403).end()\n    return\n  }"],
+    ['the block throws', "if (x || !ALLOWED.has(u.hostname)) { throw new Error('host'); }"],
     ['the same over rows', "if (u.protocol !== 'https:' || !ALLOWED.has(u.hostname)) {\n    return res.status(403).end();\n  }"],
   ])('a request to a listed host, checked by %s', async (_name, guard) => {
     expect(await flows(fetching(guard), 'ssrf')).toEqual([]);
@@ -107,6 +109,16 @@ app.get('/fetch', async (req: Request, res: Response) => {
 
   it.each([
     ['no check', ''],
+    ['the block leaves only sometimes', 'if (x || !ALLOWED.has(u.hostname)) { if (strict) return; }'],
+    ['the block leaves only sometimes, over rows', 'if (x || !ALLOWED.has(u.hostname)) {\n    if (strict)\n      return\n  }'],
+    ['a callback in the block returns', 'if (x || !ALLOWED.has(u.hostname)) { hooks.forEach((h) => { if (!h) return; h(u); }); }'],
+    ['only the catch leaves', 'if (!ALLOWED.has(u.hostname)) { try { audit(u); } catch (e) { return; } }'],
+    ['return is a word of a text', "if (!ALLOWED.has(u.hostname)) { console.warn('will not return early'); }"],
+    ['return is a word of a comment', 'if (x || !ALLOWED.has(u.hostname)) { log(u); /* no return on purpose */ }'],
+    ['the set is no allow-list', 'const seen = new Set(); if (x || !seen.has(u.hostname)) { res.end(); return; }'],
+    ['the check stands in another block', 'if (strict) { if (x || !ALLOWED.has(u.hostname)) { res.end(); return; } }'],
+    ['the check stands in another function', 'const check = () => {\n    if (x || !ALLOWED.has(u.hostname)) { res.end(); return; }\n  };'],
+    ['the value changes after the check', 'if (x || !ALLOWED.has(u.hostname)) { res.end(); return; }\n  u = new URL(String(req.query.o));'],
     ['both have to fail', "if (u.protocol !== 'https:' && !ALLOWED.has(u.hostname)) { res.status(403).end(); return; }"],
     ['a part of it has to fail with another', 'if (x || u.port && !ALLOWED.has(u.hostname)) { res.status(403).end(); return; }'],
     ['the handler goes on', 'if (x || !ALLOWED.has(u.hostname)) { res.status(403).end(); }'],
