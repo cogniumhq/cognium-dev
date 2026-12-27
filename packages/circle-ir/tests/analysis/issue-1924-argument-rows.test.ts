@@ -87,6 +87,10 @@ describe('#1924 server code', () => {
     ['eval', '  eval(\n    q\n  );', 'code_injection'],
     ['a response', '  res.send(\n    "<b>" + q\n  );', 'xss'],
     ['a response, raw beside an escaped one', '  res.send(\n    esc(q) + q\n  );', 'xss'],
+    ['a response, raw beside escapeHtml', '  res.send(\n    escapeHtml(id) + q\n  );', 'xss'],
+    ['a raw part of a list', '  const list = [q];\n  res.send(\n    list.map((r) => `<li>${escapeHtml(r)}${r}</li>`).join("")\n  );', 'xss'],
+    ['a raw choice', '  res.send(\n    id ? escapeHtml(id) : q\n  );', 'xss'],
+    ['the host of a request', '  http.request(\n    {\n      hostname: q,\n      headers: { a: q },\n    },\n    done\n  );', 'ssrf'],
   ])('reports %s', async (_name, body, type) => {
     expect(await sinkTypes(server(body))).toContain(type);
     expect(await sinkTypes(server(body), 'typescript')).toContain(type);
@@ -98,6 +102,16 @@ describe('#1924 server code', () => {
     ['an option of the command', '  exec(\n    "ls",\n    { cwd: q }\n  );'],
     ['a converted value', '  db.query(\n    "select " + Number(q)\n  );'],
     ['an escaped value', '  res.send(\n    esc(q)\n  );'],
+    ['escapeHtml', '  res.send(\n    escapeHtml(q)\n  );'],
+    ['escapeHtml in joined text', '  res.send(\n    "<b>" + escapeHtml(q) + "</b>"\n  );'],
+    ['escapeHtml in a template', '  res.send(\n    `<b>${escapeHtml(q)}</b>`\n  );'],
+    ['escapeHtml over three rows', '  res.send(\n    escapeHtml(\n      q\n    )\n  );'],
+    ['escapeHtml in a property', '  res.render(\n    "view",\n    { q: escapeHtml(q) }\n  );'],
+    ['escapeHtml after status()', '  res.status(200).send(\n    escapeHtml(q)\n  );'],
+    ['escapeHtml under a condition', '  res.send(\n    q ? escapeHtml(q) : ""\n  );'],
+    ['escapeHtml in a list', '  const list = [q];\n  res.send(\n    list.map((r) => `<li>${escapeHtml(r)}</li>`).join("")\n  );'],
+    ['the headers and the body of a request', '  http.request(\n    {\n      hostname: "a.example",\n      headers: { a: q },\n      body: q,\n    },\n    done\n  );'],
+    ['the headers of a request on one row', '  http.request({ hostname: "a.example", headers: { a: q } }, done);'],
     ['a checked value', '  if (!/^\\w+$/.test(q)) return;\n  exec(\n    q\n  );'],
     ['the name in a string', '  db.query(\n    "select q"\n  );'],
     ['a value on the row below the call', '  db.query("select 1");\n  foo(q);'],

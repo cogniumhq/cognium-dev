@@ -18,6 +18,7 @@
 
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { laterArgumentRows } from '../argument-rows.js';
+import { namesOutsideSanitizers } from '../js-sanitized-operands.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
 import { balancedEnd, expressionAt, skipLiteral } from './_source-text.js';
@@ -3956,10 +3957,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
       const sourceLines = ctx.code.split('\n');
 
-      const laterRowsOfSink = (sink: TaintSink): number[] => {
-        const own = (callsByLine.get(sink.line) ?? []).filter(c => !sink.method || c.method_name === sink.method.split('.').pop());
-        return [...new Set(own.flatMap(c => [...laterArgumentRows(c, sourceLines).values()].flat()))].sort((a, z) => a - z);
-      };
+      const callsOfSink = (sink: TaintSink): CallInfo[] =>
+        (callsByLine.get(sink.line) ?? []).filter(c => !sink.method || c.method_name === sink.method.split('.').pop());
+
+      // A same-file helper named like a sanitizer that does not cover where its
+      // result is written.
+      const holdsUncovering = (row: number): boolean => (callsByLine.get(row) ?? []).some(c =>
+        !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
+        && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
 
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
@@ -3974,9 +3979,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // A same-file helper named like one (`escapeHtml`) that does not cover
         // where its result is written (a DOM-text escape inside `alt="…"`) is
         // not a sanitizer here: the flow decides.
-        const uncovering = (callsByLine.get(sink.line) ?? []).some(c =>
-          !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
-          && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
+        const uncovering = holdsUncovering(sink.line);
         if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
@@ -3990,9 +3993,24 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         }
 
         // #1924: from here on, the arguments written below the sink's row
-        // (`document.write(⏎ html⏎ )`) count with it, the rows as one line. A
-        // sanitizer among them is the flow's to judge.
-        const laterRows = laterRowsOfSink(sink);
+        // (`document.write(⏎ html⏎ )`) count with it, the rows as one line.
+        const rowsByCall = callsOfSink(sink).map(c => ({ call: c, rows: laterArgumentRows(c, sourceLines) })).filter(({ rows }) => rows.size > 0);
+        const laterRows = [...new Set(rowsByCall.flatMap(({ rows }) => [...rows.values()].flat()))].sort((a, z) => a - z);
+
+        // As 6a, for a sanitizer on one of those rows: nothing but what it
+        // returns is written (`res.send(⏎ escapeHtml(name)⏎ )`).
+        if (laterRows.length > 0 && !uncovering && !laterRows.some(holdsUncovering)) {
+          let sanitized = false;
+          let raw = false;
+          for (const arg of rowsByCall.flatMap(({ call }) => call.arguments)) {
+            const text = arg.expression ?? '';
+            const names = namesOutsideSanitizers(text, JS_XSS_SANITIZERS);
+            if (names) sanitized = true;
+            raw ||= names ? names.length > 0 : !/^\s*(?:'[^']*'|"[^"]*"|`[^`$]*`|[\d.]*)\s*$/.test(text);
+          }
+          if (sanitized && !raw) return false;
+        }
+
         const sinkLineText = [ownRow, ...laterRows.map(row => (sourceLines[row - 1] ?? '').trim())].join(' ');
 
         // 6b. If the RHS is a pure string literal, suppress (e.g., `.innerHTML = "<div>Hello</div>"`)
