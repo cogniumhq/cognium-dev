@@ -548,7 +548,7 @@ function updateLacksSource(
   const root = sourceRootName(source);
   if (!root) return false;
   const update = inPlaceUpdateSpan(def, lineText);
-  const span = update ?? defValueSpan(def, lineText);
+  const span = update ?? (startsStatementOnConditionRow(def, lineText) ? defValueSpan(def, lineText) : undefined);
   const sourceText = lineText(source.line);
   if (!span || sourceText === undefined) return false;
   const value = blankStringLiterals(span.text);
@@ -1156,7 +1156,7 @@ function findInitialTaint(
         continue;
       }
       // #1948: so is an assignment on the row of a condition or a loop's header.
-      if (jsLike && lineText && (inPlaceUpdateSpan(def, lineText) || (def.kind === 'local' && CONDITION_ROW.test(lineText(def.line) ?? '')))) {
+      if (jsLike && lineText && (inPlaceUpdateSpan(def, lineText) || startsStatementOnConditionRow(def, lineText))) {
         updatesOnLine.push(def);
         continue;
       }
@@ -1176,7 +1176,11 @@ function findInitialTaint(
     for (const p of boundParams) seededOnLine.add(p);
     for (const def of updatesOnLine) {
       if (lineText && boundParams.size > 0 && updateReadsOnly(def, lineText, boundParams)) continue;
-      if (lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
+      if (lineText && updateLacksSource(def, source, lineText, seededOnLine)) {
+        // What reads it below on this row gets its taint through the graph, too.
+        if (!inPlaceUpdateSpan(def, lineText)) seededOnLine.add(def.variable);
+        continue;
+      }
       tainted.push({
         variable: def.variable,
         defId: def.id,
@@ -1917,6 +1921,24 @@ function withoutJsonValueTransforms(
 /** A row that starts with the condition of an `if` or a `switch`, or the header of a loop. */
 const CONDITION_ROW = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|while|for(?:\s+await)?|switch)\s*\(/;
 
+/** What stands before an assignment that is a statement: another one, a header, `else`, a `case`. */
+const BEFORE_STATEMENT = /(?:[;)}]|\belse|\bcase\s[^;{}]*:|\bdefault\s*:)\s*(?:\{\s*)?(?:(?:const|let|var)\s+)?$/;
+
+/**
+ * #1948: is `def` an assignment that is a statement of its own, behind the
+ * header its row starts with: `sql = …` in `for (const k of …) { sql = …; }`?
+ * Not a name bound in the header, a default in a pattern (`{ v = '' }`), or
+ * what a callback on the row assigns.
+ */
+function startsStatementOnConditionRow(def: DFGDef, lineText: (line: number) => string | undefined): boolean {
+  const row = lineText(def.line);
+  if (def.kind !== 'local' || def.column === undefined || !row || !CONDITION_ROW.test(row)) return false;
+  const before = blankStringLiterals(row.slice(0, def.column));
+  let depth = 0;
+  for (const c of before) depth += c === '(' ? 1 : c === ')' ? -1 : 0;
+  return depth === 0 && BEFORE_STATEMENT.test(before);
+}
+
 /**
  * Propagate taint through def-use chains.
  * Accepts a pre-computed chainsByFromDef index (from CodeGraph) — no internal
@@ -1982,7 +2004,7 @@ function propagateThroughChains(
       // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
       // condition and the definition on one line; what only the condition reads
       // is not in the value.
-      if (jsLike && chain.via && lineText && chain.via !== targetDef.variable && CONDITION_ROW.test(lineText(targetDef.line) ?? '')) {
+      if (jsLike && chain.via && lineText && chain.via !== targetDef.variable && startsStatementOnConditionRow(targetDef, lineText)) {
         const value = defValueSpan(targetDef, lineText);
         const code = value && !value.open ? maskJsLiterals(value.text) : undefined;
         // A `/` may start a pattern whose brackets end the value too early.

@@ -77,6 +77,8 @@ describe('issue #1914: a branch on the line of its condition', () => {
         ['a value that goes on below', `for (const k of Object.keys(req.query)) { sql = 'SELECT ' +\n    k; }`],
         ['a value set in the condition', `let k;\n  if ((k = String(req.query.k))) { sql = 'SELECT ' + k; }`],
         ['a switch', `switch (q) { case 'a': sql = 'SELECT ' + q; }`],
+        ['a default in the header', `for (const { v = '' } of Object.values(req.body)) { sql = 'SELECT ' + v; }`],
+        ['a default in a pattern of the body', `if (q) { const { v = '' } = req.body; sql = 'SELECT ' + v; }`],
       ])('#1948 is reported: %s', async (_name, body) => {
         expect(await reported(handler(body), language)).toBe(true);
       });
