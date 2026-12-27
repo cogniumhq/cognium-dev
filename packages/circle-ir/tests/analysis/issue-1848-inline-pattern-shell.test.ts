@@ -214,6 +214,13 @@ describe('cognium-dev #1848 an inline pattern check and a named one agree on com
     ['after npx', "exec('npx ' + name);"],
     ['in $( ) inside double quotes', "exec('echo \"$(' + name + ')\"');"],
     ['in backticks inside double quotes', "exec('echo \"`' + name + '`\"');"],
+    // #1894 review, round 6: still the program next to the forms that became quiet.
+    ['after command', "exec('command ' + name);"],
+    ['after command -p', "exec('command -p ' + name);"],
+    ['after a closed $( ) and ;', "exec('echo \"$(date)\"; ' + name);"],
+    ['after xargs -n1', "exec('ls | xargs -n1 ' + name);"],
+    ['in $( ) inside arithmetic', "exec('echo $(( $(' + name + ') + 1 ))');"],
+    ['in $( ) left open', "exec('echo $(' + name);"],
   ];
   for (const [label, sink] of inlineStillProgram) {
     it(`reported, inline and named, a value of letters and digits that can still be the program: ${label}`, async () => {
@@ -270,6 +277,19 @@ describe('cognium-dev #1848 an inline pattern check and a named one agree on com
     ['execFile of node', "execFile('node', [name]);"],
     ['a file in this directory', "exec('./' + name);"],
     ['a script in a folder', "exec('scripts/' + name + '.sh');"],
+    // #1894 review, round 6: `command -v` only looks a name up; the text after
+    // a closed substitution goes on with the command around it; arithmetic
+    // runs nothing; `-n1` holds its own value, so the next word is the program.
+    ['command -v', "exec('command -v ' + name);"],
+    ['command -V', "exec('command -V ' + name);"],
+    ['command -v and a group', "exec('command -v ' + name + ' 2>/dev/null && { echo >&1 ' + name + '; exit 0; }');"],
+    ['spawn of command -v', "spawn('command', ['-v', name], { shell: true });"],
+    ['after $( ) in double quotes', "exec('echo \"$(date) ' + name + '\"');"],
+    ['after backticks', "exec('echo `date` ' + name);"],
+    ['after $( ) at the start', "exec('$(which ls) ' + name);"],
+    ['in arithmetic', "exec('echo $((' + name + ' + 1))');"],
+    ['after xargs -n1 echo', "exec('cat list | xargs -n1 echo ' + name);"],
+    ['after watch -n1 ls', "exec('watch -n1 ls ' + name);"],
   ];
   for (const [label, sink] of inlineArgument) {
     it(`a value of letters and digits as an argument stays quiet inline: ${label}`, async () => {

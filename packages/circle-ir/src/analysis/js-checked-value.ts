@@ -790,42 +790,54 @@ function unescapeJs(raw: string): string {
 
 /**
  * The commands a shell reads in `text`. A command starts at the beginning, or
- * after `;`, `&`, `|`, a newline, `(`, `)`, `$(` or a backtick. Inside single
- * quotes nothing starts one; inside double quotes only `$(` and a backtick do.
+ * after `;`, `&`, `|`, a newline, `(` or `)`; inside `$(…)` or backticks
+ * another one starts, and the command around it goes on after it with the
+ * output of the substitution as fixed text (`echo "$(date) ` + value + `"`).
+ * Inside single quotes nothing starts one; inside double quotes only `$(`
+ * and a backtick do. Arithmetic (`$((n + 1))`) runs no command, unless it
+ * holds a substitution itself.
  */
 function shellCommands(text: string): string[] {
   const commands: string[] = [];
-  /** For each open `$(` or backtick: its closer, and the quote to go back to. */
-  const open: Array<{ closer: string; quote: string }> = [];
+  /** For each open `$(` or backtick: its closer, the quote to go back to, and the command around it so far. */
+  const open: Array<{ closer: string; quote: string; outer: string }> = [];
   let quote = '';
   let current = '';
   const cut = (): void => {
     commands.push(current);
     current = '';
   };
+  const close = (): void => {
+    commands.push(current);
+    const outer = open.pop()!;
+    quote = outer.quote;
+    current = `${outer.outer}_`;
+  };
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!;
+    let arithmetic = -1;
     if (quote === "'") {
       if (c === "'") quote = '';
       current += c;
     } else if (c === '\\') {
       current += c + (text[i + 1] ?? '');
       i++;
+    } else if (c === '$' && text[i + 1] === '(' && (arithmetic = arithmeticEnd(text, i)) > 0) {
+      current += '0';
+      i = arithmetic - 1;
     } else if (c === '$' && text[i + 1] === '(') {
-      cut();
-      open.push({ closer: ')', quote });
+      open.push({ closer: ')', quote, outer: current });
+      current = '';
       quote = '';
       i++;
     } else if (c === '`' && open.at(-1)?.closer === '`' && quote === '') {
-      cut();
-      quote = open.pop()!.quote;
+      close();
     } else if (c === '`') {
-      cut();
-      open.push({ closer: '`', quote });
+      open.push({ closer: '`', quote, outer: current });
+      current = '';
       quote = '';
     } else if (c === ')' && quote === '' && open.at(-1)?.closer === ')') {
-      cut();
-      quote = open.pop()!.quote;
+      close();
     } else if (c === "'" && quote === '') {
       quote = "'";
       current += c;
@@ -839,7 +851,25 @@ function shellCommands(text: string): string[] {
     }
   }
   cut();
+  // A substitution left open: the commands around it are still read.
+  while (open.length > 0) commands.push(open.pop()!.outer);
   return commands;
+}
+
+/** The end of the `$((…))` at `at`, after its `))`; -1 when it is no closed arithmetic or holds a substitution. */
+function arithmeticEnd(text: string, at: number): number {
+  if (text[at + 2] !== '(') return -1;
+  let depth = 0;
+  for (let i = at + 1; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '$' || c === '`' || c === '\\' || c === "'" || c === '"') {
+      if (c === '$' && text[i + 1] !== '(') continue;
+      return -1;
+    }
+    if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return text[i - 1] === ')' && i > at + 3 ? i + 1 : -1;
+  }
+  return -1;
 }
 
 /** Does a shell reading `text` take a held value (`HELD`) as a program, in any of its commands? */
@@ -905,7 +935,8 @@ function skipOptions(words: string[], from: number, program: string, wrapper: bo
     }
     if (!word.startsWith('-') || word === '-') return i;
     i++;
-    if (word.includes('=') || /^-\d+$/.test(word) || noValue?.includes(word) || i >= words.length) continue;
+    // `-n1`, `-P4`: the value is in the option word.
+    if (word.includes('=') || /^-\d+$/.test(word) || /^-[A-Za-z]\d/.test(word) || noValue?.includes(word) || i >= words.length) continue;
     if (words[i]!.includes(HELD) && i === words.length - 1) return i;
     if (!words[i]!.startsWith('-')) i++;
   }
@@ -953,7 +984,10 @@ function wordsTakeHeld(words: string[], underShell: boolean, depth = 0): boolean
       return shellTakesHeld(script, depth + 1);
     }
     if (WRAPPERS.has(name)) {
-      i = skipOptions(words, i + 1, name, true);
+      const program = skipOptions(words, i + 1, name, true);
+      // `command -v` + value only looks the name up.
+      if (name === 'command' && words.slice(i + 1, program).some((w) => /^-[pvV]*[vV]/.test(w))) return false;
+      i = program;
       // `chroot ` + value + ` ls`: an operand of the wrapper, not the program.
       i += Math.min(WRAPPER_ARGUMENTS.get(name) ?? 0, Math.max(words.length - i - 1, 0));
       continue;
