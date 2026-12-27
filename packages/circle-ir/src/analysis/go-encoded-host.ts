@@ -10,9 +10,11 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 /** The encoders, as they are called and as the taint matcher names them. */
 export const GO_URL_ENCODER = /(?:^|\.)(?:QueryEscape|PathEscape)$/;
 /** Calls that send a request to the URL they get, or make one for it. */
-const REQUEST = /^http\.(?:Get|Head|Post|PostForm|NewRequest|NewRequestWithContext)$/;
+const REQUEST = /^(?:http\.(?:Get|Head|Post|PostForm|NewRequest|NewRequestWithContext)|fasthttp\.(?:Get|Post)(?:Timeout|Deadline)?)$/;
 /** What reads a value of the incoming request, by the last part of its name. */
 const REQUEST_READ = /\.(?:FormValue|PostFormValue|PathValue|Query|DefaultQuery|Param|QueryParam|Params|Get|Cookie|Cookies|Vars|URLParam)$/;
+/** The type of a parameter that is the incoming request, or holds it. */
+const REQUEST_TYPE = /(?<!\bcontext\.)\b(?:Request|RequestCtx|Context|Ctx)$/;
 const FORMAT = /(?:^|\.)Sprintf$/;
 /** Stands for a value in a text. */
 const VALUE = '\0';
@@ -61,12 +63,42 @@ function placeOf(node: SyntaxNode): { place: Place; request?: SyntaxNode } {
   return { place: place ?? (left === undefined ? 'unknown' : placeAfter(left, false)) };
 }
 
-/** Does the call read the incoming request outside an encoder? The credit is for the row, so it would cover that, too. */
+/**
+ * Is a value of the incoming request in the address outside an encoder, read there
+ * or through a local (`u := strings.TrimRight(b, "/")`)? The credit is for the
+ * row, so it would cover that, too.
+ */
 function readsRequest(call: SyntaxNode): boolean {
-  const inner = call.descendantsOfType('call_expression').filter((c): c is SyntaxNode => c !== null && c.id !== call.id);
-  const encoders = inner.filter(c => GO_URL_ENCODER.test(c.childForFieldName('function')?.text ?? ''));
-  return inner.some(c => REQUEST_READ.test(c.childForFieldName('function')?.text ?? '')
-    && !encoders.some(e => e.startIndex <= c.startIndex && c.endIndex <= e.endIndex));
+  let scope = call;
+  while (scope.parent && !/^(?:function_declaration|method_declaration)$/.test(scope.type)) scope = scope.parent;
+  const requests = new Set(scope.descendantsOfType('parameter_declaration')
+    .filter(p => REQUEST_TYPE.test(p?.childForFieldName('type')?.text ?? ''))
+    .flatMap(p => p!.childrenForFieldName('name').map(n => n?.text ?? '')));
+  const givers = scope.descendantsOfType(['short_var_declaration', 'assignment_statement', 'var_spec', 'range_clause']);
+  const seen = new Set<string>();
+  const name = call.childForFieldName('function')?.text ?? '';
+  const address = call.childForFieldName('arguments')?.namedChildren.filter(c => c?.type !== 'comment')[
+    name.endsWith('WithContext') ? 2 : name.endsWith('NewRequest') || name.startsWith('fasthttp') ? 1 : 0];
+  const todo = address ? [address] : [];
+  for (let node = todo.pop(); node; node = todo.pop()) {
+    if (node.type === 'call_expression') {
+      const callee = node.childForFieldName('function')?.text ?? '';
+      if (GO_URL_ENCODER.test(callee) || /\.Context$/.test(callee)) continue;
+      if (REQUEST_READ.test(callee)) return true;
+    }
+    if (node.type === 'identifier' && !seen.has(node.text)) {
+      if (requests.has(node.text)) return true;
+      seen.add(node.text);
+      for (const giver of givers) {
+        const local = node.text;
+        const targets = !giver ? [] : giver.type === 'var_spec' ? giver.childrenForFieldName('name') : [giver.childForFieldName('left')];
+        const value = giver?.childForFieldName(giver.type === 'var_spec' ? 'value' : 'right');
+        if (value && targets.some(t => t !== null && (t.text === local || t.descendantsOfType('identifier').some(i => i?.text === local)))) todo.push(value);
+      }
+    }
+    for (const child of node.namedChildren) if (child) todo.push(child);
+  }
+  return false;
 }
 
 /** @param whole Is the text the address itself, so that nothing before the value means that it starts it? */
