@@ -92,3 +92,28 @@ app.get('/x', (req, res) => {
     expect(flowsOf(r, 'sql_injection').length).toBeGreaterThan(0);
   });
 });
+
+const TWO_HANDLER_REUSE = `${WRAP_HEAD}app.get('/b', (req, res) => {
+  const n = req.query.n;
+  const raw = req.query.raw;
+  const w = wrap(raw);
+  if (!/^[a-z]+$/.test(n)) return res.status(400).end();
+  res.send('<p>' + n + '</p><p>' + w + '</p>');
+});
+app.get('/a', (req, res) => {
+  const raw = req.query.raw;
+  const w = wrap(raw);
+  res.send(w);
+});
+`;
+
+describe('cognium-dev #1880 guarded handler keeps xss when a later handler reuses the same names', () => {
+  beforeAll(async () => {
+    await initAnalyzer();
+  });
+
+  it('reports xss in both /b and /a when /b is declared first', async () => {
+    const r = await analyze(TWO_HANDLER_REUSE, 'app.js', 'javascript');
+    expect(flowsOf(r, 'xss')).toHaveLength(2);
+  });
+});

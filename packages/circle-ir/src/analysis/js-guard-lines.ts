@@ -111,8 +111,8 @@ export interface JsHandlerLineRange { from: number; to: number }
 /** Inputs to rebuild taint per Express handler (#1880). */
 export interface JsGuardTaintScope {
   tracked: Iterable<string>;
-  /** 1-based line where each tracked name was introduced; scopes handler taint (#1880). */
-  trackedAt?: ReadonlyMap<string, number>;
+  /** 1-based introduction lines per tracked name; scopes handler taint (#1880). */
+  trackedAt?: ReadonlyMap<string, readonly number[]>;
   sources: ReadonlyArray<{ line: number; variable?: string | null }>;
   readsSource: (text: string) => boolean;
 }
@@ -157,15 +157,20 @@ export function jsGuardTaint(
   sources: ReadonlyArray<{ line: number; variable?: string | null }>,
   readsSource: (text: string) => boolean,
   handler?: JsHandlerLineRange,
-  trackedAt?: ReadonlyMap<string, number>,
+  trackedAt?: ReadonlyMap<string, readonly number[]>,
 ): JsGuardTaint {
   const lines = code.split('\n');
   const tainted = new Set<string>();
   if (!handler) {
     for (const n of tracked) tainted.add(n);
   } else if (trackedAt) {
-    for (const [n, line] of trackedAt) {
-      if (lineInHandler(line, handler)) tainted.add(n);
+    for (const [n, introLines] of trackedAt) {
+      for (const line of introLines) {
+        if (lineInHandler(line, handler)) {
+          tainted.add(n);
+          break;
+        }
+      }
     }
   }
   for (const s of sources) {

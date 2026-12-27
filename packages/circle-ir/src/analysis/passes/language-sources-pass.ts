@@ -267,6 +267,8 @@ export interface LanguageSourcesResult {
    * Used by SinkFilterPass to suppress spurious XSS sinks.
    */
   jsTaintedVars: Map<string, number>;
+  /** Every 1-based line where a JS name was introduced as tainted (#1880 guard scope). */
+  jsTaintedIntroLines: Map<string, number[]>;
   /**
    * #1856: the names a JS/TS command allowlist guard cleans on lines it
    * does not cover whole (see `SinkFilterResult.jsGuardedNames`).
@@ -462,7 +464,8 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     }
 
     const jsContainerTaintedVars = new Set<string>();
-    const jsTaintedVars = buildJavaScriptTaintedVars(code, language, undefined, jsContainerTaintedVars);
+    const jsTaintedIntroLines = new Map<string, number[]>();
+    const jsTaintedVars = buildJavaScriptTaintedVars(code, language, undefined, jsContainerTaintedVars, jsTaintedIntroLines);
     const jsGuardedNames: JsGuardedNames[] = [];
     const storedSeeds = new Map<string, number>();
     for (const s of additionalSources) {
@@ -490,7 +493,9 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
             : `NestJS @Redirect handler returns a url with request input at line ${r.sinkLine}`,
           confidence: 0.9,
         });
-        for (const c of r.carriers) if (!jsTaintedVars.has(c)) jsTaintedVars.set(c, r.sourceLine);
+        for (const c of r.carriers) {
+          if (!jsTaintedVars.has(c)) noteJsTaintedIntroduction(jsTaintedVars, jsTaintedIntroLines, c, r.sourceLine);
+        }
       }
     }
 
@@ -791,7 +796,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       // #223 REG-144-17/18/19: JS/TS command allowlist guard
       // (Set.has / Array.includes / indexOf) before execFile/spawn.
       additionalSanitizers.push(
-        ...findJsCommandAllowlistGuardSanitizers(code, jsTaintedVars, [...ctx.getResult<TaintMatcherResult>('taint-matcher').sources, ...additionalSources], jsGuardedNames),
+        ...findJsCommandAllowlistGuardSanitizers(code, jsTaintedVars, jsTaintedIntroLines, [...ctx.getResult<TaintMatcherResult>('taint-matcher').sources, ...additionalSources], jsGuardedNames),
       );
       // cognium-dev #816 — PAT-INPUT-01 js safe mirror: Number/parseInt
       // coercion + finite/range guards before template response.
@@ -1005,6 +1010,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       pyTaintedVars,
       pySanitizedVars,
       jsTaintedVars,
+      jsTaintedIntroLines,
       ...(jsGuardedNames.length > 0 ? { jsGuardedNames } : {}),
       jsContainerTaintedVars,
       jsSubscribeInterproceduralVars,
@@ -5433,6 +5439,22 @@ function findJavaScriptDOMSinks(sourceCode: string, language: string): Array<{
   return sinks;
 }
 
+export function noteJsTaintedIntroduction(
+  tainted: Map<string, number>,
+  introLines: Map<string, number[]> | undefined,
+  name: string,
+  line: number,
+): void {
+  tainted.set(name, line);
+  if (!introLines) return;
+  const prev = introLines.get(name);
+  if (prev) {
+    if (prev[prev.length - 1] !== line) prev.push(line);
+  } else {
+    introLines.set(name, [line]);
+  }
+}
+
 export function buildJavaScriptTaintedVars(
   sourceCode: string,
   language: string,
@@ -5443,9 +5465,14 @@ export function buildJavaScriptTaintedVars(
    * numeric conversions, or through a value's later lines (#1799).
    */
   viaContainer: Set<string> = new Set(),
+  introLines?: Map<string, number[]>,
 ): Map<string, number> {
   if (!['javascript', 'typescript'].includes(language)) return new Map();
   const tainted = new Map<string, number>(seeds ?? []);
+  if (introLines && seeds) {
+    for (const [name, line] of seeds) introLines.set(name, [line]);
+  }
+  const note = (name: string, line: number) => noteJsTaintedIntroduction(tainted, introLines, name, line);
   const lines = sourceCode.split('\n');
   const destructurings = new Map<number, ReturnType<typeof jsDestructuringDeclarations>>();
   for (const d of jsDestructuringDeclarations(sourceCode)) {
@@ -5464,14 +5491,14 @@ export function buildJavaScriptTaintedVars(
     if (!m) continue;
     const paramName = m[1] ?? m[2] ?? m[3];
     if (!paramName || paramName === 'err' || paramName === 'error') continue;
-    tainted.set(paramName, i + 1);
+    note(paramName, i + 1);
   }
 
   // cognium-dev #1224 / #1381 — subscribe callback params (incl. `{ next: … }` observer).
   for (const { name, line } of collectJavaScriptSubscribeCallbackParams(sourceCode)) {
-    if (!tainted.has(name)) tainted.set(name, line);
+    if (!tainted.has(name)) note(name, line);
   }
-  seedJsCalleeParamsFromSubscribeForwarding(sourceCode, tainted);
+  seedJsCalleeParamsFromSubscribeForwarding(sourceCode, tainted, introLines);
 
   // cognium-dev#582 / #490: scan every assignment on the line; #1149: skip
   // matches inside string literals so `WHERE name = '…'` in SQL is not a bind.
@@ -5513,7 +5540,7 @@ export function buildJavaScriptTaintedVars(
       if (JS_TAINTED_PATTERNS.some((p) => p.pattern.test(iterated)) || [...tainted.keys()].some((v) => mentionsName(iterated, v))) {
         for (const name of loop[1].match(/[A-Za-z_$][\w$]*/g) ?? []) {
           if (!tainted.has(name)) {
-            tainted.set(name, i + 1);
+            note(name, i + 1);
             viaContainer.add(name);
           }
         }
@@ -5537,7 +5564,7 @@ export function buildJavaScriptTaintedVars(
       if (!JS_TAINTED_PATTERNS.some((p) => p.pattern.test(value)) && ![...tainted.keys()].some((v) => mentionsName(value, v))) continue;
       for (const name of jsCallbackElementNames(line.slice(at + m[0].length), m[1]!)) {
         if (!tainted.has(name)) {
-          tainted.set(name, i + 1);
+          note(name, i + 1);
           viaContainer.add(name);
         }
       }
@@ -5581,7 +5608,7 @@ export function buildJavaScriptTaintedVars(
         const laterOnly = !first.direct && first.mentioned.length === 0;
         if (!tainted.has(lhs) && (convertedOnly || laterOnly || (!isDirectSource && mentioned.every((v) => viaContainer.has(v))))) viaContainer.add(lhs);
         else if (!convertedOnly && !laterOnly && (isDirectSource || mentioned.some((v) => !viaContainer.has(v)))) viaContainer.delete(lhs);
-        tainted.set(lhs, i + 1);
+        note(lhs, i + 1);
       }
     }
     // #1782: `const { body } = req`, `const { name } = req.body` and
@@ -5594,7 +5621,7 @@ export function buildJavaScriptTaintedVars(
       for (const b of d.bindings) {
         if (tainted.has(b.name)) continue;
         if (!whole && !(request && jsRequestMemberType(d.object, b.key))) continue;
-        tainted.set(b.name, b.line);
+        note(b.name, b.line);
         viaContainer.add(b.name);
       }
     }
@@ -5607,7 +5634,7 @@ export function buildJavaScriptTaintedVars(
       const args = jsCallArguments(lines, i, at + m[0].length);
       if (JS_TAINTED_PATTERNS.some((p) => p.pattern.test(args)) || [...tainted.keys()].some((v) => mentionsName(args, v))) {
         if (!tainted.has(m[1])) {
-          tainted.set(m[1], i + 1);
+          note(m[1], i + 1);
           viaContainer.add(m[1]);
         }
       }
@@ -10825,6 +10852,7 @@ function findJsPathAllowlistHelperSanitizers(code: string): TaintSanitizer[] {
 function findJsCommandAllowlistGuardSanitizers(
   code: string,
   jsTaintedVars: ReadonlyMap<string, number>,
+  jsTaintedIntroLines: ReadonlyMap<string, readonly number[]>,
   sources: readonly TaintSource[],
   guardedOut: JsGuardedNames[],
 ): TaintSanitizer[] {
@@ -10899,7 +10927,7 @@ function findJsCommandAllowlistGuardSanitizers(
   // only of it) and no other request value or tainted name.
   const guardScope = {
     tracked: jsTaintedVars.keys(),
-    trackedAt: jsTaintedVars,
+    trackedAt: jsTaintedIntroLines,
     sources,
     readsSource: (text: string) => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
   };
@@ -13380,6 +13408,7 @@ export function findJsVueVHtmlXssFindings(
 function seedJsCalleeParamsFromSubscribeForwarding(
   sourceCode: string,
   tainted: Map<string, number>,
+  introLines?: Map<string, number[]>,
 ): void {
   const lines = sourceCode.split('\n');
   const THIS_FORWARD_RE = /\bthis\.(\w+)\s*\(\s*([^,)]+)\s*\)/g;
@@ -13399,7 +13428,7 @@ function seedJsCalleeParamsFromSubscribeForwarding(
       const paramM = sourceCode.match(paramRe);
       const paramName = paramM?.[1];
       if (paramName && !tainted.has(paramName)) {
-        tainted.set(paramName, i + 1);
+        noteJsTaintedIntroduction(tainted, introLines, paramName, i + 1);
       }
     }
   }
