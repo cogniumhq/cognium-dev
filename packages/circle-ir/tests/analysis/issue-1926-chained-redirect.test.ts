@@ -8,8 +8,7 @@ import { analyze, initAnalyzer } from '../../src/index.js';
 
 const CODE = `const app = require("express")();
 app.get("/r", (req, res) => {
-  res.redirect("/a/");
-  res
+  res.redirect("/a/"); res
   .redirect(req.query.next);
 });
 `;
