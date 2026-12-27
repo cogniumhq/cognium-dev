@@ -108,3 +108,96 @@ describe('#1929 whose function it is', () => {
     expect(await reported(`if ${test}:\n    abort(404)\nreturn send_file(os.path.join(BASE, m))`, top)).toBe(want);
   });
 });
+
+describe('#1929 only what can be read is a proof', () => {
+  const NAME = 'if m != os.path.basename(m):\n    abort(400)\n';
+  const LIST = 'if m not in os.listdir(BASE):\n    abort(404)\n';
+  const IN_FILES = 'if m not in files:\n    abort(404)\n';
+  const OPEN = 'return send_file(os.path.join(BASE, m))';
+  const top = `${TOP}import contextlib\nfrom pathlib import Path, PurePosixPath\nTABLE = str.maketrans("_", "/")\n`;
+  type One = [name: string, body: string];
+
+  it.each<One>([
+    ['sep.join', `${NAME}return send_file(os.sep.join([BASE, m, "a.txt"]))`],
+    ['a path object', `${NAME}return send_file(PurePosixPath(BASE, m, "a.txt"))`],
+    ['a list spread out', `${NAME}return send_file(os.path.join(*[BASE, m, "a.txt"]))`],
+    ['the rest spread out', `${NAME}return send_file(os.path.join(BASE, *[m, "a.txt"]))`],
+    ['a list that is joined later', `${NAME}parts = [BASE, m, "a.txt"]\nreturn send_file("/".join(parts))`],
+    ['a list that is spread out later', `${NAME}parts = [BASE, m, "a.txt"]\nreturn send_file(os.path.join(*parts))`],
+    ['a path operator', `${NAME}return send_file(Path(BASE) / m / "a.txt")`],
+    ['joinpath', `${NAME}return send_file(Path(BASE).joinpath(m, "a.txt"))`],
+    ['format', `${NAME}return send_file("{}/{}/a.txt".format(BASE, m))`],
+    ['the name two times', `${NAME}return send_file(os.path.join(BASE, m, m))`],
+  ])('a base name in front of another part: %s', async (_name, body) => { expect(await reported(body, top)).toBe(true); });
+
+  it.each<One>([
+    ['another name for it', 'more = files\nmore.append(d)'],
+    ['a function gets it', 'fill(files, d)'],
+    ['a dictionary holds it', 'ctx = {"files": files}\nctx["files"].append(d)'],
+    ['__setitem__', 'files.__setitem__(0, d)'],
+    ['__iadd__', 'files.__iadd__([d])'],
+    ['an index', 'files[0] = d'],
+    ['a slice', 'files[:] = [d]'],
+    ['+=', 'files += [d]'],
+    ['a method kept', 'add = files.append\nadd(d)'],
+    ['a function inside', 'def fill():\n    files.append(d)\nfill()'],
+  ])('a file list that something else can fill: %s', async (_name, change) => {
+    expect(await reported(`files = os.listdir(BASE)\n${change}\n${IN_FILES}${OPEN}`, top)).toBe(true);
+  });
+
+  it.each<One>([
+    ['its length', 'print(len(files))'],
+    ['a loop', 'for f in files:\n    print(f)'],
+    ['a sorted copy', 'names = sorted(files)'],
+    ['another test', 'if d in files:\n    print("d")'],
+  ])('a file list that is only read: %s', async (_name, use) => {
+    expect(await reported(`files = os.listdir(BASE)\n${use}\n${IN_FILES}${OPEN}`, top)).toBe(false);
+  });
+
+  it.each<One>([
+    ['replace', 'm = m.replace("_", "/")'],
+    ['expanduser', 'm = os.path.expanduser(m)'],
+    ['expandvars', 'm = os.path.expandvars(m)'],
+    ['translate', 'm = m.translate(TABLE)'],
+    ['text behind it', 'm += "/../.."'],
+    ['on one way', 'if d:\n    m = m.replace("_", "/")'],
+    ['with another name', 'm, x = m.replace("_", "/"), 1'],
+    ['in an expression', 'print(m := m.replace("_", "/"))'],
+  ])('a listed name that changes after the check: %s', async (_name, change) => {
+    expect(await reported(`${LIST}${change}\n${OPEN}`, top)).toBe(true);
+  });
+
+  it.each<One>([
+    ['strip', 'if m.strip("./") not in os.listdir(BASE):\n    abort(404)'],
+    ['lower', 'if m.lower() not in os.listdir(BASE):\n    abort(404)'],
+    ['the changed value is opened', 'if m not in os.listdir(BASE):\n    abort(404)\nn = m.replace("_", "/")\nreturn send_file(os.path.join(BASE, n))'],
+  ])('another value than the one that is checked: %s', async (_name, body) => { expect(await reported(`${body}\n${OPEN}`, top)).toBe(true); });
+
+  it.each<One>([
+    ['the next round of a loop', 'for x in [1]:\n    if m not in os.listdir(BASE):\n        continue'],
+    ['the end of a loop', 'while d:\n    if m not in os.listdir(BASE):\n        break'],
+    ['a loop that may not run', 'for x in d:\n    if m not in os.listdir(BASE):\n        abort(404)'],
+    ['an error that is caught', 'try:\n    if m not in os.listdir(BASE):\n        abort(404)\nexcept Exception:\n    pass'],
+    ['an error that is suppressed', 'with contextlib.suppress(Exception):\n    if m not in os.listdir(BASE):\n        abort(404)'],
+    ['a log line', 'if m not in os.listdir(BASE):\n    print("no")'],
+  ])('a failed check that goes on: %s', async (_name, test) => { expect(await reported(`${test}\n${OPEN}`, top)).toBe(true); });
+
+  it.each<One>([
+    ['the same round of a loop', 'for x in [1]:\n    if m not in os.listdir(BASE):\n        continue\n    return send_file(os.path.join(BASE, m))'],
+    ['the same try', 'try:\n    if m not in os.listdir(BASE):\n        abort(404)\n    return send_file(os.path.join(BASE, m))\nexcept OSError:\n    abort(404)'],
+    ['a raise', `if m not in os.listdir(BASE):\n    raise ValueError(m)\n${OPEN}`],
+    ['a path object', `${NAME}return send_file(Path(BASE) / m)`],
+    ['read_text', `${LIST}return Path(BASE).joinpath(m).read_text()`],
+  ])('a check that holds at the access: %s', async (_name, body) => { expect(await reported(body, top)).toBe(false); });
+
+  it.each<[string, string, boolean]>([
+    ['nothing', 'safe_join(BASE, m)', false],
+    ['an ending', 'safe_join(BASE, m) + ".txt"', false],
+    ['..', 'safe_join(BASE, m) + "/../.."', true],
+    ['a part ..', 'os.path.join(safe_join(BASE, m), "..", "x")', true],
+    ['a file name', 'os.path.join(safe_join(BASE, m), "x")', false],
+  ])('added to a result of safe_join: %s', async (_name, path, want) => {
+    expect(await reported(`return send_file(${path})`, top)).toBe(want);
+    expect(await reported(`p = ${path}\nreturn send_file(p)`, top)).toBe(want);
+  });
+});
