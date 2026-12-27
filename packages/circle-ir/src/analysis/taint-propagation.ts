@@ -344,10 +344,12 @@ export function propagateTaint(
    * #1928: whether the member read `path` (`o.html`) reads the value `use`
    * holds. A parameter does not count: `req` carries more than its input. The
    * `data` of a window's `message` event does. Nor does a property an object
-   * literal fills with something else.
+   * literal fills with something else, one that is given a fixed text before
+   * `line`, or any but the one written when only a write of a property made the
+   * object hold the value (`o.tag = n`).
    */
   let messageHandlers: ReturnType<typeof windowMessageHandlers> | undefined;
-  const memberOf = (path: string, use: DFGUse): boolean => {
+  const memberOf = (path: string, use: DFGUse, line: number): boolean => {
     const [root, name] = path.split(/\??\./, 2);
     if (root !== use.variable || !name || use.def_id === null) return false;
     const def = defById.get(use.def_id);
@@ -355,12 +357,27 @@ export function propagateTaint(
     if (def.kind === 'param') {
       return readsMessageData(messageHandlers ??= windowMessageHandlers(sourceCode ?? ''), path, def.line);
     }
+    const writes: string[] = [];
+    const write = new RegExp(`^\\s*${use.variable.replace(/\$/g, '\\$')}\\.${name.replace(/\$/g, '\\$')}\\s*=(?![=>])(.*)$`);
+    for (let l = def.line + 1; l < line; l++) {
+      const written = write.exec(lineText(l) ?? '')?.[1];
+      if (written !== undefined) writes.push(written);
+    }
+    if (writes.length > 0 && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(writes[writes.length - 1]!.trim())) return false;
+    const chains = (graph.chainsByToDef.get(def.id) ?? []).filter(c => allTaintedDefIds.has(c.from_def));
+    if (chains.length === 0 && !sources.some(s => s.line === def.line)) return writes.length > 0;
     const value = jsAssignedValueText(def, lineText);
+    // `const { origin, data } = e; el.innerHTML = data.html;` on one row: the
+    // graph links every name of the row to `data`, and only `e` is its value.
+    const taken = def.line === line && def.column !== undefined && /^[^{}=]{0,200}\}\s*=\s*([A-Za-z_$][\w$]*)/.exec((lineText(line) ?? '').slice(def.column))?.[1];
+    if (taken && !chains.some(c => c.via === taken)) return false;
     const held = value === undefined ? undefined : jsObjectLiteralMember(value, name);
     if (held === undefined) return true;
     if (held === null) return false;
     const read = blankStringLiterals(held);
-    return (graph.chainsByToDef.get(def.id) ?? []).some(c => allTaintedDefIds.has(c.from_def) && readsName(read, c.via));
+    return chains.some(c => readsName(read, c.via) &&
+      // `{ user: req.user }` holds a part of the request nobody sends.
+      (defById.get(c.from_def)?.kind !== 'param' || jsValueIsRequestRead(read) || !new RegExp(`(?<![\\w$.])${c.via.replace(/\$/g, '\\$')}\\s*\\??\\.`).test(read)));
   };
 
   // Step 3: Check which sinks are reachable from tainted variables
@@ -413,7 +430,7 @@ export function propagateTaint(
           ? usesOfArg.filter(u => u.variable === arg.variable ||
               (jsLike && /^(?:global|globalThis)\./.test(u.variable) &&
                 u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)) ||
-              (jsLike && memberOf(arg.variable!, u)))
+              (jsLike && memberOf(arg.variable!, u, sink.line)))
           : usesOfArg;
         {
           // Find if this variable use is tainted

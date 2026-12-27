@@ -36,6 +36,21 @@ function checksSender(body: string, sender: string): boolean {
     .some((m) => !/^(?:if|while)$|(?:^|\.)(?:log|debug|info|warn|error)$/.test(m[1]!));
 }
 
+/** A call's name that says it looks at who sent the event: `isTrusted(e)`. */
+const CHECK_NAME = /origin|sender|source|trust|allow|valid|verif|accept/i;
+
+/** The names `body` gives the sender: `const o = e.origin`, `const { origin } = e`. */
+function senderNames(body: string, e: string): string[] {
+  const names = [...body.matchAll(new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)\\s*=\\s*${e}\\s*\\??\\.\\s*(?:origin|source)(?![\\w$])`, 'g'))].map((m) => m[1]!);
+  for (const m of body.matchAll(new RegExp(`\\{([^{}]{0,200})\\}\\s*=\\s*${e}(?![\\w$.])`, 'g'))) {
+    for (const part of ['origin', 'source']) {
+      const name = boundAs(m[1]!, part);
+      if (name) names.push(name);
+    }
+  }
+  return names;
+}
+
 /** What `{ data: d, origin }` calls the property `name`; undefined when it leaves it out. */
 function boundAs(pattern: string, name: string): string | undefined {
   const m = new RegExp(`(?<![\\w$.:])${name}(?![\\w$])\\s*(?::\\s*([A-Za-z_$][\\w$]*))?`).exec(pattern);
@@ -53,7 +68,15 @@ export function windowMessageHandlers(code: string): WindowMessageHandler[] {
     return line;
   };
   const out: WindowMessageHandler[] = [];
-  for (const fn of messageHandlerFns(toks, code, findFunctions(toks))) {
+  const fns = findFunctions(toks);
+  /** The event is given to a function that looks at the sender: of the file, or by its name. */
+  const givenToCheck = (body: string, e: string): boolean =>
+    [...body.matchAll(new RegExp(`(?<![\\w$.])([\\w$.]+)\\s*\\(\\s*${e}\\s*[,)]`, 'g'))].some((m) => {
+      const own = fns.filter((f) => f.name === m[1]);
+      if (own.length === 0) return CHECK_NAME.test(m[1]!);
+      return own.some((f) => /(?<![\w$])(?:origin|source)(?![\w$])/.test(masked.slice(toks[f.open]!.pos, toks[f.close]!.pos)));
+    });
+  for (const fn of messageHandlerFns(toks, code, fns)) {
     const open = toks[fn.open]!.pos;
     const body = masked.slice(open, toks[fn.close]!.pos);
     const endLine = lineOf(toks[fn.close]!.pos);
@@ -63,7 +86,9 @@ export function windowMessageHandlers(code: string): WindowMessageHandler[] {
       if (!new RegExp(`${e}\\s*\\??\\.\\s*data(?![\\w$])|=\\s*${e}\\s*[;,\\n]`).test(body)) continue;
       let at = fn.open - 1;
       while (at > 0 && toks[at]!.t !== event) at--;
-      out.push({ line: lineOf(toks[at]!.pos), endLine, event, checksSender: checksSender(body, `${e}\\s*\\??\\.\\s*(?:origin|source)(?![\\w$])`) });
+      const names = senderNames(body, e).map(escaped);
+      const sender = [`${e}\\s*\\??\\.\\s*(?:origin|source)(?![\\w$])`, ...names.map((n) => `(?<![\\w$.])${n}(?![\\w$])`)].join('|');
+      out.push({ line: lineOf(toks[at]!.pos), endLine, event, checksSender: checksSender(body, `(?:${sender})`) || givenToCheck(body, e) });
       continue;
     }
     // `({ data, origin }) => {`, `function ({ data }) {`
