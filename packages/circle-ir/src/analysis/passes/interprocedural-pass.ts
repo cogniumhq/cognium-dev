@@ -33,7 +33,7 @@ import { attachSourceLineCode } from '../taint-matcher.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { reportUncheckedValues } from '../guarded-values.js';
-import { identifierOutsideSanitizerCalls, jsInlineReadOutsideSanitizerCalls } from '../taint-propagation.js';
+import { identifierOutsideSanitizerCalls, jsInlineReadOutsideSanitizerCalls, jsSourceNames } from '../taint-propagation.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
 import type { JsParamReach } from '../js-param-reach.js';
 
@@ -462,6 +462,8 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
         sanitizersByLine.set(san.line, arr);
       }
       const sanitizedSinkKeys = new Set<string>();
+      const jsLine = ctx.language === 'javascript' || ctx.language === 'typescript'
+        ? { sinks, values: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues, sources: jsSourceNames(sources) } : undefined;
       filteredAdditionalFlows = additionalFlows.filter(f => {
         // Two-tier filter (mirrors TaintPropagationPass):
         //   - external_taint_escape: any sanitizer covering sink_type on
@@ -493,12 +495,11 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
           // operand beside it still flows (#641).
           if (
             sinkVar &&
-            identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type, ctx.language === 'javascript' || ctx.language === 'typescript' ? sinks : undefined)
+            identifierOutsideSanitizerCalls(sinkVar, callsAtSink, sansAtSink, f.sink_type, jsLine)
           ) {
             continue;
           }
-          if ((ctx.language === 'javascript' || ctx.language === 'typescript') && sinkVar === '<inline>' &&
-            jsInlineReadOutsideSanitizerCalls(f, sources, callsAtSink, sansAtSink, sinks)) continue;
+          if (jsLine && sinkVar === '<inline>' && jsInlineReadOutsideSanitizerCalls(f, sources, callsAtSink, sansAtSink, jsLine)) continue;
           return false;
         }
         return true;

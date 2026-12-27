@@ -7,6 +7,7 @@
  */
 
 import { withJsHtmlEncoderContexts } from '../js-html-encoder-context.js';
+import type { JsLineValues } from '../js-line-values.js';
 import type { JsWrapperLookup } from '../js-sanitizer-wrapper.js';
 import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.js';
 import type { TaintConfig } from '../../types/config.js';
@@ -25,6 +26,8 @@ export interface TaintMatcherResult {
   sanitizerMethods: string[];
   /** Final merged config (with plugin extensions applied). */
   config: TaintConfig;
+  /** JS/TS: which raw values reach a sink on a line that also calls a sanitizer (#1895). */
+  jsLineValues?: JsLineValues;
 }
 
 export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
@@ -34,11 +37,13 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
   /**
    * @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`).
    * @param goHostEncoderRows Go: the rows where the result of a URL encoder can be a host (`goHostEncoderRows`).
+   * @param jsLineValues JS/TS: what a sanitizer covers on a line with several statements (`jsLineValues`).
    * @param jsHtmlEncoderRows JS/TS: the rows where the result of an HTML encoder is not clean (`jsHtmlEncoderUncoveredRows`).
    */
   constructor(
     private readonly jsWrappers?: JsWrapperLookup,
     private readonly goHostEncoderRows?: ReadonlySet<number>,
+    private readonly jsLineValues?: JsLineValues,
     private readonly jsHtmlEncoderRows?: ReadonlySet<number>,
   ) {}
 
@@ -121,6 +126,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
         ? { ...san, sanitizes: san.sanitizes.filter(type => type !== 'ssrf') } : san)),
       sanitizerMethods,
       config: mergedConfig,
+      jsLineValues: this.jsLineValues,
     };
   }
 }

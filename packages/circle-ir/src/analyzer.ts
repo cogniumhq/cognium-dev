@@ -146,6 +146,7 @@ import { projectExpressHandlers } from './analysis/js-express-handlers.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
 // Pass classes
+import { jsLineValues } from './analysis/js-line-values.js';
 import { jsSanitizerWrappers } from './analysis/js-sanitizer-wrapper.js';
 import { TaintMatcherPass } from './analysis/passes/taint-matcher-pass.js';
 import { ConstantPropagationPass } from './analysis/passes/constant-propagation-pass.js';
@@ -1669,6 +1670,7 @@ async function analyzeFile(
   pipeline.add(new TaintMatcherPass(
     jsNames && jsSanitizerWrappers(tree.rootNode, jsNames),
     language === 'go' ? goHostEncoderRows(tree.rootNode, code) : undefined,
+    jsNames && jsLineValues(tree.rootNode),
     jsHtmlEncoderRows,
   ));
   pipeline.add(new ConstantPropagationPass(tree));
@@ -2571,7 +2573,8 @@ export async function analyzeForAPI(
   );
 
   // Filter sinks wrapped by sanitizers on the same line
-  filteredSinks = filterSanitizedSinks(filteredSinks, taint.sanitizers ?? [], calls, taint.sources, language);
+  filteredSinks = filterSanitizedSinks(filteredSinks, taint.sanitizers ?? [], calls, taint.sources, language,
+    language === 'javascript' || language === 'typescript' ? jsLineValues(tree.rootNode) : undefined);
 
   // Python: reduce XPath false-positives using forward taint propagation +
   // apostrophe-guard sanitizer detection.
