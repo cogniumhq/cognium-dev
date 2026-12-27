@@ -2493,12 +2493,16 @@ function pythonFunctionStart(code: string, line: number): number {
   return 1;
 }
 
-/** Python: first and last line of each function that tests for `'..' in x`. */
+const PY_PARENT_TEST_RE = /(['"])\.\.[\\/]{0,2}\1\s+(?:not\s+)?in\b|\bsafe_join\s*\(|\blistdir\s*\(|\bbasename\s*\(/;
+const PY_LIST_TEST_RE = /\b(?:not\s+)?in\s+[A-Za-z_]\w*\s*(?:$|[:)]|and\b|or\b)/;
+
+/** Python: first and last line of each function that keeps `..` out of a path: `'..' in x`, `safe_join(…)`, `x not in os.listdir(…)`, `x != os.path.basename(x)`. */
 function pythonParentTestedFunctions(code: string): Array<[number, number]> {
   const lines = code.split('\n');
   const found = new Map<number, [number, number]>();
+  const listsFiles = /\blistdir\s*\(/.test(code);
   lines.forEach((text, i) => {
-    if (!/(['"])\.\.[\\/]{0,2}\1\s+(?:not\s+)?in\b/.test(text)) return;
+    if (!PY_PARENT_TEST_RE.test(text) && !(listsFiles && PY_LIST_TEST_RE.test(text))) return;
     const from = pythonFunctionStart(code, i + 1);
     if (found.has(from)) return;
     const indent = lines[from - 1]!.length - lines[from - 1]!.trimStart().length;

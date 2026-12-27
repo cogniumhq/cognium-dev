@@ -19,6 +19,8 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 import type { SinkType, TaintFlowInfo, TaintSanitizer, TaintSink, TaintSource } from '../types/index.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from './findings.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
+import { PythonConfinedNames, type NameCheck } from './python-confined-name.js';
+import { pythonNameIsOnly } from './python-imported-name.js';
 import {
   ANY, DOT_AFTER, DOT_BEFORE, DOT_PART_BEFORE, DOTS_BESIDE_VALUE, DOTS_ONLY, PIECE, SAME, SEPARATORS, SHORTER,
   subscriptStep, templateParts, textFunctionStep, textMethodStep, type TextChange, type TextStep,
@@ -382,6 +384,9 @@ const KEEPS_START = /^(?:resolve|absolute|expanduser|as_posix|with_suffix|with_n
 /** Python: `open(file=n)`, `send_file(path_or_file=n)`, not `download_name=n`. */
 const PATH_KEYWORD = /^(?:file|filename|path|path_or_file|src|dst|name|directory)$/;
 
+/** Python: `safe_join('/data', n)` gives no path outside of `/data`. */
+const SAFE_JOIN = ['werkzeug.utils', 'werkzeug.security', 'flask', 'flask.helpers', 'django.utils._os'].map(m => `${m}.safe_join`);
+
 /** Python: `''`, `'./'`, `os.getcwd()`, `Path()`: a path after it is one below the working directory. */
 function isNoPath(node: SyntaxNode): boolean {
   const inner = unwrap(node);
@@ -492,6 +497,7 @@ function checkOf(root: Root, checked: ReadonlySet<Root>): 'full' | 'mark' | unde
   return marked ? 'mark' : undefined;
 }
 
+const isMadeOf = (value: Root, root: Root): boolean => { for (let r: Root | undefined = value; r; r = r.parent) if (r === root) return true; return false; };
 const isChecked = (root: Root, checked: ReadonlySet<Root>): boolean => checkOf(root, checked) !== undefined;
 
 function markOf(r: Root): Root {
@@ -564,6 +570,12 @@ class ValueWalk {
   private readonly onHeld = new Set<number>();
   /** Python: values whose check lets `..` through, but no separator. */
   readonly mayBeParent = new Set<Root>();
+  /** Python: the names that a file list or `os.path.basename` checks, and those checks by value. */
+  private confinedNames: PythonConfinedNames | undefined;
+  private readonly nameChecks = new Map<Root, Map<Root, NameCheck>>();
+  /** Python: the results of `safe_join`. */
+  private readonly confined = new Set<Root>();
+  private fileLines: string[] | undefined;
   /** Python: values whose check looked for `..` only. */
   private readonly mayBeAbsolute = new Set<Root>();
   /** Python: the smallest change that undoes the check of a value, when it is less than any. */
@@ -1263,6 +1275,11 @@ class ValueWalk {
     if (placed?.path) return placed.path;
 
     let carried = given;
+    let confined = NONE;
+    if (this.isSafeJoin(node)) {
+      confined = this.confinedIn(node, union(...given.slice(1)), st);
+      carried = given.slice(0, 1);
+    }
     if (from.size === 0 && this.isLookup(name, receiver, given)) {
       // `flags.get(m, '-l')`, `repo.findById(m)`: what is stored there, or the default.
       this.neutral++;
@@ -1293,7 +1310,7 @@ class ValueWalk {
       const key = this.keyOf(target, st);
       if (key !== undefined) st.names.set(key, union(st.names.get(key) ?? NONE, passed));
     }
-    if (this.pathText && !DECODING.test(name) && receiver?.text !== 'unicodedata') return this.textResult(node, from, args, given, carried, st);
+    if (this.pathText && !DECODING.test(name) && receiver?.text !== 'unicodedata') return union(confined, this.textResult(node, from, args, given, carried, st));
     const roots = union(from, passed);
     if (DECODING.test(name) || /^(?:Normalizer|unicodedata)$/.test(receiver?.text ?? '')) return this.derive(node, roots, false);
     if (!this.python && CANONICAL.test(name)) {
@@ -1320,6 +1337,49 @@ class ValueWalk {
       this.changed(node, from, this.stepOf(node, -1), st),
       ...args.map((_, i) => (carried === given || carried.includes(given[i]!) ? this.changed(node, given[i]!, this.stepOf(node, i), st) : NONE)),
     );
+  }
+
+  /** Python: `safe_join` of werkzeug, flask or django. */
+  private isSafeJoin(node: SyntaxNode): boolean {
+    const { name, callee, args } = callParts(node);
+    if (!this.pathText || name !== 'safe_join' || args.some(a => /splat|keyword/.test(a.type))) return false;
+    if (name !== callee) return SAFE_JOIN.includes(callee);
+    this.fileLines ??= this.root.text.split('\n');
+    return SAFE_JOIN.some(target => pythonNameIsOnly(this.fileLines!, name, target));
+  }
+
+  /** Python: values that count as checked in the result of `node`, but say nothing about the values they are made of. */
+  private confinedIn(node: SyntaxNode, roots: Roots, st: State): Roots {
+    const out = new Set([...roots].map(({ id, line, name, source }) => this.rootAt(node, `confined:${id}`, { line, name, source })));
+    for (const r of out) this.confined.add(r);
+    this.check(out, st);
+    return out;
+  }
+
+  /** Python: the values of `path`, in a call, that a check of the name at the end of it keeps in the directory. */
+  private provenIn(node: SyntaxNode, path: SyntaxNode, isObject: boolean, roots: Roots, st: State): Roots {
+    if (this.nameChecks.size === 0 || !this.pathText || this.readsStart) return NONE;
+    const out = new Set<Root>();
+    for (const root of roots) {
+      if (isChecked(root, st.checked)) continue;
+      for (let r: Root | undefined = root; r && !out.has(root); r = r.parent) {
+        for (const [fact, check] of this.nameChecks.get(r) ?? []) {
+          const others = st.checked.has(fact) ? this.confinedNames!.provenIn(check, node, path, isObject) : undefined;
+          // `os.path.join(BASE, name, name)`
+          if (others?.every(o => ![...this.quietly(o, st)].some(v => isMadeOf(v, r!)))) { out.add(root); break; }
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Python: `safe_join(BASE, n) + '/../..'`: the program itself leaves the directory. */
+  private leavesAgain(path: SyntaxNode, root: Root): boolean {
+    if (this.confined.size === 0) return false;
+    for (let r: Root | undefined = root; r; r = r.parent) {
+      if (this.confined.has(r)) return (this.confinedNames ??= new PythonConfinedNames(this.root)).addsParent(path, call => this.isSafeJoin(call));
+    }
+    return false;
   }
 
   /** Python: what a call does to its argument at `position`, or to its object (-1). */
@@ -1686,6 +1746,9 @@ class ValueWalk {
       this.calls.set(node.id, record);
     }
     for (const r of st.checked) if (!r.about) record.passed.add(r);
+    const object = callParts(node).receiver;
+    const proofs = [from, ...given].map((roots, i) => { const text = i === 0 ? object : args[i - 1]!; return text ? this.provenIn(node, text, i === 0, roots, st) : NONE; });
+    const provenAt = (position: number): Roots => proofs[position + 1] ?? NONE;
     if (this.pathText && !this.readsStart) {
       [from, ...given].forEach((roots, i) => {
         if ([...roots].some(r => this.isUndone(r, st))) record!.escaping.add(i - 1);
@@ -1693,10 +1756,10 @@ class ValueWalk {
       const receiver = callParts(node).receiver;
       const starts = (text: SyntaxNode): boolean => [...this.startAgain(text, st)].some(r => this.startsAnywhere(r, st));
       const isPath = /^(?:joinpath|Path|PurePath)$/.test(name) || (name === 'join' && /(?:^|\.)path$/.test(receiver?.text ?? ''));
-      if (isPath ? starts(node) : receiver && starts(receiver)) record.escaping.add(-1);
+      if (isPath ? starts(node) : receiver && provenAt(-1).size === 0 && starts(receiver)) record.escaping.add(-1);
       if (!isPath) args.forEach((a, i) => {
         const keyword = a.type === 'keyword_argument' ? a.childForFieldName('name')?.text ?? '' : undefined;
-        if ((keyword === undefined || PATH_KEYWORD.test(keyword)) && starts(a)) record!.escaping.add(keyword === undefined ? i : -1);
+        if ((keyword === undefined || PATH_KEYWORD.test(keyword)) && provenAt(i).size === 0 && starts(a)) record!.escaping.add(keyword === undefined ? i : -1);
       });
     }
     // `new File(m).getName()` opens nothing.
@@ -1706,9 +1769,10 @@ class ValueWalk {
     const read = (position: number, roots: Roots, text: SyntaxNode | null, keyword?: string): void => {
       if (roots.size === 0) return;
       const names = new Map<Root, string | undefined>();
+      const proven = provenAt(position);
       for (const r of roots) {
         names.set(r, text ? this.nameIn(text, r, st) : undefined);
-        const checked = isChecked(r, st.checked);
+        const checked = proven.has(r) || (isChecked(r, st.checked) && !(text && this.leavesAgain(text, r)));
         if (settled?.has(r)) record.settled.set(r, settled.get(r));
         else if (nameOnly && !checked) record.settled.set(r, undefined);
         if (checked) record.checked.add(r);
@@ -2160,6 +2224,28 @@ class ValueWalk {
   }
 
   private compared(a: SyntaxNode, operator: string, b: SyntaxNode, holds: boolean, st: State): Roots {
+    return union(this.confinedBy(a, operator, b, holds, st), this.comparedText(a, operator, b, holds, st));
+  }
+
+  /** Python: `n in os.listdir(d)`, `n == os.path.basename(n)`: what it is worth is seen where `n` is used. */
+  private confinedBy(a: SyntaxNode, operator: string, b: SyntaxNode, holds: boolean, st: State): Roots {
+    if (!this.pathText || this.perCharacter || holds !== /^(?:in|==)$/.test(operator)) return NONE;
+    this.confinedNames ??= new PythonConfinedNames(this.root);
+    const check = this.confinedNames.checkIn(a, operator, b);
+    if (!check) return NONE;
+    const out = new Set<Root>();
+    for (const root of this.tester(unwrap(a).text === check.name ? a : b, st)) {
+      const key = `${check.at.id}:${root.id}`;
+      let fact = this.facts.get(key);
+      if (!fact) this.facts.set(key, fact = { id: -1 - this.facts.size, at: -1, line: root.line, about: root });
+      const known = this.nameChecks.get(root) ?? new Map<Root, NameCheck>();
+      this.nameChecks.set(root, known.set(fact, check));
+      out.add(fact);
+    }
+    return out;
+  }
+
+  private comparedText(a: SyntaxNode, operator: string, b: SyntaxNode, holds: boolean, st: State): Roots {
     if (/^(?:==|is|!=|isnot)$/.test(operator)) {
       const same = (operator === '==' || operator === 'is') === holds;
       const [test, other] = isLiteral(a) ? [b, a] : [a, b];
