@@ -3120,6 +3120,7 @@ async function analyzeProjectKeepingTrees(
     crossFileTaintPaths: crossFileResult.taintPaths,
     droppedTaintPaths: entryPathDroppedPaths,
     sourceLinesByFile,
+    resources: options.resources,
   });
 
   // 3.6 (#636 / #614) — constant-caller gate. Drops a C#/Java parameter-seeded sink flow

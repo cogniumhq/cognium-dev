@@ -11,7 +11,7 @@ import {
 describe('isProjectResourceFile', () => {
   it('matches the CLI resource list', () => {
     for (const p of ['src/main/resources/application.properties', 'config/application-dev.yml', 'docker-compose.yaml',
-      '.env', 'deploy/.env.local', 'prod.env', 'pom.xml', 'build.gradle', 'app/build.gradle.kts', 'Info.plist']) {
+      '.env', 'deploy/.env.local', 'prod.env', 'pom.xml', 'build.gradle', 'app/build.gradle.kts', 'Info.plist', 'api/openapi.json']) {
       expect(isProjectResourceFile(p), p).toBe(true);
     }
     for (const p of ['pnpm-lock.yaml', 'web/yarn.lock', 'foo-lock.yml', 'src/App.java', 'settings.py', 'README.md']) {

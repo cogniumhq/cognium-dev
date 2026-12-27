@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Python: the arguments of a handler named in an OpenAPI file are user input.** Connexion calls the function an `operationId` names (`api.users.get_user`) with the path, query, form and body values of the request as arguments, and nothing in the Python file says so. When the caller passes the project's YAML files in `resources`, OpenAPI 3 and Swagger 2 files among them are read: those arguments are sources and the functions entry points. A value the file declares as `integer`, `number`, `boolean` or one of a list is left out. `isProjectResourceFile` also accepts `openapi*.json` and `swagger*.json`.
+- **Python: `select(Model)` of a query builder is no XPath query.** `session.scalar(select(User).filter_by(name=name))` was reported as `xpath_injection`. A `select` counts now only in a file that uses the elementpath library.
+- **Python: the arguments of a Graphene resolver are user input.** GraphQL passes the arguments of a query to `resolve_<field>(root, info, name)`, `mutate(root, info, **kwargs)` or a Relay `mutate_and_get_payload(cls, root, info, **input)` as ordinary parameters, so `os.popen("ping " + name)` in a resolver was not reported. They are sources now, also in a function a field names with `resolver=`. An argument declared as `Int`, `Float`, `Boolean`, a date, `UUID` or an enumeration of the file is not text and stays quiet. A resolver also counts as an entry point, so a flow that starts in one is kept in a project that has decorated routes as well.
+
 ## [4.35.0] - 2026-12-29
 
 ### Added
@@ -21,7 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Python: the arguments of a Graphene resolver are user input.** GraphQL passes the arguments of a query to `resolve_<field>(root, info, name)`, `mutate(root, info, **kwargs)` or a Relay `mutate_and_get_payload(cls, root, info, **input)` as ordinary parameters, so `os.popen("ping " + name)` in a resolver was not reported. They are sources now, also in a function a field names with `resolver=`. An argument declared as `Int`, `Float`, `Boolean`, a date, `UUID` or an enumeration of the file is not text and stays quiet. A resolver also counts as an entry point, so a flow that starts in one is kept in a project that has decorated routes as well.
 - **Calls on an API client's `files` are not `path_traversal` (#1994).** `drive.files.list`, `drive.files.create` and `files.copy` of googleapis matched path rules meant for Java's `java.nio.file.Files` and an SFTP provider, or for Rust's `File`, because the receiver ends in `files`. Those rules apply to Java and Rust only now. In the other languages only a receiver named like `files` or `file` can lose a finding; `fs.readFile` and the like are reported as before.
 - **Python: a token read without its signature check is found under more imports.** `jwt-verify-disabled` knew only `jwt.decode(…)`; now also `from jwt import decode`, `import jwt as pyjwt`, another name for either, and `jose.jwt` of python-jose.
 - **JS/TS: a path traversal from a request is no longer taken for one from the command line.** When a handler written on one line also read `process.argv`, the request's flow was tagged `tool-arguments:local-input` and lost half its confidence.

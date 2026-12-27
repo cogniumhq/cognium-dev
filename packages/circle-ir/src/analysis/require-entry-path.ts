@@ -83,7 +83,7 @@ import { classifyEntryPointTier, isSupertypeLifecycleMethod, pathLooksLikeLibrar
 import { findJenkinsLifecycleMethods } from './jenkins-lifecycle-entries.js';
 import { defaultExportName } from './js-default-export.js';
 import { findRequestReaders } from './request-reader-entries.js';
-import { isGrapheneEntryMethod } from './python-web-params.js';
+import { pythonWebEntryTest } from './python-web-params.js';
 
 // ---------------------------------------------------------------------------
 // Public rule id + constants
@@ -207,6 +207,8 @@ export interface ApplyRequireEntryPathOptions {
   droppedTaintPaths?: Set<TaintPath>;
   /** Each file's source lines, to see whether a JS/TS file exports anything. */
   sourceLinesByFile?: ReadonlyMap<string, ReadonlyArray<string>>;
+  /** Project resource files (`AnalyzerOptions.resources`): an OpenAPI file among them names handlers. */
+  resources?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -272,11 +274,12 @@ export function applyRequireEntryPath(
   for (const { file, type, method } of findRequestReaders(fileAnalyses, sourceLinesByFile)) {
     entryPointKeys.add(makeMethodKey(file, type.name, method.name, method.start_line));
   }
-  // Resolvers and mutations GraphQL runs for a query, in the same way.
+  // GraphQL resolvers and the handlers an OpenAPI file names, in the same way.
+  const isWebEntry = pythonWebEntryTest(options.resources);
   for (const { key, file, method, enclosingType, language } of graph.methodsByKey.values()) {
     if (language !== 'python' || pathLooksLikeLibraryOrTest(file)) continue;
     const ir = byFile.get(file);
-    if (ir && isGrapheneEntryMethod(ir, enclosingType, method)) entryPointKeys.add(key);
+    if (ir && isWebEntry(file, ir, enclosingType, method)) entryPointKeys.add(key);
   }
 
   const profileResolver = makeProfileResolver(options.projectProfile);

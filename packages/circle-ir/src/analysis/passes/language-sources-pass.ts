@@ -399,8 +399,10 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 
     // -- Python: assignment sources, trust-boundary sinks, return-XSS sinks --
     additionalSources.push(...findPythonAssignmentSources(code, language));
-    // -- Python: FastAPI route / webargs parameters bound from the request --
-    if (language === 'python') additionalSources.push(...findPythonWebParamSources(code, types));
+    // -- Python: framework parameters bound from the request (FastAPI, webargs, GraphQL, OpenAPI) --
+    if (language === 'python') {
+      additionalSources.push(...findPythonWebParamSources(code, types, { filePath: graph.ir.meta.file, resources: ctx.resources }));
+    }
 
     // -- Python: Django `__regex` / `__iregex` lookups with a pattern from the request --
     if (language === 'python') {
