@@ -41,6 +41,9 @@ describe('#1888 repeated conditional assignments to one variable', () => {
       '  return f;',
       '}',
       'const top = 1;',
+      'app.get("/x", async function (req, res) { res.on("end", () => done((e) => e)); });',
+      'export default { run() { return function* () { yield () => 1 } } }',
+      '(function () {})();((a) => a)(b=>c=>b+c)',
     ].join('\n'), 'javascript');
     const naive = (node: Node): Node | null => {
       for (let p = node.parent; p; p = p.parent) if (JS_FUNCTION_NODES.has(p.type)) return p;
@@ -68,12 +71,35 @@ describe('#1888 repeated conditional assignments to one variable', () => {
     expect(reads.length).toBe(30 * 31 / 2 + 31);
   });
 
-  it('scans a 400-arm braceless `else if` chain in seconds', async () => {
-    const t = performance.now();
-    const r = await analyze(handler(elseIfChain(400)), 'h.js', 'javascript');
-    const ms = performance.now() - t;
-    expect(r.dfg.defs.filter((d) => d.variable === 'v').length).toBe(401);
-    // Main took about 30 s on a busy machine; now about 1.5 s.
-    expect(ms).toBeLessThan(10000);
-  }, 60000);
+  it('scans a 400-arm braceless `else if` chain about as fast as 400 braced `if`s', async () => {
+    const time = async (lines: string[]): Promise<number> => {
+      const t = performance.now();
+      const r = await analyze(handler(lines), 'h.js', 'javascript');
+      expect(r.dfg.defs.filter((d) => d.variable === 'v').length).toBe(401);
+      return performance.now() - t;
+    };
+    const braced = Array.from({ length: 400 }, (_, i) => `  if (q.a${i}) { v = v + "${i}"; }`);
+    await time(braced); // warms up
+    const base = await time(braced);
+    // Relative to the same run, so it does not depend on the machine. It was more than 10 times.
+    expect(await time(elseIfChain(400))).toBeLessThan(4 * base + 2000);
+  }, 120000);
+});
+
+describe('#1921 an `else if` chain that assigns nothing', () => {
+  it('takes time in proportion to its length', async () => {
+    const chain = (n: number): string =>
+      `function f(a) {\n  ${Array.from({ length: n }, (_, i) => `if (a === ${i}) { log(${i}); }`).join(' else ')}\n}\n`;
+    const time = async (code: string): Promise<number> => {
+      const t = performance.now();
+      const r = await analyze(code, 'h.js', 'javascript');
+      expect(r.calls.every((c) => c.in_method === 'f')).toBe(true);
+      return performance.now() - t;
+    };
+    const flat = (n: number): string => `function f(a) {\n${Array.from({ length: n }, (_, i) => `  if (a === ${i}) { log(${i}); }`).join('\n')}\n}\n`;
+    await time(flat(600)); // warms up
+    const base = await time(flat(600));
+    // 600 arms took more than 20 s before.
+    expect(await time(chain(600))).toBeLessThan(5 * base + 2000);
+  }, 120000);
 });
