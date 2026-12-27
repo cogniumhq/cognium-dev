@@ -2067,6 +2067,11 @@ function startsStatementOnConditionRow(def: DFGDef, lineText: (line: number) => 
   return depth === 0 && BEFORE_STATEMENT.test(before);
 }
 
+/** #1955: `v` in `for (const v of r)`, which holds what `r` does, whatever another header on the row reads. */
+function isLoopName(def: DFGDef, lineText: (line: number) => string | undefined): boolean {
+  return def.column !== undefined && /^\s+(?:of|in)\s/.test(lineText(def.line)?.slice(def.column + def.variable.length) ?? '');
+}
+
 /**
  * Propagate taint through def-use chains.
  * Accepts a pre-computed chainsByFromDef index (from CodeGraph) — no internal
@@ -2133,7 +2138,7 @@ function propagateThroughChains(
       // condition and the definition on one line; what only the condition reads
       // is not in the value.
       if (jsLike && chain.via && lineText && chain.via !== targetDef.variable
-        && (BRANCH_ROW.test(lineText(targetDef.line) ?? '') || startsStatementOnConditionRow(targetDef, lineText))) {
+        && (BRANCH_ROW.test(lineText(targetDef.line) ?? '') || startsStatementOnConditionRow(targetDef, lineText) || isLoopName(targetDef, lineText))) {
         const value = defValueSpan(targetDef, lineText);
         const code = value && !value.open ? maskJsLiterals(value.text) : undefined;
         // A `/` may start a pattern whose brackets end the value too early.
