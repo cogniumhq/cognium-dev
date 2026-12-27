@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.33.0] - 2026-12-27
+
 ### Fixed
 
 - **JS/TS: a sanitizer wrapper of the file is recognised however it is written (#1842).** `function clean(s) { return escapeHtml(s); }` was only known with its `return` on a line of its own, so the one-line form, an arrow function or an object method was reported. The returns are now read from the syntax tree: every returned value has to be a fixed one or the result of a sanitizer, and the wrapper cleans only what all of them clean. An early `return s;` in a three-line wrapper no longer counts as clean, and `mysql.escape` no longer hides an `xss`. A member call counts only on a receiver that can be the object or class with the wrapper, and `req.helpers.clean(x)` beside an unrelated `clean` is reported. In a handler written on one line, each statement is judged by itself: a request value beside a cleaned one is reported when its own statement writes it, and the parameters of the handler are no use of it. Two statements on one line of a longer handler (`res.write(escapeHtml(u)); res.write(u);`) are told apart too.
