@@ -16,6 +16,7 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { builtStatementReader } from '../python-sql-builder.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { laterArgumentRows } from '../argument-rows.js';
 import { namesOutsideSanitizers } from '../js-sanitized-operands.js';
@@ -5520,6 +5521,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         }
         return true;
       });
+    }
+
+    // Stage 18b — Python: a statement built with SQLAlchemy binds its values.
+    if (language === 'python' && filtered.some(sink => sink.type === 'sql_injection' && sink.method === 'execute')) {
+      const isBuilt = builtStatementReader(ctx.code);
+      if (isBuilt) {
+        filtered = filtered.filter(sink =>
+          sink.type !== 'sql_injection' || sink.method !== 'execute' || !isBuilt(sink.line));
+      }
     }
 
     // Stage 19 — Python sql_injection regex-allowlist-quoter wrapper

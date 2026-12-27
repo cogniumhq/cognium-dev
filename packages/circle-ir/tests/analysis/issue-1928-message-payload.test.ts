@@ -55,6 +55,7 @@ describe('#1928 window message handlers', () => {
     ['the origin is taken out in the body', listener('const { data, origin } = event;\n  if (origin !== HOST) return;\n  document.body.innerHTML = data.html;')],
     ['a function of the file looks at the origin', `${listener(`if (!known(event)) return;\n  ${WRITE}`)}\nfunction known(e) {\n  return e.origin === HOST;\n}`],
     ['a function from elsewhere looks at the origin', listener(`if (!isTrusted(event)) return;\n  ${WRITE}`)],
+    ['only its length is written', listener('document.body.innerHTML = event.data.length;')],
     ['the value is sanitized', listener('document.body.innerHTML = DOMPurify.sanitize(event.data);')],
     ['the message comes from a worker', `worker.onmessage = (event) => {\n  ${WRITE}\n};`],
     ['it is another event', `el.addEventListener("click", (event) => {\n  ${WRITE}\n});`],
@@ -71,6 +72,7 @@ describe('#1928 a property as the whole argument', () => {
     ['two steps down', 'const n = JSON.parse(q);\n  db.query(n.a.sql);'],
     ['of an object literal', 'const o = { a: q, b: 1 };\n  db.query(o.a);'],
     ['of a spread object', 'const p = { sql: q };\n  const o = { a: 1, ...p };\n  db.query(o.sql);'],
+    ['named length in an object literal', 'const o = { length: q };\n  db.query(o.length);'],
     ['of an object literal, shorthand', 'const o = { q, b: 1 };\n  db.query(o.q);'],
   ])('reports one %s', async (_name, body) => {
     expect(await sinkTypes(handler(body))).toEqual(['sql_injection']);
@@ -79,6 +81,11 @@ describe('#1928 a property as the whole argument', () => {
     ['another property of the literal', 'const o = { a: q, b: 1 };\n  db.query(o.b);'],
     ['a property the literal does not have', 'const o = { a: q };\n  db.query(o.c);'],
     ['the length', 'db.query(q.length);'],
+    ['the length of what a call gives back', 'let v;\n  v = [1].map(\n    (x) => q + x);\n  db.query(String(v.length));'],
+    ['the length of a parsed value', 'const n = JSON.parse(q);\n  db.query(n.items.length);'],
+    ['the length of a buffer', 'const n = Buffer.from(q);\n  db.query(n.byteLength);'],
+    ['the optional length', 'const n = JSON.parse(q);\n  db.query(n?.items?.length);'],
+    ['the length of a property of a literal', 'const o = { items: q };\n  db.query(o.items.length);'],
     ['a property beside a spread object', 'const o = { ...conf, tag: q };\n  db.query(o.sql);'],
     ['a fixed property after a spread object', 'const o = { ...conf, sql: "select 1", tag: q };\n  db.query(o.sql);'],
     ['another property than the one written', 'const o = load();\n  o.tag = q;\n  db.query(o.sql);'],
