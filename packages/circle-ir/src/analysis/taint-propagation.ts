@@ -259,7 +259,8 @@ export function propagateTaint(
   const flows: TaintFlow[] = [];
   const javaConcat = graph.ir.meta.language === 'java';
   const jsLike = graph.ir.meta.language === 'javascript' || graph.ir.meta.language === 'typescript';
-  const readsArgumentRows = jsLike || graph.ir.meta.language === 'go';
+  const goLike = graph.ir.meta.language === 'go';
+  const readsArgumentRows = jsLike || goLike;
   const reachableSinks = new Map<TaintSink, TaintSource[]>();
 
   // Use pre-computed indexes from CodeGraph — no local map building needed
@@ -380,6 +381,7 @@ export function propagateTaint(
           operandDropped(jsAssignedValueText(def, lineText, { added, keepTest: true }), via, def.line);
       }
       : undefined,
+    jsLike || goLike,
   );
   // #589: variables that survived only an HTML-encoder hop (`survivesOnlyFor`)
   // are not general taint, so they stay out of the reported `taintedVars`; they
@@ -1941,10 +1943,12 @@ const VALUE_REMOVING_SANITIZER_TAILS = new Set([
   'randomUUID', 'encodeToString', 'encodeHexString', 'isAllowedHost', 'isInternalHost', 'IsLocalUrl',
   'createHash', 'digest', 'hash', 'hashSync', 'md5', 'sha1', 'sha256', 'sha512', 'hmac',
   'min', 'max', 'floor', 'ceil', 'round', 'abs', 'trunc', 'sign',
+  // Go: `strconv`, `uuid`, `net`.
+  'Atoi', 'ParseInt', 'ParseUint', 'ParseFloat', 'ParseBool', 'Parse', 'MustParse', 'ParseIP', 'Named',
 ]);
 
 /**
- * #1778: a JS/TS sanitizer that returns the value it was given, changed only
+ * #1778: a JS/TS or Go sanitizer that returns the value it was given, changed only
  * for the sink types its row names (`encodeURIComponent`, `escapeHtml`,
  * `name.replace(/[\r\n]/g, '')`, a same-file wrapper of one). A hop through
  * one keeps the taint and records the call, as for `JSON.*` (#1372), so the
@@ -1956,9 +1960,9 @@ export function isValuePreservingSanitizer(san: TaintSanitizer): boolean {
   return !VALUE_REMOVING_SANITIZER_TAILS.has(tail) && !/^is[A-Z]/.test(tail);
 }
 
-/** The value transforms of a language: JSON calls, and in JS/TS every value-preserving sanitizer. */
-function valueTransformTest(jsLike: boolean): (san: TaintSanitizer) => boolean {
-  return jsLike ? (san) => isPartialValueTransform(san) || isValuePreservingSanitizer(san) : isPartialValueTransform;
+/** The value transforms of a language: JSON calls, and in JS/TS and Go every value-preserving sanitizer. */
+function valueTransformTest(keepsThroughSanitizers: boolean): (san: TaintSanitizer) => boolean {
+  return keepsThroughSanitizers ? (san) => isPartialValueTransform(san) || isValuePreservingSanitizer(san) : isPartialValueTransform;
 }
 
 function jsonTransformsAt(sans: TaintSanitizer[] | undefined, isTransform = isPartialValueTransform): TaintSanitizer[] {
@@ -2100,9 +2104,11 @@ function propagateThroughChains(
   jsLike = false,
   /** #1773: the sink types the value of `def` no longer carries `via` to. */
   operandDropped?: (def: DFGDef, via: string, from?: DFGDef) => 'all' | ReadonlySet<string> | undefined,
+  /** #1778: a hop through a value-preserving sanitizer keeps the taint. */
+  keepsThroughSanitizers = jsLike,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
-  const isTransform = valueTransformTest(jsLike);
+  const isTransform = valueTransformTest(keepsThroughSanitizers);
   const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine, isTransform);
   const taintedDefIds = new Set<number>(initialTaint.map(t => t.defId));
   const taintInfoByDefId = new Map<number, TaintedVariable>();
