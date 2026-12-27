@@ -2541,7 +2541,8 @@ function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code
   const directory = call?.arguments.find(a => /^directory\s*=(?!=)/.test(a.expression));
   const first = directory ?? call?.arguments[0];
   const given = first?.expression.replace(/^directory\s*=\s*/, '').trim() ?? '';
-  const named = /^\w+$/.test(given) && [...code.matchAll(new RegExp(`^[ \\t]*${given}[ \\t]*=(?!=)([^\\n#]*)`, 'gm'))].some(m => isWholeDirectory(m[1]));
+  const named = /^\w+$/.test(given)
+    && [...code.matchAll(new RegExp(`^[ \\t]*${given}(?:\\s*:[^=\\n#]+)?\\s*=(?!=)([^\\n#]*)`, 'gm'))].some(m => isWholeDirectory(m[1]));
   if (call && (isWholeDirectory(given) || named || /^[ \t]*(?:async[ \t]+)?def[ \t]+send_from_directory\b/m.test(code))) {
     return { ...sink, argPositions: call.arguments.map(a => a.position) };
   }
@@ -3532,6 +3533,9 @@ function hasJavaImportFromPackage(
   }
   return false;
 }
+
+/** Java: a call that keeps the last part of a path, or the listed characters of a text. */
+const JAVA_LAST_PART_RE = /\.\s*(?:getName|getBaseName|getFileName|getNameWithoutExtension|replaceAll)\s*\(/;
 
 export interface SinkFilterResult {
   /** Merged sources: taint-matcher + language-sources. */
@@ -5134,6 +5138,22 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           sink => sink.type !== 'path_traversal' || !coveredByGuard(sink, guardedLines),
         );
       }
+    }
+
+    // Stage 15d2 — Java path_traversal (#1903): the last part of a path in a fixed
+    // directory, and a call that opens a file:
+    // `new FileInputStream(new File("/data", FilenameUtils.getName(m)))`. The
+    // name has no separator, and `/data/..` is no file.
+    if (language === 'java' && this.guardedValues && JAVA_LAST_PART_RE.test(ctx.code)) {
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'path_traversal') return true;
+        valuesOf ??= this.guardedValues!(sources, sanitizers);
+        const values = valuesOf(sink);
+        if (!values?.settled) return true;
+        if (values.unchecked.length === 0) return false;
+        if (readsUnchecked(values) && !guardedSinks.includes(values)) guardedSinks.push(values);
+        return true;
+      });
     }
 
     // Stage 15e — JS/TS ssrf: `.fetch(id)` SDK/ORM entity lookup, not the global
