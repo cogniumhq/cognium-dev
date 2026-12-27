@@ -55,6 +55,7 @@ describe('#1867 JS/TS ssrf host guard', () => {
       ['a superagent body, a line break before .post', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await superagent', '  .post(u)', '  .send({ id: m });']],
       ['query parameters, a line break before .get', ['const u = req.query.u;', START, 'await axios', '  .get(u, { params: req.query });']],
       ['the tested value, a comment row before .get', ['const u = req.query.u;', START, 'await axios', '  // the call', '  .get(u);']],
+      ['the tested value, a block comment holding another target before .get', ['const u = req.query.u;', 'const m = req.query.m;', START, 'await axios', '  /*', '  .get(u + m)', '  */', '  .get(u);']],
     ])('%s', async (_label, body) => {
       expect(await ssrf(handler(body))).toEqual([]);
     });
@@ -107,6 +108,9 @@ describe('#1867 JS/TS ssrf host guard', () => {
       ['a comment row before .get', ['await axios', '  // the call', '  .get(u + m);']],
       ['an empty row before .get', ['await axios', '', '  .get(u + m);']],
       ['a block comment row before .get', ['await axios', '  /* the call */', '  .get(u + m);']],
+      ['a block comment over rows without stars before .get', ['await axios', '  /*', '    the call', '    goes out', '  */', '  .get(u + m);']],
+      ['a block comment holding code before .get', ['await axios', '  /*', '  .get(u);', '  res.end();', '  */', '  .get(u + m);']],
+      ['a block comment that closes on the row of .get', ['await axios', '  /* a', '     b */ .get(u + m);']],
     ])('another value in the target with a line break: %s', async (_label, call) => {
       expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', START, ...call]))).not.toEqual([]);
     });

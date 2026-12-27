@@ -91,12 +91,44 @@ function withoutLineComment(line: string): string {
 }
 
 /**
+ * The lines with each `/* … *\/` comment blanked, columns kept, also the rows
+ * inside one that runs over several lines and do not start with `*` (#1897
+ * review). Quotes on a row and templates over rows are skipped.
+ */
+function withoutBlockComments(lines: readonly string[]): string[] {
+  let inComment = false;
+  let inTemplate = false;
+  return lines.map((line) => {
+    let out = '';
+    let quote = '';
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i]!;
+      if (inComment) {
+        if (c === '*' && line[i + 1] === '/') { inComment = false; out += '  '; i++; } else out += ' ';
+      } else if (inTemplate || quote) {
+        out += c;
+        if (c === '\\') { out += line[i + 1] ?? ''; i++; } else if (inTemplate && c === '`') inTemplate = false; else if (c === quote) quote = '';
+      } else if (c === '/' && line[i + 1] === '/') {
+        return out + line.slice(i);
+      } else if (c === '/' && line[i + 1] === '*') {
+        inComment = true; out += '  '; i++;
+      } else {
+        out += c;
+        if (c === '`') inTemplate = true; else if (c === '"' || c === "'") quote = c;
+      }
+    }
+    return out;
+  });
+}
+
+/**
  * The lines with string literals blanked and comments removed. A literal
  * that runs over several lines (a multi-line template) is blanked across
  * them; a line whose literals cannot be closed keeps only its quoted strings
  * blanked.
  */
-export function jsCodeLines(lines: readonly string[]): string[] {
+export function jsCodeLines(source: readonly string[]): string[] {
+  const lines = withoutBlockComments(source);
   const out: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
