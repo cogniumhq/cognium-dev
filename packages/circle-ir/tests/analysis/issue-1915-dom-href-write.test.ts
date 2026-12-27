@@ -143,3 +143,52 @@ describe('#1915 a DOM .href write', () => {
     expect(flows.every((f) => !f.tags?.includes('react-19:javascript-url-blocked'))).toBe(true);
   });
 });
+
+describe('#1915 values that are checked or belong to another name', () => {
+  const EL = 'const el = document.getElementById("link");\n';
+
+  it.each([
+    ['the scheme of a parsed copy', 'const parsed = new URL(next, location.href);\nif (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;\nel.href = next;'],
+    ['the origin of a parsed copy', 'const u = new URL(next, location.origin);\nif (u.origin !== location.origin) return;\nel.href = next;'],
+    ['the scheme, parsed in place', 'if (!URL.canParse(next) || new URL(next).protocol !== "https:") return;\nel.href = next;'],
+    ['a key of an allow map', 'const ok = { "/a": 1 };\nif (!Object.prototype.hasOwnProperty.call(ok, next)) return;\nel.href = next;'],
+  ])('is no xss: %s', async (_what, body) => {
+    expect(await xss(HEAD + inFunction(EL + body))).toBe(0);
+  });
+
+  it('is xss when the parsed copy is of another value', async () => {
+    expect(await xss(HEAD + inFunction(`${EL}const parsed = new URL(other, location.href);\nif (parsed.protocol !== "https:") return;\nel.href = next;`))).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['a loop over fixed values', 'for (const next of ["/a", "/b"]) el.href = next;'],
+    ['a loop with a block', 'for (const next of ["/a", "/b"]) {\n  el.href = next;\n}'],
+    ['the keys of an object', 'for (const next in table) { el.href = next; }'],
+    ['a destructured parameter', 'function f({ next }) { el.href = next; }\nf({ next: "/a" });'],
+    ['a renamed parameter with a default', 'const f = ({ to: next, x = 1 }) => { el.href = next; };'],
+    ['a list parameter', 'function f([a, next]) { el.href = next; }'],
+    ['a method named like the function', 'const o = { get(x) { return x; } };\nfunction get() { return "/a"; }\no.get(next);\nel.href = get();'],
+    ['a member function named like the function', 'const o = { get: function () { return next; } };\nel.href = get();'],
+  ])('is no xss: %s', async (_what, body) => {
+    expect(await xss(HEAD + EL + body)).toBe(0);
+  });
+
+  it.each([
+    ['after a loop over fixed values', 'for (const next of ["/a", "/b"]) {\n  log(next);\n}\nel.href = next;'],
+    ['a loop over the values of the page', 'for (const u of params.getAll("u")) {\n  el.href = u;\n}'],
+    ['a loop over links', 'for (const node of document.querySelectorAll("a")) node.href = next;'],
+    ['a function that gives it back', 'function get() { return next; }\nel.href = get();'],
+    ['an arrow function that gives it back', 'const get = x => { return next; };\nel.href = get("a");'],
+    ['an arrow function with a return type', 'const get = (x: string): string => { return next; };\nel.href = get("a");', 'page.ts'],
+  ])('is xss: %s', async (_what, body, file = 'page.js') => {
+    expect(await xss(HEAD + EL + body, file)).toBeGreaterThan(0);
+  });
+
+  it('follows an address built by many conditional assignments in time', async () => {
+    const rows = Array.from({ length: 60 }, (_, i) => `if (filters.f${i}) url = url + "&f${i}=1";`).join('\n');
+    const levels = Array.from({ length: 14 }, (_, i) => `let v${i + 1} = v${i};\nif (a) v${i + 1} = v${i} + "x";\nif (b) v${i + 1} = v${i} + "y";`).join('\n');
+    const t = performance.now();
+    expect(await xss(inFunction(`${EL}let url = location.origin + "/search?x=1";\n${rows}\nel.href = url;\nlet v0 = location.origin;\n${levels}\nel.href = v14;`))).toBe(0);
+    expect(performance.now() - t).toBeLessThan(20_000);
+  }, 60_000);
+});

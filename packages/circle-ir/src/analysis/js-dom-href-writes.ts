@@ -23,7 +23,7 @@ import type { SourceType, TaintFlowInfo, TaintSink } from '../types/index.js';
 import { windowMessageHandlers, readsMessageData, type WindowMessageHandler } from './js-message-events.js';
 import { isJavascriptSchemeBlocklist } from './jsx-url-attribute-gate.js';
 import { balancedEnd, expressionAt, maskComments, skipLiteral } from './passes/_source-text.js';
-import { findFunctions, maskLiterals, tokenize } from './passes/prototype-pollution-pass.js';
+import { findFunctions, maskLiterals, tokenize, type Tok } from './passes/prototype-pollution-pass.js';
 import { jsAssignmentMayBeSkipped } from './passes/unused-variable-pass.js';
 
 const READS_PAGE_INPUT = /\blocation\b|\$route\b|\buse(?:Route|Router|SearchParams)\b|\bmessage\b/;
@@ -61,6 +61,33 @@ const IDENT = /^[A-Za-z_$][\w$]*/;
 
 interface Found { line: number; type: SourceType; steps: Array<{ variable: string; line: number }> }
 interface Binding { at: number; text: string }
+/** `to`: the end of the loop the name belongs to. */
+interface Assignment extends Binding { declares: boolean; to?: number }
+interface Scope { from: number; to: number; params: string[] }
+/** `bare`: called by its name alone, so no method. */
+interface PageFunction extends Scope { name: string | null; bare: boolean }
+
+/** The index of the `(` of the parameters that end before the token at `before`, or -1. */
+function parametersBefore(toks: readonly Tok[], before: number): number {
+  for (let j = before; j > Math.max(0, before - 16); j--) {
+    const t = toks[j]!.t;
+    if (t === ')' && (j === before || toks[j + 1]!.t === ':')) return toks[j]!.m;
+    if (t === ';' || t === '}') break;
+  }
+  return -1;
+}
+
+/** The names a pattern among the parameters `( … )` at `open` takes: `next` of `({ next, to: url })`. */
+function patternNames(toks: readonly Tok[], open: number): string[] {
+  const out: string[] = [];
+  for (let j = open + 1, depth = 0; j < toks[open]!.m; j++) {
+    const t = toks[j]!.t;
+    if (t === '{' || t === '[') depth++;
+    else if (t === '}' || t === ']') depth--;
+    else if (depth > 0 && IDENT.test(t) && /^[,}\]=]$/.test(toks[j + 1]!.t)) out.push(t);
+  }
+  return out;
+}
 
 /** Where the operators of `text` outside brackets and literals start. */
 function operators(text: string): Array<{ at: number; op: string }> {
@@ -134,19 +161,45 @@ function starts(expr: string, depth = 0): string[] {
 class PageScript {
   readonly text: string;
   private readonly masked: string;
-  private readonly fns: Array<{ name: string | null; from: number; to: number; params: string[] }>;
+  private readonly fns: PageFunction[];
+  /** Arrow functions that are one expression: `(u) => (a.href = u)`. */
+  private readonly arrows: Scope[] = [];
   private readonly lineStarts: number[] = [0];
   private readonly handlers: WindowMessageHandler[];
   private maySkip?: ReturnType<typeof jsAssignmentMayBeSkipped>;
-  private readonly aroundCache = new Map<number, Array<{ from: number; to: number; params: string[] }>>();
+  private readonly aroundCache = new Map<number, Scope[]>();
   private readonly declaringCache = new Map<string, Set<number>>();
-  private readonly bindingCache = new Map<string, Array<Binding & { declares: boolean }>>();
+  private readonly bindingCache = new Map<string, Assignment[]>();
+  private readonly valueCache = new Map<string, Binding[]>();
+  /** Expressions `follow` found nothing behind, with the number of steps it had taken. */
+  private readonly nothingBehind = new Map<string, number>();
 
   constructor(private readonly code: string) {
     this.text = maskComments(code);
     this.masked = maskLiterals(code);
     const toks = tokenize(this.masked);
-    this.fns = findFunctions(toks).map((f) => ({ name: f.name, from: toks[f.open]!.pos, to: toks[f.close]!.pos, params: f.params }));
+    this.fns = findFunctions(toks).map((f) => {
+      const last = toks[f.open - 1]!.t === '=>' ? f.open - 2 : f.open - 1;
+      // `x => {`, or `( … ) {` and `( … ): T => {`.
+      const arrow = last === f.open - 2;
+      const single = arrow && toks[last]!.t !== ')' && !(toks[last - 1]?.t === ':' && toks[last - 2]?.t === ')');
+      const open = single ? -1 : parametersBefore(toks, last);
+      let before = (open < 0 ? last : open) - 1;
+      const method = toks[before]?.t === f.name && toks[before - 1]?.t !== 'function';
+      while (/^(?:function|async|\*)$/.test(toks[before]?.t ?? '')) before--;
+      return {
+        // With a return type the finder takes the type for the parameter.
+        name: f.name ?? (arrow && open > 1 && toks[before]?.t === '=' ? toks[before - 1]!.t : null), from: toks[f.open]!.pos, to: toks[f.close]!.pos,
+        params: open < 0 ? f.params : [...f.params, ...patternNames(toks, open)],
+        bare: !method && toks[before]?.t !== ':',
+      };
+    });
+    toks.forEach((tok, i) => {
+      if (tok.t !== '=>' || toks[i + 1]?.t === '{' || i === 0) return;
+      const open = toks[i - 1]!.t === ')' ? toks[i - 1]!.m : -1;
+      const names = toks.slice(open < 0 ? i - 1 : open + 1, i - (open < 0 ? 0 : 1)).filter((x, k, all) => IDENT.test(x.t) && !/^[:.]$/.test(all[k - 1]?.t ?? '')).map((x) => x.t);
+      this.arrows.push({ from: tok.pos, to: tok.pos + 2 + expressionAt(this.text, tok.pos + 2).length, params: names });
+    });
     for (let i = code.indexOf('\n'); i >= 0; i = code.indexOf('\n', i + 1)) this.lineStarts.push(i + 1);
     this.handlers = windowMessageHandlers(code);
   }
@@ -166,7 +219,7 @@ class PageScript {
   }
 
   /** The functions around `at`, innermost first. */
-  private around(at: number): Array<{ from: number; to: number; params: string[] }> {
+  private around(at: number): Scope[] {
     let found = this.aroundCache.get(at);
     if (!found) this.aroundCache.set(at, found = this.fns.filter((f) => f.from < at && at < f.to).sort((a, b) => b.from - a.from));
     return found;
@@ -179,7 +232,7 @@ class PageScript {
   }
 
   /** Every `name = …` of the file, in order; a name out of a pattern is read as the property (`{ hash: h } = location` → `(location).hash`). */
-  private assignments(name: string): Array<Binding & { declares: boolean }> {
+  private assignments(name: string): Assignment[] {
     let all = this.bindingCache.get(name);
     if (all) return all;
     all = [];
@@ -199,6 +252,13 @@ class PageScript {
     for (const m of this.masked.matchAll(new RegExp(`\\b(?:let|var)\\s+${n}\\s*(?::[^=;\\n]{1,60})?;`, 'g'))) {
       all.push({ at: m.index, text: '', declares: true });
     }
+    for (const m of this.masked.matchAll(new RegExp(`\\bfor\\s*(?:await\\s*)?\\(\\s*(?:const|let|var)\\s+${n}\\s+(of|in)(?![\\w$])`, 'g'))) {
+      const list = expressionAt(this.text, m.index + m[0].length);
+      const body = m.index + m[0].length + list.length + 1;
+      const brace = /^\s*\{/.exec(this.masked.slice(body, body + 200));
+      const to = brace ? balancedEnd(this.masked, body + brace[0].length - 1) : body + expressionAt(this.text, body).length + 1;
+      all.push({ at: m.index, text: m[1] === 'of' ? `(${list.trim()})[0]` : "''", declares: true, to });
+    }
     all.sort((a, b) => a.at - b.at);
     this.bindingCache.set(name, all);
     return all;
@@ -211,7 +271,9 @@ class PageScript {
       declaring = new Set(this.assignments(name).filter((b) => b.declares).map((b) => this.around(b.at)[0]?.from ?? -1));
       this.declaringCache.set(name, declaring);
     }
-    for (const f of this.around(at)) {
+    const arrows = this.arrows.filter((f) => f.from < at && at <= f.to && f.params.includes(name));
+    const scopes = arrows.length === 0 ? this.around(at) : [...this.around(at), ...arrows].sort((a, b) => b.from - a.from);
+    for (const f of scopes) {
       if (f.params.includes(name)) return { ...f, param: true };
       if (declaring.has(f.from)) return { ...f, param: false };
     }
@@ -220,13 +282,20 @@ class PageScript {
 
   /** The values `name` can have at `at`: the last one that is sure to be assigned, and those after it that may be. */
   bindings(name: string, at: number): Binding[] {
+    const key = `${at} ${name}`;
+    let found = this.valueCache.get(key);
+    if (!found) this.valueCache.set(key, found = this.findBindings(name, at));
+    return found;
+  }
+
+  private findBindings(name: string, at: number): Binding[] {
     const scope = this.scopeOf(name, at);
     const out: Binding[] = [];
     const place = (p: number): { line: number; column: number } => {
       const line = this.lineAt(p);
       return { line, column: p - this.startOf(line) };
     };
-    const own = this.assignments(name).filter((b) => b.at > scope.from && b.at < at && this.scopeOf(name, b.at).from === scope.from);
+    const own = this.assignments(name).filter((b) => b.at > scope.from && b.at < at && (b.to === undefined || at < b.to) && this.scopeOf(name, b.at).from === scope.from);
     for (const b of own.reverse()) {
       if (b.text !== '') out.push(b);
       const sameFunction = this.around(b.at)[0]?.from === this.around(at)[0]?.from;
@@ -242,7 +311,7 @@ class PageScript {
   /** What the function `name` of the file gives back. */
   private returnsOf(name: string): Binding[] {
     const out: Binding[] = [];
-    for (const f of this.fns.filter((g) => g.name === name)) {
+    for (const f of this.fns.filter((g) => g.name === name && g.bare)) {
       for (const m of this.masked.slice(f.from, f.to).matchAll(/(?<![\w$.])return(?![\w$])/g)) {
         const at = f.from + m.index;
         if (this.around(at)[0]?.from === f.from) out.push({ at, text: expressionAt(this.text, at + 6).trim() });
@@ -315,6 +384,10 @@ class PageScript {
   /** Follow the start of `expr`, read at `at`, to what the attacker writes. */
   follow(expr: string, at: number, steps: Found['steps'] = []): Found | undefined {
     if (steps.length > MAX_DEPTH) return undefined;
+    // Every value a name may have is followed, so many names lead to the same
+    // expression over and over.
+    const key = `${at} ${expr}`;
+    if ((this.nothingBehind.get(key) ?? Infinity) <= steps.length) return undefined;
     for (const operand of starts(expr)) {
       const type = this.source(operand, at);
       if (type) return { line: this.lineAt(at), type, steps };
@@ -330,17 +403,21 @@ class PageScript {
         if (found) return found;
       }
     }
+    this.nothingBehind.set(key, steps.length);
     return undefined;
   }
 
   /** Whether the code around the write checks one of `names`. */
   checks(names: readonly string[], at: number): boolean {
     const text = this.functionText(at);
-    return names.some((name) => {
+    const parsed = names.flatMap((name) => [...text.matchAll(new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)\\s*=\\s*(?:new\\s+(?:window\\.)?URL|URL\\s*\\.\\s*parse)\\(\\s*${escaped(name)}\\s*[,)]`, 'g'))].map((m) => m[1]!));
+    return [...new Set([...names, ...parsed])].some((name) => {
       const n = `(?<![\\w$.])${escaped(name)}`;
       const tests = [
         `${n}\\s*\\??\\.\\s*(?:protocol|origin|host|hostname)(?![\\w$])`,
         `${n}\\s*\\??\\.\\s*startsWith\\(\\s*['"\`](?:/|https?:)`,
+        `new\\s+URL\\(\\s*${n}\\s*(?:,[^()\\n]{0,120})?\\)\\s*\\??\\.\\s*(?:protocol|origin|host|hostname)(?![\\w$])`,
+        `hasOwn(?:Property)?(?:\\s*\\.\\s*call)?\\(\\s*[\\w$.]+\\s*,\\s*${n}\\s*\\)`,
         `${n}\\s*(?:\\[0\\]|\\.charAt\\(0\\))\\s*[!=]==?\\s*['"\`]/`,
         `${n}\\s*\\.\\s*(?:match|search)\\(\\s*/\\^`,
         `${n}\\s*===?\\s*['"\`]`,
