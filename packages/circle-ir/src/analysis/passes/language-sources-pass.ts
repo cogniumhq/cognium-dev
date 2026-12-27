@@ -46,6 +46,7 @@ import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources
 import {
   findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
 } from '../js-stored-content.js';
+import { jsLoopValues } from '../js-loop-values.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
@@ -902,10 +903,6 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       additionalSanitizers.push(
         ...findJavaPathNormalizeStartsWithGuardSanitizers(code),
       );
-      // #239 C4 residual (3.159.0): Path.getFileName() strips path
-      // components — canonical path-traversal sanitizer. #269: also covers
-      // `new File(x).getName()` (java.io.File basename strip).
-      additionalSanitizers.push(...findJavaPathGetFileNameSanitizers(code));
       // cognium-dev#269: `!file.getCanonicalPath().startsWith(base)` reject
       // guard (the java.io.File OWASP-recommended containment defence).
       additionalSanitizers.push(...findJavaCanonicalPathStartsWithGuardSanitizers(code));
@@ -3225,6 +3222,21 @@ function findJavaScriptAssignmentSources(
     if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
   }
 
+  // #1955: `for (const id of req.query.ids)`.
+  for (const v of jsLoopValues(storedContent?.bindings.filter(b => b.type === 'for_in_statement') ?? [], patterns)) {
+    if (sources.some(x => x.line === v.line && x.variable === v.name)) continue;
+    const owner = innermostMethod(types, v.line);
+    sources.push({
+      type: v.type,
+      location: `${v.name} of ${v.text.slice(0, 50)}${v.text.length > 50 ? '...' : ''}`,
+      severity: 'high',
+      line: v.line,
+      confidence: 1.0,
+      variable: v.name,
+      ...(owner !== undefined ? { in_method: owner } : {}),
+    });
+  }
+
   sources.push(...findJavaScriptCallbackParamSources(sourceCode));
   sources.push(...findJavaScriptSubscribeCallbackParamSources(sourceCode));
   sources.push(...findExpressDestructuredRequestSources(sourceCode));
@@ -3295,14 +3307,7 @@ function findJsDestructuredDeclarationSources(
       if (!type) continue;
       const line = b.line;
       if (sources.some(s => s.line === line && s.variable === b.name)) continue;
-      // The innermost function around the declaration, so the name is matched
-      // only to sinks in that function.
-      let owner: { name: string; span: number } | undefined;
-      for (const t of types) for (const m of t.methods) {
-        if (m.start_line > line || m.end_line < line) continue;
-        const span = m.end_line - m.start_line;
-        if (!owner || span < owner.span) owner = { name: m.name, span };
-      }
+      const owner = innermostMethod(types, line);
       sources.push({
         type,
         location: `{ ${b.name} } = ${read}`,
@@ -3310,11 +3315,22 @@ function findJsDestructuredDeclarationSources(
         line,
         confidence: 1.0,
         variable: b.name,
-        ...(owner ? { in_method: owner.name } : {}),
+        ...(owner !== undefined ? { in_method: owner } : {}),
       });
     }
   }
   return sources;
+}
+
+/** The innermost function around `line`, so that a name bound there is matched only to sinks in that function. */
+function innermostMethod(types: readonly TypeInfo[], line: number): string | undefined {
+  let owner: { name: string; span: number } | undefined;
+  for (const t of types) for (const m of t.methods) {
+    if (m.start_line > line || m.end_line < line) continue;
+    const span = m.end_line - m.start_line;
+    if (!owner || span < owner.span) owner = { name: m.name, span };
+  }
+  return owner?.name;
 }
 
 /**
@@ -11053,32 +11069,6 @@ function findJavaPathNormalizeStartsWithGuardSanitizers(
 }
 
 /**
- * Java: `Path.getFileName()` path-traversal sanitizer (cognium-dev #239
- * C4 residual — 3.159.0).
- *
- * `java.nio.file.Path.getFileName()` returns the *last* name in the
- * path (the leaf filename) as a fresh `Path`. Any path-separator
- * content — including `..`/`../` traversal payloads — is stripped
- * because those are separators, not filename characters. Chained with
- * `.toString()` this is the canonical Java stanza for "keep only the
- * user-supplied filename, discard any directory prefix":
- *
- *   String leaf = Paths.get(request.getParameter("f"))
- *                     .getFileName().toString();
- *   Path target = Paths.get(BASE, leaf);            // safe
- *
- * Recognition is conservative and receiver-anchored: the `.getFileName()`
- * call must be chained directly onto `Paths.get(...)` or `Path.of(...)`
- * to distinguish this sanitizer from the *taint source* case of
- * `Part.getFileName()` (Servlet multipart) / `MultipartFile.getFileName()`
- * (Spring) / `MimeBodyPart.getFileName()` (Jakarta Mail), all of which
- * return the attacker-supplied filename and stay tainted.
- *
- * Emits a `path_traversal` + `external_taint_escape` sanitizer on the
- * assignment line and on every subsequent line that references the
- * bound variable (mirrors the `normalize()+startsWith()` emitter shape).
- */
-/**
  * Java: `if (!<file>.getCanonicalPath().startsWith(<base>)) throw/return`
  * canonical-path containment guard (cognium-dev#269). The OWASP-recommended
  * java.io.File defence: resolve the file to its canonical (symlink- and
@@ -11719,67 +11709,6 @@ function findCSharpFullPathStartsWithGuardSanitizers(code: string): TaintSanitiz
       }
     }
   }
-  return sanitizers;
-}
-
-function findJavaPathGetFileNameSanitizers(
-  code: string,
-): TaintSanitizer[] {
-  const sanitizers: TaintSanitizer[] = [];
-  const lines = code.split('\n');
-
-  // <var> = <rhs> where <rhs> contains `.getFileName()` and the chain
-  // that produced its receiver starts with `Paths.get(` or `Path.of(`.
-  // Two-step match keeps the regex simple and avoids nested-paren
-  // counting on the argument to `Paths.get(...)` (which routinely
-  // wraps another call such as `request.getParameter("f")`).
-  const assignmentRe =
-    /^\s*(?:(?:final\s+)?[A-Za-z_][\w.<>?,\s\[\]]*?\s+)?([A-Za-z_]\w*)\s*=\s*(.+?);\s*$/;
-  const rhsHasGetFileNameRe = /\.\s*getFileName\s*\(\s*\)/;
-  const rhsHasPathsChainRe = /\b(?:Paths\s*\.\s*get|Path\s*\.\s*of)\s*\(/;
-  // cognium-dev#269: `new File(<arg>).getName()` — java.io.File.getName()
-  // returns the last path segment (the leaf filename), stripping any directory
-  // prefix and `..` traversal, exactly like nio `Path.getFileName()`. The
-  // receiver must be an inline `new File(...)` to distinguish it from the
-  // *taint-source* `Part.getName()` / `MultipartFile.getName()` cases (the
-  // attacker-supplied upload filename), which have no `new File` receiver.
-  const rhsNewFileGetNameRe = /\bnew\s+File\s*\([\s\S]*\)\s*\.\s*getName\s*\(\s*\)/;
-
-  const candidates: Array<{ line: number; boundVar: string }> = [];
-  for (let i = 0; i < lines.length; i++) {
-    const m = assignmentRe.exec(lines[i]);
-    if (!m) continue;
-    const rhs = m[2];
-    const isNioGetFileName = rhsHasGetFileNameRe.test(rhs) && rhsHasPathsChainRe.test(rhs);
-    const isNewFileGetName = rhsNewFileGetNameRe.test(rhs);
-    if (!isNioGetFileName && !isNewFileGetName) continue;
-    candidates.push({ line: i + 1, boundVar: m[1] });
-  }
-  if (candidates.length === 0) return sanitizers;
-
-  for (const c of candidates) {
-    sanitizers.push({
-      type: 'java_path_get_filename',
-      method: 'getFileName',
-      line: c.line,
-      sanitizes: ['path_traversal', 'external_taint_escape'],
-    });
-    // Emit on every subsequent line that references the sanitized
-    // variable so the sink-site line also carries the sanitizer
-    // stamp (covers `Paths.get(BASE, leaf)`, `Files.newOutputStream(...)`,
-    // `new File(BASE, leaf)`, etc.).
-    const varRefRe = new RegExp(`\\b${c.boundVar}\\b`);
-    for (let l = c.line; l < lines.length; l++) {
-      if (!varRefRe.test(lines[l])) continue;
-      sanitizers.push({
-        type: 'java_path_get_filename',
-        method: 'getFileName',
-        line: l + 1,
-        sanitizes: ['path_traversal', 'external_taint_escape'],
-      });
-    }
-  }
-
   return sanitizers;
 }
 

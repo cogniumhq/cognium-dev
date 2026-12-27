@@ -18,7 +18,7 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks, JS_TAINTED_PATTERNS } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { jsInlineReadOutsideSanitizerCalls, jsSinkCallParts, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
+import { jsInlineReadOutsideSanitizerCalls, jsSinkCallParts, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsLoopSource, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
@@ -41,6 +41,7 @@ import { boundQueryCalls, callsDecidingSink } from '../bound-query.js';
 import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
 import { jsDomHrefFlows } from '../js-dom-href-writes.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
+import type { JsOtherVariable } from '../js-other-variable.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
 import { innermostRangeByLine } from '../../graph/line-range-index.js';
@@ -834,6 +835,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
   readonly name = 'taint-propagation';
   readonly category = 'security' as const;
 
+  /** @param jsOtherVariable JS/TS: tells two variables of one name apart */
+  constructor(private readonly jsOtherVariable?: JsOtherVariable) {}
+
   run(ctx: PassContext): TaintPropagationPassResult {
     const { graph } = ctx;
     const { calls, types } = graph.ir;
@@ -1258,7 +1262,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // scan each sink's call-argument expressions for that variable name as
     // an identifier-boundary match. This is language-agnostic but in practice
     // benefits Python the most because Java sources rarely set `variable`.
-    const exprScanFlows = detectExpressionScanFlows(calls, sources, sinks, sanitizers, constProp.unreachableLines, constProp.tainted, ctx.code, ctx.language, types, jsOperandDropped) ?? [];
+    const exprScanFlows = detectExpressionScanFlows(calls, sources, sinks, sanitizers, constProp.unreachableLines, constProp.tainted, ctx.code, ctx.language, types, jsOperandDropped, this.jsOtherVariable) ?? [];
     for (const f of exprScanFlows) {
       if (flowKeys.has(flowKey(f))) continue;
 
@@ -4224,6 +4228,7 @@ function detectExpressionScanFlows(
   language?: string,
   types?: CircleIR['types'],
   jsOperandDropped?: JsOperandDropped,
+  jsOtherVariable?: JsOtherVariable,
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
 
@@ -4298,8 +4303,9 @@ function detectExpressionScanFlows(
   // Variable-name scan path: only consider sources that carry an explicit
   // variable name. The colocation path below (cognium-dev #83) runs even
   // when this set is empty, so we no longer early-return.
+  // A JS loop name (#1955) lives in its loop only, where the graph follows it.
   const sourcesWithVar = sources.filter((s): s is typeof s & { variable: string } =>
-    typeof s.variable === 'string' && s.variable.length > 0
+    typeof s.variable === 'string' && s.variable.length > 0 && !isJsLoopSource(s)
   );
   // The real sources, before the Python alias expansion below adds to the list.
   const realSourcesWithVar = sourcesWithVar.slice();
@@ -5444,6 +5450,9 @@ function detectExpressionScanFlows(
               }
             }
           }
+
+          // #1963: the same for functions without a name, such as two route handlers.
+          if (!complex && jsOtherVariable?.(source.variable, source.line, sink.line)) continue;
 
           // cognium-dev#752: GraphQL resolver args are seeded by name only; scope
           // them to the resolver (or factory) they came from so a same-named

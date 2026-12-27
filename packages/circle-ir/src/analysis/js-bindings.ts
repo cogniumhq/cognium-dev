@@ -32,7 +32,7 @@ const SCOPES = new Set([...FUNCTIONS, 'program', 'statement_block', 'for_stateme
 const NAMES = new Set(['identifier', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern']);
 
 /** The names a pattern binds or sets; the defaults in it are read, not bound. */
-function patternNames(pattern: SyntaxNode | null, out: SyntaxNode[] = []): SyntaxNode[] {
+export function patternNames(pattern: SyntaxNode | null, out: SyntaxNode[] = []): SyntaxNode[] {
   if (!pattern) return out;
   if (pattern.type === 'identifier' || pattern.type === 'shorthand_property_identifier_pattern') out.push(pattern);
   else if (pattern.type === 'assignment_pattern' || pattern.type === 'object_assignment_pattern') patternNames(pattern.childForFieldName('left'), out);
@@ -80,6 +80,7 @@ export class JsBindings {
   private readonly calls = new Map<number, SyntaxNode[]>();
   private callsByName: Map<string, SyntaxNode[]> | undefined;
   private readonly byUse = new Map<number, JsBinding>();
+  private readonly declarations = new Map<string, { node: SyntaxNode; binding: JsBinding }[]>();
 
   constructor(root: SyntaxNode) {
     const names: SyntaxNode[] = [];
@@ -136,6 +137,9 @@ export class JsBindings {
   /** What a declared name is bound to, given the name where it is declared. */
   declaredAt(name: SyntaxNode): JsBinding | undefined { return this.find(name); }
 
+  /** Every declaration of a name, with what it declares. */
+  declarationsOf(name: string): readonly { node: SyntaxNode; binding: JsBinding }[] { return this.declarations.get(name) ?? []; }
+
   callsOnRow(row: number): readonly SyntaxNode[] { return this.calls.get(row) ?? []; }
 
   private find(name: SyntaxNode): JsBinding | undefined {
@@ -167,14 +171,14 @@ export class JsBindings {
       declared.add(name.id);
       let names = this.scopes.get(scope.id);
       if (!names) this.scopes.set(scope.id, (names = new Map()));
-      const before = names.get(name.text);
-      if (before) {
-        before.changes = true;
-        return before;
-      }
-      const made: JsBinding = { kind, init: init ?? undefined, part, changes: false, scope, uses: [] };
-      names.set(name.text, made);
-      return made;
+      const text = name.text;
+      const before = names.get(text);
+      if (before) before.changes = true;
+      const binding: JsBinding = before ?? { kind, init: init ?? undefined, part, changes: false, scope, uses: [] };
+      names.set(text, binding);
+      const same = this.declarations.get(text);
+      if (same) same.push({ node: name, binding }); else this.declarations.set(text, [{ node: name, binding }]);
+      return binding;
     };
     if (node.type === 'variable_declarator') {
       const name = node.childForFieldName('name');

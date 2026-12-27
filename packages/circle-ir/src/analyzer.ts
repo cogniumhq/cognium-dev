@@ -123,6 +123,7 @@ import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows, reactBlocksJavascriptUrls } from './analysis/jsx-url-attribute-gate.js';
 import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { lazyJsBindings } from './analysis/js-bindings.js';
+import { jsOtherVariable } from './analysis/js-other-variable.js';
 import { jsParamReach } from './analysis/js-param-reach.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
@@ -1775,7 +1776,7 @@ async function analyzeFile(
   if (!disabledPasses.has('library-profile-source-gate'))
     pipeline.add(new LibraryProfileSourceGatePass());
 
-  pipeline.add(new TaintPropagationPass());
+  pipeline.add(new TaintPropagationPass(jsNames && jsOtherVariable(jsNames)));
   pipeline.add(new InterproceduralPass({
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),

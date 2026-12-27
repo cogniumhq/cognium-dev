@@ -176,7 +176,13 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
           ? makeJavaReturnedSourceReaches(graph.ir, ctx.code)
           : null;
 
-        for (const sink of interProc.propagatedSinks) {
+        // #1958: a sink that an escape on its row hides, where the parameter
+        // comes in the error of a `catch`. No other flow follows it there.
+        const reachedByError = isJs && this.jsParamReach
+          ? sinks.filter(s => s.type !== 'external_taint_escape' && interProc.propagatedSinks.some(p => p.line === s.line)
+            && !interProc.propagatedSinks.some(p => p.line === s.line && p.type !== 'external_taint_escape'))
+          : [];
+        for (const sink of [...interProc.propagatedSinks, ...reachedByError]) {
           if (sink.type === 'external_taint_escape') continue;
 
           for (const edge of interProc.callEdges) {
@@ -205,7 +211,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
             // derived from the parameters (`if (file.startsWith(key))
             // fs.readFileSync(`${DIR}/${file}`)` over a directory listing).
             if (isJs && this.jsParamReach &&
-                !this.jsParamReach(method, edge.taintedArgs, sink)) {
+                !this.jsParamReach(method, edge.taintedArgs, sink, reachedByError.includes(sink))) {
               continue;
             }
 
