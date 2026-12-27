@@ -3,7 +3,7 @@
  *
  * `const handler = REGISTRY[req.query.mod]` selects one of the values the
  * program itself wrote into `REGISTRY`. The request picks the key; it does not
- * supply the value. When `REGISTRY` is a top-level `const` object or array
+ * supply the value. When `REGISTRY` is a `const` object or array
  * literal that the file never writes to, the lookup result carries no request
  * data, so it is neither a source nor a taint-carrying def.
  *
@@ -48,21 +48,33 @@ function closeOf(text: string, open: number): number {
   return -1;
 }
 
+/** True when the object or array literal `text` holds strings, numbers and keys, and no name, call or template. */
+function holdsOnlyLiterals(text: string): boolean {
+  const code = text
+    .replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, '0')
+    .replace(/(?<![\w$.])[A-Za-z_$][\w$]*(?=\s*:)/g, '')
+    .replace(/\b(?:true|false|null|undefined)\b/g, '0');
+  return /^[\s\d.,:[\]{}-]*$/.test(code);
+}
+
 /**
- * Names of top-level `const` tables — object or array literals, optionally
+ * Names of `const` tables — object or array literals, optionally
  * wrapped in `Object.freeze(...)` — whose literal text references no request
- * object and which the file never writes to.
+ * object and which the file never writes to. A table declared inside a
+ * function must hold only literals.
  */
 export function constLookupTables(code: string, language: string): Set<string> {
   const out = new Set<string>();
   if (!isJs(language)) return out;
-  const declRe = /^const\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*(Object\.freeze\(\s*)?([{[])/gm;
+  const declRe = /^([ \t]*)const\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*(Object\.freeze\(\s*)?([{[])/gm;
   for (const m of code.matchAll(declRe)) {
-    const name = m[1]!;
+    const name = m[2]!;
     const open = m.index! + m[0].length - 1;
     const close = closeOf(code, open);
     if (close < 0) continue;
     if (REQUEST_REF_RE.test(code.slice(open, close))) continue;
+    // Inside a function the literal could hold a local (`{ a: m }`).
+    if (m[1] !== '' && !holdsOnlyLiterals(code.slice(open, close))) continue;
     const esc = name.replace(/\$/g, '\\$');
     const write = new RegExp(
       `\\b${esc}\\s*(?:\\[[^\\]]*\\]|\\.[\\w$]+)\\s*(?:=(?!=)|\\+=|\\|\\|=|\\?\\?=)` +
@@ -71,7 +83,7 @@ export function constLookupTables(code: string, language: string): Set<string> {
       `|\\bdelete\\s+${esc}\\b`,
     );
     if (write.test(code)) continue;
-    if (!onlyReadByLookup(code, name, m.index! + m[0].indexOf(name, 5))) continue;
+    if (!onlyReadByLookup(code, name, m.index! + m[1]!.length + m[0].slice(m[1]!.length).indexOf(name, 5))) continue;
     out.add(name);
   }
   return out;

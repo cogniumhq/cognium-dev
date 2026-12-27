@@ -27,6 +27,8 @@ import {
   shouldSuppressGatedLoggerLogInjection,
   type InterproceduralResult,
 } from '../interprocedural.js';
+import { boundQueryText, mentionsName, onlyBindsParameters } from '../bound-query.js';
+import type { JsFixedArgument } from '../js-fixed-text.js';
 import { attachSourceLineCode } from '../taint-matcher.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
@@ -63,6 +65,8 @@ export interface InterproceduralOptions {
    * (cognium-dev#137, 3.95.0).
    */
   enableEntryPointGate?: boolean;
+  /** JS/TS: does a call pass a fixed text at a position (`jsFixedArguments`)? */
+  jsFixedArgument?: JsFixedArgument;
   /**
    * JS/TS: whether a parameter of a function, or a value built from it, can
    * be what a sink inside the function receives (cognium-dev#1823). A sink
@@ -77,10 +81,12 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
   readonly category = 'security' as const;
 
   private readonly enableEntryPointGate: boolean;
+  private readonly jsFixedArgument: JsFixedArgument | undefined;
   private readonly jsParamReach: JsParamReach | undefined;
 
   constructor(options?: InterproceduralOptions) {
     this.enableEntryPointGate = options?.enableEntryPointGate ?? true;
+    this.jsFixedArgument = options?.jsFixedArgument;
     this.jsParamReach = options?.jsParamReach;
   }
 
@@ -170,7 +176,13 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
           ? makeJavaReturnedSourceReaches(graph.ir, ctx.code)
           : null;
 
-        for (const sink of interProc.propagatedSinks) {
+        // #1958: a sink that an escape on its row hides, where the parameter
+        // comes in the error of a `catch`. No other flow follows it there.
+        const reachedByError = isJs && this.jsParamReach
+          ? sinks.filter(s => s.type !== 'external_taint_escape' && interProc.propagatedSinks.some(p => p.line === s.line)
+            && !interProc.propagatedSinks.some(p => p.line === s.line && p.type !== 'external_taint_escape'))
+          : [];
+        for (const sink of [...interProc.propagatedSinks, ...reachedByError]) {
           if (sink.type === 'external_taint_escape') continue;
 
           for (const edge of interProc.callEdges) {
@@ -191,14 +203,15 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
             // (`console.error(bold('═══'))`, `console.error(colors.red('Error: …'))`)
             // receives nothing from the tainted parameter (dogfood 2026-11-02).
             if ((language === 'javascript' || language === 'typescript') &&
-                jsSinkArgsAreConstant(graph.ir, method, sink)) {
+                (jsSinkArgsAreConstant(graph.ir, method, sink) || onlyBindsParameters(graph, ctx.code, { parameters: method.parameters, start_line: method.startLine, end_line: method.endLine }, sink,
+                  index => this.jsFixedArgument?.(method.name, edge.callLine - 1, index) ?? false))) {
               continue;
             }
             // cognium-dev#1823: nor does one whose arguments read nothing
             // derived from the parameters (`if (file.startsWith(key))
             // fs.readFileSync(`${DIR}/${file}`)` over a directory listing).
             if (isJs && this.jsParamReach &&
-                !this.jsParamReach(method, edge.taintedArgs, sink)) {
+                !this.jsParamReach(method, edge.taintedArgs, sink, reachedByError.includes(sink))) {
               continue;
             }
 
@@ -1185,6 +1198,8 @@ function sinkVariableConsumingDerived(
   sink: TaintSink,
   derived: Set<string>,
 ): string | undefined {
+  const query = boundQueryText(graph, sink);
+  if (query !== undefined) return [...derived].find(v => mentionsName(query, v));
   for (const u of graph.usesAtLine(sink.line)) {
     if (u.variable && derived.has(u.variable)) return u.variable;
   }

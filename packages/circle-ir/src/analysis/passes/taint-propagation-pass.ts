@@ -18,7 +18,7 @@ import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import { findJavaSpringReturnXSSSinks, JS_TAINTED_PATTERNS } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
-import { jsInlineReadOutsideSanitizerCalls, jsSinkCallParts, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
+import { jsInlineReadOutsideSanitizerCalls, jsSinkCallParts, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsLoopSource, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
 import { isFalsePositive, isCorrelatedPredicateFP, constPropScopedVar } from '../constant-propagation.js';
 import { buildJavaTaintedVars, buildJavaScriptTaintedVars, buildPythonTaintedVars, pythonReadsRequest, buildRustTaintedVars, findPythonTrustBoundaryViolations, findPythonReturnXSSSinks, findJavaWikiPluginReturnXSSSinks } from './language-sources-pass.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
@@ -37,9 +37,11 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
+import { boundQueryCalls, callsDecidingSink } from '../bound-query.js';
 import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
 import { jsDomHrefFlows } from '../js-dom-href-writes.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
+import type { JsOtherVariable } from '../js-other-variable.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
 import { innermostRangeByLine } from '../../graph/line-range-index.js';
@@ -833,6 +835,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
   readonly name = 'taint-propagation';
   readonly category = 'security' as const;
 
+  /** @param jsOtherVariable JS/TS: tells two variables of one name apart */
+  constructor(private readonly jsOtherVariable?: JsOtherVariable) {}
+
   run(ctx: PassContext): TaintPropagationPassResult {
     const { graph } = ctx;
     const { calls, types } = graph.ir;
@@ -1187,7 +1192,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // distinct sink-types at the same call site (e.g. `res.redirect` registered
     // as both `open_redirect` and `crlf`) both survive instead of the second
     // being silently dropped.
-    const arrayFlows = detectArrayElementFlows(calls, sources, sinks, constProp.taintedArrayElements, constProp.unreachableLines, types) ?? [];
+    const arrayFlows = detectArrayElementFlows(calls, sources, sinks, constProp.taintedArrayElements, constProp.unreachableLines, types, ctx.language) ?? [];
     for (const f of arrayFlows) {
       pushIfNew(f);
     }
@@ -1257,7 +1262,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // scan each sink's call-argument expressions for that variable name as
     // an identifier-boundary match. This is language-agnostic but in practice
     // benefits Python the most because Java sources rarely set `variable`.
-    const exprScanFlows = detectExpressionScanFlows(calls, sources, sinks, sanitizers, constProp.unreachableLines, constProp.tainted, ctx.code, ctx.language, types, jsOperandDropped) ?? [];
+    const exprScanFlows = detectExpressionScanFlows(calls, sources, sinks, sanitizers, constProp.unreachableLines, constProp.tainted, ctx.code, ctx.language, types, jsOperandDropped, this.jsOtherVariable) ?? [];
     for (const f of exprScanFlows) {
       if (flowKeys.has(flowKey(f))) continue;
 
@@ -2593,7 +2598,7 @@ function detectCollectionFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -2811,6 +2816,7 @@ function detectArrayElementFlows(
   taintedArrayElements: Map<string, Set<string>>,
   unreachableLines: Set<number>,
   types?: CircleIR['types'],
+  language?: string,
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
   const callsByLine = new Map<number, typeof calls>();
@@ -2822,7 +2828,7 @@ function detectArrayElementFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -3007,7 +3013,7 @@ function detectParameterSinkFlows(
   const codeLines = isJs && typeof code === 'string' ? code.split('\n') : undefined;
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    let callsAtSink: readonly CircleIR['calls'][0][] = callsByLine.get(sink.line) ?? [];
+    let callsAtSink: readonly CircleIR['calls'][0][] = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
     // JS/TS (cognium-dev#1823): only the sink call, and the calls inside it,
     // pass a parameter to the sink.
     if (isJs) callsAtSink = jsSinkCallParts(callsAtSink, sink, codeLines?.[sink.line - 1]);
@@ -4151,6 +4157,45 @@ function redosColocatedInPatternArg(
 }
 
 /**
+ * #1893: for a JS/TS source and a query with an array of bound values on the
+ * same line (`db.query(sql, [req.query.id])`): the source is read outside the
+ * query text, as a bound value or in another statement of the line. A source
+ * named by its assignment (`rows = await db.query(…)`) is judged by the reads
+ * that `lineSources` name.
+ */
+function readBesideQueryText(
+  source: CircleIR['taint']['sources'][number],
+  sink: CircleIR['taint']['sinks'][number],
+  calls: CircleIR['calls'],
+  lineSources: CircleIR['taint']['sources'],
+): boolean {
+  const bound = boundQueryCalls(sink, calls);
+  if (bound.length === 0) return false;
+  const readOf = (s: CircleIR['taint']['sources'][number]): string => {
+    const loc = s.location ?? '';
+    const at = loc.lastIndexOf(' in ');
+    return (at >= 0 ? loc.slice(0, at) : loc).replace(/\.\.\.$/, '').trim();
+  };
+  const isAssignment = (expr: string): boolean => /^[\w$]+\s*=(?![=>])/.test(expr);
+  const args = (query: boolean): string[] => bound.flatMap(c => c.arguments)
+    .filter(a => (sink.argPositions ?? []).includes(a.position) === query).map(a => a.expression ?? '');
+  const holds = (query: boolean, expr: string): boolean => args(query).some(a => a.includes(expr));
+  const expr = readOf(source);
+  if (source.type === 'interprocedural_param') {
+    // `any v in run`: the parameter `v` of a one-line function.
+    const name = new RegExp(`(?<![\\w$.])${(expr.split(/\s+/).pop() ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`);
+    const reads = (query: boolean): boolean => args(query).some(a => name.test(maskJsLiterals(a) ?? a));
+    return !reads(true) && reads(false);
+  }
+  if (expr.length < 3) return false;
+  if (isAssignment(expr)) {
+    const reads = lineSources.map(readOf).filter(e => !isAssignment(e));
+    return reads.length > 0 && !reads.some(r => holds(true, r));
+  }
+  return !holds(true, expr) && (holds(false, expr) || /^[\w$]+(?:\??\.[\w$]+|\[[^\]]*\])+$/.test(expr));
+}
+
+/**
  * #1305: true when a `catch (` clause on `raw` (one source line) lies between
  * the sink call at `sinkCol` and every occurrence of the source expression
  * `expr`: the two are in different parts of a one-line `try { … } catch (e)
@@ -4183,6 +4228,7 @@ function detectExpressionScanFlows(
   language?: string,
   types?: CircleIR['types'],
   jsOperandDropped?: JsOperandDropped,
+  jsOtherVariable?: JsOtherVariable,
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
 
@@ -4206,7 +4252,13 @@ function detectExpressionScanFlows(
   const goFnRanges = methodRanges(['go']);
   const goFnStart = (line: number): number => enclosingStart(goFnRanges, line);
   const pyFnRanges = methodRanges(['python']);
-  const pyFnStart = (line: number): number => enclosingStart(pyFnRanges, line);
+  // Asked for each source and sink pair of the file, so each line is looked up once.
+  const pyFnStarts = new Map<number, number>();
+  const pyFnStart = (line: number): number => {
+    let start = pyFnStarts.get(line);
+    if (start === undefined) pyFnStarts.set(line, (start = enclosingStart(pyFnRanges, line)));
+    return start;
+  };
 
   // cognium-dev#530 — the same gate for C#, used by the builder seeding below.
   // Available only since #539 made C# method ranges actually populate; before
@@ -4257,8 +4309,9 @@ function detectExpressionScanFlows(
   // Variable-name scan path: only consider sources that carry an explicit
   // variable name. The colocation path below (cognium-dev #83) runs even
   // when this set is empty, so we no longer early-return.
+  // A JS loop name (#1955) lives in its loop only, where the graph follows it.
   const sourcesWithVar = sources.filter((s): s is typeof s & { variable: string } =>
-    typeof s.variable === 'string' && s.variable.length > 0
+    typeof s.variable === 'string' && s.variable.length > 0 && !isJsLoopSource(s)
   );
   // The real sources, before the Python alias expansion below adds to the list.
   const realSourcesWithVar = sourcesWithVar.slice();
@@ -5298,7 +5351,7 @@ function detectExpressionScanFlows(
 
   for (const sink of sinks) {
     if (unreachableLines.has(sink.line)) continue;
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsByLine.get(sink.line) ?? [], language);
 
     for (const call of callsAtSink) {
       for (const arg of call.arguments) {
@@ -5403,6 +5456,9 @@ function detectExpressionScanFlows(
               }
             }
           }
+
+          // #1963: the same for functions without a name, such as two route handlers.
+          if (!complex && jsOtherVariable?.(source.variable, source.line, sink.line)) continue;
 
           // cognium-dev#752: GraphQL resolver args are seeded by name only; scope
           // them to the resolver (or factory) they came from so a same-named
@@ -5640,6 +5696,8 @@ function detectExpressionScanFlows(
       // argument: `new RegExp(req.query.p)`, not `req.query.p.match(/x/)` or
       // Java `request.getParameter("x").matches("[a-z]+")`.
       if (sink.type === 'redos' && !redosColocatedInPatternArg(source, sink, calls)) continue;
+      // #1893: beside an array of bound values only the query text counts.
+      if ((language === 'javascript' || language === 'typescript') && readBesideQueryText(source, sink, calls, colocSources)) continue;
       // cognium-dev#1156 — sink nested only inside `.parse(` args (same line).
       const colocLineText = (sink as { code?: string }).code ?? '';
       if (
