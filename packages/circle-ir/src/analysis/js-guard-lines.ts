@@ -24,6 +24,11 @@ export interface JsRejectGuard {
    * character. A list, or a pattern of letters and digits, cannot.
    */
   admitsPercent?: boolean;
+  /**
+   * The guard checks a pattern (`/^[\w-]+$/`), not a list: the value can still
+   * be the name of any program (cognium-dev#1848).
+   */
+  byPattern?: boolean;
 }
 
 /** How a statement reads a value no guard cleans: as it is, or only through an HTML encoder. */
@@ -780,6 +785,10 @@ function continuedFrom(code: readonly string[], l: number, join = ' '): string {
 export interface JsGuardLines {
   /** 1-based lines a guard covers whole. */
   covered: Set<number>;
+  /** 1-based lines covered whole where a name read is guarded only by a pattern. */
+  patternOnly: Set<number>;
+  /** 1-based line → the names guarded on it by a list, not only by a pattern. */
+  listGuarded: Map<number, Set<string>>;
   /** 1-based line → the names guarded on it, covered or not. */
   guarded: Map<number, Set<string>>;
   /**
@@ -805,9 +814,11 @@ export function jsGuardCoveredLines(
   scope?: { code: string } & JsGuardTaintScope,
 ): JsGuardLines {
   const covered = new Set<number>();
+  const patternOnly = new Set<number>();
   const guardedOut = new Map<number, Set<string>>();
   const readsBelow = new Map<number, ReadsBelow>();
-  if (guards.length === 0) return { covered, guarded: guardedOut, readsBelow };
+  const listOut = new Map<number, Set<string>>();
+  if (guards.length === 0) return { covered, patternOnly, listGuarded: listOut, guarded: guardedOut, readsBelow };
   const handlerRanges = scope ? jsExpressInlineHandlerLineRanges(scope.code) : [];
   const taintForGuard = (g: JsRejectGuard): JsGuardTaint => {
     if (!scope || handlerRanges.length === 0) return taint;
@@ -896,6 +907,11 @@ export function jsGuardCoveredLines(
       let fixedHere = fixedAt.get(l);
       if (!fixedHere) fixedAt.set(l, (fixedHere = new Set()));
       for (const n of fixed) fixedHere.add(n);
+      if (!g.byPattern) {
+        let listAt = listOut.get(l + 1);
+        if (!listAt) listOut.set(l + 1, (listAt = new Set()));
+        for (const n of guarded) listAt.add(n);
+      }
       depth += depthChange(text);
       if (depth < 0) break;
     }
@@ -922,7 +938,12 @@ export function jsGuardCoveredLines(
     const text = jsWithoutFunctions(whole, first < 0 ? whole.length : first);
     const clean = new Set([...names, ...(fixedAt.get(l) ?? [])]);
     if (clean.size > 0) guardedOut.set(l + 1, clean);
-    if ([...names].some(n => jsReadsName(text, n)) && !readsUnguarded(text, clean, lineTaint)) covered.add(l + 1);
+    const read = [...names].filter(n => jsReadsName(text, n));
+    if (read.length > 0 && !readsUnguarded(text, clean, lineTaint)) {
+      covered.add(l + 1);
+      const byList = listOut.get(l + 1);
+      if (read.some(n => !byList?.has(n))) patternOnly.add(l + 1);
+    }
     const below = text.indexOf('\n');
     if (below >= 0 && readsUnguarded(text.slice(below), clean, lineTaint)) {
       const raw = lines.slice(l, l + whole.split('\n').length).join('\n');
@@ -931,7 +952,7 @@ export function jsGuardCoveredLines(
       readsBelow.set(l + 1, html === undefined || readsUnguarded(html, clean, lineTaint) ? 'raw' : 'html-encoded');
     }
   }
-  return { covered, guarded: guardedOut, readsBelow };
+  return { covered, patternOnly, listGuarded: listOut, guarded: guardedOut, readsBelow };
 }
 
 /**
