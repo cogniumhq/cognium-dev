@@ -54,7 +54,32 @@ test('generated pages and selectors: every match is a candidate', () => {
   assert.ok(matches > 1000, `${matches} matches`);
 });
 
-test('style risks: rules read once give what a list of rules gives, rule by rule', () => {
+test('style risks: a rule counts for the elements its last compound agrees with, and for no other', () => {
+  const page = parseHtml('<div class="Outer wrap"><nav id="Top" class="Menu a"><a href="/" class="b">Home</a></nav></div>', 'i.html');
+  const nav = page.nodes.find((n) => n.tag === 'nav')!;
+  const hide = { display: 'none' };
+  const risksOf = (selector: string, declarations: Record<string, string>) =>
+    labelInName(nav, 'x', [rule(selector, declarations)], 0).styleRisks.map((r) => `${r.kind} ${r.on}`);
+  const expected: [string, Record<string, string>, string[]][] = [
+    // classes and ids are compared in their own case
+    ['.Menu', hide, ['hides self']], ['.menu', hide, []],
+    ['#Top', hide, ['hides self']], ['#top', hide, []],
+    // one agreeing part of the compound is not enough
+    ['.Menu.a', hide, ['hides self']], ['.a.b', hide, []], ['#Top.b', hide, []], ['a.Menu', hide, []], ['a[title]', hide, []],
+    // each place an element can have
+    ['.b', hide, ['hides descendant']], ['.Outer', hide, ['hides ancestor']], ['.wrap, .a, .b', hide, ['hides self', 'hides descendant', 'hides ancestor']],
+    // a font set on an ancestor is not reported, one set on the element or inside it is
+    ['.Menu', { 'font-family': 'Icons' }, ['font self']], ['.b', { font: '12px Icons' }, ['font descendant']], ['.Outer', { 'font-family': 'Icons' }, []],
+    // no one key: every element is tested
+    ['*', hide, ['hides self', 'hides descendant', 'hides ancestor']], ['[href]', hide, ['hides descendant']],
+  ];
+  for (const [selector, declarations, risks] of expected) assert.deepEqual(risksOf(selector, declarations), risks, `${selector} ${JSON.stringify(declarations)}`);
+  // a name every object has is no attribute key: the rule is filed for every element
+  const inherited = new TextRules([rule('[constructor]', hide)]);
+  for (const n of page.nodes) assert.equal(inherited.on(n).length, 1, n.tag);
+});
+
+test('style risks: rules read once give what a list of rules gives, rule by rule', { timeout: 30_000 }, () => {
   let risks = 0;
   for (let seed = 1; seed <= 40; seed++) {
     const p = parseHtml(generatedPage(seed), 'i.html');
