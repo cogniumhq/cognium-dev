@@ -905,8 +905,9 @@ export function analyzeInterprocedural(
 
           // These sinks are now reachable via inter-procedural flow
           for (const sink of methodSinks) {
-            // Check if not already in the list
-            if (!propagatedSinks.some(s => s.line === sink.line)) {
+            // Check if not already in the list. An escape through another call
+            // on the line (`throw new Error(cmd)`) is not this sink (#1958).
+            if (!propagatedSinks.some(s => s.line === sink.line && s.type !== 'external_taint_escape')) {
               propagatedSinks.push({
                 ...sink,
                 confidence: sink.confidence * 0.85, // Slightly lower confidence for inter-proc

@@ -24,7 +24,9 @@
  * callback given one (`key.split(',').map(f => …)`, `fs.readFile(key, (e, d) => …)`),
  * the parameters of a function of the file called with one, and the receiver
  * and the other arguments of a call that is given one, unless the call is
- * known to only read them (`file.startsWith(key)`, `path.join(DIR, key)`).
+ * known to only read them (`file.startsWith(key)`, `path.join(DIR, key)`), and
+ * the error a `catch` gets, when its `try` block throws one or gives one to such
+ * a call or to `JSON.parse` (`throw new Error(cmd)`, `run(cmd)`).
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
@@ -146,6 +148,17 @@ function parametersOf(func: SyntaxNode): SyntaxNode[] {
   return params.namedChildren.filter((p): p is SyntaxNode => !!p && p.type !== 'comment');
 }
 
+/** The names that the `catch` clauses around `node`, inside `func`, give to an error thrown there. */
+function caughtBy(node: SyntaxNode, func: SyntaxNode): SyntaxNode[] {
+  const out: SyntaxNode[] = [];
+  for (let at = node, up = node.parent; up && at.id !== func.id; at = up, up = up.parent) {
+    if (up.type === 'try_statement' && up.childForFieldName('body')?.id === at.id) {
+      patternNames(up.childForFieldName('handler')?.childForFieldName('parameter') ?? null, out);
+    }
+  }
+  return out;
+}
+
 /** The object a write lands on: `a` for `a.b[c] = …`, `this` for `this.x = …`. */
 function rootOf(node: SyntaxNode | null): SyntaxNode | null {
   let at = unwrapJs(node);
@@ -208,6 +221,9 @@ function reaches(
         if (right && left) writes.push({ from: [right], to: patternNames(left) });
         break;
       }
+      case 'throw_statement':
+        writes.push({ from: node.namedChildren.filter((c): c is SyntaxNode => !!c), to: caughtBy(node, func) });
+        break;
       case 'call_expression':
       case 'new_expression': {
         const callee = unwrapJs(node.childForFieldName(node.type === 'new_expression' ? 'constructor' : 'function'));
@@ -234,6 +250,8 @@ function reaches(
           const to = [receiver, ...values].map(rootOf).filter((t): t is SyntaxNode => !!t && (NAMES.has(t.type) || t.type === 'this'));
           writes.push({ from, to });
         }
+        // #1958: a call may also throw what it was given; `JSON.parse` quotes it.
+        if (!readOnly || name === 'parse') writes.push({ from, to: caughtBy(node, func) });
         break;
       }
     }
