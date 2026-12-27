@@ -90,6 +90,8 @@ describe('#1924 server code', () => {
     ['a response, raw beside escapeHtml', '  res.send(\n    escapeHtml(id) + q\n  );', 'xss'],
     ['a raw part of a list', '  const list = [q];\n  res.send(\n    list.map((r) => `<li>${escapeHtml(r)}${r}</li>`).join("")\n  );', 'xss'],
     ['a raw choice', '  res.send(\n    id ? escapeHtml(id) : q\n  );', 'xss'],
+    ['a raw value in the first of two calls on the row', '  res.write(q); res.write(\n    escapeHtml(id)\n  );', 'xss'],
+    ['a raw arm in a list', '  res.send(\n    [escapeHtml(id), ok ? q : ""].join("")\n  );', 'xss'],
     ['the host of a request', '  http.request(\n    {\n      hostname: q,\n      headers: { a: q },\n    },\n    done\n  );', 'ssrf'],
   ])('reports %s', async (_name, body, type) => {
     expect(await sinkTypes(server(body))).toContain(type);
