@@ -126,6 +126,7 @@ const ORDER = "'SELECT * FROM t WHERE id = ? ORDER BY ' + ";
 const by = (text: string): string => `await db.query(${ORDER}${text}, [id]);`;
 const LISTS = "const SORTS = ['name', 'age'];\nconst ALLOWED = new Set(['name', 'age']);\nconst COLUMNS = { name: 'name', age: 'age' };";
 const RUN = 'function run(sql, value) {\n  return db.query(sql, [value]);\n}\n';
+const RUN_ROWS = 'function run(sql, value) {\n  return db.query(\n    sql,\n    [value],\n  );\n}\n';
 const RUN_LINE = 'function run(sql, value) { return db.query(sql, [value]); }\n';
 const ROWS = 'async function rows(sql, a, b) {\n  const [found] = await db.query(sql, [a, b]);\n  return found;\n}\n';
 const LIST_BY = "async function list(order, key) { const sql = 'SELECT * FROM t WHERE id = ? ORDER BY ' + order; return db.query(sql, [key]); }\n";
@@ -159,6 +160,7 @@ describe('#1893 a request value that only chooses, counts or is checked', () => 
     ['names of the program that the body has', `const cols = [...ALLOWED].filter((k) => k in req.body);\n  ${SET}`, `const cols = Object.keys(req.body).filter((k) => k);\n  ${SET}`],
     ['keys that a loop lets through', `const where = [];\n  for (const [k, v] of Object.entries(req.query)) {\n    if (!ALLOWED.has(k)) continue;\n    where.push(k + ' = ?');\n  }\n  ${WHERE}`, `const where = [];\n  for (const [k, v] of Object.entries(req.query)) {\n    if (!ALLOWED.has(v)) continue;\n    where.push(k + ' = ?');\n  }\n  ${WHERE}`],
     ['the value beside a key that a loop lets through', `const where = [];\n  for (const k of Object.keys(req.query)) {\n    if (!ALLOWED.has(k)) continue;\n    where.push(k + ' = ?');\n  }\n  ${WHERE}`, `const where = [];\n  for (const [k, v] of Object.entries(req.query)) {\n    if (!ALLOWED.has(k)) continue;\n    where.push(k + ' = ' + v);\n  }\n  ${WHERE}`],
+    ['a call over several rows', "await db.query(\n    'SELECT * FROM t WHERE a = ? ORDER BY ' +\n      (COLUMNS[m] || 'name'),\n    [\n      m,\n      req.query.z,\n    ],\n  );", "await db.query(\n    'SELECT * FROM t WHERE a = ? ORDER BY ' +\n      (COLUMNS[m] || m),\n    [\n      id,\n    ],\n  );"],
     ['conditions of a callback', `const where = [];\n  ['a', 'b'].forEach((k) => { if (req.query[k]) where.push(k + ' = ?'); });\n  ${WHERE}`, `const where = [];\n  Object.keys(req.query).forEach((k) => { where.push(k + ' = ?'); });\n  ${WHERE}`],
   ])('%s', async (_name, quiet, raw) => {
     expect(await reported(handler(quiet, LISTS), 'javascript')).toBe(false);
@@ -174,6 +176,7 @@ describe.each<[string, boolean, string]>([
   it.each<[string, string, string, string]>([
     ['the query is given', RUN, "await run('SELECT * FROM t WHERE a = ?', m);", "await run('SELECT * FROM t WHERE a = ' + m, id);"],
     ['the query is given to one line', RUN_LINE, "await run('SELECT * FROM t WHERE a = ?', m);", "await run('SELECT * FROM t WHERE a = ' + m, id);"],
+    ['the query is given, over several rows', RUN_ROWS, "await run(\n    'SELECT * FROM t WHERE a = ?',\n    m,\n  );", "await run(\n    'SELECT * FROM t WHERE a = ' + m,\n    id,\n  );"],
     ['the query is given in a local', RUN, "const sql = 'SELECT * FROM t WHERE a = ?';\n  await run(sql, m);", "const sql = 'SELECT * FROM t WHERE a = ' + m;\n  await run(sql, id);"],
     ['rows of a given query', ROWS, "await rows('SELECT * FROM t WHERE a = ? AND b = ?', m, id);", "await rows('SELECT * FROM t WHERE c = ? AND b = ? AND a = ' + m, id, id);"],
     ['a part of the query is given', LIST_BY, "await list('name', m);", 'await list(m, id);'],
