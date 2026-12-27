@@ -2119,11 +2119,10 @@ function isLoopName(def: DFGDef, lineText: (line: number) => string | undefined)
 }
 
 /** Does a line read `via` only beside the value that it gives `def`? */
-function valueLacksUse(def: DFGDef, via: string, lineText: (line: number) => string | undefined, jsLike: boolean): boolean {
+function valueLacksUse(def: DFGDef, via: string, row: RowScan, lineText: (line: number) => string | undefined, jsLike: boolean): boolean {
   // #490: the graph links a use to every definition on its line; on a line
   // with a second statement the link holds only when the use is in the
   // definition's own statement.
-  const row = rowScan((lineText(def.line) ?? '').trim());
   if ((row.hasSecond ??= hasSecondStatement(row.code)) && lineDefinitionLacksUse(row, def.variable, via)) return true;
 
   // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
@@ -2175,10 +2174,15 @@ function propagateThroughChains(
   // Does the value of a definition leave out what its line reads? A name with
   // many definitions reaches each of them from all the ones before.
   const unread = new Map<string, boolean>();
+  const rows = new Map<number, RowScan>();
   const isUnread = (def: DFGDef, via: string, lineAt: (line: number) => string | undefined): boolean => {
     const key = `${def.id}:${via}`;
     let known = unread.get(key);
-    if (known === undefined) unread.set(key, (known = valueLacksUse(def, via, lineAt, jsLike)));
+    if (known === undefined) {
+      let row = rows.get(def.line);
+      if (!row) rows.set(def.line, (row = rowScan((lineAt(def.line) ?? '').trim())));
+      unread.set(key, (known = valueLacksUse(def, via, row, lineAt, jsLike)));
+    }
     return known;
   };
 
