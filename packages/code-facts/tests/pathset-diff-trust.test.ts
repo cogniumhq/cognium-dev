@@ -8,13 +8,13 @@ import { readTree, runPathSetDiff, runRemedyClass } from '../src/index.js';
  * L2 hermetic E2E for the trust boundary of `path-set-diff` (design:
  * docs/test-design/pathset-diff-trust.md).
  *
- * `path-set-diff` is the capability conformis `drivers/static-code` runs
- * first and hands to `remedy-class` as `pathSet`. Its anchors are the wire
+ * A caller can hand the result of `path-set-diff` to `remedy-class` as
+ * `pathSet`. Its anchors are the wire
  * a consumer pins by digest, so this suite pins what the prior wrapper
  * suite did not: symlinked trees are never followed into, an empty pair
  * is an explicit all-zero `site` (never a missing anchor), anchor digests
  * move only on the files the anchor read, a `pathSet` from another pair
- * or another CWE is refused (TA-4 is the pinned defect), and member order
+ * or another CWE is refused, and member order
  * on disk never changes the answer.
  */
 
@@ -165,15 +165,14 @@ describe('TA-pathset-diff-trust-4: a pathSet from another pair or CWE is refused
     expect(entriesOf(ps79)).toHaveLength(0);
     await expect(runRemedyClass(fixedPair, { table: TABLE }, { cwe: 89, language: 'java', pathSet: ps79 }))
       .rejects.toThrow(/table is CWE-89, path set is CWE-79/);
-    // The same-run reuse the consumer relies on still yields the row.
+    // Reuse within the same run still yields the row.
     const ok = await runRemedyClass(fixedPair, { table: TABLE }, { cwe: 89, language: 'java', pathSet: psFixed });
     expect(entriesOf(ok)[0].observation).toMatchObject({ match: 'S89-1' });
   });
 
-  // Pinned defect cognium-dev#1804: a same-CWE pathSet computed for a
-  // different pair is currently joined silently and reports sinks:0.
-  // Flip to a plain rejects assertion when the wrapper refuses it.
-  it.fails('refuses a stale pathSet from a different pair instead of reporting zero sinks', async () => {
+  // #1804: a same-CWE pathSet computed for a different pair used to join
+  // silently and report sinks:0.
+  it('refuses a stale pathSet from a different pair instead of reporting zero sinks', async () => {
     const stale = await runPathSetDiff(openPair, {}, { cwe: 89, language: 'java' });
     await expect(runRemedyClass(fixedPair, { table: TABLE }, { cwe: 89, language: 'java', pathSet: stale }))
       .rejects.toThrow(/pathSet.*(different|stale|mismatch|does not match)/i);
