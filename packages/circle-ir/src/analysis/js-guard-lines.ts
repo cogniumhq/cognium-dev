@@ -8,6 +8,7 @@
  */
 
 import type { SinkType, TaintFlowInfo } from '../types/index.js';
+import { expressRegistrations } from './js-express-handlers.js';
 import { maskJsLiterals } from './js-operand-text.js';
 
 /** A reject guard: the line where its body ends (0-based) and the names it tests. */
@@ -51,11 +52,98 @@ export interface JsGuardTaint {
   readsSource: (text: string) => boolean;
 }
 
-/** `[const] name =` at the start of a line: the name a source on that line assigns. */
-const ASSIGNED_NAME = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=(?![=>])/;
+const DECLARES = /^\s*(?:const|let|var)\s/;
+const STARTS_WITH_NAME = /^\s*([A-Za-z_$][\w$]*)/;
+
+/** A name a line assigns, and the text assigned. */
+interface Assigned { name: string; value: string }
+
+/**
+ * The names assigned by the statement a line starts with: `name = …`, and each
+ * declarator of `const a = …, b: T = …` (#1881). A comma or bracket in a
+ * string does not count, and a comma in a type (`Map<string, string>`) does
+ * not start a declarator, because no `=`, `:` or `,` follows the name after it.
+ */
+function assignedNames(line: string): Assigned[] {
+  const code = maskJsLiterals(line) ?? line;
+  const keyword = DECLARES.exec(code)?.[0].length ?? 0;
+  const out: Assigned[] = [];
+  let depth = 0;
+  let start = keyword;
+  let equals = -1;
+  const close = (end: number): void => {
+    const name = equals < 0 ? undefined : STARTS_WITH_NAME.exec(code.slice(start, equals));
+    if (name) {
+      // Only a type may stand between the name and its `=`: `a.b = …` and `a += …` assign something else.
+      const between = code.slice(start + name[0].length, equals).trimStart();
+      if (between === '' || between[0] === ':') out.push({ name: name[1]!, value: line.slice(equals + 1, end) });
+    }
+    start = end + 1;
+    equals = -1;
+  };
+  for (let i = keyword; i < code.length; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth !== 0) continue;
+    else if (c === ';') { close(i); return out; }
+    else if (c === '=' && equals < 0) {
+      if (code[i + 1] === '>' || code[i + 1] === '=') i++;
+      else equals = i;
+    } else if (c === ',' && keyword > 0 && startsDeclarator(code, i + 1)) close(i);
+  }
+  close(code.length);
+  return out;
+}
+
+/** True when a declarator can start at `at`: a name with `=`, `:`, `,`, `;` or the end of the line after it. */
+function startsDeclarator(code: string, at: number): boolean {
+  let i = at;
+  while (code[i] === ' ' || code[i] === '\t') i++;
+  const from = i;
+  while (isIdentChar(code[i])) i++;
+  if (i === from) return false;
+  while (code[i] === ' ' || code[i] === '\t' || code[i] === '\r') i++;
+  return i >= code.length || '=:,;'.includes(code[i]!);
+}
 
 /** A request header or parameter read by call: `req.get('x-m')`, `req.header('x-m')`, Koa's `ctx.get('x-m')`. */
 const REQUEST_READ_CALL = /\b(?:req|request|ctx)\s*\.\s*(?:get|header|param)\s*\(/;
+
+/** 0-based inclusive line range of one Express inline route callback. */
+export interface JsHandlerLineRange { from: number; to: number }
+
+/** Inputs to rebuild taint per Express handler (#1880). */
+export interface JsGuardTaintScope {
+  tracked: Iterable<string>;
+  /** 1-based introduction lines per tracked name; scopes handler taint (#1880). */
+  trackedAt?: ReadonlyMap<string, readonly number[]>;
+  sources: ReadonlyArray<{ line: number; variable?: string | null }>;
+  readsSource: (text: string) => boolean;
+}
+
+function lineIndexAt(code: string, offset: number): number {
+  return code.slice(0, offset).split('\n').length - 1;
+}
+
+/** Inline `app.get(…, (req, res) => { … })` callbacks as 0-based line ranges. */
+export function jsExpressInlineHandlerLineRanges(code: string): JsHandlerLineRange[] {
+  const { inline } = expressRegistrations(code);
+  return inline.map(([start, end]) => ({
+    from: lineIndexAt(code, start),
+    to: lineIndexAt(code, end),
+  }));
+}
+
+function handlerForLine(line0: number, ranges: readonly JsHandlerLineRange[]): JsHandlerLineRange | undefined {
+  return ranges.find(r => line0 >= r.from && line0 <= r.to);
+}
+
+function lineInHandler(line1: number, handler?: JsHandlerLineRange): boolean {
+  if (!handler) return true;
+  const line0 = line1 - 1;
+  return line0 >= handler.from && line0 <= handler.to;
+}
 
 /**
  * The unchecked values for every JS/TS reject guard of a file: the names the
@@ -64,22 +152,48 @@ const REQUEST_READ_CALL = /\b(?:req|request|ctx)\s*\.\s*(?:get|header|param)\s*\
  * by call (`const h = req.header('x-m')`), which is also read as a source in
  * place. One set for all guards, so none of them misses a value another one
  * counts.
+ *
+ * With `handler`, only sources and request reads in that Express callback count
+ * (#1880): a name assigned from the request in another route is out of scope.
  */
 export function jsGuardTaint(
   code: string,
   tracked: Iterable<string>,
   sources: ReadonlyArray<{ line: number; variable?: string | null }>,
   readsSource: (text: string) => boolean,
+  handler?: JsHandlerLineRange,
+  trackedAt?: ReadonlyMap<string, readonly number[]>,
 ): JsGuardTaint {
   const lines = code.split('\n');
-  const tainted = new Set(tracked);
-  for (const s of sources) {
-    const name = s.variable ?? ASSIGNED_NAME.exec(lines[s.line - 1] ?? '')?.[1];
-    if (name) tainted.add(name);
+  const tainted = new Set<string>();
+  if (!handler) {
+    for (const n of tracked) tainted.add(n);
+  } else if (trackedAt) {
+    for (const [n, introLines] of trackedAt) {
+      for (const line of introLines) {
+        if (lineInHandler(line, handler)) {
+          tainted.add(n);
+          break;
+        }
+      }
+    }
   }
-  for (const line of lines) {
-    const assigned = ASSIGNED_NAME.exec(line);
-    if (assigned && REQUEST_READ_CALL.test(line.slice(assigned[0].length))) tainted.add(assigned[1]!);
+  for (const s of sources) {
+    if (!lineInHandler(s.line, handler)) continue;
+    if (s.variable) {
+      tainted.add(s.variable);
+      continue;
+    }
+    // The names whose own value reads the source. When the text does not show which one, all of them.
+    const names = assignedNames(lines[s.line - 1] ?? '');
+    const reading = names.filter(({ value }) => readsSource(value) || REQUEST_READ_CALL.test(value));
+    for (const { name } of reading.length > 0 ? reading : names) tainted.add(name);
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (handler && (i < handler.from || i > handler.to)) continue;
+    const line = lines[i]!;
+    if (!REQUEST_READ_CALL.test(line)) continue;
+    for (const { name, value } of assignedNames(line)) if (REQUEST_READ_CALL.test(value)) tainted.add(name);
   }
   return { tainted, readsSource: text => readsSource(text) || REQUEST_READ_CALL.test(text) };
 }
@@ -697,6 +811,7 @@ export function jsGuardCoveredLines(
   lines: readonly string[],
   guards: readonly JsRejectGuard[],
   taint: JsGuardTaint,
+  scope?: { code: string } & JsGuardTaintScope,
 ): JsGuardLines {
   const covered = new Set<number>();
   const patternOnly = new Set<number>();
@@ -704,6 +819,13 @@ export function jsGuardCoveredLines(
   const readsBelow = new Map<number, ReadsBelow>();
   const listOut = new Map<number, Set<string>>();
   if (guards.length === 0) return { covered, patternOnly, listGuarded: listOut, guarded: guardedOut, readsBelow };
+  const handlerRanges = scope ? jsExpressInlineHandlerLineRanges(scope.code) : [];
+  const taintForGuard = (g: JsRejectGuard): JsGuardTaint => {
+    if (!scope || handlerRanges.length === 0) return taint;
+    const handler = handlerForLine(g.startLine, handlerRanges);
+    if (!handler) return taint;
+    return jsGuardTaint(scope.code, scope.tracked, scope.sources, scope.readsSource, handler, scope.trackedAt);
+  };
   const code = jsCodeLines(lines);
   // The statements of each line, read once for all guards.
   type Stmt = { pattern: string } | { assign: NonNullable<ReturnType<typeof assignmentIn>> };
@@ -725,6 +847,7 @@ export function jsGuardCoveredLines(
   const guardedAt = new Map<number, Set<string>>();
   const fixedAt = new Map<number, Set<string>>();
   for (const g of guards) {
+    const guardTaint = taintForGuard(g);
     const guarded = new Set<string>(g.names);
     // Locals that hold only literals (`const limit = 10`).
     const fixed = new Set<string>();
@@ -750,7 +873,7 @@ export function jsGuardCoveredLines(
         const a = stmt.assign;
         if (tested.has(a.name)) continue;
         track(a);
-        const clean = !readsUnguarded(a.value, known(), taint) && !decodes(a.value);
+        const clean = !readsUnguarded(a.value, known(), guardTaint) && !decodes(a.value);
         if (a.op) {
           if (!clean) guarded.delete(a.name);
         } else if (clean && reads(a.value)) guarded.add(a.name);
@@ -771,7 +894,7 @@ export function jsGuardCoveredLines(
         }
         const a = stmt.assign;
         track(a);
-        const clean = !readsUnguarded(a.value, known(), taint) && !decodes(a.value);
+        const clean = !readsUnguarded(a.value, known(), guardTaint) && !decodes(a.value);
         if (a.op) {
           // `q += …` keeps what `q` held: it stays guarded while it adds nothing unguarded.
           if (!clean) guarded.delete(a.name);
@@ -794,7 +917,20 @@ export function jsGuardCoveredLines(
     }
   }
   const encoders = jsEncoderFile(lines, code);
+  const taintByLine = new Map<number, JsGuardTaint>();
+  if (scope && handlerRanges.length > 0) {
+    for (const g of guards) {
+      const handler = handlerForLine(g.startLine, handlerRanges);
+      if (!handler) continue;
+      const gt = jsGuardTaint(scope.code, scope.tracked, scope.sources, scope.readsSource, handler, scope.trackedAt);
+      for (let l = g.startLine; l < lines.length; l++) {
+        if (l >= handler.from && l <= handler.to) taintByLine.set(l, gt);
+      }
+    }
+  }
+  const taintAt = (l: number): JsGuardTaint => taintByLine.get(l) ?? taint;
   for (const [l, names] of guardedAt) {
+    const lineTaint = taintAt(l);
     // A callback's body below the line is not part of the call; what the line
     // itself holds stays, as a sink of its own may sit there (`() => res.send(m)`).
     const whole = statementFrom(code, l);
@@ -803,17 +939,17 @@ export function jsGuardCoveredLines(
     const clean = new Set([...names, ...(fixedAt.get(l) ?? [])]);
     if (clean.size > 0) guardedOut.set(l + 1, clean);
     const read = [...names].filter(n => jsReadsName(text, n));
-    if (read.length > 0 && !readsUnguarded(text, clean, taint)) {
+    if (read.length > 0 && !readsUnguarded(text, clean, lineTaint)) {
       covered.add(l + 1);
       const byList = listOut.get(l + 1);
       if (read.some(n => !byList?.has(n))) patternOnly.add(l + 1);
     }
     const below = text.indexOf('\n');
-    if (below >= 0 && readsUnguarded(text.slice(below), clean, taint)) {
+    if (below >= 0 && readsUnguarded(text.slice(below), clean, lineTaint)) {
       const raw = lines.slice(l, l + whole.split('\n').length).join('\n');
       const html = encoders.writtenBefore(l) || /\.\s*write\s*\(.*\.\s*(?:write|send|end)\s*\(/.test(text.slice(0, below))
         ? undefined : withoutHtmlEncoded(text, below, raw, clean, encoders);
-      readsBelow.set(l + 1, html === undefined || readsUnguarded(html, clean, taint) ? 'raw' : 'html-encoded');
+      readsBelow.set(l + 1, html === undefined || readsUnguarded(html, clean, lineTaint) ? 'raw' : 'html-encoded');
     }
   }
   return { covered, patternOnly, listGuarded: listOut, guarded: guardedOut, readsBelow };
