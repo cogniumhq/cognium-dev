@@ -16,10 +16,13 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { builtStatementReader } from '../python-sql-builder.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
+import { laterArgumentRows } from '../argument-rows.js';
+import { namesOutsideSanitizers } from '../js-sanitized-operands.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
-import { balancedEnd, expressionAt, skipLiteral } from './_source-text.js';
+import { balancedEnd, expressionAt, maskComments, skipLiteral } from './_source-text.js';
 import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonNameValues } from '../python-name-values.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
@@ -55,6 +58,7 @@ import {
   type JsGuardedNames,
   type JsGuardLines,
   type JsGuardTaint,
+  type JsGuardTaintScope,
   type JsRejectGuard,
 } from '../js-guard-lines.js';
 import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
@@ -2374,7 +2378,7 @@ function regexBodyAdmitsPercent(src: string): boolean {
  *   `if (!p.success) { … return|throw; … }`; `p.data` then carries the
  *   guarded value.
  */
-function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint): JsGuardLines {
+function jsAnchoredAllowlistRejectGuardedLines(code: string, scope: JsGuardTaintScope): JsGuardLines {
   const guards: JsRejectGuard[] = [];
   const lines = code.split('\n');
   const codeLines = jsCodeLines(lines);
@@ -2454,7 +2458,8 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint
   }
   // #1856: a guard covers only the lines that read what it tested (or a value
   // made only of it) and no other request value or tainted name.
-  return jsGuardCoveredLines(lines, guards, taint);
+  const taint = jsGuardTaint(code, scope.tracked, scope.sources, scope.readsSource);
+  return jsGuardCoveredLines(lines, guards, taint, { code, ...scope });
 }
 
 /** The sanitizers that a Python reject guard gives the lines below it (Stage 19a). */
@@ -3395,10 +3400,10 @@ export interface SinkFilterResult {
  */
 function hasSameOriginLiteralPrefix(text: string, method: string | undefined): boolean {
   if (!method) return false;
-  // Every redirect on the first row, and only what opens its own argument list.
-  const row = text.split('\n', 1)[0].length;
+  // Only what opens its own argument list.
+  const parts = firstRowAndChain(text);
   const calls = [...text.matchAll(new RegExp(`(?<![\\w$])${method.replace(/[^\w]/g, '\\$&')}\\s*\\(\\s*(?:\\{\\s*path\\s*:\\s*)?`, 'g'))]
-    .filter(call => call.index <= row);
+    .filter(call => parts.some(([from, to]) => call.index >= from && call.index < to));
   return calls.length > 0 && calls.every(call => {
     const from = call.index + call[0].length;
     const target = expressionAt(text, from);
@@ -3410,6 +3415,43 @@ function hasSameOriginLiteralPrefix(text: string, method: string | undefined): b
     const rest = target.slice(skipLiteral(target, 0)).trim();
     return rest === '' || (rest.startsWith('+') && !/\?(?!\.)|\|\||&&|(?<![\w.])(?:if|or|and)(?!\w)/.test(outsideOfBrackets(rest)));
   });
+}
+
+/**
+ * The parts of `text` that a call on its first row is written on: that row, and
+ * the rows below that go on with its last call (#1926), with the dot at the
+ * start of the row or at the end of the one above:
+ *
+ *   res.redirect("/a/"); res
+ *     .redirect(next);
+ *
+ * The rows of an argument list in between (`.status(⏎ 302⏎ )`) are left out.
+ */
+function firstRowAndChain(text: string): Array<[number, number]> {
+  const code = maskComments(text);
+  const goesOn = (at: number): boolean => /^\s*\??\.\s*[A-Za-z_$]/.test(code.slice(at));
+  const parts: Array<[number, number]> = [];
+  const open: number[] = [];
+  let from = 0;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') { i = skipLiteral(code, i) - 1; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') open.push(i);
+    else if (ch === ')' || ch === ']' || ch === '}') open.pop();
+    if (ch !== '\n') continue;
+    const inside = open[open.length - 1];
+    if (inside !== undefined && code[inside] !== '{') {
+      const end = balancedEnd(code, inside);
+      parts.push([from, i]);
+      if (!goesOn(end)) return parts;
+      open.pop();
+      from = end;
+      i = end - 1;
+    } else if (!goesOn(i) && !code.slice(from, i).trimEnd().endsWith('.')) {
+      return [...parts, [from, i]];
+    }
+  }
+  return [...parts, [from, code.length]];
 }
 
 /** `code` with its literals and the insides of its brackets left out. */
@@ -3993,12 +4035,21 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
       const sourceLines = ctx.code.split('\n');
 
+      const callsOfSink = (sink: TaintSink): CallInfo[] =>
+        (callsByLine.get(sink.line) ?? []).filter(c => !sink.method || c.method_name === sink.method.split('.').pop());
+
+      // A same-file helper named like a sanitizer that does not cover where its
+      // result is written.
+      const holdsUncovering = (row: number): boolean => (callsByLine.get(row) ?? []).some(c =>
+        !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
+        && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
+
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
-        const sinkLineText = sourceLines[sink.line - 1] ?? '';
+        const ownRow = sourceLines[sink.line - 1] ?? '';
 
         // 6a-pre. Probe / codegen text that only mentions `.innerHTML =` in literals (#1652).
-        if (jsInnerHtmlSinkTextOnlyInStringLiterals(sinkLineText)) return false;
+        if (jsInnerHtmlSinkTextOnlyInStringLiterals(ownRow)) return false;
 
         // 6a. If a sanitizer is used on this line, suppress the finding.
         // The sanitizer covers its own operand. A source operand that is
@@ -4006,10 +4057,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // A same-file helper named like one (`escapeHtml`) that does not cover
         // where its result is written (a DOM-text escape inside `alt="…"`) is
         // not a sanitizer here: the flow decides.
-        const uncovering = (callsByLine.get(sink.line) ?? []).some(c =>
-          !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
-          && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
-        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
+        const uncovering = holdsUncovering(sink.line);
+        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
@@ -4020,6 +4069,27 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           );
           if (!rawOperand) return false;
         }
+
+        // #1924: from here on, the arguments written below the sink's row
+        // (`document.write(⏎ html⏎ )`) count with it, the rows as one line.
+        const rowsByCall = callsOfSink(sink).map(c => ({ call: c, rows: laterArgumentRows(c, sourceLines) })).filter(({ rows }) => rows.size > 0);
+        const laterRows = [...new Set(rowsByCall.flatMap(({ rows }) => [...rows.values()].flat()))].sort((a, z) => a - z);
+
+        // As 6a, for a sanitizer on one of those rows: nothing but what it
+        // returns is written (`res.send(⏎ escapeHtml(name)⏎ )`).
+        if (laterRows.length > 0 && !uncovering && !laterRows.some(holdsUncovering)) {
+          let sanitized = false;
+          let raw = false;
+          for (const arg of rowsByCall.flatMap(({ call }) => call.arguments)) {
+            const text = arg.expression ?? '';
+            const names = namesOutsideSanitizers(text, JS_XSS_SANITIZERS);
+            if (names) sanitized = true;
+            raw ||= names ? names.length > 0 : !/^\s*(?:'[^']*'|"[^"]*"|`[^`$]*`|[\d.]*)\s*$/.test(text);
+          }
+          if (sanitized && !raw) return false;
+        }
+
+        const sinkLineText = [ownRow, ...laterRows.map(row => (sourceLines[row - 1] ?? '').trim())].join(' ');
 
         // 6b. If the RHS is a pure string literal, suppress (e.g., `.innerHTML = "<div>Hello</div>"`)
         //     Match: `.innerHTML = "..."` or `.innerHTML = '...'` or `.innerHTML = `...``
@@ -5194,10 +5264,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // the guarded (or one-hop derived) variable.
     if (['javascript', 'typescript'].includes(language)) {
       // The tracked names, and every name a source assigns (`const m = req.get('x-m')`).
-      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code, jsGuardTaint(
-        ctx.code, langSources.jsTaintedVars.keys(), sources,
-        text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
-      ));
+      const guardScope: JsGuardTaintScope = {
+        tracked: langSources.jsTaintedVars.keys(),
+        trackedAt: langSources.jsTaintedIntroLines,
+        sources,
+        readsSource: text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+      };
+      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code, guardScope);
       const CREDITED: SinkType[] = [
         'command_injection',
         'xpath_injection',
@@ -5523,6 +5596,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         }
         return true;
       });
+    }
+
+    // Stage 18b — Python: a statement built with SQLAlchemy binds its values.
+    if (language === 'python' && filtered.some(sink => sink.type === 'sql_injection' && sink.method === 'execute')) {
+      const isBuilt = builtStatementReader(ctx.code);
+      if (isBuilt) {
+        filtered = filtered.filter(sink =>
+          sink.type !== 'sql_injection' || sink.method !== 'execute' || !isBuilt(sink.line));
+      }
     }
 
     // Stage 19 — Python sql_injection regex-allowlist-quoter wrapper
