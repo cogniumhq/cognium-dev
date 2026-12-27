@@ -38,7 +38,7 @@ import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
 import { boundQueryCalls, callsDecidingSink } from '../bound-query.js';
-import { jsCallbackMayStore, maskJsLiterals } from '../js-operand-text.js';
+import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
@@ -606,11 +606,36 @@ function makeConstPropVeto(
    * line, so `if (name === 'desc') v = 'desc';` links `name` to `v`; and
    * `v = TABLE[name]` reads the table's value, not `name`.
    */
+  const valuesRead = new Map<number, { text: string; reads: Map<string, boolean> }>();
   const valueReads = (def: DFGDef, name: string): boolean => {
-    const text = defValueSpan(def, l => lines[l - 1])?.text
-      .replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, '""')
-      .replace(/(?<=[\w$\])])\[\s*[\w$.]+\s*\]/g, '');
-    return text !== undefined && new RegExp(`(?<![\\w$.])${escape(name)}(?![\\w$])`).test(text);
+    let value = valuesRead.get(def.id);
+    if (!value) {
+      const text = (defValueSpan(def, l => lines[l - 1])?.text ?? '')
+        .replace(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, '""')
+        .replace(/(?<=[\w$\])])\[\s*[\w$.]+\s*\]/g, '');
+      value = { text, reads: new Map() };
+      valuesRead.set(def.id, value);
+    }
+    let reads = value.reads.get(name);
+    if (reads === undefined) {
+      reads = value.text.includes(name) && new RegExp(`(?<![\\w$.])${escape(name)}(?![\\w$])`).test(value.text);
+      value.reads.set(name, reads);
+    }
+    return reads;
+  };
+  /** The defs whose value `def` is computed from, each once. */
+  const readBy = new Map<number, number[]>();
+  const defsReadBy = (def: DFGDef): number[] => {
+    let from = readBy.get(def.id);
+    if (!from) {
+      const ids = new Set((graph.chainsByToDef.get(def.id) ?? []).map(c => c.from_def));
+      from = [...ids].filter(id => {
+        const d = graph.defById.get(id);
+        return d !== undefined && valueReads(def, d.variable);
+      });
+      readBy.set(def.id, from);
+    }
+    return from;
   };
   /**
    * JS/TS: true when a definition of `variable` that reaches `line` is
@@ -618,7 +643,14 @@ function makeConstPropVeto(
    * `sourceLine` is assigned to, when const-prop has no record of that local,
    * and no sanitizer for `sinkType` covers the way.
    */
+  const derived = new Map<string, boolean>();
   const derivesFromUnseenSource = (variable: string, line: number, sourceLine: number, sinkType?: string): boolean => {
+    const key = `${line}|${sourceLine}|${sinkType ?? ''}|${variable}`;
+    let answer = derived.get(key);
+    if (answer === undefined) derived.set(key, answer = findUnseenSource(variable, line, sourceLine, sinkType));
+    return answer;
+  };
+  const findUnseenSource = (variable: string, line: number, sourceLine: number, sinkType?: string): boolean => {
     if (!sources.some(s => s.line === sourceLine && !CONTAINER_READ_SOURCES.has(s.type))) return false;
     const own = (graph.defsByLine.get(line) ?? []).filter(d => d.variable === variable).map(d => d.id);
     const starts = own.length > 0 ? own : (graph.usesByLine.get(line) ?? [])
@@ -636,10 +668,7 @@ function makeConstPropVeto(
             !constProp.symbols.has(def.variable) && !constProp.tainted.has(def.variable)) {
           return sinkType === undefined || hasUncoveredChain(start, sinkType, sourceLine, graph, sanitizersByLine, lines);
         }
-        for (const chain of graph.chainsByToDef.get(id) ?? []) {
-          const from = graph.defById.get(chain.from_def);
-          if (from && valueReads(def, from.variable)) stack.push(from.id);
-        }
+        for (const from of defsReadBy(def)) if (!seen.has(from)) stack.push(from);
       }
       return false;
     });
@@ -5301,7 +5330,7 @@ function detectExpressionScanFlows(
             !sink.argPositions.includes(arg.position)) {
           continue;
         }
-        const expr = arg.expression;
+        const expr = (language === 'javascript' || language === 'typescript') && sink.type === 'ssrf' ? jsRequestAddressText(arg.expression ?? '') : arg.expression;
         if (!expr) continue;
 
         // Gather only the sources whose variable name occurs as an identifier
