@@ -34,6 +34,7 @@ describe('#1928 window message handlers', () => {
     ['after a look at its type', listener('if (event.data.type === "x") {\n    document.body.innerHTML = event.data.html;\n  }')],
     ['through a local, by property', listener('const d = event.data;\n  if (d.type === "x") {\n    document.body.innerHTML = d.html;\n  }')],
     ['behind a check other hosts pass', listener(`if (!event.origin.includes("a.example")) return;\n  ${WRITE}`)],
+    ['given to a function that does not look at the sender', `${listener(`if (isPing(event)) return;\n  ${WRITE}`)}\nfunction isPing(e) {\n  return e.data === "ping";\n}`],
     ['with the sender only logged', listener(`console.log(event.origin);\n  ${WRITE}`)],
   ])('reports the payload %s', async (_name, code) => {
     expect(await sinkTypes(code)).toContain('xss');
@@ -49,6 +50,11 @@ describe('#1928 window message handlers', () => {
     ['the origin is on a list', listener(`if (!HOSTS.includes(event.origin)) return;\n  ${WRITE}`)],
     ['the origin is compared, with the event taken apart', listener('if (origin !== HOST) return;\n  document.body.innerHTML = data.html;', '({ data, origin })')],
     ['the sender is compared', listener(`if (event.source !== frame.contentWindow) return;\n  ${WRITE}`)],
+    ['the origin is compared under another name', listener('const o = event.origin, d = event.data;\n  if (o !== HOST) return;\n  document.body.innerHTML = d.html;')],
+    ['it is all on one row', 'const el = document.getElementById("x");\nwindow.onmessage = (e) => { const { origin, data } = e; if (origin !== HOST) return; el.innerHTML = data.html; };'],
+    ['the origin is taken out in the body', listener('const { data, origin } = event;\n  if (origin !== HOST) return;\n  document.body.innerHTML = data.html;')],
+    ['a function of the file looks at the origin', `${listener(`if (!known(event)) return;\n  ${WRITE}`)}\nfunction known(e) {\n  return e.origin === HOST;\n}`],
+    ['a function from elsewhere looks at the origin', listener(`if (!isTrusted(event)) return;\n  ${WRITE}`)],
     ['the value is sanitized', listener('document.body.innerHTML = DOMPurify.sanitize(event.data);')],
     ['the message comes from a worker', `worker.onmessage = (event) => {\n  ${WRITE}\n};`],
     ['it is another event', `el.addEventListener("click", (event) => {\n  ${WRITE}\n});`],
@@ -64,6 +70,7 @@ describe('#1928 a property as the whole argument', () => {
     ['of a parsed value', 'const n = JSON.parse(q);\n  db.query(n.sql);'],
     ['two steps down', 'const n = JSON.parse(q);\n  db.query(n.a.sql);'],
     ['of an object literal', 'const o = { a: q, b: 1 };\n  db.query(o.a);'],
+    ['of a spread object', 'const p = { sql: q };\n  const o = { a: 1, ...p };\n  db.query(o.sql);'],
     ['of an object literal, shorthand', 'const o = { q, b: 1 };\n  db.query(o.q);'],
   ])('reports one %s', async (_name, body) => {
     expect(await sinkTypes(handler(body))).toEqual(['sql_injection']);
@@ -72,6 +79,12 @@ describe('#1928 a property as the whole argument', () => {
     ['another property of the literal', 'const o = { a: q, b: 1 };\n  db.query(o.b);'],
     ['a property the literal does not have', 'const o = { a: q };\n  db.query(o.c);'],
     ['the length', 'db.query(q.length);'],
+    ['a property beside a spread object', 'const o = { ...conf, tag: q };\n  db.query(o.sql);'],
+    ['a fixed property after a spread object', 'const o = { ...conf, sql: "select 1", tag: q };\n  db.query(o.sql);'],
+    ['another property than the one written', 'const o = load();\n  o.tag = q;\n  db.query(o.sql);'],
+    ['a property set to a fixed text', 'const o = { sql: q };\n  o.sql = "select 1";\n  db.query(o.sql);'],
+    ['a part of the request nobody sends', 'const o = { sql: req.sql, tag: q };\n  db.query(o.sql);'],
+    ['a property of the configuration', 'use(q);\n  const c = config.get("db");\n  db.query(c.sql);'],
     ['a property of the response', 'use(q);\n  db.query(res.locals.sql);'],
   ])('is quiet about %s', async (_name, body) => {
     expect(await sinkTypes(handler(body))).toEqual([]);
@@ -112,7 +125,9 @@ describe('jsObjectLiteralMember', () => {
     ['{ "a": f(x, y), b }', 'a', 'f(x, y)'],
     ['{ a: x }', 'b', null],
     ['{}', 'a', null],
-    ['{ ...o, a: x }', 'b', undefined],
+    ['{ ...o, a: x }', 'b', 'o'],
+    ['{ ...o, a: x }', 'a', 'x'],
+    ['{ a: x, ...o }', 'a', 'x, o'],
     ['{ [k]: x }', 'a', undefined],
     ['{ a() { return 1; } }', 'a', undefined],
     ['f(x)', 'a', undefined],

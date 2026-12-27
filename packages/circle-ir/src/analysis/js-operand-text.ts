@@ -841,7 +841,8 @@ export function jsCallbackMayStore(text: string | undefined): boolean {
  * What the object literal `text` holds under `name`: the text of the value
  * (the name itself for a shorthand), `null` when it holds no such property.
  * Undefined when `text` is no object literal, or one that cannot be read:
- * a spread, a computed key or a method.
+ * a computed key or a method. What is spread into it (`...o`) can hold any
+ * property that is not written after it, and stands beside it in the answer.
  */
 export function jsObjectLiteralMember(text: string, name: string): string | null | undefined {
   const masked = maskJsLiterals(text);
@@ -857,9 +858,14 @@ export function jsObjectLiteralMember(text: string, name: string): string | null
     const at = open + 1 + from;
     from = to + 1;
     if (entry.trim() === '') continue;
+    const written = text.slice(at, at + entry.length);
+    const spread = /^\s*\.\.\./.exec(entry);
+    if (spread) {
+      value = `${value === null ? '' : `${value}, `}${written.slice(spread[0].length).trim()}`;
+      continue;
+    }
     const key = /^\s*(?:([A-Za-z_$][\w$]*)|(['"])[^'"]*\2)\s*(:|$)/.exec(entry);
     if (!key) return undefined;
-    const written = text.slice(at, at + entry.length);
     const isIt = (key[1] ?? /^\s*['"]([^'"]*)/.exec(written)?.[1]) === name;
     if (isIt) value = key[3] === ':' ? written.slice(key[0].length).trim() : name;
   }
