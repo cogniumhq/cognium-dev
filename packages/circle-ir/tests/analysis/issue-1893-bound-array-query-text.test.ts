@@ -151,6 +151,7 @@ describe('#1893 a request value that only chooses, counts or is checked', () => 
     ['a list rejects by a return', `if (!SORTS.includes(m)) { res.end(); return; }\n  ${by('m')}`, `if (!SORTS.includes(m)) console.log('unknown');\n  ${by('m')}`],
     ['a list rejects in front', `if (!SORTS.includes(m)) return res.end();\n  ${by('m')}`, `${by('m')}\n  if (!SORTS.includes(m)) return res.end();`],
     ['a list of the program', `const list = ['name'];\n  if (!list.includes(m)) return res.end();\n  ${by('m')}`, `const list = ['name'];\n  list.push(id);\n  if (!list.includes(m)) return res.end();\n  ${by('m')}`],
+    ['a table that is copied into', `const T = {};\n  Object.assign(T, COLUMNS);\n  ${by("(T[m] || 'name')")}`, `const T = { a: 'a' };\n  Object.assign(T, req.query);\n  ${by('T[id]')}`],
     ['a word pattern rejects', `if (!/^[a-z_]+$/.test(m)) return res.end();\n  ${by('m')}`, `if (!/[a-z_]+/.test(m)) return res.end();\n  ${by('m')}`],
     ['a placeholder by number', "const params = [id];\n  params.push(m);\n  await db.query('SELECT * FROM t WHERE id = $1 AND a = $' + params.length, [...params]);", "const params = [id];\n  params.push(m);\n  await db.query('SELECT * FROM t WHERE id = $1 AND a = ' + params[1], [...params]);"],
     ['a length', "await db.query('SELECT * FROM t WHERE id = ? AND length(a) > ' + m.length, [id]);", "await db.query('SELECT * FROM t WHERE id = ? AND length(a) > ' + m.trim(), [id]);"],

@@ -26,6 +26,8 @@ const WITH_ARGUMENTS = /^(?:join|concat|replace|replaceAll|padStart|padEnd)$/;
 const EACH = /^(?:map|flatMap|filter|forEach|find|some|every|findIndex)$/;
 /** Methods that put their arguments into the receiver. */
 const STORING = /^(?:push|unshift|splice|add|set|fill|append)$/;
+/** Functions that put their other arguments into the first one. */
+const FILLING = /^(?:assign|assignIn|merge|mergeWith|extend|defaults|defaultsDeep|set|defineProperty|defineProperties)$/;
 /** What a module of the program or a framework hands out of the request. */
 const REQUEST = /(?:^|\.|[a-z_])(?:req|request|ctx|context|event|query|body|params?|headers?|cookies?|session|search|searchParams|formData|url)(?=$|[.([A-Z_])/i;
 const EXIT = /^(?:return|throw|continue|break)_statement$/;
@@ -120,6 +122,12 @@ class FixedText {
       }
       if (/^(?:member|subscript)_expression$/.test(up.type) && up.childForFieldName('object')?.id === use.id) {
         if (!this.keepsMemberFixed(up)) return false;
+        continue;
+      }
+      // `Object.assign(COLUMNS, req.query)`
+      const call = up.type === 'arguments' ? this.names.parent(up) : null;
+      if (call && FILLING.test(calledName(call)) && callArguments(call)[0]?.id === use.id) {
+        if (!callArguments(call).slice(1).every(a => this.fixed(a))) return false;
         continue;
       }
       // A list that is filled later, given to something else that may fill it.
