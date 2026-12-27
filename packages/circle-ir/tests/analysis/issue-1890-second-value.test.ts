@@ -146,12 +146,21 @@ describe('#1890 Python: a check with a generator', () => {
     ['the list comes from elsewhere', unless('all(c in SHARED for c in m)')],
     ['a character for the shell is let through', unless("not any(not c.isalnum() and c != ';' for c in m)")],
     ['a character for the shell is in the class', unless("all(re.fullmatch(r'[a-z;]', c) for c in m)")],
-    ['a dot counts as well, in a path', "if not all(c.isalnum() or c == '.' for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m + '/x')"],
-    ['a listed dot, in a path', "if not all(c in ('a', '.') for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)"],
-    ['a dot in the class, in a path', "if not all(re.fullmatch(r'[a-z.]', c) for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)"],
     ['the keys of a parsed body are tested', "if not all(k.isalnum() for k in m):\n    return 'bad'\nos.system('ls ' + n + m['x'])", 'request.get_json()'],
     ['a value of a parsed body is tested', "if not all(k.isalnum() for k in m):\n    return 'bad'\nos.system('ls ' + n + m['x'])", "request.json['m']"],
   ])('is reported: %s', async (_name, body, read) => {
     expect(await python(body, read)).toBe(true);
+  });
+
+  // `'..' in n` checks the first value, so only `m` can be the one reported.
+  it.each([
+    ['a dot counts as well', "if not all(c.isalnum() or c == '.' for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m + '/x')", true],
+    ['a listed dot', "if not all(c in ('a', '.') for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)", true],
+    ['a dot in the class', "if not all(re.fullmatch(r'[a-z.]', c) for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)", true],
+    ['letters only', "if not all(c.isalnum() for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)", false],
+    ['listed letters', "if not all(c in ('a', 'b') for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)", false],
+    ['a class without a dot', "if not all(re.fullmatch(r'[a-z]', c) for c in m):\n    return 'bad'\nopen('/data/' + n + '/' + m)", false],
+  ])('%s, in a path: %s', async (_name, body, open) => {
+    expect(await python(`if '..' in n:\n    return 'bad'\n${body}`)).toBe(open);
   });
 });
