@@ -27,6 +27,17 @@ function closed(masked: string, open: number): number {
   return masked.length;
 }
 
+/** The bracket still open at the end of `before`. */
+function opener(before: string): string | undefined {
+  let depth = 0;
+  for (let i = before.length - 1; i >= 0; i--) {
+    const ch = before[i]!;
+    if (ch === ')' || ch === ']' || ch === '}') depth++;
+    else if ((ch === '(' || ch === '[' || ch === '{') && depth-- === 0) return ch;
+  }
+  return undefined;
+}
+
 /**
  * The names `text` reads outside calls that match `sanitizers`, or undefined
  * when it has no such call or cannot be read.
@@ -52,7 +63,7 @@ export function namesOutsideSanitizers(text: string, sanitizers: readonly RegExp
     if (KEYWORDS.has(m[0])) continue;
     // A property's name: `{ name: … }`, `{ a: 1, name: … }`.
     const before = left.slice(0, m.index).trimEnd();
-    const isKey = /^\s{0,9}:/.test(left.slice(m.index + m[0].length, m.index + m[0].length + 10)) && /[{,]$/.test(before);
+    const isKey = /^\s{0,9}:/.test(left.slice(m.index + m[0].length, m.index + m[0].length + 10)) && /[{,]$/.test(before) && opener(before) === '{';
     if (!isKey) names.push(m[0]);
   }
   return names;
