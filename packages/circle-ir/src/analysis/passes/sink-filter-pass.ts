@@ -4002,7 +4002,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (laterRows.length > 0 && !uncovering && !laterRows.some(holdsUncovering)) {
           let sanitized = false;
           let raw = false;
-          for (const arg of rowsByCall.flatMap(({ call }) => call.arguments)) {
+          for (const arg of callsOfSink(sink).flatMap(c => c.arguments)) {
             const text = arg.expression ?? '';
             const names = namesOutsideSanitizers(text, JS_XSS_SANITIZERS);
             if (names) sanitized = true;
