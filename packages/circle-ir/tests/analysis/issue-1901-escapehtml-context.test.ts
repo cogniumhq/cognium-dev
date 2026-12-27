@@ -165,7 +165,7 @@ function show() {
 `;
   it('reads innerHTML the same way', async () => {
     expect(await xss(dom('document.body.innerHTML = `<a href="${escapeHtml(HOME)}">${escapeHtml(m)}</a>`;'))).toBe(0);
-    expect(await xss(dom('document.body.innerHTML = `<a href="${escapeHtml(m)}">home</a>`;'))).toBeGreaterThan(0);
+    expect(await xss(dom('document.body.innerHTML = `<a onclick="go(${escapeHtml(m)})">home</a>`;'))).toBeGreaterThan(0);
   });
 });
 
@@ -185,24 +185,33 @@ describe('#1901 at the start of a URL only a value the encoded text starts with 
   });
 });
 
-describe('#1901 at the start of a URL a value checked before the link is left to that check', () => {
+describe('#1901 at the start of a URL only a read of the request, in a handler that checks nothing, counts', () => {
   const A = (v: string): string => 'res.send(`<a href="${escapeHtml(' + v + ')}">x</a>`);';
+  const other = "\napp.get('/y', (req, res) => {\n  if (!/^\\//.test(req.query.m)) return res.end();\n  res.send('ok');\n});\n";
   it.each([
     ['a regex test, or only an empty test', "if (!/^https?:\\/\\//.test(m)) return res.sendStatus(400);\n  " + A('m'), "if (!m) return res.redirect('/');\n  " + A('m')],
     ['a relative path check, or only a length test', "if (!m.startsWith('/') || m.startsWith('//')) return res.redirect('/');\n  " + A('m'), 'if (m.length > 200) return res.sendStatus(400);\n  ' + A('m')],
-    ['a helper check, or a check of another value', "if (!isSafeUrl(m)) return res.sendStatus(400);\n  " + A('m'), "const n = req.query.n;\n  if (!isSafeUrl(n)) return res.sendStatus(400);\n  " + A('m')],
     ['a helper check kept in a local, or only typeof', 'const ok = isSafeUrl(m);\n  if (!ok) return res.sendStatus(400);\n  ' + A('m'), "if (typeof m !== 'string') return res.sendStatus(400);\n  " + A('m')],
     ['new URL in a try, or only a comparison with empty', 'try { new URL(m); } catch { return res.sendStatus(400); }\n  ' + A('m'), "if (m === '' || m === undefined) return res.redirect('/');\n  " + A('m')],
-    ['the protocol of its URL, or a check after the link', "const u = new URL(m, 'https://example.com');\n  if (u.protocol !== 'https:') return res.sendStatus(400);\n  " + A('u.href'), A('m') + "\n  if (!isSafeUrl(m)) console.log('bad');"],
-    ['an allow-listed host, or its plain truth in a choice', "const u = new URL(m);\n  if (!['a.example'].includes(u.hostname)) return res.sendStatus(403);\n  " + A('m'), "const t = m ? m : '/';\n  " + A('t')],
-    ['a zod safeParse, or the same name tested in another function', 'const parsed = urlSchema.safeParse(m);\n  if (!parsed.success) return res.sendStatus(400);\n  ' + A('m'), "function other(m) { return /^\\//.test(m); }\n  " + A('m')],
-    ['a joi error, or the request tested by another call', "const { error } = schema.validate(m);\n  if (error) return res.sendStatus(400);\n  " + A('m'), 'if (!isAdmin(req)) return res.sendStatus(403);\n  ' + A('m')],
-    ['express-validator, or a local not made from the value', 'const errors = validationResult(req);\n  if (!errors.isEmpty()) return res.sendStatus(400);\n  ' + A('m'), "const n = req.query.n;\n  const k = n.trim();\n  if (!k.startsWith('/')) return res.sendStatus(400);\n  " + A('m')],
+    ['the protocol of its URL, or its plain truth in a choice', "const u = new URL(m, 'https://example.com');\n  if (u.protocol !== 'https:') return res.sendStatus(400);\n  " + A('m'), "const t = m ? m : '/';\n  " + A('t')],
+    ['a check of another request value, or an auth check', "const n = req.query.n;\n  if (!isSafeUrl(n)) return res.sendStatus(400);\n  " + A('m'), 'if (!req.isAuthenticated()) return res.sendStatus(403);\n  ' + A('m')],
+    ['a check after the link, or a test of the method', A('m') + "\n  if (!isSafeUrl(m)) console.log('bad');", "if (req.method !== 'GET') return res.end();\n  " + A('m')],
+    ['zod safeParse of the query, or the read unchecked', 'const r = schema.safeParse(req.query);\n  if (!r.success) return res.sendStatus(400);\n  ' + A('r.data.next'), A('req.query.next')],
+    ['a joi value, or a name destructured from the query', 'const { error, value } = schema.validate(req.query);\n  if (error) return res.sendStatus(400);\n  ' + A('value.next'), 'const { next } = req.query;\n  ' + A('next')],
+    ['a joi error, then the read, or a member of the query held in a local', 'const { error } = schema.validate(req.query);\n  if (error) return res.sendStatus(400);\n  ' + A('req.query.next'), 'const q = req.query;\n  ' + A('q.next')],
+    ['a validator function of the query, or the request truth', 'if (!validateQuery(req.query)) return res.sendStatus(400);\n  ' + A('req.query.next'), 'if (!req.query) return res.end();\n  ' + A('req.query.next')],
+    ['yup validateSync, or a member of the body in a local', 'const value = schema.validateSync(req.query);\n  ' + A('value.next'), 'const o = req.body;\n  ' + A('o.next')],
+    ['express-validator, or a request read with a default', 'const errors = validationResult(req);\n  if (!errors.isEmpty()) return res.sendStatus(400);\n  ' + A('req.query.next'), "const u = req.query.next || '/';\n  " + A('u')],
+    ['a switch on the value, or a switch on the method', "switch (m) {\n    case '/a': case '/b': break;\n    default: return res.end();\n  }\n  " + A('m'), "switch (req.method) {\n    case 'GET': break;\n    default: return res.end();\n  }\n  " + A('m')],
     ['a checking statement, or a call with another name', 'validateUrl(m);\n  ' + A('m'), 'logUrl(m);\n  ' + A('m')],
-    ['a zod parse statement, or its result not checked', 'urlSchema.parse(m);\n  ' + A('m'), 'const r = urlSchema.safeParse(m);\n  ' + A('m')],
+    ['the result of a function, or the read itself', 'const r = load(m);\n  ' + A('r.data'), A('m')],
   ])('%s', async (_label, quiet, raw) => {
     expect(await xss(page(quiet))).toBe(0);
     expect(await xss(page(raw))).toBeGreaterThan(0);
+  });
+
+  it('is reported when only another handler checks', async () => {
+    expect(await xss(page(A('m')) + other)).toBeGreaterThan(0);
   });
 });
 
@@ -210,7 +219,10 @@ describe('#1901 a value of a fixed table is no value of the request', () => {
   it.each([
     ['a lookup in a table in capitals', "const PAGES = { a: '/a', b: '/b' };\n  res.send(`<script>var p = \"${escapeHtml(PAGES[m])}\";</script>`);", 'res.send(`<script>var p = "${escapeHtml(m)}";</script>`);'],
     ['a lookup with a default', "const labels = { a: 'A' };\n  res.send(`<a onclick=\"say(${escapeHtml(labels[m] || 'none')})\">x</a>`);", "const labels = req.body;\n  res.send(`<a onclick=\"say(${escapeHtml(labels[m] || 'none')})\">x</a>`);"],
-    ['a Map lookup', "const ROUTES = new Map([['a', '/a']]);\n  res.send(`<a href=\"${escapeHtml(ROUTES.get(m))}\">x</a>`);", "res.send(`<a href=\"${escapeHtml(m || '/')}\">x</a>`);"],
+    ['a lookup with a member of the table as default', "const labels = { none: '-', a: 'A' };\n  const l = labels[m] || labels.none;\n  res.send(`<script>var l = \"${escapeHtml(l)}\";</script>`);", "const labels = { none: '-', a: 'A' };\n  const l = labels[m] || m;\n  res.send(`<script>var l = \"${escapeHtml(l)}\";</script>`);"],
+    ['a lookup after `in`', "const links = { home: '/', a: '/a' };\n  const u = m in links ? links[m] : links.home;\n  res.send(`<a onclick=\"go('${escapeHtml(u)}')\">x</a>`);", "const links = { home: '/', a: '/a' };\n  const u = m in links ? links[m] : m;\n  res.send(`<a onclick=\"go('${escapeHtml(u)}')\">x</a>`);"],
+    ['a member of a table entry', "const pages = { home: { url: '/' } };\n  const page = pages[m] || pages.home;\n  res.send(`<script>var u = \"${escapeHtml(page.url)}\";</script>`);", "res.send(`<script>var u = \"${escapeHtml(req.body.url)}\";</script>`);"],
+    ['a Map lookup', "const ROUTES = new Map([['a', '/a']]);\n  res.send(`<a onclick=\"go(${escapeHtml(ROUTES.get(m))})\">x</a>`);", "res.send(`<a onclick=\"go(${escapeHtml(m || '/')})\">x</a>`);"],
     ['JSON text in a script', 'res.send(`<script>var a = ${escapeHtml(JSON.stringify(m))};</script>`);', 'res.send(`<script>var a = ${escapeHtml(String(m))};</script>`);'],
   ])('%s', async (_label, quiet, raw) => {
     expect(await xss(page(quiet))).toBe(0);
@@ -291,7 +303,7 @@ describe('jsHtmlEncoderUncovered', () => {
   });
   it('gives at the start of a URL only the values the text starts with', async () => {
     const at = async (arg: string): Promise<string[][]> => {
-      const code = `function h(req, m) {\n  const url = '/user/' + m;\n  const v = m.trim();\n  f(\`<a href="\${escapeHtml(${arg})}">x</a>\`);\n}`;
+      const code = `function h(req) {\n  const m = req.query.m;\n  const url = '/user/' + m;\n  const v = m.trim();\n  const r = load(m);\n  f(\`<a href="\${escapeHtml(${arg})}">x</a>\`);\n}`;
       return jsHtmlEncoderUncovered((await parse(code, 'javascript')).rootNode, code).map(u => [...u.names].sort());
     };
     expect(await at("'/user/' + m")).toEqual([]);
@@ -299,12 +311,15 @@ describe('jsHtmlEncoderUncovered', () => {
     expect(await at('url')).toEqual([]);
     expect(await at('userUrl(m)')).toEqual([]);
     expect(await at('req.baseUrl')).toEqual([]);
-    expect(await at("m + '/p'")).toEqual([['m']]);
-    expect(await at("' ' + m")).toEqual([['m']]);
-    expect(await at('String(m).trim()')).toEqual([['m']]);
-    expect(await at('v')).toEqual([['m', 'v']]);
+    expect(await at('r.data')).toEqual([]);
+    expect(await at('n')).toEqual([]);
+    const m = ['m', 'req.query', 'req.query.m'];
+    expect(await at("m + '/p'")).toEqual([m]);
+    expect(await at("' ' + m")).toEqual([m]);
+    expect(await at('String(m).trim()')).toEqual([m]);
+    expect(await at('v')).toEqual([[...m, 'v']]);
     expect(await at("req.query.next || '/'")).toEqual([['req.query', 'req.query.next']]);
-    expect(await at("n ? m : '/'")).toEqual([['m']]);
+    expect(await at("n ? m : '/'")).toEqual([m]);
   });
   it('works each local out once, in time linear in its definitions', async () => {
     const at = async (body: string, arg: string): Promise<{ names: string[][]; ms: number }> => {
@@ -327,11 +342,25 @@ describe('jsHtmlEncoderUncovered', () => {
     const mesh = await at(rows(60, i => `  let l${i} = '/';`) + '\n  l0 = m;\n' + rows(60 * 60, k => `  l${Math.floor(k / 60)} = l${k % 60} + 'x';`), 'l59');
     expect(mesh.names[0]).toContain('m');
     expect(mesh.ms).toBeLessThan(5000);
-    // A chain past the depth followed is not shown, and does not overflow the stack.
-    const chain = await at('  const u0 = m;\n' + rows(5000, i => `  const u${i + 1} = u${i};`), 'u5000');
-    expect(chain.names).toEqual([]);
+    // A long chain is followed with a work list: no stack overflow; past 64 locals only the read and the argument are named.
+    const chain = await at('  const u0 = m;\n' + rows(20000, i => `  const u${i + 1} = u${i};`), 'u20000');
+    expect(chain.names).toEqual([['req.query', 'req.query.m', 'u20000']]);
     expect(chain.ms).toBeLessThan(5000);
     expect((await at('  const u0 = m;\n' + rows(50, i => `  const u${i + 1} = u${i};`), 'u50')).names[0]).toContain('m');
+  });
+  it('gives each alias of a long chain the same answer, in whatever order they are written', async () => {
+    const defs = '  const u0 = m;\n' + Array.from({ length: 400 }, (_, i) => `  const u${i + 1} = u${i};`).join('\n');
+    for (const order of ['down', 'up']) {
+      const links = Array.from({ length: 400 }, (_, i) => order === 'down' ? 400 - i : i + 1).map(i => `  f(\`<a href="\${escapeHtml(u${i})}">x</a>\`);`);
+      const code = `function h(req) {\n  const m = req.query.m;\n${defs}\n${links.join('\n')}\n}`;
+      expect(jsHtmlEncoderUncovered((await parse(code, 'javascript')).rootNode, code)).toHaveLength(400);
+    }
+  });
+  it('reads nested conditions in brackets once', async () => {
+    const code = `function h(req) {\n  const m = req.query.m;\n  if (${Array.from({ length: 1000 }, (_, i) => `(a${i} && `).join('')}b${')'.repeat(1000)}) return;\n  f(\`<a href="\${escapeHtml(m)}">x</a>\`);\n}`;
+    const started = Date.now();
+    expect(await uncovered(code)).toEqual([4]);
+    expect(Date.now() - started).toBeLessThan(5000);
   });
   it('gives the names of a cycle the same answer, whichever is asked first', async () => {
     const code = (first: string, second: string): string => `function h(req) {\n  const m = req.query.m;\n  let u = m; let v = 'x';\n  v = u; u = v;\n  f(\`<a href="\${escapeHtml(${first})}">x</a><a href="\${escapeHtml(${second})}">y</a>\`);\n}`;

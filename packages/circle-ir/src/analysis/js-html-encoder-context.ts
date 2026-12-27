@@ -18,14 +18,16 @@
  * of them, so a link built from a database value beside an encoded request
  * value in text leaves that value clean.
  *
- * At the start of a URL a call is left alone when its value is checked before
- * it in the same function or one around it (`if (!/^https?:/.test(m)) return`,
- * `isSafeUrl(m)`, `u.protocol` of its `URL`); a check of its truth, `typeof`,
- * `.length` or emptiness is none. Whether the check is right is not judged.
+ * At the start of a URL a call counts only when its text is shown to start
+ * with a read of the request input (`req.query.next`, a name destructured from
+ * `req.query`, a local made of such a read), and only in a handler that checks
+ * no value of its request at all: any check there leaves every link of the
+ * handler to it. Which value is checked, and whether the check is right, is
+ * not judged.
  *
- * Every walk is linear: each function's locals, tests and answers are worked
- * out once and remembered, and no node is asked for its parent (which walks
- * down from the root of the tree).
+ * Every walk is linear: each function's locals and checks are worked out once
+ * and remembered (the names of a cycle together, with a work list), and no
+ * node is asked for its parent (which walks down from the root of the tree).
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
@@ -357,83 +359,118 @@ function valuesIn(call: SyntaxNode): Values {
 /** The definitions of the locals of a function, by name; `undefined` for a name bound in a pattern or as a parameter. */
 type Definitions = Map<string, SyntaxNode[] | undefined>;
 const definitionsOf = new WeakMap<SyntaxNode, Definitions>();
-/** By name: the locals of a function whose definitions read it (`u` of `const u = new URL(m)` for `m`). */
-const madeFromOf = new WeakMap<SyntaxNode, Map<string, Set<string>>>();
-
-/** The names and member reads an expression reads, but not through `.length`. */
-function namesRead(node: SyntaxNode, into: Set<string>): void {
-  walkTree(node, (n, parent, field) => {
-    if (n.type !== 'identifier' && n.type !== 'member_expression') return;
-    if (parent?.type === 'member_expression' && field === 'object') {
-      if (parent.childForFieldName('property')?.text === 'length') return;
-      if (n.type === 'identifier') { into.add(n.text); return; }
-    }
-    into.add(n.type === 'identifier' ? n.text : readPath(n.text));
-  });
-}
-
-function madeFromIn(scope: SyntaxNode): Map<string, Set<string>> {
-  definitionsIn(scope);
-  return madeFromOf.get(scope)!;
-}
+/** By name: where a local bound in an object pattern comes from (`next` of `const { next } = req.query`). */
+interface PatternBinding { key: string; value: SyntaxNode }
+const patternsOf = new WeakMap<SyntaxNode, Map<string, PatternBinding>>();
 
 function definitionsIn(scope: SyntaxNode): Definitions {
   const cached = definitionsOf.get(scope);
   if (cached) return cached;
   const defs: Definitions = new Map();
-  const madeFrom = new Map<string, Set<string>>();
+  const patterns = new Map<string, PatternBinding>();
   const unknown = (name: string): void => { defs.set(name, undefined); };
   const add = (name: string, value: SyntaxNode | null): void => {
     if (!value) return;
     const list = defs.has(name) ? defs.get(name) : [];
     if (list) { list.push(value); defs.set(name, list); }
   };
-  const cursor = scope.walk();
-  try {
-    for (;;) {
-      const type = cursor.nodeType;
-      if (type === 'variable_declarator' || type === 'assignment_expression') {
-        const node = cursor.currentNode;
-        const target = node.childForFieldName(type === 'variable_declarator' ? 'name' : 'left');
-        const value = node.childForFieldName(type === 'variable_declarator' ? 'value' : 'right');
-        if (target?.type === 'identifier') {
-          add(target.text, value);
-          if (value) {
-            const read = new Set<string>();
-            namesRead(value, read);
-            for (const name of read) {
-              const locals = madeFrom.get(name);
-              if (locals) locals.add(target.text); else madeFrom.set(name, new Set([target.text]));
-            }
+  walkTree(scope, (node, parent, field) => {
+    const type = node.type;
+    if (type === 'variable_declarator' || type === 'assignment_expression') {
+      const target = node.childForFieldName(type === 'variable_declarator' ? 'name' : 'left');
+      const value = node.childForFieldName(type === 'variable_declarator' ? 'value' : 'right');
+      if (target?.type === 'identifier') add(target.text, value);
+    } else if (type === 'object_pattern' || type === 'array_pattern' || type === 'formal_parameters' || type === 'for_in_statement') {
+      const bound = type === 'for_in_statement' ? node.childForFieldName('left') : node;
+      for (const name of bound?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern']) ?? []) if (name) unknown(name.text);
+      // `const { next, query: q } = value`: one level deep.
+      const value = type === 'object_pattern' && parent?.type === 'variable_declarator' && field === 'name' ? parent.childForFieldName('value') : null;
+      if (value) {
+        for (const part of node.namedChildren) {
+          if (part?.type === 'shorthand_property_identifier_pattern') patterns.set(part.text, { key: part.text, value });
+          else if (part?.type === 'pair_pattern') {
+            const local = part.childForFieldName('value');
+            const key = part.childForFieldName('key');
+            if (local?.type === 'identifier' && key) patterns.set(local.text, { key: key.text, value });
           }
         }
-      } else if (type === 'object_pattern' || type === 'array_pattern' || type === 'formal_parameters' || type === 'for_in_statement') {
-        const node = cursor.currentNode;
-        const bound = type === 'for_in_statement' ? node.childForFieldName('left') : node;
-        for (const name of bound?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern']) ?? []) if (name) unknown(name.text);
-      }
-      if (cursor.gotoFirstChild()) continue;
-      for (;;) {
-        if (cursor.gotoNextSibling()) break;
-        if (!cursor.gotoParent()) { definitionsOf.set(scope, defs); madeFromOf.set(scope, madeFrom); return defs; }
       }
     }
-  } finally {
-    cursor.delete();
-  }
+  });
+  definitionsOf.set(scope, defs);
+  patternsOf.set(scope, patterns);
+  return defs;
+}
+
+/** The function around each function, up to the file. */
+const enclosingScope = new WeakMap<SyntaxNode, SyntaxNode>();
+
+/** The function, from `scope` outwards, where `name` is a local or a parameter. */
+function definingScope(name: string, scope: SyntaxNode): SyntaxNode | undefined {
+  for (let s: SyntaxNode | undefined = scope; s; s = enclosingScope.get(s)) if (definitionsIn(s).has(name)) return s;
+  return undefined;
 }
 
 /** The request objects of Express, Koa and Node by their usual names. */
 const REQUEST_OBJECT = /^(?:req|request|ctx|context)$/;
-/** Their members that hold the path of the request, which starts with `/` (or `http:` in a proxy request). */
-const REQUEST_PATHS = new Set(['baseUrl', 'originalUrl', 'path', 'url']);
+/** Members of a request object that hold its input. */
+const REQUEST_PARTS = new Set(['query', 'body', 'params', 'headers', 'cookies', 'signedCookies', 'files']);
 
-/** `req.baseUrl`, `ctx.path`, `ctx.request.url`: text that starts with `/`, never `javascript:`. */
-function startsWithSlash(node: SyntaxNode): boolean {
-  if (node.type !== 'member_expression' || !REQUEST_PATHS.has(node.childForFieldName('property')?.text ?? '')) return false;
-  let object = node.childForFieldName('object');
-  if (object?.type === 'member_expression' && object.childForFieldName('property')?.text === 'request') object = object.childForFieldName('object');
-  return object?.type === 'identifier' && REQUEST_OBJECT.test(object.text);
+/**
+ * The member names of a chain of reads from its object out, and that object:
+ * `['query', 'next']` and `req` for `req.query.next`; `null` for a computed
+ * member.
+ */
+function chainOf(node: SyntaxNode): { root: SyntaxNode | null; members: (string | null)[] } {
+  const members: (string | null)[] = [];
+  let root: SyntaxNode | null = node;
+  while (root && (root.type === 'member_expression' || root.type === 'subscript_expression')) {
+    members.push(root.type === 'member_expression' ? root.childForFieldName('property')?.text ?? null : null);
+    root = root.childForFieldName('object');
+  }
+  return { root, members: members.reverse() };
+}
+
+/** How many members of a request read come before its input: 1 for `req.query`, 2 for `ctx.request.body`; -1 for no part of the input. */
+function partDepth(members: readonly (string | null)[]): number {
+  const at = members[0] === 'request' ? 1 : 0;
+  return REQUEST_PARTS.has(members[at] ?? '') ? at + 1 : -1;
+}
+
+/** Is local `name` a part of the input of the request itself (`const q = req.query`, `const { query } = req`)? */
+function isPartLocal(name: string, scope: SyntaxNode): boolean {
+  const s = definingScope(name, scope);
+  if (!s) return false;
+  const values = definitionsIn(s).get(name);
+  if (values) {
+    return values.length > 0 && values.every(v => {
+      const { root, members } = chainOf(v);
+      return root?.type === 'identifier' && REQUEST_OBJECT.test(root.text) && partDepth(members) === members.length;
+    });
+  }
+  const binding = patternsOf.get(s)?.get(name);
+  return !!binding && binding.value.type === 'identifier' && REQUEST_OBJECT.test(binding.value.text) && REQUEST_PARTS.has(binding.key);
+}
+
+/** Is local `name` bound from a part of the input (`const { next } = req.query`, `const { next } = q`)? */
+function isRequestName(name: string, scope: SyntaxNode): boolean {
+  const s = definingScope(name, scope);
+  const binding = s && patternsOf.get(s)?.get(name);
+  if (!binding) return false;
+  const { root, members } = chainOf(binding.value);
+  if (binding.value.type === 'identifier') return isPartLocal(binding.value.text, s);
+  return root?.type === 'identifier' && REQUEST_OBJECT.test(root.text) && partDepth(members) === members.length;
+}
+
+/** Is `node` a read of the input of the request: `req.query.next`, `ctx.request.body.u`, `q.next` of a part local? */
+function isRequestRead(node: SyntaxNode, scope: SyntaxNode): boolean {
+  const { root, members } = chainOf(node);
+  if (root?.type !== 'identifier' || members.length === 0) return false;
+  if (REQUEST_OBJECT.test(root.text)) {
+    const depth = partDepth(members);
+    return depth > 0 && members.length > depth;
+  }
+  return isPartLocal(root.text, scope);
 }
 
 /** Is `text` written in front of a value, and not only space? */
@@ -441,79 +478,159 @@ function fixedStart(text: string): boolean {
   return unescaped(text).trim() !== '';
 }
 
-/** No value. */
-const NONE: Values = { names: new Set(), roots: new Set() };
 /**
- * The answers of one function, one per name: `done` holds the final ones;
- * `open` the names being worked out, by their place in `stack`; `low` the
- * earliest open name each name being worked out was found to reach.
+ * A question asked of the locals of one function, answered once per name.
+ * `expand` gives, for a name with definitions there, what they give on their
+ * own and the locals they lead to; for any other name, its answer. `close`
+ * gives the one answer of a cycle of names (or of one name) from their own
+ * parts and the answers of the names outside it that they lead to.
  */
-interface Leading { done: Map<string, Values>; open: Map<string, number>; stack: string[]; low: number[] }
-const leadingOf = new WeakMap<SyntaxNode, Leading>();
-/** How deep the expressions and the locals behind one value may be followed; deeper is "not shown". */
+interface NameQuestion<O, A> {
+  memo: Map<string, A>;
+  expand(name: string): { own: O; edges: readonly string[] } | { answer: A };
+  close(own: readonly O[], outside: readonly A[]): A;
+}
+
+/**
+ * The answer for `start`, with a work list rather than recursion, so a long
+ * chain of locals cannot overflow the stack. The names of a cycle are found as
+ * one (Tarjan) and get one answer, so no answer depends on which name is asked
+ * first.
+ */
+function answerFor<O, A>(start: string, q: NameQuestion<O, A>): A {
+  if (q.memo.has(start)) return q.memo.get(start) as A;
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const own = new Map<string, O>();
+  const edgesOf = new Map<string, readonly string[]>();
+  const stack: string[] = [];
+  const onStack = new Set<string>();
+  const frames: { name: string; next: number }[] = [];
+  const open = (name: string): void => {
+    const e = q.expand(name);
+    if ('answer' in e) { q.memo.set(name, e.answer); return; }
+    index.set(name, index.size);
+    low.set(name, index.size - 1);
+    own.set(name, e.own);
+    edgesOf.set(name, e.edges);
+    stack.push(name);
+    onStack.add(name);
+    frames.push({ name, next: 0 });
+  };
+  open(start);
+  while (frames.length > 0) {
+    const frame = frames[frames.length - 1]!;
+    const edges = edgesOf.get(frame.name)!;
+    if (frame.next < edges.length) {
+      const to = edges[frame.next++]!;
+      if (q.memo.has(to)) continue;
+      if (onStack.has(to)) { low.set(frame.name, Math.min(low.get(frame.name)!, index.get(to)!)); continue; }
+      open(to);
+      continue;
+    }
+    frames.pop();
+    const lowest = low.get(frame.name)!;
+    const parent = frames[frames.length - 1];
+    if (parent) low.set(parent.name, Math.min(low.get(parent.name)!, lowest));
+    if (lowest !== index.get(frame.name)) continue;
+    const members: string[] = [];
+    for (;;) {
+      const member = stack.pop()!;
+      onStack.delete(member);
+      members.push(member);
+      if (member === frame.name) break;
+    }
+    const inCycle = new Set(members);
+    const outside: A[] = [];
+    for (const member of members) for (const to of edgesOf.get(member)!) if (!inCycle.has(to)) outside.push(q.memo.get(to) as A);
+    const answer = q.close(members.map(m => own.get(m)!), outside);
+    for (const member of members) q.memo.set(member, answer);
+  }
+  return q.memo.get(start) as A;
+}
+
+/** How deep one expression is followed; deeper is "not shown". */
 const MAX_DEPTH = 300;
+/** The most locals kept in the names of one answer. */
+const MAX_LOCALS = 64;
 
-function merge(into: Values, from: Values): void {
-  for (const n of from.names) into.names.add(n);
-  for (const n of from.roots) into.roots.add(n);
+/**
+ * What the text of a value is shown to start with: whether that is a read of
+ * the request input (`request`), those reads (`reads`, `roots`, as `addRead`
+ * writes them) and the locals on the way (`locals`, `null` past
+ * `MAX_LOCALS`).
+ */
+interface Leading { request: boolean; reads: ReadonlySet<string>; roots: ReadonlySet<string>; locals: ReadonlySet<string> | null }
+const NO_SET: ReadonlySet<string> = new Set();
+const NOT_SHOWN: Leading = { request: false, reads: NO_SET, roots: NO_SET, locals: NO_SET };
+
+/** The union of sets, sharing a set where one holds all the others. */
+function unionOf(sets: readonly ReadonlySet<string>[]): ReadonlySet<string> {
+  let acc = NO_SET;
+  for (const s of sets) {
+    if (s.size === 0 || s === acc) continue;
+    if (acc.size === 0) { acc = s; continue; }
+    let inside = true;
+    for (const v of s) if (!acc.has(v)) { inside = false; break; }
+    if (!inside) acc = new Set([...acc, ...s]);
+  }
+  return acc;
+}
+
+function localsOf(sets: readonly (ReadonlySet<string> | null)[]): ReadonlySet<string> | null {
+  if (sets.some(s => s === null)) return null;
+  const all = unionOf(sets as ReadonlySet<string>[]);
+  return all.size > MAX_LOCALS ? null : all;
+}
+
+function combine(parts: readonly Leading[]): Leading {
+  return {
+    request: parts.some(p => p.request),
+    reads: unionOf(parts.map(p => p.reads)),
+    roots: unionOf(parts.map(p => p.roots)),
+    locals: localsOf(parts.map(p => p.locals)),
+  };
+}
+
+/** What `leadingValues` gathers: the parts it found and, while a name is expanded, the locals it leads to. */
+interface LeadingParts { parts: Leading[]; edges?: string[]; names?: string[] }
+
+const leadingQuestions = new WeakMap<SyntaxNode, NameQuestion<Leading, Leading>>();
+
+/** What the text of local `name` is shown to start with, through all its definitions. */
+function leadingOfName(name: string, scope: SyntaxNode): Leading {
+  let q = leadingQuestions.get(scope);
+  if (!q) {
+    const question: NameQuestion<Leading, Leading> = {
+      memo: new Map(),
+      expand(local) {
+        const defs = definitionsIn(scope);
+        if (!defs.has(local)) {
+          const outer = enclosingScope.get(scope);
+          return { answer: outer ? leadingOfName(local, outer) : NOT_SHOWN };
+        }
+        const values = defs.get(local);
+        const itself = new Set([local]);
+        // Bound in a pattern or as a parameter: shown only when bound from the request input.
+        if (!values) return { answer: isRequestName(local, scope) ? { request: true, reads: NO_SET, roots: NO_SET, locals: itself } : NOT_SHOWN };
+        const gathered: LeadingParts = { parts: [], edges: [] };
+        for (const value of values) leadingValues(value, scope, gathered, 0);
+        return { own: combine([...gathered.parts, { request: false, reads: NO_SET, roots: NO_SET, locals: itself }]), edges: gathered.edges! };
+      },
+      close: (owns, outside) => combine([...owns, ...outside]),
+    };
+    q = question;
+    leadingQuestions.set(scope, q);
+  }
+  return answerFor(name, q);
 }
 
 /**
- * The values the text of local `name` is shown to start with, through all its
- * definitions in `scope`. Each name is worked out once. A name met again while
- * it is being worked out adds nothing there, so a cycle ends; the names of a
- * cycle (`u = v + 'a'; v = u + 'b'`) all get the answer of its first name,
- * which holds every value the cycle reaches.
+ * Gathers what the text of `node` is shown to start with. Fixed text in front,
+ * or anything that is not plainly the value (another function's result, a
+ * member of one), gives nothing.
  */
-function leadingOfName(name: string, scope: SyntaxNode, depth: number): Values {
-  let state = leadingOf.get(scope);
-  if (!state) { state = { done: new Map(), open: new Map(), stack: [], low: [] }; leadingOf.set(scope, state); }
-  const known = state.done.get(name);
-  if (known) return known;
-  const open = state.open.get(name);
-  if (open !== undefined) {
-    const top = state.low.length - 1;
-    if (top >= 0 && open < state.low[top]!) state.low[top] = open;
-    return NONE;
-  }
-  const defs = definitionsIn(scope);
-  const values = defs.has(name) ? defs.get(name) : undefined;
-  // A name bound in a pattern, as a parameter or outside the function counts as itself.
-  if (!values) {
-    const itself = { names: new Set([name]), roots: new Set<string>() };
-    state.done.set(name, itself);
-    return itself;
-  }
-  const index = state.stack.length;
-  state.open.set(name, index);
-  state.stack.push(name);
-  state.low.push(index);
-  const mine: Values = { names: new Set(), roots: new Set() };
-  for (const value of values) leadingValues(value, scope, mine, depth + 1);
-  const low = state.low.pop()!;
-  if (mine.names.size + mine.roots.size > 0) mine.names.add(name);
-  if (low < index) {
-    // Part of a cycle that an earlier open name closes: that name answers for it.
-    const top = state.low.length - 1;
-    if (top >= 0 && low < state.low[top]!) state.low[top] = low;
-    return mine;
-  }
-  const members = state.stack.splice(index);
-  const shown = mine.names.size + mine.roots.size > 0;
-  for (const member of members) {
-    state.open.delete(member);
-    if (shown) mine.names.add(member);
-    state.done.set(member, mine);
-  }
-  return mine;
-}
-
-/**
- * The values that the text of `node` is shown to start with. Fixed text in
- * front, or anything that is not plainly the value (another function's result),
- * gives none.
- */
-function leadingValues(node: SyntaxNode | null, scope: SyntaxNode, into: Values, depth = 0): void {
+function leadingValues(node: SyntaxNode | null, scope: SyntaxNode, into: LeadingParts, depth: number): void {
   if (!node || depth > MAX_DEPTH) return;
   switch (node.type) {
     case 'parenthesized_expression':
@@ -524,13 +641,20 @@ function leadingValues(node: SyntaxNode | null, scope: SyntaxNode, into: Values,
       leadingValues(node.namedChild(0), scope, into, depth + 1);
       return;
     case 'identifier':
-      merge(into, leadingOfName(node.text, scope, depth));
+      if (into.edges) into.edges.push(node.text);
+      else {
+        const answer = leadingOfName(node.text, scope);
+        into.parts.push(answer);
+        if (answer.request) (into.names ??= []).push(node.text);
+      }
       return;
     case 'member_expression':
     case 'subscript_expression':
-      if (!startsWithSlash(node) && !fixedOrLookup(node, scope)) addRead(node, into, false);
-      return;
-    case 'string':
+      if (isRequestRead(node, scope)) {
+        const read: Values = { names: new Set(), roots: new Set() };
+        addRead(node, read, false);
+        into.parts.push({ request: true, reads: read.names, roots: read.roots, locals: NO_SET });
+      }
       return;
     case 'template_string': {
       // The first value, when only space is written before it.
@@ -581,28 +705,14 @@ function leadingValues(node: SyntaxNode | null, scope: SyntaxNode, into: Values,
 }
 
 /**
- * Calls that check what they are given, by name (`assert(…)`, `validateUrl(…)`,
- * `schema.parse(…)`), when they are a statement of their own or the value of a
- * local: they throw on a value that does not pass.
+ * Calls that check what they are given, by name: `assert(…)`, `validateUrl(…)`,
+ * `schema.parse(…)`, `schema.safeParse(…)`, `Joi.attempt(…)`,
+ * `validationResult(req)`.
  */
-const CHECKING_CALL = /^(?:assert|validate|check|ensure|verify)|^parse(?:Async)?$/i;
-/** A check of the whole request (`validationResult(req)` of express-validator, `validateRequest(req)`). */
-const REQUEST_CHECK = /^(?:assert|validat|check|ensure|verify)/i;
-
-/** The arguments of a checking call (`assert(…)`, `await validate(…)`) or of `new URL(…)`, which throws on what is no URL. */
-function checkingArguments(expression: SyntaxNode | null): SyntaxNode | null {
-  let call = expression;
-  if (call?.type === 'await_expression') call = call.namedChild(0);
-  if (!call || (call.type !== 'call_expression' && call.type !== 'new_expression')) return null;
-  const name = calleeName(call);
-  if (!name || !(CHECKING_CALL.test(name) || (call.type === 'new_expression' && name === 'URL'))) return null;
-  return call.childForFieldName('arguments');
-}
-/** Parts of a `URL` object: reading one in a condition tests the URL. */
-const URL_PARTS = new Set(['protocol', 'host', 'hostname', 'origin', 'href', 'pathname', 'port', 'username', 'password', 'search', 'hash']);
+const CHECKING_CALL = /^(?:assert|validate|check|ensure|verify)|^(?:parse|parseAsync|safeParse|safeParseAsync|attempt|validationResult)$/i;
 const COMPARISON = new Set(['==', '===', '!=', '!==', '<', '>', '<=', '>=', 'instanceof', 'in']);
 
-/** `null`, `undefined`, `''`, `void 0`: comparing with one tests nothing of a URL. */
+/** `null`, `undefined`, `''`, `void 0`: comparing with one checks nothing of a URL. */
 function isEmptyValue(node: SyntaxNode | null): boolean {
   if (!node) return false;
   if (node.type === 'null' || node.type === 'undefined' || (node.type === 'identifier' && node.text === 'undefined')) return true;
@@ -641,140 +751,224 @@ function testsChild(parent: SyntaxNode, field: string | null): boolean {
   }
 }
 
-/** The names a function tests (`tested`), with where the first test starts. Nested functions are left to their own. */
-const testsOf = new WeakMap<SyntaxNode, Map<string, number>>();
-
-function testsIn(scope: SyntaxNode): Map<string, number> {
-  const cached = testsOf.get(scope);
-  if (cached) return cached;
-  const tested = new Map<string, number>();
-  const roots: SyntaxNode[] = [];
-  const conditionNames = new Set<string>();
-  const declared: { names: string[]; value: SyntaxNode }[] = [];
-  walkTree(scope, (node, parent, field) => {
-    const type = node.type;
-    if (node.id !== scope.id && FUNCTION.test(type)) return false;
-    if ((field === 'condition' && type !== 'statement_block') || (field === 'value' && parent?.type === 'switch_statement')) {
-      roots.push(node);
-    } else if (type === 'binary_expression') {
-      const operator = node.childForFieldName('operator')?.type;
-      // The outermost of `a && b && c` only: it holds the others.
-      const outer = parent?.type === 'binary_expression' ? parent.childForFieldName('operator')?.type : undefined;
-      if ((operator === '&&' || operator === '||') && outer !== '&&' && outer !== '||' && outer !== '??') roots.push(node);
-    } else if (type === 'variable_declarator') {
-      const name = node.childForFieldName('name');
-      const value = node.childForFieldName('value');
-      if (value) {
-        // `const v = await schema.validateAsync(m)`.
-        const args = checkingArguments(value);
-        if (args) roots.push(args);
-        if (name?.type === 'identifier') declared.push({ names: [name.text], value });
-        else if (name) {
-          // `const { error } = schema.validate(m)`.
-          const names: string[] = [];
-          for (const bound of name.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])) if (bound) names.push(bound.text);
-          declared.push({ names, value });
-        }
-      }
-    } else if (type === 'expression_statement') {
-      // `assert(ok(m))`, `await validate(m)`, and `new URL(m)` on its own (in a `try`).
-      const args = checkingArguments(node.namedChild(0));
-      if (args) roots.push(args);
-    }
-    return true;
-  });
-  const mark = (name: string, at: number): void => {
-    const first = tested.get(name);
-    if (first === undefined || at < first) tested.set(name, at);
-  };
-  const readRoot = (root: SyntaxNode): void => {
-    // Whether each node is tested, worked out from the root down: the root is
-    // not; a child of `(…)`, `!`, `&&`, `||` or `??` is as its parent is.
-    const testedOf = new Map<number, boolean>();
-    const callees = new Set<number>();
-    // The arguments of a call that checks the whole request, by node.
-    const requestChecks = new Set<number>();
-    if (root.type === 'arguments') requestChecks.add(root.id);
-    walkTree(root, (unit, parent, field) => {
-      const tested = parent === null ? false : passesTest(parent) ? testedOf.get(parent.id) ?? false : testsChild(parent, field);
-      testedOf.set(unit.id, tested);
-      if (parent?.type === 'call_expression' && field === 'function') { callees.add(unit.id); return; }
-      if (unit.type === 'arguments' && parent?.type === 'call_expression' && REQUEST_CHECK.test(calleeName(parent))) requestChecks.add(unit.id);
-      if (unit.type !== 'identifier' && unit.type !== 'member_expression' && unit.type !== 'subscript_expression') return;
-      // `parsed` of `parsed.success`: a local that is read in a condition.
-      if (unit.type === 'identifier') conditionNames.add(unit.text);
-      // Part of a longer read: the outer read is the value, except where the
-      // read is a method called on it (`m.startsWith(…)`) or a URL part (`u.protocol`).
-      if ((parent?.type === 'member_expression' || parent?.type === 'subscript_expression') && field === 'object') {
-        const property = parent.type === 'member_expression' ? parent.childForFieldName('property')?.text ?? '' : '';
-        if (!callees.has(parent.id) && !URL_PARTS.has(property)) return;
-      }
-      const name = unit.type === 'identifier' ? unit.text : readPath(unit.text);
-      conditionNames.add(name);
-      // The request object itself is tested only by a check of the whole request.
-      if (unit.type === 'identifier' && REQUEST_OBJECT.test(name) && !(parent && requestChecks.has(parent.id))) return;
-      if (tested) mark(name, root.startIndex);
-    });
-  };
-  for (const root of roots) readRoot(root);
-  // A local that is a condition later (`const ok = isSafe(m); if (!ok) …`) is one too.
-  for (const { names, value } of declared) if (names.some(name => conditionNames.has(name))) readRoot(value);
-  testsOf.set(scope, tested);
-  return tested;
+/** Does a condition start at `node`: an `if`, `while`, `for` or `?:` condition, a `switch` or `case` value, or a `&&`/`||`? */
+function startsCondition(node: SyntaxNode, parent: SyntaxNode | null, field: string | null): boolean {
+  if (field === 'condition') return node.type !== 'statement_block';
+  if (field === 'value') return parent?.type === 'switch_statement' || parent?.type === 'switch_case';
+  if (node.type !== 'binary_expression') return false;
+  const operator = node.childForFieldName('operator')?.type;
+  return operator === '&&' || operator === '||';
 }
 
-/** The function around each function, up to the file. */
-const enclosingScope = new WeakMap<SyntaxNode, SyntaxNode>();
+/** Does `fn` take the request object (`(req, res) => …`, `async (ctx) => …`)? */
+function takesRequest(fn: SyntaxNode): boolean {
+  const single = fn.childForFieldName('parameter');
+  if (single) return single.type === 'identifier' && REQUEST_OBJECT.test(single.text);
+  const params = fn.childForFieldName('parameters');
+  return !!params && params.namedChildren.some(p => p?.type === 'identifier' && REQUEST_OBJECT.test(p.text));
+}
+
+/** One record per definition while a function is walked for checks. */
+interface Definition { targets: string[]; request: boolean; reads: Set<string>; argRequest: boolean; argNames: Set<string> }
+
+const checksOf = new WeakMap<SyntaxNode, boolean>();
 
 /**
- * Is a value of the URL tested before `end` in its function or one around it:
- * the value, a local it is made from, a local made from it, or the `URL`
- * object of a URL part it reads (`u` of `u.href`)?
+ * Does `top` (with the functions in it) check any value of the request? A
+ * check is a request read, a part of the input, the request object itself, or
+ * a local made from one of them by any expression, that is
+ * - used in a condition in any way but its plain truth, `typeof`, a comparison
+ *   with an empty value or `.length`;
+ * - given to a call whose result a condition uses, directly or through a local;
+ * - given to a call with a checking name (`CHECKING_CALL`) or to `new URL(…)`.
+ * One walk: what its ancestors make of a node (inside a condition and tested
+ * there, given to a check, part of a definition) is carried down.
  */
-function testedBefore(values: Values, scope: SyntaxNode, end: number): boolean {
-  // Not `req.query` of `req.query.m`: it holds other values too.
-  const names = new Set([...values.names].filter(name => ![...values.names].some(other => other.startsWith(name + '.'))));
-  for (const name of [...names]) {
-    const dot = name.lastIndexOf('.');
-    if (dot > 0 && URL_PARTS.has(name.slice(dot + 1))) names.add(name.slice(0, dot));
-  }
-  for (let s: SyntaxNode | undefined = scope; s; s = enclosingScope.get(s)) {
-    const related = new Set(names);
-    const madeFrom = madeFromIn(s);
-    for (const name of names) for (const local of madeFrom.get(name) ?? []) related.add(local);
-    // A check of the whole request covers each value read from it.
-    for (const root of values.roots) if (REQUEST_OBJECT.test(root)) related.add(root);
-    const tests = testsIn(s);
-    for (const name of related) {
-      const at = tests.get(name);
-      if (at !== undefined && at < end) return true;
+function checksRequest(top: SyntaxNode): boolean {
+  const cached = checksOf.get(top);
+  if (cached !== undefined) return cached;
+  const definitions: Definition[] = [];
+  const testedNames = new Set<string>();
+  const conditionNames = new Set<string>();
+  let direct = false;
+  const nodes: SyntaxNode[] = [];
+  const inCondition: boolean[] = [];
+  const tested: boolean[] = [];
+  const checked: boolean[] = [];
+  const definition: number[] = [];
+  const inArguments: boolean[] = [];
+  const shadowed: ReadonlySet<string>[] = [];
+  const callees = new Set<number>();
+  const cursor = top.walk();
+  let depth = 0;
+  try {
+    for (;;) {
+      const node = cursor.currentNode;
+      const type = node.type;
+      const field = cursor.currentFieldName;
+      const parent = depth > 0 ? nodes[depth - 1]! : null;
+      nodes[depth] = node;
+      if (parent && inCondition[depth - 1]) {
+        inCondition[depth] = true;
+        tested[depth] = passesTest(parent) ? tested[depth - 1]! : testsChild(parent, field);
+      } else {
+        inCondition[depth] = startsCondition(node, parent, field);
+        // A `switch` value is compared with each `case`.
+        tested[depth] = parent?.type === 'switch_statement' && field === 'value';
+      }
+      checked[depth] = (depth > 0 && checked[depth - 1]!) || (type === 'arguments' && !!parent
+        && (parent.type === 'call_expression' || parent.type === 'new_expression')
+        && (CHECKING_CALL.test(calleeName(parent)) || (parent.type === 'new_expression' && calleeName(parent) === 'URL')));
+      definition[depth] = depth > 0 ? definition[depth - 1]! : -1;
+      inArguments[depth] = depth > 0 && inArguments[depth - 1]!;
+      if (parent && ((parent.type === 'variable_declarator' && field === 'value') || (parent.type === 'assignment_expression' && field === 'right'))) {
+        const target = parent.childForFieldName(parent.type === 'variable_declarator' ? 'name' : 'left');
+        const targets = target?.type === 'identifier' ? [target.text]
+          : (target?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern']) ?? []).flatMap(t => t ? [t.text] : []);
+        definition[depth] = definitions.push({ targets, request: false, reads: new Set(), argRequest: false, argNames: new Set() }) - 1;
+        inArguments[depth] = false;
+      }
+      if (type === 'arguments' && definition[depth]! >= 0) inArguments[depth] = true;
+      // A parameter of a function inside is another value of the same name.
+      shadowed[depth] = depth > 0 ? shadowed[depth - 1]! : NO_SET;
+      if (depth > 0 && FUNCTION.test(type)) {
+        const params = node.childForFieldName('parameters') ?? node.childForFieldName('parameter');
+        const names = params?.type === 'identifier' ? [params.text] : (params?.descendantsOfType('identifier') ?? []).flatMap(p => p ? [p.text] : []);
+        if (names.length > 0) shadowed[depth] = new Set([...shadowed[depth]!, ...names]);
+      }
+      if (parent?.type === 'call_expression' && field === 'function') callees.add(node.id);
+      else if (type === 'identifier' || type === 'member_expression' || type === 'subscript_expression') {
+        // The outermost read of a chain; what a method is called on; what `.length` is read of.
+        const objectOf = (parent?.type === 'member_expression' || parent?.type === 'subscript_expression') && field === 'object';
+        const lengthOf = type === 'member_expression' && node.childForFieldName('property')?.text === 'length';
+        if (!lengthOf && (!objectOf || callees.has(parent!.id) || parent!.childForFieldName('property')?.text === 'length')) {
+          let request = false;
+          let root: string | null = null;
+          if (type === 'identifier') {
+            // The request object itself (`validationResult(req)`), or a read by method (`req.get('referer')`).
+            if (REQUEST_OBJECT.test(node.text)) request = !objectOf || /^(?:get|header|param|cookie)$/.test(parent!.childForFieldName('property')?.text ?? '');
+            else root = node.text;
+          } else {
+            const chain = chainOf(node);
+            if (chain.root?.type === 'identifier') {
+              if (REQUEST_OBJECT.test(chain.root.text)) request = partDepth(chain.members) > 0;
+              else root = chain.root.text;
+            }
+          }
+          if (root && shadowed[depth]!.has(root)) root = null;
+          if (inCondition[depth] && root) conditionNames.add(root);
+          if ((inCondition[depth] && tested[depth]) || checked[depth]) {
+            if (request) direct = true;
+            else if (root) testedNames.add(root);
+          }
+          const d = definition[depth]!;
+          if (d >= 0) {
+            const record = definitions[d]!;
+            if (request) record.request = true; else if (root) record.reads.add(root);
+            if (inArguments[depth]) { if (request) record.argRequest = true; else if (root) record.argNames.add(root); }
+          }
+        }
+      }
+      if (direct) break;
+      if (cursor.gotoFirstChild()) { depth++; continue; }
+      let done = false;
+      for (;;) {
+        if (cursor.gotoNextSibling()) break;
+        if (!cursor.gotoParent()) { done = true; break; }
+        depth--;
+      }
+      if (done) break;
     }
+  } finally {
+    cursor.delete();
   }
-  return false;
+  let answer = direct;
+  if (!answer) {
+    // The locals made from the request: from a definition that reads it, and on through every local read.
+    const made = new Set<string>();
+    const readers = new Map<string, Definition[]>();
+    const work: Definition[] = [];
+    for (const record of definitions) {
+      for (const name of record.reads) {
+        const list = readers.get(name);
+        if (list) list.push(record); else readers.set(name, [record]);
+      }
+      if (record.request) work.push(record);
+    }
+    while (work.length > 0) {
+      for (const target of work.pop()!.targets) {
+        if (made.has(target)) continue;
+        made.add(target);
+        work.push(...(readers.get(target) ?? []));
+      }
+    }
+    answer = [...testedNames].some(n => made.has(n))
+      || definitions.some(r => r.targets.some(t => conditionNames.has(t)) && (r.argRequest || [...r.argNames].some(n => made.has(n))));
+  }
+  checksOf.set(top, answer);
+  return answer;
+}
+
+/**
+ * Is a value of the request checked in the function of `scope`? That is the
+ * handler that takes the request, or, without one, the outermost function
+ * around `scope` (the file for a call outside any function), with all the
+ * functions in it.
+ */
+function requestCheckedAround(scope: SyntaxNode): boolean {
+  let top = scope;
+  for (let s: SyntaxNode | undefined = scope; s && enclosingScope.get(s); s = enclosingScope.get(s)) {
+    top = s;
+    if (takesRequest(s)) break;
+  }
+  return checksRequest(top);
 }
 
 /** Is `name` a table in `scope` or around it: written in capitals (`PAGES`), or defined only as an object, an array or a `Map`? */
 function isTable(name: string, scope: SyntaxNode): boolean {
   if (/^[A-Z][A-Z0-9_]*$/.test(name)) return true;
-  for (let s: SyntaxNode | undefined = scope; s; s = enclosingScope.get(s)) {
-    const defs = definitionsIn(s);
-    if (!defs.has(name)) continue;
-    const values = defs.get(name);
-    return !!values && values.length > 0 && values.every(v => v.type === 'object' || v.type === 'array'
-      || (v.type === 'new_expression' && /^(?:Map|Set)$/.test(v.childForFieldName('constructor')?.text ?? '')));
-  }
-  return false;
+  const s = definingScope(name, scope);
+  const values = s && definitionsIn(s).get(name);
+  return !!values && values.length > 0 && values.every(v => v.type === 'object' || v.type === 'array'
+    || (v.type === 'new_expression' && /^(?:Map|Set)$/.test(v.childForFieldName('constructor')?.text ?? '')));
 }
 
-/** One answer per name and function for `fixedOrLookup`. */
-const fixedOf = new WeakMap<SyntaxNode, Map<string, boolean>>();
+const fixedQuestions = new WeakMap<SyntaxNode, NameQuestion<boolean, boolean>>();
+
+/** Is local `name` fixed, or looked up in a table, through all its definitions? */
+function fixedName(name: string, scope: SyntaxNode): boolean {
+  let q = fixedQuestions.get(scope);
+  if (!q) {
+    const question: NameQuestion<boolean, boolean> = {
+      memo: new Map(),
+      expand(local) {
+        if (isTable(local, scope)) return { answer: true };
+        const defs = definitionsIn(scope);
+        if (!defs.has(local)) {
+          const outer = enclosingScope.get(scope);
+          return { answer: outer ? fixedName(local, outer) : false };
+        }
+        const values = defs.get(local);
+        if (!values || values.length === 0) return { answer: false };
+        const edges: string[] = [];
+        return { own: values.every(v => fixedOrLookup(v, scope, edges)), edges };
+      },
+      // A cycle of locals that only pass fixed values round stays fixed.
+      close: (owns, outside) => owns.every(Boolean) && outside.every(Boolean),
+    };
+    q = question;
+    fixedQuestions.set(scope, q);
+  }
+  return answerFor(name, q);
+}
 
 /**
- * Is the value fixed text, or a value looked up in a table (`PAGES[m]`,
- * `ROUTES.get(m)`), also through `||`, `??`, a choice and the definitions of a
- * local? A name being worked out counts as not shown.
+ * Is the value fixed text, a table (`LINKS`) or a member of one (`links.home`,
+ * `PAGES[m]`, `ROUTES.get(m)`, `pages[m].url`), also through `||`, `??`, a
+ * choice and the definitions of a local? While a name is expanded, the locals
+ * met are left to `edges`.
  */
-function fixedOrLookup(node: SyntaxNode | null, scope: SyntaxNode, depth = 0): boolean {
+function fixedOrLookup(node: SyntaxNode | null, scope: SyntaxNode, edges: string[] | null = null, depth = 0): boolean {
   if (!node || depth > MAX_DEPTH) return false;
   switch (node.type) {
     case 'string': case 'number': case 'true': case 'false': case 'null':
@@ -782,7 +976,12 @@ function fixedOrLookup(node: SyntaxNode | null, scope: SyntaxNode, depth = 0): b
     case 'template_string':
       return !node.namedChildren.some(c => c?.type === 'template_substitution');
     case 'parenthesized_expression':
-      return fixedOrLookup(node.namedChild(0), scope, depth + 1);
+      return fixedOrLookup(node.namedChild(0), scope, edges, depth + 1);
+    case 'identifier':
+      if (edges) { edges.push(node.text); return true; }
+      return fixedName(node.text, scope);
+    case 'member_expression':
+      return fixedOrLookup(node.childForFieldName('object'), scope, edges, depth + 1);
     case 'subscript_expression': {
       const object = node.childForFieldName('object');
       const index = node.childForFieldName('index');
@@ -797,21 +996,10 @@ function fixedOrLookup(node: SyntaxNode | null, scope: SyntaxNode, depth = 0): b
     case 'binary_expression': {
       const operator = node.childForFieldName('operator')?.type;
       return (operator === '||' || operator === '??')
-        && fixedOrLookup(node.childForFieldName('left'), scope, depth + 1) && fixedOrLookup(node.childForFieldName('right'), scope, depth + 1);
+        && fixedOrLookup(node.childForFieldName('left'), scope, edges, depth + 1) && fixedOrLookup(node.childForFieldName('right'), scope, edges, depth + 1);
     }
     case 'ternary_expression':
-      return fixedOrLookup(node.childForFieldName('consequence'), scope, depth + 1) && fixedOrLookup(node.childForFieldName('alternative'), scope, depth + 1);
-    case 'identifier': {
-      let memo = fixedOf.get(scope);
-      if (!memo) { memo = new Map(); fixedOf.set(scope, memo); }
-      const known = memo.get(node.text);
-      if (known !== undefined) return known;
-      const values = definitionsIn(scope).get(node.text);
-      memo.set(node.text, false);
-      const answer = !!values && values.length > 0 && values.every(v => fixedOrLookup(v, scope, depth + 1));
-      memo.set(node.text, answer);
-      return answer;
-    }
+      return fixedOrLookup(node.childForFieldName('consequence'), scope, edges, depth + 1) && fixedOrLookup(node.childForFieldName('alternative'), scope, edges, depth + 1);
     default:
       return false;
   }
@@ -828,12 +1016,14 @@ function addUncovered(call: SyntaxNode, found: Found, place: 'url' | 'code' | 'o
   // `JSON.stringify(m)` in a script or a handler: one string, its quotes encoded.
   if (place === 'code' && arg?.type === 'call_expression' && arg.childForFieldName('function')?.text.replace(/\s+/g, '') === 'JSON.stringify') return;
   if (place === 'url') {
-    // At the start of a URL only a value the encoded text is shown to start with can be `javascript:`.
-    values = { names: new Set(), roots: new Set() };
-    leadingValues(call.childForFieldName('arguments')?.namedChild(0) ?? null, found.scope, values);
-    if (values.names.size === 0 && values.roots.size === 0) return;
-    // A URL that is checked before it is written (`if (!/^https?:/.test(m)) return`) is left to that check.
-    if (testedBefore(values, found.scope, call.endIndex)) return;
+    // At the start of a URL: only text shown to start with a read of the request input can be `javascript:`.
+    const gathered: LeadingParts = { parts: [] };
+    leadingValues(arg, found.scope, gathered, 0);
+    const shown = combine(gathered.parts);
+    if (!shown.request) return;
+    // A handler that checks any value of its request is left to its checks.
+    if (requestCheckedAround(found.scope)) return;
+    values = { names: new Set([...shown.reads, ...(shown.locals ?? []), ...(gathered.names ?? [])]), roots: new Set(shown.roots) };
   } else values = valuesIn(call);
   if (values.names.size === 0 && values.roots.size === 0) return;
   found.list.push({ row: call.startPosition.row + 1, from: found.from, to: found.to, ...values });
