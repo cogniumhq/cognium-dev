@@ -200,9 +200,9 @@ class CheckedValues {
   /**
    * cognium-dev#1848: can the command call run a held value (`isHeld`) as a
    * program? A held value is a word of safe characters; it is the program when
-   * it is the first word, the program after `env`, `sudo` and the like, the
-   * script or script file of a shell, or the first word after `;`, `|`, `&`,
-   * `$(` or a backtick where a shell reads the command. `exec` always uses a
+   * it is the whole first word (`wordsTakeHeld`), the program after `env`,
+   * `sudo` and the like, the script of `sh -c`, or the first word after `;`,
+   * `|`, `&`, `$(` or a backtick where a shell reads the command. `exec` always uses a
    * shell; `spawn` and `execFile` use one when `shell` is set, and when the
    * options cannot be read both readings are tried.
    */
@@ -826,7 +826,10 @@ function shellCommands(text: string): string[] {
     } else if (c === ')' && quote === '' && open.at(-1)?.closer === ')') {
       cut();
       quote = open.pop()!.quote;
-    } else if (c === '"' && quote !== "'") {
+    } else if (c === "'" && quote === '') {
+      quote = "'";
+      current += c;
+    } else if (c === '"') {
       quote = quote === '"' ? '' : '"';
       current += c;
     } else if (quote === '' && ';&|\n\r()'.includes(c)) {
@@ -862,49 +865,48 @@ const NO_VALUE = new Map<string, readonly string[]>([
   ['exec', ['-c', '-l']],
   ['command', ['-p', '-v', '-V']],
   ['watch', ['-d', '-t', '-b', '-e', '-g', '-c', '-x', '-p', '-r', '-w', '--differences', '--no-title', '--beep', '--errexit', '--chgexit', '--color', '--exec', '--precise', '--no-wrap']],
-  ['python', ['-u', '-B', '-O', '-OO', '-s', '-S', '-E', '-I', '-q', '-v', '-b', '-d', '-i']],
+  ['docker', ['-i', '-t', '-it', '-ti', '-d', '--rm', '--interactive', '--tty', '--detach', '--privileged', '--init']],
+  ['kubectl', ['-i', '-t', '-it', '-ti', '-q', '--stdin', '--tty', '--quiet']],
 ]);
 /** Options of `ssh` that take the next word as their value. */
 const SSH_VALUE = /^-[1-9A-Za-z]*[BbcDEeFIiJLlmOopQRSWw]$/;
-/** Programs that run a script file, or code, named by their first word that is no option. */
-const INTERPRETERS = /^(?:node(?:js)?|python[\d.]*|pypy3?|perl|ruby|php|lua|tclsh|rscript|java|groovy|osascript|wscript|cscript)$/;
-/** Programs that run whatever a later word names, or only after one of the listed subcommands. */
-const RUNS_LATER = new Map<string, readonly string[] | null>([
-  ['make', null], ['gmake', null], ['rake', null], ['just', null], ['yarn', null], ['pnpm', null], ['bun', null],
-  ['npm', ['run', 'run-script', 'rum', 'urn', 'exec', 'x', 'explore']],
-  ['deno', ['run', 'eval', 'task', 'repl']],
-  ['docker', ['exec', 'run', 'create', 'container', 'compose']],
-  ['podman', ['exec', 'run', 'create', 'container', 'compose']],
-  ['nerdctl', ['exec', 'run', 'create', 'container', 'compose']],
-  ['kubectl', ['exec', 'run', 'debug', 'attach']],
-  ['oc', ['exec', 'run', 'debug', 'attach', 'rsh']],
+/** Programs that run code given in an option (`node -e`, `python3 -c`); a script file they run is the project's own. */
+const INTERPRETERS = /^(?:node(?:js)?|python[\d.]*|pypy3?|perl|ruby|php|lua|deno|bun|osascript)$/;
+const CODE_OPTIONS = /^(?:-[ecpr]|--eval|--print|--command)$/;
+/** Wrappers whose own operands come before the program: `chroot DIR`, `timeout DURATION`. */
+const WRAPPER_ARGUMENTS = new Map<string, number>([['chroot', 1], ['timeout', 1]]);
+/** Container commands that run a command after the container, image or pod they name. */
+const RUNS_IN_CONTAINER = new Map<string, readonly string[]>([
+  ['docker', ['exec', 'run', 'create']], ['podman', ['exec', 'run', 'create']], ['nerdctl', ['exec', 'run', 'create']],
+  ['kubectl', ['exec', 'run', 'debug']], ['oc', ['exec', 'run', 'debug', 'rsh']],
 ]);
-/** Wrappers whose own arguments come before the program (`chroot DIR`); `timeout 5` is skipped as a number. */
-const WRAPPER_ARGUMENTS = new Map<string, number>([['chroot', 1]]);
+/** Directories whose programs a held value after them can name: `/usr/bin/` + value is still any program. */
+const PROGRAM_DIRS = /^(?:\/usr)?(?:\/local)?\/s?bin\/$/;
 
 /**
  * Where the options of `program` that start at `from` end: the index of its
- * first word that is no option and no option's value, or -1 when a held value
- * (`HELD`) comes first. Unless the option is known to take none
- * (`NO_VALUE`), the word after an option is skipped as its value; held there,
- * it may also be what runs, so that counts as held. Wrappers also skip
- * variables (`A=1`) and numbers (`nice -5`, `timeout 5`).
+ * first word that is no option and no option's value. A held value (`HELD`)
+ * in an option word (`--user=` + value) or as an option's value with a word
+ * after it (`sudo -u ` + value + ` ls`) is that value, not the program.
+ * Unless the option is known to take none (`NO_VALUE`), the word after it is
+ * skipped as its value; a held value there as the last word may be the
+ * program, so its index is returned. Wrappers also skip variables (`env FOO=`
+ * + value).
  */
 function skipOptions(words: string[], from: number, program: string, wrapper: boolean): number {
-  const noValue = NO_VALUE.get(/^python/.test(program) ? 'python' : program);
+  const noValue = NO_VALUE.get(program);
   let i = from;
   while (i < words.length) {
     const word = words[i]!;
-    if (word.includes(HELD)) return -1;
     if (word === '--') return i + 1;
-    if (wrapper && (/^\w+=/.test(word) || /^\d+(?:\.\d+)?[smhd]?$/.test(word))) {
+    if (wrapper && /^\w+=/.test(word)) {
       i++;
       continue;
     }
     if (!word.startsWith('-') || word === '-') return i;
     i++;
     if (word.includes('=') || /^-\d+$/.test(word) || noValue?.includes(word) || i >= words.length) continue;
-    if (words[i]!.includes(HELD)) return -1;
+    if (words[i]!.includes(HELD) && i === words.length - 1) return i;
     if (!words[i]!.startsWith('-')) i++;
   }
   return i;
@@ -916,35 +918,44 @@ function programName(word: string): string {
 }
 
 /**
+ * Is a word with a held value in it a program the value names? Only when the
+ * value is the whole word, or comes after a directory of programs
+ * (`/usr/bin/` + value). `./` + value or `scripts/` + value + `.sh` only picks
+ * among the project's own files.
+ */
+function namesProgram(word: string): boolean {
+  const text = word.replace(/["']/g, '');
+  const at = text.indexOf(HELD);
+  return text.endsWith(HELD) && (at === 0 || PROGRAM_DIRS.test(text.slice(0, at)));
+}
+
+/**
  * The words of one command, program first: is a held value the program, after
- * any keyword (`then`, `{`, `!`), `env`, `sudo -u app` and the like, the script
- * of a shell or an interpreter, or a command that `find -exec`, `ssh host`,
- * `watch`, `docker exec`, `make` or `npm run` runs?
+ * any keyword (`then`, `{`, `!`) or variable (`A=1`), after `env`, `sudo -u
+ * app` and the like once they have all their operands, the script of `sh -c`
+ * or the code of `node -e`, or a command that `find -exec`, `ssh host`,
+ * `watch` or `docker exec <name>` runs?
  */
 function wordsTakeHeld(words: string[], underShell: boolean, depth = 0): boolean {
   let i = 0;
-  if (underShell) while (i < words.length && (SHELL_KEYWORDS.has(words[i]!) || /^\w+=/.test(words[i]!))) { if (words[i]!.includes(HELD)) return true; i++; }
+  // `NODE_ENV=` + value: the value of a variable, not a program.
+  if (underShell) while (i < words.length && (SHELL_KEYWORDS.has(words[i]!) || /^\w+=/.test(words[i]!))) i++;
   while (i < words.length) {
     const word = words[i]!;
-    if (word.includes(HELD)) return true;
+    if (word.includes(HELD)) return namesProgram(word);
     const name = programName(word);
     if (SHELLS.has(name)) {
-      // `-c`, `-lc`, `-ec`, or `/c` for cmd.
+      // `-c`, `-lc`, `-ec`, or `/c` for cmd. A script file (`bash run.sh`) is the project's own.
       const runsScript = (w: string): boolean => /^\/c$/i.test(w) || (/^-[a-z]+$/i.test(w) && /c/i.test(w));
       const flag = words.findIndex((w, j) => j > i && runsScript(w.replace(/["']/g, '')));
-      if (flag >= 0) {
-        const script = words.slice(flag + 1).join(' ').trim().replace(/^(["'])(.*)\1$/s, '$2');
-        return shellTakesHeld(script, depth + 1);
-      }
-      // `bash script.sh n`: the first word that is no option is the script file.
-      i++;
-      while (i < words.length && words[i]!.startsWith('-')) { if (words[i]!.includes(HELD)) return true; i++; }
-      continue;
+      if (flag < 0) return false;
+      const script = words.slice(flag + 1).join(' ').trim().replace(/^(["'])(.*)\1$/s, '$2');
+      return shellTakesHeld(script, depth + 1);
     }
     if (WRAPPERS.has(name)) {
       i = skipOptions(words, i + 1, name, true);
-      if (i < 0) return true;
-      for (let n = WRAPPER_ARGUMENTS.get(name) ?? 0; n > 0 && i < words.length; n--, i++) if (words[i]!.includes(HELD)) return true;
+      // `chroot ` + value + ` ls`: an operand of the wrapper, not the program.
+      i += Math.min(WRAPPER_ARGUMENTS.get(name) ?? 0, Math.max(words.length - i - 1, 0));
       continue;
     }
     const rest = words.slice(i + 1);
@@ -954,7 +965,6 @@ function wordsTakeHeld(words: string[], underShell: boolean, depth = 0): boolean
       let j = 0;
       while (j < rest.length && rest[j]!.startsWith('-')) {
         const option = rest[j++]!;
-        if (option.includes(HELD)) return true;
         if (option === '--') break;
         if (!SSH_VALUE.test(option)) continue;
         // `-o ProxyCommand=…` and `-F file` can name a command; a port or a user cannot.
@@ -964,17 +974,17 @@ function wordsTakeHeld(words: string[], underShell: boolean, depth = 0): boolean
       return shellTakesHeld(rest.slice(j + 1).join(' '), depth + 1);
     }
     if (name === 'watch') {
-      const j = skipOptions(rest, 0, name, false);
-      return j < 0 || shellTakesHeld(rest.slice(j).join(' '), depth + 1);
+      return shellTakesHeld(rest.slice(skipOptions(rest, 0, name, false)).join(' '), depth + 1);
     }
-    if (INTERPRETERS.test(name)) {
-      const j = skipOptions(rest, 0, name, false);
-      return j < 0 || (rest[j] ?? '').includes(HELD);
-    }
-    const subcommands = RUNS_LATER.get(name);
-    if (subcommands !== undefined) {
+    if (INTERPRETERS.test(name)) return rest.some((w, j) => j > 0 && w.includes(HELD) && CODE_OPTIONS.test(rest[j - 1]!));
+    const container = RUNS_IN_CONTAINER.get(name);
+    if (container) {
+      // `docker exec [options] name command…`: the name picks a container; the command after it runs.
       const sub = rest.findIndex((w) => !w.startsWith('-'));
-      return rest.some((w) => w.includes(HELD)) && (subcommands === null || subcommands.includes(rest[sub] ?? ''));
+      if (!container.includes(rest[sub] ?? '')) return false;
+      const j = skipOptions(rest, sub + 1, name, false);
+      const command = rest.slice(j + 1);
+      return wordsTakeHeld(command[0] === '--' ? command.slice(1) : command, false, depth);
     }
     return false;
   }
