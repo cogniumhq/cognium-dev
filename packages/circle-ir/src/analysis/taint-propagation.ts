@@ -599,7 +599,7 @@ export function propagateTaint(
                         source,
                         sink,
                         taintInfo,
-                        jsLike && source.type !== 'interprocedural_param' ? nameAssignedOn(graph, source.line, taintInfo.variable) : undefined,
+                        jsLike && source.type !== 'interprocedural_param' ? nameAssignedOn(graph, source.line, taintInfo.variable, taintInfo.defId) : undefined,
                       );
                       flows.push(flow);
 
@@ -730,6 +730,10 @@ function readNames(text: string): Set<string> {
 
 /** Locations of sources that name exactly one parameter binding (#586, #587). */
 const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request) /;
+
+/** A source of `jsLoopValues`: `id of req.query.ids`. */
+export const isJsLoopSource = (source: TaintSource): boolean =>
+  source.variable !== undefined && source.location.startsWith(`${source.variable} of `);
 
 const IDENT_START = /[A-Za-z_$]/;
 const IDENT_PART = /[\w$]/;
@@ -1064,13 +1068,17 @@ function jsConstantListParamsAfter(
 const isIdentChar = (c: string | undefined): boolean =>
   c !== undefined && (c === '_' || c === '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
 
+const CONDITION_HEADER = /^(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/;
+/** #1955: in JS/TS, what a `for (…)` header binds is seeded by name. */
+const JS_HEADER = /^(?:\}\s*)?(?:else\s+)?(?:if|while|for(?:\s+await)?)\s*\(/;
+
 /**
  * True when `code` (one trimmed source line) is an `if` / `else if` / `while`
- * header whose parenthesised condition closes on that same line.
+ * header (JS/TS: or a `for` header) whose parentheses close on that same line.
  */
-function isCompleteConditionHeader(code: string | undefined): boolean {
+function isCompleteConditionHeader(code: string | undefined, jsLike: boolean): boolean {
   if (!code) return false;
-  const m = /^(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/.exec(code);
+  const m = (jsLike ? JS_HEADER : CONDITION_HEADER).exec(code);
   if (!m) return false;
   // Blank out string / char literals so their parens do not count.
   const text = code.slice(m[0].length - 1).replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, '""');
@@ -1251,6 +1259,9 @@ function findInitialTaint(
       // entries of `FIELDS` only, whatever the callback reads.
       if (jsLike && lineText && def.kind === 'local' && jsHoldsConstantEntries(def, defsByLine, lineText)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
+      // #1955: a loop value is what the header gives that name; what else the
+      // row defines gets it through the graph.
+      if (jsLike && isJsLoopSource(source) && def.variable !== source.variable) continue;
       // cognium-dev #308 (from cognium-ai#326 / #289): an
       // `interprocedural_param` source names exactly one parameter
       // (`source.variable`, set for Java/C#). Every parameter shares the
@@ -1348,7 +1359,7 @@ function findInitialTaint(
     const nextLineConstantParams = constantListParams && lineText
       ? jsConstantListParamsAfter(source.line, callsByLine.get(source.line + 1), defsByLine, lineText)
       : null;
-    const defsNextLine = isCompleteConditionHeader(source.code)
+    const defsNextLine = isCompleteConditionHeader(source.code, jsLike)
       ? []
       : (defsByLine.get(source.line + 1) ?? []).filter(d => !(closesOwnStatement && (d.kind === 'local' || nextLineConstantParams?.has(d.variable))));
     // cognium-dev#490: a source with no binding of its own (a handler signature)
@@ -2069,6 +2080,11 @@ function startsStatementOnConditionRow(def: DFGDef, lineText: (line: number) => 
   return depth === 0 && BEFORE_STATEMENT.test(before);
 }
 
+/** #1955: `v` in `for (const v of r)`, which holds what `r` does, whatever another header on the row reads. */
+function isLoopName(def: DFGDef, lineText: (line: number) => string | undefined): boolean {
+  return def.column !== undefined && /^\s+(?:of|in)\s/.test(lineText(def.line)?.slice(def.column + def.variable.length) ?? '');
+}
+
 /** Does a line read `via` only beside the value that it gives `def`? */
 function valueLacksUse(def: DFGDef, via: string, lineText: (line: number) => string | undefined, jsLike: boolean): boolean {
   // #490: the graph links a use to every definition on its line; on a line
@@ -2081,7 +2097,7 @@ function valueLacksUse(def: DFGDef, via: string, lineText: (line: number) => str
   // condition and the definition on one line; what only the condition reads
   // is not in the value.
   if (!jsLike || via === def.variable
-    || !(BRANCH_ROW.test(lineText(def.line) ?? '') || startsStatementOnConditionRow(def, lineText))) return false;
+    || !(BRANCH_ROW.test(lineText(def.line) ?? '') || startsStatementOnConditionRow(def, lineText) || isLoopName(def, lineText))) return false;
   const value = defValueSpan(def, lineText);
   const text = value && !value.open ? maskJsLiterals(value.text) : undefined;
   // A `/` may start a pattern whose brackets end the value too early.
@@ -3052,10 +3068,24 @@ function checkSanitized(
   return { sanitized: false };
 }
 
-/** The variable assigned on `line`, when `variable` is not and there is only one. */
-function nameAssignedOn(graph: CodeGraph, line: number, variable: string): string | undefined {
-  const names = new Set((graph.defsByLine.get(line) ?? []).map(d => d.variable));
-  return names.size === 1 && !names.has(variable) ? [...names][0] : undefined;
+/**
+ * The variable assigned on `line`, when `variable` is not. Of several, the one
+ * whose value reaches `variable` at `defId` (`for (const [k, v] of Object.entries(req.query))`).
+ */
+function nameAssignedOn(graph: CodeGraph, line: number, variable: string, defId: number): string | undefined {
+  const defs = graph.defsByLine.get(line) ?? [];
+  const names = new Set(defs.map(d => d.variable));
+  if (names.has(variable)) return undefined;
+  if (names.size === 1) return defs[0]!.variable;
+  const seen = new Set([defId]);
+  for (const id of seen) {
+    const giver = defs.find(d => d.id === id);
+    if (giver) return giver.variable;
+    for (const chain of graph.chainsByToDef.get(id) ?? []) {
+      if ((graph.defById.get(chain.from_def)?.line ?? 0) >= line) seen.add(chain.from_def);
+    }
+  }
+  return undefined;
 }
 
 /**
