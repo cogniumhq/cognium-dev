@@ -2502,7 +2502,8 @@ function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code
   const directory = call?.arguments.find(a => /^directory\s*=(?!=)/.test(a.expression));
   const first = directory ?? call?.arguments[0];
   const given = first?.expression.replace(/^directory\s*=\s*/, '').trim() ?? '';
-  const named = /^\w+$/.test(given) && [...code.matchAll(new RegExp(`^[ \\t]*${given}[ \\t]*=(?!=)([^\\n#]*)`, 'gm'))].some(m => isWholeDirectory(m[1]));
+  const named = /^\w+$/.test(given)
+    && [...code.matchAll(new RegExp(`^[ \\t]*${given}(?:\\s*:[^=\\n#]+)?\\s*=(?!=)([^\\n#]*)`, 'gm'))].some(m => isWholeDirectory(m[1]));
   if (call && (isWholeDirectory(given) || named || /^[ \t]*(?:async[ \t]+)?def[ \t]+send_from_directory\b/m.test(code))) {
     return { ...sink, argPositions: call.arguments.map(a => a.position) };
   }
