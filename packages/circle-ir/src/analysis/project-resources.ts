@@ -48,12 +48,27 @@ export function isDotResourceName(name: string): boolean {
 /** Sink types that mark an analysis boundary rather than a defect. */
 export const INTERNAL_MARKER_TYPES: ReadonlySet<string> = new Set(['external_taint_escape']);
 
+/** The folder all absolute paths share: where the project lies says nothing about it. Empty for relative paths. */
+function commonRoot(paths: readonly string[]): string {
+  if (paths.length === 0 || !paths.every(p => /^(?:[\\/]|[A-Za-z]:)/.test(p))) return '';
+  const first = paths[0].split(/[\\/]/).slice(0, -1);
+  let n = first.length;
+  for (const p of paths) {
+    const parts = p.split(/[\\/]/).slice(0, -1);
+    let i = 0;
+    while (i < n && i < parts.length && parts[i] === first[i]) i++;
+    n = i;
+  }
+  return first.slice(0, n).join('/');
+}
+
 /** The findings `analyzeProject()` reports in `resource_findings` for these resources. */
 export function scanProjectResources(resources: ReadonlyMap<string, string>): SastFinding[] {
   const out: SastFinding[] = [];
+  const root = commonRoot([...resources.keys()]);
   for (const [path, text] of resources) {
     if (/\.plist$/i.test(path)) out.push(...scanPlistSecrets(path, text));
-    else if (isScannableConfigResource(path)) out.push(...scanConfigResource(path, text));
+    else if (isScannableConfigResource(path)) out.push(...scanConfigResource(path, text, root));
   }
   return out;
 }

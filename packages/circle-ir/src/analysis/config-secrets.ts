@@ -11,7 +11,8 @@
  *     `${ENV:-default}` whose default is a literal (the default ships with the
  *     app). A key in a config file is a deployment credential like any other,
  *     so it is reported as CWE-798, not CWE-321 (CWE-321 stays for keys
- *     hardcoded in source).
+ *     hardcoded in source). What a value is (a secret, a reference, a weak
+ *     development default) is decided in `config-credential-values.ts`.
  *   - `session-timeout-excessive` (CWE-613): a session lifetime over 8 hours
  *     or never expiring (`-1`).
  *   - `insecure-cookie-config` (CWE-614) / `cookie-httponly-disabled`
@@ -24,7 +25,8 @@
  */
 
 import type { SastFinding } from '../types/index.js';
-import { isTestFile } from './passes/scan-secrets-pass.js';
+import { hasProviderKeyShape, isTestFile } from './passes/scan-secrets-pass.js';
+import { configFileKind, isDevelopmentConfig, isNoSecret, isToBeReplaced, looksLikeRealSecret } from './config-credential-values.js';
 
 /** Resource paths this module scans (the CLI collects the same set). */
 export const CONFIG_RESOURCE_RE =
@@ -213,7 +215,7 @@ function finding(file: string, l: ConfigLine, rule_id: string, cwe: string, seve
     rule_id,
     cwe,
     severity,
-    level: severity === 'critical' || severity === 'high' ? 'error' : 'warning',
+    level: severity === 'critical' || severity === 'high' ? 'error' : severity === 'low' ? 'note' : 'warning',
     message,
     file,
     line: l.line,
@@ -223,8 +225,8 @@ function finding(file: string, l: ConfigLine, rule_id: string, cwe: string, seve
   };
 }
 
-/** Security findings for one application config file (see module doc). */
-export function scanConfigResource(file: string, text: string): SastFinding[] {
+/** Security findings for one application config file (see module doc). `root`: the folder of the project, when `file` is an absolute path. */
+export function scanConfigResource(file: string, text: string, root = ''): SastFinding[] {
   if (!isScannableConfigResource(file)) return [];
   if (text.length > 1_000_000) return [];
   const findings: SastFinding[] = [];
@@ -235,20 +237,25 @@ export function scanConfigResource(file: string, text: string): SastFinding[] {
     seen.add(k);
     findings.push(f);
   };
-  for (const l of configLines(file, text)) {
+  const lines = configLines(file, text);
+  const kind = configFileKind(text, lines.map(l => stripTrailingComment(l.value)));
+  const development = isDevelopmentConfig(file.slice(root.length));
+  for (const l of lines) {
     const leafLower = l.leaf.toLowerCase();
     const lastSeg = l.path.split('.').pop() ?? leafLower;
     // --- Hardcoded credentials / keys -----------------------------------
-    if (CRED_KEY_RE.test(lastSeg) && !NON_SECRET_LEAF_RE.test(lastSeg)) {
+    if (CRED_KEY_RE.test(lastSeg) && (!NON_SECRET_LEAF_RE.test(lastSeg) || hasProviderKeyShape(l.value))) {
       let lit = configLiteralValue(l.value);
       // A number under a token / key name is a count or a size (`max-tokens: 4096`);
       // only a password may be all digits.
       if (lit !== null && /^[0-9]+$/.test(lit) && !/pass|pwd/.test(lastSeg)) lit = null;
       // A dotted property key (`spring.datasource.password`) or the key's own
       // name is a reference, not a value.
+      if (lit !== null && isNoSecret(lit, l.leaf, l.path, kind)) lit = null;
       if (lit !== null && lit.toLowerCase() !== lastSeg && !/^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/.test(lit)) {
         const key = CRYPTO_KEY_RE.test(lastSeg) || (/(?:^|\.)(?:jwt|jws|token|signing|encrypt)/.test(l.path) && /secret|key/.test(lastSeg));
-        add(finding(file, l, 'hardcoded-credential', 'CWE-798', 'high',
+        const severity = isToBeReplaced(lit) || (development && !looksLikeRealSecret(lit)) ? 'low' : 'high';
+        add(finding(file, l, 'hardcoded-credential', 'CWE-798', severity,
           key
             ? `Hardcoded credential: signing / encryption key \`${l.leaf}\` is set to a literal in a config file`
             : `Hardcoded credential: \`${l.leaf}\` is set to a literal in a config file`,
