@@ -33,6 +33,13 @@ export interface Meta {
    * Added in 3.150.1 (#235).
    */
   projectProfile?: ProjectProfile;
+
+  /**
+   * True for minified JavaScript: named `*.min.js` or `*-min.js`, and written in
+   * long rows. Such a file has no taint, and no findings but credentials and what
+   * it does when it is loaded. Absent otherwise.
+   */
+  minified?: true;
 }
 
 // =============================================================================

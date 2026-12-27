@@ -7,6 +7,11 @@
 import type { Node, Tree } from 'web-tree-sitter';
 import type { DFG, DFGDef, DFGUse, DFGChain, SupportedLanguage } from '../../types/index.js';
 import { findNodes, walkTree, getNodeText, findAncestor, getNodesFromCache, type NodeCache } from '../parser.js';
+import {
+  JS_FUNCTION_NODES, jsCapturedInSyncCallback, jsCapturedName, jsDeclares, jsElementParamPositions,
+  jsElementSource, jsEnclosingFunction, jsPatternNames, jsSyncCallbackCall, sameNode,
+} from './js-sync-callbacks.js';
+import { alwaysLeaves, assignsVouchedValue, conditionVouchesFor } from './js-skipped-arm.js';
 
 /** While `buildJavaDFG` runs, Java defs/uses gain a column like JS/TS (cognium-dev#1196). */
 let javaDefUseColumns = false;
@@ -339,14 +344,20 @@ function insideJavaBody(node: Node): boolean {
  */
 function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
   jsUpdateOwnUses = new Map();
-  jsPatternBindings = collectJsPatternBindings(tree.rootNode);
+  jsCallbackWrites = new Set();
   try {
     return buildJavaScriptDFGBody(tree, cache);
   } finally {
     jsUpdateOwnUses = new Map();
-    jsPatternBindings = new Map();
+    jsCallbackWrites = new Set();
   }
 }
+
+/** Statements that hold other statements: read as those of a function body, also at the top of a file. */
+const JS_BLOCK_STATEMENTS: ReadonlySet<string> = new Set([
+  'if_statement', 'for_statement', 'for_in_statement', 'while_statement', 'do_statement',
+  'try_statement', 'switch_statement', 'statement_block', 'labeled_statement', 'with_statement',
+]);
 
 function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   const defs: DFGDef[] = [];
@@ -356,6 +367,9 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
 
   // Track definitions by variable name and scope for reaching definitions
   const scopeStack: Map<string, number>[] = [new Map()];
+
+  // #1768: the parameters of synchronous callbacks that receive array entries.
+  const elementParams: Array<{ call: Node; defIds: number[] }> = [];
 
   // Find all function bodies (function declarations, arrow functions, method definitions)
   const functions = [
@@ -379,6 +393,8 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
         currentScope(scopeStack).set(def.variable, def.id);
         defIdCounter++;
       }
+      const elements = jsElementParams(func, params, paramDefs);
+      if (elements) elementParams.push(elements);
     }
 
     // Process function body
@@ -386,6 +402,14 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
     if (body) {
       if (body.type === 'statement_block') {
         const result = processBlock(body, defIdCounter, useIdCounter, scopeStack, true);
+        defs.push(...result.defs);
+        uses.push(...result.uses);
+        defIdCounter = result.nextDefId;
+        useIdCounter = result.nextUseId;
+      } else if (jsSyncCallbackCall(func) !== null) {
+        // #1768: `items.forEach((p) => parts.push(p))` writes `parts` as a
+        // statement body would.
+        const result = processExpression(body, defIdCounter, useIdCounter, scopeStack, true);
         defs.push(...result.defs);
         uses.push(...result.uses);
         defIdCounter = result.nextDefId;
@@ -401,6 +425,8 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
     // Pop function scope
     scopeStack.pop();
   }
+
+  useIdCounter = linkSyncCallbackWrites(functions, defs, uses, useIdCounter);
 
   // Process top-level variable declarations
   const topLevelDecls = [
@@ -435,13 +461,19 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
     }
   }
 
-  // Process top-level expression statements (e.g., eval(payload), func calls)
-  // These are not inside any function body, so they need explicit handling
-  const topLevelStmts = tree.rootNode.children.filter(
-    node => node.type === 'expression_statement'
-  );
-  for (const stmt of topLevelStmts) {
-    const expr = stmt.child(0);
+  // Process the other top-level statements in the order they are written:
+  // expression statements (eval(payload), func calls) and blocks (#1923). They
+  // are not inside any function body, so they need explicit handling.
+  for (const stmt of tree.rootNode.children) {
+    if (!stmt) continue;
+    if (JS_BLOCK_STATEMENTS.has(stmt.type)) {
+      const result = processStatement(stmt, defIdCounter, useIdCounter, scopeStack, true, { defs, uses });
+      addResult(defs, uses, result);
+      defIdCounter = result.nextDefId;
+      useIdCounter = result.nextUseId;
+      continue;
+    }
+    const expr = stmt.type === 'expression_statement' ? stmt.child(0) : null;
     if (expr) {
       const result = processExpression(expr, defIdCounter, useIdCounter, scopeStack, true);
       defs.push(...result.defs);
@@ -468,6 +500,7 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   // Compute def-use chains
   const chains = computeChains(defs, uses);
   linkMultiLineValues(chains, uses);
+  linkElementParams(elementParams, defs, uses, chains);
 
   return { defs, uses, chains };
 }
@@ -480,6 +513,20 @@ interface BlockResult {
 }
 
 /**
+ * Where a statement adds its defs and uses. A nested statement given its
+ * parent's lists adds to them in place, in the order the parent would have
+ * copied them: copying them up level by level made a long `else if` chain,
+ * whose arms each read every earlier def of a name, cubic (cognium-dev#1888).
+ */
+interface BlockOut { defs: DFGDef[]; uses: DFGUse[] }
+
+/** Adds a nested result to the parent's lists, unless it was written into them already. */
+function addResult(defs: DFGDef[], uses: DFGUse[], result: BlockResult): void {
+  if (result.defs !== defs) for (const d of result.defs) defs.push(d);
+  if (result.uses !== uses) for (const u of result.uses) uses.push(u);
+}
+
+/**
  * Process a block of statements.
  */
 function processBlock(
@@ -487,10 +534,11 @@ function processBlock(
   startDefId: number,
   startUseId: number,
   scopeStack: Map<string, number>[],
-  isJavaScript: boolean
+  isJavaScript: boolean,
+  out?: BlockOut,
 ): BlockResult {
-  const defs: DFGDef[] = [];
-  const uses: DFGUse[] = [];
+  const defs: DFGDef[] = out?.defs ?? [];
+  const uses: DFGUse[] = out?.uses ?? [];
   let defId = startDefId;
   let useId = startUseId;
 
@@ -499,9 +547,8 @@ function processBlock(
     const stmt = block.child(i);
     if (!stmt) continue;
 
-    const result = processStatement(stmt, defId, useId, scopeStack, isJavaScript);
-    defs.push(...result.defs);
-    uses.push(...result.uses);
+    const result = processStatement(stmt, defId, useId, scopeStack, isJavaScript, { defs, uses });
+    addResult(defs, uses, result);
     defId = result.nextDefId;
     useId = result.nextUseId;
   }
@@ -531,54 +578,24 @@ let multiLineValueLinks: Array<{ defId: number; useIds: number[] }> = [];
 let jsUpdateOwnUses = new Map<number, Set<number>>();
 
 /**
- * JS/TS: line → the names a destructuring pattern on that line binds
- * (`for (const [k, v] of …)`, `const { a } = …`, `({ name }) => …`). The graph
- * makes no definition for these.
+ * #1768: writes inside a synchronous callback that reach reads after the call.
+ * They link only the uses of their own value: a parameter of the callback on
+ * the same line does not open the whole line to them.
  */
-let jsPatternBindings = new Map<number, Set<string>>();
-
-/** Parents under which an identifier in a pattern is a name the pattern binds. */
-const JS_PATTERN_BINDING_PARENTS = new Set([
-  'array_pattern', 'object_pattern', 'pair_pattern', 'rest_pattern', 'assignment_pattern', 'object_assignment_pattern',
-]);
-
-function collectJsPatternBindings(root: Node): Map<number, Set<string>> {
-  const out = new Map<number, Set<string>>();
-  const add = (n: Node) => {
-    const line = n.startPosition.row + 1;
-    const names = out.get(line) ?? new Set<string>();
-    names.add(getNodeText(n));
-    out.set(line, names);
-  };
-  for (const type of ['object_pattern', 'array_pattern']) {
-    for (const pattern of findNodes(root, type)) {
-      walkTree(pattern, (n) => {
-        const parent = n.parent;
-        if (!parent || !JS_PATTERN_BINDING_PARENTS.has(parent.type)) return;
-        if (n.type === 'shorthand_property_identifier_pattern') add(n);
-        else if (n.type === 'identifier') {
-          // `{ key: name }` binds `name`; `a = DEFAULT` binds `a`, not `DEFAULT`.
-          if (parent.type === 'pair_pattern' && parent.childForFieldName('value')?.id !== n.id) return;
-          if ((parent.type === 'assignment_pattern' || parent.type === 'object_assignment_pattern')
-            && parent.childForFieldName('left')?.id !== n.id) return;
-          add(n);
-        }
-      });
-    }
-  }
-  return out;
-}
+let jsCallbackWrites = new Set<number>();
 
 /**
  * The uses an in-place update links to, or undefined to link every use on its
- * line. Every use stays linked when the update reads a name the same line
- * binds without a link to its value:
- * - a destructuring pattern's name (`for (const { name } of req.body.items)
- *   h += name;`), which has no definition;
- * - a callback parameter (`items.forEach(({ name }) => { h += name; })`),
- *   whose value comes from the call on the line.
- * A name with no definition for another reason (a global, an undeclared
- * constant, a called function) keeps the update to its own uses (#1766).
+ * line. Every use stays linked when the update reads a callback parameter
+ * bound on the same line (`items.forEach(({ name }) => { h += name; })`),
+ * whose value comes from the call on the line. A name with no definition (a
+ * global, an undeclared constant, a called function) keeps the update to its
+ * own uses (#1766). A name a loop pattern binds (`for (const [k, v] of …)`)
+ * has a definition linked to the iterated value (#1771).
+ *
+ * #1768: in a callback, a name of the enclosing function (`h += q`) has no
+ * definition in the callback's own scope; the read of it at the same place
+ * that the enclosing function's pass resolved counts as the update's own.
  */
 function restrictedOwnUses(
   defId: number,
@@ -588,11 +605,21 @@ function restrictedOwnUses(
   const own = jsUpdateOwnUses.get(defId);
   if (!own) return undefined;
   const lineBound = (u: DFGUse): boolean => {
-    if (u.def_id === null) return jsPatternBindings.get(u.line)?.has(u.variable) ?? false;
+    if (u.def_id === null) return false;
     const d = defById.get(u.def_id);
     return d?.kind === 'param' && d.line === u.line;
   };
-  return usesOnLine.some(u => own.has(u.id) && lineBound(u)) ? undefined : own;
+  if (!jsCallbackWrites.has(defId) && usesOnLine.some(u => own.has(u.id) && lineBound(u))) return undefined;
+  const unresolved = new Set<string>();
+  for (const u of usesOnLine) {
+    if (own.has(u.id) && u.def_id === null && u.column !== undefined) unresolved.add(`${u.variable}:${u.column}`);
+  }
+  if (unresolved.size === 0) return own;
+  const out = new Set(own);
+  for (const u of usesOnLine) {
+    if (u.def_id !== null && u.column !== undefined && unresolved.has(`${u.variable}:${u.column}`)) out.add(u.id);
+  }
+  return out;
 }
 
 /** Nodes inside a value that have their own statements: their uses do not feed the value itself. */
@@ -638,10 +665,13 @@ function processStatement(
   startDefId: number,
   startUseId: number,
   scopeStack: Map<string, number>[],
-  isJavaScript: boolean
+  isJavaScript: boolean,
+  out?: BlockOut,
+  /** The type of the node `stmt` stands in, when the caller knows it. */
+  parentType?: string,
 ): BlockResult {
-  const defs: DFGDef[] = [];
-  const uses: DFGUse[] = [];
+  const defs: DFGDef[] = out?.defs ?? [];
+  const uses: DFGUse[] = out?.uses ?? [];
   let defId = startDefId;
   let useId = startUseId;
 
@@ -743,19 +773,17 @@ function processStatement(
       let armA: Map<string, number> | null = null;
       let armB: Map<string, number> | null = null;
       if (consequence) {
-        const result = processArm(consequence, defId, useId, scopeStack, isJavaScript);
+        const result = processArm(consequence, stmt, defId, useId, scopeStack, isJavaScript, { defs, uses });
         armA = result.popped;
-        defs.push(...result.defs);
-        uses.push(...result.uses);
+        addResult(defs, uses, result);
         defId = result.nextDefId;
         useId = result.nextUseId;
       }
 
       if (alternative) {
-        const result = processArm(alternative, defId, useId, scopeStack, isJavaScript);
+        const result = processArm(alternative, stmt, defId, useId, scopeStack, isJavaScript, { defs, uses });
         armB = result.popped;
-        defs.push(...result.defs);
-        uses.push(...result.uses);
+        addResult(defs, uses, result);
         defId = result.nextDefId;
         useId = result.nextUseId;
       }
@@ -765,6 +793,13 @@ function processStatement(
       // reaching def.
       if (armA && armB) {
         mergeIfElseDefs(armA, armB, before, scopeStack);
+      }
+      if (isJavaScript && consequence) {
+        settleJsArms(
+          { node: consequence, defs: armA },
+          alternative && { node: alternative, defs: armB },
+          condition, before, scopeStack,
+        );
       }
       break;
     }
@@ -776,6 +811,7 @@ function processStatement(
     case 'while_statement':
     case 'do_statement': {
       // Process loop variable definitions (Java: enhanced for, JS: for-in/for-of)
+      let loopScopePushed = false;
       if (stmt.type === 'enhanced_for_statement') {
         const varName = stmt.childForFieldName('name');
         if (varName) {
@@ -798,6 +834,31 @@ function processStatement(
       } else if (isJavaScript && (stmt.type === 'for_in_statement' || stmt.type === 'for_of_statement')) {
         // Handle for-in/for-of in JavaScript
         const left = stmt.childForFieldName('left');
+        // The iterated value is read before the loop binds its names, so a
+        // name it reads is the one from outside the loop (#1771).
+        const right = stmt.childForFieldName('right');
+        if (right) {
+          const rightUses = extractUses(right, useId, scopeStack, isJavaScript);
+          uses.push(...rightUses.uses);
+          useId = rightUses.nextId;
+        }
+        // The loop binds its names in a scope of its own. `for (const …)` /
+        // `for (let …)` declares them there: after the loop, a name it shadowed
+        // is the outer binding again. `var` and a bare target (`for (v of …)`,
+        // `for ({ name } of …)`) assign the enclosing binding, and the loop may
+        // not run, so after it the loop's value sits beside the earlier one.
+        const kind = stmt.childForFieldName('kind');
+        const kindText = kind ? getNodeText(kind) : '';
+        const blockScoped = kindText === 'const' || kindText === 'let' || left?.type === 'lexical_declaration';
+        if (left) {
+          scopeStack.push(new Map());
+          loopScopePushed = true;
+        }
+        const bind = (def: DFGDef): void => {
+          defs.push(def);
+          currentScope(scopeStack).set(def.variable, def.id);
+          if (blockScoped) markDeclared(currentScope(scopeStack), def.variable);
+        };
         if (left) {
           if (left.type === 'identifier') {
             const def: DFGDef = {
@@ -807,8 +868,14 @@ function processStatement(
               column: left.startPosition.column,
               kind: 'local',
             };
-            defs.push(def);
-            currentScope(scopeStack).set(def.variable, def.id);
+            bind(def);
+          } else if (left.type === 'object_pattern' || left.type === 'array_pattern') {
+            // `for (const [k, v] of …)`, `for (const { name } of …)`: each name
+            // the pattern binds is defined on the loop line, so it is linked
+            // to the iterated value like a plain loop variable (#1771).
+            const patternDefs = extractDestructuringDefs(left, defId);
+            defId += patternDefs.length;
+            for (const def of patternDefs) bind(def);
           } else if (left.type === 'lexical_declaration' || left.type === 'variable_declaration') {
             // const x of array
             const declarators = findNodes(left, 'variable_declarator');
@@ -822,19 +889,12 @@ function processStatement(
                   column: nameNode.startPosition.column,
                   kind: 'local',
                 };
-                defs.push(def);
-                currentScope(scopeStack).set(def.variable, def.id);
+                bind(def);
               }
             }
           }
         }
 
-        const right = stmt.childForFieldName('right');
-        if (right) {
-          const rightUses = extractUses(right, useId, scopeStack, isJavaScript);
-          uses.push(...rightUses.uses);
-          useId = rightUses.nextId;
-        }
       }
 
       // Process condition
@@ -848,11 +908,27 @@ function processStatement(
       // Process body
       const body = stmt.childForFieldName('body');
       if (body) {
-        const result = processArm(body, defId, useId, scopeStack, isJavaScript);
+        const topAlts = alternateDefs.get(currentScope(scopeStack));
+        const before = new Map([...topAlts ?? []].map(([name, ids]) => [name, [...ids]]));
+        const result = processArm(body, stmt, defId, useId, scopeStack, isJavaScript);
         defs.push(...result.defs);
         uses.push(...result.uses);
         defId = result.nextDefId;
         useId = result.nextUseId;
+        // `while (v.includes('..')) v = …;` ends only when the test fails.
+        if (isJavaScript && (stmt.type === 'while_statement' || stmt.type === 'for_statement')) {
+          settleJsArms({ node: body, defs: result.popped }, null, condition, before, scopeStack);
+        }
+      }
+      if (loopScopePushed) {
+        const popped = scopeStack.pop()!;
+        // A `var` / bare loop name with no earlier binding is first bound by
+        // the loop; it stays bound after it.
+        const top = currentScope(scopeStack);
+        for (const [name, id] of popped) {
+          if (!declaredNames.get(popped)?.has(name) && !scopeStack.some((scope) => scope.has(name))) top.set(name, id);
+        }
+        carryBranchDefsOut(popped, scopeStack, false);
       }
       break;
     }
@@ -900,9 +976,8 @@ function processStatement(
     case 'statement_block': {
       // New scope for block
       scopeStack.push(new Map());
-      const result = processBlock(stmt, defId, useId, scopeStack, isJavaScript);
-      defs.push(...result.defs);
-      uses.push(...result.uses);
+      const result = processBlock(stmt, defId, useId, scopeStack, isJavaScript, { defs, uses });
+      addResult(defs, uses, result);
       defId = result.nextDefId;
       useId = result.nextUseId;
       const popped = scopeStack.pop()!;
@@ -912,8 +987,9 @@ function processStatement(
       // JS: a bare `{ … }` inside a statement_block likewise always runs; the
       // block of an `if` / `else` / loop / `try` may not, so (#582) its defs are
       // carried out as alternates, as for Java (#692).
-      const alwaysRuns = stmt.parent?.type === 'block' || stmt.parent?.type === 'synchronized_statement' ||
-        (isJavaScript && stmt.parent?.type === 'statement_block');
+      const within = parentType ?? stmt.parent?.type;
+      const alwaysRuns = within === 'block' || within === 'synchronized_statement' ||
+        (isJavaScript && (within === 'statement_block' || within === 'program'));
       lastPoppedBlock = popped;
       carryBranchDefsOut(popped, scopeStack, alwaysRuns);
       break;
@@ -1169,7 +1245,8 @@ function processExpression(
     jsUpdateOwnUses.set(def.id, new Set(valueUses.map(u => u.id)));
     if (right) recordMultiLineValue(right, def.id, valueUses, isJavaScript, def.line);
   } else if (isJavaScript && jsArrayAppendReceiver(expr) !== null &&
-             findReachingDef(jsArrayAppendReceiver(expr)!, scopeStack) !== null) {
+             (findReachingDef(jsArrayAppendReceiver(expr)!, scopeStack) !== null ||
+              jsCapturedInSyncCallback(expr, jsArrayAppendReceiver(expr)!))) {
     // JS/TS `arr.push(v)` / `arr.unshift(v)` on a local or parameter: the array
     // now holds `v`, so a later `arr.join('')` reads it. Recorded as a def of
     // `arr` at the receiver, which reads the array and every argument.
@@ -1216,6 +1293,8 @@ function processExpression(
       };
       defs.push(def);
       currentScope(scopeStack).set(name, def.id);
+      // #1768: `n++` makes a number; nothing else on its line feeds it.
+      if (isJavaScript) jsUpdateOwnUses.set(def.id, new Set());
     }
   } else {
     // Other expressions - just extract uses
@@ -1225,6 +1304,203 @@ function processExpression(
   }
 
   return { defs, uses, nextDefId: defId, nextUseId: useId };
+}
+
+/**
+ * #1768: the parameters of a synchronous callback that receive the entries of
+ * the array (`v` in `items.forEach((v, i) => …)`), with the call.
+ */
+function jsElementParams(fn: Node, params: Node, paramDefs: readonly DFGDef[]): { call: Node; defIds: number[] } | null {
+  const call = jsSyncCallbackCall(fn);
+  const method = call?.childForFieldName('function')?.childForFieldName('property');
+  if (!call || !method) return null;
+  const list = params.type === 'formal_parameters' ? params.namedChildren.filter((c): c is Node => !!c && c.type !== 'comment') : [params];
+  const names = new Set<string>();
+  for (const i of jsElementParamPositions(getNodeText(method))) {
+    const p = list[i];
+    if (p) jsPatternNames(p, names);
+  }
+  const defIds = paramDefs.filter((d) => names.has(d.variable)).map((d) => d.id);
+  return defIds.length > 0 ? { call, defIds } : null;
+}
+
+/**
+ * #1768: link each element parameter to the definitions read where its
+ * entries come from (`jsElementSource`): the root of the receiver chain, or
+ * what a `map` step returns. When that is one returned value, it becomes the
+ * parameter's `expression`, so a sanitizer around it (`escapeHtml(v)`) counts.
+ */
+function linkElementParams(
+  elementParams: ReadonlyArray<{ call: Node; defIds: number[] }>,
+  defs: readonly DFGDef[],
+  uses: readonly DFGUse[],
+  chains: DFGChain[],
+): void {
+  if (elementParams.length === 0) return;
+  const defById = new Map<number, DFGDef>();
+  for (const d of defs) defById.set(d.id, d);
+  const usesByLine = new Map<number, DFGUse[]>();
+  for (const u of uses) {
+    if (u.def_id === null || u.column === undefined) continue;
+    const list = usesByLine.get(u.line) ?? [];
+    list.push(u);
+    usesByLine.set(u.line, list);
+  }
+  const seen = new Set(chains.map((c) => `${c.from_def}\0${c.to_def}\0${c.via}`));
+  const inside = (node: Node, line: number, col: number): boolean =>
+    !before(line, col, node.startPosition.row + 1, node.startPosition.column) &&
+    before(line, col, node.endPosition.row + 1, node.endPosition.column);
+  let added = false;
+  for (const { call, defIds } of elementParams) {
+    const source = jsElementSource(call);
+    if (!source) continue;
+    for (const node of source.nodes) {
+      const nested = [...JS_FUNCTION_NODES].flatMap((t) => findNodes(node, t));
+      const startLine = node.startPosition.row + 1;
+      for (let line = startLine; line <= node.endPosition.row + 1; line++) {
+        for (const u of usesByLine.get(line) ?? []) {
+          if (!inside(node, u.line, u.column!) || nested.some((fn) => inside(fn, u.line, u.column!))) continue;
+          const from = defById.get(u.def_id!);
+          // A name defined inside the value is not one the entries come from.
+          if (!from || from.column === undefined || !before(from.line, from.column, startLine, node.startPosition.column)) continue;
+          for (const to of defIds) {
+            const key = `${from.id}\0${to}\0${u.variable}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            chains.push({ from_def: from.id, to_def: to, via: u.variable });
+            added = true;
+          }
+        }
+      }
+    }
+    if (source.returns && source.nodes.length === 1) {
+      for (const id of defIds) {
+        const d = defById.get(id);
+        if (d) d.expression = getNodeText(source.nodes[0]!);
+      }
+    }
+  }
+  if (added) chains.sort((a, b) => a.from_def - b.from_def || a.to_def - b.to_def);
+}
+
+/** (line, column) ordering of DFG positions (1-based line, 0-based column). */
+function before(lineA: number, colA: number, lineB: number, colB: number): boolean {
+  return lineA < lineB || (lineA === lineB && colA < colB);
+}
+
+/**
+ * #1768: a synchronous callback (`items.forEach((v) => { html += v; })`) has
+ * run when its call returns, so what it wrote to a variable of the enclosing
+ * function may be what a read after the call sees. Each such write is added as
+ * a possible definition of every read after the call that the definition from
+ * before the call reaches, beside that definition: the callback may not run.
+ * A write in a nested function counts only through synchronous callbacks.
+ */
+function linkSyncCallbackWrites(functions: Node[], defs: DFGDef[], uses: DFGUse[], nextUseId: number): number {
+  const callbacks = functions.filter((fn) => jsSyncCallbackCall(fn) !== null);
+  if (callbacks.length === 0) return nextUseId;
+  const defById = new Map<number, DFGDef>();
+  for (const d of defs) defById.set(d.id, d);
+  const locals = defs
+    .filter((d) => d.kind === 'local' && d.column !== undefined)
+    .sort((a, b) => a.line - b.line || a.column! - b.column!);
+  let usesByName: Map<string, DFGUse[]> | undefined;
+  const added: DFGUse[] = [];
+  const inside = (node: Node, line: number, col: number): boolean =>
+    !before(line, col, node.startPosition.row + 1, node.startPosition.column) &&
+    before(line, col, node.endPosition.row + 1, node.endPosition.column);
+  const written = new Set<number>();
+  for (const cb of callbacks) {
+    const call = jsSyncCallbackCall(cb)!;
+    const outer = jsEnclosingFunction(call);
+    if (!outer) continue;
+    // Writes made by the callback itself, or by synchronous callbacks nested in it.
+    const writes = new Map<string, number[]>();
+    const startLine = cb.startPosition.row + 1;
+    const startCol = cb.startPosition.column;
+    let lo = 0;
+    let hi = locals.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (before(locals[mid]!.line, locals[mid]!.column!, startLine, startCol)) lo = mid + 1; else hi = mid;
+    }
+    for (let k = lo; k < locals.length; k++) {
+      const d = locals[k]!;
+      if (!inside(cb, d.line, d.column!)) break;
+      const at = cb.descendantForPosition({ row: d.line - 1, column: d.column! });
+      let owner = at && JS_FUNCTION_NODES.has(at.type) ? at : (at ? jsEnclosingFunction(at) : null);
+      let ok = true;
+      while (owner && !sameNode(owner, cb)) {
+        if (jsSyncCallbackCall(owner) === null || jsDeclares(owner, d.variable)) { ok = false; break; }
+        owner = jsEnclosingFunction(owner);
+      }
+      if (!ok || !owner || jsDeclares(cb, d.variable) || !jsCapturedName(cb, d.variable)) continue;
+      const list = writes.get(d.variable) ?? [];
+      list.push(d.id);
+      writes.set(d.variable, list);
+    }
+    if (writes.size === 0) continue;
+    if (!usesByName) {
+      usesByName = new Map();
+      for (const u of uses) {
+        const list = usesByName.get(u.variable) ?? [];
+        list.push(u);
+        usesByName.set(u.variable, list);
+      }
+    }
+    const callStartLine = call.startPosition.row + 1;
+    const callStartCol = call.startPosition.column;
+    const callEndLine = call.endPosition.row + 1;
+    const callEndCol = call.endPosition.column;
+    for (const [name, ids] of writes) {
+      const seen = new Set<string>();
+      for (const u of usesByName.get(name) ?? []) {
+        if (u.def_id === null || u.column === undefined) continue;
+        if (before(u.line, u.column, callEndLine, callEndCol) || !inside(outer, u.line, u.column)) continue;
+        const reaching = defById.get(u.def_id);
+        if (!reaching || reaching.column === undefined) continue;
+        // Only a read that the definition from before the call still reaches.
+        if (!before(reaching.line, reaching.column, callStartLine, callStartCol)) continue;
+        for (const id of ids) {
+          const key = `${u.line}:${u.column}:${id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          added.push({ id: nextUseId++, variable: name, line: u.line, column: u.column, def_id: id });
+          written.add(id);
+        }
+      }
+    }
+  }
+  uses.push(...added);
+  for (const id of written) {
+    jsCallbackWrites.add(id);
+    if (jsUpdateOwnUses.has(id)) continue;
+    // A plain `last = v`: its own uses are those of the assigned value.
+    const d = defById.get(id)!;
+    const value = jsAssignedValueAt(callbacks, d);
+    const own = new Set<number>();
+    if (value) {
+      for (const u of uses) {
+        if (u.column !== undefined && inside(value, u.line, u.column)) own.add(u.id);
+      }
+    }
+    jsUpdateOwnUses.set(id, own);
+  }
+  return nextUseId;
+}
+
+/** The right side of the plain assignment that defines `d` inside one of `callbacks`, or null. */
+function jsAssignedValueAt(callbacks: readonly Node[], d: DFGDef): Node | null {
+  if (d.column === undefined) return null;
+  const pos = { row: d.line - 1, column: d.column };
+  for (const cb of callbacks) {
+    const at = cb.descendantForPosition(pos);
+    const assign = at?.parent;
+    if (at?.type !== 'identifier' || assign?.type !== 'assignment_expression') continue;
+    if (!sameNode(assign.childForFieldName('left'), at)) continue;
+    return assign.childForFieldName('right');
+  }
+  return null;
 }
 
 /**
@@ -1305,18 +1581,23 @@ function processJavaLambdaExpression(
   return { defs, uses, nextDefId: defId, nextUseId: useId };
 }
 
+/**
+ * `visitor` gets the parent of an identifier from the walk: `node.parent` is a
+ * walk down from the root (#1921).
+ */
 function walkTreeForUses(
   node: Node,
-  visitor: (node: Node) => void,
+  visitor: (node: Node, parent: Node | null) => void,
 ): void {
   const stack: Node[] = [node];
+  const parents: (Node | null)[] = [node.type === 'identifier' ? node.parent : null];
   while (stack.length > 0) {
     const current = stack.pop()!;
-    visitor(current);
+    visitor(current, parents.pop()!);
     if (current.type === 'lambda_expression' && javaDefUseColumns) continue;
     for (let i = current.childCount - 1; i >= 0; i--) {
       const child = current.child(i);
-      if (child) stack.push(child);
+      if (child) { stack.push(child); parents.push(current); }
     }
   }
 }
@@ -1330,7 +1611,7 @@ function extractUses(
   const uses: DFGUse[] = [];
   let id = startId;
 
-  walkTreeForUses(node, (n) => {
+  walkTreeForUses(node, (n, parent) => {
     // A `global.x` / `globalThis.x` read uses the property's own def (#1372).
     const globalProp = isJavaScript ? jsGlobalPropertyName(n) : null;
     if (globalProp !== null) {
@@ -1348,7 +1629,6 @@ function extractUses(
     }
     if (n.type === 'identifier') {
       // Check if it's not a method name or type name
-      const parent = n.parent;
       if (parent) {
         // Skip if it's a method name (Java: method_invocation, JS: call_expression)
         if (parent.type === 'method_invocation') {
@@ -1370,10 +1650,12 @@ function extractUses(
             parent.type === 'interface_declaration') {
           return;
         }
-        // Skip if it's a field name in declaration
+        // Skip if it's a field name in declaration. #1768: tree-sitter hands
+        // out a new object per lookup, so JS/TS compares positions: the name
+        // of `const q = 'x'` in a callback is not a read of an outer `q`.
         if (parent.type === 'variable_declarator') {
           const nameNode = parent.childForFieldName('name');
-          if (nameNode === n) return;
+          if (nameNode === n || (isJavaScript && nameNode !== null && sameNode(nameNode, n))) return;
         }
         // Skip if it's a property name in object (JS)
         if (isJavaScript && parent.type === 'pair') {
@@ -1658,6 +1940,28 @@ function isDestructuringDefaultPattern(type: string): boolean {
 }
 
 /**
+ * The definitions one element of a destructuring pattern makes: a name, a
+ * name or nested pattern with a default (`b = ''`, `{ c } = {}`), or a nested
+ * pattern (#1771).
+ */
+function patternElementDefs(node: Node, startId: number): DFGDef[] {
+  if (node.type === 'identifier') {
+    return [{
+      id: startId,
+      variable: getNodeText(node),
+      line: node.startPosition.row + 1,
+      column: node.startPosition.column,
+      kind: 'local',
+    }];
+  }
+  if (node.type === 'assignment_pattern') {
+    const left = node.childForFieldName('left');
+    return left ? patternElementDefs(left, startId) : [];
+  }
+  return extractDestructuringDefs(node, startId);
+}
+
+/**
  * Extract definitions from destructuring patterns.
  */
 function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
@@ -1680,20 +1984,12 @@ function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
         });
       } else if (child.type === 'pair_pattern') {
         // { key: value }
+        // `{ key: b }`, `{ key: b = '' }`, `{ key: { c } = {} }` (#1771)
         const valueNode = child.childForFieldName('value');
-        if (valueNode && valueNode.type === 'identifier') {
-          defs.push({
-            id: id++,
-            variable: getNodeText(valueNode),
-            line: valueNode.startPosition.row + 1,
-            column: valueNode.startPosition.column,
-            kind: 'local',
-          });
-        } else if (valueNode) {
-          // Nested destructuring
-          const nestedDefs = extractDestructuringDefs(valueNode, id);
-          defs.push(...nestedDefs);
-          id += nestedDefs.length;
+        if (valueNode) {
+          const elementDefs = patternElementDefs(valueNode, id);
+          defs.push(...elementDefs);
+          id += elementDefs.length;
         }
       } else if (child.type === 'rest_pattern') {
         // { ...rest }
@@ -1754,17 +2050,10 @@ function extractDestructuringDefs(node: Node, startId: number): DFGDef[] {
           });
         }
       } else if (isDestructuringDefaultPattern(child.type)) {
-        // [x = defaultValue]
-        const leftNode = child.childForFieldName('left');
-        if (leftNode && leftNode.type === 'identifier') {
-          defs.push({
-            id: id++,
-            variable: getNodeText(leftNode),
-            line: leftNode.startPosition.row + 1,
-            column: leftNode.startPosition.column,
-            kind: 'local',
-          });
-        }
+        // [x = defaultValue], [{ c } = {}] (#1771)
+        const elementDefs = patternElementDefs(child, id);
+        defs.push(...elementDefs);
+        id += elementDefs.length;
       } else if (child.type === 'object_pattern' || child.type === 'array_pattern') {
         // Nested destructuring
         const nestedDefs = extractDestructuringDefs(child, id);
@@ -1850,36 +2139,99 @@ function inNestedBlock(arm: Node): boolean {
 /**
  * Process the body of an `if` / `else` / loop. A braced body is a `block` and
  * pops its own scope. A braceless body (`if (c) t = x;`) is a single statement
- * that would otherwise assign in the enclosing scope as if it always ran, so for
- * Java inside an always-run block it gets a scope of its own and its defs are
- * carried out as alternates. Returns the scope the body assigned in (null
- * elsewhere), for `if` / `else` merging.
+ * that would otherwise assign in the enclosing scope as if it always ran, so in
+ * JS/TS (cognium-dev#1840), and for Java inside an always-run block, it gets a
+ * scope of its own and its defs are carried out as alternates. Returns the scope
+ * the body assigned in (null elsewhere), for `if` / `else` merging.
  */
 function processArm(
   node: Node,
+  owner: Node,
   defId: number,
   useId: number,
   scopeStack: Map<string, number>[],
   isJavaScript: boolean,
+  out?: BlockOut,
 ): BlockResult & { popped: Map<string, number> | null } {
-  const isBlock = node.type === 'block' || node.type === 'statement_block';
-  const bracelessTopIfElse = !isBlock && isBracelessIfElseArm(node);
-  if (isJavaScript || (isBlock ? !inAlwaysRunBlock(node) : !inNestedBlock(node) && !bracelessTopIfElse)) {
+  const arm = isJavaScript ? jsArmStatement(node) : node;
+  const isBlock = arm.type === 'block' || arm.type === 'statement_block';
+  const inEnclosingScope = isJavaScript
+    // The body of `do … while` always runs.
+    ? !isBlock && owner.type === 'do_statement'
+    : isBlock ? !inAlwaysRunBlock(arm) : !inNestedBlock(arm) && !isBracelessIfElseArm(arm);
+  if (inEnclosingScope) {
     lastPoppedBlock = null;
-    const result = processStatement(node, defId, useId, scopeStack, isJavaScript);
+    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out, arm === node ? owner.type : node.type);
     return { ...result, popped: null };
   }
   if (isBlock) {
     lastPoppedBlock = null;
-    const result = processStatement(node, defId, useId, scopeStack, isJavaScript);
+    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out, arm === node ? owner.type : node.type);
     return { ...result, popped: lastPoppedBlock };
   }
   scopeStack.push(new Map());
-  const result = processStatement(node, defId, useId, scopeStack, isJavaScript);
+  const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out, arm === node ? owner.type : node.type);
   const popped = scopeStack.pop()!;
+  // `if (c) var w = x;`: a `var` belongs to the function, not to the arm.
+  const own = isJavaScript ? declaredNames.get(popped) : undefined;
+  if (own) declaredNames.delete(popped);
   carryBranchDefsOut(popped, scopeStack, false);
+  for (const name of own ?? []) {
+    const id = popped.get(name);
+    if (id !== undefined && !scopeStack.some((scope) => scope.has(name))) currentScope(scopeStack).set(name, id);
+  }
   return { ...result, popped };
 }
+
+/** The statement an `else` holds, or the arm itself. */
+function jsArmStatement(arm: Node): Node {
+  if (arm.type !== 'else_clause') return arm;
+  return arm.namedChildren.find((c) => c !== null && c.type !== 'comment') ?? arm;
+}
+
+/**
+ * JS/TS: after an `if` or a loop, drops the earlier value of a name that one
+ * arm assigns where it cannot arrive here: the other arm never gets here,
+ * or the condition that skips a braceless arm vouches for the value
+ * (`if (!ALLOWED.includes(v)) v = 'id';`). In a braceless `if` / `else`,
+ * `if (ALLOWED.includes(q)) v = q; else v = 'id';` assigns no raw value either.
+ */
+function settleJsArms(
+  yes: JsArm,
+  no: JsArm | null,
+  condition: Node | null,
+  before: ReadonlyMap<string, number[]>,
+  scopeStack: Map<string, number>[],
+): void {
+  const top = currentScope(scopeStack);
+  const arms: [JsArm, JsArm | null, boolean][] = no ? [[yes, no, true], [no, yes, false]] : [[yes, null, true]];
+  for (const [arm, other, holds] of arms) {
+    if (!arm.defs?.size || alwaysLeaves(arm.node)) continue;
+    const braceless = jsArmStatement(arm.node).type !== 'statement_block';
+    const otherLeaves = other !== null && alwaysLeaves(other.node);
+    const declared = declaredNames.get(arm.defs);
+    for (const [name, id] of arm.defs) {
+      if (declared?.has(name) || !scopeStack.some((scope) => scope.has(name))) continue;
+      const alts = alternateDefs.get(top);
+      const otherId = other?.defs?.get(name);
+      if (otherId !== undefined && !otherLeaves) {
+        if (braceless && condition && assignsVouchedValue(jsArmStatement(arm.node), condition, holds)) {
+          // Both arms assign it, this one a value that was checked.
+          if (top.get(name) === id) top.set(name, otherId);
+          alts?.set(name, (alts.get(name) ?? []).filter((alt) => alt !== id && alt !== otherId));
+        }
+        continue;
+      }
+      if (!otherLeaves && !(braceless && condition && conditionVouchesFor(condition, name, !holds))) continue;
+      const prior = new Set(before.get(name) ?? []);
+      top.set(name, id);
+      alts?.set(name, (alts.get(name) ?? []).filter((alt) => alt !== id && alt !== otherId && !prior.has(alt)));
+    }
+  }
+}
+
+/** One arm: its node, and the names assigned directly in it. */
+interface JsArm { node: Node; defs: Map<string, number> | null }
 
 /**
  * After an `if` / `else` whose two arms both assign `name` directly, every path

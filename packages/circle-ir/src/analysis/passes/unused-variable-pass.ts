@@ -25,6 +25,9 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import { isCompoundAssignmentDef } from '../../graph/scope-graph.js';
+import type { DFGDef } from '../../types/index.js';
+import { jsLoopBindingAt } from '../js-loop-binding.js';
+import { maskLiterals } from './prototype-pollution-pass.js';
 
 /** Variable names that are intentionally declared-but-not-read. */
 const SKIP_NAMES = new Set([
@@ -39,6 +42,48 @@ const SKIP_NAMES = new Set([
 
 /** Shared empty line-index for names absent from the source text. */
 const EMPTY_LINES: readonly number[] = [];
+
+/** After the name in `let host, port;` or `let db: Client;`: no value is given. */
+const NO_INITIAL_VALUE = /^\s*(?::[^=;,]+)?(?:[,;]|$)/;
+
+/**
+ * Whether the JS/TS assignment at `line:column` need not have run when the
+ * code at a later `line:column` is reached: it is in a block that has ended
+ * by then, or it is the one statement of an `if`, `else` or loop.
+ */
+export function jsAssignmentMayBeSkipped(code: string): (at: { line: number; column?: number }, later: { line: number; column: number }) => boolean {
+  const lines = maskLiterals(code).split('\n');
+  /** The brackets of each block: line and column of `{` and `}`. */
+  const blocks: Array<{ from: [number, number]; to: [number, number] }> = [];
+  /** The block each line starts in, as an index into `blocks`; -1 at the top of the file. */
+  const startsIn: number[] = [];
+  const parent: number[] = [];
+  let current = -1;
+  lines.forEach((text, i) => {
+    startsIn.push(current);
+    for (const m of text.matchAll(/[{}]/g)) {
+      if (m[0] === '{') {
+        blocks.push({ from: [i + 1, m.index], to: [Infinity, 0] });
+        parent.push(current);
+        current = blocks.length - 1;
+      } else if (current >= 0) {
+        blocks[current]!.to = [i + 1, m.index];
+        current = parent[current]!;
+      }
+    }
+  });
+  return (at, later) => {
+    const text = lines[at.line - 1] ?? '';
+    const column = at.column ?? text.length - text.trimStart().length;
+    const before = text.slice(0, column);
+    let block = startsIn[at.line - 1] ?? -1;
+    for (const m of before.matchAll(/[{}]/g)) block = m[0] === '{' ? blocks.findIndex(b => b.from[0] === at.line && b.from[1] === m.index) : (parent[block] ?? -1);
+    const end = block < 0 ? undefined : blocks[block]!.to;
+    if (end && (end[0] < later.line || (end[0] === later.line && end[1] < later.column))) return true;
+    const head = before.trim() === '' ? lines[at.line - 2] ?? '' : before;
+    return /(?<![\w$.])(?:if|while|for)\s*\(.*\)\s*$|(?<![\w$.])else\s*$/.test(head);
+  };
+}
 
 export interface UnusedVariableResult {
   unusedVars: Array<{ line: number; variable: string }>;
@@ -92,6 +137,25 @@ export class UnusedVariablePass implements AnalysisPass<UnusedVariableResult> {
         if (arr) arr.push(i + 1); else nameLines.set(w, [i + 1]);
       }
     }
+
+    // A `for (const …)` / `for (let …)` binding is gone after its loop, so it
+    // does not overwrite an outer variable of the same name read after the
+    // loop (#1771). Loops are looked up by their header line.
+    let loops: Array<{ start_line: number; end_line: number }> | undefined;
+    const loopBindingGoneBy = (d: DFGDef, line: number): boolean => {
+      const binding = jsLoopBindingAt(codeLines[d.line - 1] ?? '', d.column);
+      if (!binding?.blockScoped) return false;
+      loops ??= graph.loopBodies();
+      const ends = loops.filter(l => l.start_line === d.line).map(l => l.end_line);
+      return ends.length > 0 && Math.max(...ends) < line;
+    };
+
+    // In JS/TS, a later assignment that may not have run leaves the value
+    // there: `let c = 1; if (a) { c = 2; } use(c)` (#1923).
+    const isJs = ctx.language === 'javascript' || ctx.language === 'typescript';
+    let mayBeSkipped: ReturnType<typeof jsAssignmentMayBeSkipped> | undefined;
+    const leavesValue = (d: DFGDef, line: number): boolean => isJs &&
+      (mayBeSkipped ??= jsAssignmentMayBeSkipped(code))(d, { line, column: (codeLines[line - 1] ?? '').search(new RegExp(`(?<![\\w$])${d.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`)) });
 
     for (const def of defs) {
       if (def.kind !== 'local') continue;
@@ -152,18 +216,22 @@ export class UnusedVariablePass implements AnalysisPass<UnusedVariableResult> {
           || /\b[A-Z]\w*(?:<[^>]*>)?\s+\w/.test(lineText)
           || /\blet\s+(?:mut\s+)?\w/.test(lineText);
 
-        if (isTrueDeclaration) {
+        // `let host;` gives no value that could be lost: Case B as well.
+        const givesNoValue = isJs && def.column !== undefined && lineText.startsWith(variable, def.column) &&
+          NO_INITIAL_VALUE.test(lineText.slice(def.column + variable.length));
+
+        if (isTrueDeclaration && !givesNoValue) {
           // Case A: suppress only if a use appears before any intermediate def
           // (an intermediate def would mean the value was overwritten first).
           const usedBeforeNextDef = idxLines !== null
             ? idxLines.some(ln =>
                 ln !== def.line && !otherDefLines.has(ln) &&
-                !otherDefs.some(d => d.line > def.line && d.line < ln))
+                !otherDefs.some(d => d.line > def.line && d.line < ln && !loopBindingGoneBy(d, ln) && !leavesValue(d, ln)))
             : codeLines.some((line, idx) => {
                 const lineNum = idx + 1;
                 if (lineNum === def.line || otherDefLines.has(lineNum)) return false;
                 if (!namePattern!.test(line)) return false;
-                return !otherDefs.some(d => d.line > def.line && d.line < lineNum);
+                return !otherDefs.some(d => d.line > def.line && d.line < lineNum && !loopBindingGoneBy(d, lineNum) && !leavesValue(d, lineNum));
               });
           if (usedBeforeNextDef) continue;
         } else {

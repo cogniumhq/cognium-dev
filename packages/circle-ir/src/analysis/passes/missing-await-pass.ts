@@ -17,7 +17,8 @@
  * pattern is excluded (legitimate "pass-through Promise" idiom).
  */
 
-import type { CallInfo } from '../../types/index.js';
+import type { CallInfo, DFGDef } from '../../types/index.js';
+import { jsLoopBindingAt } from '../js-loop-binding.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 
 /**
@@ -65,7 +66,17 @@ export class MissingAwaitPass implements AnalysisPass<MissingAwaitPassResult> {
     const file = graph.ir.meta.file;
 
     // Lines that have a DFG definition — result is captured in a variable.
-    const linesWithDefs = new Set(graph.ir.dfg.defs.map(d => d.line));
+    const defsByLine = new Map<number, DFGDef[]>();
+    for (const d of graph.ir.dfg.defs) {
+      const list = defsByLine.get(d.line);
+      if (list) list.push(d); else defsByLine.set(d.line, [d]);
+    }
+    // A name a `for (… of …)` header binds does not capture a call in the
+    // loop's body on the same line (#1771).
+    const captures = (d: DFGDef, lineText: string, callColumn: number): boolean => {
+      const loop = jsLoopBindingAt(lineText, d.column);
+      return !loop || loop.headerEnd === undefined || callColumn < loop.headerEnd;
+    };
 
     const missingAwaitCalls: CallInfo[] = [];
 
@@ -79,7 +90,7 @@ export class MissingAwaitPass implements AnalysisPass<MissingAwaitPassResult> {
       if (/\bawait\b/.test(lineText)) continue;
 
       // Skip if result is captured (DFG def at this line).
-      if (linesWithDefs.has(lineNum)) continue;
+      if (defsByLine.get(lineNum)?.some(d => captures(d, lineText, call.location.column))) continue;
 
       // Skip `return asyncOp()` — intentional Promise pass-through.
       if (/^\s*return\b/.test(lineText)) continue;

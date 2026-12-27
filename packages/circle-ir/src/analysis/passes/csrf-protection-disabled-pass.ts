@@ -20,10 +20,13 @@
  *     - We do NOT detect "csurf missing" — that's an absence check that
  *       fires on every non-Express handler.
  *
- * Severity: critical (CWE-352 is direct privilege escalation).
+ * Severity: critical (CWE-352 is direct privilege escalation). A Django view
+ * whose own code never reads the browser's session is `medium`: endpoints for
+ * an API key, a signed link or a webhook have to turn the check off.
  * Issue: #86, Sprint 6.
  */
 
+import { djangoSessionUse } from '../django-session-use.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
 
@@ -137,10 +140,12 @@ export class CsrfProtectionDisabledPass
       const src = ctx.code ?? '';
       if (src) {
         const lines = src.split('\n');
+        let sessionUse: ((at: number) => boolean) | undefined;
         for (let i = 0; i < lines.length; i++) {
           const text = lines[i] ?? '';
           if (/^\s*@csrf_exempt\b/.test(text)) {
             const line = i + 1;
+            const usesSession = (sessionUse ??= djangoSessionUse(src))(i);
             const det: Detection = { pattern: '@csrf_exempt', api: 'django.views.decorators.csrf' };
             findings.push({ line, language, ...det });
             ctx.addFinding({
@@ -149,13 +154,17 @@ export class CsrfProtectionDisabledPass
               category: this.category,
               rule_id: this.name,
               cwe: 'CWE-352',
-              severity: 'critical',
-              level: 'error',
-              message:
-                'Django view is decorated with `@csrf_exempt`, bypassing the ' +
-                'framework CSRF middleware for this endpoint. Any browser ' +
-                'session can be silently used to invoke this handler from ' +
-                'a malicious origin.',
+              severity: usesSession ? 'critical' : 'medium',
+              level: usesSession ? 'error' : 'warning',
+              message: usesSession
+                ? 'Django view is decorated with `@csrf_exempt`, bypassing the ' +
+                  'framework CSRF middleware for this endpoint. Any browser ' +
+                  'session can be silently used to invoke this handler from ' +
+                  'a malicious origin.'
+                : 'Django view is decorated with `@csrf_exempt`. Its own code does ' +
+                  "not read the browser's session, as is usual for an API key, a " +
+                  'signed link or a webhook. If a decorator or helper logs the ' +
+                  'caller in by cookie, a malicious origin can use that session.',
               file,
               line,
               fix: this.fixFor(language),

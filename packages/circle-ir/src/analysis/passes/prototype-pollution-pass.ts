@@ -65,9 +65,9 @@
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 
 /** A token, its offset, and for a bracket the index of its partner (-1 when unbalanced). */
-type Tok = { t: string; pos: number; m: number };
+export type Tok = { t: string; pos: number; m: number };
 
-interface Fn {
+export interface Fn {
   name: string | null;
   /** Token index of the body's `{` and of its matching `}`. */
   open: number;
@@ -334,7 +334,8 @@ function isAssign(t: string | undefined): boolean {
 
 function lineOf(code: string, pos: number): number {
   let line = 1;
-  for (let i = code.lastIndexOf('\n', pos - 1); i >= 0; i = code.lastIndexOf('\n', i - 1)) line++;
+  // Forwards: `lastIndexOf('\n', -1)` finds a newline at index 0 again and again (#1967).
+  for (let i = code.indexOf('\n'); i >= 0 && i < pos; i = code.indexOf('\n', i + 1)) line++;
   return line;
 }
 
@@ -894,9 +895,14 @@ function readsRequest(toks: Tok[]): boolean {
   return false;
 }
 
-/** First parameter of every function that handles a `message` event (`addEventListener('message', fn)`, `onmessage = fn`). */
+/** First parameter of every function that handles a `message` event. */
 function messageHandlerParams(toks: Tok[], code: string, fns: Fn[]): Map<Fn, string> {
-  const out = new Map<Fn, string>();
+  return new Map(messageHandlerFns(toks, code, fns).filter((fn) => fn.params.length > 0).map((fn) => [fn, fn.params[0]!]));
+}
+
+/** Every function that handles a `message` event (`addEventListener('message', fn)`, `onmessage = fn`). */
+export function messageHandlerFns(toks: Tok[], code: string, fns: Fn[]): Fn[] {
+  const out = new Set<Fn>();
   const firstFnAfter = (k: number, limit: number): Fn | undefined => {
     let best: Fn | undefined;
     for (const f of fns) if (f.open > k && f.open < limit && (!best || f.open < best.open)) best = f;
@@ -919,9 +925,9 @@ function messageHandlerParams(toks: Tok[], code: string, fns: Fn[]): Map<Fn, str
       const end = toks.findIndex((x, k) => k > j + 1 && (x.t === ';' || x.t === '}'));
       fn = firstFnAfter(j + 1, end < 0 ? toks.length : end + 1);
     }
-    if (fn && fn.params.length > 0) out.set(fn, fn.params[0]);
+    if (fn) out.add(fn);
   }
-  return out;
+  return [...out];
 }
 
 /** A key read from untrusted input: its text and where it comes from. */

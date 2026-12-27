@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- `runRemedyClass` refuses a `pathSet` that was computed from other files than the pair it is given. Such a result joined to nothing and the answer was `sinks: 0`, which reads as "no sink closed". The error names both digests; run `path-set-diff` on the pair again (#1804).
+
 ## [0.1.1] - 2026-12-07
 
 ### Changed

@@ -62,17 +62,20 @@ describe('log_injection (CWE-117) on JS/TS: a number cannot forge a log entry (#
     expect(sinkLines(r, 'log_injection')).toEqual([5]);
   });
 
-  it('the credit is log_injection only: parseFloat still leaves an xss flow, as before', async () => {
+  // #1818: parseFloat now cleans xss too, so a sink type it does not list
+  // (ssrf) shows the credit is still per sink type.
+  it('the credit is per sink type: parseFloat still leaves an ssrf flow, as before', async () => {
     const code = [
       "import express from 'express';",
       'const app = express();',
-      'export function show(req, res) {',
+      'export async function show(req, res) {',
       '  const p = parseFloat(req.query.p);',
-      "  res.send('<p>' + p + '</p>');",
+      "  await fetch('http://internal/' + p);",
+      '  res.end();',
       '}',
       "app.get('/show', show);",
     ].join('\n');
-    const r = await analyze(code, 'float-xss.ts', 'typescript');
-    expect(sinkLines(r, 'xss')).toEqual([5]);
+    const r = await analyze(code, 'float-ssrf.ts', 'typescript');
+    expect(sinkLines(r, 'ssrf')).toEqual([5]);
   });
 });

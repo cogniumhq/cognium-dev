@@ -171,6 +171,32 @@ describe('runRemedyClass', () => {
       .rejects.toThrow(/no site anchor/);
   });
 
+  it('refuses a path-set-diff result computed from other files (#1804)', async () => {
+    const params = { cwe: 89, language: 'java' } as const;
+    const run = (pair: typeof sqlPair, pathSet: Awaited<ReturnType<typeof runPathSetDiff>>, extra = {}) =>
+      runRemedyClass(pair, { table: TABLE }, { ...params, ...extra, pathSet });
+    const ps = await runPathSetDiff(sqlPair, {}, params);
+    const refusal = /pathSet does not match this pair: its site digest/;
+
+    // Nothing changed in the other pair: its paths would close no sink here.
+    const open = { before: sqlPair.before, after: sqlPair.before };
+    await expect(run(sqlPair, await runPathSetDiff(open, {}, params))).rejects.toThrow(refusal);
+    await expect(run(sqlPair, await runPathSetDiff(open, {}, params), { scope: 'all' })).rejects.toThrow(refusal);
+    await expect(run(open, ps)).rejects.toThrow(refusal);
+    // The versions swapped.
+    await expect(run({ before: sqlPair.after, after: sqlPair.before }, ps)).rejects.toThrow(refusal);
+    // One more file since the result was computed.
+    const more = { before: sqlPair.before, after: tree('sql-stale-more', { [SQL]: SQL_FIX, 'src/main/java/demo/Extra.java': 'package demo; class Extra {}' }) };
+    await expect(run(more, ps)).rejects.toThrow(refusal);
+    // A path anchor taken from another run.
+    const mixed = { ...ps, anchors: ps.anchors.map(a => (a.anchor === 'site' ? a : { ...a, inputDigest: 'sha256:0' })) };
+    await expect(run(sqlPair, mixed)).rejects.toThrow(/pathSet does not match this pair: its .* digest is sha256:0/);
+
+    // The same files checked out elsewhere, and a result that went through JSON, still count.
+    const copy = { before: tree('sql-copy-before', { [SQL]: SQL_BASE }), after: tree('sql-copy-after', { [SQL]: SQL_FIX }) };
+    expect(paths(await run(copy, JSON.parse(JSON.stringify(ps))))[0].observation).toMatchObject({ match: 'S89-1' });
+  });
+
   it('refuses a table it cannot read, with no observation', async () => {
     await expect(runRemedyClass(sqlPair, { table: TABLE.replace('role: binder', 'role: setter') }, { cwe: 89, language: 'java' }))
       .rejects.toMatchObject({ name: 'TableRefused' });

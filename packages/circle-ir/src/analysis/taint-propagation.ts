@@ -18,15 +18,22 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsObjectLiteralMember, jsOperandVerdict, jsRequestAddressText, jsSingleCallCallee, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
 import type { InPlaceUpdateSpan } from './dfg-walk.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
+import { callsDecidingSink } from './bound-query.js';
+import { constLookupTables } from './const-table-lookup.js';
 import { HTML_CONTEXT_ENCODER_METHODS, HTML_CONTEXT_ENCODER_UNCOVERED_SINKS } from './constant-propagation/patterns.js';
 import { isPythonWebParamSource } from './python-web-params.js';
 import { jsTemplateContinuation } from './js-source-text.js';
+import { JS_PASS_THROUGH_STEPS, JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
+import { jsPassThroughRoot } from './js-array-steps.js';
+import type { JsLineValues } from './js-line-values.js';
+import { laterArgumentRows } from './argument-rows.js';
+import { readsMessageData, windowMessageHandlers } from './js-message-events.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -154,6 +161,65 @@ function jsConcatOutsideStrings(expression: string): boolean {
   return concatOutsideStrings(expression.replace(/`(?:\\.|[^`\\])*`/g, ' '));
 }
 
+/** #1768: true when `name` at `column` of `line` is the operand of `++` or `--`. */
+function jsIsCountUpdate(line: string | undefined, column: number, name: string): boolean {
+  if (!line || !line.startsWith(name, column)) return false;
+  const after = line.slice(column + name.length).trimStart();
+  const beforeText = line.slice(0, column).trimEnd();
+  return after.startsWith('++') || after.startsWith('--') || beforeText.endsWith('++') || beforeText.endsWith('--');
+}
+
+/**
+ * JS/TS (cognium-dev#1823): the calls on a sink's line that are part of the
+ * sink call: the call itself and the calls inside it (`path.join(DIR, key)` in
+ * `fs.readFileSync(path.join(DIR, key))`). A call before it on the line
+ * (`file.startsWith(key)` in `if (file.startsWith(key)) out.push(fs.readFileSync(p))`)
+ * or after its closing bracket passes nothing to the sink. Every call on the
+ * line when the sink call is not found by its method and column.
+ */
+export function jsSinkCallParts<C extends Pick<CallInfo, 'method_name' | 'location'>>(
+  calls: readonly C[],
+  sink: Pick<TaintSink, 'method' | 'callColumn'>,
+  line: string | undefined,
+): readonly C[] {
+  const method = sink.method?.replace(/\(\)$/, '').split('.').pop();
+  if (!method || sink.callColumn === undefined || line === undefined) return calls;
+  const own = calls.filter(c => c.method_name === method && c.location.column === sink.callColumn);
+  if (own.length !== 1) return calls;
+  const start = sink.callColumn;
+  const end = callEnd(line, start, method);
+  return calls.filter(c => c === own[0] || (c.location.column !== undefined && c.location.column >= start && c.location.column < end));
+}
+
+/** The column after the argument list of the call of `method` that starts at `from`; the line's end when it is not closed on the line. */
+function callEnd(line: string, from: number, method: string): number {
+  let at = from;
+  for (;;) {
+    at = line.indexOf(method, at);
+    if (at < 0) return Number.POSITIVE_INFINITY;
+    const before = line[at - 1];
+    let open = at + method.length;
+    while (line[open] === ' ' || line[open] === '\t') open++;
+    if ((before === undefined || !/[\w$]/.test(before)) && (line[open] === '(' || line[open] === '`')) { at = open; break; }
+    at += method.length;
+  }
+  if (line[at] === '`') return Number.POSITIVE_INFINITY;
+  let depth = 0;
+  let quote = '';
+  for (let i = at; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
+    else if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) return i + 1;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
 export function propagateTaint(
   graphOrDfg: CodeGraph | DFG,
   callsOrSources: CallInfo[] | TaintSource[],
@@ -194,6 +260,8 @@ export function propagateTaint(
   const flows: TaintFlow[] = [];
   const javaConcat = graph.ir.meta.language === 'java';
   const jsLike = graph.ir.meta.language === 'javascript' || graph.ir.meta.language === 'typescript';
+  const goLike = graph.ir.meta.language === 'go';
+  const readsArgumentRows = jsLike || goLike;
   const reachableSinks = new Map<TaintSink, TaintSource[]>();
 
   // Use pre-computed indexes from CodeGraph — no local map building needed
@@ -226,7 +294,8 @@ export function propagateTaint(
       const walk = walkBackwardDefs(defId, graph.chainsByToDef, defById);
       v = walk.hopCapReached || [...walk.visited].some(id => {
         const def = defById.get(id);
-        if (!def) return false;
+        // #1768: a parameter's line is its function's header, not a value.
+        if (!def || def.kind === 'param') return false;
         const span = defValueSpan(def, lineText);
         return jsCallbackMayStore(span && !span.open ? span.text : lineText(def.line));
       });
@@ -244,6 +313,8 @@ export function propagateTaint(
   const sanitizersWithSpans = (): Map<number, TaintSanitizer[]> =>
     (spanSanitizers ??= jsLike ? withValueSpanSanitizers(graph, lineText, sanitizersByLine) : sanitizersByLine);
 
+  const barrierDefIds = jsLike ? jsWithConstantEntryBarriers(graph, defsByLine, lineText) : graph.taintBarrierDefIds;
+
   // Step 1: Identify initial tainted definitions (from sources)
   const rawInitialTaint = findInitialTaint(sources, callsByLine, defsByLine, graph.chainsByFromDef, jsLike, lineText);
 
@@ -257,9 +328,11 @@ export function propagateTaint(
       const def = defById.get(tv.defId);
       const value = def ? jsAssignedValueText(def, lineText) : undefined;
       if (value !== undefined && jsValueIsConverted(value)) return false;
+      // #1768: `n++` / `--n` on the source line makes a number.
+      if (def && def.column !== undefined && jsIsCountUpdate(lineText(def.line), def.column, def.variable)) return false;
     }
     if (tv.line === tv.sourceLine) return true;
-    if (graph.taintBarrierDefIds.has(tv.defId)) return false;
+    if (barrierDefIds.has(tv.defId)) return false;
     const sanCheck = checkSanitized(tv.sourceLine, tv.line, tv.sourceType, sanitizersByLine);
     return !sanCheck.sanitized;
   });
@@ -275,53 +348,138 @@ export function propagateTaint(
     ...filteredInitialTaint.filter(tv => tv.sourceType !== 'interprocedural_param'),
     ...filteredInitialTaint.filter(tv => tv.sourceType === 'interprocedural_param'),
   ].map(tv => withJsonTransforms(tv, jsonTransformsAt(sanitizersByLine.get(tv.line))))
-    .map(tv => isCleanedSeed(tv, graph.chainsByToDef, defById, sanitizersByLine, lineText) ? { ...tv, cleanedSeed: true } : tv);
+    .map(tv => isCleanedSeed(tv, graph.chainsByToDef, defById, sanitizersByLine, lineText) ? { ...tv, cleanedSeed: true } : tv)
+    .flatMap(tv => operandDropped ? jsMappedSeed(tv, defById, lineText, operandDropped) : [tv]);
   taintedVars.push(...initialTaint);
 
   // Step 2: Propagate taint through def-use chains
-
   const propagatedTaint = propagateThroughChains(
     initialTaint,
     graph.chainsByFromDef,
     defById,
     sanitizersByLine,
-    graph.taintBarrierDefIds,
+    barrierDefIds,
     lineText,
     jsLike && sourceLines.length > 0 ? jsTemplateSpanFinder(sourceLines) : undefined,
     jsLike,
     operandDropped
-      ? (def, via) => {
-        const value = jsAssignedValueText(def, lineText);
-        return value === undefined || jsCallbackMayStore(value) ? undefined : operandDropped(value, via, def.line);
+      ? (def, via, from) => {
+        // #1768: an element parameter after a `map` step holds what its
+        // callback returns (`escapeHtml(v)`), set as its expression.
+        if (def.kind === 'param' && def.expression !== undefined) {
+          return operandDropped(def.expression, via, jsExpressionLine(def.expression, def.line, lineText), true);
+        }
+        const added = via !== def.variable;
+        const value = jsAssignedValueText(def, lineText, { added });
+        // #1768: a parameter of a callback inside the value (`v` in
+        // `safe = items.map((v) => escapeHtml(v))`) feeds it only through
+        // what the callback returns, which the receiver's own link judges.
+        if (value !== undefined && from?.kind === 'param' && from.line === def.line && paramOfCallbackIn(value, via)) return 'all';
+        if (value === undefined || jsCallbackMayStore(value)) return undefined;
+        // #1893: `value` leaves out the test of a `test ? a : b`, which may be all that reads `via`.
+        return operandDropped(value, via, def.line) ??
+          operandDropped(jsAssignedValueText(def, lineText, { added, keepTest: true }), via, def.line);
       }
       : undefined,
+    jsLike || goLike,
   );
   // #589: variables that survived only an HTML-encoder hop (`survivesOnlyFor`)
   // are not general taint, so they stay out of the reported `taintedVars`; they
   // still seed the sink check below, which lets them reach only the sink types
   // the encoder does not clean (`trust_boundary`).
-  taintedVars.push(...propagatedTaint.filter(tv => !tv.survivesOnlyFor));
+  // #1778: so do values that went through a value-preserving sanitizer: they
+  // are clean for the sink types it covers, which the sink check credits.
+  taintedVars.push(...propagatedTaint.filter(tv => !tv.survivesOnlyFor && !passedSanitizer(tv)));
 
   // Combine all tainted definitions
   const allTaintedDefIds = new Set<number>();
   const taintByDefId = new Map<number, TaintedVariable>();
-  for (const tv of [...taintedVars, ...propagatedTaint.filter(tv => tv.survivesOnlyFor)]) {
+  for (const tv of [...taintedVars, ...propagatedTaint.filter(tv => tv.survivesOnlyFor || passedSanitizer(tv))]) {
     allTaintedDefIds.add(tv.defId);
     if (!yieldsToRealSource(taintByDefId.get(tv.defId), tv)) taintByDefId.set(tv.defId, tv);
   }
 
+  /**
+   * #1928: whether the member read `path` (`o.html`) reads the value `use`
+   * holds. A parameter does not count: `req` carries more than its input. The
+   * `data` of a window's `message` event does. Nor does a property an object
+   * literal fills with something else, one that is given a fixed text before
+   * `line`, or any but the one written when only a write of a property made the
+   * object hold the value (`o.tag = n`). A length is a count, not text, unless
+   * an object literal names a property so.
+   */
+  let messageHandlers: ReturnType<typeof windowMessageHandlers> | undefined;
+  const memberOf = (path: string, use: DFGUse, line: number): boolean => {
+    const [root, name] = path.split(/\??\./, 2);
+    if (root !== use.variable || !name || use.def_id === null) return false;
+    const def = defById.get(use.def_id);
+    if (!def) return false;
+    const isCount = /\.(?:length|byteLength)$/.test(path);
+    if (isCount && (def.kind === 'param' || path !== `${root}.${name}`)) return false;
+    if (def.kind === 'param') {
+      return readsMessageData(messageHandlers ??= windowMessageHandlers(sourceCode ?? ''), path, def.line);
+    }
+    const writes: string[] = [];
+    // The indent of the def's row: a fixed text written deeper is one of a branch.
+    const indentOf = (l: number): number => /^\s*/.exec(lineText(l) ?? '')![0].length;
+    let fixed = false;
+    const write = new RegExp(`^\\s*${use.variable.replace(/\$/g, '\\$')}\\.${name.replace(/\$/g, '\\$')}\\s*=(?![=>])(.*)$`);
+    for (let l = def.line + 1; l < line; l++) {
+      const written = write.exec(lineText(l) ?? '')?.[1];
+      if (written === undefined) continue;
+      writes.push(written);
+      fixed = indentOf(l) <= indentOf(def.line) && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(written.trim());
+    }
+    if (fixed) return false;
+    const chains = (graph.chainsByToDef.get(def.id) ?? []).filter(c => allTaintedDefIds.has(c.from_def));
+    if (chains.length === 0 && !sources.some(s => s.line === def.line)) return writes.length > 0;
+    const value = jsAssignedValueText(def, lineText);
+    // `const { origin, data } = e; el.innerHTML = data.html;` on one row: the
+    // graph links every name of the row to `data`, and only `e` is its value.
+    const taken = def.line === line && def.column !== undefined && /^[^{}=]{0,200}\}\s*=\s*([A-Za-z_$][\w$]*)/.exec((lineText(line) ?? '').slice(def.column))?.[1];
+    if (taken && !chains.some(c => c.via === taken)) return false;
+    const held = value === undefined ? undefined : jsObjectLiteralMember(value, name);
+    if (held === undefined) return !isCount;
+    if (held === null) return false;
+    const read = blankStringLiterals(held);
+    return chains.some(c => readsName(read, c.via) &&
+      // `{ user: req.user }` holds a part of the request nobody sends.
+      (defById.get(c.from_def)?.kind !== 'param' || jsValueIsRequestRead(read) || !new RegExp(`(?<![\\w$.])${c.via.replace(/\$/g, '\\$')}\\s*\\??\\.`).test(read)));
+  };
+
+  /**
+   * `config.get('api')`: what a `get()` reads from the configuration is the
+   * operator's, no reason to follow it into its properties; with a key out of
+   * the request it is.
+   */
+  const readsOnlyConfiguration = (line: number): boolean =>
+    sources.filter(s => s.line === line).every(s => s.type === 'plugin_param' || s.type === 'config_param') &&
+    !(graph.defsByLine.get(line) ?? []).some(d => (graph.chainsByToDef.get(d.id) ?? [])
+      .some(c => allTaintedDefIds.has(c.from_def) && defById.get(c.from_def)?.line !== line));
+
   // Step 3: Check which sinks are reachable from tainted variables
+  const jsLine: JsLineSinks | undefined = jsLike ? { sinks, values: options.jsLineValues, sources: jsSourceNames(sources) } : undefined;
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
-    const callsAtSink = callsByLine.get(sink.line) ?? [];
+    const callsOnLine = callsByLine.get(sink.line) ?? [];
+    const callsAtSink = callsDecidingSink(sink, callsOnLine, graph.ir.meta.language);
+    const bindsValues = callsAtSink !== callsOnLine;
+    const sinkCalls = jsLike ? jsSinkCallParts(callsAtSink, sink, lineText(sink.line)) : callsAtSink;
+
+    // #1895: beside a sanitizer call, a raw value can get to the sink through
+    // another statement of the line (`const v = clean(a), w = a; sink(v + w)`).
+    const lineRefs = jsLike && options.jsLineValues && sinkCalls.length < callsAtSink.length
+      ? sanitizerCallRefs(sanitizersByLine.get(sink.line) ?? [], sink.type) : [];
 
     // Check if any argument to the sink call is tainted
-    for (const call of callsAtSink) {
+    for (const call of lineRefs.length > 0 ? callsAtSink : sinkCalls) {
+      const inSink = sinkCalls.includes(call);
+      const laterRows = readsArgumentRows ? laterArgumentRows(call, sourceLines) : undefined;
       for (const arg of call.arguments) {
         // Skip safe argument positions when the sink specifies dangerous ones.
         // execSync(cmd, opts) has arg_positions: [0] — only arg 0 (the
         // command string) is a sink; arg 1 (options with cwd) is safe.
-        if (sink.argPositions && sink.argPositions.length > 0) {
+        if (inSink && sink.argPositions && sink.argPositions.length > 0) {
           if (!sink.argPositions.includes(arg.position)) {
             continue;
           }
@@ -347,11 +505,20 @@ export function propagateTaint(
           (jsLike && (templateInterpolationCount(expr) > 1 || jsConcatOutsideStrings(expr))));
         // A `global.x` read names `global` as its variable; the use the DFG
         // records for it is `global.x` (#1372).
-        const candidateUses = arg.variable && !compoundConcat
-          ? usesAtSink.filter(u => u.variable === arg.variable ||
+        // #1924: an argument written below the call's row (`db.query(⏎ sql⏎ )`)
+        // has its uses, and the sanitizers around them, on its own rows.
+        const rows = laterRows?.get(arg.position) ?? [];
+        // `http.request({ hostname, headers: { 'Content-Length': body.length } })`:
+        // only what names the address counts for ssrf.
+        const address = jsLike && sink.type === 'ssrf' ? jsRequestAddressText(expr) : expr;
+        const usesOfArg = rows.length === 0 ? usesAtSink : [...usesAtSink, ...rows.flatMap(r => usesByLine.get(r) ?? [])];
+        const callsOfArg = rows.length === 0 ? callsAtSink : [...callsAtSink, ...rows.flatMap(r => callsByLine.get(r) ?? [])];
+        const candidateUses = arg.variable && !compoundConcat && address === expr
+          ? usesOfArg.filter(u => u.variable === arg.variable ||
               (jsLike && /^(?:global|globalThis)\./.test(u.variable) &&
-                u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)))
-          : usesAtSink;
+                u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)) ||
+              (jsLike && memberOf(arg.variable!, u, sink.line)))
+          : usesOfArg;
         {
           // Find if this variable use is tainted
           for (const use of candidateUses) {
@@ -361,16 +528,19 @@ export function propagateTaint(
                 // in this arg's expression text (word-boundary) so we don't
                 // credit uses that belong to sibling args or unrelated call
                 // parts on the same line.
-                if (!arg.variable || compoundConcat) {
+                if (!arg.variable || compoundConcat || address !== expr) {
                   if (typeof arg.expression !== 'string' || arg.expression.length === 0) continue;
                   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${use.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`);
-                  if (!re.test(arg.expression)) continue;
+                  // #1893: `id` in the query text `'… WHERE id = ? '` is no use of a variable.
+                  if (!re.test((bindsValues ? maskJsLiterals(address) : undefined) ?? address)) continue;
                 }
+                if (!inSink && !jsRawOnLine(jsLine!, sink.line, use.variable, lineRefs, sink.type)) continue;
                 // #1773: the argument keeps none of this operand's text for this
                 // sink (`ids.map(() => '?').join(',')`, `ids.length`).
-                const dropped = operandDropped?.(expr, use.variable, sink.line);
+                const dropped = inSink ? operandDropped?.(expr, use.variable, sink.line) : undefined;
                 if ((dropped === 'all' || dropped?.has(sink.type)) && !jsCallbackMayStore(expr) && !callbackStoredOnTheWay(use.def_id)) continue;
                 const taintInfo = taintByDefId.get(use.def_id);
+                if (jsLike && taintInfo && arg.variable?.startsWith(`${use.variable}.`) && readsOnlyConfiguration(taintInfo.sourceLine)) continue;
                 // #589: taint that survived only an HTML-encoder hop is clean for
                 // every sink type except the ones it still reaches.
                 if (taintInfo?.survivesOnlyFor && !taintInfo.survivesOnlyFor.has(sink.type)) continue;
@@ -386,16 +556,21 @@ export function propagateTaint(
                   // every operand (#641). `escape(a) + b` still reaches the
                   // sink through `b`. An earlier `b = escape(b)` still credits.
                   let sanMap = sanitizersWithSpans();
+                  const sanitizersOfArg = [sink.line, ...rows].flatMap(r => sanitizersByLine.get(r) ?? []);
+                  if (rows.length > 0 && sanitizersOfArg.length > 0) {
+                    sanMap = new Map(sanMap).set(sink.line, sanitizersOfArg);
+                  }
                   if (
                     identifierOutsideSanitizerCalls(
                       use.variable,
-                      callsAtSink,
-                      sanitizersByLine.get(sink.line) ?? [],
+                      callsOfArg,
+                      sanitizersOfArg,
                       sink.type,
+                      jsLine,
                     )
                   ) {
                     const stripped = new Map(sanMap);
-                    const kept = (sanitizersByLine.get(sink.line) ?? []).filter(
+                    const kept = sanitizersOfArg.filter(
                       s => !sanitizerCoversSink(s, sink.type),
                     );
                     if (kept.length === 0) stripped.delete(sink.line);
@@ -422,7 +597,7 @@ export function propagateTaint(
                   );
                   // #1372: a JSON call earlier on this value's path, before a
                   // later assignment the walk above starts from.
-                  const jsonCredit = taintInfo.jsonTransforms?.some(s => sanitizerCoversSink(s, sink.type)) ?? false;
+                  const jsonCredit = taintInfo.jsonTransforms?.some(s => transformCoversSink(s, sink.type)) ?? false;
                   if (!isSanitized.sanitized && !jsonCredit) {
                     // Find the source
                     const source = sources.find(s => s.line === taintInfo.sourceLine);
@@ -431,7 +606,8 @@ export function propagateTaint(
                       const flow = buildTaintFlow(
                         source,
                         sink,
-                        taintInfo
+                        taintInfo,
+                        jsLike && source.type !== 'interprocedural_param' ? nameAssignedOn(graph, source.line, taintInfo.variable, taintInfo.defId) : undefined,
                       );
                       flows.push(flow);
 
@@ -504,10 +680,13 @@ function updateLacksSource(
 ): boolean {
   const root = sourceRootName(source);
   if (!root) return false;
-  const span = inPlaceUpdateSpan(def, lineText);
+  const update = inPlaceUpdateSpan(def, lineText);
+  const span = update ?? (startsStatementOnConditionRow(def, lineText) ? defValueSpan(def, lineText) : undefined);
   const sourceText = lineText(source.line);
   if (!span || sourceText === undefined) return false;
   const value = blankStringLiterals(span.text);
+  // What an assignment holds counts only when all of it was read; a `/` may start a pattern that cuts it short.
+  if (!update && (span.open || value.includes('/'))) return false;
   if (readsName(value, root)) return false;
   // The source's line apart from this update's own text.
   let rest = sourceText;
@@ -520,6 +699,16 @@ function updateLacksSource(
     if (!seeded.has(name) && readsName(rest, name)) return false;
   }
   return true;
+}
+
+/** #1768: whether the value of the in-place update `def` reads no name outside `names`. */
+function updateReadsOnly(
+  def: DFGDef,
+  lineText: (line: number) => string | undefined,
+  names: ReadonlySet<string>,
+): boolean {
+  const span = inPlaceUpdateSpan(def, lineText);
+  return !!span && [...readNames(blankStringLiterals(span.text))].every(n => names.has(n));
 }
 
 /** Whether `text` has `name` as a whole identifier, not after a `.`. */
@@ -549,6 +738,10 @@ function readNames(text: string): Set<string> {
 
 /** Locations of sources that name exactly one parameter binding (#586, #587). */
 const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request) /;
+
+/** A source of `jsLoopValues`: `id of req.query.ids`. */
+export const isJsLoopSource = (source: TaintSource): boolean =>
+  source.variable !== undefined && source.location.startsWith(`${source.variable} of `);
 
 const IDENT_START = /[A-Za-z_$]/;
 const IDENT_PART = /[\w$]/;
@@ -610,12 +803,290 @@ function paramsConsumedBySourceCall(
 }
 
 /**
- * True when `code` (one trimmed source line) is an `if` / `else if` / `while`
- * header whose parenthesised condition closes on that same line.
+ * #1768: the parameters a property read source reads as keys: in
+ * `FIELDS.forEach((f) => { … req.body[f] … })` the read of `req.body[f]`
+ * reads `f`, so `f` was bound before it and is not its value.
  */
-function isCompleteConditionHeader(code: string | undefined): boolean {
+function paramsReadBySource(source: TaintSource, defsOnLine: readonly DFGDef[]): Set<string> | null {
+  const root = sourceRootName(source);
+  if (!root || source.method || calledMethodInLocation(source.location ?? '')) return null;
+  const location = source.location ?? '';
+  const read = readNames(blankStringLiterals(location.slice(0, location.lastIndexOf(' in '))));
+  read.delete(root);
+  const out = new Set<string>();
+  for (const d of defsOnLine) if (d.kind === 'param' && read.has(d.variable)) out.add(d.variable);
+  return out.size > 0 ? out : null;
+}
+
+/** #1768: whether `text` is a list or object of literals only. */
+function isJsLiteralList(text: string): boolean {
+  let t = text.trim().replace(/;$/, '').replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g, '0');
+  if (t.startsWith('Object.freeze(') && t.endsWith(')')) t = t.slice('Object.freeze('.length, -1).trim();
+  if (!t.startsWith('[') && !t.startsWith('{')) return false;
+  // Only brackets, commas, numbers, blanked strings and `key:` names.
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i]!;
+    if (/[\s[\]{},:0-9.-]/.test(c)) continue;
+    if (!/[A-Za-z_$]/.test(c)) return false;
+    while (i + 1 < t.length && /[\w$]/.test(t[i + 1]!)) i++;
+    while (i + 1 < t.length && /\s/.test(t[i + 1]!)) i++;
+    if (t[i + 1] !== ':') return false;
+  }
+  return true;
+}
+
+/** #1768: array methods that neither change the list they are called on nor return it. */
+const JS_READ_ONLY_LIST_METHODS: ReadonlySet<string> = new Set([
+  'at', 'concat', 'entries', 'every', 'filter', 'find', 'findIndex', 'findLast', 'findLastIndex', 'flat', 'flatMap',
+  'forEach', 'includes', 'indexOf', 'join', 'keys', 'lastIndexOf', 'map', 'reduce', 'reduceRight', 'slice', 'some',
+  'toReversed', 'toSorted', 'toSpliced', 'values', 'with',
+]);
+
+/** #1768: answers of `isJsListNeverChanged`, per propagation run. */
+const jsListNeverChangedCache = new WeakMap<object, Map<string, boolean>>();
+
+/**
+ * #1768: whether no use of the list `name` in the file can change its entries.
+ * A `const` keeps the array, not what is in it: `FIELDS.push(x)`,
+ * `FIELDS[1] = x`, `const more = FIELDS; more.push(x)` and a callback that
+ * writes to it all do. Only uses known to leave it alone are accepted: its
+ * declaration, a read-only method, `.length`, an entry read by index, a spread,
+ * `for (… of name)` and `new Set(name)`. The text is read as it is, so a use in
+ * a string counts too; that only keeps a finding.
+ */
+function isJsListNeverChanged(
+  name: string,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): boolean {
+  let byName = jsListNeverChangedCache.get(defsByLine);
+  if (!byName) { byName = new Map(); jsListNeverChangedCache.set(defsByLine, byName); }
+  const known = byName.get(name);
+  if (known !== undefined) return known;
+  const lines: string[] = [];
+  for (let n = 1, line = lineText(n); line !== undefined; line = lineText(++n)) {
+    lines.push(/^\s*(?:\/\/|\/?\*)/.test(line) ? '' : line);
+  }
+  const text = lines.join('\n');
+  let unchanged = true;
+  for (let at = text.indexOf(name); at >= 0 && unchanged; at = text.indexOf(name, at + name.length)) {
+    if (isIdentChar(text[at - 1]) || isIdentChar(text[at + name.length])) continue;
+    unchanged = jsUseLeavesList(text.slice(Math.max(0, at - 40), at).trimEnd(), text.slice(at + name.length, at + name.length + 200).trimStart());
+  }
+  byName.set(name, unchanged);
+  return unchanged;
+}
+
+/** #1768: whether a list name between `before` and `after` is a use that cannot change the list. */
+function jsUseLeavesList(before: string, after: string): boolean {
+  if (before.endsWith('...')) return true;
+  // `other.NAME` is another object's property.
+  if (before.endsWith('.')) return true;
+  if (/(?:^|[^\w$.])const$/.test(before)) return true;
+  if (after.startsWith('[')) return /^\[[^[\]]*\](?!\s*(?:[.[]|[-+*/%&|^?<>]*=(?!=)|\+\+|--))/.test(after);
+  const member = /^\??\.\s*([A-Za-z]+)\s*(\(?)/.exec(after);
+  if (member) {
+    if (member[1] === 'length') return member[2] === '';
+    if (!JS_READ_ONLY_LIST_METHODS.has(member[1]!) || member[2] === '') return false;
+    // A callback's third parameter (`reduce`: fourth) is the list itself.
+    const params = /^\s*(?:async\s*)?(?:function\b[^(]*)?\(([^()]*)\)/.exec(after.slice(member[0].length));
+    return !params || params[1]!.split(',').length < 3;
+  }
+  if (!after.startsWith(')')) return false;
+  return /(?:^|[^\w$])(?:of|new\s+Set\s*\()$/.test(before);
+}
+
+/**
+ * #1768: whether every entry of `text` is an entry of a constant list: a
+ * literal list, or a `const` initialised with one on its own line, past steps
+ * that only keep or reorder entries.
+ */
+function isJsConstantListReceiver(
+  text: string,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): boolean {
+  const receiver = jsPassThroughRoot(text);
+  if (receiver.startsWith('[')) return isJsLiteralList(receiver);
+  if (!/^[A-Za-z_$][\w$]*$/.test(receiver)) return false;
+  let found = false;
+  for (const defs of defsByLine.values()) {
+    for (const d of defs) {
+      if (d.variable !== receiver) continue;
+      const m = new RegExp(`^\\s*(?:export\\s+)?const\\s+${receiver.replace(/\$/g, '\\$')}\\s*=(.*)$`).exec(lineText(d.line) ?? '');
+      if (!m || !isJsLiteralList(m[1]!)) return false;
+      found = true;
+    }
+  }
+  return found && isJsListNeverChanged(receiver, defsByLine, lineText);
+}
+
+/**
+ * #1768: the graph's barrier definitions, and the JS/TS locals assigned a step
+ * over a constant list (`const cols = FIELDS.filter((f) => req.body[f])`):
+ * the graph links them to every name on their line, the callback's included,
+ * but they hold entries of the list only.
+ */
+function jsWithConstantEntryBarriers(
+  graph: CodeGraph,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): ReadonlySet<number> {
+  let out: Set<number> | undefined;
+  for (const [line, defs] of defsByLine) {
+    const text = lineText(line);
+    if (!text || ![...JS_PASS_THROUGH_STEPS].some(m => text.includes(`.${m}(`))) continue;
+    for (const def of defs) {
+      if (def.kind !== 'local' || !jsHoldsConstantEntries(def, defsByLine, lineText)) continue;
+      out ??= new Set(graph.taintBarrierDefIds);
+      out.add(def.id);
+    }
+  }
+  return out ?? graph.taintBarrierDefIds;
+}
+
+/** #1768: `text` is one member and call chain, with no operator outside its brackets. */
+function jsIsOneChain(text: string): boolean {
+  const masked = maskJsLiterals(text);
+  if (masked === undefined) return false;
+  let depth = 0;
+  for (let i = 0; i < masked.length; i++) {
+    const c = masked[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth === 0 && '+-*/%?:|&,<>=!~^`'.includes(c) && !(c === '?' && masked[i + 1] === '.')) return false;
+    else if (depth === 0 && isSpace(c) && i + 1 < masked.length && !isSpace(masked[i + 1]!) && masked[i + 1] !== '.' && i > 0 && masked[i - 1] !== '.') return false;
+  }
+  return depth === 0;
+}
+
+/**
+ * #1768: a seed whose value maps the request read
+ * through a function (`const safe = req.body.items.map((v) => escapeHtml(v))`)
+ * holds what that function returns: it survives only for the sink types the
+ * function does not clean, as a hop through such a value does (#1773), and
+ * not at all when it returns numbers (`map((n) => parseFloat(n))`).
+ */
+function jsMappedSeed(
+  tv: TaintedVariable,
+  defById: ReadonlyMap<number, DFGDef>,
+  lineText: (line: number) => string | undefined,
+  operandDropped: JsOperandDropped,
+): TaintedVariable[] {
+  const def = defById.get(tv.defId);
+  const value = def ? jsAssignedValueText(def, lineText)?.trim() : undefined;
+  if (!value || !(value.includes('.map(') || value.includes('.flatMap(')) || !jsIsOneChain(value)) return [tv];
+  let end = 0;
+  while (end < value.length && /[\w$]/.test(value[end]!)) end++;
+  const dropped = end > 0 ? operandDropped(value, value.slice(0, end), tv.line) : undefined;
+  if (dropped === 'all') return [];
+  if (!dropped) return [tv];
+  return [{ ...tv, survivesOnlyFor: new Set([...(tv.survivesOnlyFor ?? SINK_TYPES)].filter(t => !dropped.has(t))) }];
+}
+
+/** #1768: the line at or above `from` where `expression` starts (`from` when not found). */
+function jsExpressionLine(expression: string, from: number, lineText: (line: number) => string | undefined): number {
+  const first = expression.split('\n', 1)[0]!.trim();
+  for (let line = from; line > 0 && line > from - 50; line--) {
+    if (lineText(line)?.includes(first)) return line;
+  }
+  return from;
+}
+
+/** #1768: `def` is assigned a value that holds only entries of a constant list. */
+function jsHoldsConstantEntries(
+  def: DFGDef,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): boolean {
+  const value = jsAssignedValueText(def, lineText)?.trim();
+  return value !== undefined && isJsConstantListReceiver(value.endsWith(';') ? value.slice(0, -1) : value, defsByLine, lineText);
+}
+
+/** #1768: those of `params` that the callback text `fn` binds in its parameter list. */
+function jsCallbackHeadParams(fn: string, params: readonly DFGDef[]): string[] {
+  // The parameter list: the text before `=>`, or before the body of a `function`.
+  const arrow = fn.indexOf('=>');
+  const head = fn.slice(0, arrow >= 0 ? arrow : Math.max(0, fn.indexOf('{')));
+  return params.map(p => p.variable).filter(v =>
+    new RegExp(String.raw`(?<![\w$])${v.replace(/\$/g, '\\$')}(?![\w$])`).test(head));
+}
+
+/**
+ * #1768: the parameters of a callback that a call-argument source on its line
+ * stands for, when the call is a synchronous array method over a constant
+ * list: in `ALLOWED.forEach((f) => { if (req.body[f]) … })` the callback
+ * reads the request, which makes its argument text a source, but `f` is an
+ * entry of `ALLOWED`. Such a parameter is not seeded. A receiver that is not a
+ * literal list, or a `const` initialised with one on its own line, keeps the
+ * seed.
+ */
+function jsConstantListCallbackParams(
+  source: TaintSource,
+  defsOnLine: readonly DFGDef[],
+  calls: readonly CallInfo[] | undefined,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: ((line: number) => string | undefined) | undefined,
+): Set<string> | null {
+  if (source.variable || !calls || !lineText) return null;
+  const params = defsOnLine.filter(d => d.kind === 'param');
+  if (params.length === 0) return null;
+  const out = new Set<string>();
+  for (const call of calls) {
+    if (!JS_SYNC_CALLBACK_METHODS.has(call.method_name) || !call.receiver) continue;
+    const fn = call.arguments.find(a => a.position === 0);
+    if (!fn || source.location !== `${fn.expression} in ${call.in_method || 'anonymous'}`) continue;
+    if (!isJsConstantListReceiver(call.receiver, defsByLine, lineText)) continue;
+    for (const v of jsCallbackHeadParams(fn.expression, params)) out.add(v);
+  }
+  return out.size > 0 ? out : null;
+}
+
+/**
+ * #1768: the parameters of a callback opened on the line after a callback over
+ * a constant list, when its own call is over constant entries too: the same or
+ * another constant list, or the local that line keeps from one
+ * (`const present = FIELDS.filter((f) => f in req.body);`). Any other receiver
+ * (`req.body.extra`, a local that `map` fills) keeps the seed.
+ */
+function jsConstantListParamsAfter(
+  line: number,
+  calls: readonly CallInfo[] | undefined,
+  defsByLine: ReadonlyMap<number, DFGDef[]>,
+  lineText: (line: number) => string | undefined,
+): Set<string> {
+  const out = new Set<string>();
+  const seeded = new Set<string>();
+  const params = (defsByLine.get(line + 1) ?? []).filter(d => d.kind === 'param');
+  if (params.length === 0) return out;
+  const kept = /^\s*const\s+([A-Za-z_$][\w$]*)\s*=(.*)$/.exec(lineText(line) ?? '');
+  const keptIsConstant = !!kept && isJsConstantListReceiver(kept[2]!.trim().replace(/;$/, ''), defsByLine, lineText);
+  for (const call of calls ?? []) {
+    if (!JS_SYNC_CALLBACK_METHODS.has(call.method_name) || !call.receiver) continue;
+    const fn = call.arguments.find(a => a.position === 0);
+    if (!fn) continue;
+    const constant = (keptIsConstant && jsPassThroughRoot(call.receiver) === kept![1])
+      || isJsConstantListReceiver(call.receiver, defsByLine, lineText);
+    for (const v of jsCallbackHeadParams(fn.expression, params)) (constant ? out : seeded).add(v);
+  }
+  for (const v of seeded) out.delete(v);
+  return out;
+}
+
+const isIdentChar = (c: string | undefined): boolean =>
+  c !== undefined && (c === '_' || c === '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+
+const CONDITION_HEADER = /^(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/;
+/** #1955: in JS/TS, what a `for (…)` header binds is seeded by name. */
+const JS_HEADER = /^(?:\}\s*)?(?:else\s+)?(?:if|while|for(?:\s+await)?)\s*\(/;
+
+/**
+ * True when `code` (one trimmed source line) is an `if` / `else if` / `while`
+ * header (JS/TS: or a `for` header) whose parentheses close on that same line.
+ */
+function isCompleteConditionHeader(code: string | undefined, jsLike: boolean): boolean {
   if (!code) return false;
-  const m = /^(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/.exec(code);
+  const m = (jsLike ? JS_HEADER : CONDITION_HEADER).exec(code);
   if (!m) return false;
   // Blank out string / char literals so their parens do not count.
   const text = code.slice(m[0].length - 1).replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, '""');
@@ -647,27 +1118,63 @@ function hasSecondStatement(code: string | undefined): boolean {
  * be isolated (no match, more than one match, a destructuring or other form the
  * scan does not read) so the line-granular behaviour is kept.
  */
-function lineDefinitionLacksUse(lineCode: string, variable: string, via: string): boolean {
+function lineDefinitionLacksUse(row: RowScan, variable: string, via: string): boolean {
   if (!/^[A-Za-z_$][\w$]*$/.test(variable) || !/^[A-Za-z_$][\w$]*$/.test(via)) return false;
-  // Blank string / char / template literals so `;` and identifiers inside them do not count.
-  let text = lineCode.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, m => '"' + ' '.repeat(Math.max(0, m.length - 2)) + '"');
-  // Drop a trailing `//` comment. Any `/` left over may open a regex literal
-  // (`/;/.test(q)`) whose `;` or `=` would mislead the scan, so keep the
-  // line-granular behaviour.
-  text = text.replace(/(^|[\s;{}])\/\/.*$/, '$1');
-  if (text.includes('/')) return false;
+  let value = row.values.get(variable);
+  if (value === undefined) row.values.set(variable, (value = onlyValueOnLine(row, variable) ?? null));
+  if (value === null) return false;
+  const key = `${variable} ${via}`;
+  let lacks = row.lacks.get(key);
+  // An identifier inside a literal (`$"make {q}"`, `f"{q}"`, `${q}`) counts as a read.
+  if (lacks === undefined) row.lacks.set(key, (lacks = !new RegExp(String.raw`(?<![.\w$])${via.replace(/\$/g, '\\$')}(?![\w$])`).test(value)));
+  return lacks;
+}
+
+/**
+ * What the two scans above found on a row. On a row that holds many functions
+ * each of its definitions is linked to each of its uses, so the same questions
+ * come again and again for one long text. Only the last row is kept.
+ */
+interface RowScan {
+  code: string;
+  hasSecond?: boolean;
+  /** The row without the content of its literals; undefined when a `/` is left that may open a regex. */
+  text?: string;
+  /** By variable, the text of its one initializer; null when it cannot be told. */
+  values: Map<string, string | null>;
+  /** By `variable via`, whether that initializer does not read `via`. */
+  lacks: Map<string, boolean>;
+}
+let lastRow: RowScan | undefined;
+function rowScan(code: string): RowScan {
+  if (lastRow?.code !== code) {
+    // Blank string / char / template literals so `;` and identifiers inside them do not count.
+    // Drop a trailing `//` comment. Any `/` left over may open a regex literal
+    // (`/;/.test(q)`) whose `;` or `=` would mislead the scan, so keep the
+    // line-granular behaviour.
+    const text = code
+      .replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, m => '"' + ' '.repeat(Math.max(0, m.length - 2)) + '"')
+      .replace(/(^|[\s;{}])\/\/.*$/, '$1');
+    lastRow = { code, values: new Map(), lacks: new Map(), ...(text.includes('/') ? {} : { text }) };
+  }
+  return lastRow!;
+}
+
+/** The text of the one initializer `variable` has on the row, or undefined when it cannot be isolated. */
+function onlyValueOnLine({ code, text }: RowScan, variable: string): string | undefined {
+  if (text === undefined) return undefined;
   const name = variable.replace(/\$/g, '\\$');
   // A second write to the variable on the line (compound assignment, `++`/`--`,
   // or a destructuring assignment target such as `[a, b] = [b, a]`) means the
   // first initializer is not its only value.
-  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*%&|^])=`).test(text)) return false;
-  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\+\+|--)|(?:\+\+|--)\s*${name}(?![\w$])`).test(text)) return false;
+  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*%&|^])=`).test(text)) return undefined;
+  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\+\+|--)|(?:\+\+|--)\s*${name}(?![\w$])`).test(text)) return undefined;
   for (const d of text.matchAll(/[\[{]([^[\]{}]*)[\]}]\s*=(?![=>])/g)) {
-    if (new RegExp(String.raw`(?<![.\w$])${name}(?![\w$])`).test(d[1]!)) return false;
+    if (new RegExp(String.raw`(?<![.\w$])${name}(?![\w$])`).test(d[1]!)) return undefined;
   }
   const declRe = new RegExp(String.raw`(?<![.\w$])${name}\s*(?::=|=|:[^=;]*=)(?![=>])`, 'g');
   const matches = [...text.matchAll(declRe)];
-  if (matches.length !== 1) return false;
+  if (matches.length !== 1) return undefined;
   const m = matches[0]!;
   // The initializer runs to the next `;` at its own nesting depth, or to the
   // closer of the block / call it sits in. When neither is on this line the
@@ -680,13 +1187,11 @@ function lineDefinitionLacksUse(lineCode: string, variable: string, via: string)
     else if (c === ')' || c === ']' || c === '}') { if (--depth < 0) { end = i; break; } }
     else if (c === ';' && depth === 0) { end = i; break; }
   }
-  if (end < 0) return false;
+  if (end < 0) return undefined;
   const bounded = text.slice(m.index! + m[0].length, end).trim();
-  if (bounded === '' || /[-+*%&|^!~<>=?:,.([{]$/.test(bounded)) return false;
-  // Judge the original text of the initializer: an identifier inside a literal
-  // (`$"make {q}"`, `f"{q}"`, `${q}`) counts as a read. Blanking keeps offsets.
-  const rhs = lineCode.slice(m.index! + m[0].length, end);
-  return !new RegExp(String.raw`(?<![.\w$])${via.replace(/\$/g, '\\$')}(?![\w$])`).test(rhs);
+  if (bounded === '' || /[-+*%&|^!~<>=?:,.([{]$/.test(bounded)) return undefined;
+  // The original text of the initializer: blanking keeps offsets.
+  return code.slice(m.index! + m[0].length, end);
 }
 
 /**
@@ -771,7 +1276,7 @@ function findInitialTaint(
             if (!to) continue;
             // The graph links a use to every definition on its line; keep the
             // neighbour only when its own statement reads the linked variable.
-            if (c.via && lineCode && lineDefinitionLacksUse(lineCode, to.variable, c.via)) continue;
+            if (c.via && lineCode && lineDefinitionLacksUse(rowScan(lineCode), to.variable, c.via)) continue;
             seedable.add(c.to_def);
           }
         }
@@ -779,6 +1284,10 @@ function findInitialTaint(
     }
 
     const consumedParams = jsLike ? paramsConsumedBySourceCall(source, defsOnLine, callsByLine.get(source.line)) : null;
+    const constantListParams = jsLike
+      ? jsConstantListCallbackParams(source, defsOnLine, callsByLine.get(source.line), defsByLine, lineText)
+      : null;
+    const keyParams = jsLike ? paramsReadBySource(source, defsOnLine) : null;
 
     // #1754: in-place updates on the source line are decided once the other
     // seeds on the line are known.
@@ -787,7 +1296,14 @@ function findInitialTaint(
     for (const def of defsOnLine) {
       if (seedable && !seedable.has(def.id)) continue;
       if (consumedParams?.has(def.variable)) continue;
+      if (def.kind === 'param' && (constantListParams?.has(def.variable) || keyParams?.has(def.variable))) continue;
+      // #1768: `const present = FIELDS.filter((f) => f in req.body)` holds
+      // entries of `FIELDS` only, whatever the callback reads.
+      if (jsLike && lineText && def.kind === 'local' && jsHoldsConstantEntries(def, defsByLine, lineText)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
+      // #1955: a loop value is what the header gives that name; what else the
+      // row defines gets it through the graph.
+      if (jsLike && isJsLoopSource(source) && def.variable !== source.variable) continue;
       // cognium-dev #308 (from cognium-ai#326 / #289): an
       // `interprocedural_param` source names exactly one parameter
       // (`source.variable`, set for Java/C#). Every parameter shares the
@@ -817,7 +1333,8 @@ function findInitialTaint(
       if (source.type === 'interprocedural_param' && def.kind !== 'param') {
         continue;
       }
-      if (jsLike && lineText && inPlaceUpdateSpan(def, lineText)) {
+      // #1948: so is an assignment on the row of a condition or a loop's header.
+      if (jsLike && lineText && (inPlaceUpdateSpan(def, lineText) || startsStatementOnConditionRow(def, lineText))) {
         updatesOnLine.push(def);
         continue;
       }
@@ -831,8 +1348,17 @@ function findInitialTaint(
       });
     }
     const seededOnLine = new Set(tainted.slice(seededBefore).map(t => t.variable));
+    // #1768: a parameter left unseeded above is bound by its call, not by
+    // this source; an update that reads only such parameters does not carry it.
+    const boundParams = new Set([...(constantListParams ?? []), ...(keyParams ?? [])]);
+    for (const p of boundParams) seededOnLine.add(p);
     for (const def of updatesOnLine) {
-      if (lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
+      if (lineText && boundParams.size > 0 && updateReadsOnly(def, lineText, boundParams)) continue;
+      if (lineText && updateLacksSource(def, source, lineText, seededOnLine)) {
+        // What reads it below on this row gets its taint through the graph, too.
+        if (!inPlaceUpdateSpan(def, lineText)) seededOnLine.add(def.variable);
+        continue;
+      }
       tainted.push({
         variable: def.variable,
         defId: def.id,
@@ -867,10 +1393,17 @@ function findInitialTaint(
     // TypeScript only, the languages this was measured on: in Java the next
     // line can overwrite a servlet field (`name = "abc";`) that other
     // requests share, and SecuriBench StrongUpdates4 expects that flow kept.
+    // #1768: nor, after a callback over a constant list
+    // (`FIELDS.filter((f) => f in req.body);`), is a parameter of a callback
+    // opened there, when that call is over constant entries too
+    // (`present.forEach((f) => {`).
     const closesOwnStatement = jsLike && defsOnLine.length > 0 && /;\s*(?:\/\/.*)?$/.test(source.code ?? '');
-    const defsNextLine = isCompleteConditionHeader(source.code)
+    const nextLineConstantParams = constantListParams && lineText
+      ? jsConstantListParamsAfter(source.line, callsByLine.get(source.line + 1), defsByLine, lineText)
+      : null;
+    const defsNextLine = isCompleteConditionHeader(source.code, jsLike)
       ? []
-      : (defsByLine.get(source.line + 1) ?? []).filter(d => !(closesOwnStatement && d.kind === 'local'));
+      : (defsByLine.get(source.line + 1) ?? []).filter(d => !(closesOwnStatement && (d.kind === 'local' || nextLineConstantParams?.has(d.variable))));
     // cognium-dev#490: a source with no binding of its own (a handler signature)
     // seeds the first body line by adjacency. When that line holds several
     // statements, a definition whose own statement reads nothing defined on the
@@ -891,6 +1424,7 @@ function findInitialTaint(
     for (const def of defsNextLine) {
       if (nextCatchNames?.has(def.variable)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
+      if (jsLike && lineText && boundParams.size > 0 && updateReadsOnly(def, lineText, boundParams)) continue;
       if (jsLike && lineText && updateLacksSource(def, source, lineText, seededOnLine)) continue;
       if (openedParams && !openedParams.some(p =>
         new RegExp(`(?<![\\w$.])${p.replace(/\$/g, '\\$')}(?![\\w$])`).test(lineText?.(source.line + 1) ?? p))) continue;
@@ -899,7 +1433,7 @@ function findInitialTaint(
       if (callsOnSourceLine.length > 0) {
         if (source.variable && def.variable !== source.variable) continue;
         if (nextMulti && sourceLineNames.length > 0 &&
-            sourceLineNames.every(n => lineDefinitionLacksUse(nextCode!, def.variable, n))) continue;
+            sourceLineNames.every(n => lineDefinitionLacksUse(rowScan(nextCode!), def.variable, n))) continue;
         tainted.push({
           variable: def.variable,
           defId: def.id,
@@ -1001,10 +1535,12 @@ function rawBesideNumericConversion(
 /**
  * #1792: whether the raw value from the source on `sourceLine` reaches a use
  * at `useLine` whose reaching definitions are `starts`, for `sinkType`. True
- * only when a chain is positively found that carries the source's text past
- * every sanitizer and numeric conversion on it; false when every chain is
- * blocked and whenever the answer is unsure (a value it cannot read, a cycle,
- * the walk budget), so the caller then does what it did before.
+ * when a chain is positively found that carries the source's text past every
+ * sanitizer and numeric conversion on it, and when the walk runs out of budget
+ * before it has an answer, so a very long chain keeps its flow (#1824). False
+ * when every chain is blocked and when the answer is unsure for another
+ * reason (a value it cannot read, a cycle), so the caller then does what it
+ * did before.
  */
 export type JsRawReach = (starts: readonly number[], useLine: number, sourceLine: number, sinkType: string) => boolean;
 
@@ -1020,7 +1556,8 @@ export type JsRawReach = (starts: readonly number[], useLine: number, sourceLine
  * - on a value that calls a covering sanitizer or a numeric conversion, only
  *   the predecessors read outside those calls are followed, and what a
  *   compound assignment (`v += …`) held is kept.
- * Results are cached per definition, source line and sink type.
+ * Results are cached per definition, source line and sink type. The walk
+ * visits at most `RAW_REACH_BUDGET` definitions per question.
  */
 export function jsRawReachFinder(
   graph: CodeGraph,
@@ -1042,25 +1579,39 @@ export function jsRawReachFinder(
     return v === null ? undefined : { text: v, endLine: endLines.get(def.id) ?? def.line };
   };
   const memo = new Map<string, boolean>();
-  const raw = (defId: number, sourceLine: number, sinkType: string, budget: { n: number }, onPath: Set<number>): boolean => {
-    const key = `${defId}|${sourceLine}|${sinkType}`;
-    const known = memo.get(key);
-    if (known !== undefined) return known;
-    if (onPath.has(defId) || --budget.n < 0) return false;
-    const def = graph.defById.get(defId);
-    if (!def || def.line < sourceLine) return false;
-    onPath.add(defId);
-    const value = valueOf(def);
-    const compound = isCompoundDef(def, lineText(def.line));
-    let sans: TaintSanitizer[] = [];
-    for (let l = def.line; l <= (value?.endLine ?? def.line); l++) {
-      for (const san of sanitizersByLine.get(l) ?? []) {
-        if (isJsNumericConversion(san) || sanitizerCoversSink(san, sinkType)) sans.push(san);
+  /** A definition whose predecessors are being walked: the next one to try is `kept[next]`. */
+  interface Frame { defId: number; key: string; kept: DFGDef[]; next: number }
+  // #1908: the walk keeps its own stack, so a chain of any length cannot overflow the call stack.
+  const raw = (startId: number, sourceLine: number, sinkType: string, budget: { n: number; out: boolean }, onPath: Set<number>): boolean => {
+    const stack: Frame[] = [];
+    const finish = (defId: number, key: string, result: boolean): boolean => {
+      onPath.delete(defId);
+      if (budget.n >= 0) memo.set(key, result);
+      return result;
+    };
+    /** The answer for `defId` when it needs no walk of its predecessors; otherwise its frame is pushed. */
+    const enter = (defId: number): boolean | undefined => {
+      const key = `${defId}|${sourceLine}|${sinkType}`;
+      const known = memo.get(key);
+      if (known !== undefined) return known;
+      if (onPath.has(defId)) return false;
+      if (--budget.n < 0) { budget.out = true; return false; }
+      const def = graph.defById.get(defId);
+      if (!def || def.line < sourceLine) return false;
+      onPath.add(defId);
+      const value = valueOf(def);
+      const compound = isCompoundDef(def, lineText(def.line));
+      let sans: TaintSanitizer[] = [];
+      for (let l = def.line; l <= (value?.endLine ?? def.line); l++) {
+        for (const san of sanitizersByLine.get(l) ?? []) {
+          if (isJsNumericConversion(san) || sanitizerCoversSink(san, sinkType)) sans.push(san);
+        }
       }
-    }
-    let result = false;
-    if (value) sans = sans.filter(san => sanitizerCalledIn(san, value.text));
-    if (value || sans.length === 0) {
+      if (value) sans = sans.filter(san => sanitizerCalledIn(san, value.text));
+      // #1778: a sanitizer called in a callback written in the value
+      // (`.map((c) => escapeHtml(c))`) may clean every element; unsure.
+      const inCallback = !!value && sans.some(san => !isJsNumericConversion(san)) && /=>|\bfunction\b/.test(value.text);
+      if (inCallback || (!value && sans.length > 0)) return finish(defId, key, false);
       const masked = sans.length > 0 && value ? maskSanitizerCalls(value.text, callRefsOf(sans)) : undefined;
       const kept: DFGDef[] = [];
       for (const chain of graph.chainsByToDef.get(defId) ?? []) {
@@ -1072,22 +1623,29 @@ export function jsRawReachFinder(
           const dropped = operandDropped(value.text, pred.variable, def.line);
           if (dropped === 'all' || dropped?.has(sinkType)) continue;
         }
-        if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(blankStringLiterals(masked), pred.variable)) continue;
+        if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(maskJsLiterals(masked) ?? blankStringLiterals(masked), pred.variable)) continue;
         kept.push(pred);
       }
-      if (def.line === sourceLine) {
-        result = sans.length === 0 || kept.some(p => p.kind === 'param');
-      } else {
-        result = kept.some(p => raw(p.id, sourceLine, sinkType, budget, onPath));
+      if (def.line === sourceLine) return finish(defId, key, sans.length === 0 || kept.some(p => p.kind === 'param'));
+      stack.push({ defId, key, kept, next: 0 });
+      return undefined;
+    };
+    // `answer` is what the last definition entered gave, or undefined right after a frame is pushed.
+    let answer = enter(startId);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]!;
+      if (answer !== true && top.next < top.kept.length) {
+        answer = enter(top.kept[top.next++]!.id);
+        continue;
       }
+      stack.pop();
+      answer = finish(top.defId, top.key, answer === true);
     }
-    onPath.delete(defId);
-    if (budget.n >= 0) memo.set(key, result);
-    return result;
+    return answer === true;
   };
   return (starts, useLine, sourceLine, sinkType) => {
-    const budget = { n: 256 };
-    return starts.some(id => {
+    const budget = { n: RAW_REACH_BUDGET, out: false };
+    const found = starts.some(id => {
       const def = graph.defById.get(id);
       if (def === undefined) return false;
       // Gone at every read of it on the use line (a line with no column falls back to the line).
@@ -1095,8 +1653,13 @@ export function jsRawReachFinder(
       const gone = cols.length > 0 ? cols.every(c => replaced(def, useLine, c)) : replaced(def, useLine);
       return !gone && raw(id, sourceLine, sinkType, budget, new Set());
     });
+    // #1824: out of budget, the raw value may still get through: keep the flow.
+    return found || budget.out;
   };
 }
+
+/** Definitions `jsRawReachFinder` visits per question. */
+const RAW_REACH_BUDGET = 1024;
 
 /**
  * Whether `value` declares `name` as a parameter of a function written
@@ -1423,8 +1986,59 @@ function isPartialValueTransform(san: TaintSanitizer): boolean {
   return san.type === 'js_csv_formula_prefix' || /^JSON\.(?:parse|stringify)\b/.test(san.method ?? '');
 }
 
-function jsonTransformsAt(sans: TaintSanitizer[] | undefined): TaintSanitizer[] {
-  return sans ? sans.filter(isPartialValueTransform) : [];
+/**
+ * #1778: sanitizers whose result is no longer the value (a number, a boolean,
+ * a hash, a fresh id): they stop the taint for every sink type.
+ */
+const VALUE_REMOVING_SANITIZER_TAILS = new Set([
+  'Number', 'parseInt', 'parseFloat', 'BigInt', 'Boolean', 'int', 'float', 'bool', 'parse',
+  'includes', 'has', 'contains', 'indexOf', 'test', 'matcher', 'starts_with', 'ends_with',
+  'randomUUID', 'encodeToString', 'encodeHexString', 'isAllowedHost', 'isInternalHost', 'IsLocalUrl',
+  'createHash', 'digest', 'hash', 'hashSync', 'md5', 'sha1', 'sha256', 'sha512', 'hmac',
+  'min', 'max', 'floor', 'ceil', 'round', 'abs', 'trunc', 'sign',
+  // Go: `strconv`, `uuid`, `net`.
+  'Atoi', 'ParseInt', 'ParseUint', 'ParseFloat', 'ParseBool', 'Parse', 'MustParse', 'ParseIP', 'Named',
+]);
+
+/**
+ * #1778: a JS/TS or Go sanitizer that returns the value it was given, changed only
+ * for the sink types its row names (`encodeURIComponent`, `escapeHtml`,
+ * `name.replace(/[\r\n]/g, '')`, a same-file wrapper of one). A hop through
+ * one keeps the taint and records the call, as for `JSON.*` (#1372), so the
+ * sink check credits it only for the sink types it covers.
+ */
+export function isValuePreservingSanitizer(san: TaintSanitizer): boolean {
+  if (san.type !== 'method_call' && san.type !== 'derived_html_encoder' && san.type !== 'derived_wrapper') return false;
+  const tail = sanitizerMethodTail(san);
+  return !VALUE_REMOVING_SANITIZER_TAILS.has(tail) && !/^is[A-Z]/.test(tail);
+}
+
+/** The value transforms of a language: JSON calls, and in JS/TS and Go every value-preserving sanitizer. */
+function valueTransformTest(keepsThroughSanitizers: boolean): (san: TaintSanitizer) => boolean {
+  return keepsThroughSanitizers ? (san) => isPartialValueTransform(san) || isValuePreservingSanitizer(san) : isPartialValueTransform;
+}
+
+function jsonTransformsAt(sans: TaintSanitizer[] | undefined, isTransform = isPartialValueTransform): TaintSanitizer[] {
+  return sans ? sans.filter(isTransform) : [];
+}
+
+/**
+ * A recorded transform that cleans `sinkType` (an HTML encoder never cleans
+ * `trust_boundary`, #589). #1778: a value-preserving sanitizer is credited by
+ * its row only for the sink types whose coverage the rows describe
+ * (`KNOWN_SINK_TYPES`). For any other sink type (`open_redirect`,
+ * `nosql_injection`, `trust_boundary`, …) every sanitizer counts, as it does
+ * in `checkSanitized` and as the hop that stopped the taint did before.
+ */
+function transformCoversSink(san: TaintSanitizer, sinkType: string): boolean {
+  if (HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(sinkType) && isHtmlContextEncoder(san)) return false;
+  if (!KNOWN_SINK_TYPES.has(sinkType) && !isPartialValueTransform(san)) return san.sanitizes.length > 0;
+  return sanitizerCoversSink(san, sinkType);
+}
+
+/** #1778: did the value pass through a sanitizer other than a JSON call on its way here? */
+function passedSanitizer(tv: TaintedVariable): boolean {
+  return !!tv.jsonTransforms?.some(s => !isPartialValueTransform(s));
 }
 
 /** `tv` with `added` appended to the JSON calls its value passed through. */
@@ -1454,6 +2068,13 @@ function identifierOutsideJsonCalls(
     const m = /^JSON\.(\w+)/.exec(san.method ?? '');
     // Whole `JSON.<m>` as the needle, so `qs.stringify(raw)` is not masked.
     if (m?.[1]) refs.push({ methodName: `JSON.${m[1]}` });
+    else if (isValuePreservingSanitizer(san)) {
+      // `name.replace(…)` masks its receiver too, so `name` is inside the call.
+      const tail = sanitizerMethodTail(san);
+      const full = (san.method ?? '').replace(/\(\)$/, '');
+      const receiver = full.length > tail.length + 1 ? full.slice(0, full.length - tail.length - 1) : '';
+      if (tail) refs.push(/^[\w$.]+$/.test(receiver) ? { receiver, methodName: tail } : { methodName: tail });
+    }
   }
   const masked = maskSanitizerCalls(rhs, refs);
   if (masked === rhs) return false;
@@ -1465,15 +2086,63 @@ function identifierOutsideJsonCalls(
 
 function withoutJsonValueTransforms(
   sanitizersByLine: Map<number, TaintSanitizer[]>,
+  isTransform: (san: TaintSanitizer) => boolean = isPartialValueTransform,
 ): Map<number, TaintSanitizer[]> {
-  const hasJson = [...sanitizersByLine.values()].some(sans => sans.some(isPartialValueTransform));
+  const hasJson = [...sanitizersByLine.values()].some(sans => sans.some(isTransform));
   if (!hasJson) return sanitizersByLine;
   const out = new Map<number, TaintSanitizer[]>();
   for (const [line, sans] of sanitizersByLine) {
-    const kept = sans.filter(s => !isPartialValueTransform(s));
+    const kept = sans.filter(s => !isTransform(s));
     if (kept.length > 0) out.set(line, kept);
   }
   return out;
+}
+
+/** A row that starts with the condition of an `if` or a `switch`, or the header of a loop. */
+const CONDITION_ROW = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|while|for(?:\s+await)?|switch)\s*\(/;
+
+/** The rows of these that bind no names: the condition of an `if` or a `while`. */
+const BRANCH_ROW = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/;
+
+/** What stands before an assignment that is a statement: another one, a header, `else`, a `case`. */
+const BEFORE_STATEMENT = /(?:[;)}]|\belse|\bcase\s[^;{}]*:|\bdefault\s*:)\s*(?:\{\s*)?(?:(?:const|let|var)\s+)?$/;
+
+/**
+ * #1948: is `def` an assignment that is a statement of its own, behind the
+ * header its row starts with: `sql = …` in `for (const k of …) { sql = …; }`?
+ * Not a name bound in the header, a default in a pattern (`{ v = '' }`), or
+ * what a callback on the row assigns.
+ */
+function startsStatementOnConditionRow(def: DFGDef, lineText: (line: number) => string | undefined): boolean {
+  const row = lineText(def.line);
+  if (def.kind !== 'local' || def.column === undefined || !row || !CONDITION_ROW.test(row)) return false;
+  const before = blankStringLiterals(row.slice(0, def.column));
+  let depth = 0;
+  for (const c of before) depth += c === '(' ? 1 : c === ')' ? -1 : 0;
+  return depth === 0 && BEFORE_STATEMENT.test(before);
+}
+
+/** #1955: `v` in `for (const v of r)`, which holds what `r` does, whatever another header on the row reads. */
+function isLoopName(def: DFGDef, lineText: (line: number) => string | undefined): boolean {
+  return def.column !== undefined && /^\s+(?:of|in)\s/.test(lineText(def.line)?.slice(def.column + def.variable.length) ?? '');
+}
+
+/** Does a line read `via` only beside the value that it gives `def`? */
+function valueLacksUse(def: DFGDef, via: string, row: RowScan, lineText: (line: number) => string | undefined, jsLike: boolean): boolean {
+  // #490: the graph links a use to every definition on its line; on a line
+  // with a second statement the link holds only when the use is in the
+  // definition's own statement.
+  if ((row.hasSecond ??= hasSecondStatement(row.code)) && lineDefinitionLacksUse(row, def.variable, via)) return true;
+
+  // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
+  // condition and the definition on one line; what only the condition reads
+  // is not in the value.
+  if (!jsLike || via === def.variable
+    || !(BRANCH_ROW.test(lineText(def.line) ?? '') || startsStatementOnConditionRow(def, lineText) || isLoopName(def, lineText))) return false;
+  const value = defValueSpan(def, lineText);
+  const text = value && !value.open ? maskJsLiterals(value.text) : undefined;
+  // A `/` may start a pattern whose brackets end the value too early.
+  return text !== undefined && !text.includes('/') && !readsName(text.replaceAll('...', ' '), via);
 }
 
 /**
@@ -1491,16 +2160,40 @@ function propagateThroughChains(
   templateSpan?: (def: DFGDef) => TemplateSpan | undefined,
   jsLike = false,
   /** #1773: the sink types the value of `def` no longer carries `via` to. */
-  operandDropped?: (def: DFGDef, via: string) => 'all' | ReadonlySet<string> | undefined,
+  operandDropped?: (def: DFGDef, via: string, from?: DFGDef) => 'all' | ReadonlySet<string> | undefined,
+  /** #1778: a hop through a value-preserving sanitizer keeps the taint. */
+  keepsThroughSanitizers = jsLike,
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
-  const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine);
+  const isTransform = valueTransformTest(keepsThroughSanitizers);
+  const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine, isTransform);
   const taintedDefIds = new Set<number>(initialTaint.map(t => t.defId));
   const taintInfoByDefId = new Map<number, TaintedVariable>();
 
   for (const t of initialTaint) {
     if (!yieldsToRealSource(taintInfoByDefId.get(t.defId), t)) taintInfoByDefId.set(t.defId, t);
   }
+
+  // #1778: definitions a source on their own line taints (`f = basename(req.query.f)`).
+  const seededOnOwnLine = new Set<number>();
+  for (const t of initialTaint) {
+    if (t.sourceLine === t.line) seededOnOwnLine.add(t.defId);
+  }
+
+  // Does the value of a definition leave out what its line reads? A name with
+  // many definitions reaches each of them from all the ones before.
+  const unread = new Map<string, boolean>();
+  const rows = new Map<number, RowScan>();
+  const isUnread = (def: DFGDef, via: string, lineAt: (line: number) => string | undefined): boolean => {
+    const key = `${def.id}:${via}`;
+    let known = unread.get(key);
+    if (known === undefined) {
+      let row = rows.get(def.line);
+      if (!row) rows.set(def.line, (row = rowScan((lineAt(def.line) ?? '').trim())));
+      unread.set(key, (known = valueLacksUse(def, via, row, lineAt, jsLike)));
+    }
+    return known;
+  };
 
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
@@ -1519,22 +2212,19 @@ function propagateThroughChains(
 
       const targetDef = defById.get(chain.to_def);
       if (!targetDef) continue;
+      // A plain value is there already: only a restricted one is replaced below.
+      const held = visited.has(chain.to_def) ? taintInfoByDefId.get(chain.to_def) : undefined;
+      if (held && !held.survivesOnlyFor && !held.jsonTransforms && !held.cleanedSeed) continue;
       // #1305: a use on a one-line `try { … } catch (e) { … }` does not flow
       // into the catch binding.
       if (jsLike && isInlineCatchBinding(targetDef, lineText?.(targetDef.line))) continue;
 
-      // #490: the graph links a use to every definition on its line; on a line
-      // with a second statement the link holds only when the use is in the
-      // definition's own statement.
-      if (chain.via && lineText) {
-        const code = lineText(targetDef.line)?.trim();
-        if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, targetDef.variable, chain.via)) continue;
-      }
+      if (chain.via && lineText && isUnread(targetDef, chain.via, lineText)) continue;
 
       // #1773: `marks = ids.map(() => '?').join(',')` keeps none of `ids`;
       // `cells = ids.map(escapeHtml)` keeps it only for the sinks `escapeHtml`
       // does not clean.
-      const dropped = operandDropped?.(targetDef, chain.via || currentTaint.variable);
+      const dropped = operandDropped?.(targetDef, chain.via || currentTaint.variable, defById.get(currentDefId));
       if (dropped === 'all') continue;
       const pointFreeSurvivors = dropped
         ? new Set([...(currentTaint.survivesOnlyFor ?? SINK_TYPES)].filter(t => !dropped.has(t)))
@@ -1578,10 +2268,27 @@ function propagateThroughChains(
         const jsonAtTarget = jsonTransformsAt(
           span?.update ? updateSanitizers(sanitizersByLine, targetDef.line, span)
             : span ? sanitizersInSpan(sanitizersByLine, targetDef.line, span.endLine) : sanitizersByLine.get(targetDef.line),
+          isTransform,
         );
-        const jsonHop = jsonAtTarget.length > 0 &&
-          !identifierOutsideJsonCalls(viaName, targetDef, span?.text ?? targetDef.expression ?? lineText?.(targetDef.line), jsonAtTarget)
-          ? jsonAtTarget : [];
+        const hopText = span?.text ?? targetDef.expression ?? lineText?.(targetDef.line);
+        const jsonCalls = jsonAtTarget.filter(isPartialValueTransform);
+        // #1778: a sanitizer counts for this hop only when the definition's own
+        // value calls it and reads the value only inside it. What an in-place
+        // update (`parts.push(escape(p))`, `h += escape(p)`) keeps of the old
+        // value did not go through it.
+        const keptOld = keepsOld || (!!span?.update && viaName === targetDef.variable);
+        const sanitizerCalls = keptOld ? [] : jsonAtTarget.filter(s => !isPartialValueTransform(s) && !!hopText && sanitizerCalledIn(s, hopText));
+        const jsonHop = [
+          ...(jsonCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, jsonCalls) ? jsonCalls : []),
+          ...(sanitizerCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, sanitizerCalls) ? sanitizerCalls : []),
+        ];
+        // #1778: a definition whose own line reads a source inside the
+        // sanitizer is reported from that source. Another source reaching it
+        // through the sanitizer from an earlier line (the handler's `req`)
+        // stops here, as before. A value made on the same line
+        // (`{ const s = escapeHtml(p); parts.push(s); }`) still goes on.
+        if (jsonHop.some(s => !isPartialValueTransform(s)) && seededOnOwnLine.has(targetDef.id) &&
+          currentTaint.sourceLine !== targetDef.line && currentTaint.line < targetDef.line) continue;
         const jsonTransforms = [...(currentTaint.jsonTransforms ?? []), ...jsonHop];
         const newTaint: TaintedVariable = {
           variable: targetDef.variable,
@@ -1611,8 +2318,10 @@ function propagateThroughChains(
           const widensJson = !!existing?.jsonTransforms && !newTaint.jsonTransforms &&
             (!newTaint.survivesOnlyFor || !!existing.survivesOnlyFor);
           // See `cleanedSeed`: the raw value `h` held must win.
+          // #1778: a chain that went through a value-preserving sanitizer is
+          // still the value, so it widens a cleaned seed too.
           const widensOld = !!existing?.cleanedSeed && !newTaint.cleanedSeed && !newTaint.survivesOnlyFor &&
-            (!!existing.jsonTransforms || !newTaint.jsonTransforms);
+            (!!existing.jsonTransforms || !newTaint.jsonTransforms || passedSanitizer(newTaint));
           if (!widensEncoder && !widensJson && !widensOld) continue;
           const idx = propagated.findIndex(t => t.defId === targetDef.id);
           if (idx >= 0) propagated[idx] = newTaint;
@@ -1728,20 +2437,29 @@ function sanitizerCallRefsForTextMask(
 
 function maskSanitizerCalls(expr: string, refs: SanitizerCallRef[]): string {
   let out = expr;
-  for (const ref of refs) {
-    const needles = ref.receiver
-      ? [`${ref.receiver}.${ref.methodName}`, ref.methodName]
-      : [ref.methodName];
-    for (const needle of needles) {
-      const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
-      for (let guard = 0; guard < 8; guard++) {
-        const m = re.exec(out);
-        if (!m) break;
-        const open = m.index + m[0].length - 1;
-        const arg = readBalancedArg(out, open);
-        if (arg === null) break;
-        out = out.slice(0, m.index) + ' ' + out.slice(open + arg.length + 2);
+  // Every `receiver.method` first: a bare `replace` would otherwise mask only
+  // the call part of `b.replace(…)` and leave its receiver `b` behind. The
+  // member chain before a match goes with it: `req.query.n.replace(…)` (#1778).
+  // Each name once: a dense line has one sanitizer entry for every call on it.
+  const needles = new Set([
+    ...refs.flatMap(ref => ref.receiver ? [`${ref.receiver}.${ref.methodName}`] : []),
+    ...refs.map(ref => ref.methodName),
+  ]);
+  for (const needle of needles) {
+    const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
+    // Each round takes one call out of the text.
+    for (;;) {
+      const m = re.exec(out);
+      if (!m) break;
+      const open = m.index + m[0].length - 1;
+      const arg = readBalancedArg(out, open);
+      if (arg === null) break;
+      let start = m.index;
+      while (out[start - 1] === '.' && /[\w$]/.test(out[start - 2] ?? '')) {
+        start--;
+        while (start > 0 && /[\w$]/.test(out[start - 1]!)) start--;
       }
+      out = out.slice(0, start) + ' ' + out.slice(open + arg.length + 2);
     }
   }
   return out;
@@ -1759,6 +2477,107 @@ function blankStringLiterals(expr: string): string {
     .replace(/'(?:[^'\\]|\\.)*'/g, "''");
 }
 
+/** The calls in `text`, by the parts of what is called: `['res', 'write']`; `['', 'send']` after a call. */
+function calledPaths(text: string): string[][] {
+  return [...text.matchAll(/([\w$.]+)\s*(\()?/g)].filter((word) => word[2]).map((word) => word[1]!.split('.'));
+}
+
+/** The end of the `(…)` that opens at `open`, or -1. */
+function closingParen(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * #1842: does the raw `variable` stay outside the sanitizer calls of a JS/TS
+ * callback that is written on the sink's line
+ * (`app.get('/x', (req, res) => { …; res.send(clean(req.query.a)); … })`)?
+ * Undefined when `expr` is no callback.
+ *
+ * The parameters and the test of an `if` put nothing into a sink that is not in
+ * the test itself. Neither does
+ * a plain call on something that no sink of this type is called on
+ * (`count(req.query.id);`), but what it is called on may keep the value (`rows.push(a);`), as a local does
+ * (`const b = req.query.b;`). A raw read anywhere else counts.
+ */
+function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: string, sinkMethods: ReadonlySet<string>): boolean | undefined {
+  const head = /^\s*(?:async\s+)?(?:function\b[^(]*\([^()]*\)|(?:\([^()]*\)|[\w$]+)\s*=>)/.exec(expr);
+  if (!head) return undefined;
+  const statements = blankStringLiterals(expr.slice(head[0].length)).split(';').flatMap((statement) => {
+    const tests: Array<{ text: string; sanitizes: boolean; isTest: boolean }> = [];
+    let text = maskSanitizerCalls(statement, refs);
+    const sanitizes = text !== statement;
+    for (;;) {
+      text = text.replace(/^[\s{}]+/, '').replace(/^else\b/, '').trimStart();
+      const test = /^if\s*\(/.exec(text);
+      const end = test ? closingParen(text, test[0].length - 1) : -1;
+      if (end < 0) break;
+      tests.push({ text: text.slice(test![0].length, end), sanitizes: false, isTest: true });
+      text = text.slice(end + 1);
+    }
+    return [...tests, { text, sanitizes, isTest: false }];
+  });
+  // What a sink on the line is called on (`res`): another call on it may write too.
+  const isSink = (path: readonly string[]): boolean => sinkMethods.has(path[path.length - 1]!);
+  const written = new Set(statements.flatMap(({ text }) => calledPaths(text)).filter((path) => path.length > 1 && isSink(path)).map((path) => path[0]!));
+  const names = new Set([variable]);
+  // Twice: in a loop, a statement can read what a later one keeps.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const { text, sanitizes, isTest } of statements) {
+      if (![...names].some((name) => readsName(text, name))) continue;
+      if (sanitizes || calledPaths(text).some((path) => isSink(path) || (path.length > 1 && written.has(path[0]!)))) return true;
+      if (isTest) {
+        if (/(?<![=!<>])=(?![=>])/.test(text)) return true;
+        continue;
+      }
+      const local = /^(?:const|let|var)\s+([\w$]+|\{[\w$\s,:]*\}|\[[\w$\s,]*\])\s*=([^=;,{}]*)$/.exec(text);
+      const call = local ? null : /^(?:await\s+)?([\w$]+)(?:\.[\w$]+)*\s*\([^{}=]*\)[\s}]*$/.exec(text);
+      if (local) for (const name of local[1]!.match(/[\w$]+/g) ?? []) names.add(name);
+      else if (call) names.add(call[1]!);
+      else return true;
+    }
+  }
+  return false;
+}
+
+/** The sinks of a JS/TS file, and which raw values reach them on a line (#1895). */
+export interface JsLineSinks { sinks: readonly TaintSink[]; values?: JsLineValues; sources?: ReadonlySet<string> }
+
+/** The names that the sources of a JS/TS file are read into, or read from (`req`). */
+export function jsSourceNames(sources: readonly TaintSource[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const { variable, location } of sources) {
+    if (variable) names.add(variable);
+    for (const [, object] of (location ?? '').slice(0, 300).matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\??\.(?:query|body|params|param|headers|header|get|cookies|url|originalUrl|request)\b/g)) names.add(object!);
+  }
+  return names;
+}
+
+/** #1895: does `value` reach a sink of `sinkType` on `line` without going through one of the sanitizer calls? */
+function jsRawOnLine(js: JsLineSinks, line: number, value: string, refs: readonly SanitizerCallRef[], sinkType: string): boolean {
+  return js.values?.({
+    line, value, cleaning: refs.map(r => r.methodName), sources: js.sources,
+    sinks: js.sinks.filter(s => s.line === line && s.type === sinkType)
+      .map(s => ({ name: (s.method ?? '').replace('()', '').split('.').pop()!, positions: s.argPositions })),
+  }) ?? false;
+}
+
+/** The names of the calls that are sinks of `sinkType` on `line`; undefined when one is not a call by name. */
+function sinkMethodsOn(sinks: readonly TaintSink[], line: number, sinkType: string): ReadonlySet<string> | undefined {
+  const methods = new Set<string>();
+  for (const sink of sinks) {
+    if (sink.line !== line || sink.type !== sinkType) continue;
+    const name = (sink.method ?? '').replace('()', '').split('.').pop()!;
+    if (!/^[\w$]+$/.test(name)) return undefined;
+    methods.add(name);
+  }
+  return methods.size > 0 ? methods : undefined;
+}
+
 /**
  * True when `variable` still appears in a sink-call argument after covering
  * sanitizer calls on that line are removed (cognium-dev#641).
@@ -1766,19 +2585,26 @@ function blankStringLiterals(expr: string): string {
  * `println(escapeHtml4(a) + b)` keeps `b`. `escapeHtml4(a) + escapeHtml4(b)`
  * keeps nothing. The sanitizer call itself is skipped, so its own argument
  * is not a raw operand.
+ *
+ * `js`: the sinks of a JS/TS file, for a callback or another statement on the
+ * sink's line. `read`: the request read that `variable` is the object of.
  */
 export function identifierOutsideSanitizerCalls(
   variable: string,
   calls: CallInfo[],
   sanitizers: TaintSanitizer[],
   sinkType: string,
+  js?: JsLineSinks,
+  read?: string,
 ): boolean {
+  const jsSinks = js?.sinks;
   if (!/^[A-Za-z_$][\w$]*$/.test(variable)) return false;
   const refs = sanitizerCallRefs(sanitizers, sinkType);
   if (refs.length === 0) return false;
   const re = new RegExp(
     `(?:^|[^A-Za-z0-9_$])${variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
   );
+  let wrapped = false;
   for (const call of calls) {
     if (refs.some(r => r.methodName === call.method_name)) continue;
     // A same-line guard (`IsLocalUrl(next); Redirect(next)`) is not a
@@ -1792,13 +2618,57 @@ export function identifierOutsideSanitizerCalls(
     if (!masked.some(m => m.masked !== m.expr)) continue;
     for (const m of masked) {
       if (!m.masked) continue;
+      if (jsSinks && m.masked !== m.expr) {
+        const methods = sinkMethodsOn(jsSinks, call.location.line, sinkType);
+        const raw = methods && jsCallbackReadsRaw(m.expr, refs, variable, methods);
+        if (raw) return true;
+        if (raw === false) continue;
+      }
       // A sibling that passes only the value's length (`len(s)`,
       // `s.length()`, `s.size()`) carries no attacker-controlled text.
       const text = m.masked === m.expr ? maskLengthOf(m.masked) : m.masked;
       if (re.test(blankStringLiterals(text))) return true;
     }
+    wrapped ||= masked.some(m => m.masked !== m.expr && re.test(blankStringLiterals(m.expr)));
   }
-  return false;
+  // #1895: `const v = clean(a); res.write(v + a);` on one line.
+  if (js && calls.length > 0 && jsRawOnLine(js, calls[0]!.location.line, read ?? variable, refs, sinkType)) return true;
+  // #1842: `res.write(clean(a)); res.write(a);` on one line. Not after
+  // `a = clean(a);`.
+  if (!wrapped || !jsSinks) return false;
+  const line = calls[0]!.location.line;
+  const methods = sinkMethodsOn(jsSinks, line, sinkType);
+  const code = jsSinks.find(s => s.line === line && s.code)?.code;
+  if (!methods || !code || new RegExp(`(?<![\\w$.])${variable.replace(/\$/g, '\\$')}\\s*=(?![=>])`).test(blankStringLiterals(code))) return false;
+  return calls.some(call => methods.has(call.method_name) && call.arguments.some(({ expression }) =>
+    !!expression && maskSanitizerCalls(expression, refs) === expression && !/=>|\bfunction\b/.test(expression) &&
+    re.test(blankStringLiterals(maskLengthOf(expression)))));
+}
+
+/** `req.query.a` for `req.query['a']` and `req?.query.a`. */
+export function jsReadPath(read: string): string {
+  return read.replace(/\?\./g, '.').replace(/\[(?:'([^'\]]*)'|"([^"\]]*)"|(\d+))\]/g, (_, a, b, c) => `.${a ?? b ?? c}`);
+}
+
+/**
+ * #1842: `identifierOutsideSanitizerCalls` for a JS/TS request read written in
+ * the sink call itself. It has no variable; its object (`req` of `req.query.a`)
+ * is the operand to check.
+ */
+export function jsInlineReadOutsideSanitizerCalls(
+  flow: { source_line: number; sink_type: string },
+  sources: readonly TaintSource[],
+  calls: CallInfo[],
+  sanitizers: TaintSanitizer[],
+  js: JsLineSinks,
+): boolean {
+  const reads = new Map<string, string>();
+  for (const source of sources) {
+    const read = source.line === flow.source_line && !source.variable
+      ? /^([A-Za-z_$][\w$]*)[?.[][^\s()]*(?:\(\))?(?= in |$)/.exec(source.location ?? '') : null;
+    if (read) reads.set(read[0], read[1]!);
+  }
+  return [...reads].some(([read, root]) => identifierOutsideSanitizerCalls(root, calls, sanitizers, flow.sink_type, js, jsReadPath(read)));
 }
 
 /**
@@ -2010,6 +2880,8 @@ export interface PropagateTaintOptions {
    * (`ids.map(escapeHtml)`) counts as. Without it no such function is credited.
    */
   pointFreeSanitizers?: (callee: string, line: number) => readonly TaintSanitizer[];
+  /** #1895: which raw values reach a sink on a line of a JS/TS file that also calls a sanitizer. */
+  jsLineValues?: JsLineValues;
 }
 
 /**
@@ -2047,6 +2919,9 @@ function jsBindingsWithoutDef(code: string): Set<string> {
   return names;
 }
 
+/** How many names `isCounted` judges inside one another before it answers no. */
+const MAX_COUNTED_DEPTH = 200;
+
 /** The JS/TS bindings of a file that `jsOperandVerdict` asks about. */
 function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
   const defined = new Set(graph.ir.dfg.defs.map(d => d.variable));
@@ -2082,15 +2957,22 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
     for (const m of code.matchAll(writes)) if (!at.has(m.index)) return false;
     return true;
   };
+  const tables = constLookupTables(code, 'javascript');
   const counted = new Map<string, boolean>();
   const mayHold = new Map<string, boolean>();
   const requestRead = new Map<string, boolean>();
+  // #1908: names judged inside one another; past `MAX_COUNTED_DEPTH` a name is
+  // not counted, as for a name that reads itself, so a long chain of locals
+  // cannot overflow the call stack.
+  let countedDepth = 0;
   const scope: JsOperandScope = {
     isCounted(name) {
       let v = counted.get(name);
       if (v === undefined) {
+        if (countedDepth >= MAX_COUNTED_DEPTH) return false;
         // A value that reads the name itself is judged without it.
         counted.set(name, false);
+        countedDepth++;
         const defs = defsByName.get(name) ?? [];
         // Every definition of the name in the file, so `if (…) ids = ids.split(',')`
         // after `let ids = req.query.ids` does not qualify.
@@ -2104,6 +2986,7 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
           const value = jsAssignedValueText(d, lineText);
           return value !== undefined && jsValueIsCounted(value, scope);
         }) && assigned > 0;
+        countedDepth--;
         counted.set(name, v);
       }
       return v;
@@ -2142,12 +3025,17 @@ function jsOperandScopeOf(graph: CodeGraph, code: string): JsOperandScope {
       return v;
     },
     definesFunction,
+    isConstantTable: name => tables.has(name),
   };
   return scope;
 }
 
 /** The sink types a JS/TS operand no longer reaches: all of them, a set, or none (undefined). */
-export type JsOperandDropped = (text: string | undefined, name: string, line: number) => 'all' | ReadonlySet<string> | undefined;
+export type JsOperandDropped = (
+  text: string | undefined, name: string, line: number,
+  /** #1768: `text` is what a `map` callback returns; a single call of `name` counts as the function passed by name. */
+  elementValue?: boolean,
+) => 'all' | ReadonlySet<string> | undefined;
 
 /**
  * #1773: for an operand `name` read in the JS/TS value `text` on `line`, the
@@ -2174,13 +3062,14 @@ export function jsOperandDroppedFinder(
     }
     return covered;
   };
-  return (text, name, line) => {
+  return (text, name, line, elementValue) => {
     if (!text) return undefined;
     const verdict = jsOperandVerdict(text, name, scope);
     if (verdict.kind === 'none') return 'all';
-    if (verdict.kind === 'raw') return undefined;
+    const single = elementValue && verdict.kind === 'raw' ? jsSingleCallCallee(text, name) : undefined;
+    if (verdict.kind === 'raw' && !single) return undefined;
     let covered: Set<string> | undefined;
-    for (const callee of verdict.callees) {
+    for (const callee of single ? [single] : verdict.kind === 'raw' ? [] : verdict.callees) {
       const c = pointFreeCover(callee, line);
       covered = covered ? new Set([...covered].filter(t => c.has(t))) : new Set(c);
     }
@@ -2245,7 +3134,10 @@ function checkSanitized(
       if (ctx.keepsRaw?.()) break;
       for (const san of sansAtLine) {
         if (HTML_CONTEXT_ENCODER_UNCOVERED_SINKS.has(sinkType) && isHtmlContextEncoder(san)) continue;
-        if (ctx.rawPathExists && isJsNumericConversion(san) && ctx.rawPathExists()) continue;
+        // #1778: likewise a value-preserving sanitizer (one `if` arm) for a sink
+        // type whose coverage is known.
+        if (ctx.rawPathExists && (isJsNumericConversion(san) || (isKnownSinkType && isValuePreservingSanitizer(san))) &&
+          ctx.rawPathExists()) continue;
         if (isKnownSinkType) {
           // H8 (#254 3.171.0): Set-backed lookup — O(1) after first call.
           if (sanitizerCoversSink(san, sinkType)) {
@@ -2262,12 +3154,33 @@ function checkSanitized(
 }
 
 /**
+ * The variable assigned on `line`, when `variable` is not. Of several, the one
+ * whose value reaches `variable` at `defId` (`for (const [k, v] of Object.entries(req.query))`).
+ */
+function nameAssignedOn(graph: CodeGraph, line: number, variable: string, defId: number): string | undefined {
+  const defs = graph.defsByLine.get(line) ?? [];
+  const names = new Set(defs.map(d => d.variable));
+  if (names.has(variable)) return undefined;
+  if (names.size === 1) return defs[0]!.variable;
+  const seen = new Set([defId]);
+  for (const id of seen) {
+    const giver = defs.find(d => d.id === id);
+    if (giver) return giver.variable;
+    for (const chain of graph.chainsByToDef.get(id) ?? []) {
+      if ((graph.defById.get(chain.from_def)?.line ?? 0) >= line) seen.add(chain.from_def);
+    }
+  }
+  return undefined;
+}
+
+/**
  * Build a taint flow path from source to sink.
  */
 function buildTaintFlow(
   source: TaintSource,
   sink: TaintSink,
-  taintInfo: TaintedVariable
+  taintInfo: TaintedVariable,
+  sourceName?: string,
 ): TaintFlow {
   const path: TaintFlowStep[] = [];
 
@@ -2287,8 +3200,11 @@ function buildTaintFlow(
   // already recorded on that check — cognium-dev#77 (JS) and #104 (OOP field
   // paths) — with the fix here at the mislabelled input rather than by
   // weakening the guard. cognium-dev#287.
+  //
+  // A source without a variable of its own (`params.get("next")`) is named by
+  // what is assigned on its line, `sourceName` (#1931).
   path.push({
-    variable: source.variable ?? taintInfo.variable,
+    variable: source.variable ?? sourceName ?? taintInfo.variable,
     line: source.line,
     type: 'source',
     description: `Tainted data enters via ${source.type}`,

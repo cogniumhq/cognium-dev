@@ -6,10 +6,15 @@
  * extracts @sanitizer-annotated method names from type declarations.
  */
 
+import type { JsLineValues } from '../js-line-values.js';
+import type { JsWrapperLookup } from '../js-sanitizer-wrapper.js';
+import type { RawQueryText } from '../raw-query-text.js';
 import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.js';
 import type { TaintConfig } from '../../types/config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import { analyzeTaint } from '../taint-matcher.js';
+import { GO_URL_ENCODER } from '../go-encoded-host.js';
+import { windowMessageHandlers, withWindowMessageSources } from '../js-message-events.js';
 import { getLanguagePlugin } from '../../languages/index.js';
 import { createWithJdkTypes } from '../../resolution/type-hierarchy.js';
 
@@ -21,11 +26,26 @@ export interface TaintMatcherResult {
   sanitizerMethods: string[];
   /** Final merged config (with plugin extensions applied). */
   config: TaintConfig;
+  /** JS/TS: which raw values reach a sink on a line that also calls a sanitizer (#1895). */
+  jsLineValues?: JsLineValues;
 }
 
 export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
   readonly name = 'taint-matcher';
   readonly category = 'security' as const;
+
+  /**
+   * @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`).
+   * @param goHostEncoderRows Go: the rows where the result of a URL encoder can be a host (`goHostEncoderRows`).
+   * @param jsLineValues JS/TS: what a sanitizer covers on a line with several statements (`jsLineValues`).
+   * @param rawQuery Python, Go, Rust: whether a query holds a request value in its text (`rawQueryText`).
+   */
+  constructor(
+    private readonly jsWrappers?: JsWrapperLookup,
+    private readonly goHostEncoderRows?: ReadonlySet<number>,
+    private readonly jsLineValues?: JsLineValues,
+    private readonly rawQuery?: RawQueryText,
+  ) {}
 
   run(ctx: PassContext): TaintMatcherResult {
     const { graph, language, config, code } = ctx;
@@ -82,6 +102,8 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
       language as import('../../types/index.js').SupportedLanguage,
       code,
       imports,
+      this.jsWrappers,
+      this.rawQuery,
     );
 
     // Extract method names annotated with @sanitizer (Javadoc comments).
@@ -95,11 +117,15 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
     }
 
     return {
-      sources: taint.sources,
+      sources: language === 'javascript' || language === 'typescript'
+        ? withWindowMessageSources(taint.sources, windowMessageHandlers(code))
+        : taint.sources,
       sinks: taint.sinks,
-      sanitizers: taint.sanitizers ?? [],
+      sanitizers: (taint.sanitizers ?? []).map(san => (this.goHostEncoderRows?.has(san.line) && GO_URL_ENCODER.test(san.method.split('(', 1)[0]!)
+        ? { ...san, sanitizes: san.sanitizes.filter(type => type !== 'ssrf') } : san)),
       sanitizerMethods,
       config: mergedConfig,
+      jsLineValues: this.jsLineValues,
     };
   }
 }

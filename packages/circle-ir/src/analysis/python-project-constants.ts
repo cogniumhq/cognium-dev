@@ -284,7 +284,7 @@ function mayHoldModule(filePath: string, { names, body }: Imports, target: reado
 }
 
 /** Python files of the project, by module path. */
-class ModuleIndex {
+export class PythonModuleIndex {
   private readonly files = new Map<string, string[]>();
   private readonly byLeaf = new Map<string, string[]>();
 
@@ -331,6 +331,22 @@ class ModuleIndex {
     const packages = segments.slice(0, -1)
       .flatMap((_s, i) => this.files.get([...base, ...segments.slice(0, i + 1)].join('/')) ?? []);
     return { file: found[0], packages };
+  }
+
+  /** The `__init__.py` files of the packages that `filePath` lies in, outermost first: Python runs them before it. */
+  packagesAbove(filePath: string): string[] {
+    const segments = moduleSegments(filePath);
+    return segments.flatMap((_s, i) => this.initOf(segments.slice(0, i)) ?? []);
+  }
+
+  /** The package that `from . import a` in `fromFile` names; `dots` is the number of dots. */
+  packageAt(fromFile: string, dots: number): string | undefined {
+    const base = relativeBase(fromFile, dots);
+    return base && this.initOf(base);
+  }
+
+  private initOf(folder: readonly string[]): string | undefined {
+    return this.files.get(folder.join('/'))?.find((file) => /(?:^|[\\/])__init__\.py$/.test(file));
   }
 }
 
@@ -466,7 +482,7 @@ export async function pythonFixedImports(
   const parsers = python.filter(f => XML_PARSE_RE.test(f.code));
   if (parsers.length === 0) return out;
 
-  const index = new ModuleIndex(python);
+  const index = new PythonModuleIndex(python);
   const codeOf = new Map(python.map(f => [f.filePath, f.code] as const));
   const paths = [...codeOf.keys()];
   const code = (file: string): string => codeOf.get(file) ?? '';

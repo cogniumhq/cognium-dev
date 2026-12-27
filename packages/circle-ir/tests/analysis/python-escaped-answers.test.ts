@@ -36,12 +36,27 @@ describe('Django render shortcut', () => {
     expect(await xss(`from django.shortcuts import render\nfrom .models import *\n${VIEW}    return render(request, "checks.html", ctx)\n`)).toEqual([]);
   });
 
+  it('does not report the shortcut when a call uses render= as a keyword', async () => {
+    expect(await xss(`from django.shortcuts import render
+helper(flag=True, render=False)
+${VIEW}    return render(request, "checks.html", ctx)
+`)).toEqual([]);
+  });
+
+  it('does not report the shortcut when dict() passes render= as a keyword', async () => {
+    expect(await xss(`from django.shortcuts import render
+opts = dict(debug=False, render=engine)
+${VIEW}    return render(request, "checks.html", ctx)
+`)).toEqual([]);
+  });
+
   it.each([
     ['another shortcuts module', 'from app import shortcuts\nfrom django.shortcuts import redirect\n', 'shortcuts.render'],
     ['a later import', 'from django.shortcuts import render\nfrom app.html import render\n', 'render'],
     ['a later import under that name', 'from django.shortcuts import render\nfrom app.html import page as render\n', 'render'],
     ['a function in the file', 'from django.shortcuts import render\ndef render(html):\n    return html\n', 'render'],
     ['an assignment', 'from django.shortcuts import render\nrender = page.render\n', 'render'],
+    ['a chained assignment', 'from django.shortcuts import render\nx = render = lambda html: html\n', 'render'],
     ['an import in a docstring', '"""\nfrom django.shortcuts import render\n"""\n', 'render'],
     ['an import in a comment', '# from django.shortcuts import render\n', 'render'],
   ])('keeps the finding with %s', async (_name, head, call) => {
@@ -51,6 +66,30 @@ describe('Django render shortcut', () => {
 
   it('keeps a function of that name from elsewhere', async () => {
     expect(await xss(`from app.html import render\n${VIEW}    return render(request, "checks.html", ctx)\n`)).toEqual([6]);
+  });
+
+  it('keeps XSS when a typed parameter shadows the Django shortcut (#1800)', async () => {
+    expect(await xss(`from django.shortcuts import render
+def hello(request: object, render):
+    name = request.GET["name"]
+    return render(name)
+`)).toEqual([4]);
+  });
+
+  it('keeps XSS when a typed default contains parentheses (#1800)', async () => {
+    expect(await xss(`from django.shortcuts import render
+def hello(request: object, render=str()):
+    name = request.GET["name"]
+    return render(name)
+`)).toEqual([4]);
+  });
+
+  it('keeps XSS when an earlier typed default contains parentheses (#1800)', async () => {
+    expect(await xss(`from django.shortcuts import render
+def hello(timeout: int = int(1), render):
+    name = request.GET["name"]
+    return render(name)
+`)).toEqual([4]);
   });
 
   it('keeps HTML built by hand in a view that also uses the shortcut', async () => {
@@ -137,6 +176,13 @@ def metrics(request):
 
   it('still reports a generator that a decorator can hand on', async () => {
     expect(await xss(STREAM('return HttpResponse(output(), content_type="text/plain")').replace('    def output', '    @app.route("/x")\n    def output'))).toContain(9);
+  });
+
+  it('still reports a generator when a comment sits between decorator and def (#1802)', async () => {
+    expect(await xss(STREAM('return HttpResponse(output(), content_type="text/plain")').replace(
+      '    def output',
+      '    @app.route("/x")\n    # handoff\n    def output',
+    ))).toContain(10);
   });
 
   it('still reports a generator that other files can call', async () => {

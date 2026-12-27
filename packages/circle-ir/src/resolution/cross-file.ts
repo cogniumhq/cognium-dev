@@ -11,6 +11,7 @@ import type {
   CircleIR,
   TaintSource,
   TaintSink,
+  DFGChain,
   DFGDef,
   DFGUse,
   TypeInfo,
@@ -24,6 +25,9 @@ import { defaultValueBranchKeepsTaint } from '../analysis/branch-arms.js';
 import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
+import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
+import { boundQueryCalls, jsDefMayHold } from '../analysis/bound-query.js';
+import { jsCodeLines } from '../analysis/js-guard-lines.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
@@ -524,6 +528,9 @@ function withoutScriptExtension(file: string): string {
   return file.replace(/\.(?:d\.)?[cm]?[jt]sx?$/, '');
 }
 
+/** Languages whose files call each other's functions. */
+const JS_FAMILY: ReadonlySet<string> = new Set(['javascript', 'typescript', 'tsx', 'vue', 'html']);
+
 /**
  * Can the module specifier `spec`, imported in `fromFile`, name `file`? A
  * relative specifier must resolve to it (`./ping.service`, `./ping.service.js`,
@@ -708,6 +715,13 @@ export class CrossFileResolver {
       }
     } else if (lang === 'python') {
       resolved = this.resolvePythonImportedCall(call, fromFile);
+      if (!resolved && this.isPythonImportedName(call, fromFile)) {
+        resolved = this.resolveByMethodName(call, fromFile, 'function');
+        if (!resolved) {
+          this.unresolvedCalls.add(cacheKey);
+          return undefined;
+        }
+      }
     } else if (lang === 'go') {
       // A call on a value is the method of the value's static type, or no
       // project method at all; a plain or package-qualified call is a
@@ -838,8 +852,47 @@ export class CrossFileResolver {
       return byName;
     }
 
+    // Python: the same. `upload.read(n)` is a method of that object, not the
+    // function `read` in the project's `setup.py`. Without an import (a
+    // parameter) `files.load(name)` can still mean a module of that very name.
+    if (lang === 'python') {
+      const ofModule = (): ResolvedCall | undefined => this.resolveByMethodName(call, fromFile, 'function', receiver.split('.').pop());
+      if (!this.isPythonModuleReceiver(fromFile, receiver)) return this.resolveByMethodName(call, fromFile, 'method') ?? ofModule();
+      return (this.isPythonImportedObject(fromFile, receiver) ? undefined : ofModule()) ?? this.resolveByMethodName(call, fromFile);
+    }
+
     // Fallback: search by method name
     return this.resolveByMethodName(call, fromFile);
+  }
+
+  /** Can `receiver` stand for a module: is it, or does it start with, a name the file imports? */
+  private isPythonModuleReceiver(file: string, receiver: string): boolean {
+    if (!/^\w+(?:\.\w+)*$/.test(receiver)) return false;
+    const parts = receiver.split('.');
+    return this.importsPythonName(file, parts[0], new Set()) || this.importsPythonName(file, parts[parts.length - 1], new Set());
+  }
+
+  /** `from app.db import store`, where the project has no module `app.db.store`: an object or a class. */
+  private isPythonImportedObject(file: string, name: string): boolean {
+    const found = this.fileIRs.get(file)?.imports.find(i => !i.is_wildcard && (i.alias ?? i.imported_name) === name);
+    return !!found?.from_package && !this.resolvePythonModuleFile(file, joinPythonModuleSpec(found.from_package, found.imported_name));
+  }
+
+  /**
+   * Does the Python file import `name`? `from pkg import *` brings what `pkg`
+   * imports, and a module inside `pkg`; it says nothing about other names.
+   */
+  private importsPythonName(file: string, name: string, visited: Set<string>): boolean {
+    if (visited.has(file)) return false;
+    visited.add(file);
+    const imports = this.fileIRs.get(file)?.imports ?? [];
+    if (imports.some(i => !i.is_wildcard && (i.alias ?? i.imported_name.split('.').pop()) === name)) return true;
+    return imports.some((i) => {
+      if (!i.is_wildcard || !i.from_package) return false;
+      if (this.resolvePythonModuleFile(file, joinPythonModuleSpec(i.from_package, name))) return true;
+      const from = this.resolvePythonModuleFile(file, i.from_package);
+      return !!from && this.importsPythonName(from, name, visited);
+    });
   }
 
   /**
@@ -982,6 +1035,17 @@ export class CrossFileResolver {
       resolution: 'exact',
       moduleExport: true,
     };
+  }
+
+  /**
+   * Python: is the called name imported (`from django.shortcuts import render`)?
+   * Then the call is a function or a class, and no method of a project class
+   * that shares the name.
+   */
+  private isPythonImportedName(call: CallInfo, fromFile: string): boolean {
+    const ir = this.fileIRs.get(fromFile);
+    return !call.receiver && !!ir && !ir.types.some(t => t.methods.some(m => m.name === call.method_name))
+      && ir.imports.some(i => !i.is_wildcard && (i.alias ?? i.imported_name) === call.method_name);
   }
 
   /** Python project files by module name (file stem, or package directory for `__init__.py`). */
@@ -1611,16 +1675,31 @@ export class CrossFileResolver {
     return this.resolveByMethodName(call, fromFile);
   }
 
+  /** The language of a file; JavaScript, TypeScript and the scripts of a page or component count as one, and so do C and C++. */
+  private languageFamily(file: string): string | undefined {
+    const language = this.fileIRs.get(file)?.meta.language;
+    if (language === 'cpp') return 'c';
+    return language !== undefined && JS_FAMILY.has(language) ? 'javascript' : language;
+  }
+
   /**
-   * Resolve by searching all known methods
+   * Resolve by searching all known methods; with `only`, among the functions a
+   * module declares outside a class, or among the methods of classes; with
+   * `module`, only in the Python module of that name.
    */
-  private resolveByMethodName(call: CallInfo, fromFile: string): ResolvedCall | undefined {
+  private resolveByMethodName(call: CallInfo, fromFile: string, only?: 'function' | 'method', module?: string): ResolvedCall | undefined {
     // Get all possible FQNs for the method name
     const possibleFqns = this.symbolTable.getPossibleFqns(call.method_name);
 
+    // A name found so is never one in a file of another language: `$el.data('rows')`
+    // in a page script is not the Python method `Store.data`.
+    const family = this.languageFamily(fromFile);
+
     for (const fqn of possibleFqns) {
       const symbol = this.symbolTable.getSymbol(fqn);
-      if (symbol && symbol.kind === 'method') {
+      if (only && only !== (symbol?.parentType?.endsWith('<module>') ? 'function' : 'method')) continue;
+      if (module !== undefined && symbol?.file.replace(/(?:\/__init__)?\.pyi?$/, '').split('/').pop() !== module) continue;
+      if (symbol && symbol.kind === 'method' && this.languageFamily(symbol.file) === family) {
         return {
           call,
           sourceFile: fromFile,
@@ -2135,7 +2214,7 @@ export class CrossFileResolver {
         // via `dfg.chains`. Computed once per source (independent of the
         // call being tested).
         const reachable = sourceVar
-          ? this.collectTaintReachable(ir, sourceVar, source.line, filePath)
+          ? this.inlineSourceReachable(ir, source, sourceVar, filePath)
           : undefined;
         // Python has no data-flow graph: follow the source variable through
         // the locals the enclosing function derives from it, by text
@@ -2202,6 +2281,7 @@ export class CrossFileResolver {
           const sinksInMethod = targetIdx.sinksByMethod.get(targetMethod) ?? [];
           if (sinksInMethod.length === 0) continue;
 
+          const boundPositions = carriedPositions ?? this.jsArgsHoldingSourceRead(ir, call, source);
           for (const sink of sinksInMethod) {
             // JS/TS: the carried parameter must reach the sink's own arguments, not just
             // any line of the callee (dogfood 2026-11-01: a route value bound as a `?`
@@ -2209,12 +2289,16 @@ export class CrossFileResolver {
             // Every parameter is tried, not only `term.positions`: the caller-side carried
             // positions can miss the real carrier (juice-shop `downloadToFile(imageUrl, dest)`
             // reported [1] only), and this check must not lose a flow on that.
+            // A query beside an array of bound values (#1893) is judged on the
+            // carried ones alone: `run(sql, value)` binds its second.
             // An exception (#1637): a value carried only inside object-literal
             // arguments (`createApp(store, { zone })`) reaches the callee through
             // those parameters alone, so the other parameters are not tried.
             if ((targetIR.meta.language === 'javascript' || targetIR.meta.language === 'typescript')
                 && !this.jsParamReachesSinkArgs(targetIR, targetMethod,
-                  term.file === resolved.targetFile && carriedPositions && carriedPositions.length > 0
+                  term.file === resolved.targetFile && boundPositions && this.bindsQueryValues(targetIR, sink)
+                    ? boundPositions
+                    : term.file === resolved.targetFile && carriedPositions && carriedPositions.length > 0
                     && carriedPositions.every(i => /^\s*\{/.test(call.arguments[i]?.expression ?? ''))
                     ? carriedPositions
                     : targetMethod.parameters.map((_, i) => i),
@@ -2502,11 +2586,17 @@ export class CrossFileResolver {
       .filter(c => c.method_name === sink.method
         && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
     if (calls.length === 0) return true;
-    const names = this.jsNamesFromParams(ir, method, params, file, sink.type);
+    const names = this.jsNamesFromParams(ir, method, params, file, sink.type, this.bindsQueryValues(ir, sink));
     const res = [...names].map(n => new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`));
     return calls.some(c => c.arguments
       .filter(a => !sink.argPositions || sink.argPositions.length === 0 || sink.argPositions.includes(a.position))
       .some(a => (a.variable && names.has(a.variable)) || res.some(re => re.test(a.expression ?? ''))));
+  }
+
+  /** JS/TS: is `sink` a query with an array of bound values, `db.query(sql, [value])` (#1893)? */
+  private bindsQueryValues(ir: CircleIR, sink: TaintSink): boolean {
+    if (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript') return false;
+    return boundQueryCalls(sink, this.getFileIndex(ir).callsByLine.get(sink.line) ?? []).length > 0;
   }
 
   /**
@@ -2624,6 +2714,7 @@ export class CrossFileResolver {
    * them by def-use chains inside the method. The walk does not pass through a
    * def whose value is literal-only (`const where = options.id ? 'WHERE id = ?'
    * : ''`): the parameter decides which literal, but the value carries none of it.
+   * With `byValue` the assigned value itself must read one of the names.
    */
   private jsNamesFromParams(
     ir: CircleIR,
@@ -2631,6 +2722,7 @@ export class CrossFileResolver {
     params: string[],
     file: string,
     sinkType?: string,
+    byValue = false,
   ): Set<string> {
     const names = new Set<string>(params);
     const seeds = ir.dfg.defs
@@ -2645,8 +2737,9 @@ export class CrossFileResolver {
       const cur = frontier.shift()!;
       for (const ch of ir.dfg.chains ?? []) {
         if (ch.from_def !== cur || visited.has(ch.to_def)) continue;
-        visited.add(ch.to_def);
         const d = defById.get(ch.to_def);
+        if (byValue && lines && d && !jsDefMayHold(d, names, line => lines[line - 1])) continue;
+        visited.add(ch.to_def);
         if (!d || (lines && literalOnlyAssignment(lines[d.line - 1] ?? '', d.variable))) continue;
         // `const p = join(dir, basename(name))`: a sanitizer for the sink's
         // type holds every use of the carried names on that line.
@@ -2757,7 +2850,7 @@ export class CrossFileResolver {
         if (source.type === 'interprocedural_param') continue;
         const sourceVar = source.variable ?? this.inlineSourceLocalDef(ir, source, filePath);
         if (!sourceVar) continue;
-        const reachable = this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+        const reachable = this.inlineSourceReachable(ir, source, sourceVar, filePath);
         for (const call of ir.calls) {
           if (call.location.line < source.line || call.arguments.length < 2) continue;
           const carried = this.carriedArgPositions(ir, call, reachable);
@@ -3412,6 +3505,8 @@ export class CrossFileResolver {
               const sinksInCallee = calleeIdx.sinksByMethod.get(calleeNode.method) ?? [];
 
               for (const sink of sinksInCallee) {
+                if (this.bindsQueryValues(calleeNode.ir, sink)
+                  && !this.jsParamReachesSinkArgs(calleeNode.ir, calleeNode.method, [argIdx], sink, callee.file)) continue;
                 const key = `${matched.origin.file}:${matched.origin.line}→${callee.file}:${sink.line}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
@@ -3734,6 +3829,8 @@ export class CrossFileResolver {
               const calleeIdx = this.getFileIndex(calleeNode.ir);
               const sinksInCallee = calleeIdx.sinksByMethod.get(calleeNode.method) ?? [];
               for (const sink of sinksInCallee) {
+                if (this.bindsQueryValues(calleeNode.ir, sink)
+                  && !this.jsParamReachesSinkArgs(calleeNode.ir, calleeNode.method, [argIdx], sink, callee.file)) continue;
                 const key = `fb:${matched.origin.file}:${matched.origin.line}→${callee.file}:${sink.line}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
@@ -4349,6 +4446,60 @@ export class CrossFileResolver {
     return this.getLocalDefVarAt(ir, source.line);
   }
 
+  /**
+   * The names and defs a source's value reaches. A JS/TS loop header with an
+   * inline source (`for (const [k, v] of Object.entries(req.query))`) binds
+   * every name of its pattern from it, not only the first (#1771). Only the
+   * names the header binds: a local the loop body defines on the same line
+   * (`{ const n = ledger.next(); … }`) is reached only through them.
+   */
+  private inlineSourceReachable(
+    ir: CircleIR,
+    source: TaintSource,
+    sourceVar: string,
+    filePath: string,
+  ): { names: Set<string>; defIds: Set<number> } {
+    if (source.variable || (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript')) {
+      return this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+    }
+    const text = this.sourceLines?.get(filePath)?.[source.line - 1] ?? '';
+    if (!/^\s*for\s*(?:await\s*)?\(/.test(text)) return this.collectTaintReachable(ir, sourceVar, source.line, filePath);
+    // The chains of one line link every use on it to every def on it, so in a
+    // one-line body `const a = v.length; const n = ledger.next()` ties `n` to
+    // `v`. A local the body defines is reached only through a use inside its
+    // own statement (#1846).
+    const admit = jsOneLineChainFilter(ir, source.line, text);
+    const reachable = this.computeTaintReachable(ir, sourceVar, source.line, filePath, admit);
+    for (const d of ir.dfg.defs) {
+      if (d.line !== source.line || d.kind !== 'local' || !d.variable || d.variable === sourceVar) continue;
+      if (!jsLoopBindingAt(text, d.column)) continue;
+      const more = this.computeTaintReachable(ir, d.variable, source.line, filePath, admit);
+      for (const n of more.names) reachable.names.add(n);
+      for (const id of more.defIds) reachable.defIds.add(id);
+    }
+    // A local a one-line body builds from a bound name (`{ const n = 'x' + v;
+    // run(n) }`). The chain walk stops at defs on a line with a cross-file
+    // call, so follow these here.
+    const bodyDefs = ir.dfg.defs.filter(d =>
+      d.line === source.line && d.kind === 'local' && !!d.variable && !jsLoopBindingAt(text, d.column));
+    if (bodyDefs.length === 0) return reachable;
+    const chains = ir.dfg.chains ?? [];
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const d of bodyDefs) {
+        if (reachable.defIds.has(d.id)) continue;
+        if (!chains.some(ch => ch.to_def === d.id && reachable.defIds.has(ch.from_def) && admit(ch))) continue;
+        reachable.defIds.add(d.id);
+        reachable.names.add(d.variable);
+        const more = this.computeTaintReachable(ir, d.variable, source.line, filePath, admit);
+        for (const n of more.names) reachable.names.add(n);
+        for (const id of more.defIds) reachable.defIds.add(id);
+        grew = true;
+      }
+    }
+    return reachable;
+  }
+
   private getLocalDefVarAt(ir: CircleIR, line: number): string | undefined {
     for (const def of ir.dfg.defs) {
       if (def.line === line && def.kind === 'local' && def.variable) return def.variable;
@@ -4442,6 +4593,7 @@ export class CrossFileResolver {
     sourceVar: string,
     sourceLine: number,
     filePath: string,
+    admit?: (chain: DFGChain) => boolean,
   ): { names: Set<string>; defIds: Set<number> } {
     // Seed with the source's OWN def — line-anchored so a later same-named
     // redefinition is not treated as the source (cognium-dev #266). Prefer
@@ -4457,7 +4609,7 @@ export class CrossFileResolver {
       if (named.length > 0) seedDefs = [named[0]];
     }
 
-    const defIds = this.forwardReachableDefs(ir, seedDefs.map(d => d.id), filePath);
+    const defIds = this.forwardReachableDefs(ir, seedDefs.map(d => d.id), filePath, admit);
     const names = new Set<string>([sourceVar]);
     for (const d of defs) {
       if (d.variable && defIds.has(d.id)) names.add(d.variable);
@@ -4476,6 +4628,7 @@ export class CrossFileResolver {
     ir: CircleIR,
     seedDefIds: number[],
     filePath: string,
+    admit?: (chain: DFGChain) => boolean,
   ): Set<number> {
     const defIds = new Set<number>(seedDefIds);
     const chains = ir.dfg.chains;
@@ -4502,6 +4655,7 @@ export class CrossFileResolver {
       const cur = frontier.shift()!;
       for (const ch of chains) {
         if (ch.from_def !== cur || visited.has(ch.to_def)) continue;
+        if (admit && !admit(ch)) continue;
         visited.add(ch.to_def);
         const toLine = lineByDefId.get(ch.to_def);
         if (toLine !== undefined && crossFileCallLines.has(toLine)) continue;
@@ -4555,7 +4709,15 @@ export class CrossFileResolver {
       u => u.line === callLine && u.variable === varName && u.def_id !== null,
     );
     if (!use || use.def_id === null) return false;
-    return !taintDefIds.has(use.def_id);
+    if (taintDefIds.has(use.def_id)) return false;
+    // JS/TS: a use after a loop or branch that may not run has a use record
+    // per reaching def at the same place (`let v = 'x'; for (v of q) {}
+    // run(v)`, #1771). Clobbered only when none of them carries the taint.
+    if (ir.meta.language === 'javascript' || ir.meta.language === 'typescript') {
+      return !ir.dfg.uses.some(u => u.line === callLine && u.column === use.column && u.variable === varName &&
+        u.def_id !== null && taintDefIds.has(u.def_id));
+    }
+    return true;
   }
 
   /**
@@ -5217,4 +5379,120 @@ function sanitizedAssignment(
 function literalOnlyAssignment(line: string, variable: string): boolean {
   const m = new RegExp(`(?:^|[^\\w$.])${escapeRegExp(variable)}\\s*(?::[^=]+)?=(?!=)\\s*(.+?);?\\s*$`).exec(line);
   return m !== null && LITERAL_RHS.test(m[1]!.trim());
+}
+
+/**
+ * For a JS/TS loop written on one line: a chain into a local the body defines
+ * on that line holds only when one statement of the body reads both that
+ * local and the chain's value (`const n = 'x' + v`, `o.q = v`,
+ * `Object.assign(o, { q: v })`), not when they only share the line (#1846).
+ * Chains into the header's names and into other lines are kept.
+ */
+function jsOneLineChainFilter(ir: CircleIR, line: number, text: string): (chain: DFGChain) => boolean {
+  const byId = new Map<number, DFGDef>();
+  for (const d of ir.dfg.defs) byId.set(d.id, d);
+  let headerEnd: number | undefined;
+  for (const d of ir.dfg.defs) {
+    if (d.line !== line) continue;
+    const binding = jsLoopBindingAt(text, d.column);
+    if (binding?.headerEnd !== undefined) { headerEnd = binding.headerEnd; break; }
+  }
+  // The names each statement of the body reads, worked out once for the line.
+  const statements = headerEnd === undefined ? undefined
+    : jsBodyStatements(withoutJsComments(jsCodeLines([text.slice(headerEnd + 1)])[0] ?? '')).map(jsNamesIn);
+  return (chain) => {
+    const to = byId.get(chain.to_def);
+    if (!to || to.line !== line || !to.variable || jsLoopBindingAt(text, to.column)) return true;
+    const from = byId.get(chain.from_def)?.variable;
+    if (!statements || !from) return true;
+    return statements.some(names => names.has(to.variable!) && names.has(from));
+  };
+}
+
+/**
+ * The statements of masked code: split at a `;`, at the braces of a block and
+ * between the declarators of `const` / `let` / `var`, not inside brackets, an
+ * object literal or the body of a function written in a statement.
+ */
+function jsBodyStatements(code: string): string[] {
+  const out: string[] = [];
+  const stack: Array<'paren' | 'object' | 'block'> = [];
+  const parenWords: string[] = [];
+  let closedAfter = '';
+  let current = '';
+  let last = '';
+  const flush = (): void => { if (current.trim() !== '') out.push(...jsDeclarators(current)); current = ''; };
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i]!;
+    const top = stack[stack.length - 1];
+    if (c === '(' || c === '[') {
+      stack.push('paren');
+      parenWords.push(lastWordOf(current));
+      current += c;
+    } else if (c === ')' || c === ']') {
+      if (top === 'paren') { stack.pop(); closedAfter = parenWords.pop() ?? ''; }
+      current += c;
+    } else if (c === '{') {
+      // A block: after `;`, `{`, `}`, at the start, after `else` / `do` / `try` /
+      // `finally`, or after the condition of `if`, `for`, `while`, `switch`,
+      // `catch`. Braces after `=>` or a function's parameters are its body.
+      const block = top !== 'paren' && top !== 'object' && (last === '' || /[;{}]/.test(last)
+        || (last === ')' && /^(?:if|for|while|switch|catch|with)$/.test(closedAfter))
+        || /\b(?:else|do|try|finally)\s*$/.test(current));
+      if (block) { stack.push('block'); flush(); } else { stack.push('object'); current += c; }
+    } else if (c === '}') {
+      if (stack.pop() === 'block') flush(); else current += c;
+    } else if (c === ';' && top !== 'paren' && top !== 'object') flush();
+    else current += c;
+    if (!/\s/.test(c)) last = c;
+  }
+  flush();
+  return out;
+}
+
+/** The word that `text` ends with, before any blanks (`if ` → `if`). */
+function lastWordOf(text: string): string {
+  let end = text.length;
+  while (end > 0 && /\s/.test(text[end - 1]!)) end--;
+  let start = end;
+  while (start > 0 && /[\w$]/.test(text[start - 1]!)) start--;
+  return text.slice(start, end);
+}
+
+/** Masked code (strings blanked) without its `/* … *\/` and `//` comments, so a `;` in one ends nothing. */
+function withoutJsComments(code: string): string {
+  let out = '';
+  for (let i = 0; i < code.length;) {
+    if (code.startsWith('/*', i)) {
+      const end = code.indexOf('*/', i + 2);
+      out += ' ';
+      i = end < 0 ? code.length : end + 2;
+    } else if (code.startsWith('//', i)) break;
+    else out += code[i++];
+  }
+  return out;
+}
+
+/** `const a = 1, n = 2` as one piece per declarator; any other statement whole. */
+function jsDeclarators(statement: string): string[] {
+  if (!/^\s*(?:const|let|var)\s/.test(statement)) return [statement];
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < statement.length; i++) {
+    const c = statement[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ',' && depth === 0) { parts.push(statement.slice(start, i)); start = i + 1; }
+  }
+  parts.push(statement.slice(start));
+  return parts;
+}
+
+/** The names a piece of masked code reads, not counting properties after a `.`. */
+function jsNamesIn(code: string): Set<string> {
+  const names = new Set<string>();
+  // `...v` reads `v`; `o.v` does not.
+  for (const m of code.replace(/\.\.\./g, '   ').matchAll(/(?<![\w$.])[A-Za-z_$][\w$]*/g)) names.add(m[0]);
+  return names;
 }

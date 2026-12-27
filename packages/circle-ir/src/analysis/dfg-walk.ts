@@ -187,13 +187,15 @@ export function inPlaceUpdateSpan(
  * Like `inPlaceUpdateSpan`, and also the value of a JS/TS `x = …` (with an
  * optional type annotation) and the operand of a `for (const x of …)` /
  * `for (const x in …)` loop variable: the value `def` itself is given, apart
- * from other statements on its line.
+ * from other statements on its line. With `keepTest`, the test of a
+ * `test ? a : b` stays in the text.
  */
 export function defValueSpan(
   def: Pick<DFGDef, 'variable' | 'line' | 'column'> | undefined,
   lineAt: (line: number) => string | undefined,
+  keepTest = false,
 ): InPlaceUpdateSpan | undefined {
-  return valueSpan(def, lineAt, ANY_DEF_VALUE);
+  return valueSpan(def, lineAt, ANY_DEF_VALUE, keepTest);
 }
 
 // Group 1: an assignment-like form, which ends at `;` or `,`.
@@ -204,7 +206,9 @@ function valueSpan(
   def: Pick<DFGDef, 'variable' | 'line' | 'column'> | undefined,
   lineAt: (line: number) => string | undefined,
   form: RegExp,
+  keepTest = false,
 ): InPlaceUpdateSpan | undefined {
+  const valueText = keepTest ? (value: string): string => value : withoutTernaryTest;
   if (!def || def.column === undefined) return undefined;
   let s = lineAt(def.line);
   if (!s || !s.startsWith(def.variable, def.column)) return undefined;
@@ -234,9 +238,9 @@ function valueSpan(
         start = i = s.length;
       } else if (c === '(' || c === '[' || c === '{') depth++;
       else if (c === ')' || c === ']' || c === '}') {
-        if (depth-- === 0) return { text: withoutTernaryTest(text + s.slice(start, i)), column, endLine: line };
+        if (depth-- === 0) return { text: valueText(text + s.slice(start, i)), column, endLine: line };
       } else if (assigns && depth === 0 && (c === ';' || c === ',')) {
-        return { text: withoutTernaryTest(text + s.slice(start, i)), column, endLine: line };
+        return { text: valueText(text + s.slice(start, i)), column, endLine: line };
       }
     }
     text += s.slice(start);
@@ -245,7 +249,7 @@ function valueSpan(
     const next = lineAt(line + 1);
     if (next === undefined) { eof = true; break; }
     if (assigns && depth === 0 && quote === null && !isOpenValue(text) && !CONTINUES_VALUE.test(next)) {
-      return { text: withoutTernaryTest(text), column, endLine: line };
+      return { text: valueText(text), column, endLine: line };
     }
     text += '\n';
     s = next;
@@ -254,7 +258,7 @@ function valueSpan(
   }
   // The file ended inside the value, or it ran past the line limit.
   const ended = eof && assigns && depth === 0 && quote === null && !isOpenValue(text);
-  return { text: withoutTernaryTest(text), column, endLine: line, ...(ended ? {} : { open: true as const }) };
+  return { text: valueText(text), column, endLine: line, ...(ended ? {} : { open: true as const }) };
 }
 
 /**

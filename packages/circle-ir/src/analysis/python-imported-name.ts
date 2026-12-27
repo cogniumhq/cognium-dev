@@ -1,7 +1,7 @@
 /** What a name stands for in a Python file, read from its imports. */
 
-/** The source with comments and the text of all strings blanked, offsets kept. */
-function pythonCodeOnly(source: string): string {
+/** The source with comments and, unless `strings` is `keep`, the text of all strings blanked; offsets kept. */
+export function pythonCodeOnly(source: string, strings: 'blank' | 'keep' = 'blank'): string {
   const out: string[] = [];
   let from = 0;
   for (let i = 0; i < source.length; i++) {
@@ -19,6 +19,7 @@ function pythonCodeOnly(source: string): string {
       end = Math.min(source.length, end + (triple ? 3 : source[end] === ch ? 1 : 0));
     }
     if (end < 0) continue;
+    if (ch !== '#' && strings === 'keep') { i = end - 1; continue; }
     out.push(source.slice(from, i), source.slice(i, end).replace(/[^\n]/g, ' '));
     from = end;
     i = end - 1;
@@ -27,10 +28,12 @@ function pythonCodeOnly(source: string): string {
   return out.join('');
 }
 
-const FROM_IMPORT_RE = /^[ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+(\([^)]*\)|(?:[^\n\\]|\\\n)*)/gm;
+/** Matches `from m import …` statements: the module, then the list. */
+export const FROM_IMPORT_RE = /^[ \t]*from[ \t]+([\w.]+)[ \t]+import[ \t]+(\([^)]*\)|(?:[^\n\\]|\\\n)*)/gm;
 const IMPORT_RE = /^[ \t]*import[ \t]+([^\n]*)/gm;
 
-const codeOf = new WeakMap<readonly string[], string>();
+/** The code of a file, and what was asked about its names already. */
+const filesRead = new WeakMap<readonly string[], { code: string; answers: Map<string, boolean> }>();
 
 /**
  * Does `name` mean `target` (`django.shortcuts.render`) wherever the file uses
@@ -38,8 +41,15 @@ const codeOf = new WeakMap<readonly string[], string>();
  * the same name: no other import, function, class, parameter or assignment.
  */
 export function pythonNameIsOnly(lines: readonly string[], name: string, target: string): boolean {
-  let code = codeOf.get(lines);
-  if (code === undefined) codeOf.set(lines, (code = pythonCodeOnly(lines.join('\n'))));
+  let file = filesRead.get(lines);
+  if (!file) filesRead.set(lines, (file = { code: pythonCodeOnly(lines.join('\n')), answers: new Map() }));
+  const question = `${name} ${target}`;
+  let answer = file.answers.get(question);
+  if (answer === undefined) file.answers.set(question, (answer = nameIsOnly(file.code, name, target)));
+  return answer;
+}
+
+function nameIsOnly(code: string, name: string, target: string): boolean {
   let bound = false;
   const binds = (what: string): boolean => {
     if (what === target) bound = true;
@@ -60,7 +70,122 @@ export function pythonNameIsOnly(lines: readonly string[], name: string, target:
   }
   if (!bound) return false;
   const rest = code.replace(FROM_IMPORT_RE, '').replace(IMPORT_RE, '');
-  return !new RegExp(
-    `\\b(?:def|class|as|global|nonlocal)[ \\t]+${name}\\b|\\b(?:def[ \\t]+\\w+[ \\t]*\\(|lambda\\b|for\\b)[^():\\n]*\\b${name}\\b|^[ \\t]*(?:[\\w, \\t(]*,[ \\t]*)?${name}[ \\t]*(?:[,:][^\\n=()]*)?=(?!=)|(?<![\\w.])${name}[ \\t]*:=`, 'm',
-  ).test(rest);
+  if (new RegExp(`\\b(?:def|class|as|global|nonlocal)[ \\t]+${name}\\b`, 'm').test(rest)) return false;
+  if (pythonForLoopBinds(rest, name)) return false;
+  if (pythonDefOrLambdaBindsParameter(rest, name)) return false;
+  if (pythonAssignmentBinds(rest, name)) return false;
+  if (new RegExp(`(?<![\\w.])${name}[ \\t]*:=`, 'm').test(rest)) return false;
+  return true;
+}
+
+function pythonForLoopBinds(code: string, name: string): boolean {
+  return new RegExp(`\\bfor\\b[^\\n]*\\b${name}\\b`).test(code);
+}
+
+/** Split a line on `=` only at parenthesis/bracket depth zero (not `==`, kwargs, or defaults). */
+function pythonSplitTopLevelAssign(line: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ch === '=') {
+      const prev = line[i - 1];
+      const next = line[i + 1];
+      if (prev === '=' || prev === '!' || prev === '<' || prev === '>' || next === '=') continue;
+      parts.push(line.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(line.slice(start));
+  return parts;
+}
+
+/** `name = v`, `x = name = v`, or a typed `name: T = v` on one statement line. */
+function pythonAssignmentBinds(code: string, name: string): boolean {
+  for (const line of code.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const parts = pythonSplitTopLevelAssign(trimmed);
+    if (parts.length < 2) continue;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const lhs = parts[i]!.trim();
+      if (pythonAssignmentTargetName(lhs) === name) return true;
+    }
+  }
+  return false;
+}
+
+function pythonAssignmentTargetName(lhs: string): string | null {
+  const head = lhs.trim();
+  if (!head || head.startsWith('(')) return null;
+  const beforeAnnot = head.split(/[:=]/)[0].trim();
+  const tokens = beforeAnnot.split(/\s+/);
+  return tokens[tokens.length - 1] || null;
+}
+
+function pythonBalancedSlice(code: string, openIndex: number, openCh: string, closeCh: string): string | null {
+  if (code[openIndex] !== openCh) return null;
+  let depth = 0;
+  for (let i = openIndex; i < code.length; i++) {
+    const ch = code[i];
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return code.slice(openIndex + 1, i);
+    }
+  }
+  return null;
+}
+
+/** Parameter named `name` in a def or lambda, including typed signatures and nested parens in defaults. */
+function pythonDefOrLambdaBindsParameter(code: string, name: string): boolean {
+  for (const m of code.matchAll(/\bdef\s+\w+\s*\(/g)) {
+    const openIdx = m.index! + m[0].length - 1;
+    const params = pythonBalancedSlice(code, openIdx, '(', ')');
+    if (params !== null && pythonParamListContains(params, name)) return true;
+  }
+  for (const m of code.matchAll(/\blambda[ \t]+/g)) {
+    let i = m.index! + m[0].length;
+    const start = i;
+    let depth = 0;
+    for (; i < code.length; i++) {
+      const ch = code[i];
+      if (ch === '(' || ch === '[' || ch === '{') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}') depth--;
+      else if (ch === ':' && depth === 0) {
+        if (pythonParamListContains(code.slice(start, i), name)) return true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+function pythonParamListContains(params: string, name: string): boolean {
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i <= params.length; i++) {
+    const ch = params[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if ((ch === ',' || i === params.length) && depth === 0) {
+      const part = params.slice(start, i).trim();
+      if (part && pythonSingleParamName(part) === name) return true;
+      start = i + 1;
+    }
+  }
+  return false;
+}
+
+function pythonSingleParamName(part: string): string | null {
+  const trimmed = part.trim();
+  if (!trimmed || trimmed === '/' || trimmed === '*') return null;
+  if (trimmed.startsWith('**')) return trimmed.slice(2).split(/[:=]/)[0].trim().split(/\s+/)[0] || null;
+  if (trimmed.startsWith('*')) return trimmed.slice(1).split(/[:=]/)[0].trim().split(/\s+/)[0] || null;
+  const head = trimmed.split(/[:=]/)[0].trim();
+  const tokens = head.split(/\s+/);
+  return tokens[tokens.length - 1] || null;
 }

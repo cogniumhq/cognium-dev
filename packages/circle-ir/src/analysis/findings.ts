@@ -28,7 +28,12 @@ import {
 } from './rules.js';
 import { isNonExecutableSourceLine } from './non-executable-lines.js';
 import { pythonImportAliases, xxeRemediation } from './xxe-remediation.js';
-import { ARGV_NO_SHELL_TAG } from './js-spawn-argv.js';
+import {
+  ARGV_NO_SHELL_TAG,
+  JS_SPAWN_METHODS,
+  classifyJsSpawnTaint,
+  stripInMethodSuffix,
+} from './js-spawn-argv.js';
 import { REACT_BLOCKS_JAVASCRIPT_URL_TAG } from './jsx-url-attribute-gate.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import { walkBackwardDefs } from './dfg-walk.js';
@@ -412,6 +417,30 @@ export function generateFindings(
         (source.type === 'interprocedural_param' || source.type === 'constructor_field')
       ) {
         continue;
+      }
+
+      // cognium-dev#1810 / cognium-ai#1663 — spawn-family proximity pairings
+      // reuse the same shape gate as taint flows: env spread in `options` only
+      // is not command injection, even when no flow was emitted.
+      if (
+        (language === 'javascript' || language === 'typescript') &&
+        proximityHit &&
+        sink.type === 'command_injection' &&
+        sink.method &&
+        JS_SPAWN_METHODS.has(sink.method) &&
+        sourceCode
+      ) {
+        const carriers: string[] = [];
+        if (source.variable) carriers.push(source.variable);
+        if (source.location) carriers.push(stripInMethodSuffix(source.location));
+        const shape = classifyJsSpawnTaint(
+          sourceCode,
+          sink.line,
+          sink.method,
+          carriers,
+          source.type === 'env_input',
+        );
+        if (shape === 'options-only') continue;
       }
 
       // cognium-dev#387 — Java: a proximity-only pairing (no def-use chain

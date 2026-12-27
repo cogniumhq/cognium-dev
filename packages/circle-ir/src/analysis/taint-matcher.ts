@@ -4,6 +4,8 @@
  * Matches method calls and annotations against taint configurations.
  */
 
+import { bindsArray } from './bound-query.js';
+import type { RawQueryText } from './raw-query-text.js';
 import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
@@ -18,9 +20,11 @@ import type { TaintConfig, SourcePattern, SinkPattern, SanitizerPattern } from '
 import type { TypeHierarchyResolver } from '../resolution/type-hierarchy.js';
 import { getDefaultConfig } from './config-loader.js';
 import { javaReplaceCrLfCoverage } from './java-crlf-strip.js';
-import { jsChainTextAt, jsReplaceChainVerdict } from './js-crlf-strip.js';
+import { jsChainTextAt, jsReplaceChainVerdict, jsReplaceStripCredit } from './js-crlf-strip.js';
+import { jsNarrowLibraryCovers, jsNarrowLibraryNames } from './js-html-only-library.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from './constant-propagation/patterns.js';
 import { jsHelperCallCleansHtml } from './js-html-escape-helper.js';
+import type { JsCallPlace, JsWrapperLookup } from './js-sanitizer-wrapper.js';
 import {
   resolveIdentifierType,
   resolveCallReturnType,
@@ -116,6 +120,8 @@ export function analyzeTaint(
   language?: SupportedLanguage,
   code?: string,
   imports?: ReadonlyArray<ImportInfo>,
+  jsWrappers?: JsWrapperLookup,
+  rawQuery?: RawQueryText,
 ): Taint {
   const sourceLines = code !== undefined ? code.split('\n') : undefined;
   const sources = findSources(calls, types, config.sources, sourceLines, language, imports);
@@ -124,10 +130,10 @@ export function analyzeTaint(
   sinkPatterns = expandIndirectEvalAliases(sinkPatterns, sourceLines, language);
   const jsBindings =
     language === 'javascript' || language === 'typescript' ? jsModuleBindings(imports) : undefined;
-  const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types, jsBindings);
+  const sinks = findSinks(calls, sinkPatterns, typeHierarchy, language, sourceLines, types, jsBindings, rawQuery);
   const gatedSinks =
     language === 'csharp' ? dropCSharpObjectCarriedWaypoints(sinks, calls) : sinks;
-  const sanitizers = findSanitizers(calls, types, config.sanitizers, sourceLines, language);
+  const sanitizers = findSanitizers(calls, types, config.sanitizers, sourceLines, language, jsWrappers);
 
   return { sources, sinks: gatedSinks, sanitizers };
 }
@@ -1079,7 +1085,7 @@ function isInterproceduralTaintableType(
  * - jdbcTemplate.query("SELECT ... WHERE id = ?", mapper)  — Java Spring
  * - stmt.executeQuery("SELECT ... WHERE id = ?")           — Java PreparedStatement
  */
-function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern): boolean {
+function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern, language: string | undefined, rawQuery?: RawQueryText): boolean {
   // Only applies to SQL injection sinks
   if (pattern.type !== 'sql_injection') return false;
 
@@ -1106,29 +1112,36 @@ function isParameterizedQueryCall(call: CallInfo, pattern: SinkPattern): boolean
       ? call.arguments.length >= 2
       : call.arguments.some(a => a.position > queryPos);
     if (hasPlaceholders && !hasConcatenation && hasBoundArg) {
-      return true;
+      return !rawQuery?.(call, queryPos);
     }
   }
 
-  // Existing check: second arg is a non-empty array literal [params]
-  // (Node.js `db.query(sql, [id])` shape). An **empty** array literal `[]`
-  // is not evidence of a parameterized query — the driver cannot bind any
-  // values, so if `sql` was assembled with string interpolation the call
-  // is still injectable. #251 pinning: `conn.execute(&sql, [])` on
-  // rusqlite where `sql` is `format!("... {}", user_id)` MUST still fire.
-  if (call.arguments.length >= 2) {
-    const secondArg = call.arguments.find(a => a.position === 1);
-    if (secondArg?.expression) {
-      const expr = secondArg.expression.trim();
-      // Reject an empty array literal (possibly with whitespace inside).
-      // Genuine parameterized-query calls always pass ≥1 bound value.
-      if (expr.startsWith('[') && !/^\[\s*\]$/.test(expr)) {
-        return true;
-      }
-    }
-  }
+  // The values of a non-empty array are bound; the query text beside them is
+  // judged on its own (#1893): in JS/TS it has to be fixed, in Python, Go and
+  // Rust it counts when a request value is seen to be written into it.
+  return bindsArray(call) && (isJsLanguage(language) ? isFixedText(queryArg) : !rawQuery?.(call, queryPos));
+}
 
-  return false;
+function isJsLanguage(language: string | undefined): boolean {
+  return language === 'javascript' || language === 'typescript';
+}
+
+/** One JS/TS string literal and nothing else: not `'a' + x + 'b'` or a template with a `${`. */
+function isFixedText(arg: ArgumentInfo | undefined): boolean {
+  const text = (arg?.expression ?? arg?.literal ?? '').trim();
+  return /^(?:"(?:[^"\\]|\\[^])*"|'(?:[^'\\]|\\[^])*'|`(?:[^`\\$]|\\[^]|\$(?!\{))*`)$/.test(text);
+}
+
+/**
+ * The dangerous arguments of a sink call. For a JS/TS query beside an array of
+ * bound values, the query text only (#1893).
+ */
+function dangerousPositions(call: CallInfo, pattern: SinkPattern, language: string | undefined): number[] {
+  const positions = pattern.arg_positions;
+  if (pattern.type !== 'sql_injection' || !isJsLanguage(language) || !bindsArray(call)) return positions;
+  const query = positions?.length ? Math.min(...positions) : 0;
+  // The array is itself the argument that the sink names.
+  return query === 1 ? positions : [query];
 }
 
 /**
@@ -2651,6 +2664,9 @@ function localMapReceiverDoesNotEscape(lines: string[], recv: string): boolean {
   return true;
 }
 
+/** The `Map` methods that store their second argument (#1855). */
+const JS_MAP_WRITES: ReadonlySet<string> = new Set(['set', 'getOrInsert', 'getOrInsertComputed']);
+
 /** True when `receiver` is declared as `new Map()` / typed Map in this file (#985, #900). */
 function isJsMapTypedReceiver(
   receiver: string | null | undefined,
@@ -2952,12 +2968,12 @@ function classifyGoDestinationType(decl: GoLocalDeclResult): 'safe' | 'unsafe' |
 }
 
 /**
- * #456 — true when a Go `fmt.Fprint` / `Fprintf` / `Fprintln` xss sink's
- * writer (arg[0]) does NOT resolve to an `http.ResponseWriter` parameter of
- * the enclosing function. Only the plain identifier form is recognised (`w`,
- * `rw`, `resp`); the signature may wrap, so up to four lines from the nearest
- * preceding `func` are joined before matching. Anything else — a field, a
- * call result, a shadowed name — is treated as not a response writer.
+ * #456 — true when a Go response-body xss sink's writer (arg[0]) does NOT
+ * resolve to an `http.ResponseWriter` parameter of the enclosing function.
+ * Covers `fmt.Fprint*` and `io.WriteString`. Only the plain identifier form is
+ * recognised (`w`, `rw`, `resp`); the signature may wrap, so up to four lines
+ * from the nearest preceding `func` are joined before matching. Anything else —
+ * a field, a call result, a shadowed name — is treated as not a response writer.
  */
 function isGoFprintToNonResponseWriter(
   call: CallInfo,
@@ -2966,8 +2982,12 @@ function isGoFprintToNonResponseWriter(
   sourceLines: string[] | undefined,
 ): boolean {
   if (language !== 'go') return false;
-  if (pattern.type !== 'xss' || pattern.class !== 'fmt') return false;
-  if (!/^Fprint(?:f|ln)?$/.test(call.method_name)) return false;
+  if (pattern.type !== 'xss') return false;
+  const isFmtFprint =
+    pattern.class === 'fmt' && /^Fprint(?:f|ln)?$/.test(call.method_name);
+  const isIoWriteString =
+    pattern.class === 'io' && call.method_name === 'WriteString';
+  if (!isFmtFprint && !isIoWriteString) return false;
   if (!sourceLines) return true;
   const writer = call.arguments.find(a => a.position === 0);
   const name = (writer?.expression ?? '').trim();
@@ -3271,6 +3291,7 @@ function findSinks(
   sourceLines?: string[],
   types?: TypeInfo[],
   jsBindings?: JsModuleBindings,
+  rawQuery?: RawQueryText,
 ): TaintSink[] {
   // #254 T2#7: pre-filter patterns by language once at function entry.
   // Previously the same language check ran inside `matchesSinkPattern`
@@ -3316,6 +3337,7 @@ function findSinks(
         (pattern.type === 'cache_poisoning' &&
           pattern.class === 'Map' &&
           pattern.method === 'set' &&
+          JS_MAP_WRITES.has(call.method_name) &&
           isJsMapTypedReceiver(call.receiver, sourceLines));
       if (patternMatches) {
         // Shared-cache writes only — drop function-local Maps that never escape (#900 S1).
@@ -3331,7 +3353,7 @@ function findSinks(
           const recv = (lastDot >= 0 ? raw.slice(lastDot + 1) : raw).trim();
           // Top-level binding only — indented `const x = new Map()` inside a function is local.
           const moduleScope = sourceLines.some((l) =>
-            new RegExp(`^(?:export\\s+)?(?:const|let|var)\\s+${recv}\\s*=`).test(l),
+            new RegExp(`^(?:export\\s+)?(?:const|let|var)\\s+${recv}\\s*(?::[^=]*)?=`).test(l),
           );
           if (!moduleScope && localMapReceiverDoesNotEscape(sourceLines, recv)) {
             continue;
@@ -3349,7 +3371,7 @@ function findSinks(
         }
 
         // Skip parameterized queries (safe pattern for SQL injection)
-        if (isParameterizedQueryCall(call, pattern)) {
+        if (isParameterizedQueryCall(call, pattern, language, rawQuery)) {
           continue;
         }
 
@@ -3740,7 +3762,7 @@ function findSinks(
             callColumn: call.location.column,
             confidence,
             method: call.method_name,
-            argPositions: pattern.arg_positions,
+            argPositions: dangerousPositions(call, pattern, language),
             class: simpleClass,
           });
         }
@@ -3770,6 +3792,11 @@ function matchesSourcePattern(
   // Method-based matching
   if (pattern.method) {
     if (call.method_name !== pattern.method) {
+      return false;
+    }
+
+    // `this.requests.post(url, body)` sends a request; `request.post()` of AdonisJS reads one.
+    if (pattern.method === 'post' && call.arguments.length > 0 && (language === 'javascript' || language === 'typescript')) {
       return false;
     }
 
@@ -5064,12 +5091,16 @@ export function isInDangerousPosition(
 /** Node `path` calls that build or tidy a path without confining it. */
 const JS_PATH_NON_SANITIZERS = new Set(['normalize', 'resolve']);
 
+/** JS/TS: a wrapper with more definitions, or more calls behind it, is generated code and gets no credit. */
+const MAX_CALLS_BEHIND_WRAPPER = 12;
+
 function findSanitizers(
   calls: CallInfo[],
   types: TypeInfo[],
   allPatterns: SanitizerPattern[],
   sourceLines?: string[],
   language?: SupportedLanguage,
+  jsWrappers?: JsWrapperLookup,
 ): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
   // A pattern scoped to other languages (`languages: ['rust']`) does not apply.
@@ -5082,8 +5113,16 @@ function findSanitizers(
     if (language === 'javascript' || language === 'typescript' || language === 'tsx') {
       // #562: the class-less `replace` row credits log_injection; keep it only
       // when the literal chain strips both CR and LF, or cannot be decided.
-      const verdict = jsReplaceChainVerdict(jsChainTextAt(sourceLines, call.location.line, call.location.column));
-      return verdict === 'leaves-crlf' ? [] : null;
+      const chain = jsChainTextAt(sourceLines, call.location.line, call.location.column);
+      const verdict = jsReplaceChainVerdict(chain);
+      if (verdict === 'undecided') return null;
+      // #1778: a replace is judged by what it leaves. A chain that strips both
+      // CR and LF cleans log_injection and crlf; an allow-list strip
+      // (`/[^a-z0-9]/g`, `/\D/g`) cleans the sink types none of its kept
+      // characters matter to.
+      const credit = new Set<SinkType>(verdict === 'strips-crlf' ? ['log_injection', 'crlf'] : []);
+      for (const type of jsReplaceStripCredit(chain)) credit.add(type);
+      return [...credit];
     }
     return null;
   };
@@ -5115,7 +5154,8 @@ function findSanitizers(
   // #589: wrappers whose single inner call is a context-specific HTML encoder
   // (every same-named wrapper, so an overload cannot lend its credit).
   const wrapperEncoderOnly = new Map<string, boolean>();
-  for (const type of types) {
+  // JS/TS with a syntax tree: `jsWrapperCredit` below reads the returns instead (#1842).
+  for (const type of jsWrappers ? [] : types) {
     for (const method of type.methods) {
       const bodySize = method.end_line - method.start_line;
       if (bodySize < 0 || bodySize > 2) continue;
@@ -5306,31 +5346,43 @@ function findSanitizers(
             ? findJsNoopHelpers(types, sourceLines)
             : new Set<string>();
   const jsLikeLanguage = language === 'javascript' || language === 'typescript' || language === 'tsx';
+  // #1778: names bound to DOMPurify and other one-purpose libraries, read once.
+  let narrowLibraries: Map<string, readonly string[]> | undefined;
 
-  // Check method calls for sanitizer methods
-  for (const call of calls) {
+  // #1778: `decodeURIComponent(x.replace(/[\r\n]/g, ''))` turns `%0d%0a`
+  // back into CR LF, and `decodeURIComponent(encodeURIComponent(x))` is `x`:
+  // a sanitizer called inside a URL decode cleans nothing.
+  const jsDecodes = jsLikeLanguage ? calls.filter(c => JS_URL_DECODERS.has(c.method_name) && c.arguments.length > 0) : [];
+  const insideJsDecode = (call: CallInfo): boolean => jsDecodes.some(d =>
+    d !== call && d.location.line === call.location.line && d.location.column < call.location.column &&
+    callsName(d.arguments[0]!.expression, call.method_name));
+
+  // What a call counts as by its own name and receiver.
+  const creditOf = (call: CallInfo): TaintSanitizer[] => {
+    const credited: TaintSanitizer[] = [];
+    if (jsDecodes.length > 0 && insideJsDecode(call)) return credited;
     // Check if this call is to a method with @sanitizer annotation
     if (sanitizerMethods.has(call.method_name)) {
-      sanitizers.push({
+      credited.push({
         type: 'javadoc_sanitizer',
         method: formatSanitizerMethod(call),
         line: call.location.line,
         sanitizes: ['xss', 'sql_injection', 'path_traversal', 'command_injection', 'ssrf'], // Generic sanitizer removes all
       });
-      continue; // Skip pattern matching - already added as sanitizer
+      return credited; // Skip pattern matching - already added as sanitizer
     }
 
     const replaceCredit = javaReplace(call);
     if (replaceCredit) {
       if (replaceCredit.length > 0) {
-        sanitizers.push({
+        credited.push({
           type: 'method_call',
           method: formatSanitizerMethod(call),
           line: call.location.line,
           sanitizes: replaceCredit,
         });
       }
-      continue;
+      return credited;
     }
 
     for (const pattern of patterns) {
@@ -5349,6 +5401,16 @@ function findSanitizers(
           continue;
         }
         let removes = pattern.removes;
+        // #1778: a class-less row credits a helper by name (`sanitize` also for
+        // SQL); a call into DOMPurify or `sanitize-filename` cleans only HTML or
+        // a file name.
+        if (!pattern.class && jsLikeLanguage && sourceLines) {
+          const covers = jsNarrowLibraryCovers(narrowLibraries ??= jsNarrowLibraryNames(sourceLines), call.receiver, call.method_name);
+          if (covers && removes.some(r => !covers.includes(r))) {
+            removes = removes.filter(r => covers.includes(r));
+            if (removes.length === 0) continue;
+          }
+        }
         // A same-file helper named like an HTML escape (`escapeHtml`) is credited
         // for XSS only where what it escapes covers the place its result is
         // written: a DOM-text escape (`& < >`) inside `alt="…"` is not
@@ -5359,13 +5421,78 @@ function findSanitizers(
           removes = removes.filter(r => r !== 'xss');
           if (removes.length === 0) continue;
         }
-        sanitizers.push({
+        credited.push({
           type: determineSanitizerType(pattern),
           method: formatSanitizerMethod(call),
           line: call.location.line,
           sanitizes: removes,
         });
       }
+    }
+    return credited;
+  };
+
+  // Check method calls for sanitizer methods
+  for (const call of calls) sanitizers.push(...creditOf(call));
+
+  // #1842: a call of a function of this file that only returns what sanitizers
+  // return cleans what each of them cleans.
+  if (jsWrappers) {
+    const at = (p: JsCallPlace): string => `${p.line}:${p.column}:${p.method}`;
+    const placeOf = (c: CallInfo): JsCallPlace => ({ method: c.method_name, line: c.location.line, column: c.location.column });
+    const byPlace = new Map<string, CallInfo>();
+    for (const c of calls) {
+      const key = at(placeOf(c));
+      // In `s.replace(…).replace(…)` both calls start at `s`; the outer one is returned.
+      if ((byPlace.get(key)?.receiver ?? '').length <= (c.receiver ?? '').length) byPlace.set(key, c);
+    }
+    type WrapperCredit = { removes: SinkType[]; encoder: boolean } | undefined;
+    /**
+     * What a call of a wrapper cleans, and whether only HTML encoders do it;
+     * undefined for another call. `seen` has the calls behind the first one: a
+     * wrapper that ends in itself has no credit, and neither has a long tangle.
+     */
+    const wrapperCredit = (call: CallInfo, seen: Map<string, WrapperCredit>): WrapperCredit => {
+      const key = at(placeOf(call));
+      if (seen.has(key)) return seen.get(key);
+      seen.set(key, undefined);
+      const credit = seen.size > MAX_CALLS_BEHIND_WRAPPER ? undefined : returnedCredit(call, seen);
+      seen.set(key, credit);
+      return credit;
+    };
+    const returnedCredit = (call: CallInfo, seen: Map<string, WrapperCredit>): WrapperCredit => {
+      const meant = jsWrappers(placeOf(call));
+      if (meant.length === 0 || meant.length > MAX_CALLS_BEHIND_WRAPPER) return undefined;
+      let removes: SinkType[] | undefined;
+      let encoder = true;
+      for (const wrapper of meant) {
+        if (!wrapper) return undefined;
+        for (const place of wrapper.returned) {
+          const inner = byPlace.get(at(place));
+          if (!inner) return undefined;
+          const through = wrapperCredit(inner, seen);
+          let cleans = through?.removes ?? creditOf(inner).flatMap(c => c.sanitizes);
+          // As for the helper itself: does what it escapes cover this place?
+          if (!through && !inner.receiver && cleans.includes('xss') && sourceLines
+              && !jsHelperCallCleansHtml(jsCodeOf(sourceLines), sourceLines, inner.method_name, call.location.line, call.location.column)) {
+            cleans = cleans.filter(t => t !== 'xss');
+          }
+          removes = [...new Set(removes ? removes.filter(t => cleans.includes(t)) : cleans)];
+          encoder &&= through ? through.encoder : wrapper.params === 1 && HTML_CONTEXT_ENCODER_METHODS.has(inner.method_name);
+        }
+      }
+      return removes && removes.length > 0 ? { removes, encoder } : undefined;
+    };
+    for (const call of calls) {
+      if (insideJsDecode(call)) continue;
+      const credit = wrapperCredit(call, new Map());
+      if (!credit) continue;
+      sanitizers.push({
+        type: credit.encoder ? 'derived_html_encoder' : 'derived_wrapper',
+        method: formatSanitizerMethod(call),
+        line: call.location.line,
+        sanitizes: credit.removes,
+      });
     }
   }
 
@@ -5388,6 +5515,21 @@ function findSanitizers(
   }
 
   return sanitizers;
+}
+
+/** JS/TS calls that undo URL encoding (`querystring.unescape` too). */
+const JS_URL_DECODERS: ReadonlySet<string> = new Set(['decodeURIComponent', 'decodeURI', 'unescape']);
+
+/** Does `text` call a function or method named `name` (`name(`, `.name (`)? */
+function callsName(text: string, name: string): boolean {
+  const isIdent = (c: string | undefined): boolean => c !== undefined && /[\w$]/.test(c);
+  for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) {
+    if (isIdent(text[at - 1])) continue;
+    let i = at + name.length;
+    while (text[i] === ' ' || text[i] === '\t') i++;
+    if (text[i] === '(') return true;
+  }
+  return false;
 }
 
 /**

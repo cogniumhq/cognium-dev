@@ -98,7 +98,8 @@ import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } fro
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
 import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
-import { dropJsTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
+import { dropNoSqlSinks, familiesOnSqlOnly } from './analysis/sql-only-project.js';
+import { dropTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
 import { dropEscapesExplainedByTaintPaths } from './analysis/explained-escape-gate.js';
 import { reportTemplateInjection, ruleSinkType } from './analysis/template-injection.js';
@@ -121,7 +122,16 @@ import {
 import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows, reactBlocksJavascriptUrls } from './analysis/jsx-url-attribute-gate.js';
 import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
+import { lazyJsBindings } from './analysis/js-bindings.js';
+import { jsOtherVariable } from './analysis/js-other-variable.js';
+import { jsParamReach } from './analysis/js-param-reach.js';
+import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
+import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
+import { rawQueryText } from './analysis/raw-query-text.js';
+import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
+import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
+import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
 import { findFlaskAuthzFlows, pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
 import {
   dropFieldPickedMassAssignmentFlows, findJsMassAssignment, jsOrmEvidence, jsWholeBodyArgument, JS_MASS_ASSIGNMENT_SINK,
@@ -137,6 +147,8 @@ import { projectExpressHandlers } from './analysis/js-express-handlers.js';
 import type { ScriptBlockResult } from './analysis/html/html-merge.js';
 
 // Pass classes
+import { jsLineValues } from './analysis/js-line-values.js';
+import { jsSanitizerWrappers } from './analysis/js-sanitizer-wrapper.js';
 import { TaintMatcherPass } from './analysis/passes/taint-matcher-pass.js';
 import { ConstantPropagationPass } from './analysis/passes/constant-propagation-pass.js';
 import { LanguageSourcesPass } from './analysis/passes/language-sources-pass.js';
@@ -144,6 +156,7 @@ import { SourceSemanticsPass } from './analysis/passes/source-semantics-pass.js'
 import { LibraryProfileSourceGatePass } from './analysis/passes/library-profile-source-gate-pass.js';
 import { MyBatisAnnotationSqlSinkPass } from './analysis/passes/mybatis-annotation-sql-sink-pass.js';
 import {
+  isImplicitlyAnchoredAllowlistRegex,
   SinkFilterPass,
   javaProjectOpensResponseStream,
   filterCleanVariableSinks,
@@ -231,7 +244,9 @@ import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
+import { isMinifiedBuild } from './analysis/passes/_source-text.js';
 import { CsrfProtectionDisabledPass } from './analysis/passes/csrf-protection-disabled-pass.js';
+import { pythonStarNames, type PythonStarNames } from './analysis/python-star-imports.js';
 import { pythonFixedImports, type PythonFixedImports } from './analysis/python-project-constants.js';
 import { XmlEntityExpansionPass } from './analysis/passes/xml-entity-expansion-pass.js';
 import { MassAssignmentPass } from './analysis/passes/mass-assignment-pass.js';
@@ -259,6 +274,9 @@ import {
 } from './analysis/scalar-derivation.js';
 import { constTableLookupDefIds } from './analysis/const-table-lookup.js';
 import { honoEnvDefIds } from './analysis/hono-env.js';
+import { guardedValues } from './analysis/guarded-values.js';
+import { goHostEncoderRows } from './analysis/go-encoded-host.js';
+import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
 import type { ConstantPropagatorResult } from './analysis/passes/constant-propagation-pass.js';
@@ -610,6 +628,16 @@ export interface AnalyzerOptions {
    * a write in another file is not seen.
    */
   pythonFixedImports?: PythonFixedImports;
+
+  /**
+   * Python: the files where a star import of another project module replaces
+   * the framework's `url_for` or `reverse` (`pythonStarNames(files)`), so that
+   * a redirect to what it returns need not stay on the site. `analyzeProject`
+   * sets it from its files when the caller leaves it unset; a caller that
+   * passes `analyzeFile` sets it itself. Omitted: a star import replaces
+   * nothing.
+   */
+  pythonStarNames?: PythonStarNames;
 
   /**
    * Enable the Tier 1/2/3 entry-point classifier gate that suppresses
@@ -1635,9 +1663,15 @@ async function analyzeFile(
   const pipeline = new AnalysisPipeline();
 
   // Core taint analysis passes (always enabled)
-  pipeline.add(new TaintMatcherPass());
+  const jsNames = language === 'javascript' || language === 'typescript' ? lazyJsBindings(tree.rootNode) : undefined;
+  pipeline.add(new TaintMatcherPass(
+    jsNames && jsSanitizerWrappers(tree.rootNode, jsNames),
+    language === 'go' ? goHostEncoderRows(tree.rootNode, code) : undefined,
+    jsNames && jsLineValues(tree.rootNode),
+    rawQueryText(tree.rootNode, language),
+  ));
   pipeline.add(new ConstantPropagationPass(tree));
-  pipeline.add(new LanguageSourcesPass(storedContent));
+  pipeline.add(new LanguageSourcesPass(storedContent, jsNames && jsHostAllowlistSanitizers(tree.rootNode, code, jsNames)));
   // cognium-dev #138: tags sources with constant/spi/demoPath booleans;
   // consumed by findings.ts:sourceSemanticsAllowed (via
   // TaintPropagationPass) and by scan-secrets-pass demo-path downgrade.
@@ -1658,7 +1692,13 @@ async function analyzeFile(
     pipeline.add(new MyBatisAnnotationSqlSinkPass());
   pipeline.add(new SinkFilterPass(
     options.javaOpensResponseStream === true,
-    language === 'javascript' || language === 'typescript' ? jsResponseDataSinkLines(tree.rootNode, code) : undefined,
+    jsNames && jsResponseDataSinkLines(tree.rootNode, code),
+    jsNames && jsCheckedValues(jsNames),
+    jsNames && jsLookalikeCalls(tree.rootNode, jsNames),
+    language === 'java' || language === 'python'
+      ? guardedValues(tree.rootNode, language, isImplicitlyAnchoredAllowlistRegex) : undefined,
+    options.pythonStarNames?.get(filePath),
+    jsNames && jsCommandTakesAsProgram(jsNames),
   ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
   // with the curated <Class>#<method> registry (configs/sink-semantics.json).
@@ -1738,9 +1778,11 @@ async function analyzeFile(
   if (!disabledPasses.has('library-profile-source-gate'))
     pipeline.add(new LibraryProfileSourceGatePass());
 
-  pipeline.add(new TaintPropagationPass());
+  pipeline.add(new TaintPropagationPass(jsNames && jsOtherVariable(jsNames)));
   pipeline.add(new InterproceduralPass({
     enableEntryPointGate: options.enableEntryPointGate ?? true,
+    jsFixedArgument: jsNames && jsFixedArguments(jsNames),
+    jsParamReach: jsNames && jsParamReach(tree.rootNode, jsNames),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
@@ -1749,7 +1791,7 @@ async function analyzeFile(
   // handlers are exempt (see the pass header). Runs post-InterproceduralPass
   // so it filters the authoritative flow list; sources are left intact.
   if (!disabledPasses.has('param-source-flow-gate'))
-    pipeline.add(new ParamSourceFlowGatePass(options.speculativeParamSources === true));
+    pipeline.add(new ParamSourceFlowGatePass(options.speculativeParamSources === true, jsNames && jsFixedArguments(jsNames)));
   // Python log_injection: drop flows that reach the log call only as len(x),
   // json.dumps(x) or the keys of a **kwargs dict (value shape, not content).
   if (!disabledPasses.has('value-shape-flow-gate'))
@@ -1906,6 +1948,14 @@ async function analyzeFile(
   taint.sources = taint.sources.filter(s => !isCommentOnlyLine(s.line));
   if (taint.flows) {
     taint.flows = taint.flows.filter(f => !isCommentOnlyLine(f.sink_line) && !isCommentOnlyLine(f.source_line));
+  }
+
+  // #1793: a sink call that reads only values proven to hold no request data
+  // (a `const` with a literal value, or the only parameter of an inline
+  // callback over a literal array) is clean, though it reads a same-named
+  // binding of the source variable.
+  if ((language === 'javascript' || language === 'typescript') && taint.flows && taint.flows.length > 0) {
+    taint.flows = dropJsShadowedNameFlows(taint.flows, taint.sources, taint.sinks, tree.rootNode);
   }
 
   // `<a href={x}>` / `<iframe src={x}>` / `<script src={x}>` are sinks for
@@ -2070,13 +2120,31 @@ async function analyzeFile(
     : coalescedFindings;
   const dedupedFindings = dropFindingsWithFlow(dedupeFindingsByRuleFileLine(versionGatedFindings), taint.flows ?? []);
 
+  // Minified JavaScript is build output, mostly a library somebody else wrote.
+  // Its short names collide, so matches by name are noise, and nobody can fix
+  // a line of it. It yields no taint; only credentials in it are reported.
+  // What a script does when it is loaded stays too: a dropper hides in such files.
+  // It takes the name and the long rows: `rate-min.js` is code somebody wrote, and
+  // a long row under another name may be data.
+  const minified = (language === 'javascript' || language === 'typescript') && isMinifiedBuild(filePath, code);
+  if (minified) {
+    meta.minified = true;
+    taint.sources = [];
+    taint.sinks = [];
+    taint.sanitizers = [];
+    taint.flows = [];
+  }
+  const reportedFindings = minified
+    ? dedupedFindings.filter(f => f.rule_id.startsWith('hardcoded-credential') || f.rule_id === 'module-side-effect')
+    : dedupedFindings;
+
   // #142 defensive per-file finding cap. If a file produces more than
   // `cap` findings, drop the individual results and emit a single
   // `saturated-file` advisory in their place. Default cap = 1000;
   // `perFileFindingCap: 0` disables.
   const cappedFindings = applyPerFileFindingCap(
     filePath,
-    dedupedFindings,
+    reportedFindings,
     options.perFileFindingCap ?? DEFAULT_PER_FILE_FINDING_CAP,
   );
 
@@ -2228,6 +2296,48 @@ async function keepWholeBodyMassAssignmentPaths(
     return kept;
   } finally {
     for (const t of trees.values()) disposeTree(t);
+  }
+}
+
+/**
+ * JS/TS (#1893): without the cross-file paths into a query with an array of
+ * bound values whose text the call decides by fixed texts alone, as in
+ * `repo.list(COLUMNS[req.query.sort] || 'name', req.query.id)`.
+ */
+async function dropFixedQueryPaths(projectGraph: ProjectGraph, paths: TaintPath[], sourceLines: Map<string, string[]>): Promise<TaintPath[]> {
+  const trees = new Map<string, { tree: Tree; isFixed: JsFixedArgument }>();
+  try {
+    const kept: TaintPath[] = [];
+    for (const p of paths) {
+      const drop = p.sink.type === 'sql_injection' && await givesFixedQuery(p);
+      if (!drop) kept.push(p);
+    }
+    return kept;
+  } finally {
+    for (const { tree } of trees.values()) disposeTree(tree);
+  }
+
+  async function givesFixedQuery(p: TaintPath): Promise<boolean> {
+    const graph = projectGraph.getGraph(p.sink.file);
+    const code = sourceLines.get(p.sink.file)?.join('\n');
+    const call = p.hops.filter(h => h.file !== p.sink.file).pop();
+    const lines = call && sourceLines.get(call.file);
+    if (!graph || code === undefined || !lines) return false;
+    const sinks = graph.ir.taint.sinks.filter(s => s.type === p.sink.type && s.line === p.sink.line && boundQueryText(graph, s) !== undefined);
+    const method = graph.ir.types.flatMap(t => t.methods)
+      .filter(m => m.start_line <= p.sink.line && p.sink.line <= m.end_line)
+      .sort((a, b) => b.start_line - a.start_line)[0];
+    if (sinks.length === 0 || !method) return false;
+    let caller = trees.get(call.file);
+    if (!caller) {
+      const language = projectGraph.getIR(call.file)?.meta.language;
+      if (language !== 'javascript' && language !== 'typescript') return false;
+      const tree = await parse(lines.join('\n'), /\.[jt]sx$/i.test(call.file) ? 'tsx' : language);
+      caller = { tree, isFixed: jsFixedArguments(lazyJsBindings(tree.rootNode)) };
+      trees.set(call.file, caller);
+    }
+    const { isFixed } = caller;
+    return sinks.every(s => onlyBindsParameters(graph, code, method, s, index => isFixed(method.name, call.line - 1, index)));
   }
 }
 
@@ -2437,10 +2547,16 @@ export async function analyzeForAPI(
   // #1728: no C taint rules exist yet; unscoped patterns would match C calls by bare name.
   const taint: Taint = language === 'c'
     ? { sources: [], sinks: [], sanitizers: [] }
-    : analyzeTaint(calls, types, config, undefined, language, code);
+    : analyzeTaint(calls, types, config, undefined, language, code, undefined,
+      language === 'javascript' || language === 'typescript' ? jsSanitizerWrappers(tree.rootNode, lazyJsBindings(tree.rootNode)) : undefined,
+      rawQueryText(tree.rootNode, language));
 
   // Filter sinks in dead code
   let filteredSinks = taint.sinks.filter(sink => !constPropResult.unreachableLines.has(sink.line));
+  if ((language === 'javascript' || language === 'typescript') && isMinifiedBuild(filePath, code)) {
+    taint.sources = [];
+    filteredSinks = [];
+  }
 
   // Filter sinks whose arguments are proven clean (string literals, constants, etc.)
   filteredSinks = filterCleanVariableSinks(
@@ -2454,7 +2570,8 @@ export async function analyzeForAPI(
   );
 
   // Filter sinks wrapped by sanitizers on the same line
-  filteredSinks = filterSanitizedSinks(filteredSinks, taint.sanitizers ?? [], calls, taint.sources);
+  filteredSinks = filterSanitizedSinks(filteredSinks, taint.sanitizers ?? [], calls, taint.sources, language,
+    language === 'javascript' || language === 'typescript' ? jsLineValues(tree.rootNode) : undefined);
 
   // Python: reduce XPath false-positives using forward taint propagation +
   // apostrophe-guard sanitizer detection.
@@ -2744,6 +2861,8 @@ async function analyzeProjectKeepingTrees(
     ...(options.pythonFixedImports === undefined && !options.analyzeFile && !(options.disabledPasses ?? []).includes('xml-entity-expansion')
       ? { pythonFixedImports: await pythonFixedImports(files) }
       : {}),
+    // Python: a `url_for` of the project that a star import brings in (#1812).
+    ...(options.pythonStarNames === undefined && !options.analyzeFile ? { pythonStarNames: pythonStarNames(files) } : {}),
     // The Flask IDOR rule needs to know which models are owned, which another
     // module (`models.py`) usually declares.
     ...(options.includeSpeculative === true && options.pythonOwnedModels === undefined
@@ -2838,6 +2957,12 @@ async function analyzeProjectKeepingTrees(
   projectGraph.resolver.setSourceLines(sourceLinesByFile);
   dropEscapesToProjectCallees(fileAnalyses, projectGraph);
 
+  // 1.52 — JS/TS, Python: a project whose only database is asked in SQL has no
+  //     query objects to inject an operator into.
+  if (fileAnalyses.some(f => f.analysis.taint.sinks.some(k => k.type === 'nosql_injection'))) {
+    dropNoSqlSinks(fileAnalyses, familiesOnSqlOnly(files));
+  }
+
   // 1.55 — JS/TS: an Express handler another project file registers
   //     (`router.get('/u', users.list)`) is checked for untyped query values,
   //     and a query value a handler casts to string is followed into the
@@ -2871,8 +2996,10 @@ async function analyzeProjectKeepingTrees(
   );
 
   // 2.3.5 (#1187) — JS/TS test-only sources must not taint production sinks.
-  crossFileResult.taintPaths = dropJsTestToProductionTaintPaths(crossFileResult.taintPaths);
+  crossFileResult.taintPaths = dropTestToProductionTaintPaths(crossFileResult.taintPaths, sourceLinesByFile);
   crossFileResult.taintPaths = await keepWholeBodyMassAssignmentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
+
+  crossFileResult.taintPaths = await dropFixedQueryPaths(projectGraph, crossFileResult.taintPaths, sourceLinesByFile);
 
   let crossServiceSkipped: Array<{ file: string; reason: string }> = [];
   // 2.3.6 — HTTP routes between a backend and a front end in this project:

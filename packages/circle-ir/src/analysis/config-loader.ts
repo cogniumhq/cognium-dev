@@ -654,7 +654,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
 
   // aiohttp sources
   { method: 'json', class: 'Request', type: 'http_body', severity: 'high', return_tainted: true },
-  { method: 'post', class: 'Request', type: 'http_param', severity: 'high', return_tainted: true },
+  // JS/TS: AdonisJS reads the body with `request.post()`; with an address it sends one (`matchesSourcePattern`).
+  { method: 'post', class: 'Request', type: 'http_param', severity: 'high', return_tainted: true, languages: ['python', 'javascript', 'typescript'] },
   { method: 'text', class: 'Request', type: 'http_body', severity: 'high', return_tainted: true },
   { property: 'query', object: 'request', type: 'http_param', severity: 'high', property_tainted: true },
   { property: 'match_info', object: 'request', type: 'http_path', severity: 'high', property_tainted: true },
@@ -1361,7 +1362,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // this over-matched ASP.NET `ControllerBase.File(stream|bytes, contentType)` —
   // a result helper that returns a file, not a path sink (cognium-ai#326 B).
   // Excluded for JS/TS too: the web `File(bits, name)` wraps bytes in memory and opens no path.
-  { method: 'File', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0, 1], exclude_languages: ['csharp', 'javascript', 'typescript'] },
+  { method: 'File', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0, 1], exclude_languages: ['csharp', 'javascript', 'typescript', 'python'] },
   { method: 'FileInputStream', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'FileOutputStream', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'FileReader', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
@@ -1399,7 +1400,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // RandomAccessFile
   { method: 'RandomAccessFile', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   // Framework-specific resource loading (Cocoon, Spring, etc.)
-  { method: 'resolveURI', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
+  { method: 'resolveURI', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'resolve', class: 'SourceResolver', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'getSource', class: 'SourceResolver', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   // NOTE: new URL(userInput) is SSRF (CWE-918), not path traversal — see ssrf section below
@@ -1421,7 +1422,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'UrlResource', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'PathResource', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   // Additional resource/file patterns
-  { method: 'forFile', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
+  { method: 'forFile', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
   // Java NIO `Path.resolve(other)` — joining with an untrusted `other` can
   // escape the parent directory. Language-scoped to Java because the simple
   // name `resolve` collides with Python `pathlib.Path.resolve()`
@@ -1449,14 +1450,16 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'extractall', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0], languages: ['python'] },
   // Python zipfile.ZipFile(path) — tainted archive path enables Zip-Slip via malicious archive
   { method: 'ZipFile', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['python'] },
-  // Flask send_from_directory: untrusted filename can escape directory via ../
-  { method: 'send_from_directory', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [1], languages: ['python'] },
+  // Flask / Quart send_from_directory(directory, path): the path is joined with
+  // `safe_join`, which answers 404 when it leaves the directory. Only a directory
+  // out of the request opens other files.
+  { method: 'send_from_directory', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['python'] },
   { method: 'unjar', type: 'path_traversal', cwe: 'CWE-22', severity: 'critical', arg_positions: [0, 1] },
   // Additional file constructors — BufferedReader(Reader) is NOT a path traversal sink; it wraps a Reader, not a file path
   { method: 'PrintWriter', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'Scanner', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   // Topic/queue names (for message queue systems - can be exploited for path traversal)
-  { method: 'createTopic', type: 'path_traversal', cwe: 'CWE-22', severity: 'medium', arg_positions: [0] },
+  { method: 'createTopic', type: 'path_traversal', cwe: 'CWE-22', severity: 'medium', arg_positions: [0], languages: ['java'] },
   // Apache SSHD SFTP operations
   { method: 'doStat', class: 'AbstractSftpSubsystemHelper', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'doLStat', class: 'AbstractSftpSubsystemHelper', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
@@ -1486,7 +1489,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'extractAttachmentsFromMultipart', class: 'MailBinding', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'configureMessage', class: 'GenericFileEndpoint', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   // Apache Shiro path validation
-  { method: 'isValid', class: 'InvalidRequestFilter', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
+  { method: 'isValid', class: 'InvalidRequestFilter', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'containsSemicolon', class: 'InvalidRequestFilter', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'isNormalized', class: 'InvalidRequestFilter', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'isAccessAllowed', class: 'InvalidRequestFilter', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
@@ -1504,8 +1507,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'createResource', class: 'ResourceHandlerImpl', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'handleResourceRequest', class: 'ResourceHandlerImpl', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'libraryExists', class: 'ResourceHandlerImpl', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
-  { method: 'validate', class: 'ResourceValidationUtils', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
-  { method: 'isValidLibraryName', class: 'ResourceValidationUtils', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
+  { method: 'validate', class: 'ResourceValidationUtils', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'isValidLibraryName', class: 'ResourceValidationUtils', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0], languages: ['java'] },
   // Spark framework resource handling
   { method: 'ClassPathResource', class: 'constructor', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
   { method: 'getPath', class: 'ClassPathResource', type: 'path_traversal', cwe: 'CWE-22', severity: 'high', arg_positions: [0] },
@@ -1604,10 +1607,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // LibraryProfileXssGatePass already dropped them for `library/*`. Taint still
   // flows source → StringBuilder → real write sink.
   // Wiki/CMS XSS sinks (JSPWiki, Confluence, etc.)
-  { method: 'handleHyperlinks', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'handleDiv', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'handleImage', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'handleLink', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  { method: 'handleHyperlinks', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'handleDiv', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'handleImage', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'handleLink', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'render', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
   // Python Jinja/Mako template `.render()` — keep separate from the Java wiki
   // row so a classless match does not fire on JS/TS locals named `render` (#1432).
@@ -1616,9 +1619,10 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'parseHTML', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   // HTML sanitizer/validator sinks (AntiSamy, OWASP HTML Sanitizer, etc.)
   { method: 'scan', class: 'AntiSamy', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
-  { method: 'isValid', class: 'SafeHtmlValidator', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  { method: 'isValid', class: 'SafeHtmlValidator', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'sanitize', class: 'PolicyFactory', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'validate', type: 'xss', cwe: 'CWE-79', severity: 'medium', arg_positions: [0] },
+  // `validate` / `isValid` check a value in every other language and write nothing.
+  { method: 'validate', type: 'xss', cwe: 'CWE-79', severity: 'medium', arg_positions: [0], languages: ['java'] },
   // SAX handler sinks (can lead to XSS in parsed content)
   { method: 'startElement', class: 'ContentHandler', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0, 1, 2] },
   { method: 'characters', class: 'ContentHandler', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
@@ -1764,8 +1768,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // PropertyValue.evaluateAttributeExpressions(...) runs NiFi EL against
   // user-controlled property values — if the property is attacker-influenced
   // the EL evaluation is a code-injection sink.
-  { method: 'evaluateAttributeExpressions', class: 'PropertyValue', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [] },
-  { method: 'evaluateAttributeExpressions', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [] },
+  { method: 'evaluateAttributeExpressions', class: 'PropertyValue', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [], languages: ['java'] },
+  { method: 'evaluateAttributeExpressions', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [], languages: ['java'] },
   // Groovy script execution
   { method: 'evaluate', class: 'GroovyShell', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
   { method: 'parse', class: 'GroovyShell', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
@@ -1870,7 +1874,7 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // cognium-dev#998 — Java cron-utils `CronParser`; scoped to Java so a JS/TS
   // `parser.parse(...)` (tree-sitter, a lockfile parser) never matches it by name.
   { method: 'parse', class: 'CronParser', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0], languages: ['java'] },
-  { method: 'isValid', class: 'CronValidator', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
+  { method: 'isValid', class: 'CronValidator', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0], languages: ['java'] },
   // ff4j feature flags
   { method: 'check', class: 'FF4j', type: 'code_injection', cwe: 'CWE-94', severity: 'high', arg_positions: [0] },
   // Spring Cloud Gateway SpEL
@@ -2126,8 +2130,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'setPassword', class: 'PerfectoCredentials', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   { method: 'setCloudName', class: 'PerfectoCredentials', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
   // MyFaces resource validation
-  { method: 'isValidResourceName', class: 'ResourceValidationUtils', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
-  { method: 'isValidLibraryName', class: 'ResourceValidationUtils', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
+  { method: 'isValidResourceName', class: 'ResourceValidationUtils', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'isValidLibraryName', class: 'ResourceValidationUtils', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['java'] },
 
   // Additional Command Injection patterns (Jenkins)
   { method: 'child', class: 'FilePath', type: 'command_injection', cwe: 'CWE-78', severity: 'critical', arg_positions: [0] },
@@ -3716,8 +3720,11 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   { method: 'HTMLEscapeString', class: 'template', removes: ['xss', 'external_taint_escape', 'open_redirect'] },
   { method: 'JSEscapeString', class: 'template', removes: ['xss', 'external_taint_escape', 'log_injection'] },
   { method: 'URLQueryEscaper', class: 'template', removes: ['xss', 'external_taint_escape', 'open_redirect'] },
-  { method: 'QueryEscape', class: 'url', removes: ['xss', 'external_taint_escape', 'open_redirect'] },
-  { method: 'PathEscape', class: 'url', removes: ['xss', 'external_taint_escape', 'open_redirect'] },
+  // #1778: no line break is left. For `ssrf` the credit is for the path and the
+  // query of a URL only (`goHostEncoderRows`). A shell, SQL outside quotes and
+  // a path still read what is left: a program name, a column name, `..`.
+  { method: 'QueryEscape', class: 'url', removes: ['xss', 'external_taint_escape', 'open_redirect', 'ssrf', 'crlf', 'log_injection'] },
+  { method: 'PathEscape', class: 'url', removes: ['xss', 'external_taint_escape', 'open_redirect', 'ssrf', 'crlf', 'log_injection'] },
 
   // Log Injection sanitizers
   { method: 'replace', removes: ['log_injection'] },  // Used to remove newlines/control chars
@@ -3745,7 +3752,8 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   // `encodeForURL` cluster above. `java.net.URLEncoder.encode` is the specific
   // sanitizer used by SecuriBench Micro `sanitizers/Sanitizers3.java` before
   // `HttpServletResponse.sendRedirect` (Sprint 82 CWE-601 sink).
-  { method: 'encode', class: 'URLEncoder', removes: ['ssrf', 'xss', 'path_traversal', 'open_redirect'] },
+  // #1778: no line break is left either.
+  { method: 'encode', class: 'URLEncoder', removes: ['ssrf', 'xss', 'path_traversal', 'open_redirect', 'crlf', 'log_injection'] },
   { method: 'validateURL', removes: ['ssrf'] },
   { method: 'isAllowedHost', removes: ['ssrf'] },
   { method: 'isInternalHost', removes: ['ssrf'] },
@@ -3771,9 +3779,9 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   // =========================================================================
 
   // XSS - encoding/escaping. Both percent-encode CR and LF, so neither leaves a
-  // line break for a header value (`crlf`, #1754).
-  { method: 'encodeURIComponent', removes: ['xss', 'ssrf', 'path_traversal', 'crlf'] },
-  { method: 'encodeURI', removes: ['xss', 'ssrf', 'crlf'] },
+  // line break for a header value (`crlf`, #1754) or a log line (#1778).
+  { method: 'encodeURIComponent', removes: ['xss', 'ssrf', 'path_traversal', 'crlf', 'log_injection'] },
+  { method: 'encodeURI', removes: ['xss', 'ssrf', 'crlf', 'log_injection'] },
   { method: 'escape', removes: ['xss'] },
   { method: 'sanitize', removes: ['xss', 'sql_injection', 'nosql_injection'] },
 
@@ -3792,6 +3800,12 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   { method: 'parseInt', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'xss', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
   { method: 'parseFloat', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
   { method: 'Number', removes: ['sql_injection', 'nosql_injection', 'command_injection', 'external_taint_escape', 'path_traversal', 'code_injection', 'log_injection'] },
+  // #1818: a number holds no HTML, so JS/TS `Number`, `parseFloat` and
+  // `BigInt` clean xss as `parseInt` does. Scoped to JS/TS: the rows above
+  // have no class, so they also match a same-named method of another API.
+  { method: 'Number', removes: ['xss'], languages: ['javascript', 'typescript', 'tsx'] },
+  { method: 'parseFloat', removes: ['xss'], languages: ['javascript', 'typescript', 'tsx'] },
+  { method: 'BigInt', removes: ['xss'], languages: ['javascript', 'typescript', 'tsx'] },
 
   // Sprint 29 (#113): bounds-clamp Math.min / Math.max — when used to bound
   // a numeric/size value (e.g. `Math.min(size, MAX_BYTES)`), the result is
