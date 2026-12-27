@@ -658,7 +658,7 @@ function makeConstPropVeto(
     return starts.some(start => {
       const seen = new Set<number>();
       const stack = [start];
-      while (stack.length > 0 && seen.size < 256) {
+      while (stack.length > 0) {
         const id = stack.pop()!;
         if (seen.has(id) || graph.taintBarrierDefIds.has(id)) continue;
         seen.add(id);
