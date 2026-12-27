@@ -1,21 +1,33 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { readTree, runPathSetDiff, runRemedyClass } from '../src/index.js';
+
+/** A file system may list a directory in any order: TA-5 turns the order round. */
+const listing = vi.hoisted(() => ({ reversed: false, calls: 0 }));
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>();
+  const readdirSync = (dir: string): string[] => {
+    const names = fs.readdirSync(dir).sort();
+    if (!listing.reversed) return names;
+    listing.calls++;
+    return names.reverse();
+  };
+  return { ...fs, readdirSync };
+});
 
 /**
  * L2 hermetic E2E for the trust boundary of `path-set-diff` (design:
  * docs/test-design/pathset-diff-trust.md).
  *
  * A caller can hand the result of `path-set-diff` to `remedy-class` as
- * `pathSet`. Its anchors are the wire
- * a consumer pins by digest, so this suite pins what the prior wrapper
- * suite did not: symlinked trees are never followed into, an empty pair
- * is an explicit all-zero `site` (never a missing anchor), anchor digests
- * move only on the files the anchor read, a `pathSet` from another pair
- * or another CWE is refused, and member order
- * on disk never changes the answer.
+ * `pathSet`. Its anchors are the wire a consumer pins by digest, so this
+ * suite pins what the prior wrapper suite did not: symlinked trees are
+ * never followed into, an empty pair is an explicit all-zero `site` (never
+ * a missing anchor), anchor digests move only on the files the anchor
+ * read, a `pathSet` from another pair or another CWE is refused, and the
+ * order in which a directory is listed never changes the answer.
  */
 
 let tmp: string;
@@ -179,24 +191,30 @@ describe('TA-pathset-diff-trust-4: a pathSet from another pair or CWE is refused
   });
 });
 
-describe('TA-pathset-diff-trust-5: member order on disk never changes the answer', () => {
-  it('is byte-identical for trees written in opposite member orders', async () => {
+describe('TA-pathset-diff-trust-5: the order a directory is listed in never changes the answer', () => {
+  it('is byte-identical when every listing is turned round', async () => {
+    const second = SQL.replace('Dao', 'Accounts');
+    const accounts = (code: string): string => code.replace('class Dao', 'class Accounts');
     const other = 'src/main/java/demo/Other.java';
     const extra = 'package demo; class Other {}';
-    const first = {
-      before: tree('ord1-before', { [SQL]: SQL_BASE, [other]: extra }),
-      after: tree('ord1-after', { [SQL]: SQL_FIX, [other]: extra }),
+    const pair = {
+      before: tree('order-before', { [SQL]: SQL_BASE, [second]: accounts(SQL_BASE), [other]: extra }),
+      after: tree('order-after', { [SQL]: SQL_FIX, [second]: accounts(SQL_FIX), [other]: extra }),
     };
-    const second = {
-      before: tree('ord2-before', { [other]: extra, [SQL]: SQL_BASE }),
-      after: tree('ord2-after', { [other]: extra, [SQL]: SQL_FIX }),
-    };
-    const a = await runPathSetDiff(first, {}, { cwe: 89, language: 'java' });
-    const b = await runPathSetDiff(second, {}, { cwe: 89, language: 'java' });
-    expect(JSON.stringify(b)).toBe(JSON.stringify(a));
-    // Anchor order is the sorted wire order, site last.
-    const keys = a.anchors.map(x => x.anchor);
-    expect(keys[keys.length - 1]).toBe('site');
-    expect(keys.slice(0, -1)).toEqual([...keys.slice(0, -1)].sort());
+    const run = async () => ({
+      files: readTree(pair.before, 'java').map(f => f.path),
+      json: JSON.stringify(await runPathSetDiff(pair, {}, { cwe: 89, language: 'java' })),
+    });
+    const a = await run();
+    listing.reversed = true;
+    const b = await run().finally(() => { listing.reversed = false; });
+    expect(listing.calls).toBeGreaterThan(0);
+    expect(a.files).toEqual([second, SQL, other]);
+    expect(b).toEqual(a);
+    // Two paths, in the sorted wire order, site last.
+    const keys = (JSON.parse(a.json) as { anchors: Array<{ anchor: string }> }).anchors.map(x => x.anchor);
+    expect(keys).toHaveLength(3);
+    expect(keys[2]).toBe('site');
+    expect(keys.slice(0, 2)).toEqual(keys.slice(0, 2).sort());
   });
 });

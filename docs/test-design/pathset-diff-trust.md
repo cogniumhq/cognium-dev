@@ -13,7 +13,8 @@ caller
      -> RunResult { driver, schemaVersion '0.1', capability 'path-set-diff',
                     anchors: [<path key>..., 'site'], environmentDigest }
   -> runRemedyClass(pair, {table}, {cwe, language, pathSet})
-     -> diffFromResult(pathSet)   (capability/schema/site/different-files refusals here)
+     -> diffFromResult(pathSet)   (capability/schema/site refusals here)
+     -> refuseForeignPathSet      (different-files refusal, by digest)
      -> remedyClassOf(diff, ...) (CWE-mismatch refusal lives here, in circle-ir)
 ```
 
@@ -39,7 +40,7 @@ Untrusted input is the tree itself (a subject checkout): symlink escapes, empty 
 2. **R2 — Empty pair reads as "no result".** A pin pair with no files of the language must still emit the `site` anchor with all-zero counts and `complete:true` pins (digest = `sha256:` of the empty join), so a consumer can distinguish "audited, nothing found" from "never ran".
 3. **R3 — Digest over-read / under-read.** `pairDigest` hashes exactly the entry's files (source, sink, hops, templates) at both pins with `-` for absence. An unrelated edit must not move a path anchor (only `site`); deleting the sink file must move it.
 4. **R4 — Stale `pathSet` joins silently (#1804, fixed in #1975).** `diffFromResult` refuses wrong capability, wrong schema and missing `site`, and circle-ir refuses a CWE-mismatched table — but a same-CWE `pathSet` from *different trees* used to rebuild a foreign diff, join to zero closed paths and report `sinks:0`. It takes a caller that reuses a result across pairs, and it must fail closed.
-5. **R5 — Member-order nondeterminism.** `readTree` sorts by path, so two checkouts differing only in on-disk member order must give byte-identical JSON and sorted anchor order with `site` last; otherwise pinned consumer digests churn spuriously.
+5. **R5 — Listing-order nondeterminism.** `readTree` sorts by path, so two checkouts whose directories are listed in a different order must give byte-identical JSON and sorted anchor order with `site` last; otherwise pinned consumer digests churn spuriously.
 
 ## Test Case Table
 
@@ -49,9 +50,9 @@ Untrusted input is the tree itself (a subject checkout): symlink escapes, empty 
 | TA-pathset-diff-trust-2 | empty pair is explicit all-zero site | R2 | L2-hermetic-e2e | both pins carry only `readme.txt` | `runPathSetDiff(empty, {}, {cwe:89, language:'java'})` | one `site` anchor; digest `sha256:e3b0c442…` (empty join); `counts` all zero; both pins `pathCount:0, complete:true` | implemented @ `packages/code-facts/tests/pathset-diff-trust.test.ts` |
 | TA-pathset-diff-trust-3 | digests bind exactly the files read | R3 | L2-hermetic-e2e | SQLi fix pair; same pair + unrelated `Other.java`; pair with sink file deleted | three `runPathSetDiff` runs | rerun digests identical; unrelated edit keeps path digest, moves `site`; deletion yields `change:'removed', state.after:'absent'` and a different path digest | implemented @ `packages/code-facts/tests/pathset-diff-trust.test.ts` |
 | TA-pathset-diff-trust-4 | foreign `pathSet` refused, never joined | R4 | L2-hermetic-e2e | fixed pair + its `pathSet`; CWE-79 `pathSet` on same pair; still-open pair's `pathSet` | `runRemedyClass(fixedPair, {table}, {cwe:89, pathSet})` | CWE-79 rejects `/table is CWE-89, path set is CWE-79/`; same-run reuse matches `S89-1`; different-pair reuse rejects (#1804) | implemented @ `packages/code-facts/tests/pathset-diff-trust.test.ts` |
-| TA-pathset-diff-trust-5 | member order never changes the answer | R5 | L2-hermetic-e2e | same SQLi pair + `Other.java`, written in opposite member orders | two `runPathSetDiff` runs | byte-identical JSON; anchors sorted by key with `site` last | implemented @ `packages/code-facts/tests/pathset-diff-trust.test.ts` |
+| TA-pathset-diff-trust-5 | listing order never changes the answer | R5 | L2-hermetic-e2e | SQLi pair with two sink files + `Other.java`; every directory listing turned round for the second run | `readTree` and `runPathSetDiff`, twice | byte-identical JSON; anchors sorted by key with `site` last | implemented @ `packages/code-facts/tests/pathset-diff-trust.test.ts` |
 
-Happy-path `path-set-diff` (removed/guarded/deterministic/unrelated-file) and `remedy-class` row/scope/template/outputContext coverage already exists in `packages/code-facts/tests/code-facts.test.ts` and is not duplicated here; `dependency-calls` trust is `dependency-calls-trust.md`. The `facts@2` Arrow export (`exportFacts2Arrow`/CLI) is deliberately not designed here: `ahmed/code-facts-facts2-arrow` touches exactly those files on an open branch, so Q2(a) skips it this run.
+Happy-path `path-set-diff` (removed/guarded/deterministic/unrelated-file) and `remedy-class` row/scope/template/outputContext coverage already exists in `packages/code-facts/tests/code-facts.test.ts` and is not duplicated here; `dependency-calls` trust is `dependency-calls-trust.md`. The `facts@2` Arrow export (`exportFacts2Arrow`/CLI) is deliberately not designed here: `ahmed/code-facts-facts2-arrow` touches exactly those files on an open branch, so it is left out while that branch is open.
 
 ## Runner / CI Wiring
 
