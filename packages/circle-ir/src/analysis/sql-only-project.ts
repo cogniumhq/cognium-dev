@@ -26,23 +26,33 @@ const SQL_LIBRARY_RE =
 const OBJECT_QUERY_STORE_RE =
   /mongo|mongoose|\bbson\b|nedb|marsdb|tingodb|minimongo|meteor\/|couch|pouch|cosmos|documentdb|dynamo|firestore|firebase|\belastic(?:search)?\b|\bopensearch\b|rethink|arango|surreal|ravendb|orientdb|waterline|feathers|parse-server|beanie|odmantic|tinydb|\bmotor\b|pymodm|rxdb|typegoose|@loopback\/|cloudant|\bsequelize\b|typeorm|mikro-orm|@prisma\/|\b(?:from|require\s*\(|import(?:\s*\()?)\s*['"](?:(?!drizzle-orm\/)[\w@/-]{0,40}mysql|payload['"])|\bstrapi\b|@directus\/|@keystone(?:-6|js)\/|@payloadcms\/|cassandra|scylla|astra-db|datastore|\bObjectId\b|\bget_collection\b|\.\s*collection\s*[(<]|['"](?:monk|nano|camo|mingo|sift|lokijs|lowdb)['"]|\$(?:where|ne|gt|regex|in|or)\b/i;
 
-/** The package of an import, JavaScript and TypeScript or Python. */
-const IMPORTED_RE = /\b(?:from|require\s*\(|import(?:\s*\()?)\s*['"]([^'"\n]{1,80})['"]|^[ \t]*(?:from|import)[ \t]+([\w.]{1,80})/gm;
+/** The package of an import in JavaScript and TypeScript. */
+const IMPORTED_RE = /\b(?:from|require\s*\(|import(?:\s*\()?)\s*['"]([^'"\n]{1,80})['"]/g;
+
+/** An import in Python: the module and the names taken from it, or a list of modules. It can stand behind a `;` or `try:`. */
+const PYTHON_IMPORT_RE = /(?:^|[;:])[ \t]*(?:from[ \t]+([\w.]{1,200})[ \t]+import\b(\s*\([^)]{0,2000}|(?:[^\n;\\]|\\\r?\n){0,2000})|import[ \t]+((?:[^\n;\\]|\\\r?\n){1,2000}))/gm;
 
 /** Does an import name such a store? For a file whose other words say little: a bundled library, or code beside one very long row. */
-function importsStore(code: string): boolean {
-  return [...code.matchAll(IMPORTED_RE)].some(m => OBJECT_QUERY_STORE_RE.test(`from '${m[1] ?? m[2]}'`));
+function importsStore(file: { code: string; language: string }): boolean {
+  const isStore = (name: string): boolean => OBJECT_QUERY_STORE_RE.test(`from '${name.trim()}'`);
+  if (file.language !== 'python') return [...file.code.matchAll(IMPORTED_RE)].some(m => isStore(m[1]!));
+  return [...file.code.matchAll(PYTHON_IMPORT_RE)].some(([, module, names, modules]) =>
+    module !== undefined ? isStore(module) || OBJECT_QUERY_STORE_RE.test(names!) : modules!.split(',').some(isStore));
 }
 
 /** Files that share their libraries. A script in Python says nothing about a server in TypeScript. */
 const FAMILY: Readonly<Record<string, string>> = { javascript: 'js', typescript: 'js', python: 'python' };
 
-/** Code with its template literals left out: a generator writes imports there that are not its own. */
-function withoutTemplates(code: string): string {
+/** What a string stands behind when it names a module. */
+const BEFORE_MODULE_RE = /(?<![\w$.])(?:from|require\s{0,9}\(|import(?:\s{0,9}\()?)\s{0,99}$/;
+
+/** Code with its texts left out: a help text or a generator writes imports there that are not its own. The names of modules stay. */
+function withoutTexts(code: string): string {
   let out = '';
   for (let i = 0; i < code.length;) {
-    const end = /['"`]/.test(code[i]) ? skipLiteral(code, i) : i + 1;
-    out += code[i] === '`' ? '``' : code.slice(i, end);
+    const isText = /['"`]/.test(code[i]!);
+    const end = isText ? skipLiteral(code, i) : i + 1;
+    out += !isText || (code[i] !== '`' && BEFORE_MODULE_RE.test(code.slice(Math.max(0, i - 120), i))) ? code.slice(i, end) : '\'\'';
     i = end;
   }
   return out;
@@ -51,14 +61,14 @@ function withoutTemplates(code: string): string {
 /** Does the code import such a library? Comments, written text and test files do not count. */
 function asksSql(file: { code: string; filePath: string; language: string }): boolean {
   if (!SQL_LIBRARY_RE.test(file.code) || isTestPath(file.filePath)) return false;
-  return SQL_LIBRARY_RE.test(file.language === 'python' ? pythonCodeOnly(file.code) : withoutTemplates(maskComments(file.code)));
+  return SQL_LIBRARY_RE.test(file.language === 'python' ? pythonCodeOnly(file.code) : withoutTexts(maskComments(file.code)));
 }
 
 /** The families of the project whose files import an SQL library, or none when a document store is hinted at anywhere. */
 export function familiesOnSqlOnly(files: ReadonlyArray<{ code: string; filePath: string; language: string }>): ReadonlySet<string> {
   const families = new Set(files.filter(f => FAMILY[f.language] && asksSql(f)).map(f => FAMILY[f.language]));
   // Saved pages say nothing about the database, and bundled libraries only by what they import.
-  const documents = families.size > 0 && files.some(f => f.language !== 'html' && (isMinified(f.filePath, f.code) ? importsStore(f.code) : OBJECT_QUERY_STORE_RE.test(f.code)));
+  const documents = families.size > 0 && files.some(f => f.language !== 'html' && (isMinified(f.filePath, f.code) ? importsStore(f) : OBJECT_QUERY_STORE_RE.test(f.code)));
   return documents ? new Set() : families;
 }
 
