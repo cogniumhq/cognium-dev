@@ -16,6 +16,7 @@ const reports = async (second: string, first = FIRST, above = ''): Promise<boole
   const r = await analyze(`const { exec } = require('child_process');
 const app = require('express')();
 const LIST = ['a', 'b'];
+function fixed() { return LIST[0]; }
 ${above}
 app.get('/a', (req, res) => {
   ${first}
@@ -37,7 +38,9 @@ describe('#1963: locals of one name in two handlers', () => {
     ['a loop on one row', "for (const n of LIST) { exec('ls ' + n); }"],
     ['a callback over a list', "LIST.forEach(n => exec('ls ' + n));"],
     ['a callback over rows', "LIST.map((n) => {\n    exec('ls ' + n);\n  });"],
-    ['a pattern', "const { n } = settings();\n  exec('ls ' + n);"],
+    ['its own request value in a number', "const n = Number(req.query.n);\n  exec('ls ' + n);"],
+    ['a field of its own request', "const { n } = req.app;\n  const m = 'a';\n  exec('ls ' + m);"],
+    ['a function of the file', "const n = fixed();\n  exec('ls ' + n);"],
     ['a call over rows', "const n = LIST[0];\n  exec(\n    'ls ' +\n    n\n  );"],
   ])('are two variables: %s', async (_name, second) => {
     expect(await reports(second)).toBe(false);
@@ -49,6 +52,14 @@ describe('#1963: locals of one name in two handlers', () => {
     ['a use in a block', "res.write('b');", "const n = req.query.n;\n  if (req.query.a) {\n    exec('ls ' + n);\n  }", undefined],
     ['a callback over the list of the request', "res.write('b');", "const n = [].concat(req.query.n);\n  n.forEach(n => exec('ls ' + n));", undefined],
     ['a listener that another handler calls', "bus.on('run', (n) => {\n    exec('ls ' + n);\n  });", "const n = req.query.n;\n  bus.emit('run', n);\n  res.json({});", "const bus = require('./bus');"],
+    ['a field of the response', "const n = res.locals.n;\n  exec('ls ' + n);", 'const n = req.query.n;\n  res.locals.n = n;\n  next();', undefined],
+    ['a picked field', "const { n } = res.locals;\n  exec('ls ' + n);", 'const n = req.query.n;\n  res.locals.n = n;\n  next();', undefined],
+    ['a field of another name', "const n = req.item;\n  exec('ls ' + n);", 'const n = req.query.n;\n  req.item = n;\n  next();', undefined],
+    ['a cache of the file', "const n = cache.get('n');\n  exec('ls ' + n);", "const n = req.query.n;\n  cache.set('n', n);\n  res.json({});", 'const cache = new Map();'],
+    ['a list of the file', "for (const n of queue) {\n    exec('ls ' + n);\n  }", 'const n = req.query.n;\n  queue.push(n);\n  res.json({});', 'const queue = [];'],
+    ['a variable of the file, by another name', "const n = last;\n  exec('ls ' + n);", 'const n = req.query.n;\n  last = n;\n  res.json({});', "let last = '';"],
+    ['a function that gives it back', "const n = getLast();\n  exec('ls ' + n);", 'const n = req.query.n;\n  setLast(n);\n  res.json({});', "let last = '';\nfunction setLast(v) { last = v; }\nfunction getLast() { return last; }"],
+    ['a read of the whole request', "const n = getCmd(req);\n  exec('ls ' + n);", undefined, "const { getCmd } = require('./cmd');"],
   ])('stays reported: %s', async (_name, second, first, above) => {
     expect(await reports(second, first, above)).toBe(true);
   });
