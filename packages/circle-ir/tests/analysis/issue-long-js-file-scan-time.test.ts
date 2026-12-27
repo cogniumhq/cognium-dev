@@ -29,8 +29,23 @@ app.get('/b', (_, res) => {
 });
 `;
 
+/**
+ * How many times longer the scan of the long input takes than that of the short
+ * one. The seconds depend on the machine and on what else runs there; the growth
+ * does not.
+ */
+const growth = async (scan: (size: number) => Promise<void>, short: number, long: number): Promise<number> => {
+  const time = async (size: number): Promise<number> => {
+    const start = performance.now();
+    await scan(size);
+    return performance.now() - start;
+  };
+  const before = await time(short);
+  return (await time(long)) / before;
+};
+
 describe('long JS files', () => {
-  it('scans 3,000 top-level names, helpers and lookups in seconds', async () => {
+  it('takes about as many times longer as there are more names, helpers and lookups', async () => {
     const block = (i: number): string => `let count${i} = 0;
 function step${i}(a) {
   count${i} = a + 1;
@@ -38,37 +53,43 @@ function step${i}(a) {
   return table${i}.get(t${i});
 }
 `;
-    const code = twoHandlers('let last;', 'last = req.body.dir;', 'last')
-      + Array.from({ length: 3000 }, (_, i) => block(i)).join('');
-    const start = performance.now();
-    expect(await flowsOf(code)).toEqual(['command_injection 4>8']);
-    expect(performance.now() - start).toBeLessThan(60_000);
-  }, 300_000);
+    const scan = async (size: number): Promise<void> => {
+      const code = twoHandlers('let last;', 'last = req.body.dir;', 'last')
+        + Array.from({ length: size }, (_, i) => block(i)).join('');
+      expect(await flowsOf(code)).toEqual(['command_injection 4>8']);
+    };
+    // About 5 for 4 times the names; 14 to 22 when every name reads the file.
+    expect(await growth(scan, 750, 3000)).toBeLessThan(10);
+  }, 600_000);
 
-  it('scans a minified row that writes the same names again and again in seconds', async () => {
+  it('reads a minified row that writes the same names again and again once per definition', async () => {
     const step = (i: number): string =>
       `var a=b,b=a.name.replace("x${i}","y")+c;c=JSON.stringify(a)+b;a=c.split(",").join(b);`;
-    const row = `(function(){var b=location.hash,c="";${Array.from({ length: 90 }, (_, i) => step(i)).join('')}document.write(c)})();`;
-    const start = performance.now();
-    expect(await flowsOf(`${'\n'.repeat(8)}${row}\n`)).toEqual(['xss 9>9']);
-    expect(performance.now() - start).toBeLessThan(22_000);
-  }, 300_000);
+    const scan = async (size: number): Promise<void> => {
+      const row = `(function(){var b=location.hash,c="";${Array.from({ length: size }, (_, i) => step(i)).join('')}document.write(c)})();`;
+      expect(await flowsOf(`${'\n'.repeat(8)}${row}\n`)).toEqual(['xss 9>9']);
+    };
+    // 12 to 15 for 3 times the row; 30 and more when each name reads it again.
+    expect(await growth(scan, 30, 90)).toBeLessThan(22);
+  }, 600_000);
 
-  it('follows calls out of a file with 2,500 functions in seconds', async () => {
-    const functions = Array.from({ length: 2500 }, (_, i) => `function f${i}(req, res) {
+  it('follows calls out of a file without reading it again for each function', async () => {
+    const scan = async (size: number): Promise<void> => {
+      const functions = Array.from({ length: size }, (_, i) => `function f${i}(req, res) {
   const dir = req.query.dir;
   const tool = pick(${i});
   tool.run(dir);
 }
 `).join('');
-    const start = performance.now();
-    const { taint_paths } = await analyzeProject([
-      { filePath: 'store.js', language: 'javascript', code: "const { exec } = require('child_process');\nexports.list = (dir) => { exec('ls ' + dir); };\n" },
-      { filePath: 'app.js', language: 'javascript', code: `const store = require('./store');\nmodule.exports = (req, res) => {\n  const a = req.query.dir;\n  store.list(a);\n};\n${functions}` },
-    ]);
-    expect(taint_paths.some(p => p.source.file === 'app.js' && p.sink.file === 'store.js')).toBe(true);
-    expect(performance.now() - start).toBeLessThan(50_000);
-  }, 400_000);
+      const { taint_paths } = await analyzeProject([
+        { filePath: 'store.js', language: 'javascript', code: "const { exec } = require('child_process');\nexports.list = (dir) => { exec('ls ' + dir); };\n" },
+        { filePath: 'app.js', language: 'javascript', code: `const store = require('./store');\nmodule.exports = (req, res) => {\n  const a = req.query.dir;\n  store.list(a);\n};\n${functions}` },
+      ]);
+      expect(taint_paths.some(p => p.source.file === 'app.js' && p.sink.file === 'store.js')).toBe(true);
+    };
+    // 5 to 8 for 4 times the functions; over 30 when each one reads the file.
+    expect(await growth(scan, 625, 2500)).toBeLessThan(16);
+  }, 600_000);
 });
 
 describe('a top-level name written in one handler and run in another', () => {
