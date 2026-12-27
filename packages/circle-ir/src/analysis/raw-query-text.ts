@@ -106,6 +106,8 @@ interface FunctionFacts {
   raw: Map<string, boolean>;
   /** By name of the request, how often each key is read from it; null when it is used in another way. */
   keys: Map<string, Map<string, number> | null>;
+  /** Python: something beside the function can check the whole request. */
+  isChecked?: boolean;
 }
 
 interface Written { value: SyntaxNode | undefined; adds: boolean }
@@ -237,16 +239,20 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
     return hooks;
   };
 
-  /** Python: a decorator, a dependency, the class or a hook of the file can check the request before the function runs. */
-  const mayBeCheckedBefore = (facts: FunctionFacts, key: string): boolean => {
-    const { node } = facts;
+  /** Python: can a decorator, a dependency, a form or the class check the whole request? */
+  const isCheckedAround = ({ node, code }: FunctionFacts): boolean => {
     const isPlain = (decorated: SyntaxNode | null): boolean => decorated?.type !== 'decorated_definition' || decorated.namedChildren.every(c =>
       c?.type !== 'decorator' || (dialect.decorators!.test(c.text) && !/valid|check|dependencies|Depends/i.test(c.text)));
-    if (!isPlain(node.parent) || /\b(?:Depends|Security)\(/.test(node.childForFieldName('parameters')?.text ?? '') || FORM_CHECK.test(facts.code)) return true;
+    if (!isPlain(node.parent) || /\b(?:Depends|Security)\(/.test(node.childForFieldName('parameters')?.text ?? '') || FORM_CHECK.test(code)) return true;
     const body = node.parent?.type === 'decorated_definition' ? node.parent.parent : node.parent;
     const owner = body?.parent;
-    if (owner?.type === 'class_definition' && (owner.parent?.type === 'decorated_definition' || CLASS_HOOK.test(owner.text))) return true;
-    return hooksOf()?.every(h => h.id === node.id || keysReadFrom('request', read(h))?.has(key) === false) !== true;
+    return owner?.type === 'class_definition' && (owner.parent?.type === 'decorated_definition' || CLASS_HOOK.test(owner.text));
+  };
+
+  /** Python: can the value be checked before the function runs, also by a hook of the file? */
+  const mayBeCheckedBefore = (facts: FunctionFacts, key: string): boolean => {
+    if (facts.isChecked ??= isCheckedAround(facts)) return true;
+    return hooksOf()?.every(h => h.id === facts.node.id || keysReadFrom('request', read(h))?.has(key) === false) !== true;
   };
 
   /** Can the request be checked where the function does not show it? */
