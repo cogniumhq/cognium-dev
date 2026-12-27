@@ -35,6 +35,7 @@ import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { reportUncheckedValues } from '../guarded-values.js';
 import { identifierOutsideSanitizerCalls, jsInlineReadOutsideSanitizerCalls } from '../taint-propagation.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
+import type { JsParamReach } from '../js-param-reach.js';
 
 export interface InterproceduralPassResult {
   /** Additional sinks surfaced by inter-procedural analysis. */
@@ -66,6 +67,13 @@ export interface InterproceduralOptions {
   enableEntryPointGate?: boolean;
   /** JS/TS: does a call pass a fixed text at a position (`jsFixedArguments`)? */
   jsFixedArgument?: JsFixedArgument;
+  /**
+   * JS/TS: whether a parameter of a function, or a value built from it, can
+   * be what a sink inside the function receives (cognium-dev#1823). A sink
+   * the parameter cannot reach is not credited to a call of the function.
+   * Unset: every sink in the function is credited.
+   */
+  jsParamReach?: JsParamReach;
 }
 
 export class InterproceduralPass implements AnalysisPass<InterproceduralPassResult> {
@@ -74,10 +82,12 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
 
   private readonly enableEntryPointGate: boolean;
   private readonly jsFixedArgument: JsFixedArgument | undefined;
+  private readonly jsParamReach: JsParamReach | undefined;
 
   constructor(options?: InterproceduralOptions) {
     this.enableEntryPointGate = options?.enableEntryPointGate ?? true;
     this.jsFixedArgument = options?.jsFixedArgument;
+    this.jsParamReach = options?.jsParamReach;
   }
 
   run(ctx: PassContext): InterproceduralPassResult {
@@ -189,6 +199,13 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
             if ((language === 'javascript' || language === 'typescript') &&
                 (jsSinkArgsAreConstant(graph.ir, method, sink) || onlyBindsParameters(graph, ctx.code, { parameters: method.parameters, start_line: method.startLine, end_line: method.endLine }, sink,
                   index => this.jsFixedArgument?.(method.name, edge.callLine - 1, index) ?? false))) {
+              continue;
+            }
+            // cognium-dev#1823: nor does one whose arguments read nothing
+            // derived from the parameters (`if (file.startsWith(key))
+            // fs.readFileSync(`${DIR}/${file}`)` over a directory listing).
+            if (isJs && this.jsParamReach &&
+                !this.jsParamReach(method, edge.taintedArgs, sink)) {
               continue;
             }
 
