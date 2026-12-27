@@ -721,7 +721,7 @@ function readNames(text: string): Set<string> {
 const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request) /;
 
 /** A source of `jsLoopValues`: `id of req.query.ids`. */
-const isJsLoopSource = (source: TaintSource): boolean =>
+export const isJsLoopSource = (source: TaintSource): boolean =>
   source.variable !== undefined && source.location.startsWith(`${source.variable} of `);
 
 const IDENT_START = /[A-Za-z_$]/;

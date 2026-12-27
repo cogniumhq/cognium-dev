@@ -102,4 +102,28 @@ function b(x) {
     expect(loop).toEqual(['x']);
     expect(sql).toBe(false);
   });
+
+  it.each([
+    ['a loop over a fixed list', "for (const x of LIST) {\n    db.query('SELECT ' + x);\n  }"],
+    ['a loop on one row', "for (const x of LIST) { db.query('SELECT ' + x); }"],
+    ['a parameter', "LIST.forEach(x => db.query('SELECT ' + x));"],
+    ['a local', "const x = LIST[0];\n  db.query('SELECT ' + x);"],
+  ])('does not take the name in another route for the one in the loop: %s', async (_name, body) => {
+    const { sql } = await run(`const db = require('./db');
+const app = require('express')();
+const LIST = ['a', 'b'];
+app.get('/a', (req, res) => {
+  const all = [];
+  for (const x of req.query.ids) {
+    all.push(x);
+  }
+  res.json(all.length);
+});
+app.get('/b', (req, res) => {
+  ${body}
+  res.end();
+});
+`);
+    expect(sql).toBe(false);
+  });
 });
