@@ -16,12 +16,13 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { builtStatementReader } from '../python-sql-builder.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { laterArgumentRows } from '../argument-rows.js';
 import { namesOutsideSanitizers } from '../js-sanitized-operands.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
-import { balancedEnd, expressionAt, skipLiteral } from './_source-text.js';
+import { balancedEnd, expressionAt, maskComments, skipLiteral } from './_source-text.js';
 import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonNameValues } from '../python-name-values.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
@@ -3361,10 +3362,10 @@ export interface SinkFilterResult {
  */
 function hasSameOriginLiteralPrefix(text: string, method: string | undefined): boolean {
   if (!method) return false;
-  // Every redirect on the first row, and only what opens its own argument list.
-  const row = text.split('\n', 1)[0].length;
+  // Only what opens its own argument list.
+  const parts = firstRowAndChain(text);
   const calls = [...text.matchAll(new RegExp(`(?<![\\w$])${method.replace(/[^\w]/g, '\\$&')}\\s*\\(\\s*(?:\\{\\s*path\\s*:\\s*)?`, 'g'))]
-    .filter(call => call.index <= row);
+    .filter(call => parts.some(([from, to]) => call.index >= from && call.index < to));
   return calls.length > 0 && calls.every(call => {
     const from = call.index + call[0].length;
     const target = expressionAt(text, from);
@@ -3376,6 +3377,43 @@ function hasSameOriginLiteralPrefix(text: string, method: string | undefined): b
     const rest = target.slice(skipLiteral(target, 0)).trim();
     return rest === '' || (rest.startsWith('+') && !/\?(?!\.)|\|\||&&|(?<![\w.])(?:if|or|and)(?!\w)/.test(outsideOfBrackets(rest)));
   });
+}
+
+/**
+ * The parts of `text` that a call on its first row is written on: that row, and
+ * the rows below that go on with its last call (#1926), with the dot at the
+ * start of the row or at the end of the one above:
+ *
+ *   res.redirect("/a/"); res
+ *     .redirect(next);
+ *
+ * The rows of an argument list in between (`.status(⏎ 302⏎ )`) are left out.
+ */
+function firstRowAndChain(text: string): Array<[number, number]> {
+  const code = maskComments(text);
+  const goesOn = (at: number): boolean => /^\s*\??\.\s*[A-Za-z_$]/.test(code.slice(at));
+  const parts: Array<[number, number]> = [];
+  const open: number[] = [];
+  let from = 0;
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i]!;
+    if (ch === '"' || ch === "'" || ch === '`') { i = skipLiteral(code, i) - 1; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') open.push(i);
+    else if (ch === ')' || ch === ']' || ch === '}') open.pop();
+    if (ch !== '\n') continue;
+    const inside = open[open.length - 1];
+    if (inside !== undefined && code[inside] !== '{') {
+      const end = balancedEnd(code, inside);
+      parts.push([from, i]);
+      if (!goesOn(end)) return parts;
+      open.pop();
+      from = end;
+      i = end - 1;
+    } else if (!goesOn(i) && !code.slice(from, i).trimEnd().endsWith('.')) {
+      return [...parts, [from, i]];
+    }
+  }
+  return [...parts, [from, code.length]];
 }
 
 /** `code` with its literals and the insides of its brackets left out. */
@@ -4004,7 +4042,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (laterRows.length > 0 && !uncovering && !laterRows.some(holdsUncovering)) {
           let sanitized = false;
           let raw = false;
-          for (const arg of rowsByCall.flatMap(({ call }) => call.arguments)) {
+          for (const arg of callsOfSink(sink).flatMap(c => c.arguments)) {
             const text = arg.expression ?? '';
             const names = namesOutsideSanitizers(text, JS_XSS_SANITIZERS);
             if (names) sanitized = true;
@@ -5520,6 +5558,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         }
         return true;
       });
+    }
+
+    // Stage 18b — Python: a statement built with SQLAlchemy binds its values.
+    if (language === 'python' && filtered.some(sink => sink.type === 'sql_injection' && sink.method === 'execute')) {
+      const isBuilt = builtStatementReader(ctx.code);
+      if (isBuilt) {
+        filtered = filtered.filter(sink =>
+          sink.type !== 'sql_injection' || sink.method !== 'execute' || !isBuilt(sink.line));
+      }
     }
 
     // Stage 19 — Python sql_injection regex-allowlist-quoter wrapper
