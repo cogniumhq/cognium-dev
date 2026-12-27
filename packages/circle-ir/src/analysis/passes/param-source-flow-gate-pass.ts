@@ -51,6 +51,7 @@ import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-pa
 import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
 import { onlyBindsParameters } from '../bound-query.js';
 import type { JsFixedArgument } from '../js-fixed-text.js';
+import { PythonDerivedArguments } from '../python-derived-arguments.js';
 import { isRustChannelEntry } from '../rust-channel-entry.js';
 
 export interface ParamSourceFlowGateResult {
@@ -378,6 +379,7 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
   // nothing about a `name` local to another function. The Python DFG does
   // not model every function body, so the binding is the fallback evidence.
   const boundVars = new Map<string, Set<MethodInfo | undefined>>();
+  const boundLines = new Map<string, Map<MethodInfo | undefined, number>>();
   // Source reads written inline as an argument (`sink(request.args.get("q"))`),
   // by line: the read's text as the source location names it.
   const inlineReads = new Map<number, string[]>();
@@ -388,6 +390,10 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
       const where = boundVars.get(s.variable) ?? new Set<MethodInfo | undefined>();
       where.add(enclosingMethod(allMethods, s.line));
       boundVars.set(s.variable, where);
+      const lines = boundLines.get(s.variable) ?? new Map<MethodInfo | undefined, number>();
+      const method = enclosingMethod(allMethods, s.line);
+      lines.set(method, Math.min(s.line, lines.get(method) ?? s.line));
+      boundLines.set(s.variable, lines);
     }
     const read = /^([\w$.]+?)(?:\(\))? in /.exec(s.location ?? '')?.[1];
     if (read && read.includes('.')) inlineReads.set(s.line, [...(inlineReads.get(s.line) ?? []), read]);
@@ -401,6 +407,15 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
       if (name) sanitizerNames.set(sa.line, [...(sanitizerNames.get(sa.line) ?? []), name]);
     }
   }
+  // Python: names a function builds from what it read (`q = data.get("q")`,
+  // `host = raw.strip()`). The DFG has no chain for them, so the text of the
+  // function is followed instead.
+  const derived = ctx.language === 'python'
+    ? new PythonDerivedArguments(ctx.code, l => sanitizerNames.get(l) ?? []) : undefined;
+  const isDerived = (name: string, method: MethodInfo, line: number): boolean => {
+    const seeds = new Map([...boundLines].filter(([, at]) => at.has(method)).map(([v, at]) => [v, at.get(method)!]));
+    return seeds.size > 0 && !!derived?.holds(method.start_line, line, seeds, name);
+  };
   const classNames = new Set(graph.ir.types.map(t => t.name));
   const functionNames = new Set(graph.ir.types.flatMap(t => t.methods.map(m => m.name)));
   for (const call of graph.ir.calls) {
@@ -414,6 +429,7 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
       !sanitizersHere.some(n => expr.includes(`${n}(`)) && (
       (!!variable && !!boundVars.get(variable)?.has(callMethod)) ||
       reads.some(r => expr.includes(r)) ||
+      (!!variable && !!callMethod && isDerived(variable, callMethod, line)) ||
       // The argument's own identifiers, not those of a sibling argument.
       uses.some(u => identifierRe(u.variable).test(expr)));
     // A local function handed over by reference to a call that runs it
