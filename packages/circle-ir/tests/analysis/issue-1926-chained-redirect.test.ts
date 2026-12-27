@@ -30,4 +30,10 @@ describe.each(['javascript', 'typescript'] as const)('issue #1926: a redirect th
   ])('is quiet: %s', async (_name, body) => {
     expect(await openRedirects(body, language)).toBe(0);
   });
+
+  it('reports only the later raw redirect when an earlier same-origin branch returns', async () => {
+    const body =
+      '  if (req.query.id) { res.redirect("/item/" + req.query.id); return; }\n  res.redirect(req.query.next);';
+    expect(await openRedirects(body, language)).toBe(1);
+  });
 });
