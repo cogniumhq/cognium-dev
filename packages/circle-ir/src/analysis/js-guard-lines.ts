@@ -10,6 +10,7 @@
 import type { SinkType, TaintFlowInfo } from '../types/index.js';
 import { expressRegistrations } from './js-express-handlers.js';
 import { maskJsLiterals } from './js-operand-text.js';
+import { readRegexLiteral } from './js-crlf-strip.js';
 
 /** A reject guard: the line where its body ends (0-based) and the names it tests. */
 export interface JsRejectGuard {
@@ -209,13 +210,61 @@ function withoutLineComment(line: string): string {
   return line;
 }
 
+/** Whether a `/` after `before` (the row so far) starts a value, so a regex literal, rather than a division. */
+function regexMayStart(before: string): boolean {
+  const t = before.trimEnd();
+  if (t === '') return true;
+  if ('(,=:[!&|?{};+-*%<>~^'.includes(t[t.length - 1]!)) return true;
+  return /(?:^|[^\w$.])(?:return|typeof|case|do|else|in|of|void|delete|instanceof|new|throw|yield|await)$/.test(t);
+}
+
+/**
+ * The lines with each `/* … *\/` comment blanked, columns kept, also the rows
+ * inside one that runs over several lines and do not start with `*` (#1897
+ * review). Quotes on a row and templates over rows are skipped, and so are
+ * regex literals (`s.replace(/\/*$/, '')`, `/[/*]/`): a `/` where a value
+ * starts opens one. A row with such a `/` that does not close on it is kept
+ * as written from there: a comment left in costs at most a report.
+ */
+function withoutBlockComments(lines: readonly string[]): string[] {
+  let inComment = false;
+  let inTemplate = false;
+  return lines.map((line) => {
+    let out = '';
+    let quote = '';
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i]!;
+      if (inComment) {
+        if (c === '*' && line[i + 1] === '/') { inComment = false; out += '  '; i++; } else out += ' ';
+      } else if (inTemplate || quote) {
+        out += c;
+        if (c === '\\') { out += line[i + 1] ?? ''; i++; } else if (inTemplate && c === '`') inTemplate = false; else if (c === quote) quote = '';
+      } else if (c === '/' && line[i + 1] === '/') {
+        return out + line.slice(i);
+      } else if (c === '/' && line[i + 1] === '*') {
+        inComment = true; out += '  '; i++;
+      } else if (c === '/' && regexMayStart(out)) {
+        const rx = readRegexLiteral(line, i);
+        if (!rx) return out + line.slice(i);
+        out += line.slice(i, rx.end);
+        i = rx.end - 1;
+      } else {
+        out += c;
+        if (c === '`') inTemplate = true; else if (c === '"' || c === "'") quote = c;
+      }
+    }
+    return out;
+  });
+}
+
 /**
  * The lines with string literals blanked and comments removed. A literal
  * that runs over several lines (a multi-line template) is blanked across
  * them; a line whose literals cannot be closed keeps only its quoted strings
  * blanked.
  */
-export function jsCodeLines(lines: readonly string[]): string[] {
+export function jsCodeLines(source: readonly string[]): string[] {
+  const lines = withoutBlockComments(source);
   const out: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]!;
@@ -748,7 +797,12 @@ function depthChange(code: string): number {
   return d;
 }
 
-/** The masked text of the statement that starts on line `l`, over the lines its brackets span. */
+/**
+ * The masked text of the statement that starts on line `l`, over the lines its
+ * brackets span and the lines that go on with it: a next line that starts with
+ * `.`, `?.`, `(` or `[` continues the expression (`await axios` then
+ * `.get(u + m)`, #1897 review), also after empty and comment rows.
+ */
 function statementFrom(code: readonly string[], l: number): string {
   let text = code[l]!;
   let open = 0;
@@ -758,7 +812,11 @@ function statementFrom(code: readonly string[], l: number): string {
       if (c === '(' || c === '[') open++;
       else if (c === ')' || c === ']') open--;
     }
-    if (open <= 0) break;
+    if (open > 0) continue;
+    // Empty rows and comment rows (blank in `code`) can sit before the continuation.
+    let next = k + 1;
+    while (next < Math.min(code.length, l + 20) && code[next]!.trim() === '') next++;
+    if (!/^\s*(?:\?\.(?!\d)|\.(?!\.)|[([])/.test(code[next] ?? '')) break;
   }
   return text;
 }
@@ -805,13 +863,16 @@ export interface JsGuardLines {
  * guarded through assignments made only of guarded names (`const q = n`,
  * `const p = 'x' + n`); an assignment of anything else ends it, the tested
  * name included. Names guarded by several guards add up. Also gives the names guarded on each line, so the flows of a line that is not
- * covered whole can still be told apart (`jsGuardedFlow`).
+ * covered whole can still be told apart (`jsGuardedFlow`). `focus`, given the
+ * 0-based line and the statement's text (literals blanked, columns kept on
+ * its first line), may return the part of it that counts for that line.
  */
 export function jsGuardCoveredLines(
   lines: readonly string[],
   guards: readonly JsRejectGuard[],
   taint: JsGuardTaint,
   scope?: { code: string } & JsGuardTaintScope,
+  focus?: (line: number, statement: string) => string | undefined,
 ): JsGuardLines {
   const covered = new Set<number>();
   const patternOnly = new Set<number>();
@@ -935,7 +996,8 @@ export function jsGuardCoveredLines(
     // itself holds stays, as a sink of its own may sit there (`() => res.send(m)`).
     const whole = statementFrom(code, l);
     const first = whole.indexOf('\n');
-    const text = jsWithoutFunctions(whole, first < 0 ? whole.length : first);
+    // `focus`: the part of the statement that matters to the sinks there (#1867).
+    const text = ((t: string): string => focus?.(l, t) ?? t)(jsWithoutFunctions(whole, first < 0 ? whole.length : first));
     const clean = new Set([...names, ...(fixedAt.get(l) ?? [])]);
     if (clean.size > 0) guardedOut.set(l + 1, clean);
     const read = [...names].filter(n => jsReadsName(text, n));
