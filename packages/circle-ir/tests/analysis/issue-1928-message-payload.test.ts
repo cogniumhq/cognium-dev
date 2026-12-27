@@ -72,6 +72,7 @@ describe('#1928 a property as the whole argument', () => {
     ['another property of the literal', 'const o = { a: q, b: 1 };\n  db.query(o.b);'],
     ['a property the literal does not have', 'const o = { a: q };\n  db.query(o.c);'],
     ['the length', 'db.query(q.length);'],
+    ['a property of the configuration', 'use(q);\n  const c = config.get("db");\n  db.query(c.sql);'],
     ['a property of the response', 'use(q);\n  db.query(res.locals.sql);'],
   ])('is quiet about %s', async (_name, body) => {
     expect(await sinkTypes(handler(body))).toEqual([]);

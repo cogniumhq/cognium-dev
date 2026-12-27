@@ -434,6 +434,11 @@ export function propagateTaint(
                 const dropped = operandDropped?.(expr, use.variable, sink.line);
                 if ((dropped === 'all' || dropped?.has(sink.type)) && !jsCallbackMayStore(expr) && !callbackStoredOnTheWay(use.def_id)) continue;
                 const taintInfo = taintByDefId.get(use.def_id);
+                // `fetch(config.get('api').url)`: what a `get()` reads from the
+                // configuration is the operator's, no reason to follow it
+                // into its properties.
+                if (jsLike && taintInfo && arg.variable?.startsWith(`${use.variable}.`) &&
+                    sources.filter(src => src.line === taintInfo.sourceLine).every(src => src.type === 'plugin_param' || src.type === 'config_param')) continue;
                 // #589: taint that survived only an HTML-encoder hop is clean for
                 // every sink type except the ones it still reaches.
                 if (taintInfo?.survivesOnlyFor && !taintInfo.survivesOnlyFor.has(sink.type)) continue;
