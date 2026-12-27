@@ -298,3 +298,63 @@ def cut(v):
     expect(await reported(body, HELPERS)).toBe('');
   });
 });
+
+describe('#1904 Python: a dot of the program beside a checked value', () => {
+  // `./etc/passwd` has no `..`, `.` + `./etc/passwd` has.
+  const NEITHER = unless("'..' in n or n.startswith('/')");
+  const TWO = unless("'..' in n or '..' in m or n.startswith('/') or m.startswith('/')");
+  const NAMES = "DOT = '.'\nHIDDEN = '/data/.'\nBASE = '/srv/'\nEXT = '.png'\ndef hide(v):\n    return '.' + v\n";
+  it.each([
+    ['`+`', "open('/data/.' + n)"],
+    ['an f-string', "open(f'/data/.{n}')"],
+    ['`%`', "open('/data/.%s' % n)"],
+    ['`%` by name', "open('/data/%(a)s/.%(b)s' % {'a': 'x', 'b': n})"],
+    ['`format`', "open('/data/.{}'.format(n))"],
+    ['`format` by name', "open('/data/.{name}'.format(name=n))"],
+    ['joined', "open(os.path.join('/data', '.' + n))"],
+    ['joined, in an f-string', "open(os.path.join('/data', f'.{n}', 'x'))"],
+    ['`Path`', "open(Path('/data') / ('.' + n))"],
+    ['a list', "open('/data/' + '.'.join(['', n]))"],
+    ['`%` in `%`', "open('/data/%s' % ('.' + n))"],
+    ['a dot in a local', "p = '.'\nopen('/data/' + p + n)"],
+    ['a dot in one of two locals', "p, k = '.', n\nk = p + n\nopen('/data/' + k)"],
+    ['a dot on one way', "p = '.' if m else ''\nopen('/data/' + p + n)"],
+    ['a dot in a loop', "for d in ('.', 'a'):\n    open('/data/' + d + n)"],
+    ['a dot in a constant', "open('/data/' + DOT + n)"],
+    ['a constant that ends in a dot', 'open(HIDDEN + n)'],
+    ['the same name', "n = '.' + n\nopen('/data/' + n)"],
+    ['the same name, joined', "n = f'.{n}'\nopen(os.path.join('/data', n))"],
+    ['another name', "k = '.%s' % n\nopen('/data/' + k)"],
+    ['added', "p = '/data/.'\np += n\nopen(p)"],
+    ['a function', "open('/data/' + hide(n))"],
+    ['`./` after it', "open('/data/' + n + './x')"],
+    ['`./` after it, in the name', "n = n + './x'\nopen('/data/' + n)"],
+    ['`./` added', "p = '/data/' + n\np += './x'\nopen(p)"],
+    ['a dot, then a separator', "n = n + '.'\nopen('/data/' + n + '/x')"],
+  ])('is reported: %s', async (_name, body) => {
+    expect(await reported(NEITHER + body, NAMES)).toBe('n');
+  });
+
+  it.each([
+    ['an extension', `${NEITHER}open('/data/' + n + '.txt')`],
+    ['two extensions', `${NEITHER}open(f'/data/{n}.tar.gz')`],
+    ['an extension in a constant', `${NEITHER}open('/data/img_' + n + EXT)`],
+    ['an extension from `%`', `${NEITHER}open('/data/%s.%s' % (n, 'txt'))`],
+    ['an extension added', `${NEITHER}p = '/data/' + n\np += '.txt'\nopen(p)`],
+    ['a list with an extension', `${NEITHER}open('/data/' + '.'.join((n, 'txt')))`],
+    ['a dot at the end', `${NEITHER}open('/data/' + n + '.')`],
+    ['a name that ends in a dot', `${NEITHER}open('/data/v1.' + n)`],
+    ['a directory in a constant', `${NEITHER}open(BASE + n)`],
+    ['two values with a separator in a local', `${TWO}p = '/data/' + n + '/'\nopen(p + m)`],
+    ['two values with a separator, added', `${TWO}p = '/data/' + n + '/'\np += m\nopen(p)`],
+    ['two values, `Path`', `${TWO}p = Path('/data') / n\np /= m\nopen(p)`],
+    ['one of a list', `${unless("n not in ALLOWED or '..' in m")}open('/data/.' + n + '/' + m)`],
+    ['a word', `${unless("not re.fullmatch(r'\\w+', n) or '..' in m")}open('/data/.' + n + '/' + m)`],
+  ])('is quiet: %s', async (_name, body) => {
+    expect(await reported(body, NAMES)).toBe('');
+  });
+
+  it('is reported: only the separator in front', async () => {
+    expect(await reported(`${NEITHER}open(os.sep + n)`)).toBe('n');
+  });
+});

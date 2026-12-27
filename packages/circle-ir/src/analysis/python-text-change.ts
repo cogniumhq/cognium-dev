@@ -106,5 +106,27 @@ export function subscriptStep(index: string): TextStep {
   return { change: from === '' || from === '0' ? SHORTER : PIECE };
 }
 
-/** `'%s%s'`, `'{}.{}'`: two values beside each other can make a `..` together. */
-export const VALUES_SIDE_BY_SIDE = /%s\.*%s|\}\.*\{/;
+/**
+ * A format whose parts are not followed: `'%s%s'`, `'{}.{}'`, `'/.%s'`,
+ * `'{}./x'`, where the values and the text around them can make a `..`.
+ */
+export const DOTS_BESIDE_VALUE = /%s\.*%s|\}\.*\{|(?:^|[\\/])\.+[%{]|(?:%s|\})\.[\\/]/;
+/** A text before a value that makes a `..` of a value that starts with a dot. */
+export const DOT_BEFORE = /(?:^|[\\/])\.+$/;
+/** The same when something other than a dot stands before the text. */
+export const DOT_PART_BEFORE = /[\\/]\.+$/;
+/** A text after a value that makes a `..` of a value that ends with a dot. */
+export const DOT_AFTER = /^\.[\\/]/;
+/** A text that can stand between two values without keeping their dots apart. */
+export const DOTS_ONLY = /^\.*$/;
+
+/** `'/data/%s.txt'`, `'{}/{name}'`: the texts and, by position or name, what is put between them. */
+export function templateParts(template: string, style: '%' | '{'): { texts: string[]; holes: (number | string)[] } | undefined {
+  const hole = style === '%' ? /%[-+#0 ]*\d*(?:\.\d+)?([a-z])/ : /\{(\w*)(?:![rsa])?(?::[^{}]*)?\}/;
+  const pieces = template.split(hole);
+  const texts = pieces.filter((_, i) => i % 2 === 0);
+  if (texts.some(t => (style === '%' ? t.includes('%') : /[{}]/.test(t)))) return undefined;
+  const holes = pieces.filter((_, i) => i % 2 === 1)
+    .map((name, i) => (style === '%' || name === '' ? i : /^\d+$/.test(name) ? Number(name) : name));
+  return { texts, holes };
+}

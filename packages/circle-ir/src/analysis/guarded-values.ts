@@ -20,7 +20,8 @@ import type { SinkType, TaintFlowInfo, TaintSanitizer, TaintSink, TaintSource } 
 import { canSourceReachSink, sourceSemanticsAllowed } from './findings.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
 import {
-  ANY, PIECE, SAME, SEPARATORS, SHORTER, subscriptStep, textFunctionStep, textMethodStep, VALUES_SIDE_BY_SIDE, type TextChange, type TextStep,
+  ANY, DOT_AFTER, DOT_BEFORE, DOT_PART_BEFORE, DOTS_BESIDE_VALUE, DOTS_ONLY, PIECE, SAME, SEPARATORS, SHORTER,
+  subscriptStep, templateParts, textFunctionStep, textMethodStep, type TextChange, type TextStep,
 } from './python-text-change.js';
 
 /** Sources that the operator sets, not the caller: no reason to keep a guarded sink. */
@@ -43,7 +44,9 @@ interface Root {
   /** Java: a text without a separator that can be `..`: the last part of a path. */
   segment?: boolean;
   /** Python: read from a part of the request that holds texts only, not a parsed body. */
-  text?: boolean;
+  textRead?: boolean;
+  /** Python: a text of the program, see `ValueWalk.edgesOf`. */
+  text?: string;
   /** The request read as written, and its function: the same read gives the same value. */
   read?: string;
   /** Python: not a value, but a fact about this one. */
@@ -65,8 +68,14 @@ interface Root {
  */
 type Fact = 'relative' | 'one part' | 'listed' | 'by origin';
 
+type Side = 'first' | 'last';
+/** Python: the texts that something starts and ends with; `undefined` for anything else. */
+type Edges = Record<Side, (string | undefined)[]>;
+
 type Roots = ReadonlySet<Root>;
 const NONE: Roots = new Set<Root>();
+/** Python: a name can start or end with something else than a text of the program. */
+const UNKNOWN_EDGE: Root = { id: -1, at: -1, line: 0 };
 /** Python: a name with more values than this gets one for each origin. */
 const MANY = 16;
 
@@ -281,6 +290,7 @@ function isNoPath(node: SyntaxNode): boolean {
   const inner = unwrap(node);
   const text = literalText(inner);
   if (text !== undefined) return NO_PATH.test(text);
+  if (/^os\.(?:path\.)?sep$/.test(inner.text)) return true;
   if (inner.type !== 'call') return false;
   const { name, args } = callParts(inner);
   return /^(?:getcwd|cwd)$/.test(name) ? args.length === 0 : /^(?:Path|PurePath|str|abspath)$/.test(name) && args.every(isNoPath);
@@ -292,19 +302,44 @@ function unwrap(node: SyntaxNode): SyntaxNode {
   return n;
 }
 
-/** Python: `'a' + b + f'{c}.d'` as `a`, b, c, `.d`. */
+/**
+ * Python: `'a' + b + f'{c}.d'` as `a`, b, c, `.d`; the same for `'a%s' % b`,
+ * `'a{}'.format(b)` and `'/'.join([a, b])`.
+ */
 function textParts(node: SyntaxNode): (SyntaxNode | string)[] {
   const inner = unwrap(node);
   const left = inner.childForFieldName('left');
   const right = inner.childForFieldName('right');
-  if (inner.type === 'binary_operator' && left && right && inner.childForFieldName('operator')?.text === '+') {
-    return [...textParts(left), ...textParts(right)];
-  }
+  const operator = inner.type === 'binary_operator' ? inner.childForFieldName('operator')?.text : undefined;
+  if (left && right && operator === '+') return [...textParts(left), ...textParts(right)];
   const text = literalText(inner);
   if (text !== undefined) return [text];
+  if (left && right && operator === '%') {
+    const given = unwrap(right).type === 'tuple' ? children(unwrap(right)) : [right];
+    return filledParts(literalText(left), '%', given) ?? [inner];
+  }
+  if (inner.type === 'call') {
+    const { name, receiver, args } = callParts(inner);
+    const fixed = literalText(receiver);
+    if (fixed === undefined) return [inner];
+    if (name === 'format') return filledParts(fixed, '{', args) ?? [inner];
+    const items = name === 'join' && args.length === 1 && /^(?:list|tuple)$/.test(args[0]!.type) ? children(args[0]!) : [];
+    if (items.length === 0 || items.some(i => i.type === 'list_splat')) return [inner];
+    return items.flatMap((item, i) => (i > 0 ? [fixed, ...textParts(item)] : textParts(item)));
+  }
   if (inner.type !== 'string') return [inner];
   return children(inner).filter(c => c.type === 'interpolation' || c.type === 'string_content')
-    .map(c => (c.type === 'interpolation' ? c.namedChild(0) ?? c : c.text));
+    .flatMap(c => (c.type === 'interpolation' ? (c.namedChild(0) ? textParts(c.namedChild(0)!) : [c]) : [c.text]));
+}
+
+function filledParts(template: string | undefined, style: '%' | '{', args: readonly SyntaxNode[]): (SyntaxNode | string)[] | undefined {
+  const parts = template === undefined ? undefined : templateParts(template, style);
+  if (!parts || args.some(a => /splat/.test(a.type)) || (style === '%' && args.length !== parts.holes.length)) return undefined;
+  const given = parts.holes.map(hole => (typeof hole === 'number' ? args.filter(a => a.type !== 'keyword_argument')[hole]
+    : args.find(a => a.type === 'keyword_argument' && a.childForFieldName('name')?.text === hole)?.childForFieldName('value')));
+  if (given.some(g => !g)) return undefined;
+  // `'%s' % n` can be a tuple in `n`, which is no more than one value here.
+  return parts.texts.flatMap((text, i) => (given[i] ? [text, ...textParts(given[i]!)] : [text]));
 }
 
 /** The name, receiver and arguments of a call. */
@@ -368,6 +403,8 @@ function join(a: State, b: State): State {
   // A side that did not assign the name knows its value only.
   const startIn = (st: State, name: string): Roots => st.names.get(name) ?? st.names.get(name.slice(1)) ?? NONE;
   for (const name of names.keys()) if (name.startsWith('^')) names.set(name, union(startIn(a, name), startIn(b, name)));
+  const edgeIn = (st: State, name: string): Roots => st.names.get(name) ?? new Set([UNKNOWN_EDGE]);
+  for (const name of names.keys()) if (/^(?:first|last) /.test(name)) names.set(name, union(edgeIn(a, name), edgeIn(b, name)));
   // A value that one of the ways does not hold needs no check there.
   const checked = new Set<Root>();
   for (const r of new Set([...a.checked, ...b.checked, ...sides[0]!.holds, ...sides[1]!.holds])) {
@@ -415,6 +452,8 @@ class ValueWalk {
   /** Python: the smallest change that undoes the check of a value, when it is less than any. */
   private readonly undoneBy = new Map<Root, TextChange>();
   private readonly facts = new Map<string, Root>();
+  /** Python: the texts that names start or end with, as the state holds them. */
+  private readonly edges = new Map<string | undefined, Root>([[undefined, UNKNOWN_EDGE]]);
   /** Python: what the functions of the file do to an argument, by function and position. */
   private returned = new Map<string, Returned>();
   private nextReturned: ValueWalk['returned'] = new Map();
@@ -524,7 +563,16 @@ class ValueWalk {
         const left = node.childForFieldName('left') ?? node.childForFieldName('name');
         const right = node.childForFieldName('right') ?? node.childForFieldName('value');
         if (left) this.declare(left.text, node.childForFieldName('type'));
-        if (left && right) return this.loop(node, st, s => { this.assign(left, right, s); return s; });
+        if (left && right) return this.loop(node, st, s => {
+          this.assign(left, right, s);
+          if (this.pathText && left.type === 'identifier') {
+            // `for d in ('.', 'a')`
+            const items = /^(?:list|tuple)$/.test(right.type) ? children(right).map(c => this.edgesAround(c, s)) : [];
+            if (items.length > 0) this.keepEdges(left.text, { first: items.flatMap(e => e.first), last: items.flatMap(e => e.last) }, s);
+            else for (const side of ['first', 'last']) s.names.delete(`${side} ${left.text}`);
+          }
+          return s;
+        });
         for (const init of node.childrenForFieldName('init')) if (init) this.statement(init, st);
         const cond = node.childForFieldName('condition');
         return this.loop(node, st, s => {
@@ -712,7 +760,7 @@ class ValueWalk {
     // Only what the fields hold goes on to the other functions.
     const own: State = { names: new Map(), checked: new Set(), ended: false };
     for (const [key, roots] of end.names) {
-      if (!key.startsWith('this.')) continue;
+      if (!/^(?:(?:first|last) )?this\./.test(key)) continue;
       own.names.set(key, roots);
       for (const r of roots) if (isChecked(r, end.checked)) own.checked.add(r);
     }
@@ -1096,6 +1144,15 @@ class ValueWalk {
 
   /** Python: the values of the result of a call, each with what the call does to it. */
   private textResult(node: SyntaxNode, from: Roots, args: SyntaxNode[], given: readonly Roots[], carried: readonly Roots[], st: State): Roots {
+    const parts = textParts(node);
+    if (parts.length !== 1 || parts[0] !== node) {
+      // The values have just been read.
+      const outer = this.readsStart;
+      this.readsStart = true;
+      const roots = this.placed(node, parts, st);
+      this.readsStart = outer;
+      return roots;
+    }
     return union(
       this.changed(node, from, this.stepOf(node, -1), st),
       ...args.map((_, i) => (carried === given || carried.includes(given[i]!) ? this.changed(node, given[i]!, this.stepOf(node, i), st) : NONE)),
@@ -1112,7 +1169,7 @@ class ValueWalk {
       if (known) return { change: known.change };
     }
     const fixed = literalText(receiver);
-    if (name === 'format' && receiver) return { change: args.length > 1 && VALUES_SIDE_BY_SIDE.test(fixed ?? '') ? ANY : SAME };
+    if (name === 'format' && receiver) return { change: DOTS_BESIDE_VALUE.test(fixed ?? '') ? ANY : SAME };
     if (name === 'join' && receiver && !/(?:^|\.)path$/.test(receiver.text)) {
       // `'/'.join(parts)`; `''.join(parts)` can put two dots beside each other.
       const list = args[0]!;
@@ -1168,25 +1225,74 @@ class ValueWalk {
     const operator = node.childForFieldName('operator')?.text;
     const left = node.childForFieldName('left');
     const right = node.childForFieldName('right');
+    const parts = textParts(node);
+    if (parts.length !== 1 || parts[0] !== node) return this.placed(node, parts, st);
     if (left && right && operator === '%') {
-      const beside = VALUES_SIDE_BY_SIDE.test(literalText(left) ?? '');
+      const beside = DOTS_BESIDE_VALUE.test(literalText(left) ?? '');
       return union(this.changed(node, this.value(left, st), { change: ANY }, st),
         this.changed(node, this.value(right, st), { change: beside ? ANY : SAME }, st));
     }
     if (left && right && operator === '*') return this.changed(node, this.all([left, right], st), { change: ANY }, st);
-    if (left && operator !== '+') return this.all(children(node), st);
+    return this.all(children(node), st);
+  }
+
+  /** Python: the values of a text made of these parts. */
+  private placed(node: SyntaxNode, parts: readonly (SyntaxNode | string)[], st: State): Roots {
+    const values = parts.map(p => (typeof p === 'string' ? NONE : this.value(p, st)));
+    const open = values.map(v => [...v].some(r => this.canBeDots(r, st)));
+    const edge = (i: number, side: Side, risk: RegExp): string | undefined => {
+      const texts = parts[i] === undefined ? [undefined] : this.edgesOf(parts[i], side, st);
+      const risky = texts.find(t => t !== undefined && risk.test(t));
+      return risky ?? (texts.includes(undefined) ? undefined : texts.includes('') ? '' : texts[0]);
+    };
+    const makesParent = (i: number): boolean => {
+      let at = i - 1;
+      if (this.edgesOf(parts[i], 'first', st).includes(undefined)) {
+        let before = '';
+        for (let t = edge(at, 'last', DOT_BEFORE); t !== undefined; t = edge(at, 'last', DOT_BEFORE)) { before = t + before; at--; }
+        if (open[at] ? DOTS_ONLY.test(before) || DOT_PART_BEFORE.test(before) : (values[at]?.size ? DOT_PART_BEFORE : DOT_BEFORE).test(before)) return true;
+      }
+      let after = '';
+      at = i + 1;
+      for (let t = edge(at, 'first', DOT_AFTER); t !== undefined; t = edge(at, 'first', DOT_AFTER)) { after += t; at++; }
+      const ends = this.edgesOf(parts[i], 'last', st);
+      if (ends.includes(undefined) && (DOT_AFTER.test(after) || (open[at] && DOTS_ONLY.test(after)))) return true;
+      // `n = n + '.'`, then `n + '/x'`
+      return /^[.\\/]/.test(after) && ends.some(t => t?.endsWith('.'));
+    };
+    return union(...values.map((roots, i) => (open[i] && makesParent(i) ? this.changed(node, roots, { change: ANY }, st) : roots)));
+  }
+
+  /** Python: the texts of the program that a part can start or end with, and `undefined` when it can be another value. */
+  private edgesOf(part: SyntaxNode | string | undefined, side: Side, st: State): (string | undefined)[] {
+    if (part === undefined || typeof part === 'string') return [part ?? ''];
+    const node = unwrap(part);
+    const key = this.keyOf(node, st);
+    if (key !== undefined) {
+      const known = [...st.names.get(`${side} ${key}`) ?? NONE].map(r => r.text);
+      return known.length > 0 ? known : [undefined];
+    }
+    const either = node.type === 'conditional_expression' ? [children(node)[0], children(node)[2]]
+      : node.type === 'boolean_operator' ? [node.childForFieldName('left'), node.childForFieldName('right')] : [];
+    const parts = either.map(e => (e ? textParts(e) : []));
+    return parts.length === 0 ? [undefined] : parts.flatMap(p => this.edgesOf(side === 'first' ? p[0] : p[p.length - 1], side, st));
+  }
+
+  private edgesAround(node: SyntaxNode, st: State): Edges {
     const parts = textParts(node);
-    const values = parts.map(p => (typeof p === 'string' ? undefined : this.value(p, st)));
-    const open = values.map(v => v && [...v].some(r => this.canBeDots(r, st)));
-    return union(...values.map((roots, i) => {
-      if (!roots) return NONE;
-      const beside = (by: 1 | -1): boolean => {
-        let at = i + by;
-        while (typeof parts[at] === 'string' && !/[^.]/.test(parts[at] as string)) at += by;
-        return open[at] === true;
-      };
-      return open[i] && (beside(1) || beside(-1)) ? this.changed(node, roots, { change: ANY }, st) : roots;
-    }));
+    return { first: this.edgesOf(parts[0], 'first', st), last: this.edgesOf(parts[parts.length - 1], 'last', st) };
+  }
+
+  private keepEdges(key: string, edges: Edges, st: State, adds = false): void {
+    for (const side of ['first', 'last'] as const) {
+      if (adds && side === 'first') continue;
+      const texts = edges[side].length > MANY ? [undefined] : edges[side];
+      st.names.set(`${side} ${key}`, new Set(texts.map(text => {
+        let root = this.edges.get(text);
+        if (!root) this.edges.set(text, root = { ...UNKNOWN_EDGE, text });
+        return root;
+      })));
+    }
   }
 
   /** Python: can the value be, or end with, a dot? Not when it is one of some texts or matches `\w+`. */
@@ -1386,7 +1492,7 @@ class ValueWalk {
 
   private fresh(node: SyntaxNode, source: TaintSource, st: State): Root {
     const read = SAME_READ.test(node.text) ? `${this.inside}:${squeeze(node.text)}` : undefined;
-    const root = this.rootAt(node, 'source', { line: source.line, source, read, text: TEXT_READ.test(node.text) });
+    const root = this.rootAt(node, 'source', { line: source.line, source, read, textRead: TEXT_READ.test(node.text) });
     // Read again, for example in the next round of a loop: a new value.
     if (st.checked.has(root)) st.checked = new Set([...st.checked].filter(r => r !== root));
     this.readAgain(root, st);
@@ -1398,7 +1504,12 @@ class ValueWalk {
     const values = right.type === 'expression_list' || right.type === 'tuple' ? children(right) : [];
     if (targets.length > 1 && values.length === targets.length) {
       const all = values.map(v => this.read(v, undefined, st));
-      targets.forEach((t, i) => this.store(t, all[i]!, st, adds));
+      const edges = this.pathText ? values.map(v => this.edgesAround(v, st)) : [];
+      targets.forEach((t, i) => {
+        this.store(t, all[i]!, st, adds);
+        const key = this.keyOf(t, st);
+        if (key !== undefined && edges[i]) this.keepEdges(key, edges[i]!, st);
+      });
       return NONE;
     }
     this.compiled(left.text, right);
@@ -1416,13 +1527,17 @@ class ValueWalk {
       start = before && (before.size > 0 || st.names.has(`^${key}`)) ? before : this.startAgain(right, st);
     }
     let stored = roots;
-    if (adds && this.pathText && key !== undefined && typeof textParts(right)[0] !== 'string'
-      && [...st.names.get(key) ?? NONE].some(r => this.canBeDots(r, st)) && [...roots].some(r => this.canBeDots(r, st))) {
+    if (this.pathText && left.parent?.childForFieldName('operator')?.text === '+=' && !/^(?:list|tuple)/.test(right.type)) {
       // `path += n` puts `n` beside what `path` ends with.
-      stored = this.changed(right, roots, { change: ANY }, st);
+      const outer = this.readsStart;
+      this.readsStart = true;
+      stored = this.placed(right, [left, ...textParts(right)], st);
+      this.readsStart = outer;
     }
+    const edges = this.pathText ? this.edgesAround(right, st) : undefined;
     const own = new Map<Root, Root>();
     for (const t of targets) this.store(t, stored, st, adds, own);
+    if (edges && key !== undefined) this.keepEdges(key, edges, st, adds);
     if (start && key !== undefined) {
       st.names.set(`^${key}`, new Set([...start].map(r => (r.after ? this.after(own.get(r.after) ?? r.after) : own.get(r) ?? r))));
     }
@@ -1464,6 +1579,7 @@ class ValueWalk {
     }
     st.names.set(key, adds ? union(st.names.get(key) ?? NONE, new Set(held)) : new Set(held));
     st.names.delete(`^${key}`);
+    for (const side of ['first', 'last'] as const) if (!adds || side === 'last') st.names.delete(`${side} ${key}`);
   }
 
   /**
@@ -1857,7 +1973,7 @@ class ValueWalk {
     if (!test || more || !left || !right) return NONE;
     const each = this.value(right, st);
     // `all(c.isalnum() for c in m)`: every character of a text. Of a dict it would be the keys only.
-    const characters = right.type === 'identifier' && each.size > 0 && [...each].every(r => r.text);
+    const characters = right.type === 'identifier' && each.size > 0 && [...each].every(r => r.textRead);
     if (!characters && !/^(?:tuple|list)$/.test(right.type)) return NONE;
     const inner = copyOf(st);
     this.store(left, each, inner, false);
