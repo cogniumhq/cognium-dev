@@ -79,6 +79,29 @@ describe('a project whose only database is asked in SQL', () => {
     expect(await nosql(file('src/new.ts', "export const code = `\nimport pg from 'pg';\n`;"))).toBeGreaterThan(0);
   });
 
+  it('takes no import in a quoted text for the use of an SQL library (#1945)', async () => {
+    for (const code of [`"Connect with: import pg from 'pg'"`, `'const db = require("knex")'`, `["import a from 'a'", "import pg from 'pg'"]`, `'It\\'s import pg from "pg"'`]) {
+      expect(await nosql(file('src/readme.ts', `export const help = ${code};`))).toBeGreaterThan(0);
+    }
+    for (const code of [`import pg from "pg";`, `import {\n  Pool\n} from\n  'pg';`, `import a from 'a'; import 'pg';`, `const pg = require( 'pg' );`, `export * from 'pg';`]) {
+      expect(await nosql(file('src/pool.ts', `const s = "it's";\n${code}`))).toBe(0);
+    }
+  });
+
+  it('reads every name of an import in a Python file that looks like build output (#1943)', async () => {
+    const view = { code: 'from flask import request\nfrom app.store import store\ndef rm():\n    store.delete_many(request.get_json())\n    return "ok"\n', filePath: 'app/views.py', language: 'python' as const };
+    const sql = { code: 'import sqlalchemy\n', filePath: 'app/sql.py', language: 'python' as const };
+    const count = async (code: string) => (await analyzeProject([view, sql, { code: `CERT = "${'A'.repeat(6000)}"\n${code}\n`, filePath: 'app/store.py', language: 'python' }])).files
+      .flatMap(f => f.analysis.taint.sinks).filter(s => s.type === 'nosql_injection').length;
+    for (const code of ['import os, pymongo', 'import os, pymongo as m', 'import os; import pymongo', 'try: import pymongo\nexcept ImportError: pass', 'import os, \\\n  pymongo',
+      'from pymongo import MongoClient', 'from app.ext import db, mongo', 'from app.ext import (\n  db,\n  mongo,\n)', 'import os, pymysql']) {
+      expect(await count(code), code).toBeGreaterThan(0);
+    }
+    for (const code of ['import os, sys', 'from app.ext import db', 'LANGS = ["mongodb"]', 'import os\nNAME = "mongo"']) {
+      expect(await count(code), code).toBe(0);
+    }
+  });
+
   it('takes no comment and no test for the use of an SQL library', async () => {
     expect(await nosql(file('src/db.ts', `// import pg from 'pg';\nexport const a = 1;`))).toBeGreaterThan(0);
     expect(await nosql(file('src/db.ts', `/* the rows come from 'pg' */\nexport const a = 1;`))).toBeGreaterThan(0);
