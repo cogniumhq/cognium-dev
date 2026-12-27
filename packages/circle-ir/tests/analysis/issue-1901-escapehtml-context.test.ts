@@ -185,6 +185,39 @@ describe('#1901 at the start of a URL only a value the encoded text starts with 
   });
 });
 
+describe('#1901 at the start of a URL a value checked before the link is left to that check', () => {
+  const A = (v: string): string => 'res.send(`<a href="${escapeHtml(' + v + ')}">x</a>`);';
+  it.each([
+    ['a regex test, or only an empty test', "if (!/^https?:\\/\\//.test(m)) return res.sendStatus(400);\n  " + A('m'), "if (!m) return res.redirect('/');\n  " + A('m')],
+    ['a relative path check, or only a length test', "if (!m.startsWith('/') || m.startsWith('//')) return res.redirect('/');\n  " + A('m'), 'if (m.length > 200) return res.sendStatus(400);\n  ' + A('m')],
+    ['a helper check, or a check of another value', "if (!isSafeUrl(m)) return res.sendStatus(400);\n  " + A('m'), "const n = req.query.n;\n  if (!isSafeUrl(n)) return res.sendStatus(400);\n  " + A('m')],
+    ['a helper check kept in a local, or only typeof', 'const ok = isSafeUrl(m);\n  if (!ok) return res.sendStatus(400);\n  ' + A('m'), "if (typeof m !== 'string') return res.sendStatus(400);\n  " + A('m')],
+    ['new URL in a try, or only a comparison with empty', 'try { new URL(m); } catch { return res.sendStatus(400); }\n  ' + A('m'), "if (m === '' || m === undefined) return res.redirect('/');\n  " + A('m')],
+    ['the protocol of its URL, or a check after the link', "const u = new URL(m, 'https://example.com');\n  if (u.protocol !== 'https:') return res.sendStatus(400);\n  " + A('u.href'), A('m') + "\n  if (!isSafeUrl(m)) console.log('bad');"],
+    ['an allow-listed host, or its plain truth in a choice', "const u = new URL(m);\n  if (!['a.example'].includes(u.hostname)) return res.sendStatus(403);\n  " + A('m'), "const t = m ? m : '/';\n  " + A('t')],
+    ['a zod safeParse, or the same name tested in another function', 'const parsed = urlSchema.safeParse(m);\n  if (!parsed.success) return res.sendStatus(400);\n  ' + A('m'), "function other(m) { return /^\\//.test(m); }\n  " + A('m')],
+    ['a joi error, or the request tested by another call', "const { error } = schema.validate(m);\n  if (error) return res.sendStatus(400);\n  " + A('m'), 'if (!isAdmin(req)) return res.sendStatus(403);\n  ' + A('m')],
+    ['express-validator, or a local not made from the value', 'const errors = validationResult(req);\n  if (!errors.isEmpty()) return res.sendStatus(400);\n  ' + A('m'), "const n = req.query.n;\n  const k = n.trim();\n  if (!k.startsWith('/')) return res.sendStatus(400);\n  " + A('m')],
+    ['a checking statement, or a call with another name', 'validateUrl(m);\n  ' + A('m'), 'logUrl(m);\n  ' + A('m')],
+    ['a zod parse statement, or its result not checked', 'urlSchema.parse(m);\n  ' + A('m'), 'const r = urlSchema.safeParse(m);\n  ' + A('m')],
+  ])('%s', async (_label, quiet, raw) => {
+    expect(await xss(page(quiet))).toBe(0);
+    expect(await xss(page(raw))).toBeGreaterThan(0);
+  });
+});
+
+describe('#1901 a value of a fixed table is no value of the request', () => {
+  it.each([
+    ['a lookup in a table in capitals', "const PAGES = { a: '/a', b: '/b' };\n  res.send(`<script>var p = \"${escapeHtml(PAGES[m])}\";</script>`);", 'res.send(`<script>var p = "${escapeHtml(m)}";</script>`);'],
+    ['a lookup with a default', "const labels = { a: 'A' };\n  res.send(`<a onclick=\"say(${escapeHtml(labels[m] || 'none')})\">x</a>`);", "const labels = req.body;\n  res.send(`<a onclick=\"say(${escapeHtml(labels[m] || 'none')})\">x</a>`);"],
+    ['a Map lookup', "const ROUTES = new Map([['a', '/a']]);\n  res.send(`<a href=\"${escapeHtml(ROUTES.get(m))}\">x</a>`);", "res.send(`<a href=\"${escapeHtml(m || '/')}\">x</a>`);"],
+    ['JSON text in a script', 'res.send(`<script>var a = ${escapeHtml(JSON.stringify(m))};</script>`);', 'res.send(`<script>var a = ${escapeHtml(String(m))};</script>`);'],
+  ])('%s', async (_label, quiet, raw) => {
+    expect(await xss(page(quiet))).toBe(0);
+    expect(await xss(page(raw))).toBeGreaterThan(0);
+  });
+});
+
 describe('#1901 a call on the request object is no read of the request', () => {
   it.each([
     ['a csrf token in a script', 'res.send(`<script>var t = "${escapeHtml(req.csrfToken())}";</script><p>${escapeHtml(m)}</p>`);', 'res.send(`<script>var t = "${escapeHtml(req.query.m)}";</script><p>${escapeHtml(n)}</p>`);'],
@@ -272,6 +305,47 @@ describe('jsHtmlEncoderUncovered', () => {
     expect(await at('v')).toEqual([['m', 'v']]);
     expect(await at("req.query.next || '/'")).toEqual([['req.query', 'req.query.next']]);
     expect(await at("n ? m : '/'")).toEqual([['m']]);
+  });
+  it('works each local out once, in time linear in its definitions', async () => {
+    const at = async (body: string, arg: string): Promise<{ names: string[][]; ms: number }> => {
+      const code = `function h(req) {\n  const m = req.query.m;\n${body}\n  f(\`<a href="\${escapeHtml(${arg})}">x</a>\`);\n}`;
+      const tree = await parse(code, 'javascript');
+      const started = Date.now();
+      const names = jsHtmlEncoderUncovered(tree.rootNode, code).map(u => [...u.names].sort());
+      return { names, ms: Date.now() - started };
+    };
+    const rows = (n: number, row: (i: number) => string): string => Array.from({ length: n }, (_, i) => row(i)).join('\n');
+    // A local assigned from itself, many times over.
+    const self = await at('  let u = m;\n' + rows(3000, i => `  u = u + '&a${i}=' + ${i};`), 'u');
+    expect(self.names).toEqual([['m', 'req.query', 'req.query.m', 'u']]);
+    expect(self.ms).toBeLessThan(5000);
+    // Two locals defined from each other.
+    const two = await at("  let u = m; let v = m;\n" + rows(2000, () => "  u = v + 'a'; v = u + 'b';"), 'u');
+    expect(two.names).toEqual([['m', 'req.query', 'req.query.m', 'u', 'v']]);
+    expect(two.ms).toBeLessThan(5000);
+    // Sixty locals, each defined from every other.
+    const mesh = await at(rows(60, i => `  let l${i} = '/';`) + '\n  l0 = m;\n' + rows(60 * 60, k => `  l${Math.floor(k / 60)} = l${k % 60} + 'x';`), 'l59');
+    expect(mesh.names[0]).toContain('m');
+    expect(mesh.ms).toBeLessThan(5000);
+    // A chain past the depth followed is not shown, and does not overflow the stack.
+    const chain = await at('  const u0 = m;\n' + rows(5000, i => `  const u${i + 1} = u${i};`), 'u5000');
+    expect(chain.names).toEqual([]);
+    expect(chain.ms).toBeLessThan(5000);
+    expect((await at('  const u0 = m;\n' + rows(50, i => `  const u${i + 1} = u${i};`), 'u50')).names[0]).toContain('m');
+  });
+  it('gives the names of a cycle the same answer, whichever is asked first', async () => {
+    const code = (first: string, second: string): string => `function h(req) {\n  const m = req.query.m;\n  let u = m; let v = 'x';\n  v = u; u = v;\n  f(\`<a href="\${escapeHtml(${first})}">x</a><a href="\${escapeHtml(${second})}">y</a>\`);\n}`;
+    for (const [first, second] of [['u', 'v'], ['v', 'u']]) {
+      const c = code(first!, second!);
+      const found = jsHtmlEncoderUncovered((await parse(c, 'javascript')).rootNode, c).map(u => [...u.names].sort());
+      expect(found).toEqual([['m', 'req.query', 'req.query.m', 'u', 'v'], ['m', 'req.query', 'req.query.m', 'u', 'v']]);
+    }
+  });
+  it('reads a long condition once', async () => {
+    const code = `function h(req) {\n  const m = req.query.m;\n  if (${Array.from({ length: 3000 }, (_, i) => `x${i}`).join(' && ')}) {}\n  f(\`<a href="\${escapeHtml(m)}">x</a>\`);\n}`;
+    const started = Date.now();
+    expect(await uncovered(code)).toEqual([4]);
+    expect(Date.now() - started).toBeLessThan(5000);
   });
   it('reads a long chain once', async () => {
     const rows = Array.from({ length: 6000 }, (_, i) => `  + '<p class="r${i}">' + escapeHtml(x) + '</p>'`);
