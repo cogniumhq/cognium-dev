@@ -69,7 +69,8 @@ function readQuoted(s: string, i: number): { value: string; end: number } | null
   return null;
 }
 
-function readRegexLiteral(s: string, i: number): { source: string; flags: string; end: number } | null {
+/** The regex literal that starts with the `/` at `i`: its source, flags and the offset after it; null when it does not close in `s`. */
+export function readRegexLiteral(s: string, i: number): { source: string; flags: string; end: number } | null {
   if (s[i] !== '/') return null;
   let inClass = false;
   for (let j = i + 1; j < s.length; j++) {
