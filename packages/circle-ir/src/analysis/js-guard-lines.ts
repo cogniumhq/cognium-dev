@@ -46,8 +46,60 @@ export interface JsGuardTaint {
   readsSource: (text: string) => boolean;
 }
 
-/** `[const] name =` at the start of a line: the name a source on that line assigns. */
-const ASSIGNED_NAME = /^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=(?![=>])/;
+const DECLARES = /^\s*(?:const|let|var)\s/;
+const STARTS_WITH_NAME = /^\s*([A-Za-z_$][\w$]*)/;
+
+/** A name a line assigns, and the text assigned. */
+interface Assigned { name: string; value: string }
+
+/**
+ * The names assigned by the statement a line starts with: `name = …`, and each
+ * declarator of `const a = …, b: T = …` (#1881). A comma or bracket in a
+ * string does not count, and a comma in a type (`Map<string, string>`) does
+ * not start a declarator, because no `=`, `:` or `,` follows the name after it.
+ */
+function assignedNames(line: string): Assigned[] {
+  const code = maskJsLiterals(line) ?? line;
+  const keyword = DECLARES.exec(code)?.[0].length ?? 0;
+  const out: Assigned[] = [];
+  let depth = 0;
+  let start = keyword;
+  let equals = -1;
+  const close = (end: number): void => {
+    const name = equals < 0 ? undefined : STARTS_WITH_NAME.exec(code.slice(start, equals));
+    if (name) {
+      // Only a type may stand between the name and its `=`: `a.b = …` and `a += …` assign something else.
+      const between = code.slice(start + name[0].length, equals).trimStart();
+      if (between === '' || between[0] === ':') out.push({ name: name[1]!, value: line.slice(equals + 1, end) });
+    }
+    start = end + 1;
+    equals = -1;
+  };
+  for (let i = keyword; i < code.length; i++) {
+    const c = code[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (depth !== 0) continue;
+    else if (c === ';') { close(i); return out; }
+    else if (c === '=' && equals < 0) {
+      if (code[i + 1] === '>' || code[i + 1] === '=') i++;
+      else equals = i;
+    } else if (c === ',' && keyword > 0 && startsDeclarator(code, i + 1)) close(i);
+  }
+  close(code.length);
+  return out;
+}
+
+/** True when a declarator can start at `at`: a name with `=`, `:`, `,`, `;` or the end of the line after it. */
+function startsDeclarator(code: string, at: number): boolean {
+  let i = at;
+  while (code[i] === ' ' || code[i] === '\t') i++;
+  const from = i;
+  while (isIdentChar(code[i])) i++;
+  if (i === from) return false;
+  while (code[i] === ' ' || code[i] === '\t' || code[i] === '\r') i++;
+  return i >= code.length || '=:,;'.includes(code[i]!);
+}
 
 /** A request header or parameter read by call: `req.get('x-m')`, `req.header('x-m')`, Koa's `ctx.get('x-m')`. */
 const REQUEST_READ_CALL = /\b(?:req|request|ctx)\s*\.\s*(?:get|header|param)\s*\(/;
@@ -69,12 +121,18 @@ export function jsGuardTaint(
   const lines = code.split('\n');
   const tainted = new Set(tracked);
   for (const s of sources) {
-    const name = s.variable ?? ASSIGNED_NAME.exec(lines[s.line - 1] ?? '')?.[1];
-    if (name) tainted.add(name);
+    if (s.variable) {
+      tainted.add(s.variable);
+      continue;
+    }
+    // The names whose own value reads the source. When the text does not show which one, all of them.
+    const names = assignedNames(lines[s.line - 1] ?? '');
+    const reading = names.filter(({ value }) => readsSource(value) || REQUEST_READ_CALL.test(value));
+    for (const { name } of reading.length > 0 ? reading : names) tainted.add(name);
   }
   for (const line of lines) {
-    const assigned = ASSIGNED_NAME.exec(line);
-    if (assigned && REQUEST_READ_CALL.test(line.slice(assigned[0].length))) tainted.add(assigned[1]!);
+    if (!REQUEST_READ_CALL.test(line)) continue;
+    for (const { name, value } of assignedNames(line)) if (REQUEST_READ_CALL.test(value)) tainted.add(name);
   }
   return { tainted, readsSource: text => readsSource(text) || REQUEST_READ_CALL.test(text) };
 }

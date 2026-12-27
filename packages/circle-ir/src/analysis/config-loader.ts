@@ -2358,8 +2358,6 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   // (`gateJsxUrlAttributeFlows`).
   { method: 'href', class: 'JSXUrlAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
   { method: 'src',  class: 'JSXUrlAttribute', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
-  // `el.href = x` in a page script (#1915), under the same rules.
-  { method: 'href', class: 'DOMUrlProperty', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['javascript', 'typescript'] },
 
   // Express.js XSS (response methods)
   { method: 'send', class: 'Response', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0] },
