@@ -269,6 +269,7 @@ import {
 import { constTableLookupDefIds } from './analysis/const-table-lookup.js';
 import { honoEnvDefIds } from './analysis/hono-env.js';
 import { guardedValues } from './analysis/guarded-values.js';
+import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
 import type { ConstantPropagatorResult } from './analysis/passes/constant-propagation-pass.js';
@@ -1658,7 +1659,7 @@ async function analyzeFile(
   const jsNames = language === 'javascript' || language === 'typescript' ? lazyJsBindings(tree.rootNode) : undefined;
   pipeline.add(new TaintMatcherPass(jsNames && jsSanitizerWrappers(tree.rootNode, jsNames)));
   pipeline.add(new ConstantPropagationPass(tree));
-  pipeline.add(new LanguageSourcesPass(storedContent));
+  pipeline.add(new LanguageSourcesPass(storedContent, jsNames && jsHostAllowlistSanitizers(tree.rootNode, code, jsNames)));
   // cognium-dev #138: tags sources with constant/spi/demoPath booleans;
   // consumed by findings.ts:sourceSemanticsAllowed (via
   // TaintPropagationPass) and by scan-secrets-pass demo-path downgrade.
