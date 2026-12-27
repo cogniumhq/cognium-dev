@@ -350,7 +350,6 @@ export function propagateTaint(
   taintedVars.push(...initialTaint);
 
   // Step 2: Propagate taint through def-use chains
-
   const propagatedTaint = propagateThroughChains(
     initialTaint,
     graph.chainsByFromDef,
@@ -1093,27 +1092,63 @@ function hasSecondStatement(code: string | undefined): boolean {
  * be isolated (no match, more than one match, a destructuring or other form the
  * scan does not read) so the line-granular behaviour is kept.
  */
-function lineDefinitionLacksUse(lineCode: string, variable: string, via: string): boolean {
+function lineDefinitionLacksUse(row: RowScan, variable: string, via: string): boolean {
   if (!/^[A-Za-z_$][\w$]*$/.test(variable) || !/^[A-Za-z_$][\w$]*$/.test(via)) return false;
-  // Blank string / char / template literals so `;` and identifiers inside them do not count.
-  let text = lineCode.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, m => '"' + ' '.repeat(Math.max(0, m.length - 2)) + '"');
-  // Drop a trailing `//` comment. Any `/` left over may open a regex literal
-  // (`/;/.test(q)`) whose `;` or `=` would mislead the scan, so keep the
-  // line-granular behaviour.
-  text = text.replace(/(^|[\s;{}])\/\/.*$/, '$1');
-  if (text.includes('/')) return false;
+  let value = row.values.get(variable);
+  if (value === undefined) row.values.set(variable, (value = onlyValueOnLine(row, variable) ?? null));
+  if (value === null) return false;
+  const key = `${variable} ${via}`;
+  let lacks = row.lacks.get(key);
+  // An identifier inside a literal (`$"make {q}"`, `f"{q}"`, `${q}`) counts as a read.
+  if (lacks === undefined) row.lacks.set(key, (lacks = !new RegExp(String.raw`(?<![.\w$])${via.replace(/\$/g, '\\$')}(?![\w$])`).test(value)));
+  return lacks;
+}
+
+/**
+ * What the two scans above found on a row. On a row that holds many functions
+ * each of its definitions is linked to each of its uses, so the same questions
+ * come again and again for one long text. Only the last row is kept.
+ */
+interface RowScan {
+  code: string;
+  hasSecond?: boolean;
+  /** The row without the content of its literals; undefined when a `/` is left that may open a regex. */
+  text?: string;
+  /** By variable, the text of its one initializer; null when it cannot be told. */
+  values: Map<string, string | null>;
+  /** By `variable via`, whether that initializer does not read `via`. */
+  lacks: Map<string, boolean>;
+}
+let lastRow: RowScan | undefined;
+function rowScan(code: string): RowScan {
+  if (lastRow?.code !== code) {
+    // Blank string / char / template literals so `;` and identifiers inside them do not count.
+    // Drop a trailing `//` comment. Any `/` left over may open a regex literal
+    // (`/;/.test(q)`) whose `;` or `=` would mislead the scan, so keep the
+    // line-granular behaviour.
+    const text = code
+      .replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, m => '"' + ' '.repeat(Math.max(0, m.length - 2)) + '"')
+      .replace(/(^|[\s;{}])\/\/.*$/, '$1');
+    lastRow = { code, values: new Map(), lacks: new Map(), ...(text.includes('/') ? {} : { text }) };
+  }
+  return lastRow!;
+}
+
+/** The text of the one initializer `variable` has on the row, or undefined when it cannot be isolated. */
+function onlyValueOnLine({ code, text }: RowScan, variable: string): string | undefined {
+  if (text === undefined) return undefined;
   const name = variable.replace(/\$/g, '\\$');
   // A second write to the variable on the line (compound assignment, `++`/`--`,
   // or a destructuring assignment target such as `[a, b] = [b, a]`) means the
   // first initializer is not its only value.
-  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*%&|^])=`).test(text)) return false;
-  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\+\+|--)|(?:\+\+|--)\s*${name}(?![\w$])`).test(text)) return false;
+  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*%&|^])=`).test(text)) return undefined;
+  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\+\+|--)|(?:\+\+|--)\s*${name}(?![\w$])`).test(text)) return undefined;
   for (const d of text.matchAll(/[\[{]([^[\]{}]*)[\]}]\s*=(?![=>])/g)) {
-    if (new RegExp(String.raw`(?<![.\w$])${name}(?![\w$])`).test(d[1]!)) return false;
+    if (new RegExp(String.raw`(?<![.\w$])${name}(?![\w$])`).test(d[1]!)) return undefined;
   }
   const declRe = new RegExp(String.raw`(?<![.\w$])${name}\s*(?::=|=|:[^=;]*=)(?![=>])`, 'g');
   const matches = [...text.matchAll(declRe)];
-  if (matches.length !== 1) return false;
+  if (matches.length !== 1) return undefined;
   const m = matches[0]!;
   // The initializer runs to the next `;` at its own nesting depth, or to the
   // closer of the block / call it sits in. When neither is on this line the
@@ -1126,13 +1161,11 @@ function lineDefinitionLacksUse(lineCode: string, variable: string, via: string)
     else if (c === ')' || c === ']' || c === '}') { if (--depth < 0) { end = i; break; } }
     else if (c === ';' && depth === 0) { end = i; break; }
   }
-  if (end < 0) return false;
+  if (end < 0) return undefined;
   const bounded = text.slice(m.index! + m[0].length, end).trim();
-  if (bounded === '' || /[-+*%&|^!~<>=?:,.([{]$/.test(bounded)) return false;
-  // Judge the original text of the initializer: an identifier inside a literal
-  // (`$"make {q}"`, `f"{q}"`, `${q}`) counts as a read. Blanking keeps offsets.
-  const rhs = lineCode.slice(m.index! + m[0].length, end);
-  return !new RegExp(String.raw`(?<![.\w$])${via.replace(/\$/g, '\\$')}(?![\w$])`).test(rhs);
+  if (bounded === '' || /[-+*%&|^!~<>=?:,.([{]$/.test(bounded)) return undefined;
+  // The original text of the initializer: blanking keeps offsets.
+  return code.slice(m.index! + m[0].length, end);
 }
 
 /**
@@ -1217,7 +1250,7 @@ function findInitialTaint(
             if (!to) continue;
             // The graph links a use to every definition on its line; keep the
             // neighbour only when its own statement reads the linked variable.
-            if (c.via && lineCode && lineDefinitionLacksUse(lineCode, to.variable, c.via)) continue;
+            if (c.via && lineCode && lineDefinitionLacksUse(rowScan(lineCode), to.variable, c.via)) continue;
             seedable.add(c.to_def);
           }
         }
@@ -1371,7 +1404,7 @@ function findInitialTaint(
       if (callsOnSourceLine.length > 0) {
         if (source.variable && def.variable !== source.variable) continue;
         if (nextMulti && sourceLineNames.length > 0 &&
-            sourceLineNames.every(n => lineDefinitionLacksUse(nextCode!, def.variable, n))) continue;
+            sourceLineNames.every(n => lineDefinitionLacksUse(rowScan(nextCode!), def.variable, n))) continue;
         tainted.push({
           variable: def.variable,
           defId: def.id,
@@ -2095,6 +2128,8 @@ function propagateThroughChains(
     if (t.sourceLine === t.line) seededOnOwnLine.add(t.defId);
   }
 
+  const rows = new Map<number, RowScan>();
+
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
   const visited = new Set<number>(queue);
@@ -2112,6 +2147,9 @@ function propagateThroughChains(
 
       const targetDef = defById.get(chain.to_def);
       if (!targetDef) continue;
+      // A plain value is there already: only a restricted one is replaced below.
+      const held = visited.has(chain.to_def) ? taintInfoByDefId.get(chain.to_def) : undefined;
+      if (held && !held.survivesOnlyFor && !held.jsonTransforms && !held.cleanedSeed) continue;
       // #1305: a use on a one-line `try { … } catch (e) { … }` does not flow
       // into the catch binding.
       if (jsLike && isInlineCatchBinding(targetDef, lineText?.(targetDef.line))) continue;
@@ -2120,8 +2158,9 @@ function propagateThroughChains(
       // with a second statement the link holds only when the use is in the
       // definition's own statement.
       if (chain.via && lineText) {
-        const code = lineText(targetDef.line)?.trim();
-        if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, targetDef.variable, chain.via)) continue;
+        let row = rows.get(targetDef.line);
+        if (!row) rows.set(targetDef.line, (row = rowScan((lineText(targetDef.line) ?? '').trim())));
+        if ((row.hasSecond ??= hasSecondStatement(row.code)) && lineDefinitionLacksUse(row, targetDef.variable, chain.via)) continue;
       }
 
       // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
