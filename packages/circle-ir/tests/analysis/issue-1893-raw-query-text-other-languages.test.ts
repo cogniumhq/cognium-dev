@@ -75,6 +75,7 @@ describe('#1893 Python: a query beside bound values', () => {
     ['a read in place', 'db.execute("SELECT * FROM t WHERE b = " + request.args.get("q"), [id])'],
     ['a stripped read', 'q = request.form["q"].strip()\ndb.execute(f"SELECT * FROM t WHERE id = ? ORDER BY {q}", [id])'],
     ['a default', 'q = request.args.get("q") or "id"\ndb.execute(f"SELECT * FROM t WHERE id = ? ORDER BY {q}", [id])'],
+    ['the whole query is the value', 'db.execute(m, [id])'],
     ['bound as well', 'db.execute(f"SELECT * FROM {m} WHERE a = ?", [m])'],
     ['below a test for being there', 'if not m:\n    abort(400)\nif m is None or m == "":\n    abort(400)\nRUN'],
     ['below a log', 'print(m)\napp.logger.info("m %s", m)\nRUN'],
@@ -119,10 +120,49 @@ describe('#1893 Python: a query beside bound values', () => {
       .map(same => [`a list check of ${same}`, `if ${same} not in ALLOWED:\n    abort(400)\nRUN`]),
     ['a list check through a name for the request', 'args = request.args\nif args.get("m") not in ALLOWED:\n    abort(400)\nRUN'],
     ['a decorator that checks', '@validate_args(m=ALLOWED)\nRUN'],
+    ['a decorator with a dependency', '@app.get("/y", dependencies=[Depends(check)])\nRUN'],
+    ['a form', 'form = SortForm()\nif not form.validate():\n    abort(400)\nRUN'],
+    ['a check without an argument', 'check_sort_param()\nRUN'],
+    ...['cache.fetch(m) is None', 'registry.query(m) is None', 'store.fetch_one(m) is None']
+      .map(look => [`a look at the value: ${look}`, `if ${look}:\n    abort(400)\nRUN`]),
     ['a check around a closure', 'if request.args["q"] not in ALLOWED:\n    abort(400)\nrun(lambda: db.execute("SELECT * FROM t WHERE id = ? AND a = " + request.args["q"], [id]))'],
     ['a text that is set again', 'sql = "x" + m\nsql = "SELECT * FROM t WHERE a = ?"\ndb.execute(sql, [m])'],
   ])('stays quiet: %s', async (_name, body) => {
     expect(await reported('python', body)).toBe(false);
+  });
+});
+
+describe('#1893 Python: a check outside the function', () => {
+  const RUN_ON = (request: string): string => `db = sqlite3.connect("x").cursor()
+m = ${request}.get("m")
+id = ${request}.get("id")
+${RUN.python}`;
+  const sql = async (code: string): Promise<number> =>
+    ((await analyze(code, FILES.python, 'python', {})).taint.flows ?? []).filter(f => f.sink_type === 'sql_injection').length;
+  const HEAD = 'import sqlite3\nfrom flask import Flask, request, abort\nfrom fastapi import Depends, FastAPI, Request\napp = Flask(__name__)\n';
+  const view = (before = '', request = 'request.args'): string => `${HEAD}${before}@app.route("/x")\ndef f():\n${indent(RUN_ON(request), '    ')}\n    return "ok"\n`;
+  const api = (parameters: string): string => `${HEAD}@app.get("/x")\ndef f(request: Request${parameters}):\n${indent(RUN_ON('request.query_params'), '    ')}\n`;
+  const inClass = (top: string, first = ''): string => `${HEAD}${top}class V(MethodView):\n${first}    def get(self):\n${indent(RUN_ON('request.args'), '        ')}\n`;
+
+  it.each([
+    ['a hook that looks at another value', view('@app.before_request\ndef login():\n    if not request.headers.get("token"):\n        abort(401)\n')],
+    ['a hook that does not look at the request', view('@app.before_request\ndef login():\n    if not g.user:\n        abort(401)\n')],
+    ['another parameter', api(', q: str = ""')],
+    ['a plain class', inClass('')],
+  ])('is reported: %s', async (_name, code) => {
+    expect(await sql(code)).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['a hook that checks the value', view('@app.before_request\ndef check():\n    if request.args.get("m") not in ALLOWED:\n        abort(400)\n')],
+    ['a hook that checks the request', view('@app.before_request\ndef check():\n    validate(request)\n')],
+    ['a hook that is added in a call', view('app.before_request(look)\n')],
+    ['a dependency', api(', ok: bool = Depends(check_sort)')],
+    ['a decorated class', inClass('@method_decorator(validate_sort, name="get")\n')],
+    ['the decorators of a class', inClass('', '    decorators = [validate_sort]\n')],
+    ['the dispatch of a class', inClass('', '    def dispatch_request(self):\n        look(request)\n        return super().dispatch_request()\n')],
+  ])('stays quiet: %s', async (_name, code) => {
+    expect(await sql(code)).toBe(0);
   });
 });
 
@@ -156,6 +196,8 @@ describe('#1893 Go: a query beside bound values', () => {
     ['a quoted name', 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", pq.QuoteIdentifier(m)), id)'],
     ...['!isValidQueryColumn(m)', '!v.ExecAllowed(m)', '!logger.Allowed(m)', '!fmt.Valid(m)', 'checkRawInput(m) != nil', 'validate(r) != nil',
       '!slices.Contains(allowed, r.FormValue("m"))'].map(check => [`a check: ${check}`, `if ${check} {\n\treturn\n}\nRUN`]),
+    ...['!schema.Query(m)', 'cols.Raw(m) == nil'].map(look => [`a look at the value: ${look}`, `if ${look} {\n\treturn\n}\nRUN`]),
+    ['a check of all headers', 's := r.Header.Get("X-Sort")\nif !validHeaders(r.Header) {\n\treturn\n}\ndb.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", s), id)'],
     ['a check through a name for the values', 'q := r.URL.Query()\nif !slices.Contains(allowed, q.Get("m")) {\n\treturn\n}\nRUN'],
     ['a check of each value', 'for _, v := range r.URL.Query() {\n\tif !cols[v[0]] {\n\t\treturn\n\t}\n}\nRUN'],
     ['a quoting verb', 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %q", m), id)'],
@@ -192,9 +234,13 @@ describe('#1893 Rust: a query beside bound values', () => {
   });
 });
 
-it('#1893 Rust: a field that is checked while it is read stays quiet', async () => {
+it.each([
+  ['while it is read', '{ m: String', '{ #[serde(deserialize_with = "only_columns")] m: String'],
+  ['by the extractor', '{ m: String', '{ #[validate(custom = "only_columns")] m: String'],
+  ['by the route', 'async fn h', '#[get("/x", guard = "sort_is_known")]\nasync fn h'],
+])('#1893 Rust: a field that is checked %s stays quiet', async (_name, from, to) => {
   const code = PROGRAMS.rust(RUN.rust);
-  const checked = code.replace('{ m: String', '{ #[serde(deserialize_with = "only_columns")] m: String');
+  const checked = code.replace(from, to);
   expect(checked).not.toBe(code);
   const ir = await analyze(checked, FILES.rust, 'rust', {});
   expect((ir.taint.flows ?? []).filter(f => f.sink_type === 'sql_injection')).toEqual([]);

@@ -61,7 +61,7 @@ const DIALECTS: Readonly<Record<string, Dialect>> = {
     passes: new Set(['strings.TrimSpace', 'strings.ToLower', 'strings.ToUpper', 'string']),
     shows: /^(?:len|(?:\w+\.)*(?:log|slog|logger)\.(?:Print|Debug|Info|Warn|Warning|Error|Fatal|Panic)(?:f|ln|w|Context)?|fmt\.(?:F?Print(?:f|ln)?|Errorf))$/i,
     queries: /\.(?:Query|QueryRow|Queryx|QueryRowx|NamedQuery|Exec|NamedExec|MustExec|Raw)(?:Context)?$/,
-    requestUse: /(?:r|req|request|c|ctx|context)(?:\.(?:(?:URL\.Query\(\)|PostForm|Form|Header)(?:\.Get\(|\[)|(?:FormValue|PostFormValue|PathValue|Query|DefaultQuery|QueryParam|Param|Params|PostForm|DefaultPostForm|GetHeader|Cookie)\()"([^"\\]*)"\s*[\]),]|(?<=mux\.Vars\((?:r|req|request))\)\["([^"\\]*)"\]|\.(?:Context\(|Request\.Context\(|Method\b|Body\b|RemoteAddr\b|Host\b|ParseForm\(|URL\.Path\b|(?:JSON|IndentedJSON|String|HTML|Data|Status|SendStatus|SendString|NoContent|Redirect|Error|Abort\w*|Next|Set|Get|GetString|GetInt|MustGet|Header|Writer)\b))/y,
+    requestUse: /(?:r|req|request|c|ctx|context)(?:\.(?:(?:URL\.Query\(\)|PostForm|Form|Header)(?:\.Get\(|\[)|(?:FormValue|PostFormValue|PathValue|Query|DefaultQuery|QueryParam|Param|Params|PostForm|DefaultPostForm|GetHeader|Cookie)\()"([^"\\]*)"\s*[\]),]|(?<=mux\.Vars\((?:r|req|request))\)\["([^"\\]*)"\]|\.(?:Context\(|Request\.Context\(|Method\b|RemoteAddr\b|Host\b|ParseForm\(|URL\.Path\b|(?:JSON|IndentedJSON|String|HTML|Data|Status|SendStatus|SendString|NoContent|Redirect|Error|Abort\w*|Next|Set|Get|GetString|GetInt|MustGet|Writer)\b|Header\())/y,
   },
   rust: {
     functions: new Set(['function_item', 'closure_expression']),
@@ -76,6 +76,15 @@ const DIALECTS: Readonly<Record<string, Dialect>> = {
     requestUse: /\w+\.(?:get\("([^"\\]*)"\)|([A-Za-z_]\w*)(?![\w(]))/y,
   },
 };
+
+/** The object that a query is sent to. */
+const DATABASE = /(?:^|[._])(?:db|database|conn|connection|cur|cursor|session|engine|tx|pool)(?:\(\))?$/i;
+/** Python: what runs before a view and may refuse the request. */
+const HOOK = /^@[\w.]*\b(?:before_request|before_app_request|url_value_preprocessor|middleware)\b/;
+const HOOK_BY_CALL = /\bbefore_(?:app_)?request(?:\(|_funcs\b)/;
+const CLASS_HOOK = /^[ \t]*(?:\w*decorators *=|(?:async +)?def +(?:dispatch|dispatch_request|prepare|setup|initial|__init__)\b)/m;
+/** `form.validate()`, and a check that needs no argument because the request is global. */
+const FORM_CHECK = /\.(?:validate|validate_on_submit|is_valid)\(|(?:valid|check|verif|ensure)\w{0,40}\(\)/i;
 
 const STRINGS = /^(?:string|concatenated_string|interpreted_string_literal|raw_string_literal|string_literal)$/;
 const WRAPPERS = /^(?:parenthesized_expression|reference_expression|await)$/;
@@ -216,20 +225,41 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
     return keys ?? undefined;
   };
 
-  /** A decorator, or the function around a closure, can check the request before the function runs. */
-  const mayBeCheckedOutside = (facts: FunctionFacts, request: string): boolean => {
-    const { node } = facts;
-    if (dialect.decorators && node.parent?.type === 'decorated_definition') {
-      return node.parent.namedChildren.some(c => c?.type === 'decorator' && !dialect.decorators!.test(c.text));
+  let source: string | undefined;
+  /** The functions of a Python file that run before its views; undefined when one is added in a call. */
+  let hooks: SyntaxNode[] | undefined | null = null;
+  const hooksOf = (): SyntaxNode[] | undefined => {
+    if (hooks === null) {
+      hooks = HOOK_BY_CALL.test(source ??= root.text) ? undefined : root.descendantsOfType('decorated_definition')
+        .filter((d): d is SyntaxNode => !!d && d.namedChildren.some(c => c?.type === 'decorator' && HOOK.test(c.text)))
+        .flatMap(d => d.childForFieldName('definition') ?? []);
     }
+    return hooks;
+  };
+
+  /** Python: a decorator, a dependency, the class or a hook of the file can check the request before the function runs. */
+  const mayBeCheckedBefore = (facts: FunctionFacts, key: string): boolean => {
+    const { node } = facts;
+    const isPlain = (decorated: SyntaxNode | null): boolean => decorated?.type !== 'decorated_definition' || decorated.namedChildren.every(c =>
+      c?.type !== 'decorator' || (dialect.decorators!.test(c.text) && !/valid|check|dependencies|Depends/i.test(c.text)));
+    if (!isPlain(node.parent) || /\b(?:Depends|Security)\(/.test(node.childForFieldName('parameters')?.text ?? '') || FORM_CHECK.test(facts.code)) return true;
+    const body = node.parent?.type === 'decorated_definition' ? node.parent.parent : node.parent;
+    const owner = body?.parent;
+    if (owner?.type === 'class_definition' && (owner.parent?.type === 'decorated_definition' || CLASS_HOOK.test(owner.text))) return true;
+    return hooksOf()?.every(h => h.id === node.id || keysReadFrom('request', read(h))?.has(key) === false) !== true;
+  };
+
+  /** Can the request be checked where the function does not show it? */
+  const mayBeCheckedOutside = (facts: FunctionFacts, request: string, key: string): boolean => {
+    const { node } = facts;
+    if (language === 'python' && node.type === 'function_definition') return mayBeCheckedBefore(facts, key);
     if (!/^(?:lambda|func_literal|closure_expression)$/.test(node.type)) return false;
     const parameters = node.childForFieldName('parameters');
     return !(facts.names.get(request) ?? []).some(id => isIn(parameters, id));
   };
 
-  /** Rust: a value that its type checks while it is read. */
-  const CHECKED_BY_TYPE = /\b(?:deserialize_with|with|try_from)\s*=|\bDeserialize\s*<'\w+>\s*for\b/;
-  let source: string | undefined;
+  /** Rust: a value that its type, the extractor or the route checks. */
+  const CHECKED_BY_TYPE = /\b(?:deserialize_with|with|try_from|wrap|guard)\s*=|[Vv]alidat|\bgarde\b|\bDeserialize\s*<'\w+>\s*for\b/;
   let readsFreely: boolean | undefined;
   /** Is `text` a read of the request, and the only one of that value? The other could be a check. */
   const isRequestRead = (text: string, facts: FunctionFacts): boolean => {
@@ -248,34 +278,40 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
       request = language === 'python' ? 'request' : /^(?:mux\.Vars\()?(\w+)/.exec(text)![1]!;
       key = /["']([^"']*)["']/.exec(text)?.[1];
     }
-    return key !== undefined && keysReadFrom(request, facts)?.get(key) === 1 && !mayBeCheckedOutside(facts, request);
+    return key !== undefined && keysReadFrom(request, facts)?.get(key) === 1 && !mayBeCheckedOutside(facts, request, key);
   };
 
   const readsRequest = (node: SyntaxNode, facts: FunctionFacts): boolean =>
     node.endIndex - node.startIndex <= 200 && isRequestRead(node.text, facts);
 
   /** Is the use of a value harmless: written into a text, bound, shown or tested for being there? */
-  const isHarmless = (id: SyntaxNode, facts: FunctionFacts, seen: Set<string>): boolean => {
+  const isHarmless = (id: SyntaxNode, facts: FunctionFacts, seen: Set<string>, isText: boolean): boolean => {
     let node = id;
+    let written = isText;
     for (let parent = facts.parents.get(node.id); parent; node = parent, parent = facts.parents.get(parent.id)) {
       const type = parent.type;
+      if (type === 'interpolation') written = true;
       if (WRAPPERS.test(type) || type === 'interpolation' || type === 'token_tree' || STRINGS.test(type)
         || /^(?:argument_list|arguments|tuple|list|pair|dictionary|literal_value|literal_element|keyword_argument|array_expression|composite_literal|expression_list|format_specifier|unary_expression|not_operator)$/.test(type)) continue;
       if (type === 'macro_invocation') {
         const macro = parent.childForFieldName('macro')?.text ?? '';
-        if (macro === 'format') continue;
+        if (macro === 'format') { written = true; continue; }
         return RUST_SHOWS.test(macro);
       }
       if (type === dialect.call) {
         const callee = parent.childForFieldName('function');
         if (isIn(callee, id)) continue;
         const text = callee?.text ?? '';
-        if (dialect.passes.has(text) || /(?:^|\.)(?:Sprintf|Sprint|format)$/.test(text)) continue;
+        if (dialect.passes.has(text)) continue;
+        if (/(?:^|\.)(?:Sprintf|Sprint|format)$/.test(text)) { written = true; continue; }
         if (dialect.shows.test(text)) return true;
         // The query with the value in its text, which may bind it too. One that only
         // binds it can be the check: `SELECT 1 FROM columns WHERE name = ?`.
         const query = parent.childForFieldName('arguments')?.namedChildren[/Context$/.test(text) ? 1 : 0];
-        return dialect.queries.test(text) && !!query && (isIn(query, id) || facts.names.get(id.text)!.some(use => isIn(query, use)));
+        if (!dialect.queries.test(text) || !query) return false;
+        if (!isIn(query, id)) return facts.names.get(id.text)!.some(use => isIn(query, use));
+        // `registry.query(m)` looks the value up, `db.execute(m)` runs it.
+        return written || DATABASE.test(text.slice(0, Math.max(0, text.lastIndexOf('.'))));
       }
       if (/^(?:attribute|selector_expression|field_expression)$/.test(type)) {
         const method = (parent.childForFieldName('attribute') ?? parent.childForFieldName('field'))?.text ?? '';
@@ -284,7 +320,8 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
       }
       if (type === 'binary_operator' || type === 'binary_expression') {
         const operator = parent.childForFieldName('operator')?.text ?? '';
-        if (['+', '%', '&&', '||'].includes(operator)) continue;
+        if (operator === '+' || operator === '%') { written = true; continue; }
+        if (operator === '&&' || operator === '||') continue;
         return /^[!=]=$/.test(operator) && isEmptyValue(other(parent, node));
       }
       if (type === 'comparison_operator') return parent.namedChildCount === 2 && /(?:is(?:\s+not)?|[!=]=)\s*(?:None|""|'')\s*$/.test(parent.text);
@@ -296,17 +333,17 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
         if (isIn(target, id)) return true;
         // `sql = "…" + m`: what is done with `sql` could be a check of `m`.
         const name = target?.type === 'expression_list' && target.namedChildCount === 1 ? target.namedChildren[0]! : target;
-        return name?.type === 'identifier' && usesAreHarmless(name.text, facts, seen);
+        return name?.type === 'identifier' && usesAreHarmless(name.text, facts, seen, written);
       }
       return type === 'return_statement' || type === 'return_expression';
     }
     return false;
   };
-  const usesAreHarmless = (name: string, facts: FunctionFacts, seen: Set<string>): boolean => {
+  const usesAreHarmless = (name: string, facts: FunctionFacts, seen: Set<string>, isText: boolean): boolean => {
     if (seen.has(name)) return true;
     if (seen.size >= MAX_STEPS) return false;
     seen.add(name);
-    return facts.names.get(name)!.every(id => isHarmless(id, facts, seen));
+    return facts.names.get(name)!.every(id => isHarmless(id, facts, seen, isText));
   };
   const other = (binary: SyntaxNode, node: SyntaxNode): string =>
     (isIn(binary.childForFieldName('left'), node) ? binary.childForFieldName('right') : binary.childForFieldName('left'))?.text ?? '';
@@ -318,7 +355,7 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
     if (answer === undefined) {
       const writes = writesOf(facts, name);
       answer = writes?.length === 1 && !writes[0]!.adds && !!writes[0]!.value && isRawValue(writes[0]!.value, facts)
-        && usesAreHarmless(name, facts, new Set());
+        && usesAreHarmless(name, facts, new Set(), false);
       facts.raw.set(name, answer);
     }
     return answer;
