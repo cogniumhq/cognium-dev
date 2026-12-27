@@ -8,13 +8,13 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/index.js';
 import { initParser, parse } from '../../src/core/parser.js';
-import { jsHtmlEncoderUncoveredRows } from '../../src/analysis/js-html-encoder-context.js';
+import { jsHtmlEncoderUncovered, jsEncoderLeavesRaw } from '../../src/analysis/js-html-encoder-context.js';
 
 beforeAll(async () => { await initAnalyzer(); await initParser(); });
 
 async function uncovered(code: string): Promise<number[]> {
   const tree = await parse(code, 'javascript');
-  return [...jsHtmlEncoderUncoveredRows(tree.rootNode, code)].sort((a, b) => a - b);
+  return [...new Set(jsHtmlEncoderUncovered(tree.rootNode, code).map(u => u.row))].sort((a, b) => a - b);
 }
 
 const page = (send: string): string => `const express = require('express');
@@ -114,7 +114,78 @@ describe('#1901 an HTML encoder where it is enough stays quiet', () => {
   });
 });
 
-describe('jsHtmlEncoderUncoveredRows', () => {
+describe('#1901 the answer is per call, not per row', () => {
+  // Each quiet case has a raw twin: the request value moved into the call that is not clean.
+  it.each([
+    ['a link from the database, the request value in text',
+      'const item = db.get(1);\n  res.send(`<a href="${escapeHtml(item.url)}">${escapeHtml(m)}</a>`);',
+      'const item = db.get(1);\n  res.send(`<a href="${escapeHtml(m)}">${escapeHtml(item.name)}</a>`);'],
+    ['a constant form action, the request value in a quoted value',
+      'res.send(`<form action="${escapeHtml(ACTION)}"><input name="q" value="${escapeHtml(m)}"></form>`);',
+      'res.send(`<form action="${escapeHtml(m)}"><input name="q" value="${escapeHtml(n)}"></form>`);'],
+    ['a constant link on one row, the request value in text on the next',
+      'res.send(`<a href="${escapeHtml(HOME)}">home</a>\n<p>${escapeHtml(m)}</p>`);',
+      'res.send(`<a href="${escapeHtml(HOME)}">home</a>\n<script>var x = ${escapeHtml(m)};</script>`);'],
+    ['links of a fixed list beside the request value in text',
+      'const links = [{ url: "/a", name: "a" }];\n  res.send(`<p>${escapeHtml(m)}</p>` + links.map(l => `<a href="${escapeHtml(l.url)}">${escapeHtml(l.name)}</a>`).join(""));',
+      'const links = [{ url: "/a", name: "a" }];\n  res.send(`<p>${escapeHtml(n)}</p>` + links.map(l => `<a href="${escapeHtml(m)}">${escapeHtml(l.name)}</a>`).join(""));'],
+    ['a constant link, a request read in text',
+      'res.send(`<a href="${escapeHtml(HOME)}">${escapeHtml(req.query.q)}</a>`);',
+      'res.send(`<a href="${escapeHtml(req.query.q)}">${escapeHtml(HOME)}</a>`);'],
+    ['a config value in a script, the request value in text',
+      'res.send(`<script>var v = ${escapeHtml(config.version)};</script><p>${escapeHtml(m)}</p>`);',
+      'res.send(`<script>var v = ${escapeHtml(m)};</script><p>${escapeHtml(config.version)}</p>`);'],
+  ])('%s', async (_label, quiet, raw) => {
+    expect(await xss(page(quiet))).toBe(0);
+    expect(await xss(page(raw))).toBeGreaterThan(0);
+  });
+
+  it('reports a value encoded in text and in a script of the same template', async () => {
+    expect(await xss(page('res.send(`<p>${escapeHtml(m)}</p><script>var a = ${escapeHtml(m)};</script>`);'))).toBeGreaterThan(0);
+  });
+
+  it('reports a local made of the request value on an earlier row', async () => {
+    expect(await xss(page('const v = m.trim();\n  res.send(`<p>${escapeHtml(n)}</p><script>var a = ${escapeHtml(v)};</script>`);'))).toBeGreaterThan(0);
+  });
+
+  it('reports a value in one arm of a choice in a script', async () => {
+    expect(await xss(page('res.send(`<script>var x = ${n ? escapeHtml(m) : 0};</script>`);'))).toBeGreaterThan(0);
+    expect(await xss(page('res.send(`<p>${n ? escapeHtml(m) : ""}</p>`);'))).toBe(0);
+  });
+
+  it('reports a value in srcdoc', async () => {
+    expect(await xss(page('res.send(`<iframe srcdoc="${escapeHtml(m)}"></iframe>`);'))).toBeGreaterThan(0);
+  });
+
+  const dom = (assign: string): string => `const escapeHtml = require('escape-html');
+function show() {
+  const m = location.hash;
+  ${assign}
+}
+`;
+  it('reads innerHTML the same way', async () => {
+    expect(await xss(dom('document.body.innerHTML = `<a href="${escapeHtml(HOME)}">${escapeHtml(m)}</a>`;'))).toBe(0);
+    expect(await xss(dom('document.body.innerHTML = `<a href="${escapeHtml(m)}">home</a>`;'))).toBeGreaterThan(0);
+  });
+});
+
+describe('#1901 a script or a style ends at its end tag, whatever its quotes', () => {
+  it.each([
+    ['an apostrophe in a line comment', "<script>\n// don't track twice\ninit();\n</script>"],
+    ['an apostrophe in a block comment', "<script>/* user's settings */ init();</script>"],
+    ['a quote in a regex literal', '<script>s = s.replace(/"/g, "");</script>'],
+    ['an apostrophe in a style', '<style>a:after{content:"\'"}</style>'],
+    ['a markup comment holding a script tag', '<!-- <script> -->'],
+  ])('%s', async (_label, before) => {
+    const markup = (value: string): string => 'res.send(`' + before + value + '`);';
+    expect(await xss(page(markup('<p>${escapeHtml(m)}</p>')))).toBe(0);
+    // The raw twin: the value inside the script or the style, before its end tag.
+    const inside = before.startsWith('<!--') ? before + '<script>${escapeHtml(m)}</script>' : before.replace(/<\/(script|style)>/, '${escapeHtml(m)}</$1>');
+    expect(await xss(page('res.send(`' + inside + '`);'))).toBeGreaterThan(0);
+  });
+});
+
+describe('jsHtmlEncoderUncovered', () => {
   it('reads the markup of the template around the call', async () => {
     expect(await uncovered('a(`<p>${escapeHtml(x)}</p>`);\nb(`<script>${escapeHtml(x)}</script>`);')).toEqual([2]);
   });
@@ -132,6 +203,15 @@ describe('jsHtmlEncoderUncoveredRows', () => {
   });
   it('skips a file without an encoder', async () => {
     expect(await uncovered('a(`<script>${x}</script>`);')).toEqual([]);
+  });
+  it('gives the names and reads of each call, and the rows of its statement', async () => {
+    const code = 'f(\n  `<a href="${escapeHtml(req.query.u)}">${escapeHtml(m)}</a>`\n);\ng(`<p>${escapeHtml(x)}</p>`);';
+    const found = jsHtmlEncoderUncovered((await parse(code, 'javascript')).rootNode, code);
+    expect(found.map(u => ({ row: u.row, from: u.from, to: u.to, names: [...u.names].sort() })))
+      .toEqual([{ row: 2, from: 1, to: 3, names: ['req', 'req.query', 'req.query.u'] }]);
+    expect(jsEncoderLeavesRaw(found, 1, 'req.query.u')).toBe(true);
+    expect(jsEncoderLeavesRaw(found, 1, 'm')).toBe(false);
+    expect(jsEncoderLeavesRaw(found, 4, 'req.query.u')).toBe(false);
   });
   it('reads a long chain once', async () => {
     const rows = Array.from({ length: 6000 }, (_, i) => `  + '<p class="r${i}">' + escapeHtml(x) + '</p>'`);

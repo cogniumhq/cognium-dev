@@ -892,8 +892,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         graph.ir.types, ctx.config.sanitizers, jsCodeLines, ctx.language as 'javascript' | 'typescript')
       : undefined;
     const jsLineValues = jsCodeLines && ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues;
-    const jsLine = jsCodeLines && { sinks, values: jsLineValues, sources: jsSourceNames(sources) };
-    const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code, { pointFreeSanitizers, jsLineValues });
+    const jsHtmlEncoderUncovered = jsCodeLines ? ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsHtmlEncoderUncovered : undefined;
+    const jsLine = jsCodeLines && { sinks, values: jsLineValues, sources: jsSourceNames(sources), uncovered: jsHtmlEncoderUncovered };
+    const propagationResult = propagateTaint(graph, sources, sinks, sanitizers, undefined, ctx.code, { pointFreeSanitizers, jsLineValues, jsHtmlEncoderUncovered });
     const jsOperandDropped = jsCodeLines ? jsOperandDroppedFinder(graph, ctx.code, pointFreeSanitizers) : undefined;
     // cognium-dev#328 — scoped exemption from const-prop's `variable_not_tainted`
     // veto for self-derived reassignment (`x = f(x)`, `x += y`), the #287 shape.

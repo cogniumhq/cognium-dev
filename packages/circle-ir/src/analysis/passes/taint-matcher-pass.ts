@@ -6,7 +6,7 @@
  * extracts @sanitizer-annotated method names from type declarations.
  */
 
-import { withJsHtmlEncoderContexts } from '../js-html-encoder-context.js';
+import type { JsUncoveredEncoder } from '../js-html-encoder-context.js';
 import type { JsLineValues } from '../js-line-values.js';
 import type { JsWrapperLookup } from '../js-sanitizer-wrapper.js';
 import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.js';
@@ -28,6 +28,8 @@ export interface TaintMatcherResult {
   config: TaintConfig;
   /** JS/TS: which raw values reach a sink on a line that also calls a sanitizer (#1895). */
   jsLineValues?: JsLineValues;
+  /** JS/TS: the HTML encoder calls whose output is not clean where it lands (#1901). */
+  jsHtmlEncoderUncovered?: readonly JsUncoveredEncoder[];
 }
 
 export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
@@ -38,13 +40,13 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
    * @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`).
    * @param goHostEncoderRows Go: the rows where the result of a URL encoder can be a host (`goHostEncoderRows`).
    * @param jsLineValues JS/TS: what a sanitizer covers on a line with several statements (`jsLineValues`).
-   * @param jsHtmlEncoderRows JS/TS: the rows where the result of an HTML encoder is not clean (`jsHtmlEncoderUncoveredRows`).
+   * @param jsHtmlEncoderUncovered JS/TS: the HTML encoder calls whose output is not clean where it lands (`jsHtmlEncoderUncovered`).
    */
   constructor(
     private readonly jsWrappers?: JsWrapperLookup,
     private readonly goHostEncoderRows?: ReadonlySet<number>,
     private readonly jsLineValues?: JsLineValues,
-    private readonly jsHtmlEncoderRows?: ReadonlySet<number>,
+    private readonly jsHtmlEncoderUncovered?: readonly JsUncoveredEncoder[],
   ) {}
 
   run(ctx: PassContext): TaintMatcherResult {
@@ -120,13 +122,12 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
         ? withWindowMessageSources(taint.sources, windowMessageHandlers(code))
         : taint.sources,
       sinks: taint.sinks,
-      // cognium-dev#1901: an HTML encoder in a script, a style, an event
-      // handler, an unquoted attribute or a decoder does not clean for xss.
-      sanitizers: withJsHtmlEncoderContexts(taint.sanitizers ?? [], this.jsHtmlEncoderRows).map(san => (this.goHostEncoderRows?.has(san.line) && GO_URL_ENCODER.test(san.method.split('(', 1)[0]!)
+      sanitizers: (taint.sanitizers ?? []).map(san => (this.goHostEncoderRows?.has(san.line) && GO_URL_ENCODER.test(san.method.split('(', 1)[0]!)
         ? { ...san, sanitizes: san.sanitizes.filter(type => type !== 'ssrf') } : san)),
       sanitizerMethods,
       config: mergedConfig,
       jsLineValues: this.jsLineValues,
+      jsHtmlEncoderUncovered: this.jsHtmlEncoderUncovered,
     };
   }
 }

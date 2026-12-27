@@ -463,7 +463,10 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
       }
       const sanitizedSinkKeys = new Set<string>();
       const jsLine = ctx.language === 'javascript' || ctx.language === 'typescript'
-        ? { sinks, values: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues, sources: jsSourceNames(sources) } : undefined;
+        ? {
+          sinks, values: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues, sources: jsSourceNames(sources),
+          uncovered: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsHtmlEncoderUncovered,
+        } : undefined;
       filteredAdditionalFlows = additionalFlows.filter(f => {
         // Two-tier filter (mirrors TaintPropagationPass):
         //   - external_taint_escape: any sanitizer covering sink_type on

@@ -3957,8 +3957,6 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    * @param jsAsProgram JS/TS: can the command call at this row and column run
    *   one of the given names as a program (`jsCommandTakesAsProgram`)? Stage
    *   15f1 keeps a value only a pattern checked there and nowhere else.
-   * @param jsHtmlEncoderRows JS/TS: the rows where the result of an HTML
-   *   encoder is not clean (`jsHtmlEncoderUncoveredRows`); Stage 7.
    */
   constructor(
     private readonly javaOpensResponseStream = false,
@@ -3968,7 +3966,6 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     private readonly guardedValues?: GuardedValues,
     private readonly pythonReboundNames: readonly string[] = [],
     private readonly jsAsProgram?: (row: number, column: number | undefined, method: string, held: ReadonlySet<string>) => boolean,
-    private readonly jsHtmlEncoderRows: ReadonlySet<number> = new Set(),
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -4071,9 +4068,23 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       sanitizers,
     );
 
+    // #1901: an HTML encoder call of the sink's statement whose output is not
+    // clean where it lands (a script, a style, an event handler, an unquoted
+    // attribute, a decoder) and whose arguments read a tainted name.
+    const jsUncovered = taintMatcher.jsHtmlEncoderUncovered;
+    let jsTaintNames: ReadonlySet<string> | undefined;
+    const encoderLeavesTaintRaw = (sink: TaintSink): boolean => {
+      if (sink.type !== 'xss' || !jsUncovered || jsUncovered.length === 0) return false;
+      jsTaintNames ??= new Set([
+        ...sources.flatMap(s => (s.variable ? [s.variable] : [])), ...jsSourceNames(sources), ...langSources.jsTaintedVars.keys(),
+      ]);
+      const names = jsTaintNames;
+      return jsUncovered.some(u => u.from <= sink.line && sink.line <= u.to && [...u.names].some(n => names.has(n)));
+    };
+
     // Stage 4 — sanitized sinks. A sanitizer on one operand does not drop
     // the sink while another source operand is still raw (#641).
-    filtered = filterSanitizedSinks(filtered, sanitizers, calls, sources, language, taintMatcher.jsLineValues);
+    filtered = filterSanitizedSinks(filtered, sanitizers, calls, sources, language, taintMatcher.jsLineValues, encoderLeavesTaintRaw);
 
     // Stage 5 — Python XPath FP reduction
     if (language === 'python') {
@@ -4191,16 +4202,6 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
         && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
 
-      // #1901: rows where an HTML encoder's output lands in a script, a style,
-      // an event handler, an unquoted attribute or a decoder.
-      const encoderUncovered = this.jsHtmlEncoderRows;
-      const encoderUncoveredIn = (sink: TaintSink): boolean => {
-        if (encoderUncovered.size === 0) return false;
-        const span = Math.max(0, ...callsOfSink(sink).flatMap(c => c.arguments.map(a => (a.expression ?? '').split('\n').length - 1)));
-        for (let row = sink.line; row <= sink.line + span; row++) if (encoderUncovered.has(row)) return true;
-        return false;
-      };
-
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
         const ownRow = sourceLines[sink.line - 1] ?? '';
@@ -4214,7 +4215,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // A same-file helper named like one (`escapeHtml`) that does not cover
         // where its result is written (a DOM-text escape inside `alt="…"`) is
         // not a sanitizer here: the flow decides.
-        const uncovering = holdsUncovering(sink.line) || encoderUncoveredIn(sink);
+        // #1901: an HTML encoder whose output is raw where it lands, on a tainted value.
+        const uncovering = holdsUncovering(sink.line) || encoderLeavesTaintRaw(sink);
         if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
@@ -6629,6 +6631,7 @@ export function filterSanitizedSinks(
   sources?: CircleIR['taint']['sources'],
   language?: string,
   jsLineValues?: JsLineValues,
+  keepsRaw?: (sink: TaintSink) => boolean,
 ): CircleIR['taint']['sinks'] {
   if (!sanitizers || sanitizers.length === 0) return sinks;
 
@@ -6671,6 +6674,7 @@ export function filterSanitizedSinks(
   return sinks.filter(sink => {
     const lineSanitizers = sanitizersByLine.get(sink.line);
     if (!lineSanitizers || lineSanitizers.length === 0) return true;
+    if (keepsRaw?.(sink)) return true;
 
     const lineCalls = callsByLine.get(sink.line) ?? [];
     const covering = lineSanitizers.filter(san => sanitizerCoversSink(san, sink.type));

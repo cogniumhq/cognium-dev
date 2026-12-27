@@ -275,7 +275,7 @@ import { constTableLookupDefIds } from './analysis/const-table-lookup.js';
 import { honoEnvDefIds } from './analysis/hono-env.js';
 import { guardedValues } from './analysis/guarded-values.js';
 import { goHostEncoderRows } from './analysis/go-encoded-host.js';
-import { jsHtmlEncoderUncoveredRows } from './analysis/js-html-encoder-context.js';
+import { jsHtmlEncoderUncovered } from './analysis/js-html-encoder-context.js';
 import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
@@ -1666,12 +1666,12 @@ async function analyzeFile(
   const jsNames = language === 'javascript' || language === 'typescript' ? lazyJsBindings(tree.rootNode) : undefined;
   // cognium-dev#1901: an HTML encoder in a script, a style, an event handler,
   // an unquoted attribute or a decoder does not clean for xss.
-  const jsHtmlEncoderRows = jsNames && jsHtmlEncoderUncoveredRows(tree.rootNode, code);
+  const jsHtmlEncoderCalls = jsNames && jsHtmlEncoderUncovered(tree.rootNode, code);
   pipeline.add(new TaintMatcherPass(
     jsNames && jsSanitizerWrappers(tree.rootNode, jsNames),
     language === 'go' ? goHostEncoderRows(tree.rootNode, code) : undefined,
     jsNames && jsLineValues(tree.rootNode),
-    jsHtmlEncoderRows,
+    jsHtmlEncoderCalls,
   ));
   pipeline.add(new ConstantPropagationPass(tree));
   pipeline.add(new LanguageSourcesPass(storedContent, jsNames && jsHostAllowlistSanitizers(tree.rootNode, code, jsNames)));
@@ -1702,7 +1702,6 @@ async function analyzeFile(
       ? guardedValues(tree.rootNode, language, isImplicitlyAnchoredAllowlistRegex) : undefined,
     options.pythonStarNames?.get(filePath),
     jsNames && jsCommandTakesAsProgram(jsNames),
-    jsHtmlEncoderRows,
   ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
   // with the curated <Class>#<method> registry (configs/sink-semantics.json).
