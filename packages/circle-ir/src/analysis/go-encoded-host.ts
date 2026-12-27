@@ -11,6 +11,8 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 export const GO_URL_ENCODER = /(?:^|\.)(?:QueryEscape|PathEscape)$/;
 /** Calls that send a request to the URL they get, or make one for it. */
 const REQUEST = /^http\.(?:Get|Head|Post|PostForm|NewRequest|NewRequestWithContext)$/;
+/** What reads a value of the incoming request, by the last part of its name. */
+const REQUEST_READ = /\.(?:FormValue|PostFormValue|PathValue|Query|DefaultQuery|Param|QueryParam|Params|Get|Cookie|Cookies|Vars|URLParam)$/;
 const FORMAT = /(?:^|\.)Sprintf$/;
 /** Stands for a value in a text. */
 const VALUE = '\0';
@@ -26,14 +28,14 @@ export function goHostEncoderRows(root: SyntaxNode, code: string): ReadonlySet<n
     const here = placeOf(call);
     // Written in the request itself, it has to stand in the path or the query.
     // Elsewhere it counts against it only where a host is written.
-    const open = here.inRequest ? here.place !== 'path' : here.place === 'host' || usesOf(call).some(use => placeOf(use).place === 'host');
+    const open = here.request ? here.place !== 'path' || readsRequest(here.request) : here.place === 'host' || usesOf(call).some(use => placeOf(use).place === 'host');
     if (open) for (let row = call.startPosition.row; row <= call.endPosition.row; row++) rows.add(row + 1);
   }
   return rows;
 }
 
 /** Where `node` stands in the text it is written into, and is that the address of a request? */
-function placeOf(node: SyntaxNode): { place: Place; inRequest: boolean } {
+function placeOf(node: SyntaxNode): { place: Place; request?: SyntaxNode } {
   let left: string | undefined = '';
   let place: Place | undefined;
   let n = node;
@@ -45,7 +47,7 @@ function placeOf(node: SyntaxNode): { place: Place; inRequest: boolean } {
       continue;
     }
     const name = parent.type === 'call_expression' && n.type === 'argument_list' ? parent.childForFieldName('function')?.text ?? '' : undefined;
-    if (name !== undefined && REQUEST.test(name)) return { place: place ?? (left === undefined ? 'unknown' : placeAfter(left, true)), inRequest: true };
+    if (name !== undefined && REQUEST.test(name)) return { place: place ?? (left === undefined ? 'unknown' : placeAfter(left, true)), request: parent };
     if (name !== undefined && FORMAT.test(name) && left !== undefined) {
       const args = n.namedChildren.filter((a): a is SyntaxNode => a !== null && a.type !== 'comment');
       const before = textBeforeVerb(args, args.findIndex(a => a.startIndex <= node.startIndex && a.endIndex >= node.endIndex));
@@ -56,7 +58,15 @@ function placeOf(node: SyntaxNode): { place: Place; inRequest: boolean } {
     if (left !== undefined && placeAfter(left, false) === 'host') place = 'host';
     left = undefined;
   }
-  return { place: place ?? (left === undefined ? 'unknown' : placeAfter(left, false)), inRequest: false };
+  return { place: place ?? (left === undefined ? 'unknown' : placeAfter(left, false)) };
+}
+
+/** Does the call read the incoming request outside an encoder? The credit is for the row, so it would cover that, too. */
+function readsRequest(call: SyntaxNode): boolean {
+  const inner = call.descendantsOfType('call_expression').filter((c): c is SyntaxNode => c !== null && c.id !== call.id);
+  const encoders = inner.filter(c => GO_URL_ENCODER.test(c.childForFieldName('function')?.text ?? ''));
+  return inner.some(c => REQUEST_READ.test(c.childForFieldName('function')?.text ?? '')
+    && !encoders.some(e => e.startIndex <= c.startIndex && c.endIndex <= e.endIndex));
 }
 
 /** @param whole Is the text the address itself, so that nothing before the value means that it starts it? */
