@@ -12,6 +12,7 @@ import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.j
 import type { TaintConfig } from '../../types/config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import { analyzeTaint } from '../taint-matcher.js';
+import { GO_URL_ENCODER } from '../go-encoded-host.js';
 import { windowMessageHandlers, withWindowMessageSources } from '../js-message-events.js';
 import { getLanguagePlugin } from '../../languages/index.js';
 import { createWithJdkTypes } from '../../resolution/type-hierarchy.js';
@@ -32,8 +33,16 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
   readonly name = 'taint-matcher';
   readonly category = 'security' as const;
 
-  /** @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`). */
-  constructor(private readonly jsWrappers?: JsWrapperLookup, private readonly jsLineValues?: JsLineValues) {}
+  /**
+   * @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`).
+   * @param goHostEncoderRows Go: the rows where the result of a URL encoder can be a host (`goHostEncoderRows`).
+   * @param jsLineValues JS/TS: what a sanitizer covers on a line with several statements (`jsLineValues`).
+   */
+  constructor(
+    private readonly jsWrappers?: JsWrapperLookup,
+    private readonly goHostEncoderRows?: ReadonlySet<number>,
+    private readonly jsLineValues?: JsLineValues,
+  ) {}
 
   run(ctx: PassContext): TaintMatcherResult {
     const { graph, language, config, code } = ctx;
@@ -108,7 +117,8 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
         ? withWindowMessageSources(taint.sources, windowMessageHandlers(code))
         : taint.sources,
       sinks: taint.sinks,
-      sanitizers: taint.sanitizers ?? [],
+      sanitizers: (taint.sanitizers ?? []).map(san => (this.goHostEncoderRows?.has(san.line) && GO_URL_ENCODER.test(san.method.split('(', 1)[0]!)
+        ? { ...san, sanitizes: san.sanitizes.filter(type => type !== 'ssrf') } : san)),
       sanitizerMethods,
       config: mergedConfig,
       jsLineValues: this.jsLineValues,
