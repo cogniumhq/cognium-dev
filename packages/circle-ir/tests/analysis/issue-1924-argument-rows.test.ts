@@ -141,6 +141,26 @@ describe('#1924 Go', () => {
   });
 });
 
+describe('#1946 an argument named like the method or the receiver', () => {
+  it.each([
+    ['query', 'sql_injection', '  const query = "select " + id;\n  db.query(\n    query\n  );'],
+    ['query and a callback', 'sql_injection', '  const query = "select " + id;\n  db.query(\n    query,\n    cb,\n  );'],
+    ['send', 'xss', '  const send = "<b>" + id;\n  res.send(\n    send\n  );'],
+    ['the receiver', 'sql_injection', '  const sql = "select " + id;\n  sql.query(\n    sql\n  );'],
+  ])('reports %s', async (_name, type, body) => {
+    expect(await sinkTypes(server(body))).toEqual([type]);
+  });
+  it('reports innerHTML', async () => {
+    expect(await sinkTypes(page('const innerHTML = next;\nel.innerHTML =\n  innerHTML;'))).toEqual(['xss']);
+  });
+  it('reports Query in Go', async () => {
+    expect(await sinkTypes(goHandler('\tQuery := "select " + id\n\tdb.Query(\n\t\tQuery,\n\t)'), 'go')).toEqual(['sql_injection']);
+  });
+  it('does not report a constant query', async () => {
+    expect(await sinkTypes(server('  const query = "select ?";\n  db.query(\n    query,\n    [id],\n  );'))).toEqual([]);
+  });
+});
+
 describe('laterArgumentRows', () => {
   const call = (column: number, ...expressions: string[]): CallInfo => ({
     method_name: 'run',
@@ -161,6 +181,15 @@ describe('laterArgumentRows', () => {
   });
   it('takes a name as a whole word, after the argument before it', () => {
     expect(rows('\nrun(\n  ab,\n  a,\n  a,\n);', call(0, 'ab', 'a', 'a'))).toEqual([[0, [3]], [1, [4]], [2, [5]]]);
+  });
+  it('does not take the name of the call or its receiver for an argument (#1946)', () => {
+    expect(rows('\nrun(\n  run\n);', call(0, 'run'))).toEqual([[0, [3]]]);
+    expect(rows('\na.run(\n  a\n);', { ...call(0, 'a'), receiver: 'a' })).toEqual([[0, [3]]]);
+    expect(rows('\nrun.run(\n  run,\n);', { ...call(0, 'run'), receiver: 'run' })).toEqual([[0, [3]]]);
+    expect(rows('\na\n  .run(\n    run\n  );', { ...call(0, 'run'), receiver: 'a' })).toEqual([[0, [4]]]);
+  });
+  it('finds a name given twice, on the call row and below it', () => {
+    expect(rows('\nrun(a,\n  a\n);', call(0, 'a', 'a'))).toEqual([[1, [3]]]);
   });
   it('leaves out a function with a body', () => {
     expect(rows('\nrun(\n  a,\n  (x) => {\n    b(x);\n  });', call(0, 'a', '(x) => {\n    b(x);\n  }'))).toEqual([[0, [3]]]);
