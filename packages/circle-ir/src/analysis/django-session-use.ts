@@ -60,9 +60,8 @@ const OWN_TOKEN_RE = /^(?!\w*(?:cookie|session))\w*(?:Token|JWT|Api_?Key|Signatu
 const SESSION_RE =
   /\.\s*(?:a?user|session|COOKIES|get_signed_cookie)\b|["'](?:HTTP_COOKIE|Cookie)["']|\bgetattr\s*\([^\n]*["'](?:user|session|COOKIES)["']|\bvars\s*\(|\b(?:a?get_user|a?login|a?logout|update_session_auth_hash)\s*\(|\b(?:\w*SessionAuth\w*|django_auth)\b/;
 
-/** Names this file reads for one of these signs, and those of them that keep a finding. */
+/** Names this file reads that keep a finding, or that say how a REST view is read. */
 const KEEPS_RE = new RegExp(`^(?:${LOGIN_NAME}|\\w*(?:APIView|ViewSet)|api_view|action|permission_classes|authentication_classes|\\w*SessionAuth\\w*|django_auth|a?get_user|a?logout|method_decorator)$`, 'i');
-const isKnown = (name: string): boolean => KEEPS_RE.test(name) || OWN_TOKEN_RE.test(name);
 
 /** One statement, over all of its rows. */
 interface Statement { row: number; end: number; indent: number; text: string }
@@ -125,12 +124,14 @@ export function djangoSessionUse(source: string): (at: number) => boolean {
   const drfViewNames = drfViewLocalNames(codeOnly);
   const read = codeOnly.split('\n');
   // `from … import APIView as Base`: read `Base` as what it is. A name of the
-  // project that is imported as a known one keeps the known one's meaning.
+  // project that is imported as a known one keeps the known one's meaning. A
+  // token under another name is left alone: it would lower the finding, and the
+  // name can mean a session elsewhere in the file.
   const renamed = new Map<string, string>();
   for (const s of statementsOf(read)) {
     if (!/^(?:from|import)\b/.test(s.text)) continue;
     for (const m of s.text.matchAll(/(?<!\w)(\w+)\s{1,9}as\s{1,9}(\w+)/g)) {
-      if (isKnown(m[1]) && !KEEPS_RE.test(m[2])) renamed.set(m[2], m[1]);
+      if (KEEPS_RE.test(m[1]) && !KEEPS_RE.test(m[2])) renamed.set(m[2], m[1]);
     }
   }
   const plain = (row: string): string =>
