@@ -123,6 +123,7 @@ import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows, reactBlocksJavascriptUrls } from './analysis/jsx-url-attribute-gate.js';
 import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { lazyJsBindings } from './analysis/js-bindings.js';
+import { jsParamReach } from './analysis/js-param-reach.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
@@ -269,6 +270,7 @@ import {
 import { constTableLookupDefIds } from './analysis/const-table-lookup.js';
 import { honoEnvDefIds } from './analysis/hono-env.js';
 import { guardedValues } from './analysis/guarded-values.js';
+import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
 import type { InterproceduralPassResult } from './analysis/passes/interprocedural-pass.js';
 import type { ConstantPropagatorResult } from './analysis/passes/constant-propagation-pass.js';
@@ -1658,7 +1660,7 @@ async function analyzeFile(
   const jsNames = language === 'javascript' || language === 'typescript' ? lazyJsBindings(tree.rootNode) : undefined;
   pipeline.add(new TaintMatcherPass(jsNames && jsSanitizerWrappers(tree.rootNode, jsNames)));
   pipeline.add(new ConstantPropagationPass(tree));
-  pipeline.add(new LanguageSourcesPass(storedContent));
+  pipeline.add(new LanguageSourcesPass(storedContent, jsNames && jsHostAllowlistSanitizers(tree.rootNode, code, jsNames)));
   // cognium-dev #138: tags sources with constant/spi/demoPath booleans;
   // consumed by findings.ts:sourceSemanticsAllowed (via
   // TaintPropagationPass) and by scan-secrets-pass demo-path downgrade.
@@ -1768,6 +1770,7 @@ async function analyzeFile(
   pipeline.add(new TaintPropagationPass());
   pipeline.add(new InterproceduralPass({
     enableEntryPointGate: options.enableEntryPointGate ?? true,
+    jsParamReach: jsNames && jsParamReach(tree.rootNode, jsNames),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
