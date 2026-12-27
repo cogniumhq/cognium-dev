@@ -17,6 +17,7 @@
  * taken as not matching.
  */
 import type { HNode } from './parse.js';
+import { ANY, attributeKey } from './rule-index.js';
 
 type Specificity = [number, number, number];
 
@@ -175,6 +176,33 @@ export function parseSelector(selector: string): ParsedSelector | null {
     throw e;
   }
 }
+
+/** a key every element the selector can match carries: one, or one per alternative of an `:is()`; none when it matches no element */
+function subjectKeys(x: Complex): string[] {
+  const c = x.parts[0].compound;
+  if (c.pseudoElement) return [];
+  if (c.ids.length) return [`#${c.ids[0]}`];
+  if (c.classes.length) return [`.${c.classes[0]}`];
+  for (const p of c.pseudos) {
+    if (!p.list || p.name === 'not') continue;
+    const keys = p.list.flatMap(subjectKeys);
+    if (!keys.includes(ANY)) return keys;
+  }
+  if (c.tag !== null) return [`<${c.tag}`];
+  if (c.pseudos.some((p) => p.name === 'root')) return ['<html'];
+  return [c.attrs.length ? attributeKey(c.attrs[0].name) : ANY];
+}
+
+/** every compound of the selector asks only for ids, classes, types and attributes that some element carries */
+const inDocument = (x: Complex, carried: Set<string>): boolean => x.parts.every(({ compound: c }) =>
+  c.ids.every((k) => carried.has(`#${k}`)) && c.classes.every((k) => carried.has(`.${k}`))
+  && (c.tag === null || carried.has(`<${c.tag}`)) && c.attrs.every((a) => carried.has(attributeKey(a.name))));
+
+/**
+ * The keys (`rule-index.ts`) to file a selector list under, in a document whose elements together
+ * carry `carried`. Empty when no element of that document can match.
+ */
+export const ruleKeys = (sel: ParsedSelector, carried: Set<string>): string[] => sel.list.filter((x) => inDocument(x, carried)).flatMap(subjectKeys);
 
 // ---------------------------------------------------------------- specificity
 

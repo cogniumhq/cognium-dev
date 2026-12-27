@@ -15,9 +15,10 @@ import { dirname, extname, join, normalize } from 'node:path';
 import postcss from 'postcss';
 import { inOrder, parseHtml, type HNode, type PageIndex, type ParseError } from './parse.js';
 import { isUnder, isUnderReal } from './path.js';
-import { decode, labelInName, markupHides, rendersText, visibleInnerText, type LabelInName } from './label-in-name.js';
+import { TextRules, decode, labelInName, markupHides, rendersText, visibleInnerText, type LabelInName } from './label-in-name.js';
+import { RuleIndex, keysOf } from './rule-index.js';
 import { couldMatchCount, selectorIndex } from './selector.js';
-import { compareSpecificity, matchSpecificity, matchTree, parseSelector, type Specificity } from './cascade.js';
+import { compareSpecificity, matchSpecificity, matchTree, parseSelector, ruleKeys, type ParsedSelector, type Specificity } from './cascade.js';
 
 export interface HtmlAriaViews {
   'row-match': { key: string; tag: string; all: Record<string, unknown>[] }[];
@@ -668,25 +669,41 @@ export function pageObservation(p: PageIndex, root: string, html: HtmlAriaViews,
   // before any name: whether a child is joined to its neighbours with a space is its `display`.
   const sheetsRead = readSheets(p, root, idOf, nest.frame);
   const pageRules = sheetsRead.rules.map((r) => r.obs);
-  // the rules that declare a property read here, with their selectors parsed once; a keyframe step styles no element
+  const textRules = new TextRules(pageRules);
+  // the rules that declare a property read here, by the document or shadow tree they style and by what
+  // their subject must be, with their selectors parsed once; a keyframe step styles no element
   const tree = matchTree(p.root.children);
   const LAYOUT = new Set(['display', 'position', 'float']);
-  const read = (prop: string): boolean => familyOf(prop) !== null || LAYOUT.has(prop);
-  const styleRules = sheetsRead.rules.map((r, order) => ({ r, order }))
-    .filter(({ r }) => !r.inKeyframes && r.decls.some((d) => read(d.prop)))
-    .map(({ r, order }) => ({ r, order, sel: parseSelector(r.obs.selector) }));
-  /** the author declarations of the properties `want` admits that match `n` at rest, lowest precedence first */
-  function declarationsOn(n: HNode, want: (prop: string) => boolean): CssDeclarationObs[] {
+  const isLayout = (prop: string): boolean => LAYOUT.has(prop);
+  const inFamily = (prop: string): boolean => familyOf(prop) !== null;
+  const nodeKeys = new Map<HNode, Set<string>>(p.nodes.map((n) => [n, keysOf(n)]));
+  const carried = new Set<string>();
+  for (const keys of nodeKeys.values()) for (const k of keys) carried.add(k);
+  interface StyleRule { r: RuleRead; order: number; sel: ParsedSelector; decls: { d: RuleRead['decls'][number]; i: number }[] }
+  const rulesDeclaring = (want: (prop: string) => boolean): Map<number | null, RuleIndex<StyleRule>> => {
+    const byHost = new Map<number | null, RuleIndex<StyleRule>>();
+    sheetsRead.rules.forEach((r, order) => {
+      if (r.inKeyframes) return;
+      const decls = r.decls.map((d, i) => ({ d, i })).filter(({ d }) => want(d.prop));
+      const sel = decls.length ? parseSelector(r.obs.selector) : null;
+      if (!sel) return;
+      let index = byHost.get(r.obs.shadowHost);
+      if (!index) byHost.set(r.obs.shadowHost, index = new RuleIndex());
+      index.add({ r, order, sel, decls }, ruleKeys(sel, carried));
+    });
+    return byHost;
+  };
+  const familyRules = rulesDeclaring(inFamily), layoutRules = rulesDeclaring(isLayout);
+  /** the author declarations of the properties `want` admits that match `n` at rest, lowest precedence first; `rules` are those `want` was read from */
+  function declarationsOn(n: HNode, rules: Map<number | null, RuleIndex<StyleRule>>, want: (prop: string) => boolean): CssDeclarationObs[] {
     const host = shadowHostOf(n);
     const hostId = host ? idOf.get(host) ?? null : null;
     const hits: { d: CssDeclarationObs; important: number; inline: number; spec: Specificity; order: number; i: number }[] = [];
-    for (const { r, order, sel } of styleRules) {
-      if (!sel || r.obs.shadowHost !== hostId) continue;   // a rule styles its own document or shadow tree only
-      if (!r.decls.some((d) => want(d.prop))) continue;
+    // a rule styles its own document or shadow tree only
+    for (const { r, order, sel, decls } of rules.get(hostId)?.candidates(nodeKeys.get(n)!) ?? []) {
       const spec = matchSpecificity(n, sel, tree);
       if (!spec) continue;
-      r.decls.forEach((d, i) => {
-        if (!want(d.prop)) return;
+      decls.forEach(({ d, i }) => {
         hits.push({ d: { property: d.prop, value: d.value, important: d.important, media: r.obs.media, sheetMedia: r.sheetMedia, inline: false, source: { file: r.obs.file, line: r.obs.line, selector: r.obs.selector } }, important: d.important ? 1 : 0, inline: 0, spec, order, i });
       });
     }
@@ -702,7 +719,7 @@ export function pageObservation(p: PageIndex, root: string, html: HtmlAriaViews,
     let out = ownCss.get(n);
     if (!out) {
       out = { animation: [], textDecoration: [], cursor: [] };
-      for (const d of declarationsOn(n, (prop) => familyOf(prop) !== null)) {
+      for (const d of declarationsOn(n, familyRules, inFamily)) {
         const f = familyOf(d.property)!;
         if (f === 'cursor') out.cursor.push({ ...d, inherited: false, from: idOf.get(n)! });
         else out[f].push(d);
@@ -733,7 +750,7 @@ export function pageObservation(p: PageIndex, root: string, html: HtmlAriaViews,
     let l = layouts.get(n);
     if (!l) {
       l = {};
-      for (const d of declarationsOn(n, (prop) => LAYOUT.has(prop))) if (!d.media && !d.sheetMedia) l[d.property] = d.value.trim().toLowerCase();
+      for (const d of declarationsOn(n, layoutRules, isLayout)) if (!d.media && !d.sheetMedia) l[d.property] = d.value.trim().toLowerCase();
       layouts.set(n, l);
     }
     return l;
@@ -1028,7 +1045,7 @@ export function pageObservation(p: PageIndex, root: string, html: HtmlAriaViews,
       hasText: nameFromContent(n, new Set()) !== '',
       frame: nest.frame,
       inShadow: (() => { for (let a = n.parent; a; a = a.parent) if (isShadowTemplate(a)) return true; return false; })(),
-      labelInName: ('aria-label' in n.attrs || 'aria-labelledby' in n.attrs) && !n.inSvg ? labelInName(n, name, pageRules, unreadSheets) : null,
+      labelInName: ('aria-label' in n.attrs || 'aria-labelledby' in n.attrs) && !n.inSvg ? labelInName(n, name, textRules, unreadSheets) : null,
       nthOfType: nthOfType(n), ancestorNthOfType: ancestors.map(nthOfType),
       visibleLabelText: visibleLabelText(n),
       ...langOf(n),

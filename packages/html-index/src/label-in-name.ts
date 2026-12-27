@@ -6,6 +6,7 @@
  * Facts only. What a consumer compares, and what it makes of the comparison, is the consumer's.
  */
 import type { HNode } from './parse.js';
+import { ANY, RuleIndex, attributeKey, classesOf, keysOf } from './rule-index.js';
 
 export interface LabelInName {
   /**
@@ -173,41 +174,73 @@ function attrHolds(n: HNode, t: Compound['attrs'][number]): boolean {
   }
 }
 
-function couldMatch(n: HNode, selector: string): boolean {
-  const classes = new Set((n.attrs.class ?? '').split(/\s+/).filter(Boolean));
-  return lastCompounds(selector).some((c) => !c.pseudoElement && (c.tag === null || c.tag === n.tag) && (c.id === null || c.id === n.attrs.id)
+function couldMatch(n: HNode, compounds: Compound[]): boolean {
+  const classes = new Set(classesOf(n));
+  return compounds.some((c) => (c.tag === null || c.tag === n.tag) && (c.id === null || c.id === n.attrs.id)
     && c.classes.every((k) => classes.has(k)) && c.attrs.every((t) => attrHolds(n, t)));
 }
 
+/** a key (`rule-index.ts`) every element the compound could match carries */
+const compoundKey = (c: Compound): string =>
+  (c.id !== null ? `#${c.id}` : c.classes.length ? `.${c.classes[0]}` : c.tag !== null ? `<${c.tag}` : c.attrs.length ? attributeKey(c.attrs[0].name) : ANY);
+
 const printOnly = (media: string): boolean => /\bprint\b/i.test(media) && !/\bscreen\b|\ball\b/i.test(media);
 
+/** What one rule could do to a text: `hides` and `font` are the risk details, ready to report. */
+interface TextRule { compounds: Compound[]; hides: string[]; font: string | undefined }
+
+/** The rules of a page that could hide text or set its font, read once for every label of the page. */
+export class TextRules {
+  private readonly index = new RuleIndex<TextRule>();
+  private readonly found = new Map<HNode, TextRule[]>();
+
+  constructor(rules: CssRuleLike[]) {
+    for (const r of rules) {
+      if (printOnly(r.media)) continue;
+      const hides = HIDING.filter(([prop, re]) => r.declarations[prop] !== undefined && re.test(r.declarations[prop].trim()))
+        .map(([prop]) => `${r.selector} { ${prop}: ${r.declarations[prop]} }`.slice(0, 120));
+      const font = (r.declarations['font-family'] ?? (/^(inherit|initial|unset)$/i.test(r.declarations.font ?? '') ? undefined : r.declarations.font))?.slice(0, 120);
+      if (!hides.length && font === undefined) continue;
+      const compounds = lastCompounds(r.selector).filter((c) => !c.pseudoElement);
+      this.index.add({ compounds, hides, font }, compounds.map(compoundKey));
+    }
+  }
+
+  /** the rules that could match the element, in source order */
+  on(n: HNode): TextRule[] {
+    let l = this.found.get(n);
+    if (!l) this.found.set(n, l = this.index.candidates(keysOf(n)).filter((r) => couldMatch(n, r.compounds)));
+    return l;
+  }
+}
+
+const MAX_RISKS = 24;
+
 /**
+ * `rules`: the page's style rules, or a `TextRules` of them when more than one element is read.
  * `unreadSheets`: how many stylesheets the page links that the subject tree does not hold (an
  * absolute URL, a missing file). `accName`: the element's computed accessible name.
  */
-export function labelInName(n: HNode, accName: string, rules: CssRuleLike[], unreadSheets: number): LabelInName {
+export function labelInName(n: HNode, accName: string, rules: CssRuleLike[] | TextRules, unreadSheets: number): LabelInName {
+  const textRules = rules instanceof TextRules ? rules : new TextRules(rules);
   const visibleText = visibleInnerText(n);
   const label = labelWords(visibleText), name = labelWords(accName);
   const risks: LabelInName['styleRisks'] = [];
   const seen = new Set<string>();
   const add = (kind: LabelInName['styleRisks'][number]['kind'], on: LabelInName['styleRisks'][number]['on'], detail: string) => {
     const k = `${kind}|${on}|${detail}`;
-    if (!seen.has(k) && risks.length < 24) { seen.add(k); risks.push({ kind, on, detail }); }
+    if (!seen.has(k) && risks.length < MAX_RISKS) { seen.add(k); risks.push({ kind, on, detail }); }
   };
   const subtree: HNode[] = [];
   const collect = (x: HNode) => { for (const c of x.children) { if (skipped(c)) continue; subtree.push(c); collect(c); } };
   collect(n);
   const ancestors: HNode[] = [];
   for (let a = n.parent; a; a = a.parent) ancestors.push(a);
-  const screen = rules.filter((r) => !printOnly(r.media));
   const scan = (x: HNode, on: 'self' | 'descendant' | 'ancestor') => {
-    for (const r of screen) {
-      const hiding = HIDING.filter(([prop, re]) => r.declarations[prop] !== undefined && re.test(r.declarations[prop].trim()));
-      const font = on === 'ancestor' ? undefined : r.declarations['font-family'] ?? (/^(inherit|initial|unset)$/i.test(r.declarations.font ?? '') ? undefined : r.declarations.font);
-      if (!hiding.length && font === undefined) continue;
-      if (!couldMatch(x, r.selector)) continue;
-      for (const [prop] of hiding) add('hides', on, `${r.selector} { ${prop}: ${r.declarations[prop]} }`.slice(0, 120));
-      if (font !== undefined) add('font', on, font.slice(0, 120));
+    if (risks.length === MAX_RISKS) return;   // nothing more is added
+    for (const r of textRules.on(x)) {
+      for (const detail of r.hides) add('hides', on, detail);
+      if (r.font !== undefined && on !== 'ancestor') add('font', on, r.font);
     }
     // an inline style can set the font too (and can clip: a visually-hidden pattern written inline)
     const st = x.attrs.style ?? '';
