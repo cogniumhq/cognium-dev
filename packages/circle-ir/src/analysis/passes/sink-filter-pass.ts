@@ -2622,51 +2622,203 @@ function pythonFullmatchRejectGuardedLines(code: string): Set<number> {
   return covered;
 }
 
-function jsSsrfHostGuardedLines(code: string): Set<number> {
-  const covered = new Set<number>();
+/**
+ * Stage 15f: the lines whose `ssrf` sinks an anchored host reject guard covers,
+ * `if (!/^https:\/\/api\.example\.com\//.test(u)) return …;` or
+ * `if (!u.startsWith('https://api.example.com/')) return …;`. As for the
+ * allowlist guards (#1856), a guard cleans only the value it tests and values
+ * made only of it, in its own block; a line that also reads another request
+ * value or tainted name keeps its sink (#1867).
+ */
+function jsSsrfHostGuardedLines(
+  code: string,
+  taint: JsGuardTaint,
+  focus?: (line: number, statement: string) => string | undefined,
+): JsGuardLines {
+  const guards: JsRejectGuard[] = [];
   const lines = code.split('\n');
+  const codeLines = jsCodeLines(lines);
   // `if ( ! /regex/flags .test( VAR ) )`
-  const rejectRegexTest = /\bif\s*\(\s*!\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\.\s*test\s*\(\s*([A-Za-z_]\w*)\s*\)/;
+  const rejectRegexTest = /\bif\s*\(\s*!\s*\/((?:[^/\\]|\\.)*)\/[a-z]*\s*\.\s*test\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/;
   // `if ( ! VAR.startsWith( "prefix" ) )`
-  const rejectStartsWith = /\bif\s*\(\s*!\s*([A-Za-z_]\w*)\s*\.\s*startsWith\s*\(\s*["'`]([^"'`]+)["'`]/;
+  const rejectStartsWith = /\bif\s*\(\s*!\s*([A-Za-z_$][\w$]*)\s*\.\s*startsWith\s*\(\s*["'`]([^"'`]+)["'`]/;
   const terminatorRe = /\b(throw|return)\b/;
-  const assignRe = /^\s*(?:const|let|var\s+)?\s*([A-Za-z_]\w*)\s*=(?!=)\s*(.*)$/;
 
   for (let i = 0; i < lines.length; i++) {
-    let guardedVar: string | null = null;
-    const rm = rejectRegexTest.exec(lines[i]);
-    if (rm && isAnchoredHostAllowlistRegex(rm[1])) guardedVar = rm[2];
+    const line = lines[i] ?? '';
+    let guardedVar: string | undefined;
+    const rm = rejectRegexTest.exec(line);
+    if (rm && isAnchoredHostAllowlistRegex(rm[1] ?? '')) guardedVar = rm[2];
     if (!guardedVar) {
-      const sm = rejectStartsWith.exec(lines[i]);
-      if (sm && isSchemeHostPrefix(sm[2])) guardedVar = sm[1];
+      const sm = rejectStartsWith.exec(line);
+      if (sm && isSchemeHostPrefix(sm[2] ?? '')) guardedVar = sm[1];
     }
     if (!guardedVar) continue;
 
-    let hasTerminator = terminatorRe.test(lines[i]);
-    if (!hasTerminator) {
+    let terminatorLine = terminatorRe.test(line) ? i : -1;
+    if (terminatorLine < 0) {
       for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
-        if (terminatorRe.test(lines[j])) { hasTerminator = true; break; }
-        if (lines[j].includes('}')) break;
+        const ln = lines[j] ?? '';
+        if (terminatorRe.test(ln)) { terminatorLine = j; break; }
+        if (ln.includes('}')) break;
       }
     }
-    if (!hasTerminator) continue;
-
-    const guarded = new Set<string>([guardedVar]);
-    const mentionsGuarded = (text: string): boolean => {
-      for (const name of guarded) if (new RegExp(`\\b${name}\\b`).test(text)) return true;
-      return false;
-    };
-    for (let l = i + 1; l < lines.length; l++) {
-      const lineText = lines[l];
-      const assign = assignRe.exec(lineText);
-      if (assign) {
-        if (mentionsGuarded(assign[2])) guarded.add(assign[1]);
-        else if (assign[1] !== guardedVar) guarded.delete(assign[1]);
-      }
-      if (mentionsGuarded(lineText)) covered.add(l + 1);
+    if (terminatorLine < 0) continue;
+    // The guard's body ends where its braces close.
+    let endLine = terminatorLine;
+    let depth = 0;
+    for (let j = i; j < Math.min(lines.length, i + 30); j++) {
+      const c = codeLines[j] ?? '';
+      for (const ch of c) depth += ch === '{' ? 1 : ch === '}' ? -1 : 0;
+      if (depth <= 0 && j >= terminatorLine) { endLine = j; break; }
     }
+    guards.push({ startLine: i, endLine, names: [guardedVar] });
   }
-  return covered;
+  return jsGuardCoveredLines(lines, guards, taint, undefined, focus);
+}
+
+/** Options of an HTTP client that form the request's target (#1867). */
+const REQUEST_TARGET_KEYS = new Set(['url', 'uri', 'href', 'origin', 'protocol', 'host', 'hostname', 'port', 'path', 'pathname', 'baseurl', 'prefixurl', 'proxy', 'socketpath', 'agent']);
+
+/**
+ * The parts of the request call that form its target: the first argument, and
+ * in an object literal argument the values of `url`, `host`, `path`, `baseURL`,
+ * `prefixUrl`, `proxy` and the like, and what a spread in it brings. An
+ * options object given by name adds nothing. The request call is the call of the sink's `method` in the chain
+ * that starts at `column` of the statement (masked text): `post` in
+ * `superagent.post(u).send(m)`, `get` in `require('https').get(u)`. A part on a
+ * line below the statement's first line starts with a newline, so the caller
+ * can tell it is below. Undefined when the call cannot be read. A quoted key
+ * (`'url': …`) is read from the source text (`raw`, by offset and length in
+ * `statement`), as the statement has its literals blanked. A first argument
+ * that wraps the target (`new Request(u, { headers })`, `new URL(p, base)`) is
+ * read through: the arguments of `URL`, and of `Request` the URL and the
+ * target keys of its options.
+ */
+function jsRequestTargetText(
+  statement: string,
+  column: number,
+  method: string | undefined,
+  raw?: (offset: number, length: number) => string,
+): string | undefined {
+  if (!method) return undefined;
+  let i = column;
+  let args: Array<{ text: string; start: number }> | undefined;
+  for (;;) {
+    const start = i;
+    while (i < statement.length && /[\w$.?\s]/.test(statement[i]!)) i++;
+    if (statement[i] !== '(') return undefined;
+    const close = jsClosingBracket(statement, i);
+    if (close < 0) return undefined;
+    if (jsLastIdentifier(statement.slice(start, i)) === method) { args = jsTopLevelParts(statement, i + 1); break; }
+    if (!/^\s*\??\.\s*[A-Za-z_$]/.test(statement.slice(close + 1))) return undefined;
+    i = close + 1;
+  }
+  if (!args) return undefined;
+  const firstBreak = statement.indexOf('\n');
+  const below = (at: number): string => (firstBreak >= 0 && at > firstBreak ? '\n' : '');
+  const out: string[] = [];
+  const read = (parts: Array<{ text: string; start: number }>, firstOnly: boolean, depth: number): void => {
+    parts.forEach((arg, k) => {
+      const lead = arg.text.length - arg.text.trimStart().length;
+      const text = arg.text.trim();
+      const at = arg.start + lead;
+      if (text.startsWith('{')) {
+        const target = jsObjectTargetValues(text, raw && ((from, length) => raw(at + from, length)));
+        if (target === undefined) out.push(below(at) + text);
+        else for (const v of target) out.push(below(at + v.start) + v.text);
+        return;
+      }
+      if (firstOnly && k > 0) return;
+      // `new Request(u, { headers })`, `new URL(p, base)`: the target is inside.
+      const wrapper = /^new\s+(Request|URL)\s*\(/.exec(text);
+      const open = wrapper ? at + wrapper[0].length - 1 : -1;
+      const inner = wrapper && depth < 3 && jsClosingBracket(statement, open) === at + text.length - 1
+        ? jsTopLevelParts(statement, open + 1) : undefined;
+      if (inner) read(inner, wrapper![1] === 'Request', depth + 1);
+      else out.push(below(at) + text);
+    });
+  };
+  read(args, true, 0);
+  return out.join(' ');
+}
+
+/** The last identifier of a callee's text (`post` in `superagent.post`, `get` in `.get `). */
+function jsLastIdentifier(text: string): string {
+  let end = text.length;
+  while (end > 0 && !/[\w$]/.test(text[end - 1]!)) end--;
+  let begin = end;
+  while (begin > 0 && /[\w$]/.test(text[begin - 1]!)) begin--;
+  return text.slice(begin, end);
+}
+
+/** The index of the bracket that closes the one at `open`, or -1. */
+function jsClosingBracket(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if ((c === ')' || c === ']' || c === '}') && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** The comma-separated parts (and where each starts) from `from` up to the bracket that closes the list; undefined if it does not close. */
+function jsTopLevelParts(text: string, from: number): Array<{ text: string; start: number }> | undefined {
+  const parts: Array<{ text: string; start: number }> = [];
+  let depth = 0;
+  let start = from;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') {
+      if (depth === 0) { parts.push({ text: text.slice(start, i), start }); return parts.filter(p => p.text.trim() !== ''); }
+      depth--;
+    } else if (c === ',' && depth === 0) { parts.push({ text: text.slice(start, i), start }); start = i + 1; }
+  }
+  return undefined;
+}
+
+/** The values of an object literal's target keys (`REQUEST_TARGET_KEYS`), with their offsets in it; a key that cannot be read counts. */
+function jsObjectTargetValues(
+  object: string,
+  raw?: (offset: number, length: number) => string,
+): Array<{ text: string; start: number }> | undefined {
+  const entries = jsTopLevelParts(object, 1);
+  if (!entries) return undefined;
+  const out: Array<{ text: string; start: number }> = [];
+  for (const entry of entries) {
+    const lead = entry.text.length - entry.text.trimStart().length;
+    const text = entry.text.trim();
+    const at = entry.start + lead;
+    // A spread can bring any key, the target ones too.
+    if (text.startsWith('...')) { out.push({ text: text.slice(3), start: at + 3 }); continue; }
+    const colon = jsTopLevelColon(text);
+    let key = (colon < 0 ? text : text.slice(0, colon)).trim();
+    const value = colon < 0 ? { text, start: at } : { text: text.slice(colon + 1), start: at + colon + 1 };
+    // `'url': u`: the key's text is blanked here; read it from the source.
+    if (raw && colon > 0 && /^(["'])\s*\1$/.test(key)) {
+      const quoted = raw(at + text.indexOf(key), key.length);
+      const name = /^(["'])([A-Za-z_$][\w$]*)\1$/.exec(quoted);
+      if (name) key = name[2]!;
+    }
+    if (/^[A-Za-z_$][\w$]*$/.test(key)) {
+      if (REQUEST_TARGET_KEYS.has(key.toLowerCase())) out.push(value);
+    } else if (!/^(?:async\s+)?[A-Za-z_$][\w$]*\s*\(/.test(key)) out.push(value);
+  }
+  return out;
+}
+
+/** The index of the first `:` outside brackets, or -1. */
+function jsTopLevelColon(text: string): number {
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ':' && depth === 0) return i;
+  }
+  return -1;
 }
 
 /**
@@ -5227,11 +5379,40 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // too). Scheme-only guards (`^https?://`) are not credited — they don't
     // constrain the destination.
     if (['javascript', 'typescript'].includes(language)) {
-      const guardedLines = jsSsrfHostGuardedLines(ctx.code);
-      if (guardedLines.size > 0) {
+      // #1867: only the tested value and values made of it; another request value on the line keeps the sink.
+      // Only the URL argument and the options that form the target count: a
+      // request value in the headers or the body cannot move the request.
+      const ssrfCalls = new Map<number, Array<{ column: number | undefined; method: string | undefined }>>();
+      for (const sink of filtered) {
+        if (sink.type !== 'ssrf') continue;
+        const at = ssrfCalls.get(sink.line - 1) ?? [];
+        at.push({ column: sink.callColumn, method: sink.method?.replace(/\(\)$/, '').split('.').pop() });
+        ssrfCalls.set(sink.line - 1, at);
+      }
+      const codeRows = ctx.code.split('\n');
+      const hostGuarded = jsSsrfHostGuardedLines(ctx.code, jsGuardTaint(
+        ctx.code, langSources.jsTaintedVars.keys(), sources,
+        text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+      ), (line, statement) => {
+        const columns = ssrfCalls.get(line);
+        if (!columns) return undefined;
+        // The source text at an offset of the statement: its rows are the file's rows from `line` on, columns kept.
+        const raw = (offset: number, length: number): string => {
+          const rowStart = statement.lastIndexOf('\n', offset - 1) + 1;
+          let row = 0;
+          for (let k = 0; k < rowStart; k++) if (statement[k] === '\n') row++;
+          return (codeRows[line + row] ?? '').slice(offset - rowStart, offset - rowStart + length);
+        };
+        const parts = columns.map(c => (c.column === undefined ? undefined : jsRequestTargetText(statement, c.column, c.method, raw)));
+        return parts.every(p => p !== undefined) ? parts.join(' ') : undefined;
+      });
+      if (hostGuarded.covered.size > 0) {
         filtered = filtered.filter(
-          sink => !(sink.type === 'ssrf' && guardedLines.has(sink.line)),
+          sink => !(sink.type === 'ssrf' && hostGuarded.covered.has(sink.line)),
         );
+      }
+      for (const [line, names] of hostGuarded.guarded) {
+        jsGuardedNames.push({ line, names, sinkTypes: ['ssrf'], readsBelow: hostGuarded.readsBelow.get(line) });
       }
     }
 
