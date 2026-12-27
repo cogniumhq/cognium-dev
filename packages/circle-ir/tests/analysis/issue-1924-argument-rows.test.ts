@@ -114,7 +114,8 @@ describe('#1924 server code', () => {
     ['escapeHtml in a list', '  const list = [q];\n  res.send(\n    list.map((r) => `<li>${escapeHtml(r)}</li>`).join("")\n  );'],
     ['the headers and the body of a request', '  http.request(\n    {\n      hostname: "a.example",\n      headers: { a: q },\n      body: q,\n    },\n    done\n  );'],
     ['the headers of a request on one row', '  http.request({ hostname: "a.example", headers: { a: q } }, done);'],
-    ['a checked value', '  if (!/^\\w+$/.test(q)) return;\n  exec(\n    q\n  );'],
+    // A value of word characters is checked as an argument; as the whole command it could still name a program (#1848).
+    ['a checked value', '  if (!/^\\w+$/.test(q)) return;\n  exec(\n    "ls " + q\n  );'],
     ['the name in a string', '  db.query(\n    "select q"\n  );'],
     ['a value on the row below the call', '  db.query("select 1");\n  foo(q);'],
   ])('does not report %s', async (_name, body) => {

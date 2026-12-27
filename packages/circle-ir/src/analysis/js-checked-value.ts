@@ -815,16 +815,15 @@ function shellCommands(text: string): string[] {
   };
   for (let i = 0; i < text.length; i++) {
     const c = text[i]!;
-    let arithmetic = -1;
     if (quote === "'") {
       if (c === "'") quote = '';
       current += c;
     } else if (c === '\\') {
       current += c + (text[i + 1] ?? '');
       i++;
-    } else if (c === '$' && text[i + 1] === '(' && (arithmetic = arithmeticEnd(text, i)) > 0) {
+    } else if (c === '$' && text[i + 1] === '(' && arithmeticEnd(text, i) > 0) {
       current += '0';
-      i = arithmetic - 1;
+      i = arithmeticEnd(text, i) - 1;
     } else if (c === '$' && text[i + 1] === '(') {
       open.push({ closer: ')', quote, outer: current });
       current = '';
