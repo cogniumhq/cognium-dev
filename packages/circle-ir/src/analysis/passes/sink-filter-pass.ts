@@ -2366,6 +2366,12 @@ function regexBodyAdmitsPercent(src: string): boolean {
   return false;
 }
 
+/** #1848: `^(?:ls|pwd)$`, `^asc$` — the anchored body is a list of fixed words. */
+function isJsWordListRegexBody(src: string): boolean {
+  return /^\^(?:\((?:\?:)?[\w-]+(?:\|[\w-]+)*\)|[\w-]+(?:\|[\w-]+)*)\$$/.test(src)
+    && !/^\^[\w-]+\|/.test(src); // `^a|b$` anchors only its ends
+}
+
 /**
  * Returns 1-indexed lines whose sinks are covered by a reject-guard that
  * returns or throws, then uses `var` (or a value made only of it) below, in
@@ -2407,14 +2413,18 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, scope: JsGuardTaint
     const extraGuarded: string[] = [];
     // The pattern lets `%` through, so `decodeURIComponent` can make new characters (#1856).
     let admitsPercent = false;
+    // #1848: a pattern, unlike a list of words, lets the name of any program through.
+    let byPattern: boolean;
     const rm = rejectRegexTest.exec(line);
     if (rm && isJsAnchoredFiniteAllowlistRegexBody(rm[1] ?? '')) {
       guardedVar = rm[2];
       admitsPercent = regexBodyAdmitsPercent(rm[1] ?? '');
+      byPattern = !isJsWordListRegexBody(rm[1] ?? '');
     } else {
       const am = rejectArrayIncludes.exec(line);
       if (am) {
         guardedVar = am[1];
+        byPattern = false;
       } else {
         const zm = zodRegexSafeParse.exec(line);
         if (!zm || !isJsAnchoredFiniteAllowlistRegexBody(zm[2] ?? '')) continue;
@@ -2430,6 +2440,7 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, scope: JsGuardTaint
         if (found < 0) continue;
         guardedVar = zm[3];
         admitsPercent = regexBodyAdmitsPercent(zm[2] ?? '');
+        byPattern = !isJsWordListRegexBody(zm[2] ?? '');
         guardLine = found;
         extraGuarded.push(parsed);
       }
@@ -2454,7 +2465,7 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, scope: JsGuardTaint
       for (const ch of c) depth += ch === '{' ? 1 : ch === '}' ? -1 : 0;
       if (depth <= 0 && j >= terminatorLine) { endLine = j; break; }
     }
-    guards.push({ startLine: i, endLine, names: [guardedVar, ...extraGuarded], admitsPercent });
+    guards.push({ startLine: i, endLine, names: [guardedVar, ...extraGuarded], admitsPercent, byPattern });
   }
   // #1856: a guard covers only the lines that read what it tested (or a value
   // made only of it) and no other request value or tainted name.
@@ -3783,6 +3794,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    *   a sink read (`guardedValues`)? Stages 15d and 19b ask it.
    * @param pythonReboundNames Python: framework functions that a star import of
    *   another project module replaces in this file (`pythonStarNames`); Stage 20.
+   * @param jsAsProgram JS/TS: can the command call at this row and column run
+   *   one of the given names as a program (`jsCommandTakesAsProgram`)? Stage
+   *   15f1 keeps a value only a pattern checked there and nowhere else.
    */
   constructor(
     private readonly javaOpensResponseStream = false,
@@ -3791,6 +3805,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     private readonly jsLookalike?: (type: string, method: string, row: number, column: number | undefined) => boolean,
     private readonly guardedValues?: GuardedValues,
     private readonly pythonReboundNames: readonly string[] = [],
+    private readonly jsAsProgram?: (row: number, column: number | undefined, method: string, held: ReadonlySet<string>) => boolean,
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -5260,13 +5275,29 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         'code_injection',
         'path_traversal',
       ];
+      // #1848: a value only a pattern checked is a word of safe characters. A
+      // command sink keeps it where the call can run it as a program: the
+      // first word, after `sh -c` or `env`, or after a separator under a shell.
+      const asProgram = this.jsAsProgram;
+      const patternOnlyNames = (line: number): Set<string> => {
+        const list = allowlistGuarded.listGuarded.get(line);
+        return new Set([...(allowlistGuarded.guarded.get(line) ?? [])].filter(n => !list?.has(n)));
+      };
+      const runsPlain = (sink: TaintSink): boolean =>
+        !asProgram || !asProgram(sink.line - 1, sink.callColumn, sink.method ?? '', patternOnlyNames(sink.line));
       if (allowlistGuarded.covered.size > 0) {
-        filtered = filtered.filter(
-          sink => !(CREDITED.includes(sink.type) && allowlistGuarded.covered.has(sink.line)),
-        );
+        filtered = filtered.filter(sink => !(CREDITED.includes(sink.type) && allowlistGuarded.covered.has(sink.line)
+          && (sink.type !== 'command_injection' || !allowlistGuarded.patternOnly.has(sink.line) || runsPlain(sink))));
       }
+      const OTHERS = CREDITED.filter(t => t !== 'command_injection');
       for (const [line, names] of allowlistGuarded.guarded) {
-        jsGuardedNames.push({ line, names, sinkTypes: CREDITED, readsBelow: allowlistGuarded.readsBelow.get(line) });
+        const readsBelow = allowlistGuarded.readsBelow.get(line);
+        jsGuardedNames.push({ line, names, sinkTypes: OTHERS, readsBelow });
+        const commands = filtered.filter(k => k.line === line && k.type === 'command_injection');
+        const commandNames = commands.every(runsPlain) ? names : allowlistGuarded.listGuarded.get(line);
+        if (commandNames && commandNames.size > 0) {
+          jsGuardedNames.push({ line, names: commandNames, sinkTypes: ['command_injection'], readsBelow });
+        }
       }
     }
 
