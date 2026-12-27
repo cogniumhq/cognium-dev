@@ -304,8 +304,11 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
   readonly name = 'language-sources';
   readonly category = 'security' as const;
 
-  /** `jsStoredContent`: the file's syntax-tree index for the JS/TS database-read and remote-response sources. */
-  constructor(private readonly jsStoredContent?: JsStoredContentIndex) {}
+  /**
+   * `jsStoredContent`: the file's syntax-tree index for the JS/TS database-read and remote-response sources.
+   * `jsHostChecks`: the rows behind a check of a host against a fixed list (`jsHostAllowlistSanitizers`).
+   */
+  constructor(private readonly jsStoredContent?: JsStoredContentIndex, private readonly jsHostChecks: readonly TaintSanitizer[] = []) {}
 
   run(ctx: PassContext): LanguageSourcesResult {
     const { graph, code, language } = ctx;
@@ -775,7 +778,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       additionalSanitizers.push(...findJsCsvFormulaPrefixSanitizers(code));
       additionalSanitizers.push(...findJsWrapperFunctionSanitizers(code));
       // Sprint 75 (#216 Pattern D): JS SSRF allow-list guard (var-aware).
-      additionalSanitizers.push(...findJsSsrfAllowlistGuardSanitizers(code));
+      additionalSanitizers.push(...findJsSsrfAllowlistGuardSanitizers(code), ...this.jsHostChecks);
       additionalSanitizers.push(...findJsSsrfAllowlistWrapperSanitizers(code));
       // Sprint 77b (#216 Pattern X): JS/TS argv-form execFile/spawn and
       // parameterized SQL placeholder sanitizers.
