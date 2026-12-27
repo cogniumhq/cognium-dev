@@ -90,11 +90,12 @@ class StatementReader {
   /** `sa` of `import sqlalchemy as sa`, and `from sqlalchemy import orm`. */
   private readonly modules = new Set<string>();
   /** Names imported from SQLAlchemy. */
-  private readonly own = new Set<string>();
+  private readonly own: ReadonlySet<string>;
   /** Names imported from elsewhere. */
   private readonly imported = new Set<string>();
 
   constructor(private readonly code: string, private readonly blank: string) {
+    const named = new Set<string>();
     for (const m of blank.matchAll(MODULE_RE)) this.modules.add(m[1] ?? 'sqlalchemy').add('sqlmodel');
     for (const m of blank.matchAll(FROM_RE)) {
       const ofLibrary = /^(?:sqlalchemy|sqlmodel)(?:\.|$)/.test(m[1]);
@@ -102,14 +103,14 @@ class StatementReader {
         const [name, as, alias] = part.trim().split(/\s+/);
         if (!name) continue;
         if (!ofLibrary) this.imported.add(as === 'as' ? alias : name);
-        else if (as !== 'as' || alias === name) this.own.add(name);
+        else if (as !== 'as' || alias === name) named.add(name);
       }
     }
-    for (const module of ['orm', 'sql', 'func']) if (this.own.has(module)) this.modules.add(module);
+    for (const module of ['orm', 'sql', 'func']) if (named.has(module)) this.modules.add(module);
     // A method called `update` does not hide the function of that name.
     const rest = blank.replace(FROM_RE, (row) => row.replace(/[^\n]/g, ' ')).replace(/^[ \t]+(?:async[ \t]+)?def[ \t]+\w+/gm, '');
     const valuesOf = pythonNameValues(rest);
-    for (const name of this.own) if (this.imported.has(name) || valuesOf(name)?.length !== 0) this.own.delete(name);
+    this.own = new Set([...named].filter((name) => !this.imported.has(name) && valuesOf(name)?.length === 0));
   }
 
   /** The function around `line` (from 0), whole. */
