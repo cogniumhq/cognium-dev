@@ -79,7 +79,7 @@ function splitAt(text: string, sign: RegExp): string[] {
 }
 
 /** The code of a function, its parameters, and the values its names are set to. */
-interface Scope { text: string; params: string; valuesOf: (name: string) => number[] | undefined; decided: Map<string, boolean> }
+interface Scope { start: number; text: string; params: string; valuesOf: (name: string) => number[] | undefined; decided: Map<string, boolean> }
 
 /** `name` in `(self, name: str = "")`, and not the type in `(user: User)`. */
 function isParameter(name: string, scope: Scope): boolean {
@@ -144,7 +144,7 @@ class StatementReader {
     const text = this.code.slice(start + params.length, start + stop);
     // Without the imports in it, which `imported` and `own` know.
     const code = pythonCodeOnly(text).replace(FROM_RE, (row) => row.replace(/[^\n]/g, ' '));
-    return { text, params: params.replace(/\s+/g, ' '), valuesOf: pythonNameValues(code), decided: new Map() };
+    return { start, text, params: params.replace(/\s+/g, ' '), valuesOf: pythonNameValues(code), decided: new Map() };
   }
 
   /** `select(` or `sa.select(` at the start of `e`, meant as SQLAlchemy's: the name, and where its bracket opens. */
@@ -169,10 +169,10 @@ class StatementReader {
       return ROOTS.has(root.name) && this.allBound(e.slice(root.open + 1, end - 1), scope, open) && this.onlyChain(e.slice(end), scope, open);
     }
 
-    const helper = /^(?:self\s*\.\s*)?([A-Za-z_]\w*)\s*\(/.exec(e);
+    const helper = /^(self\s*\.\s*)?([A-Za-z_]\w*)\s*\(/.exec(e);
     if (helper) {
       const end = balancedEnd(e, helper[0].length - 1);
-      return this.onlyChain(e.slice(end), scope, open) && this.returnsStatement(helper[1], open);
+      return this.onlyChain(e.slice(end), scope, open) && this.returnsStatement(helper[2], helper[1] ? this.classAround(scope.start) : undefined, open);
     }
 
     const name = /^[A-Za-z_]\w*/.exec(e)?.[0];
@@ -218,7 +218,8 @@ class StatementReader {
     if (splitAt(e, /(?<!\w)(?:if|else|or|and|lambda)(?!\w)/y).length > 1) return false;
     const parts = splitAt(e, /[&|]/y);
     if (parts.length > 1) return parts.every(inside);
-    if (splitAt(e, /[=!]=|(?<![<>])[<>]=?(?![<>])/y).length > 1) return true;
+    const sides = splitAt(e, /[=!]=|(?<![<>])[<>]=?(?![<>])/y);
+    if (sides.length > 1) return sides.some((side) => this.isColumnSide(side.trim(), scope, open, depth));
     if (/^(?:\d+|True|False|None)$/.test(e)) return true;
     if (e.startsWith('[') && balancedEnd(e, 0) === e.length) return splitArguments(e.slice(1, -1)).every(inside);
     if (e.startsWith('(')) return inside(e.slice(0, balancedEnd(e, 0))) && this.onlyColumnMethods(e.slice(balancedEnd(e, 0)), scope, open); // `(User.a == b).desc()`
@@ -234,6 +235,21 @@ class StatementReader {
     return !!column && this.isColumn(column.replace(/\s/g, '').split('.'), scope, open, depth) && this.onlyColumnMethods(e.slice(column.length), scope, open);
   }
 
+  /** One side of a comparison that is a column for certain, so that the other side is bound. */
+  private isColumnSide(side: string, scope: Scope, open: ReadonlySet<string>, depth: number): boolean {
+    let e = side;
+    while (e.startsWith('(')) e = e.slice(1).trim();
+    if (/^getattr\s*\(/.test(e) || this.libraryCall(e)) return true;
+    const column = /^[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*(?!\s*\(|\w))*(?!\s*\(|\w)/.exec(e)?.[0];
+    if (!column) return false;
+    const path = column.replace(/\s/g, '').split('.');
+    // `User.raw(name)` is a method of the model, `User.a.lower()` one of a column.
+    if (path.length <= (path[0] === 'self' || path[0] === 'cls' ? 2 : 1) && /^\s*\.\s*\w+\s*\(/.test(e.slice(column.length)) && !scope.valuesOf(path[0])?.length) return false;
+    const values = scope.valuesOf(path[0]);
+    if (values?.length && !open.has(path[0]) && values.every((at) => /^\s*getattr\s*\(/.test(scope.text.slice(at)))) return true;
+    return this.isColumn(path, scope, open, depth);
+  }
+
   private onlyColumnMethods(rest: string, scope: Scope, open: ReadonlySet<string>): boolean {
     let at = 0;
     while (rest.slice(at).trim() !== '') {
@@ -246,10 +262,38 @@ class StatementReader {
     return true;
   }
 
+  /** Is a list also given to a call or to another name, where it can be filled? */
+  private isFilledElsewhere(list: string, scope: Scope): boolean {
+    const code = pythonCodeOnly(scope.text);
+    if (new RegExp(`(?<![\\w.])${list}\\s*\\.\\s*(?!(?:append|extend|insert|pop|clear|remove|reverse|copy)\\s*\\()`).test(code)) return true;
+    return [...code.matchAll(new RegExp(`(?:([\\w.]*)\\s*\\(|[,=\\[{:])\\s*${list}\\s*(?=[,)\\]}\\n;]|$)`, 'g'))]
+      .some((m) => !/(?:^|\.)(?:len|bool|any|all|and_|or_|where|filter)$/.test(m[1] ?? ''));
+  }
+
+  /** Is every value of `self.name` in the file a parameter, or a column or a table? */
+  private attributeIsSafe(name: string): boolean {
+    const known = this.attributes.get(name);
+    if (known !== undefined) return known;
+    this.attributes.set(name, false); // while it is read: `self.model = self.model` says nothing
+    const safe = this.readsAttribute(name);
+    this.attributes.set(name, safe);
+    return safe;
+  }
+
+  private readonly attributes = new Map<string, boolean>();
+
+  private readsAttribute(name: string): boolean {
+    return [...this.blank.matchAll(new RegExp(`\\b(?:self|cls)\\s*\\.\\s*${name}\\s*(?::[^=\\n]*)?=(?!=)`, 'g'))].every((m) => {
+      const scope = this.scopeAt(this.blank.slice(0, m.index).split('\n').length - 1);
+      const value = expressionAt(this.code, m.index + m[0].length).trim();
+      return !!scope && ((/^\w+$/.test(value) && isParameter(value, scope) && scope.valuesOf(value)?.length === 0) || this.isBound(value, scope, new Set()));
+    });
+  }
+
   /** `User`, `User.name`, `self.model.id`, `users.c.name`, or a name of the function that holds one. */
   private isColumn(path: string[], scope: Scope, open: ReadonlySet<string>, depth: number): boolean {
     const [root, ...rest] = path;
-    if (root === 'self' || root === 'cls') return /^_?\w*(?:model|table|entity)$/i.test(rest[0] ?? '') || /^[A-Z]/.test(rest[0] ?? '');
+    if (root === 'self' || root === 'cls') return (/^_?\w*(?:model|table|entity)$/i.test(rest[0] ?? '') || /^[A-Z]/.test(rest[0] ?? '')) && this.attributeIsSafe(rest[0]);
     const values = scope.valuesOf(root);
     if (!values) return false;
     if (values.length > 0) {
@@ -258,6 +302,7 @@ class StatementReader {
         const from = m.index + m[0].length;
         if (!this.allBound(scope.text.slice(from, balancedEnd(scope.text, from - 1) - 1), scope, inner)) return false;
       }
+      if (values.some((at) => /^\s*\[/.test(scope.text.slice(at))) && this.isFilledElsewhere(root, scope)) return false;
       return !open.has(root) && values.every((at) => this.isBound(expressionAt(scope.text, at), scope, inner, depth + 1));
     }
     if (isParameter(root, scope)) {
@@ -289,12 +334,45 @@ class StatementReader {
     return started;
   }
 
-  /** A function of this file whose every `return` is a statement. */
-  private returnsStatement(helper: string, open: ReadonlySet<string>): boolean {
+  /** Where the class around the function at `start` begins; -1 without one. */
+  private classAround(start: number): number {
+    let at = this.classes.get(start);
+    if (at === undefined) this.classes.set(start, (at = this.findsClass(start)));
+    return at;
+  }
+
+  private readonly classes = new Map<number, number>();
+
+  private findsClass(start: number): number {
+    let indent = /^[ \t]*/.exec(this.blank.slice(start))![0].length;
+    const rows = [...this.blank.slice(0, start).matchAll(/^([ \t]*)(?=[^\s#])(class\b)?/gm)].reverse();
+    for (const row of rows) {
+      if (row[1].length >= indent) continue;
+      if (row[2]) return row.index;
+      indent = row[1].length;
+    }
+    return -1;
+  }
+
+  /** Does a decorator stand above the function at `def` that can change what it returns? */
+  private isWrapped(def: number): boolean {
+    const above = this.blank.slice(0, def);
+    const at = Math.max(above.lastIndexOf('\n@'), above.startsWith('@') ? 0 : -1, ...[...above.matchAll(/\n[ \t]+@/g)].slice(-1).map((m) => m.index));
+    if (at < 0) return false;
+    const from = above.indexOf('@', at) + 1;
+    const decorator = expressionAt(above, from);
+    if (above.slice(from + decorator.length).trim() !== '') return false;
+    return !/^\s*(?:staticmethod|classmethod)\s*$/.test(decorator) || this.isWrapped(at + 1);
+  }
+
+  /** A function of this file (`owner` undefined), or a method of the class at `owner`, whose every `return` is a statement. */
+  private returnsStatement(helper: string, owner: number | undefined, open: ReadonlySet<string>): boolean {
     const key = `${helper}()`;
     if (open.has(key)) return false;
     const defs = [...this.blank.matchAll(new RegExp(`^[ \\t]*(?:async[ \\t]+)?def[ \\t]+${helper}[ \\t]*\\(`, 'gm'))];
     if (defs.length !== 1) return false;
+    if (owner === undefined ? this.imported.has(helper) || !/^(?:async|def)/.test(defs[0][0]) : owner < 0 || this.classAround(defs[0].index) !== owner) return false;
+    if (this.isWrapped(defs[0].index)) return false;
     const scope = this.scopeFrom(defs[0].index);
     const returns = [...pythonCodeOnly(scope.text).matchAll(/(?<!\w)return\b[ \t]*/g)];
     return returns.length > 0 && returns.every((r) => this.isStatement(expressionAt(scope.text, r.index + r[0].length), scope, new Set([key])));

@@ -67,6 +67,40 @@ describe('Python: statements built with SQLAlchemy', () => {
     expect(await sql(file(body))).toBeGreaterThan(0);
   });
 
+  describe('what a value is read from', () => {
+    const imports = 'from sqlalchemy import select, func\nfrom app.sql import raw_col, build, add';
+    const method = '    def build(self):\n        return select(User)\n';
+
+    it.each([
+      ['a comparison without a column', 'session.execute(select(User).where(raw_col(name) == 1))', ''],
+      ['a comparison of a name without a column', 'c = raw_col(name)\nsession.execute(select(User).where(c == 1))', ''],
+      ['a comparison with a method of the model', 'session.execute(select(User).where(User.raw(name) == 1))', ''],
+      ['a function of another file that is named like a method', 'session.execute(build(name))', method],
+      ['a method that belongs to another class', 'session.execute(self.build(name))', `class Other:\n${method}`],
+      ['a method that is a function of the module', 'session.execute(self.build(name))', 'def build():\n    return select(User)\n'],
+      ['a method below a decorator', 'session.execute(self.build(name))', `    @wrap(\n        1,\n    )\n${method}`],
+      ['a list given to a function', 'conds = []\nadd(conds, name)\nsession.execute(select(User).where(*conds))', ''],
+      ['a list filled through its held method', 'conds = []\nput = conds.append\nput("n = " + name)\nsession.execute(select(User).where(*conds))', ''],
+      ['a list filled under another name', 'conds = []\nother = conds\nother.append("n = " + name)\nsession.execute(select(User).where(*conds))', ''],
+      ['a model that is a request value', 'self.model = name\nsession.execute(select(self.model))', ''],
+      ['a model that is set from itself', 'self.model = self.table\nself.table = self.model\nsession.execute(select(self.model).order_by(self.table))', ''],
+    ])('stays a sink: %s', async (_name, body, rest) => {
+      expect(await sql(file(body, imports, rest))).toBeGreaterThan(0);
+    });
+
+    it.each([
+      ['a column on the other side', 'session.execute(select(User).where(raw_col(name) == User.a))', ''],
+      ['a column by its name', 'c = getattr(User, "a")\nsession.execute(select(User).where(c == name))', ''],
+      ['a method of a column', 'session.execute(select(User).where(User.a.lower() == name))', ''],
+      ['a method of the class below another with a decorator', 'session.execute(self.make(name))', '    @wrap(\n        1,\n    )\n    def other(self):\n        return 1\n\n    @classmethod\n    def make(cls, n):\n        return select(User).where(User.a == n)\n'],
+      ['a function of the module', 'session.execute(make(name))', 'def make(n):\n    return select(User).where(User.a == n)\n'],
+      ['a list that is only counted', 'conds = [User.a == name]\nif len(conds) > 1:\n    pass\nsession.execute(select(User).where(*conds))', ''],
+      ['a model that is given to the class', 'session.execute(select(self.model).where(self.model.a == name))', '    def __init__(self, model):\n        self.model = model\n'],
+    ])('is no SQL text: %s', async (_name, body, rest) => {
+      expect(await sql(file(body, imports, rest))).toBe(0);
+    });
+  });
+
   it('stays a sink in a file that writes SQL text', async () => {
     const body = 'q = select(User).where(text("name = \'" + name + "\'"))\nsession.execute(q)';
     expect(await sql(file(body, 'from sqlalchemy import select, text'))).toBeGreaterThan(0);
