@@ -81,7 +81,7 @@ const DIALECTS: Readonly<Record<string, Dialect>> = {
 const DATABASE = /(?:^|[._])(?:db|database|conn|connection|cur|cursor|session|engine|tx|pool)(?:\(\))?$/i;
 /** Python: what runs before a view and may refuse the request. */
 const HOOK = /^@[\w.]*\b(?:before_request|before_app_request|url_value_preprocessor|middleware)\b/;
-const HOOK_BY_CALL = /\bbefore_(?:app_)?request(?:\(|_funcs\b)/;
+const HOOK_BY_CALL = /\bbefore_(?:app_)?request(?:\(|_funcs\b)|\b(?:APIRouter|FastAPI)\([^)]{0,300}\bdependencies\b/;
 const CLASS_HOOK = /^[ \t]*(?:\w*decorators *=|(?:async +)?def +(?:dispatch|dispatch_request|prepare|setup|initial|__init__)\b)/m;
 /** `form.validate()`, and a check that needs no argument because the request is global. */
 const FORM_CHECK = /\.(?:validate|validate_on_submit|is_valid)\(|(?:valid|check|verif|ensure)\w{0,40}\(\)/i;
@@ -242,7 +242,7 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
   /** Python: can a decorator, a dependency, a form or the class check the whole request? */
   const isCheckedAround = ({ node, code }: FunctionFacts): boolean => {
     const isPlain = (decorated: SyntaxNode | null): boolean => decorated?.type !== 'decorated_definition' || decorated.namedChildren.every(c =>
-      c?.type !== 'decorator' || (dialect.decorators!.test(c.text) && !/valid|check|dependencies|Depends/i.test(c.text)));
+      c?.type !== 'decorator' || (dialect.decorators!.test(c.text) && !/valid|check|dependencies|Depends/i.test(c.text.replace(/"[^"\n]*"|'[^'\n]*'/g, ''))));
     if (!isPlain(node.parent) || /\b(?:Depends|Security)\(/.test(node.childForFieldName('parameters')?.text ?? '') || FORM_CHECK.test(code)) return true;
     const body = node.parent?.type === 'decorated_definition' ? node.parent.parent : node.parent;
     const owner = body?.parent;
@@ -251,7 +251,8 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
 
   /** Python: can the value be checked before the function runs, also by a hook of the file? */
   const mayBeCheckedBefore = (facts: FunctionFacts, key: string): boolean => {
-    if (facts.isChecked ??= isCheckedAround(facts)) return true;
+    facts.isChecked ??= isCheckedAround(facts);
+    if (facts.isChecked) return true;
     return hooksOf()?.every(h => h.id === facts.node.id || keysReadFrom('request', read(h))?.has(key) === false) !== true;
   };
 

@@ -149,6 +149,7 @@ ${RUN.python}`;
     ['a hook that does not look at the request', view('@app.before_request\ndef login():\n    if not g.user:\n        abort(401)\n')],
     ['another parameter', api(', q: str = ""')],
     ['a plain class', inClass('')],
+    ['a route that is named like a check', view().replace('"/x"', '"/checkout"')],
   ])('is reported: %s', async (_name, code) => {
     expect(await sql(code)).toBeGreaterThan(0);
   });
@@ -158,6 +159,7 @@ ${RUN.python}`;
     ['a hook that checks the request', view('@app.before_request\ndef check():\n    validate(request)\n')],
     ['a hook that is added in a call', view('app.before_request(look)\n')],
     ['a dependency', api(', ok: bool = Depends(check_sort)')],
+    ['a dependency of the router', api('').replace('app = Flask(__name__)', 'app = APIRouter(prefix="/a", dependencies=[Depends(check_sort)])')],
     ['a decorated class', inClass('@method_decorator(validate_sort, name="get")\n')],
     ['the decorators of a class', inClass('', '    decorators = [validate_sort]\n')],
     ['the dispatch of a class', inClass('', '    def dispatch_request(self):\n        look(request)\n        return super().dispatch_request()\n')],
