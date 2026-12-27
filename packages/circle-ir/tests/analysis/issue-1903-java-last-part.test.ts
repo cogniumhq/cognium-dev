@@ -158,4 +158,18 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
   it('reports a part cut off after the last slash: Windows reads `\\` as well', async () => {
     expect(await reports('new FileInputStream("/data/" + m.substring(m.lastIndexOf(\'/\') + 1));')).toBe(true);
   });
+
+  // The raw name is in the path only on a way on which it is not null.
+  it.each([
+    ['n != null', 'v', 'n', false],
+    ['n == null', 'n', 'v', false],
+    ['n != null', 'n', 'v', true],
+    ['n == null', 'v', 'n', true],
+    ['m == null', 'n', 'v', true],
+    ['n == null || m.isEmpty()', 'n', 'v', true],
+    ['n != null && m.isEmpty()', 'v', 'n', true],
+  ])('if (%s) %s, else %s — reported: %s', async (cond, yes, no, want) => {
+    const body = `String v = FilenameUtils.getName(m);\nString t;\nif (${cond}) { t = ${yes}; } else { t = ${no}; }\nnew FileInputStream("/data/" + t);`;
+    expect(await reports(body), body).toBe(want);
+  });
 });
