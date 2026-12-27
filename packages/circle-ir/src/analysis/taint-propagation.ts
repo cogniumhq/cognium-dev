@@ -547,10 +547,13 @@ function updateLacksSource(
 ): boolean {
   const root = sourceRootName(source);
   if (!root) return false;
-  const span = inPlaceUpdateSpan(def, lineText);
+  const update = inPlaceUpdateSpan(def, lineText);
+  const span = update ?? defValueSpan(def, lineText);
   const sourceText = lineText(source.line);
   if (!span || sourceText === undefined) return false;
   const value = blankStringLiterals(span.text);
+  // What an assignment holds counts only when all of it was read; a `/` may start a pattern that cuts it short.
+  if (!update && (span.open || value.includes('/'))) return false;
   if (readsName(value, root)) return false;
   // The source's line apart from this update's own text.
   let rest = sourceText;
@@ -1152,7 +1155,8 @@ function findInitialTaint(
       if (source.type === 'interprocedural_param' && def.kind !== 'param') {
         continue;
       }
-      if (jsLike && lineText && inPlaceUpdateSpan(def, lineText)) {
+      // #1948: so is an assignment on the row of a condition or a loop's header.
+      if (jsLike && lineText && (inPlaceUpdateSpan(def, lineText) || (def.kind === 'local' && CONDITION_ROW.test(lineText(def.line) ?? '')))) {
         updatesOnLine.push(def);
         continue;
       }
@@ -1910,8 +1914,8 @@ function withoutJsonValueTransforms(
   return out;
 }
 
-/** A row that starts with the condition of an `if` or a loop. */
-const CONDITION_ROW = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/;
+/** A row that starts with the condition of an `if` or a `switch`, or the header of a loop. */
+const CONDITION_ROW = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|while|for(?:\s+await)?|switch)\s*\(/;
 
 /**
  * Propagate taint through def-use chains.

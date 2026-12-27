@@ -50,6 +50,37 @@ describe('issue #1914: a branch on the line of its condition', () => {
         expect(await reported(handler(body), language)).toBe(true);
       });
 
+      it.each([
+        ['the reported loop', `for (const k of Object.keys(req.query)) { sql = 'SELECT ' + id; }`],
+        ['fixed text', `for (const k of Object.keys(req.query)) { sql = 'SELECT 2'; }`],
+        ['a loop over a raw local', `for (const k of q) { sql = 'SELECT ' + id; }`],
+        ['a counted loop', `for (let i = 0; i < req.query.n; i++) { sql = 'SELECT ' + id; }`],
+        ['for await', `for await (const k of read(req.query)) { sql = 'SELECT ' + id; }`],
+        ['no braces', `for (const k of Object.keys(req.query)) sql = 'SELECT ' + id;`],
+        ['a condition that calls something', `if (Object.keys(req.query).length) { sql = 'SELECT ' + id; }`],
+        ['a switch', `switch (Object.keys(req.query)[0]) { case 'a': sql = 'SELECT ' + id; }`],
+      ])('#1948 is quiet: %s', async (_name, body) => {
+        expect(await reported(handler(body), language)).toBe(false);
+      });
+
+      it.each([
+        ['the key', `for (const k of Object.keys(req.query)) { sql += k; }`],
+        ['the key, assigned', `for (const k of Object.keys(req.query)) { sql = 'SELECT ' + k; }`],
+        ['the key of for in', `for (const k in req.query) { sql = 'SELECT ' + req.query[k]; }`],
+        ['an entry', `for (const [k, v] of Object.entries(req.query)) { sql = 'SELECT ' + v; }`],
+        ['a renamed property', `for (const { name: n } of Object.values(req.body)) { sql = 'SELECT ' + n; }`],
+        ['a variable declared above', `let k;\n  for (k of Object.keys(req.query)) { sql = 'SELECT ' + k; }`],
+        ['a local of the loop', `for (const k of Object.keys(req.query)) { const t = k.trim(); sql = 'SELECT ' + t; }`],
+        ['a template', `for (const k of Object.keys(req.query)) { sql = \`SELECT \${k}\`; }`],
+        ['no braces', `for (const k of Object.keys(req.query)) sql = 'SELECT ' + k;`],
+        ['a pattern in the value', `for (const k of Object.keys(req.query)) { sql = k.replace(/}/g, ''); }`],
+        ['a value that goes on below', `for (const k of Object.keys(req.query)) { sql = 'SELECT ' +\n    k; }`],
+        ['a value set in the condition', `let k;\n  if ((k = String(req.query.k))) { sql = 'SELECT ' + k; }`],
+        ['a switch', `switch (q) { case 'a': sql = 'SELECT ' + q; }`],
+      ])('#1948 is reported: %s', async (_name, body) => {
+        expect(await reported(handler(body), language)).toBe(true);
+      });
+
       it('gives the same answers for xss', async () => {
         expect(await reported(handler(`if (q) { sql = '<b>' + id; }${ELSE}`, 'res.send(sql)'), language, 'xss')).toBe(false);
         expect(await reported(handler(`if (q) { sql = '<b>' + q; }${ELSE}`, 'res.send(sql)'), language, 'xss')).toBe(true);
