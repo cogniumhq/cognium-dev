@@ -20,6 +20,7 @@ const h = (body: string, pre = ''): string => `${TOP}${pre}app.get('/x', async (
 });
 `;
 const F = "const r = await fetch('https://' + host + '/data');\n  res.json(await r.json());";
+const U = 'const u = new URL(target);\n  if (!ALLOWED.has(u.hostname)) return res.status(403).end();\n  ';
 const G = 'if (!ALLOWED.has(host)) return res.status(403).end();\n  ';
 
 describe.each(['javascript', 'typescript'] as const)('#1956: a host checked against a fixed list, %s', (language) => {
@@ -46,6 +47,12 @@ describe.each(['javascript', 'typescript'] as const)('#1956: a host checked agai
     ['env', h("const allowed = (process.env.HOSTS || '').split(',');\n  if (!allowed.includes(host)) return res.end();\n  "+F)],
     ['port', h(G+"const r = await fetch('https://' + host + ':8443/a');\n  res.json(await r.json());")],
     ['try', h(G+"try {\n    "+F+"\n  } catch (e) { res.end(); }")],
+    ['options object', h(G+"const r = await axios({ url: 'https://' + host + '/a', headers: { 'x-id': raw } });\n  res.json(r.data);")],
+    ['hostname option', h(G+"https.request({ hostname: host, path: raw }).end();")],
+    ['path on the url', h(U+"const r = await fetch(new URL('/data', u.origin));\n  res.json(await r.json());")],
+    ['the host in a local first', h("const u = new URL(target);\n  const name = u.hostname;\n  if (!ALLOWED.has(name)) return res.end();\n  const r = await fetch(u.href);\n  res.json(await r.json());")],
+    ['then chain', h(G+"fetch('https://' + host + '/a').then((r) => r.json()).then((d) => res.json(d));")],
+    ['trimmed list', h("const allowed = (process.env.HOSTS || '').split(',').map((s) => s.trim());\n  if (!allowed.includes(host)) return res.end();\n  "+F)],
     ['callback', h(G+"setTimeout(() => { fetch('https://' + host + '/a'); }, 10);")],
   ])('is quiet: %s', async (_name, code) => {
     expect(await reported(code)).toBe(false);
@@ -74,6 +81,25 @@ describe.each(['javascript', 'typescript'] as const)('#1956: a host checked agai
     ['and', h("if (raw && !ALLOWED.has(host)) return res.end();\n  "+F)],
     ['hostname set', h("const u = new URL('https://' + host + '/a');\n  if (!ALLOWED.has(u.hostname)) return res.end();\n  u.hostname = raw;\n  const r = await fetch('https://' + host + '/z');\n  res.end();")],
     ['before', h("await fetch('https://' + host + '/a');\n  "+G+"res.end();")],
+    ['a raw address or the checked one', h(G+"const r = await fetch(raw ? raw : 'https://' + host + '/a');\n  res.end();")],
+    ['the same with ||', h(G+"const r = await fetch(raw || `https://${host}/a`);\n  res.end();")],
+    ['the same through a local', h(G+"const url = raw ? raw : 'https://' + host + '/a';\n  const r = await fetch(url);\n  res.end();")],
+    ['the same over rows, block', h("if (!ALLOWED.has(host)) {\n    return res.end();\n  }\n  const r = await fetch(raw ? raw\n    : 'https://' + host + '/a');\n  res.end();")],
+    ['raw against the host as base', h(G+"const r = await fetch(new URL(raw, 'https://' + host));\n  res.end();")],
+    ['a function gets both', h(G+"const r = await fetch(pick(host, raw));\n  res.end();")],
+    ['an index', h(G+"const r = await fetch(req.query[host]);\n  res.end();")],
+    ['another field of the query', h("const q = req.query;\n  if (!ALLOWED.has(q.host)) return res.end();\n  const r = await fetch(q.url);\n  res.end();")],
+    ['another part of the url', h(U+"const r = await fetch('https://' + u.username + '/x');\n  res.end();")],
+    ['another key of an object', h(G+"const cfg = { base: 'https://' + host, cb: raw };\n  const r = await fetch(cfg.cb);\n  res.end();")],
+    ['another local of the row', h(G+"const a = 'https://' + host + '/a', b = String(req.query.b);\n  const r = await fetch(b);\n  res.end();")],
+    ['the host is only logged', h(G+"const t = String(req.query.t); console.log(host);\n  const r = await fetch(t);\n  res.end();")],
+    ['list out of the request', h("const hosts = ['api', 'cdn'].map((s) => s + '.' + raw);\n  if (!hosts.includes(host)) return res.end();\n  "+F)],
+    ['list under another name', h(G+F, "const same = ALLOWED;\napp.post('/a', (req, res) => { same.add(req.query.h); res.end(); });\n")],
+    ['list given to a function', h(G+F, "app.post('/a', (req, res) => { fill(ALLOWED, req.query.h); res.end(); });\n")],
+    ['url under another name', h(U+"const v = u;\n  v.hostname = raw;\n  const r = await fetch(u);\n  res.end();")],
+    ['url changed by Object.assign', h(U+"Object.assign(u, { hostname: raw });\n  const r = await fetch(u);\n  res.end();")],
+    ['url changed before the check of a copy', h("const u = new URL(target);\n  const name = u.hostname;\n  u.hostname = raw;\n  if (!ALLOWED.has(name)) return res.end();\n  const r = await fetch(u);\n  res.end();")],
+    ['another host in the options', h(G+"https.request('https://' + host + '/a', { host: raw }).end();")],
     ['other fetch same row', h(G+"await fetch('https://' + host + '/a'); await fetch(target);")],
   ])('is reported: %s', async (_name, code) => {
     expect(await reported(code)).toBe(true);
