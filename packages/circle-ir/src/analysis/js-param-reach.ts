@@ -24,9 +24,12 @@
  * callback given one (`key.split(',').map(f => …)`, `fs.readFile(key, (e, d) => …)`),
  * the parameters of a function of the file called with one, and the receiver
  * and the other arguments of a call that is given one, unless the call is
- * known to only read them (`file.startsWith(key)`, `path.join(DIR, key)`), and
- * the error a `catch` gets, when its `try` block throws one or gives one to such
- * a call or to `JSON.parse` (`throw new Error(cmd)`, `run(cmd)`).
+ * known to only read them (`file.startsWith(key)`, `path.join(DIR, key)`).
+ *
+ * The error in a `catch` can hold the parameter as well (#1958). That is a yes
+ * of its own, and a strict one: its `try` block has to throw a text made of the
+ * parameter, itself (`throw new Error(cmd)`), in a function of the file that it
+ * calls, or through `JSON.parse`, which quotes what it could not read.
  */
 
 import type { Node as SyntaxNode } from 'web-tree-sitter';
@@ -52,6 +55,14 @@ const READ_ONLY_FUNCTIONS = new Set([
   'String', 'Number', 'Boolean', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent',
   'decodeURIComponent', 'encodeURI', 'decodeURI', 'escape', 'unescape', 'require',
 ]);
+/** Functions and methods that answer with a number, a flag or a position: no text of what they read. */
+const ANSWERS = new Set([
+  'Number', 'Boolean', 'BigInt', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'isInteger', 'isArray', 'isAbsolute',
+  'startsWith', 'endsWith', 'includes', 'indexOf', 'lastIndexOf', 'test', 'search', 'has', 'equals', 'localeCompare',
+  'some', 'every', 'findIndex', 'findLastIndex', 'charCodeAt', 'codePointAt', 'existsSync',
+]);
+/** What an error says besides the text it was made with. */
+const NO_MESSAGE = new Set(['name', 'code', 'errno']);
 /** Globals whose value no parameter can set. */
 const KNOWN_GLOBALS = new Set([
   '__dirname', '__filename', 'process', 'JSON', 'Math', 'Object', 'Array', 'String', 'Number', 'Boolean', 'Date',
@@ -75,9 +86,10 @@ export interface JsParamReachSink {
 /**
  * The judge, for one file. `positions` are the parameter positions given a
  * tainted value (empty: all of them). Returns false only when the parameter
- * cannot reach the sink.
+ * cannot reach the sink. With `thrown`, returns true only when the parameter
+ * reaches it in an error that the function catches, and in no other way.
  */
-export type JsParamReach = (fn: JsParamReachFunction, positions: readonly number[], sink: JsParamReachSink) => boolean;
+export type JsParamReach = (fn: JsParamReachFunction, positions: readonly number[], sink: JsParamReachSink, thrown?: boolean) => boolean;
 
 export function jsParamReach(root: SyntaxNode, bindings: () => JsBindings): JsParamReach {
   let functionsByRow: Map<number, SyntaxNode[]> | undefined;
@@ -97,15 +109,17 @@ export function jsParamReach(root: SyntaxNode, bindings: () => JsBindings): JsPa
     return functionsByRow.get(row) ?? [];
   };
 
-  return (fn, positions, sink) => {
+  return (fn, positions, sink, thrown = false) => {
     const names = bindings();
     const candidates = functionsOn(fn.startLine - 1).filter(f =>
       f.endPosition.row === fn.endLine - 1 && f.startPosition.row <= sink.line - 1 && sink.line - 1 <= f.endPosition.row);
-    if (candidates.length !== 1) return true;
+    if (candidates.length !== 1) return !thrown;
     const func = candidates[0];
     const call = sinkCall(names, func, sink);
-    if (!call) return true;
-    return reaches(names, func, positions, call, sink.argPositions);
+    if (!call) return !thrown;
+    const reach = (how: Following): boolean => reaches(names, func, positions, call, sink.argPositions, how);
+    const inError = (): boolean => /\bcatch\s*[({]/.test(func.text) && reach('errors') && !reach('texts');
+    return thrown ? inError() : reach('any') || inError();
   };
 }
 
@@ -148,15 +162,62 @@ function parametersOf(func: SyntaxNode): SyntaxNode[] {
   return params.namedChildren.filter((p): p is SyntaxNode => !!p && p.type !== 'comment');
 }
 
-/** The names that the `catch` clauses around `node`, inside `func`, give to an error thrown there. */
+/** The names that the `catch` of the innermost `try` around `node`, inside `func`, gives to an error thrown there. */
 function caughtBy(node: SyntaxNode, func: SyntaxNode): SyntaxNode[] {
-  const out: SyntaxNode[] = [];
   for (let at = node, up = node.parent; up && at.id !== func.id; at = up, up = up.parent) {
-    if (up.type === 'try_statement' && up.childForFieldName('body')?.id === at.id) {
-      patternNames(up.childForFieldName('handler')?.childForFieldName('parameter') ?? null, out);
-    }
+    if (FUNCTIONS.has(at.type)) return [];
+    if (up.type !== 'try_statement' || up.childForFieldName('body')?.id !== at.id) continue;
+    const handler = up.childForFieldName('handler');
+    if (handler) return patternNames(handler.childForFieldName('parameter'));
+  }
+  return [];
+}
+
+/** What a function throws to its caller. */
+function thrownBy(func: SyntaxNode): SyntaxNode[] {
+  const out: SyntaxNode[] = [];
+  const stack = [func.childForFieldName('body')];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || FUNCTIONS.has(node.type)) continue;
+    if (node.type === 'throw_statement') out.push(...node.namedChildren.filter((c): c is SyntaxNode => !!c));
+    stack.push(...node.namedChildren.filter((c, i) => c && !(node.type === 'try_statement' && node.childForFieldName('handler') && i === 0)));
   }
   return out;
+}
+
+/** `cmd.length`, and `e.code` of a caught error. */
+function isNoText(names: JsBindings, member: SyntaxNode): boolean {
+  const property = member.childForFieldName('property')?.text ?? '';
+  const object = unwrapJs(member.childForFieldName('object'));
+  return property === 'length'
+    || (NO_MESSAGE.has(property) && object?.type === 'identifier' && names.of(object)?.owner?.type === 'catch_clause');
+}
+
+/** The parts of an expression that its text is made of: not a count, a test or the name that picks an entry. */
+function textParts(names: JsBindings, node: SyntaxNode): SyntaxNode[] {
+  const field = (name: string): SyntaxNode[] => [node.childForFieldName(name)].filter((c): c is SyntaxNode => !!c);
+  switch (node.type) {
+    case 'unary_expression':
+    case 'update_expression':
+      return [];
+    case 'binary_expression':
+      return /^(?:\+|&&|\|\||\?\?)$/.test(node.childForFieldName('operator')?.text ?? '') ? [...field('left'), ...field('right')] : [];
+    case 'ternary_expression': {
+      // `ALLOWED.includes(cmd) ? cmd : 'a'`
+      const tested = field('condition').flatMap(c => [c, ...c.descendantsOfType('call_expression')])
+        .flatMap(c => (c?.type === 'call_expression' && ANSWERS.has(calledName(c)) ? callArguments(c).map(a => a.text) : []));
+      return [...field('consequence'), ...field('alternative')].filter(arm => !tested.includes(arm.text));
+    }
+    case 'subscript_expression':
+      return field('object');
+    case 'member_expression':
+      return isNoText(names, node) ? [] : field('object');
+    case 'call_expression':
+      if (ANSWERS.has(calledName(node))) return [];
+      break;
+  }
+  return node.namedChildren.filter((c): c is SyntaxNode => !!c);
 }
 
 /** The object a write lands on: `a` for `a.b[c] = …`, `this` for `this.x = …`. */
@@ -166,13 +227,18 @@ function rootOf(node: SyntaxNode | null): SyntaxNode | null {
   return at;
 }
 
+/** Any value made of the parameter; one that holds text of it; the same, also in an error that is caught. */
+type Following = 'any' | 'texts' | 'errors';
+
 function reaches(
   names: JsBindings,
   func: SyntaxNode,
   positions: readonly number[],
   call: SyntaxNode,
   argPositions: readonly number[] | undefined,
+  how: Following,
 ): boolean {
+  const strict = how !== 'any';
   const derived = new Set<JsBinding>();
   const derivedGlobals = new Set<string>();
   let thisDerived = false;
@@ -222,7 +288,7 @@ function reaches(
         break;
       }
       case 'throw_statement':
-        writes.push({ from: node.namedChildren.filter((c): c is SyntaxNode => !!c), to: caughtBy(node, func) });
+        if (how === 'errors') writes.push({ from: node.namedChildren.filter((c): c is SyntaxNode => !!c), to: caughtBy(node, func) });
         break;
       case 'call_expression':
       case 'new_expression': {
@@ -241,22 +307,25 @@ function reaches(
         if (callee?.type === 'identifier') {
           const b = names.of(callee);
           const init = b?.kind === 'function' ? functionDeclaredBy(b, callee.text) : unwrapJs(b?.init);
-          if (init && FUNCTIONS.has(init.type)) writes.push({ from: values, to: parametersOf(init).flatMap(p => patternNames(p)) });
+          if (init && FUNCTIONS.has(init.type)) {
+            if (!strict) writes.push({ from: values, to: parametersOf(init).flatMap(p => patternNames(p)) });
+            else values.forEach((v, i) => writes.push({ from: [v], to: patternNames(parametersOf(init)[i] ?? null) }));
+            if (how === 'errors') writes.push({ from: thrownBy(init), to: caughtBy(node, func) });
+          }
         }
         // The receiver and the other arguments may be changed by the call.
         const name = calledName(node);
         const readOnly = callee?.type === 'member_expression' ? READ_ONLY_METHODS.has(name) : READ_ONLY_FUNCTIONS.has(name);
-        if (!readOnly) {
+        if (how === 'errors' && callee?.text === 'JSON.parse') writes.push({ from: values, to: caughtBy(node, func) });
+        if (!readOnly && !strict) {
           const to = [receiver, ...values].map(rootOf).filter((t): t is SyntaxNode => !!t && (NAMES.has(t.type) || t.type === 'this'));
           writes.push({ from, to });
         }
-        // #1958: a call may also throw what it was given; `JSON.parse` quotes it.
-        if (!readOnly || name === 'parse') writes.push({ from, to: caughtBy(node, func) });
         break;
       }
     }
   }
-  if (!judgeable) return true;
+  if (!judgeable) return !strict;
 
   const mentions = (expr: SyntaxNode): boolean => {
     const todo: SyntaxNode[] = [expr];
@@ -267,6 +336,7 @@ function reaches(
         const b = names.of(n);
         if (b ? derived.has(b) : derivedGlobals.has(n.text)) return true;
       }
+      if (strict) { todo.push(...textParts(names, n)); continue; }
       // `files.filter(f => f.startsWith(key))` holds entries of `files`: what
       // the callback reads decides which, and is not in the result.
       const picks = n.type === 'call_expression' && PICKING_METHODS.has(calledName(n));
@@ -305,6 +375,7 @@ function reaches(
   callArguments(call).forEach((a, i) => {
     if (!argPositions || argPositions.length === 0 || argPositions.includes(i)) read.push(a);
   });
+  if (strict) return read.some(mentions);
   for (const expr of read) {
     const todo: SyntaxNode[] = [expr];
     while (todo.length > 0) {

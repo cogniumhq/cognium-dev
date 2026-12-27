@@ -17,6 +17,9 @@ const app = express();
 function check(v) {
   if (!v) throw new Error('bad ' + v);
 }
+function fixed(v) {
+  if (!v) throw new Error('bad');
+}
 function h(cmd) {
   ${body.replaceAll('\n', '\n  ')}
 }
@@ -38,7 +41,6 @@ describe('#1958: the error caught in a helper', () => {
     ['thrown in an if', "try {\n  if (cmd) { throw new Error(cmd); }\n} catch (e) {\n  exec('ls ' + e.message);\n}"],
     ['thrown again by an inner catch', "try {\n  try { throw new Error(cmd); } catch (a) { throw a; }\n} catch (e) {\n  exec('ls ' + e.message);\n}"],
     ['thrown by a function of the file', "try { check(cmd); } catch (e) { exec('ls ' + e.message); }"],
-    ['thrown by another module', "try { run(cmd); } catch (e) { exec('ls ' + e.message); }"],
     ['quoted by JSON.parse', "try { JSON.parse(cmd); } catch (e) { exec('ls ' + e.message); }"],
   ])('reports %s', async (_name, body) => {
     expect(await reports(body)).toBe(true);
@@ -52,6 +54,17 @@ describe('#1958: the error caught in a helper', () => {
     ['a fixed error', "try {\n  if (cmd === 'x') throw new Error('no');\n} catch (e) {\n  exec('ls ' + e.message);\n}"],
     ['an error thrown outside of the try', "if (cmd === 'x') throw new Error(cmd);\ntry { run('x'); } catch (e) { exec('ls ' + e.message); }"],
     ['an error thrown in the catch', "try { run('x'); } catch (e) {\n  exec('ls ' + e.message);\n  throw new Error(cmd);\n}"],
+    ['a call of another module', "try { run(cmd); } catch (e) { exec('ls ' + e.message); }"],
+    ['a number thrown', "try { throw new Error(Number(cmd)); } catch (e) { exec('ls ' + e.message); }"],
+    ['a number made before', "const n = parseInt(cmd, 10);\ntry { throw new Error('no ' + n); } catch (e) { exec('ls ' + e.message); }"],
+    ['a length', "try { throw new Error('bad ' + cmd.length); } catch (e) { exec('ls ' + e.message); }"],
+    ['a listed value', "const v = ['a', 'b'].includes(cmd) ? cmd : 'a';\ntry { throw new Error(v); } catch (e) { exec('ls ' + e.message); }"],
+    ['an entry of a table', "const v = { a: 'ls' }[cmd] || 'ls';\ntry { throw new Error(v); } catch (e) { exec('ls ' + e.message); }"],
+    ['an error that an inner catch keeps', "try {\n  try { throw new Error(cmd); } catch (a) { }\n} catch (e) {\n  exec('ls ' + e.message);\n}"],
+    ['a function that throws a fixed text', "try { fixed(cmd); } catch (e) { exec('ls ' + e.message); }"],
+    ['the code of the error', "try { throw new Error(cmd); } catch (e) { exec('ls ' + e.code); }"],
+    ['a number beside a call', "const n = Number(cmd); exec('ls ' + n);"],
+    ['a number', "const n = Number(cmd);\nexec('ls ' + n);"],
     ['a try that only compares the value', "try {\n  if (cmd.startsWith('x')) run('x');\n} catch (e) {\n  exec('ls ' + e.message);\n}"],
   ])('is quiet about %s', async (_name, body) => {
     expect(await reports(body)).toBe(false);
