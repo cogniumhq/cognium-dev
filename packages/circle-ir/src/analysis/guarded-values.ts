@@ -182,7 +182,7 @@ const CANONICAL = /^(?:getCanonicalFile|getCanonicalPath|toRealPath|normalize)$/
 /** Calls that hand the text on as it is, so a check of the result checks the argument. */
 const SAME_TEXT: ReadonlySet<string> = new Set([
   'File', 'String', 'StringBuilder', 'StringBuffer', 'of', 'format', 'formatted', 'concat', 'join', 'append', 'toString',
-  'valueOf', 'trim', 'strip', 'toLowerCase', 'toUpperCase', 'str', 'Path', 'PurePath', 'lower', 'upper',
+  'valueOf', 'intern', 'trim', 'strip', 'toLowerCase', 'toUpperCase', 'str', 'Path', 'PurePath', 'lower', 'upper',
 ]);
 /** Calls that store their arguments in the receiver. */
 const STORING: ReadonlySet<string> = new Set(['append', 'add', 'addAll', 'extend', 'insert', 'put', 'update', 'push']);
@@ -221,6 +221,11 @@ function isLiteral(node: SyntaxNode | null): boolean {
   return LITERALS.has(node.type);
 }
 
+/** Is it the text `..`? */
+function isParent(node: SyntaxNode): boolean {
+  return literalText(node) === '..';
+}
+
 /** Python: `ALLOWED`, `('a', 'b')` */
 function isFixedList(node: SyntaxNode): boolean {
   return /^[A-Z][A-Z0-9_]*$/.test(node.text) || (/^(?:tuple|list|set)$/.test(node.type) && children(node).every(isLiteral));
@@ -255,7 +260,8 @@ function operands(node: SyntaxNode): SyntaxNode[] {
 function isWholePart(texts: readonly (string | undefined)[], i: number): boolean {
   const before = texts[i - 1]?.split(/[\\/]/).pop() ?? '';
   const after = texts[i + 1]?.split(/[\\/]/)[0] ?? '';
-  return !/[^.]/.test(before + after);
+  // A blank goes with the next `trim()`.
+  return !/[^.\s]/.test(before + after);
 }
 
 /** Does the pattern of a whole text let `..` through? */
@@ -337,7 +343,12 @@ const isOwn = (receiver: SyntaxNode | null): boolean => /^(?:this|self)$/.test(r
 const copyOf = (st: State): State => ({ names: new Map(st.names), checked: new Set(st.checked), ended: false });
 
 function isChecked(root: Root, checked: ReadonlySet<Root>): boolean {
-  for (let r: Root | undefined = root; r; r = r.parent) if (checked.has(r)) return true;
+  let changed = false;
+  for (let r: Root | undefined = root; r; r = r.parent) {
+    // That a name is not `..` says nothing about a text made from it: `"x..".substring(1)`.
+    if (checked.has(r) && !(changed && r.bare && r.isFile)) return true;
+    changed ||= !r.placed;
+  }
   return false;
 }
 
@@ -601,8 +612,10 @@ class ValueWalk {
     if (subject) this.value(subject, st);
     let result: State | undefined;
     let hasDefault = false;
+    // `case "..":` without a `break` goes on into the next arm.
+    let fallsIn = false;
     for (const group of this.groups(node)) {
-      const { labels, arm: start } = this.caseStart(group, subject, st);
+      const { labels, arm: start } = this.caseStart(group, fallsIn ? null : subject, st);
       hasDefault ||= labels.length === 0;
       let arm = start;
       for (const c of children(group)) {
@@ -610,6 +623,7 @@ class ValueWalk {
         arm = this.statement(c, arm);
         if (arm.ended) break;
       }
+      fallsIn = !arm.ended && group.type === 'switch_block_statement_group' && (fallsIn || labels.some(l => children(l).some(isParent)));
       if (arm.ended && endsWithBreak(group)) arm.ended = false;
       result = result ? join(result, arm) : arm;
     }
@@ -627,8 +641,11 @@ class ValueWalk {
     const labels = heads.flatMap(h => children(h)).flatMap(l => (l.type === 'union_pattern' ? children(l) : [l]));
     const arm = copyOf(st);
     const isDefault = heads.some(h => h.text === '_' || h.text.startsWith('default'));
-    if (subject && !isDefault && labels.length > 0 && labels.every(l => isLiteral(l) && literalText(l) !== '..')) {
+    if (subject && !isDefault && labels.length > 0 && labels.every(l => isLiteral(l) && !isParent(l))) {
       for (const r of this.tester(subject, arm)) arm.checked.add(r);
+    }
+    if (subject && isDefault && this.sinkType === 'path_traversal' && this.groups(group.parent!.parent!).some(g => g.id !== group.id && children(g).some(c => c.type === 'switch_label' && children(c).some(isParent)))) {
+      for (const r of this.isNoDirectory([...this.tester(subject, arm)].filter(x => x.bare))) arm.checked.add(r);
     }
     return { labels: isDefault ? [] : heads, arm };
   }
@@ -1016,6 +1033,7 @@ class ValueWalk {
       for (const r of canonical) r.canonical = true;
       return canonical;
     }
+    if (/^(?:trim|strip)$/.test(name)) return this.cutAgain(node, roots);
     return SAME_TEXT.has(name) ? roots : this.derive(node, roots, true, st);
   }
 
@@ -1034,6 +1052,16 @@ class ValueWalk {
       r.meantAsName = meantAsName;
     }
     return union(this.harmless(roots, st), unchecked);
+  }
+
+  /** Java: a name that was compared with `..` and then trimmed, or got a dot beside it, can be `..` again. */
+  private cutAgain(node: SyntaxNode, roots: Roots): Roots {
+    if (![...roots].some(r => r.bare && r.isFile)) return roots;
+    return new Set([...roots].map(r => {
+      if (!r.bare || !r.isFile) return r;
+      const name = this.rootAt(node, `cut:${r.id}`, { line: r.line, name: r.name, source: r.source, parent: r });
+      return Object.assign(name, { segment: true, bare: true, meantAsName: r.meantAsName });
+    }));
   }
 
   /** Java: `roots` at the end of a path in a fixed directory: the `bare` names in there, and the others. */
@@ -1121,7 +1149,8 @@ class ValueWalk {
       if ([...roots].some(r => r.placed)) {
         return union(new Set([...roots].filter(r => !r.placed)), this.derive(node, new Set([...roots].filter(r => r.placed)), true));
       }
-      if (![...roots].some(r => r.segment) || isWholePart(texts, i)) return roots;
+      if (![...roots].some(r => r.segment)) return roots;
+      if (isWholePart(texts, i)) return /^\.|\.$/.test(`${texts[i + 1] ?? ''}/${texts[i - 1] ?? ''}`) ? this.cutAgain(node, roots) : roots;
       this.neutral++;
       const names = [...roots].filter(r => r.bare && !isChecked(r, st.checked)).map(r => {
         const name = this.rootAt(node, `with:${r.id}`, { line: r.line, name: r.name, source: r.source, parent: r });
@@ -1352,6 +1381,7 @@ class ValueWalk {
     const held = [...roots].map(r => {
       if (!isChecked(r, st.checked) || st.names.get(key!)?.has(r)) return r;
       const own = this.rootAt(target, `own:${r.id}`, { line: r.line, name: r.name, source: r.source, parent: r });
+      if (r.bare && r.isFile) Object.assign(own, { segment: true, bare: true, isFile: true });
       st.checked.add(own);
       return own;
     });
@@ -1457,7 +1487,7 @@ class ValueWalk {
       const [test, other] = isLiteral(a) ? [b, a] : [a, b];
       if (this.python && other.type === 'none' && CALLS.has(test.type)) return this.tested(test, !same, st);
       if (this.position(test) && /^-\s*1$/.test(other.text)) return same ? this.absent(test, st) : NONE;
-      return same && isLiteral(other) && this.isPlainCharacter(other) ? this.tester(test, st) : NONE;
+      return same && isLiteral(other) && !isParent(other) && this.isPlainCharacter(other) ? this.tester(test, st) : NONE;
     }
     if (/^(?:in|notin)$/.test(operator)) {
       return isFixedList(b) && this.arePlainCharacters(b) && (operator === 'in') === holds ? this.tester(a, st) : NONE;
@@ -1480,7 +1510,12 @@ class ValueWalk {
   }
 
   private tested(node: SyntaxNode, holds: boolean, st: State): Roots {
-    const { name, receiver, args } = callParts(node);
+    const parts = callParts(node);
+    const { name } = parts;
+    // `Objects.equals(w, "..")` compares as `w.equals("..")` does.
+    const isStatic = name === 'equals' && classOf(parts.receiver) === 'Objects' && parts.args.length === 2;
+    const receiver = isStatic ? parts.args[0]! : parts.receiver;
+    const args = isStatic ? parts.args.slice(1) : parts.args;
     const told = this.checkedBy(node, st, holds ? 1 : 2);
     if (told.size > 0) return told;
     if (this.python) {
@@ -1503,15 +1538,15 @@ class ValueWalk {
       const path = /^is(?:File|Directory)$/.test(name) ? receiver : /^Files\.is(?:RegularFile|Directory)$/.test(`${receiver.text}.${name}`) ? args[0] : undefined;
       if (path) return holds === (name !== 'isDirectory') ? this.isNoDirectory([...this.tester(path, st)].filter(r => r.placed)) : NONE;
       if (name === 'equals' && !holds && args[0]) {
-        const text = literalText(args[0]) === '..' ? receiver : literalText(receiver) === '..' ? args[0] : undefined;
+        const text = isParent(args[0]) ? receiver : isParent(receiver) ? args[0] : undefined;
         if (text) return this.isNoDirectory([...this.tester(text, st)].filter(r => r.bare));
       }
       // Known to be `..`: a fixed text, and the harmful one.
-      if (/^equals(?:IgnoreCase)?$/.test(name) && [receiver, args[0]].some(side => literalText(side) === '..')) return NONE;
+      if (/^equals(?:IgnoreCase)?$/.test(name) && [receiver, ...args].some(isParent)) return NONE;
     }
     if (name === 'contains' && args[0]) {
       if (!holds) return this.absent(node, st);
-      return /^[A-Z][A-Z0-9_]*$/.test(receiver.text) ? this.tester(args[0], st) : NONE;
+      return /^[A-Z][A-Z0-9_]*$/.test(receiver.text) && !this.listsParent(receiver.text) ? this.tester(args[0], st) : NONE;
     }
     if (!holds) return NONE;
     if (name === 'matches') {
@@ -1541,6 +1576,12 @@ class ValueWalk {
       return isLiteral(args[0]) ? this.tester(receiver, st) : NONE;
     }
     return NONE;
+  }
+
+  /** `DOTS = Set.of("..", ".")` */
+  private listsParent(constant: string): boolean {
+    return this.sinkType === 'path_traversal' && !this.python
+      && this.root.descendantsOfType('variable_declarator').some(d => d?.childForFieldName('name')?.text === constant && /"\.\."/.test(d.text));
   }
 
   private isNoDirectory(roots: readonly Root[]): Roots {

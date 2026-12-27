@@ -65,6 +65,9 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     'File f = new File("/data", PART);\nif (f.isFile()) f.delete();',
     'Path p = Paths.get("/data", PART);\nif (!Files.isRegularFile(p)) return;\nFiles.delete(p);',
     'String w = PART;\nif (w.equals("..")) return;\nnew File("/data", w).delete();',
+    'String w = PART;\nif (Objects.equals(w, "..")) return;\nnew File("/data", w).delete();',
+    'String w = PART;\nif (w.equals("..")) return;\nString t = w;\nnew File("/data", t).delete();',
+    'String w = PART;\nswitch (w) { case "..": return; default: new File("/data", w).delete(); }',
     'String w = PART;\nif ("..".equals(w) || w.isEmpty()) return;\nnew File("/data", w).delete();',
     'String w = PART;\nif (!w.matches("\\\\w+\\\\.pdf")) return;\nnew File("/data", w).delete();',
   ];
@@ -92,6 +95,9 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     'new ProcessBuilder("rm", "-r", ".").directory(new File("/data", PART)).start();',
     'String d = "/data/" + PART;\nd += "/a.txt";\nnew FileInputStream(d);',
     'File f = new File("/data", PART);\nif (f.isDirectory()) f.delete();',
+    // `"x..".substring(1)`: the text made from the name is not the one that was compared
+    ...['w.trim()', 'w.substring(1)', 'w.replace("x", "")', 'w + "."', 'w.split(",")[0]'].map(x => `String w = PART;\nif (w.equals("..")) return;\nnew File("/data", ${x}).delete();`),
+    'String w = PART;\nswitch (w) { case "..": case "a.txt": new File("/data", w).delete(); }',
     // the comparison does not keep `..` out
     'String w = PART;\nif (!w.equals("..")) { log(w); }\nnew File("/data", w).delete();',
     'String w = PART;\nif (w.equals("..") && n == null) return;\nnew File("/data", w).delete();',
