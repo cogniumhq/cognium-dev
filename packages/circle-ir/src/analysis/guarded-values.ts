@@ -49,8 +49,16 @@ interface Root {
   meantAsName?: boolean;
   /** Java: a `placed` path, or the name in it, that a call does something with that can do harm to a directory. */
   spread?: boolean;
-  /** Java: a check said that this path is a file, or that this name is not `..`. */
-  isFile?: boolean;
+  /**
+   * Java: stands among the checked values once a check said that this path is a
+   * file, or that this name is not `..`. It holds for the value as it is, not
+   * for a text made of it: `"x..".substring(1)`, `"." + "."`.
+   */
+  mark?: Root;
+  /** Of such a mark: the value it is about. */
+  marks?: Root;
+  /** Java: a path whose text was changed: what was said of the name in it does not hold. */
+  cut?: boolean;
   /** Python: read from a part of the request that holds texts only, not a parsed body. */
   text?: boolean;
   /** The request read as written, and its function: the same read gives the same value. */
@@ -184,6 +192,9 @@ const SAME_TEXT: ReadonlySet<string> = new Set([
   'File', 'String', 'StringBuilder', 'StringBuffer', 'of', 'format', 'formatted', 'concat', 'join', 'append', 'toString',
   'valueOf', 'intern', 'trim', 'strip', 'toLowerCase', 'toUpperCase', 'str', 'Path', 'PurePath', 'lower', 'upper',
 ]);
+/** Java: of these, the ones that change nothing about the text, or only the case of its letters. */
+const UNCHANGED = /^(?:File|String|StringBuilder|StringBuffer|of|toString|valueOf|intern|toLowerCase|toUpperCase)$/;
+const TEXT_BUILDER = /^(?:StringBuilder|StringBuffer)$/;
 /** Calls that store their arguments in the receiver. */
 const STORING: ReadonlySet<string> = new Set(['append', 'add', 'addAll', 'extend', 'insert', 'put', 'update', 'push']);
 const EXITING: ReadonlySet<string> = new Set(['abort', 'exit', '_exit', 'quit']);
@@ -264,6 +275,14 @@ function isWholePart(texts: readonly (string | undefined)[], i: number): boolean
   return !/[^.\s]/.test(before + after);
 }
 
+/** Java: does the value have a separator or an end of the text on each side? */
+function standsAlone(texts: readonly (string | undefined)[], i: number): boolean {
+  const before = texts[i - 1];
+  const after = texts[i + 1];
+  return (i === 0 || (i === 1 && before === '') || (before !== undefined && /[\\/]$/.test(before)))
+    && (i === texts.length - 1 || (i === texts.length - 2 && after === '') || (after !== undefined && /^[\\/]/.test(after)));
+}
+
 /** Does the pattern of a whole text let `..` through? */
 function admitsParent(pattern: string): boolean {
   try {
@@ -342,14 +361,27 @@ const isOwn = (receiver: SyntaxNode | null): boolean => /^(?:this|self)$/.test(r
 
 const copyOf = (st: State): State => ({ names: new Map(st.names), checked: new Set(st.checked), ended: false });
 
-function isChecked(root: Root, checked: ReadonlySet<Root>): boolean {
+/** Was the value checked in full, or is it only known to be a file, or no `..`? */
+function checkOf(root: Root, checked: ReadonlySet<Root>): 'full' | 'mark' | undefined {
   let changed = false;
+  let marked = false;
   for (let r: Root | undefined = root; r; r = r.parent) {
-    // That a name is not `..` says nothing about a text made from it: `"x..".substring(1)`.
-    if (checked.has(r) && !(changed && r.bare && r.isFile)) return true;
-    changed ||= !r.placed;
+    if (checked.has(r)) return 'full';
+    marked ||= !changed && r.mark !== undefined && checked.has(r.mark);
+    changed ||= !r.placed || r.cut === true;
   }
-  return false;
+  return marked ? 'mark' : undefined;
+}
+
+const isChecked = (root: Root, checked: ReadonlySet<Root>): boolean => checkOf(root, checked) !== undefined;
+
+function markOf(r: Root): Root {
+  return (r.mark ??= { id: -r.id, at: r.at, line: r.line, name: r.name, source: r.source, marks: r });
+}
+
+/** Puts `root` among the checked values, as far as it was checked. */
+function vouch(root: Root, checkedAs: 'full' | 'mark' | undefined, checked: Set<Root>): void {
+  if (checkedAs !== undefined) checked.add(checkedAs === 'full' ? root : markOf(root));
 }
 
 /** The state after two ways through the code; a way that left the block does not count. */
@@ -361,9 +393,11 @@ function join(a: State, b: State): State {
   for (const [name, roots] of b.names) names.set(name, union(names.get(name) ?? NONE, roots));
   // A value that one of the ways does not hold needs no check there.
   const checked = new Set<Root>();
-  for (const r of new Set([...a.checked, ...b.checked, ...sides[0]!.holds, ...sides[1]!.holds])) {
-    if (sides.some(({ st }) => isChecked(r, st.checked))
-      && sides.every(({ st, holds }) => isChecked(r, st.checked) || !holds.has(r))) checked.add(r);
+  const known = [...a.checked, ...b.checked].map(r => r.marks ?? r);
+  for (const r of new Set([...known, ...sides[0]!.holds, ...sides[1]!.holds])) {
+    const as = sides.map(({ st, holds }) => checkOf(r, st.checked) ?? (holds.has(r) ? 'open' : 'absent'));
+    if (as.includes('open')) continue;
+    vouch(r, as.includes('mark') ? 'mark' : as.includes('full') ? 'full' : undefined, checked);
   }
   return { names, checked, ended: a.ended };
 }
@@ -380,7 +414,7 @@ class ValueWalk {
   /** Conversions and escapes seen so far: their result is not the request value. */
   private neutral = 0;
   /** What the calls in the file pass to its functions, by function and position. */
-  private passed = new Map<string, { roots: Set<Root>; unchecked: Set<Root> }>();
+  private passed = new Map<string, { roots: Set<Root>; unchecked: Set<Root>; marked: Set<Root> }>();
   private nextPassed: ValueWalk['passed'] = new Map();
   /** What the functions of the file say about their parameters, by function and position. */
   private verdicts = new Map<string, Verdict>();
@@ -645,7 +679,7 @@ class ValueWalk {
       for (const r of this.tester(subject, arm)) arm.checked.add(r);
     }
     if (subject && isDefault && this.sinkType === 'path_traversal' && this.groups(group.parent!.parent!).some(g => g.id !== group.id && children(g).some(c => c.type === 'switch_label' && children(c).some(isParent)))) {
-      for (const r of this.isNoDirectory([...this.tester(subject, arm)].filter(x => x.bare))) arm.checked.add(r);
+      for (const r of [...this.tester(subject, arm)].filter(x => x.bare).map(markOf)) arm.checked.add(r);
     }
     return { labels: isDefault ? [] : heads, arm };
   }
@@ -689,7 +723,7 @@ class ValueWalk {
     for (const [key, roots] of end.names) {
       if (!key.startsWith('this.')) continue;
       own.names.set(key, roots);
-      for (const r of roots) if (isChecked(r, end.checked)) own.checked.add(r);
+      for (const r of roots) vouch(r, checkOf(r, end.checked), own.checked);
     }
     this.nextFields = this.nextFields ? join(this.nextFields, own) : own;
   }
@@ -697,7 +731,7 @@ class ValueWalk {
   /** Records whether a function rejects its parameter, or tells the caller to. */
   private verdict(key: string, param: Root): void {
     const all = (test: (value: SyntaxNode, st: State) => boolean): boolean => this.returns.length > 0
-      && this.returns.every(({ st, value }) => isChecked(param, st.checked) || (value !== null && test(value, st)));
+      && this.returns.every(({ st, value }) => checkOf(param, st.checked) === 'full' || (value !== null && test(value, st)));
     const answers = (holds: boolean) => (value: SyntaxNode, st: State): boolean =>
       value.text.toLowerCase() === String(!holds) || this.facts(value, holds, st).has(param);
     const own: Verdict = [all(() => false), all(answers(true)), all(answers(false))];
@@ -738,10 +772,17 @@ class ValueWalk {
       const given = this.passed.get(`${fn}:${position}`);
       for (const r of given?.roots ?? []) {
         roots.add(r);
-        if (!given!.unchecked.has(r)) st.checked.add(r);
+        if (!given!.unchecked.has(r)) vouch(r, given!.marked.has(r) ? 'mark' : 'full', st.checked);
       }
       // The parameter itself is checked when each call passes a checked value.
-      if (given && given.roots.size > 0 && given.unchecked.size === 0) for (const r of roots) st.checked.add(r);
+      if (given && given.roots.size > 0) {
+        const marked = given.unchecked.size === 0 && given.marked.size > 0;
+        for (const r of roots) {
+          if (given.roots.has(r)) continue;
+          Object.assign(r, { segment: marked, bare: marked });
+          if (given.unchecked.size === 0) vouch(r, marked ? 'mark' : 'full', st.checked);
+        }
+      }
       st.names.set(id.text, roots);
       position++;
     }
@@ -972,9 +1013,18 @@ class ValueWalk {
     const out = new Set<Root>();
     for (const r of roots) {
       if (!isChecked(r, inner.checked) || isChecked(r, st.checked)) { out.add(r); continue; }
-      for (const own of this.derive(node, new Set([r]), false)) { st.checked.add(own); out.add(own); }
+      out.add(this.checkedCopy(node, r, inner, st));
     }
     return out;
+  }
+
+  /** A checked value under a new identity, which is checked in `st` as far as `r` is in `from`. */
+  private checkedCopy(node: SyntaxNode, r: Root, from: State, st: State): Root {
+    const as = checkOf(r, from.checked);
+    const own = this.rootAt(node, `own:${r.id}`, { line: r.line, name: r.name, source: r.source, ...(st === from && { parent: r }) });
+    if (as === 'mark') Object.assign(own, { segment: r.segment, bare: r.bare, placed: r.placed, meantAsName: r.meantAsName });
+    vouch(own, as, st.checked);
+    return own;
   }
 
   private call(node: SyntaxNode, st: State): Roots {
@@ -1016,9 +1066,17 @@ class ValueWalk {
     const filled = given.slice(name === 'format' ? 1 : 0);
     if (texts?.length === filled.length + 1 && !texts.some(t => t.includes('%'))) {
       const sides = texts.flatMap((t, i) => (i < filled.length ? [t, undefined] : [t]));
-      carried = [this.joined(node, sides.map((_, i) => filled[(i - 1) / 2] ?? NONE), sides, st)];
+      return this.joined(node, sides.map((_, i) => filled[(i - 1) / 2] ?? NONE), sides, st);
     }
+    // `w.concat(".")`, `String.join("/", dir, w)`: the same as with `+`.
+    const pieces = this.python ? undefined : name === 'concat' && receiver ? [receiver, ...args]
+      : name === 'join' && classOf(receiver) === 'String' ? args.slice(1).flatMap((a, i) => (i > 0 ? [args[0]!, a] : [a])) : undefined;
+    if (pieces) return this.joined(node, pieces.map(p => (p === receiver ? from : given[args.indexOf(p)]!)), pieces.map(fixedText), st);
     const passed = union(...carried);
+    if (receiver && !this.python && TEXT_BUILDER.test(this.typeOf(receiver)) && !UNCHANGED.test(name) && !LOOKS_AT_PATH.has(name)) {
+      const key = this.keyOf(receiver, st);
+      if (key !== undefined && st.names.has(key)) st.names.set(key, this.changed(node, st.names.get(key)!, st));
+    }
     if (receiver && STORING.has(name) && passed.size > 0) {
       let target = receiver;
       while (target.type === 'method_invocation' && target.childForFieldName('object')) target = target.childForFieldName('object')!;
@@ -1026,15 +1084,14 @@ class ValueWalk {
       if (key !== undefined) st.names.set(key, union(st.names.get(key) ?? NONE, passed));
     }
     const roots = union(from, passed);
-    if (format && [...passed].some(r => r.placed)) return roots;
     if (DECODING.test(name) || /^(?:Normalizer|unicodedata)$/.test(receiver?.text ?? '')) return this.derive(node, roots, false);
     if (!this.python && CANONICAL.test(name)) {
       const canonical = this.derive(node, roots, true);
       for (const r of canonical) r.canonical = true;
       return canonical;
     }
-    if (/^(?:trim|strip)$/.test(name)) return this.cutAgain(node, roots);
-    return SAME_TEXT.has(name) ? roots : this.derive(node, roots, true, st);
+    if (!SAME_TEXT.has(name)) return this.derive(node, roots, true, st);
+    return this.python || UNCHANGED.test(name) ? roots : this.changed(node, roots, st);
   }
 
   /** A checked value stays one; an unchecked one is harmless from here on. */
@@ -1044,23 +1101,25 @@ class ValueWalk {
 
   /** Java: like {@link harmless}, but an unchecked value can still be `..`. */
   private lastPart(node: SyntaxNode, roots: Roots, st: State, bare: boolean): Roots {
-    const unchecked = this.derive(node, new Set([...roots].filter(r => !isChecked(r, st.checked))), true, st);
+    // The last part of a name is that name; its base name is not: `getBaseName("...")` is `..`.
+    const same = /^get(?:Name|FileName|Filename)$/.test(callParts(node).name);
+    const holds = (r: Root): boolean => (same ? isChecked(r, st.checked) : checkOf(r, st.checked) === 'full');
+    const unchecked = this.derive(node, new Set([...roots].filter(r => !holds(r))), true, st);
     const meantAsName = /^getName$|^getFileName$/.test(callParts(node).name) && !LAST_PART.has(callParts(node).callee) && isKeptInLocal(node);
     for (const r of unchecked) {
       r.segment = true;
       r.bare = bare;
       r.meantAsName = meantAsName;
     }
-    return union(this.harmless(roots, st), unchecked);
+    return union(new Set([...roots].filter(holds)), unchecked);
   }
 
-  /** Java: a name that was compared with `..` and then trimmed, or got a dot beside it, can be `..` again. */
-  private cutAgain(node: SyntaxNode, roots: Roots): Roots {
-    if (![...roots].some(r => r.bare && r.isFile)) return roots;
+  /** Java: a text made of these: what was only known to be no `..`, or a file, can be `..` again. */
+  private changed(node: SyntaxNode, roots: Roots, st: State): Roots {
     return new Set([...roots].map(r => {
-      if (!r.bare || !r.isFile) return r;
-      const name = this.rootAt(node, `cut:${r.id}`, { line: r.line, name: r.name, source: r.source, parent: r });
-      return Object.assign(name, { segment: true, bare: true, meantAsName: r.meantAsName });
+      if (checkOf(r, st.checked) !== 'mark') return r;
+      const text = this.rootAt(node, `cut:${r.id}`, { line: r.line, name: r.name, source: r.source, parent: r });
+      return Object.assign(text, { segment: r.segment, bare: r.bare, placed: r.placed, meantAsName: r.meantAsName, cut: true });
     }));
   }
 
@@ -1138,10 +1197,12 @@ class ValueWalk {
     // `"/data/" + name`, `dir + "/" + name` (#1903)
     let end = values.length - 1;
     while (end > 0 && texts[end] === '') end--;
+    const whole = (i: number): Roots => (standsAlone(texts, i) ? values[i]! : this.changed(node, values[i]!, st));
     if (end > 0 && values.slice(0, end).every(v => [...v].every(isOperatorInput)) && texts.slice(0, end).some(t => t !== '')) {
-      const paths = this.placedAt(node, values[end]!);
+      const last = whole(end);
+      const paths = this.placedAt(node, last);
       if (paths.size > 0 && isWholePart(texts, end)) {
-        return union(new Set(paths.values()), new Set([...values[end]!].filter(r => !paths.has(r))));
+        return union(new Set(paths.values()), new Set([...last].filter(r => !paths.has(r))));
       }
     }
     return union(...values.map((roots, i) => {
@@ -1150,15 +1211,15 @@ class ValueWalk {
         return union(new Set([...roots].filter(r => !r.placed)), this.derive(node, new Set([...roots].filter(r => r.placed)), true));
       }
       if (![...roots].some(r => r.segment)) return roots;
-      if (isWholePart(texts, i)) return /^\.|\.$/.test(`${texts[i + 1] ?? ''}/${texts[i - 1] ?? ''}`) ? this.cutAgain(node, roots) : roots;
+      if (isWholePart(texts, i)) return whole(i);
       this.neutral++;
-      const names = [...roots].filter(r => r.bare && !isChecked(r, st.checked)).map(r => {
+      const names = [...roots].filter(r => r.bare && checkOf(r, st.checked) !== 'full').map(r => {
         const name = this.rootAt(node, `with:${r.id}`, { line: r.line, name: r.name, source: r.source, parent: r });
-        name.within = true;
-        st.checked.add(name);
+        Object.assign(name, { segment: true, bare: true, within: true });
+        st.checked.add(markOf(name));
         return name;
       });
-      return new Set([...[...roots].filter(r => !r.segment || isChecked(r, st.checked)), ...names]);
+      return new Set([...[...roots].filter(r => !r.segment || checkOf(r, st.checked) === 'full'), ...names]);
     }));
   }
 
@@ -1228,10 +1289,12 @@ class ValueWalk {
     given.forEach((roots, i) => {
       if (!own || roots.size === 0) return;
       const key = `${name}:${i}`;
-      const entry = this.nextPassed.get(key) ?? { roots: new Set<Root>(), unchecked: new Set<Root>() };
+      const entry = this.nextPassed.get(key) ?? { roots: new Set<Root>(), unchecked: new Set<Root>(), marked: new Set<Root>() };
       for (const r of roots) {
         entry.roots.add(r);
-        if (!isChecked(r, st.checked)) entry.unchecked.add(r);
+        const as = checkOf(r, st.checked);
+        if (as === undefined) entry.unchecked.add(r);
+        else if (as === 'mark') entry.marked.add(r);
       }
       this.nextPassed.set(key, entry);
     });
@@ -1316,7 +1379,7 @@ class ValueWalk {
     const read = SAME_READ.test(node.text) ? `${this.inside}:${squeeze(node.text)}` : undefined;
     const root = this.rootAt(node, 'source', { line: source.line, source, read, text: TEXT_READ.test(node.text) });
     // Read again, for example in the next round of a loop: a new value.
-    if (st.checked.has(root)) st.checked = new Set([...st.checked].filter(r => r !== root));
+    if (st.checked.has(root)) st.checked = new Set([...st.checked].filter(r => r !== root && r !== root.mark));
     this.readAgain(root, st);
     return root;
   }
@@ -1334,7 +1397,7 @@ class ValueWalk {
     if (adds && !this.python && targets.length === 1) {
       // `path += "/a.txt"`: no longer the file of that name.
       const held = this.value(left, st);
-      if ([...held].some(r => r.placed)) {
+      if ([...held, ...roots].some(r => r.placed || r.bare)) {
         roots = this.joined(right, [held, roots], [undefined, fixedText(right)], st);
         adds = false;
       }
@@ -1380,10 +1443,7 @@ class ValueWalk {
     // `if (ALLOWED.contains(m)) { k = m; }`: `k` stays checked after the block, `m` does not.
     const held = [...roots].map(r => {
       if (!isChecked(r, st.checked) || st.names.get(key!)?.has(r)) return r;
-      const own = this.rootAt(target, `own:${r.id}`, { line: r.line, name: r.name, source: r.source, parent: r });
-      if (r.bare && r.isFile) Object.assign(own, { segment: true, bare: true, isFile: true });
-      st.checked.add(own);
-      return own;
+      return this.checkedCopy(target, r, st, st);
     });
     // A Java name that is no local of the function is a field.
     if (!this.python && target.type === 'identifier' && target.parent?.type === 'assignment_expression' && !st.names.has(key)) {
@@ -1536,10 +1596,10 @@ class ValueWalk {
     if (this.sinkType === 'path_traversal') {
       // `/data/..` is a directory (#1903).
       const path = /^is(?:File|Directory)$/.test(name) ? receiver : /^Files\.is(?:RegularFile|Directory)$/.test(`${receiver.text}.${name}`) ? args[0] : undefined;
-      if (path) return holds === (name !== 'isDirectory') ? this.isNoDirectory([...this.tester(path, st)].filter(r => r.placed)) : NONE;
+      if (path) return holds === (name !== 'isDirectory') ? new Set([...this.tester(path, st)].filter(r => r.placed).map(markOf)) : NONE;
       if (name === 'equals' && !holds && args[0]) {
         const text = isParent(args[0]) ? receiver : isParent(receiver) ? args[0] : undefined;
-        if (text) return this.isNoDirectory([...this.tester(text, st)].filter(r => r.bare));
+        if (text) return new Set([...this.tester(text, st)].filter(r => r.bare).map(markOf));
       }
       // Known to be `..`: a fixed text, and the harmful one.
       if (/^equals(?:IgnoreCase)?$/.test(name) && [receiver, ...args].some(isParent)) return NONE;
@@ -1582,11 +1642,6 @@ class ValueWalk {
   private listsParent(constant: string): boolean {
     return this.sinkType === 'path_traversal' && !this.python
       && this.root.descendantsOfType('variable_declarator').some(d => d?.childForFieldName('name')?.text === constant && /"\.\."/.test(d.text));
-  }
-
-  private isNoDirectory(roots: readonly Root[]): Roots {
-    for (const r of roots) r.isFile = true;
-    return new Set(roots);
   }
 
   /** `all(re.fullmatch(p, v) for v in (n, m))`, `any(not … for v in (n, m))` */
@@ -1685,7 +1740,7 @@ function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
         const isSettled = call.settled.has(root) && !call.settled.get(root)?.spread && !call.unchecked.has(root);
         const open = call.unchecked.has(root) || (call.settled.has(root) && !isSettled && !call.checked.has(root));
         if (open && !dangerous) continue;
-        for (let r: Root | undefined = root; r; r = r.parent) settled ||= r.within === true || (r.isFile === true && call.checked.has(root));
+        for (let r: Root | undefined = root; r; r = r.parent) settled ||= r.within === true || (r.mark !== undefined && call.passed.has(r.mark) && call.checked.has(root));
         if (isSettled) {
           settled = true;
           for (let r: Root | undefined = root; r; r = r.parent) passed.push({ line: r.line, names: r.name === undefined ? [] : [r.name], source: r.source });
