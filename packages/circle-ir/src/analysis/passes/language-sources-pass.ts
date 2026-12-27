@@ -46,6 +46,7 @@ import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources
 import {
   findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
 } from '../js-stored-content.js';
+import { jsLoopValues } from '../js-loop-values.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
@@ -3221,6 +3222,21 @@ function findJavaScriptAssignmentSources(
     if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
   }
 
+  // #1955: `for (const id of req.query.ids)`.
+  for (const v of jsLoopValues(storedContent?.bindings.filter(b => b.type === 'for_in_statement') ?? [], patterns)) {
+    if (sources.some(x => x.line === v.line && x.variable === v.name)) continue;
+    const owner = innermostMethod(types, v.line);
+    sources.push({
+      type: v.type,
+      location: `${v.name} of ${v.text.slice(0, 50)}${v.text.length > 50 ? '...' : ''}`,
+      severity: 'high',
+      line: v.line,
+      confidence: 1.0,
+      variable: v.name,
+      ...(owner !== undefined ? { in_method: owner } : {}),
+    });
+  }
+
   sources.push(...findJavaScriptCallbackParamSources(sourceCode));
   sources.push(...findJavaScriptSubscribeCallbackParamSources(sourceCode));
   sources.push(...findExpressDestructuredRequestSources(sourceCode));
@@ -3291,14 +3307,7 @@ function findJsDestructuredDeclarationSources(
       if (!type) continue;
       const line = b.line;
       if (sources.some(s => s.line === line && s.variable === b.name)) continue;
-      // The innermost function around the declaration, so the name is matched
-      // only to sinks in that function.
-      let owner: { name: string; span: number } | undefined;
-      for (const t of types) for (const m of t.methods) {
-        if (m.start_line > line || m.end_line < line) continue;
-        const span = m.end_line - m.start_line;
-        if (!owner || span < owner.span) owner = { name: m.name, span };
-      }
+      const owner = innermostMethod(types, line);
       sources.push({
         type,
         location: `{ ${b.name} } = ${read}`,
@@ -3306,11 +3315,22 @@ function findJsDestructuredDeclarationSources(
         line,
         confidence: 1.0,
         variable: b.name,
-        ...(owner ? { in_method: owner.name } : {}),
+        ...(owner !== undefined ? { in_method: owner } : {}),
       });
     }
   }
   return sources;
+}
+
+/** The innermost function around `line`, so that a name bound there is matched only to sinks in that function. */
+function innermostMethod(types: readonly TypeInfo[], line: number): string | undefined {
+  let owner: { name: string; span: number } | undefined;
+  for (const t of types) for (const m of t.methods) {
+    if (m.start_line > line || m.end_line < line) continue;
+    const span = m.end_line - m.start_line;
+    if (!owner || span < owner.span) owner = { name: m.name, span };
+  }
+  return owner?.name;
 }
 
 /**
