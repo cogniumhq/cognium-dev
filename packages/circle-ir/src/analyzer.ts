@@ -98,6 +98,7 @@ import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } fro
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
 import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
+import { dropNoSqlSinks, familiesOnSqlOnly } from './analysis/sql-only-project.js';
 import { dropTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
 import { dropEscapesToProjectCallees } from './analysis/project-callee-escape-gate.js';
 import { dropEscapesExplainedByTaintPaths } from './analysis/explained-escape-gate.js';
@@ -2895,6 +2896,12 @@ async function analyzeProjectKeepingTrees(
   //     default export from source text, so it gets the lines first.
   projectGraph.resolver.setSourceLines(sourceLinesByFile);
   dropEscapesToProjectCallees(fileAnalyses, projectGraph);
+
+  // 1.52 — JS/TS, Python: a project whose only database is asked in SQL has no
+  //     query objects to inject an operator into.
+  if (fileAnalyses.some(f => f.analysis.taint.sinks.some(k => k.type === 'nosql_injection'))) {
+    dropNoSqlSinks(fileAnalyses, familiesOnSqlOnly(files));
+  }
 
   // 1.55 — JS/TS: an Express handler another project file registers
   //     (`router.get('/u', users.list)`) is checked for untyped query values,
