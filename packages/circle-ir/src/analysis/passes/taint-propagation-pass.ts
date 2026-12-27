@@ -1251,7 +1251,8 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // Supplement: `el.href = x` where `x` starts with input of the page (#1915).
     if ((ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string') {
       for (const f of jsDomHrefFlows(ctx.code, sinks)) {
-        if (!constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
+        const known = flows.some(g => g.sink_type === 'xss' && g.sink_line === f.sink_line && !g.sanitized);
+        if (!known && !constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
       }
     }
 
