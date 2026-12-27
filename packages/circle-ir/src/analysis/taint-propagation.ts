@@ -346,7 +346,8 @@ export function propagateTaint(
    * `data` of a window's `message` event does. Nor does a property an object
    * literal fills with something else, one that is given a fixed text before
    * `line`, or any but the one written when only a write of a property made the
-   * object hold the value (`o.tag = n`).
+   * object hold the value (`o.tag = n`). A length is a count, not text, unless
+   * an object literal names a property so.
    */
   let messageHandlers: ReturnType<typeof windowMessageHandlers> | undefined;
   const memberOf = (path: string, use: DFGUse, line: number): boolean => {
@@ -354,6 +355,8 @@ export function propagateTaint(
     if (root !== use.variable || !name || use.def_id === null) return false;
     const def = defById.get(use.def_id);
     if (!def) return false;
+    const isCount = /\.(?:length|byteLength)$/.test(path);
+    if (isCount && (def.kind === 'param' || path !== `${root}.${name}`)) return false;
     if (def.kind === 'param') {
       return readsMessageData(messageHandlers ??= windowMessageHandlers(sourceCode ?? ''), path, def.line);
     }
@@ -372,7 +375,7 @@ export function propagateTaint(
     const taken = def.line === line && def.column !== undefined && /^[^{}=]{0,200}\}\s*=\s*([A-Za-z_$][\w$]*)/.exec((lineText(line) ?? '').slice(def.column))?.[1];
     if (taken && !chains.some(c => c.via === taken)) return false;
     const held = value === undefined ? undefined : jsObjectLiteralMember(value, name);
-    if (held === undefined) return true;
+    if (held === undefined) return !isCount;
     if (held === null) return false;
     const read = blankStringLiterals(held);
     return chains.some(c => readsName(read, c.via) &&
