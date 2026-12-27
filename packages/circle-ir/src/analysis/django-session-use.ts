@@ -121,22 +121,28 @@ function blocksOf(statements: readonly Statement[]): Block[] {
  */
 export function djangoSessionUse(source: string): (at: number) => boolean {
   const codeOnly = pythonCodeOnly(source);
-  const drfViewNames = drfViewLocalNames(codeOnly);
-  const read = codeOnly.split('\n');
-  // `from … import APIView as Base`: read `Base` as what it is. A name of the
-  // project that is imported as a known one keeps the known one's meaning. A
-  // token under another name is left alone: it would lower the finding, and the
-  // name can mean a session elsewhere in the file.
+  // `from … import APIView as Base`: read `Base` as what it is.
   const renamed = new Map<string, string>();
-  for (const s of statementsOf(read)) {
+  for (const s of statementsOf(codeOnly.split('\n'))) {
     if (!/^(?:from|import)\b/.test(s.text)) continue;
     for (const m of s.text.matchAll(/(?<!\w)(\w+)\s{1,9}as\s{1,9}(\w+)/g)) {
       if (KEEPS_RE.test(m[1]) && !KEEPS_RE.test(m[2])) renamed.set(m[2], m[1]);
     }
   }
+  const asWritten = readSessionUse(source, codeOnly, new Map());
+  if (renamed.size === 0) return asWritten;
+  // Read both ways: a name can have a second meaning, so another reading may
+  // keep a finding but never lower it.
+  const asImported = readSessionUse(source, codeOnly, renamed);
+  return (at) => asWritten(at) || asImported(at);
+}
+
+/** The test for a file in which the names of `renamed` are read as what they are imported from. */
+function readSessionUse(source: string, codeOnly: string, renamed: ReadonlyMap<string, string>): (at: number) => boolean {
+  const drfViewNames = drfViewLocalNames(codeOnly);
   const plain = (row: string): string =>
     renamed.size === 0 ? row : row.replace(/(?<![\w.])[A-Za-z_]\w*/g, (name) => renamed.get(name) ?? name);
-  const code = read.map(plain);
+  const code = codeOnly.split('\n').map(plain);
   // With its strings: an f-string can read the session too.
   const withStrings = pythonCodeOnly(source, 'keep').split('\n').map(plain);
   const statements = statementsOf(code);

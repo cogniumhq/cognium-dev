@@ -125,6 +125,9 @@ describe('CsrfProtectionDisabledPass', () => {
       ['a token name that is set again', "from rest_framework.authentication import TokenAuthentication as Auth\nAuth = pick()\n\nclass V(APIView):\n    authentication_classes = [Auth]\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a token name that another function imports', "from app.a import Auth\n\ndef f():\n    from rest_framework.authentication import TokenAuthentication as Auth\n    return Auth\n\nclass V(APIView):\n    authentication_classes = [Auth]\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
       ['a token imported as user', "from app.m import Token as user\n\n@csrf_exempt\ndef v(request):\n    return save(getattr(request, \"user\"))"],
+      ['a token of the staff under a name that is set again', "from app.a import StaffTokenAuthentication as Auth\nAuth = pick()\n\nclass V(APIView):\n    authentication_classes = [Auth]\n\n    @csrf_exempt\n    def post(self, request):\n        send(request.data)"],
+      ['a function imported as user', "from app.m import get_user as user\n\n@csrf_exempt\ndef v(request):\n    return save(getattr(request, \"user\"))"],
+      ['a name of the REST framework under another name, with a token', "from rest_framework.decorators import api_view, authentication_classes as ac\n\n@csrf_exempt\n@api_view(['POST'])\n@ac([TokenAuthentication])\ndef v(request):\n    send(request.data)"],
       ['a class, which is not read', '@csrf_exempt\nclass V(View):\n    pass'],
     ])('is critical for a view that uses the session: %s', (_name, code) => {
       const [finding] = run(code, 'python').findings;
