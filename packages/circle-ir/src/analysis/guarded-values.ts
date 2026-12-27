@@ -19,6 +19,7 @@ import type { Node as SyntaxNode } from 'web-tree-sitter';
 import type { SinkType, TaintFlowInfo, TaintSanitizer, TaintSink, TaintSource } from '../types/index.js';
 import { canSourceReachSink, sourceSemanticsAllowed } from './findings.js';
 import { sanitizerCoversSink } from './sanitizer-index.js';
+import { pythonNameIsOnly } from './python-imported-name.js';
 import {
   ANY, DOT_AFTER, DOT_BEFORE, DOT_PART_BEFORE, DOTS_BESIDE_VALUE, DOTS_ONLY, PIECE, SAME, SEPARATORS, SHORTER,
   subscriptStep, templateParts, textFunctionStep, textMethodStep, type TextChange, type TextStep,
@@ -382,6 +383,13 @@ const KEEPS_START = /^(?:resolve|absolute|expanduser|as_posix|with_suffix|with_n
 /** Python: `open(file=n)`, `send_file(path_or_file=n)`, not `download_name=n`. */
 const PATH_KEYWORD = /^(?:file|filename|path|path_or_file|src|dst|name|directory)$/;
 
+/** Python: calls that open one file; `..` as the last part of the path is a directory, which they refuse. */
+const PY_OPENS_FILE = /^(?:open|send_file|FileResponse|read_text|read_bytes|write_text|write_bytes)$/;
+/** Python: `safe_join('/data', n)` gives no path outside of `/data`. */
+const SAFE_JOIN = ['werkzeug.utils', 'werkzeug.security', 'flask', 'flask.helpers', 'django.utils._os'].map(m => `${m}.safe_join`);
+const LIST_DIR = ['os.listdir'];
+const BASE_NAME = ['os.path.basename', 'path.basename'];
+
 /** Python: `''`, `'./'`, `os.getcwd()`, `Path()`: a path after it is one below the working directory. */
 function isNoPath(node: SyntaxNode): boolean {
   const inner = unwrap(node);
@@ -391,6 +399,11 @@ function isNoPath(node: SyntaxNode): boolean {
   if (inner.type !== 'call') return false;
   const { name, args } = callParts(inner);
   return /^(?:getcwd|cwd)$/.test(name) ? args.length === 0 : /^(?:Path|PurePath|str|abspath)$/.test(name) && args.every(isNoPath);
+}
+
+/** Python: a place that puts something into the name other than by `name = …`, or a function that takes it. */
+function setOtherwise(name: string): RegExp {
+  return new RegExp(String.raw`\b${name}\s*(?:\.\s*(?:append|extend|insert|add|update)\b|[+|]=|:=)|\b(?:as|global|nonlocal)\s+${name}\b|\b(?:def|lambda|for)\b[^:\n]*\b${name}\b(?!\s*:)`);
 }
 
 function unwrap(node: SyntaxNode): SyntaxNode {
@@ -566,6 +579,14 @@ class ValueWalk {
   readonly mayBeParent = new Set<Root>();
   /** Python: values whose check looked for `..` only. */
   private readonly mayBeAbsolute = new Set<Root>();
+  /** Python: values that a path goes on after, `os.path.join(BASE, n, 'x')`, so that `..` for them is one in the middle. */
+  readonly inTheMiddle = new Set<Root>();
+  /** Python: the lines of the file. */
+  private fileLines: string[] | undefined;
+  /** Python: names that are only ever set to a list of files, or to the last part of a path. */
+  private readonly setTo = new Map<string, boolean>();
+  /** Python: the assignments of the file by the names in what they set. */
+  private assignments: Map<string, SyntaxNode[]> | undefined;
   /** Python: the smallest change that undoes the check of a value, when it is less than any. */
   private readonly undoneBy = new Map<Root, TextChange>();
   private readonly facts = new Map<string, Root>();
@@ -1263,6 +1284,11 @@ class ValueWalk {
     if (placed?.path) return placed.path;
 
     let carried = given;
+    let confined = NONE;
+    if (this.isSafeJoin(node)) {
+      confined = this.confined(node, union(...given.slice(1)), st);
+      carried = given.slice(0, 1);
+    }
     if (from.size === 0 && this.isLookup(name, receiver, given)) {
       // `flags.get(m, '-l')`, `repo.findById(m)`: what is stored there, or the default.
       this.neutral++;
@@ -1293,7 +1319,7 @@ class ValueWalk {
       const key = this.keyOf(target, st);
       if (key !== undefined) st.names.set(key, union(st.names.get(key) ?? NONE, passed));
     }
-    if (this.pathText && !DECODING.test(name) && receiver?.text !== 'unicodedata') return this.textResult(node, from, args, given, carried, st);
+    if (this.pathText && !DECODING.test(name) && receiver?.text !== 'unicodedata') return union(confined, this.textResult(node, from, args, given, carried, st));
     const roots = union(from, passed);
     if (DECODING.test(name) || /^(?:Normalizer|unicodedata)$/.test(receiver?.text ?? '')) return this.derive(node, roots, false);
     if (!this.python && CANONICAL.test(name)) {
@@ -1307,6 +1333,10 @@ class ValueWalk {
 
   /** Python: the values of the result of a call, each with what the call does to it. */
   private textResult(node: SyntaxNode, from: Roots, args: SyntaxNode[], given: readonly Roots[], carried: readonly Roots[], st: State): Roots {
+    const { name, receiver } = callParts(node);
+    if (/^(?:joinpath|Path|PurePath|safe_join)$/.test(name) || (name === 'join' && /(?:^|\.)path$/.test(receiver?.text ?? ''))) {
+      this.goesBefore(union(...given.slice(0, -1), args.length > 0 && name === 'joinpath' ? from : NONE));
+    }
     const parts = textParts(node);
     if (parts.length !== 1 || parts[0] !== node) {
       // The values have just been read.
@@ -1320,6 +1350,27 @@ class ValueWalk {
       this.changed(node, from, this.stepOf(node, -1), st),
       ...args.map((_, i) => (carried === given || carried.includes(given[i]!) ? this.changed(node, given[i]!, this.stepOf(node, i), st) : NONE)),
     );
+  }
+
+  /** Python: `safe_join` of werkzeug, flask or django. */
+  private isSafeJoin(node: SyntaxNode): boolean {
+    const { name, callee, args } = callParts(node);
+    if (!this.pathText || name !== 'safe_join' || args.some(a => /splat|keyword/.test(a.type))) return false;
+    return this.isCallOf(callee, SAFE_JOIN);
+  }
+
+  /** Python: is it one of the functions: `os.listdir`, or `listdir` when the file imports it and sets it to nothing else? */
+  private isCallOf(callee: string, targets: readonly string[]): boolean {
+    if (callee.includes('.')) return targets.includes(callee);
+    this.fileLines ??= this.root.text.split('\n');
+    return targets.some(target => target.endsWith(`.${callee}`) && pythonNameIsOnly(this.fileLines!, callee, target));
+  }
+
+  /** Python: values that count as checked in the result of `node`, but say nothing about the values they are made of. */
+  private confined(node: SyntaxNode, roots: Roots, st: State): Roots {
+    const out = new Set([...roots].map(({ id, line, name, source }) => this.rootAt(node, `confined:${id}`, { line, name, source })));
+    this.check(out, st);
+    return out;
   }
 
   /** Python: what a call does to its argument at `position`, or to its object (-1). */
@@ -1395,6 +1446,7 @@ class ValueWalk {
       return union(this.changed(node, this.value(left, st), { change: ANY }, st),
         this.changed(node, this.value(right, st), { change: beside ? ANY : SAME }, st));
     }
+    if (left && operator === '/') this.goesBefore(this.value(left, st));
     if (left && right && operator === '*') return this.changed(node, this.all([left, right], st), { change: ANY }, st);
     return this.all(children(node), st);
   }
@@ -1423,7 +1475,15 @@ class ValueWalk {
       // `n = n + '.'`, then `n + '/x'`
       return /^[.\\/]/.test(after) && ends.some(t => t?.endsWith('.'));
     };
+    values.forEach((roots, i) => {
+      // `f'{n}/x'`; what another value starts with is not known.
+      if (roots.size > 0 && i + 1 < parts.length && this.edgesOf(parts[i + 1], 'first', st).some(t => t === undefined || /^[\\/]/.test(t))) this.goesBefore(roots);
+    });
     return union(...values.map((roots, i) => (open[i] && makesParent(i) ? this.changed(node, roots, { change: ANY }, st) : roots)));
+  }
+
+  private goesBefore(roots: Roots): void {
+    for (const r of roots) this.inTheMiddle.add(r);
   }
 
   /** Python: the texts of the program that a part can start or end with, and `undefined` when it can be another value. */
@@ -1456,6 +1516,16 @@ class ValueWalk {
         return root;
       })));
     }
+  }
+
+  /** Can a checked value be the `..` of a path? As the last part it only names a directory. */
+  canNameParent(root: Root, opensFile: boolean): boolean {
+    let middle = !opensFile;
+    for (let r: Root | undefined = root; r; r = r.parent) {
+      middle ||= this.inTheMiddle.has(r);
+      if (middle && this.mayBeParent.has(r)) return true;
+    }
+    return false;
   }
 
   /** Python: can the value be, or end with, a dot? Not when it is one of some texts or matches `\w+`. */
@@ -2162,6 +2232,15 @@ class ValueWalk {
   private compared(a: SyntaxNode, operator: string, b: SyntaxNode, holds: boolean, st: State): Roots {
     if (/^(?:==|is|!=|isnot)$/.test(operator)) {
       const same = (operator === '==' || operator === 'is') === holds;
+      if (this.pathText && same && !isLiteral(a) && !isLiteral(b)) {
+        // `n == os.path.basename(n)`: no separator, but it can be `..`.
+        const whole = this.isBaseName(b) ? a : this.isBaseName(a) ? b : undefined;
+        if (whole) {
+          const checked = this.tester(whole, st);
+          for (const r of checked) this.mayBeParent.add(r);
+          return union(checked, this.known('one part', whole, st));
+        }
+      }
       const [test, other] = isLiteral(a) ? [b, a] : [a, b];
       if (this.python && other.type === 'none' && CALLS.has(test.type)) return this.tested(test, !same, st);
       if (this.position(test) && /^-\s*1$/.test(other.text)) return same ? this.absent(test, st) : NONE;
@@ -2182,7 +2261,7 @@ class ValueWalk {
         return checked;
       }
       if (this.pathText && literalText(a) === '/') return (operator === 'in') === holds ? NONE : this.known('one part', b, st);
-      const listed = isFixedList(b) || (this.pathText && !this.perCharacter && b.type === 'identifier' && ALLOW_LIST_NAME.test(b.text));
+      const listed = this.isFileList(b) || isFixedList(b) || (this.pathText && !this.perCharacter && b.type === 'identifier' && ALLOW_LIST_NAME.test(b.text));
       return listed && this.arePlainCharacters(b) && (operator === 'in') === holds ? this.listed(this.tester(a, st)) : NONE;
     }
     if (!this.position(a)) return NONE;
@@ -2190,6 +2269,75 @@ class ValueWalk {
     if ((operator === '<' && limit === '0' && holds) || (operator === '>=' && limit === '0' && !holds)
       || (operator === '>' && limit === '-1' && !holds)) return this.absent(a, st);
     return NONE;
+  }
+
+  /** Python: `os.path.basename(n)`, or a name that is only ever set to one. */
+  private isBaseName(node: SyntaxNode): boolean {
+    const inner = unwrap(node);
+    if (inner.type === 'call') {
+      const callee = squeeze(callParts(inner).callee);
+      return callee.endsWith('basename') && this.isCallOf(callee, BASE_NAME);
+    }
+    return inner.type === 'identifier' && this.isOnlySetTo(inner, 'name', right => this.isBaseName(right));
+  }
+
+  /** Python: the names of the files in a directory: `os.listdir(d)`, `[f for f in os.listdir(d) if …]`, or a name that is only ever set to one. */
+  private isFileList(node: SyntaxNode): boolean {
+    const inner = unwrap(node);
+    if (!this.pathText || this.perCharacter) return false;
+    if (inner.type === 'call') {
+      const { name, callee, args } = callParts(inner);
+      return (name === 'listdir' && this.isCallOf(callee, LIST_DIR))
+        || (/^(?:list|set|sorted|tuple|frozenset)$/.test(callee) && args[0] !== undefined && this.isFileList(args[0]));
+    }
+    if (/^(?:list|set)_comprehension$/.test(inner.type)) {
+      const [body, clause, ...more] = children(inner);
+      const right = clause?.childForFieldName('right');
+      return !!right && more.every(c => c.type === 'if_clause') && body?.type === 'identifier'
+        && clause!.childForFieldName('left')?.text === body.text && this.isFileList(right);
+    }
+    return inner.type === 'identifier' && this.isOnlySetTo(inner, 'list', right => this.isFileList(right));
+  }
+
+  /** Python: does everything that sets the name, in its function or else in the file, set it to such a value? */
+  private isOnlySetTo(name: SyntaxNode, kind: string, isSuch: (right: SyntaxNode) => boolean): boolean {
+    const text = name.text;
+    const all = this.assignmentsOf(text);
+    if (all.length === 0) return false;
+    let scope = name.parent;
+    while (scope && scope.type !== 'function_definition') scope = scope.parent;
+    const [from, to] = [scope?.startIndex ?? 0, scope?.endIndex ?? 0];
+    let given: readonly SyntaxNode[] = all.filter(a => a.startIndex >= from && a.endIndex <= to);
+    if (!scope || given.length === 0) {
+      scope = this.root;
+      given = all;
+    }
+    const key = `${kind}:${scope.id}:${text}`;
+    let known = this.setTo.get(key);
+    if (known === undefined) {
+      this.setTo.set(key, false);
+      known = given.every(a => {
+        const right = a.childForFieldName('right');
+        return a.childForFieldName('left')!.type === 'identifier' && right !== null && isSuch(right);
+      }) && !setOtherwise(text).test(scope.text);
+      this.setTo.set(key, known);
+    }
+    return known;
+  }
+
+  private assignmentsOf(name: string): readonly SyntaxNode[] {
+    if (!this.assignments) {
+      this.assignments = new Map();
+      for (const a of /\b(?:basename|listdir)\s*\(/.test(this.root.text) ? this.root.descendantsOfType('assignment') : []) {
+        const left = a?.childForFieldName('left');
+        for (const text of new Set(left?.type === 'identifier' ? [left.text] : left?.descendantsOfType('identifier').map(i => i?.text ?? ''))) {
+          const known = this.assignments.get(text);
+          if (known) known.push(a!);
+          else this.assignments.set(text, [a!]);
+        }
+      }
+    }
+    return this.assignments.get(name) ?? [];
   }
 
   /** `x.indexOf("..")` */
@@ -2404,7 +2552,7 @@ function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
         }
         const names = [root.name, via].filter((n): n is string => n !== undefined);
         const into = open ? unchecked : checked;
-        if (!open) for (let r: Root | undefined = root; r; r = r.parent) mayEscape ||= walk.mayBeParent.has(r);
+        if (!open) mayEscape ||= walk.canNameParent(root, PY_OPENS_FILE.test(call.method));
         const key = `${root.line}:${names.join()}:${root.source ? 's' : ''}`;
         if (!into.has(key)) into.set(key, { line: root.line, names, source: root.source });
       }
