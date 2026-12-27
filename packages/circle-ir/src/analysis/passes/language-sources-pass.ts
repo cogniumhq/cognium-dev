@@ -10899,6 +10899,7 @@ function findJsCommandAllowlistGuardSanitizers(
   // only of it) and no other request value or tainted name.
   const guardScope = {
     tracked: jsTaintedVars.keys(),
+    trackedAt: jsTaintedVars,
     sources,
     readsSource: (text: string) => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
   };

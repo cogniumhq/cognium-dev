@@ -111,6 +111,8 @@ export interface JsHandlerLineRange { from: number; to: number }
 /** Inputs to rebuild taint per Express handler (#1880). */
 export interface JsGuardTaintScope {
   tracked: Iterable<string>;
+  /** 1-based line where each tracked name was introduced; scopes handler taint (#1880). */
+  trackedAt?: ReadonlyMap<string, number>;
   sources: ReadonlyArray<{ line: number; variable?: string | null }>;
   readsSource: (text: string) => boolean;
 }
@@ -155,11 +157,16 @@ export function jsGuardTaint(
   sources: ReadonlyArray<{ line: number; variable?: string | null }>,
   readsSource: (text: string) => boolean,
   handler?: JsHandlerLineRange,
+  trackedAt?: ReadonlyMap<string, number>,
 ): JsGuardTaint {
   const lines = code.split('\n');
   const tainted = new Set<string>();
   if (!handler) {
     for (const n of tracked) tainted.add(n);
+  } else if (trackedAt) {
+    for (const [n, line] of trackedAt) {
+      if (lineInHandler(line, handler)) tainted.add(n);
+    }
   }
   for (const s of sources) {
     if (!lineInHandler(s.line, handler)) continue;
@@ -801,7 +808,7 @@ export function jsGuardCoveredLines(
     if (!scope || handlerRanges.length === 0) return taint;
     const handler = handlerForLine(g.startLine, handlerRanges);
     if (!handler) return taint;
-    return jsGuardTaint(scope.code, scope.tracked, scope.sources, scope.readsSource, handler);
+    return jsGuardTaint(scope.code, scope.tracked, scope.sources, scope.readsSource, handler, scope.trackedAt);
   };
   const code = jsCodeLines(lines);
   // The statements of each line, read once for all guards.
@@ -894,7 +901,7 @@ export function jsGuardCoveredLines(
     for (const g of guards) {
       const handler = handlerForLine(g.startLine, handlerRanges);
       if (!handler) continue;
-      const gt = jsGuardTaint(scope.code, scope.tracked, scope.sources, scope.readsSource, handler);
+      const gt = jsGuardTaint(scope.code, scope.tracked, scope.sources, scope.readsSource, handler, scope.trackedAt);
       for (let l = g.startLine; l < lines.length; l++) {
         if (l >= handler.from && l <= handler.to) taintByLine.set(l, gt);
       }

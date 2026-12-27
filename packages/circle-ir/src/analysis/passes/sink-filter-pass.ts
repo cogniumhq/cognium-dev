@@ -5160,6 +5160,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       // The tracked names, and every name a source assigns (`const m = req.get('x-m')`).
       const guardScope: JsGuardTaintScope = {
         tracked: langSources.jsTaintedVars.keys(),
+        trackedAt: langSources.jsTaintedVars,
         sources,
         readsSource: text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
       };
