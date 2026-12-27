@@ -122,7 +122,7 @@ export const DOTS_ONLY = /^\.*$/;
 
 /** `'/data/%s.txt'`, `'{}/{name}'`: the texts and, by position or name, what is put between them. */
 export function templateParts(template: string, style: '%' | '{'): { texts: string[]; holes: (number | string)[] } | undefined {
-  const hole = style === '%' ? /%[-+#0 ]*\d*(?:\.\d+)?([a-z])/ : /\{(\w*)(?:![rsa])?(?::[^{}]*)?\}/;
+  const hole = style === '%' ? /%[-+# ]*\d*(?:\.\d+)?([a-z])/ : /\{(\w*)(?:![rsa])?(?::[^{}]*)?\}/;
   const pieces = template.split(hole);
   const texts = pieces.filter((_, i) => i % 2 === 0);
   if (texts.some(t => (style === '%' ? t.includes('%') : /[{}]/.test(t)))) return undefined;
