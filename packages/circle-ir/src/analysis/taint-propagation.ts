@@ -1971,6 +1971,9 @@ function withoutJsonValueTransforms(
 /** A row that starts with the condition of an `if` or a `switch`, or the header of a loop. */
 const CONDITION_ROW = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|while|for(?:\s+await)?|switch)\s*\(/;
 
+/** The rows of these that bind no names: the condition of an `if` or a `while`. */
+const BRANCH_ROW = /^\s*(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/;
+
 /** What stands before an assignment that is a statement: another one, a header, `else`, a `case`. */
 const BEFORE_STATEMENT = /(?:[;)}]|\belse|\bcase\s[^;{}]*:|\bdefault\s*:)\s*(?:\{\s*)?(?:(?:const|let|var)\s+)?$/;
 
@@ -2054,7 +2057,8 @@ function propagateThroughChains(
       // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
       // condition and the definition on one line; what only the condition reads
       // is not in the value.
-      if (jsLike && chain.via && lineText && chain.via !== targetDef.variable && startsStatementOnConditionRow(targetDef, lineText)) {
+      if (jsLike && chain.via && lineText && chain.via !== targetDef.variable
+        && (BRANCH_ROW.test(lineText(targetDef.line) ?? '') || startsStatementOnConditionRow(targetDef, lineText))) {
         const value = defValueSpan(targetDef, lineText);
         const code = value && !value.open ? maskJsLiterals(value.text) : undefined;
         // A `/` may start a pattern whose brackets end the value too early.

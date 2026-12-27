@@ -78,6 +78,10 @@ describe('issue #1914: a branch on the line of its condition', () => {
         ['a value set in the condition', `let k;\n  if ((k = String(req.query.k))) { sql = 'SELECT ' + k; }`],
         ['a switch', `switch (q) { case 'a': sql = 'SELECT ' + q; }`],
         ['a default in the header', `for (const { v = '' } of Object.values(req.body)) { sql = 'SELECT ' + v; }`],
+        ['a comment before the assignment', `if (req.query.long) { /* c */ sql = 'SELECT ' + q; }`],
+        ['a chained assignment', `let x;\n  if (req.query.long) x = sql = 'SELECT ' + q;`],
+        ['a try block', `if (req.query.long) { try { sql = 'SELECT ' + q; } catch (e) { } }`],
+        ['a do block', `while (req.query.more) { do { sql = 'SELECT ' + q; } while (0); break; }`],
         ['a default in a pattern of the body', `if (q) { const { v = '' } = req.body; sql = 'SELECT ' + v; }`],
       ])('#1948 is reported: %s', async (_name, body) => {
         expect(await reported(handler(body), language)).toBe(true);
