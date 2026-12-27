@@ -45,8 +45,12 @@ interface Root {
   placed?: boolean;
   /** Java: a `bare` name with fixed text beside it (`name + ".pdf"`): never `..` (#1903). */
   within?: boolean;
-  /** Java: a `placed` path that something else than opening a file does something with. */
+  /** Java: a `bare` name cut off with the JDK's own call and kept in a local: meant as a file name, wherever it goes. */
+  meantAsName?: boolean;
+  /** Java: a `placed` path, or the name in it, that a call does something with that can do harm to a directory. */
   spread?: boolean;
+  /** Java: a check said that this path is a file, or that this name is not `..`. */
+  isFile?: boolean;
   /** Python: read from a part of the request that holds texts only, not a parsed body. */
   text?: boolean;
   /** The request read as written, and its function: the same read gives the same value. */
@@ -115,9 +119,9 @@ const DIGEST = /^(?:md5|sha_?\d|hmac|crc32|hash|digest)/i;
 const TEXT_VALUE_OF = /^(?:\w*String|\w*(?:Text|Path|Ur[il]|Name|Slug)|MediaType|MimeType|HttpMethod)$/;
 /** Java: `LocalDate.parse(m)` and a formatter give a date, not the text. */
 const DATE_TYPE = /^(?:LocalDate|LocalTime|LocalDateTime|ZonedDateTime|OffsetDateTime|Instant|Year|YearMonth|Duration|Period|Date|SimpleDateFormat|DateFormat|DateTimeFormatter)$/;
-/** Java: what an upload or a request holds. It is written to a file; it does not name one. */
+/** Java: what an upload or a request holds, and the answer. It is written to a file, or gets one; it does not name one. */
 const CONTENT_READ: ReadonlySet<string> = new Set([
-  'getInputStream', 'getReader', 'openStream', 'toInputStream', 'getContentAsByteArray',
+  'getInputStream', 'getReader', 'openStream', 'toInputStream', 'getContentAsByteArray', 'getOutputStream',
 ]);
 const CONTENT_TYPE = /(?:InputStream|Reader)$/;
 const UPLOAD_TYPE = /^(?:\w*MultipartFile|Part|FilePart|FileItem|DiskFileItem|FileItemStream|FileUpload|UploadedFile)$/;
@@ -130,14 +134,22 @@ const LAST_PART: ReadonlySet<string> = new Set([
 /** Java: of these, the ones that know `/` only. */
 const SLASH_ONLY: ReadonlySet<string> = new Set(['StringUtils.getFilename']);
 /** Java: calls that open one file. For `/data/..`, a directory, they fail. */
-const OPENS_FILE: ReadonlySet<string> = new Set([
+const OPENS_FILE = new RegExp(`^(?:new (?:${[
   'FileInputStream', 'FileOutputStream', 'FileReader', 'FileWriter', 'RandomAccessFile', 'PrintWriter', 'PrintStream',
   'Scanner', 'ZipFile', 'JarFile', 'FileSystemResource',
+].join('|')})|Files\\.(?:${[
   'readAllBytes', 'readString', 'readAllLines', 'lines', 'newInputStream', 'newOutputStream', 'newBufferedReader',
   'newBufferedWriter', 'newByteChannel', 'write', 'writeString', 'copy', 'probeContentType',
-  'readFileToString', 'readFileToByteArray', 'readLines', 'writeStringToFile', 'writeByteArrayToFile',
-  'copyInputStreamToFile', 'openInputStream', 'openOutputStream', 'transferTo', 'createNewFile',
-]);
+].join('|')})|FileUtils\\.(?:${[
+  'readFileToString', 'readFileToByteArray', 'readLines', 'lineIterator', 'write', 'writeLines', 'writeStringToFile',
+  'writeByteArrayToFile', 'copyInputStreamToFile', 'copyToFile', 'copyURLToFile', 'copyFile', 'openInputStream',
+  'openOutputStream', 'touch', 'sizeOf',
+].join('|')})|FileCopyUtils\\.copy|ImageIO\\.(?:read|write)|FileChannel\\.open)$`);
+/** Java: the same as methods of the path, or of what is written to it. */
+const OPENS_ITSELF: ReadonlySet<string> = new Set(['createNewFile', 'transferTo']);
+/** Java: calls that remove, move or read out a directory; as methods of the path, and with the path as argument. */
+const HARMS_DIRECTORY = /^(?:delete|deleteOnExit|list|listFiles|renameTo|setWritable|setReadable|setExecutable)$/;
+const HARMS_DIRECTORY_GIVEN = /^(?:Files\.(?:delete|deleteIfExists|list|walk|walkFileTree|find|newDirectoryStream|move|setPosixFilePermissions)|FileUtils\.(?:delete\w*|forceDelete\w*|cleanDirectory|listFiles\w*|iterateFiles\w*|copyDirectory\w*|move\w*)|FileSystemUtils\.\w+)$|\.(?:renameTo|directory)$/;
 /** Java: the same path in another type. */
 const SAME_PATH: ReadonlySet<string> = new Set([
   'File', 'get', 'of', 'toPath', 'toFile', 'toString', 'getPath', 'getAbsolutePath', 'getAbsoluteFile', 'toAbsolutePath', 'requireNonNull',
@@ -147,7 +159,7 @@ const LOOKS_AT_PATH: ReadonlySet<string> = new Set([
   'exists', 'notExists', 'isFile', 'isRegularFile', 'isDirectory', 'isReadable', 'isWritable', 'canRead', 'canWrite', 'length', 'size',
   'lastModified', 'getLastModifiedTime', 'getName', 'getFileName', 'getParent', 'getParentFile', 'equals', 'hashCode', 'startsWith',
   'endsWith', 'contains', 'isEmpty',
-  'trace', 'debug', 'info', 'warn', 'error', 'fine', 'println', 'print', 'printf',
+  'sendError', 'trace', 'debug', 'info', 'warn', 'error', 'fine', 'println', 'print', 'printf',
 ]);
 /** Java: what follows the last dot has neither a separator nor a dot. */
 const EXTENSION: ReadonlySet<string> = new Set([
@@ -244,6 +256,21 @@ function isWholePart(texts: readonly (string | undefined)[], i: number): boolean
   const before = texts[i - 1]?.split(/[\\/]/).pop() ?? '';
   const after = texts[i + 1]?.split(/[\\/]/)[0] ?? '';
   return !/[^.]/.test(before + after);
+}
+
+/** Does the operator of the program give this value, not a request? */
+function isOperatorInput(root: Root): boolean {
+  return root.source !== undefined && /^env_/.test(root.source.type);
+}
+
+/** Java: is the expression part of what a local gets: `String v = …;`, `v = …;`? */
+function isKeptInLocal(node: SyntaxNode): boolean {
+  let at = node;
+  while (at.parent && !/_statement$|_declaration$|^block$|^lambda_expression$/.test(at.parent.type)) {
+    at = at.parent;
+    if (at.type === 'assignment_expression') return at.childForFieldName('left')?.type === 'identifier';
+  }
+  return at.parent?.type === 'local_variable_declaration';
 }
 
 /** Java: the fixed text of an operand; `undefined` for a value. */
@@ -868,6 +895,11 @@ class ValueWalk {
         this.returns = outside;
         return NONE;
       }
+      case 'array_initializer': {
+        const roots = this.all(children(node), st);
+        for (const r of roots) this.spread(r, st);
+        return roots;
+      }
       case 'class_body':
         this.body(node, copyOf(st));
         return NONE;
@@ -933,7 +965,13 @@ class ValueWalk {
     }
     if (this.isLastPart(node)) {
       this.neutral++;
-      return this.lastPart(node, union(from, ...given), st, !SLASH_ONLY.has(`${classOf(receiver)}.${name}`));
+      const parts = this.lastPart(node, union(from, ...given), st, !SLASH_ONLY.has(`${classOf(receiver)}.${name}`));
+      // `new File(m)` in `new File(m).getName()` is settled as long as nothing does harm with the name.
+      const inner = receiver ? this.calls.get(receiver.id) : undefined;
+      for (const part of inner ? parts : []) {
+        for (let r = part.parent; r; r = r.parent) if (inner!.settled.has(r)) inner!.settled.set(r, part);
+      }
+      return parts;
     }
     for (const r of this.checkedBy(node, st, 0)) st.checked.add(r);
     if (placed?.path) return placed.path;
@@ -980,9 +1018,11 @@ class ValueWalk {
   /** Java: like {@link harmless}, but an unchecked value can still be `..`. */
   private lastPart(node: SyntaxNode, roots: Roots, st: State, bare: boolean): Roots {
     const unchecked = this.derive(node, new Set([...roots].filter(r => !isChecked(r, st.checked))), true, st);
+    const meantAsName = /^getName$|^getFileName$/.test(callParts(node).name) && !LAST_PART.has(callParts(node).callee) && isKeptInLocal(node);
     for (const r of unchecked) {
       r.segment = true;
       r.bare = bare;
+      r.meantAsName = meantAsName;
     }
     return union(this.harmless(roots, st), unchecked);
   }
@@ -999,10 +1039,12 @@ class ValueWalk {
     return out;
   }
 
-  /** Java: a path that is used for more than opening the file. */
-  private spread(root: Root, st: State): void {
-    if (isChecked(root, st.checked)) return;
-    for (let r: Root | undefined = root; r?.placed; r = r.parent) r.spread = true;
+  /** Java: a path that is used for more than opening the file; `harms` when the call is known to do harm to a directory. */
+  private spread(root: Root, st: State, harms = false): void {
+    if (!root.placed || isChecked(root, st.checked)) return;
+    const chain: Root[] = [];
+    for (let r: Root | undefined = root; r && (r.placed || r.bare); r = r.parent) chain.push(r);
+    if (harms || !chain.some(r => r.meantAsName)) for (const r of chain) r.spread = true;
   }
 
   /**
@@ -1014,25 +1056,30 @@ class ValueWalk {
    */
   private place(node: SyntaxNode, st: State, from: Roots, given: readonly Roots[]): { settled: Map<Root, Root | undefined>; path?: Roots } | undefined {
     if (this.python || this.sinkType !== 'path_traversal') return undefined;
+    if (![...union(from, ...given)].some(r => r.bare || r.placed)) return undefined;
     const held = union(from, ...given);
-    if (![...held].some(r => r.bare || r.placed)) return undefined;
     const { name, receiver } = callParts(node);
     const isNew = node.type === 'object_creation_expression';
     const parts = isNew ? (name === 'File' ? given : [])
       : name === 'resolve' && receiver ? [from, ...given]
       : /^(?:Paths\.get|Path\.of)$/.test(`${classOf(receiver)}.${name}`) ? given : [];
     const settled = new Map<Root, Root | undefined>();
-    if (parts.length > 1 && parts.slice(0, -1).every(p => p.size === 0)) {
+    const before = union(...parts.slice(0, -1));
+    if (parts.length > 1 && [...before].every(isOperatorInput)) {
       const last = parts[parts.length - 1]!;
       const paths = this.placedAt(node, last);
       if (paths.size === 0) return undefined;
       for (const [r, path] of paths) settled.set(r, path);
+      // `new File(System.getProperty("java.io.tmpdir"), name)`: the operator says where.
+      for (const r of before) settled.set(r, paths.values().next().value);
       const others = new Set([...last].filter(r => !paths.has(r)));
       return { settled, path: union(new Set(paths.values()), this.derive(node, others, true, st)) };
     }
     const paths = [...held].filter(r => r.placed);
     if (paths.length === 0) return undefined;
-    const opens = OPENS_FILE.has(name) && (isNew || receiver !== null);
+    const callee = isNew ? `new ${name}` : `${classOf(receiver)}.${name}`;
+    const opens = OPENS_FILE.test(callee) || (!isNew && receiver !== null && OPENS_ITSELF.has(name));
+    const harms = (r: Root): boolean => !isNew && (HARMS_DIRECTORY_GIVEN.test(callee) || (HARMS_DIRECTORY.test(name) && from.has(r)));
     if (CANONICAL.test(name) && parts.length === 0) {
       // Still that file, or a directory. A check of the canonical path counts as for any other.
       const canonical = this.derive(node, new Set(paths), true, st);
@@ -1044,7 +1091,7 @@ class ValueWalk {
     for (const r of paths) {
       if (opens) settled.set(r, undefined);
       else if (same) settled.set(r, r);
-      else if (isNew || !LOOKS_AT_PATH.has(name)) this.spread(r, st);
+      else if (isNew ? !/(?:Exception|Error)$/.test(name) : !LOOKS_AT_PATH.has(name)) this.spread(r, st, harms(r) || (isNew && name === 'File'));
     }
     return { settled, ...(same && { path: held }) };
   }
@@ -1054,7 +1101,7 @@ class ValueWalk {
     // `"/data/" + name`, `dir + "/" + name` (#1903)
     let end = values.length - 1;
     while (end > 0 && texts[end] === '') end--;
-    if (end > 0 && values.slice(0, end).every(v => v.size === 0) && texts.slice(0, end).some(t => t !== '')) {
+    if (end > 0 && values.slice(0, end).every(v => [...v].every(isOperatorInput)) && texts.slice(0, end).some(t => t !== '')) {
       const paths = this.placedAt(node, values[end]!);
       if (paths.size > 0 && isWholePart(texts, end)) {
         return union(new Set(paths.values()), new Set([...values[end]!].filter(r => !paths.has(r))));
@@ -1169,7 +1216,8 @@ class ValueWalk {
       for (const r of roots) {
         names.set(r, text ? this.nameIn(text, r, st) : undefined);
         const checked = isChecked(r, st.checked);
-        if (settled?.has(r) || (nameOnly && !checked)) record.settled.set(r, settled?.get(r));
+        if (settled?.has(r)) record.settled.set(r, settled.get(r));
+        else if (nameOnly && !checked) record.settled.set(r, undefined);
         if (checked) record.checked.add(r);
         else if (!record.settled.has(r)) record.unchecked.add(r);
       }
@@ -1244,7 +1292,15 @@ class ValueWalk {
       return NONE;
     }
     this.compiled(left.text, right);
-    const roots = this.read(right, left.text, st);
+    let roots = this.read(right, left.text, st);
+    if (adds && !this.python && targets.length === 1) {
+      // `path += "/a.txt"`: no longer the file of that name.
+      const held = this.value(left, st);
+      if ([...held].some(r => r.placed)) {
+        roots = this.joined(right, [held, roots], [undefined, fixedText(right)], st);
+        adds = false;
+      }
+    }
     for (const t of targets) this.store(t, roots, st, adds);
     return roots;
   }
@@ -1257,19 +1313,31 @@ class ValueWalk {
     this.patterns.set(name, this.patterns.has(name) && this.patterns.get(name) !== pattern ? undefined : pattern);
   }
 
+  /** Is the target of an assignment a local of the function? For one that declares its name, yes. */
+  private isLocal(target: SyntaxNode): boolean {
+    if (target.parent?.type !== 'assignment_expression') return true;
+    let owner = target.parent;
+    while (owner.parent && !FUNCTIONS.has(owner.type)) owner = owner.parent;
+    return owner.descendantsOfType(['variable_declarator', 'formal_parameter', 'resource'])
+      .some(d => d?.childForFieldName('name')?.text === target.text);
+  }
+
   private store(target: SyntaxNode, roots: Roots, st: State, adds: boolean): void {
     let key = this.keyOf(target, st);
     if (key === undefined) {
       // `d['k'] = v`, `a[0] = v`: the container now holds the value as well.
       const object = target.type === 'subscript' || target.type === 'array_access' ? target.namedChild(0) : null;
       key = object ? this.keyOf(object, st) : undefined;
-      if (key === undefined) return;
+      if (key === undefined) {
+        for (const r of roots) this.spread(r, st);
+        return;
+      }
       adds = true;
     }
     for (const r of roots) {
       r.name ??= target.text;
       // Kept in an object, or in a list: who uses it is not seen here.
-      if (key.startsWith('this.') || adds) this.spread(r, st);
+      if (r.placed && (key.startsWith('this.') || adds || !this.isLocal(target))) this.spread(r, st);
     }
     // `if (ALLOWED.contains(m)) { k = m; }`: `k` stays checked after the block, `m` does not.
     const held = [...roots].map(r => {
@@ -1421,6 +1489,15 @@ class ValueWalk {
         ? this.tester(receiver, st) : NONE;
     }
     if (!receiver) return NONE;
+    if (this.sinkType === 'path_traversal') {
+      // `/data/..` is a directory (#1903).
+      const path = /^is(?:File|Directory)$/.test(name) ? receiver : /^Files\.is(?:RegularFile|Directory)$/.test(`${receiver.text}.${name}`) ? args[0] : undefined;
+      if (path) return holds === (name !== 'isDirectory') ? this.isNoDirectory([...this.tester(path, st)].filter(r => r.placed)) : NONE;
+      if (name === 'equals' && !holds && args[0]) {
+        const text = literalText(args[0]) === '..' ? receiver : literalText(receiver) === '..' ? args[0] : undefined;
+        if (text) return this.isNoDirectory([...this.tester(text, st)].filter(r => r.bare));
+      }
+    }
     if (name === 'contains' && args[0]) {
       if (!holds) return this.absent(node, st);
       return /^[A-Z][A-Z0-9_]*$/.test(receiver.text) ? this.tester(args[0], st) : NONE;
@@ -1431,7 +1508,7 @@ class ValueWalk {
       const matcher = receiver.type === 'method_invocation' && callParts(receiver).name === 'matcher' ? callParts(receiver) : undefined;
       const pattern = matcher && args.length === 0 ? this.patterns.get(matcher.receiver?.text ?? '') : literalText(args[0]);
       const text = matcher ? matcher.args[0] : receiver.text === 'Pattern' ? args[1] : receiver;
-      return pattern !== undefined && text && this.isAllowList(pattern) ? this.tester(text, st) : NONE;
+      return pattern !== undefined && text && this.isAllowList(pattern.replace(/\\\\/g, '\\')) ? this.tester(text, st) : NONE;
     }
     if (name === 'startsWith') {
       const inDirectory = [...this.tester(receiver, st)].flatMap(r => {
@@ -1450,6 +1527,11 @@ class ValueWalk {
       return isLiteral(args[0]) ? this.tester(receiver, st) : NONE;
     }
     return NONE;
+  }
+
+  private isNoDirectory(roots: readonly Root[]): Roots {
+    for (const r of roots) r.isFile = true;
+    return new Set(roots);
   }
 
   /** `all(re.fullmatch(p, v) for v in (n, m))`, `any(not … for v in (n, m))` */
@@ -1548,7 +1630,7 @@ function lookup(walk: ValueWalk, sink: TaintSink): GuardedSink | undefined {
         const isSettled = call.settled.has(root) && !call.settled.get(root)?.spread && !call.unchecked.has(root);
         const open = call.unchecked.has(root) || (call.settled.has(root) && !isSettled && !call.checked.has(root));
         if (open && !dangerous) continue;
-        for (let r: Root | undefined = root; r; r = r.parent) settled ||= r.within === true;
+        for (let r: Root | undefined = root; r; r = r.parent) settled ||= r.within === true || (r.isFile === true && call.checked.has(root));
         if (isSettled) {
           settled = true;
           for (let r: Root | undefined = root; r; r = r.parent) passed.push({ line: r.line, names: r.name === undefined ? [] : [r.name], source: r.source });

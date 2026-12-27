@@ -23,6 +23,7 @@ async function reports(body: string): Promise<boolean> {
     'import org.apache.commons.io.FilenameUtils;',
     'public class Download extends HttpServlet {',
     '  private File kept;',
+    '  private static File last;',
     '  protected void doGet(HttpServletRequest req, HttpServletResponse res) throws Exception {',
     '    String m = req.getParameter("m");',
     '    String n = req.getParameter("n");',
@@ -57,6 +58,13 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     'File f = new File("/data", PART).getCanonicalFile();\nif (!f.getPath().startsWith(new File("/data").getCanonicalPath())) return;\nnew FileInputStream(f);',
     'new FileInputStream(new File("/data", PART).getCanonicalFile());',
     'File f = new File("/data", PART).getCanonicalFile();\nif (!f.getPath().startsWith("/data/")) return;\nf.delete();',
+    'new FileInputStream(new File(System.getProperty("java.io.tmpdir"), PART));',
+    'File f = new File("/data", PART);\nFiles.copy(f.toPath(), res.getOutputStream());',
+    'File f = new File("/data", PART);\nif (!f.exists()) { res.sendError(404, f.getPath()); return; }\nnew FileInputStream(f);',
+    // checked first
+    'File f = new File("/data", PART);\nif (f.isFile()) f.delete();',
+    'Path p = Paths.get("/data", PART);\nif (!Files.isRegularFile(p)) return;\nFiles.delete(p);',
+    'String w = PART;\nif (w.equals("..")) return;\nnew File("/data", w).delete();',
   ];
   const REPORTED = [
     // another, raw value in the path
@@ -79,7 +87,12 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     'Files.walk(Paths.get("/data", PART));',
     'Files.move(Paths.get("/data", PART), Paths.get("/tmp/x"));',
     'new FileInputStream(new File(new File("/data", PART), "a.txt"));',
-    // who uses the path is not seen here
+    'new ProcessBuilder("rm", "-r", ".").directory(new File("/data", PART)).start();',
+    'String d = "/data/" + PART;\nd += "/a.txt";\nnew FileInputStream(d);',
+    'File f = new File("/data", PART);\nif (f.isDirectory()) f.delete();',
+  ];
+  // Who uses the path is not seen here. A local made with the JDK's own call is taken for a file name.
+  const PASSED_ON = [
     'this.kept = new File("/data", PART);',
     'wipe(new File("/data", PART));',
   ];
@@ -91,7 +104,24 @@ describe('#1903: Java, a file opened by the last part of a name', () => {
     it.each(REPORTED)(`${name}, reported: %s`, async statement => {
       for (const body of bothWays(statement, part)) expect(await reports(body), body).toBe(true);
     });
+    it.each(PASSED_ON)(`${name}, passed on: %s`, async statement => {
+      const [inPlace, throughLocal] = bothWays(statement, part);
+      expect(await reports(inPlace!), inPlace).toBe(true);
+      expect(await reports(throughLocal!), throughLocal).toBe(name === 'FilenameUtils.getName');
+    });
   }
+
+  it.each([
+    'last = new File("/data", FilenameUtils.getName(m));',
+    'File[] all = { new File("/data", FilenameUtils.getName(m)) };\nwipe(all);',
+    'Files.deleteIfExists(Paths.get("/data", Paths.get(m).getFileName().toString()));',
+    'Files.walkFileTree(Paths.get("/data", new File(m).getName()), new SimpleFileVisitor<Path>() {});',
+    'Paths.get("/data", new File(m).getName()).toFile().delete();',
+    'wipe("/data/" + new File(m).getName());',
+    'req.getSession().setAttribute("f", "/data/" + new File(m).getName());',
+  ])('reported: %s', async body => {
+    expect(await reports(body)).toBe(true);
+  });
 
   it('reports a part cut off after the last slash: Windows reads `\\` as well', async () => {
     expect(await reports('new FileInputStream("/data/" + m.substring(m.lastIndexOf(\'/\') + 1));')).toBe(true);
