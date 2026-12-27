@@ -7447,12 +7447,12 @@ function findPythonNetlocAllowlistGuardSanitizers(guards: PythonRejectGuards): T
 
   // `if <ident> not in <ALLOWLIST>:` (handles both bare ident and
   // `urlparse(x).netloc` LHS — only the RHS allow-list name is captured).
-  const guardOpen = /^(\s*)if\s+.+?\s+not\s+in\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$/;
+  const guardOpen = /^(\s*)if\s+(.+?)\s+not\s+in\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$/;
   const allowlistName = /^(?:[A-Z][A-Z0-9_]+|.*?(allowed|accepted|whitelist|permitted|valid|approved).*)$/i;
 
   const allowlistIn = (text: string): string | undefined => {
-    const name = guardOpen.exec(text)?.[2];
-    return name && allowlistName.test(name) ? name : undefined;
+    const m = guardOpen.exec(text);
+    return m && allowlistName.test(m[3]!) ? m[2] : undefined;
   };
 
   for (const { lines } of guards.linesBelow(allowlistIn)) {

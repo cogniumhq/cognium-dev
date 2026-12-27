@@ -1,6 +1,7 @@
 /**
- * cognium-dev#1930: a Python guard counts to the end of its own function, and
- * for a function further below that is only called after such a guard.
+ * cognium-dev#1930: a Python guard counts to the end of its own function,
+ * where that function is used as a check, and for a function further below that
+ * is only called after such a guard.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/analyzer.js';
@@ -70,6 +71,87 @@ describe('#1930 a function below that a guarded one calls', () => {
   it('is reported when it is a view itself', async () => {
     const own = '@app.get(\n    "/three/<host>",\n)\n' + FETCH.replace('(host):', '(host):\n    host = request.args.get("n")');
     expect(await sinks(guarded('one', HOST, 'fetch(n)') + own)).toContain('ssrf in fetch');
+  });
+});
+
+describe('#1930 a function that is used as a check', () => {
+  const GET = 'return requests.get("https://" + n).text';
+  const CHECK = 'def check(host):\n    if host not in ALLOWED_HOSTS:\n        abort(400)\n';
+  const RAISES = CHECK.replace('abort(400)', 'raise ValueError');
+  const OK = 'def ok(host):\n    if host not in ALLOWED_HOSTS:\n        return False\n    return True\n';
+  const CHECKED = `${CHECK}    return host\n`;
+  const SECOND = 'def check(log, host):\n    if host not in ALLOWED_HOSTS:\n        abort(400)\n';
+  const OWN = 'def check():\n    n = request.args.get("n")\n    if n not in ALLOWED_HOSTS:\n        abort(400)\n';
+  const WRAPS = 'def safe(fn):\n    def inner(*a, **k):\n        if request.args.get("n") not in ALLOWED_HOSTS:\n            abort(400)\n        return fn(*a, **k)\n    return inner\n';
+  const FACTORY = `def safe(kind):\n${WRAPS.replace('safe(fn)', 'deco(fn)').replace(/^(?=.)/gm, '    ')}    return deco\n`;
+  const LOAD = 'def load(host):\n    return requests.get("https://" + host).text\n';
+  const own = (body: string, decorator = ''): string =>
+    view('one', body.split('\n').map(l => `    ${l}`).join('\n')).replace('\n    n = ', '\n    d = request.args.get("d")\n    n = ').replace('def one', `${decorator}def one`);
+  const TWO = view('two', `    ${GET}`);
+
+  /** Each name, code without an `ssrf`, and code like it with one, and in which function. */
+  it.each<[string, string, string, string]>([
+    ['the argument is checked', CHECK + own(`check(n)\n${GET}`), CHECK + own(`check(d)\n${GET}`), 'one'],
+    ['the check comes first', CHECK + own(`check(n)\n${GET}`), CHECK + own(`r = requests.get("https://" + n)\ncheck(n)\nreturn r.text`), 'one'],
+    ['the value stays', CHECK + own(`check(n)\n${GET}`), CHECK + own(`check(n)\nn = d\n${GET}`), 'one'],
+    ['the check is called', CHECK + own(`check(n)\n${GET}`), CHECK + own(GET), 'one'],
+    ['by every view', CHECK + own(`check(n)\n${GET}`), CHECK + own(`check(n)\n${GET}`) + TWO, 'two'],
+    ['on every way', CHECK + own(`check(n)\nif d:\n    print(d)\n${GET}`), CHECK + own(`if d:\n    check(n)\n${GET}`), 'one'],
+    ['what is made of the value', CHECK + own('check(n)\nurl = "https://" + n\nreturn requests.get(\n    url,\n    timeout=3,\n).text'), CHECK + own('url = "https://" + d\ncheck(n)\nreturn requests.get(\n    url,\n    timeout=3,\n).text'), 'one'],
+    ['a second parameter', SECOND + own(`check(d, n)\n${GET}`), SECOND + own(`check(n, d)\n${GET}`), 'one'],
+    ['by keyword', SECOND + own(`check(host=n, log=d)\n${GET}`), SECOND + own(`check(host=d, log=n)\n${GET}`), 'one'],
+    ['a value given back', CHECKED + own(`n = check(request.args.get("n"))\n${GET}`), CHECKED + own(`d = check(request.args.get("d"))\n${GET}`), 'one'],
+    ['given back in place', CHECKED + own('return requests.get("https://" + check(n)).text'), CHECKED + own(`check(d)\n${GET}`), 'one'],
+    ['an answer that is tested', OK + own(`if not ok(n):\n    abort(400)\n${GET}`), OK + own(`ok(n)\n${GET}`), 'one'],
+    ['a test that leaves', OK + own(`if not n or not ok(n):\n    abort(400)\n${GET}`), OK + own(`if not ok(n):\n    print(n)\n${GET}`), 'one'],
+    ['a test around the use', OK + own(`if ok(n):\n    ${GET}\nabort(400)`), OK + own(`if ok(n):\n    print(n)\n${GET}`), 'one'],
+    ['an error that ends the view', RAISES + own(`try:\n    check(n)\nexcept ValueError:\n    abort(400)\n${GET}`), RAISES + own(`try:\n    check(n)\nexcept ValueError:\n    pass\n${GET}`), 'one'],
+    ['a check that calls the check', `${CHECK}def outer(h):\n    print(h)\n    check(h)\n${own(`outer(n)\n${GET}`)}`, `${CHECK}def outer(h):\n    print(h)\n    check(h)\n${own(`outer(d)\n${GET}`)}`, 'one'],
+    ['a check that reads the request', OWN + own(`check()\n${GET}`), OWN + own(GET), 'one'],
+    ['a nested check', own(`def check():\n    if n not in ALLOWED_HOSTS:\n        abort(400)\ncheck()\n${GET}`), own(`def check():\n    if n not in ALLOWED_HOSTS:\n        abort(400)\n${GET}`), 'check'],
+    ['an async check', `async ${CHECK}${own(`await check(n)\n${GET}`)}`.replace('def one', 'async def one'), `async ${CHECK}${own(GET)}`, 'one'],
+    ['a decorator', WRAPS + own(GET, '@safe\n'), WRAPS + own(GET, '@safe\n') + TWO, 'two'],
+    ['a decorator with a value', FACTORY + own(GET, '@safe("x")\n'), FACTORY + own(GET, '@safe("x")\n') + TWO, 'two'],
+    ['a hook', own(GET) + OWN.replace('def', '@app.before_request\ndef'), own(GET) + OWN, 'one'],
+    ['a hook that is registered', `${OWN}app.before_request(check)\n${own(GET)}`, `${OWN}app.add_url_rule("/c", view_func=check)\n${own(GET)}`, 'one'],
+    ['then a function between them', CHECK + LOAD + own('check(n)\nreturn load(n)'), CHECK + LOAD + own('check(n)\nreturn load(n)') + view('two', '    return load(n)'), 'load'],
+  ])('%s', async (_name, quiet, raw, where) => {
+    expect(await sinks(raw)).toContain(`ssrf in ${where}`);
+    expect((await sinks(quiet)).filter(s => s.startsWith('ssrf'))).toEqual([]);
+  });
+
+  const CLASS = 'class V(MethodView):\n';
+  const READ = '        n = request.args.get("n")\n';
+  const TEST = '        if n not in ALLOWED_HOSTS:\n            abort(400)\n';
+  it.each<[string, string, string]>([
+    ['a method of the class', `${CLASS}    def _check(self, host):\n        if host not in ALLOWED_HOSTS:\n            abort(400)\n    def get(self):\n${READ}        self._check(n)\n        ${GET}\n`,
+      `${CLASS}    def _check(self, host):\n        if host not in ALLOWED_HOSTS:\n            abort(400)\n    def get(self):\n${READ}        ${GET}\n`],
+    ['`dispatch_request`', `${CLASS}    def dispatch_request(self):\n${READ}${TEST}        return super().dispatch_request()\n    def get(self):\n${READ}        ${GET}\n`,
+      `${CLASS}    def dispatch_request(self):\n${READ}${TEST}        return super().dispatch_request()\nclass W(MethodView):\n    def get(self):\n${READ}        ${GET}\n`],
+    ['a constructor', `class C:\n    def __init__(self, host):\n        if host not in ALLOWED_HOSTS:\n            raise ValueError\n        self.host = host\n    def get(self):\n        return requests.get("https://" + self.host).text\n${view('one', '    return C(n).get()')}`,
+      `${CLASS}    def get(self):\n${READ}${TEST}        return "ok"\n    def post(self):\n${READ}        ${GET}\n`],
+  ])('%s', async (_name, quiet, raw) => {
+    expect((await sinks(raw)).filter(s => s.startsWith('ssrf'))).not.toEqual([]);
+    expect((await sinks(quiet)).filter(s => s.startsWith('ssrf'))).toEqual([]);
+  });
+
+  it('a `get` with a guard is not what `request.args.get` calls', async () => {
+    expect(await sinks(`${CLASS}    def get(self):\n${READ}${TEST}        return "ok"\n${TWO}`)).toContain('ssrf in two');
+  });
+  it('a cached function below keeps the credit, a task does not', async () => {
+    const one = guarded('one', HOST, 'load(n)');
+    expect(await sinks(`${one}@lru_cache(maxsize=8)\n${LOAD}`)).not.toContain('ssrf in load');
+    expect(await sinks(`${one}@celery.task\n${LOAD.replace('(host):', '(host):\n    host = request.args.get("n")')}`)).toContain('ssrf in load');
+  });
+  it.each<[string, string, string, string]>([
+    ['markup', 'if v not in ALLOWED_HOSTS:', 'return "<b>" + n + "</b>"', 'xss'],
+    ['a file', 'if v not in NAMES:', 'return open("/data/" + n).read()', 'path_traversal'],
+    ['a parent test', 'if ".." in v:', 'return open("/data/" + n).read()', 'path_traversal'],
+    ['a redirect', 'p = urlparse(v)\n    if p.netloc not in ["a.example.com"]:', 'return redirect(n)', 'open_redirect'],
+  ])('%s', async (_name, test, use, type) => {
+    const check = `def check(v):\n    ${test}\n        abort(400)\n`;
+    expect(await sinks(check + own(use))).toContain(`${type} in one`);
+    expect(await sinks(check + own(`check(n)\n${use}`))).not.toContain(`${type} in one`);
   });
 });
 
