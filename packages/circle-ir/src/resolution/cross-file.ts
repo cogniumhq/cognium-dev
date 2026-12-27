@@ -26,6 +26,7 @@ import { isJavaNonTextParamType } from '../analysis/java-param-types.js';
 import { isTestPath } from '../analysis/path-classification.js';
 import { jsLineAssignsEnvOptionsCall, jsObjectLiteralProps } from '../analysis/js-options-object.js';
 import { jsLoopBindingAt } from '../analysis/js-loop-binding.js';
+import { boundQueryCalls, jsDefMayHold } from '../analysis/bound-query.js';
 import { jsCodeLines } from '../analysis/js-guard-lines.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
@@ -2280,6 +2281,7 @@ export class CrossFileResolver {
           const sinksInMethod = targetIdx.sinksByMethod.get(targetMethod) ?? [];
           if (sinksInMethod.length === 0) continue;
 
+          const boundPositions = carriedPositions ?? this.jsArgsHoldingSourceRead(ir, call, source);
           for (const sink of sinksInMethod) {
             // JS/TS: the carried parameter must reach the sink's own arguments, not just
             // any line of the callee (dogfood 2026-11-01: a route value bound as a `?`
@@ -2287,12 +2289,16 @@ export class CrossFileResolver {
             // Every parameter is tried, not only `term.positions`: the caller-side carried
             // positions can miss the real carrier (juice-shop `downloadToFile(imageUrl, dest)`
             // reported [1] only), and this check must not lose a flow on that.
+            // A query beside an array of bound values (#1893) is judged on the
+            // carried ones alone: `run(sql, value)` binds its second.
             // An exception (#1637): a value carried only inside object-literal
             // arguments (`createApp(store, { zone })`) reaches the callee through
             // those parameters alone, so the other parameters are not tried.
             if ((targetIR.meta.language === 'javascript' || targetIR.meta.language === 'typescript')
                 && !this.jsParamReachesSinkArgs(targetIR, targetMethod,
-                  term.file === resolved.targetFile && carriedPositions && carriedPositions.length > 0
+                  term.file === resolved.targetFile && boundPositions && this.bindsQueryValues(targetIR, sink)
+                    ? boundPositions
+                    : term.file === resolved.targetFile && carriedPositions && carriedPositions.length > 0
                     && carriedPositions.every(i => /^\s*\{/.test(call.arguments[i]?.expression ?? ''))
                     ? carriedPositions
                     : targetMethod.parameters.map((_, i) => i),
@@ -2580,11 +2586,17 @@ export class CrossFileResolver {
       .filter(c => c.method_name === sink.method
         && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
     if (calls.length === 0) return true;
-    const names = this.jsNamesFromParams(ir, method, params, file, sink.type);
+    const names = this.jsNamesFromParams(ir, method, params, file, sink.type, this.bindsQueryValues(ir, sink));
     const res = [...names].map(n => new RegExp(`(?<![\\w$.])${escapeRegExp(n)}(?![\\w$])`));
     return calls.some(c => c.arguments
       .filter(a => !sink.argPositions || sink.argPositions.length === 0 || sink.argPositions.includes(a.position))
       .some(a => (a.variable && names.has(a.variable)) || res.some(re => re.test(a.expression ?? ''))));
+  }
+
+  /** JS/TS: is `sink` a query with an array of bound values, `db.query(sql, [value])` (#1893)? */
+  private bindsQueryValues(ir: CircleIR, sink: TaintSink): boolean {
+    if (ir.meta.language !== 'javascript' && ir.meta.language !== 'typescript') return false;
+    return boundQueryCalls(sink, this.getFileIndex(ir).callsByLine.get(sink.line) ?? []).length > 0;
   }
 
   /**
@@ -2702,6 +2714,7 @@ export class CrossFileResolver {
    * them by def-use chains inside the method. The walk does not pass through a
    * def whose value is literal-only (`const where = options.id ? 'WHERE id = ?'
    * : ''`): the parameter decides which literal, but the value carries none of it.
+   * With `byValue` the assigned value itself must read one of the names.
    */
   private jsNamesFromParams(
     ir: CircleIR,
@@ -2709,6 +2722,7 @@ export class CrossFileResolver {
     params: string[],
     file: string,
     sinkType?: string,
+    byValue = false,
   ): Set<string> {
     const names = new Set<string>(params);
     const seeds = ir.dfg.defs
@@ -2723,8 +2737,9 @@ export class CrossFileResolver {
       const cur = frontier.shift()!;
       for (const ch of ir.dfg.chains ?? []) {
         if (ch.from_def !== cur || visited.has(ch.to_def)) continue;
-        visited.add(ch.to_def);
         const d = defById.get(ch.to_def);
+        if (byValue && lines && d && !jsDefMayHold(d, names, line => lines[line - 1])) continue;
+        visited.add(ch.to_def);
         if (!d || (lines && literalOnlyAssignment(lines[d.line - 1] ?? '', d.variable))) continue;
         // `const p = join(dir, basename(name))`: a sanitizer for the sink's
         // type holds every use of the carried names on that line.
@@ -3490,6 +3505,8 @@ export class CrossFileResolver {
               const sinksInCallee = calleeIdx.sinksByMethod.get(calleeNode.method) ?? [];
 
               for (const sink of sinksInCallee) {
+                if (this.bindsQueryValues(calleeNode.ir, sink)
+                  && !this.jsParamReachesSinkArgs(calleeNode.ir, calleeNode.method, [argIdx], sink, callee.file)) continue;
                 const key = `${matched.origin.file}:${matched.origin.line}→${callee.file}:${sink.line}`;
                 if (seen.has(key)) continue;
                 seen.add(key);
@@ -3812,6 +3829,8 @@ export class CrossFileResolver {
               const calleeIdx = this.getFileIndex(calleeNode.ir);
               const sinksInCallee = calleeIdx.sinksByMethod.get(calleeNode.method) ?? [];
               for (const sink of sinksInCallee) {
+                if (this.bindsQueryValues(calleeNode.ir, sink)
+                  && !this.jsParamReachesSinkArgs(calleeNode.ir, calleeNode.method, [argIdx], sink, callee.file)) continue;
                 const key = `fb:${matched.origin.file}:${matched.origin.line}→${callee.file}:${sink.line}`;
                 if (seen.has(key)) continue;
                 seen.add(key);

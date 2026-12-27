@@ -49,6 +49,8 @@ import type { SinkFilterResult } from './sink-filter-pass.js';
 import type { MethodInfo, TaintFlowInfo, TaintSource } from '../../types/index.js';
 import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-params.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
+import { onlyBindsParameters } from '../bound-query.js';
+import type { JsFixedArgument } from '../js-fixed-text.js';
 import { isRustChannelEntry } from '../rust-channel-entry.js';
 
 export interface ParamSourceFlowGateResult {
@@ -447,7 +449,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
   readonly name = 'param-source-flow-gate';
   readonly category = 'security' as const;
 
-  constructor(private readonly keepParamSourcedFlows: boolean) {}
+  constructor(private readonly keepParamSourcedFlows: boolean, private readonly jsFixedArgument?: JsFixedArgument) {}
 
   run(ctx: PassContext): ParamSourceFlowGateResult {
     const result: ParamSourceFlowGateResult = { applied: false, dropped: 0, droppedBySinkType: {} };
@@ -515,6 +517,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       // The CWE-668 escape fallback names no concrete sink; a fed parameter
       // does not make it more than a hint, so it stays gated.
       if (f.sink_type === 'external_taint_escape') return false;
+      if (f.sink_type === 'sql_injection' && this.onlyGivenFixed(ctx, f, m)) return false;
       fed ??= realFedParams(ctx, sources);
       if (fed.params.size === 0) return false;
       const owner = ctx.graph.ir.types.find(t => t.methods.includes(m));
@@ -588,5 +591,19 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
     }
     flows.length = w;
     return result;
+  }
+
+  /**
+   * JS/TS (#1893): does every call in the file give a fixed text for the
+   * parameters that make up the query of a sink with an array of bound values
+   * (`list('name', req.query.id)`)?
+   */
+  private onlyGivenFixed(ctx: PassContext, f: TaintFlowInfo, m: MethodInfo): boolean {
+    const isFixed = this.jsFixedArgument;
+    if (!isFixed || !ctx.hasResult('sink-filter')) return false;
+    const sinks = ctx.getResult<SinkFilterResult>('sink-filter').sinks.filter(s => s.type === f.sink_type && s.line === f.sink_line);
+    const calls = ctx.graph.ir.calls.filter(c => c.method_name === m.name);
+    return sinks.length > 0 && sinks.every(sink => calls.every(call =>
+      onlyBindsParameters(ctx.graph, ctx.code, m, sink, index => isFixed(m.name, call.location.line - 1, index))));
   }
 }
