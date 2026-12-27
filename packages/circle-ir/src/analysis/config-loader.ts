@@ -3720,11 +3720,11 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   { method: 'HTMLEscapeString', class: 'template', removes: ['xss', 'external_taint_escape', 'open_redirect'] },
   { method: 'JSEscapeString', class: 'template', removes: ['xss', 'external_taint_escape', 'log_injection'] },
   { method: 'URLQueryEscaper', class: 'template', removes: ['xss', 'external_taint_escape', 'open_redirect'] },
-  // #1778: `url.QueryEscape` leaves letters, digits and `-_.~+%` only: no quote,
-  // blank, slash, line break or shell character. `url.PathEscape` also leaves
-  // `$&=:@`, which a shell reads.
-  { method: 'QueryEscape', class: 'url', removes: ['xss', 'external_taint_escape', 'open_redirect', 'ssrf', 'path_traversal', 'crlf', 'log_injection', 'sql_injection', 'command_injection', 'ldap_injection', 'xpath_injection'] },
-  { method: 'PathEscape', class: 'url', removes: ['xss', 'external_taint_escape', 'open_redirect', 'ssrf', 'path_traversal', 'crlf', 'log_injection', 'sql_injection', 'ldap_injection', 'xpath_injection'] },
+  // #1778: no line break is left. For `ssrf` the credit is for the path and the
+  // query of a URL only (`goHostEncoderRows`). A shell, SQL outside quotes and
+  // a path still read what is left: a program name, a column name, `..`.
+  { method: 'QueryEscape', class: 'url', removes: ['xss', 'external_taint_escape', 'open_redirect', 'ssrf', 'crlf', 'log_injection'] },
+  { method: 'PathEscape', class: 'url', removes: ['xss', 'external_taint_escape', 'open_redirect', 'ssrf', 'crlf', 'log_injection'] },
 
   // Log Injection sanitizers
   { method: 'replace', removes: ['log_injection'] },  // Used to remove newlines/control chars
@@ -3752,9 +3752,8 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
   // `encodeForURL` cluster above. `java.net.URLEncoder.encode` is the specific
   // sanitizer used by SecuriBench Micro `sanitizers/Sanitizers3.java` before
   // `HttpServletResponse.sendRedirect` (Sprint 82 CWE-601 sink).
-  // #1778: its result holds letters, digits and `.-*_+%` only, so no quote, blank,
-  // line break or shell character is left either.
-  { method: 'encode', class: 'URLEncoder', removes: ['ssrf', 'xss', 'path_traversal', 'open_redirect', 'crlf', 'log_injection', 'sql_injection', 'command_injection', 'xpath_injection'] },
+  // #1778: no line break is left either.
+  { method: 'encode', class: 'URLEncoder', removes: ['ssrf', 'xss', 'path_traversal', 'open_redirect', 'crlf', 'log_injection'] },
   { method: 'validateURL', removes: ['ssrf'] },
   { method: 'isAllowedHost', removes: ['ssrf'] },
   { method: 'isInternalHost', removes: ['ssrf'] },

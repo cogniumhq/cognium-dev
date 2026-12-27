@@ -59,6 +59,16 @@ describe('#1778: Go, a sanitizer for another sink type does not hide the flow', 
     ['filepath.Base into a command', `v := filepath.Base(name)\n${CMD}`, 'command_injection'],
     ['filepath.Clean into SQL', `v := filepath.Clean(name)\n${SQL}`, 'sql_injection'],
     ['url.PathEscape into a command', `v := url.PathEscape(name)\n${CMD}`, 'command_injection'],
+    ['url.PathEscape of a directory', 'os.RemoveAll(filepath.Join("/data", url.PathEscape(name)))', 'path_traversal'],
+    ['url.QueryEscape as a program', 'exec.Command(url.QueryEscape(name)).Run()', 'command_injection'],
+    ['url.QueryEscape as a column', 'db.Query("SELECT * FROM t WHERE id = " + url.QueryEscape(name))', 'sql_injection'],
+    ['url.QueryEscape as the host', 'http.Get("http://" + url.QueryEscape(name) + "/api")', 'ssrf'],
+    ['the same through a local', 'v := url.QueryEscape(name)\nhttp.Get("http://" + v + "/api")', 'ssrf'],
+    ['the same with Sprintf', 'v := url.QueryEscape(name)\nhttp.Get(fmt.Sprintf("http://%s/api", v))', 'ssrf'],
+    ['the same with an address in a local', 'u := "http://" + url.QueryEscape(name)\nhttp.Get(u)', 'ssrf'],
+    ['url.PathEscape right behind the host', 'http.Get("https://api.example.com" + url.PathEscape(name))', 'ssrf'],
+    ['url.QueryEscape as the whole address', 'http.Get(url.QueryEscape(name))', 'ssrf'],
+    ['a scheme that is a value', 'http.Get(fmt.Sprintf("%s://%s/x", scheme, url.PathEscape(name)))', 'ssrf'],
     ['two encoders', `a := html.EscapeString(name)\nv := filepath.Base(a)\n${SQL}`, 'sql_injection'],
     ['a local after the encoder', `a := html.EscapeString(name)\nv := "x" + a\n${SQL}`, 'sql_injection'],
   ])('reports %s', async (_name, body, type) => {
@@ -74,21 +84,31 @@ describe('#1778: Go, a sanitizer for another sink type does not hide the flow', 
     ['url.QueryEscape into the query of a request', 'v := url.QueryEscape(name)\nhttp.Get("https://api.example.com/?q=" + v)'],
     ['the same in place', 'http.Get("https://api.example.com/?q=" + url.QueryEscape(name))'],
     ['url.PathEscape into the path of a request', 'http.Get("https://api.example.com/" + url.PathEscape(name))'],
-    ['url.QueryEscape into SQL', `v := url.QueryEscape(name)\n${SQL}`],
-    ['url.QueryEscape in a query', `db.Query("SELECT * FROM t WHERE n = '" + url.QueryEscape(name) + "'")`],
+    ['an address held in a local', 'u := "https://api.example.com/?q=" + url.QueryEscape(name)\nhttp.Get(u)'],
+    ['a base address that is not a text', 'v := url.QueryEscape(name)\nhttp.Get(base + "/search?q=" + v)'],
+    ['a base address in place', 'http.Get(base + "/search?q=" + url.QueryEscape(name))'],
+    ['a base address and the encoder alone', 'v := url.PathEscape(name)\nhttp.Get(base + v)'],
+    ['Sprintf', 'v := url.PathEscape(name)\nreq, _ := http.NewRequest("GET", fmt.Sprintf("%s/users/%s", base, v), nil)\nclient.Do(req)'],
+    ['Sprintf in place', 'http.Get(fmt.Sprintf("https://api.example.com/users/%s", url.PathEscape(name)))'],
   ])('is quiet about %s', async (_name, body) => {
     expect(await types(go(body), 'go')).toEqual([]);
   });
 });
 
-describe('#1778: Java, URLEncoder.encode answers the same in place and through a local', () => {
+describe('#1778: Java, URLEncoder.encode leaves no line break, but a program or a column name', () => {
   const ENCODED = 'URLEncoder.encode(name, "UTF-8")';
-  it.each([
-    ['a command', 'Runtime.getRuntime().exec("ls " + v);'],
-    ['a query', `conn.createStatement().executeQuery("SELECT * FROM t WHERE n = '" + v + "'");`],
-  ])('is quiet about %s', async (_name, sink) => {
-    expect(await types(java(`String v = ${ENCODED};\n    ${sink}`), 'java')).toEqual([]);
+  it('is quiet about a header, in place and through a local', async () => {
+    const sink = 'response.setHeader("X-Name", v);';
+    expect(await types(java(`String v = name;\n    ${sink}`), 'java')).toContain('crlf');
     expect(await types(java(sink.replace(/\bv\b/, ENCODED)), 'java')).toEqual([]);
-    expect(await types(java(`String v = name;\n    ${sink}`), 'java')).toHaveLength(1);
+    expect(await types(java(`String v = ${ENCODED};\n    ${sink}`), 'java')).toEqual([]);
+  });
+
+  it.each([
+    ['command_injection', `Runtime.getRuntime().exec(${ENCODED});`],
+    ['command_injection', `if (name.length() > 100) name = ${ENCODED};\n    Runtime.getRuntime().exec("grep " + name);`],
+    ['sql_injection', `conn.createStatement().executeQuery("SELECT * FROM t WHERE id = " + ${ENCODED});`],
+  ])('reports %s: %s', async (type, body) => {
+    expect(await types(java(body), 'java')).toContain(type);
   });
 });
