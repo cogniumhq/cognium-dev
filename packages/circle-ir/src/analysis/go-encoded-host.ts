@@ -75,6 +75,10 @@ function readsRequest(call: SyntaxNode): boolean {
     .filter(p => REQUEST_TYPE.test(p?.childForFieldName('type')?.text ?? ''))
     .flatMap(p => p!.childrenForFieldName('name').map(n => n?.text ?? '')));
   const givers = scope.descendantsOfType(['short_var_declaration', 'assignment_statement', 'var_spec', 'range_clause']);
+  // `c.BindJSON(&in)`, `json.Unmarshal(body, &in)`: what the call puts in there is not seen here.
+  const filled = new Set(scope.descendantsOfType('unary_expression')
+    .filter(u => u?.childForFieldName('operator')?.text === '&' && u.parent?.type === 'argument_list')
+    .map(u => u!.childForFieldName('operand')?.text ?? ''));
   const seen = new Set<string>();
   const name = call.childForFieldName('function')?.text ?? '';
   const address = call.childForFieldName('arguments')?.namedChildren.filter(c => c?.type !== 'comment')[
@@ -87,7 +91,7 @@ function readsRequest(call: SyntaxNode): boolean {
       if (REQUEST_READ.test(callee)) return true;
     }
     if (node.type === 'identifier' && !seen.has(node.text)) {
-      if (requests.has(node.text)) return true;
+      if (requests.has(node.text) || filled.has(node.text)) return true;
       seen.add(node.text);
       for (const giver of givers) {
         const local = node.text;
