@@ -7,6 +7,7 @@
  */
 
 import type { JsWrapperLookup } from '../js-sanitizer-wrapper.js';
+import type { RawQueryText } from '../raw-query-text.js';
 import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.js';
 import type { TaintConfig } from '../../types/config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
@@ -33,8 +34,13 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
   /**
    * @param jsWrappers JS/TS: the functions of the file that only return what a call returns (`jsSanitizerWrappers`).
    * @param goHostEncoderRows Go: the rows where the result of a URL encoder can be a host (`goHostEncoderRows`).
+   * @param rawQuery Python, Go, Rust: whether a query holds a request value in its text (`rawQueryText`).
    */
-  constructor(private readonly jsWrappers?: JsWrapperLookup, private readonly goHostEncoderRows?: ReadonlySet<number>) {}
+  constructor(
+    private readonly jsWrappers?: JsWrapperLookup,
+    private readonly goHostEncoderRows?: ReadonlySet<number>,
+    private readonly rawQuery?: RawQueryText,
+  ) {}
 
   run(ctx: PassContext): TaintMatcherResult {
     const { graph, language, config, code } = ctx;
@@ -92,6 +98,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
       code,
       imports,
       this.jsWrappers,
+      this.rawQuery,
     );
 
     // Extract method names annotated with @sanitizer (Javadoc comments).

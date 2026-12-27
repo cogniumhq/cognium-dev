@@ -268,7 +268,7 @@ it('#1893 the sink names the query as its only dangerous argument', async () => 
   expect(ir.taint.sinks.filter((s) => s.type === 'sql_injection').map((s) => s.argPositions)).toEqual([[0]]);
 });
 
-it('#1893 another language keeps the rule for an array', async () => {
+it('#1893 Python: a list of placeholders beside a list of values is quiet', async () => {
   const code = `from flask import Flask, request
 import sqlite3
 app = Flask(__name__)

@@ -1,0 +1,197 @@
+/**
+ * #1893 in Python, Go and Rust: a query that binds values is reported when a
+ * request value is seen to be written into its text, and only then.
+ */
+import { beforeAll, describe, expect, it } from 'vitest';
+import { analyze, initAnalyzer } from '../../src/analyzer.js';
+import { initParser, parse } from '../../src/core/parser.js';
+import { rawQueryText } from '../../src/analysis/raw-query-text.js';
+
+beforeAll(async () => {
+  await initAnalyzer();
+  await initParser();
+});
+
+type Language = 'python' | 'go' | 'rust';
+const FILES: Record<Language, string> = { python: 'src/a.py', go: 'a.go', rust: 'src/a.rs' };
+const indent = (body: string, by: string): string => body.split('\n').map(l => by + l).join('\n');
+
+const PROGRAMS: Record<Language, (body: string) => string> = {
+  python: body => `from flask import Flask, request, abort
+import sqlite3
+ALLOWED = {"a", "b"}
+@app.route("/x")
+def f():
+    db = sqlite3.connect("x").cursor()
+    m = request.args.get("m")
+    id = request.args.get("id")
+${indent(body, '    ')}
+    return "ok"
+`,
+  go: body => `package main
+var db *sql.DB
+var cols = map[string]string{"a": "x"}
+func h(w http.ResponseWriter, r *http.Request) {
+	m := r.URL.Query().Get("m")
+	id := r.URL.Query().Get("id")
+${indent(body, '\t')}
+}
+`,
+  rust: body => `use actix_web::{web, HttpResponse};
+use rusqlite::{params, Connection};
+struct Q { m: String, other: String, id: String, page: Option<u32> }
+async fn h(q: web::Query<Q>) -> HttpResponse {
+    let conn = Connection::open("x").unwrap();
+    let m = q.m.clone();
+    let id = q.id.clone();
+${indent(body, '    ')}
+    HttpResponse::Ok().finish()
+}
+`,
+};
+/** A query with `m` in its text, which a row writes as `RUN`. */
+const RUN: Record<Language, string> = {
+  python: 'db.execute(f"SELECT * FROM t WHERE id = ? ORDER BY {m}", [id])',
+  go: 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", m), []any{id}...)',
+  rust: 'conn.execute(&format!("SELECT * FROM t WHERE id = ?1 ORDER BY {}", m), [id]).unwrap();',
+};
+
+const reported = async (language: Language, body: string): Promise<boolean> => {
+  const ir = await analyze(PROGRAMS[language](body.replaceAll('RUN', RUN[language])), FILES[language], language, {});
+  return (ir.taint.flows ?? []).some(f => f.sink_type === 'sql_injection');
+};
+
+describe('#1893 Python: a query beside bound values', () => {
+  it.each([
+    ['+ and a list', 'db.execute("SELECT * FROM t WHERE id = ? AND a = " + m, [id])'],
+    ['an f-string and a list', 'RUN'],
+    ['an f-string and a tuple', 'db.execute(f"SELECT * FROM t WHERE id = ? ORDER BY {m}", (id,))'],
+    ['an f-string over rows', 'db.execute(\n    "SELECT * FROM t "\n    f"WHERE id = ? AND a = {m}",\n    [id],\n)'],
+    ['a local', 'sql = f"SELECT * FROM t WHERE id = ? ORDER BY {m}"\ndb.execute(sql, [id])'],
+    ['+=', 'sql = "SELECT * FROM t WHERE id = ?"\nif m:\n    sql += " ORDER BY " + m\ndb.execute(sql, [id])'],
+    ['%', 'db.execute("SELECT * FROM %s WHERE a = \'%s\' AND id = ?" % ("t", m), [id])'],
+    ['format', 'db.execute("SELECT * FROM t WHERE id = ? AND a = {}".format(m), [id])'],
+    ['format by name', 'db.execute("SELECT * FROM {t} WHERE id = ?".format(t=m), [id])'],
+    ['a read in place', 'db.execute("SELECT * FROM t WHERE b = " + request.args.get("q"), [id])'],
+    ['a stripped read', 'q = request.form["q"].strip()\ndb.execute(f"SELECT * FROM t WHERE id = ? ORDER BY {q}", [id])'],
+    ['a default', 'q = request.args.get("q") or "id"\ndb.execute(f"SELECT * FROM t WHERE id = ? ORDER BY {q}", [id])'],
+    ['bound as well', 'db.execute(f"SELECT * FROM {m} WHERE a = ?", [m])'],
+    ['below a test for being there', 'if not m:\n    abort(400)\nif m is None or m == "":\n    abort(400)\nRUN'],
+    ['below a log', 'print(m)\napp.logger.info("m %s", m)\nRUN'],
+    ['another key is checked', 'if request.args["q2"] not in ALLOWED:\n    pass\nq = request.args["q"]\ndb.execute(f"SELECT * FROM t WHERE id = ? AND b = {q}", [id])'],
+  ])('is reported: %s', async (_name, body) => {
+    expect(await reported('python', body)).toBe(true);
+  });
+
+  it.each([
+    ['fixed text', 'db.execute("SELECT * FROM t WHERE a = ? AND id = ?", [m, id])'],
+    ['a bound pattern', 'p = "%" + m + "%"\ndb.execute("SELECT * FROM t WHERE a LIKE ?", [p])'],
+    ['placeholders', 'marks = ",".join("?" * len(m))\ndb.execute(f"SELECT * FROM t WHERE id IN ({marks})", [*m])'],
+    ['conditions from fixed texts', 'w = []\nif m:\n    w.append("a = ?")\ndb.execute("SELECT * FROM t WHERE " + " AND ".join(w), [m])'],
+    ['a list check', 'if m not in ALLOWED:\n    abort(400)\nRUN'],
+    ['a list check beside others', 'if m and (m, id) not in ALLOWED:\n    abort(400)\nRUN'],
+    ['a list check in a name', 'ok = m in ALLOWED\nif not ok:\n    abort(400)\nRUN'],
+    ['a list check of the text', 'key = "col_" + m\nif key not in ALLOWED:\n    abort(400)\nRUN'],
+    ['a list check of the read', 'if request.args["q"] not in ALLOWED:\n    abort(400)\nq = request.args["q"]\ndb.execute(f"SELECT * FROM t WHERE id = ? AND b = {q}", [id])'],
+    ['comparisons', 'if m != "a" and m != "b":\n    abort(400)\nRUN'],
+    ['a pattern', 'if not PATTERN.fullmatch(m):\n    abort(400)\nRUN'],
+    ['a method of the text', 'if not m.isalnum():\n    abort(400)\nRUN'],
+    ['a function of the project', 'validate_column(m)\nRUN'],
+    ['a look into the database', 'if not db.execute("SELECT 1 FROM c WHERE n = ?", [m]).fetchone():\n    abort(400)\nRUN'],
+    ['a look into a cache', 'if cache.get(m) is None:\n    abort(400)\nRUN'],
+    ['an assert', 'assert m in ALLOWED\nRUN'],
+    ['a match', 'match m:\n    case "a":\n        RUN'],
+    ['a table', 'm = COLS.get(m, "id")\nRUN'],
+    ['a default', 'if m not in ALLOWED:\n    m = "a"\nRUN'],
+    ['a choice', 'd = "DESC" if m == "desc" else "ASC"\ndb.execute("SELECT * FROM t WHERE id = ? ORDER BY a " + d, [id])'],
+    ['a number', 'n = int(m)\ndb.execute(f"SELECT * FROM t WHERE id = ? LIMIT {n}", [id])'],
+    ['a number by the framework', 'n = request.args.get("n", type=int)\ndb.execute(f"SELECT * FROM t WHERE id = ? LIMIT {n}", [id])'],
+    ['a number in the format', 'db.execute("SELECT * FROM t WHERE id = ? LIMIT %d" % m, [id])\ndb.execute(f"SELECT * FROM t WHERE id = ? LIMIT {m:d}", [id])'],
+    ['a quoted name', 'db.execute(f"SELECT * FROM t WHERE id = ? ORDER BY {quote_ident(m)}", [id])'],
+    ['a text that is set again', 'sql = "x" + m\nsql = "SELECT * FROM t WHERE a = ?"\ndb.execute(sql, [m])'],
+  ])('stays quiet: %s', async (_name, body) => {
+    expect(await reported('python', body)).toBe(false);
+  });
+});
+
+describe('#1893 Go: a query beside bound values', () => {
+  it.each([
+    ['+ and a slice', 'db.Query("SELECT * FROM t WHERE id = ? AND a = " + m, []any{id}...)'],
+    ['a format and a slice', 'RUN'],
+    ['a format and a value', 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", m), id)'],
+    ['a local', 'q := fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", m)\ndb.Query(q, []any{id}...)'],
+    ['+=', 'q := "SELECT * FROM t WHERE id = ?"\nif m != "" {\n\tq += " ORDER BY " + m\n}\ndb.Query(q, []any{id}...)'],
+    ['a context', 'db.QueryContext(r.Context(), fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", m), id)'],
+    ['a read in place', 'db.Exec("DELETE FROM t WHERE id = ? AND a = "+r.FormValue("a"), []any{id}...)'],
+    ['a trimmed read', 'n := strings.TrimSpace(r.FormValue("n"))\ndb.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", n), id)'],
+  ])('is reported: %s', async (_name, body) => {
+    expect(await reported('go', body)).toBe(true);
+  });
+
+  it.each([
+    ['fixed text', 'db.Query("SELECT * FROM t WHERE id = ? AND a = ?", []any{id, m}...)'],
+    ['a bound pattern', 'db.Query("SELECT * FROM t WHERE a LIKE ?", []any{"%"+m+"%"}...)'],
+    ['placeholders', 'q := "SELECT * FROM t WHERE id IN (" + strings.Repeat("?,", len(m)) + "0)"\ndb.Query(q, []any{id}...)'],
+    ['a switch', 'switch m {\ncase "a", "b":\ndefault:\n\treturn\n}\nRUN'],
+    ['comparisons', 'if m != "a" && m != "b" {\n\treturn\n}\nRUN'],
+    ['a map check', 'if _, ok := cols[m]; !ok {\n\treturn\n}\nRUN'],
+    ['a map', 'c, ok := cols[m]\nif !ok {\n\treturn\n}\ndb.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", c), id)'],
+    ['a pattern', 'if !re.MatchString(m) {\n\treturn\n}\nRUN'],
+    ['a list check', 'if !slices.Contains(allowed, m) {\n\treturn\n}\nRUN'],
+    ['a default', 'if m != "a" {\n\tm = "b"\n}\nRUN'],
+    ['a number check', 'if _, err := strconv.Atoi(m); err != nil {\n\treturn\n}\nRUN'],
+    ['a quoted name', 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", pq.QuoteIdentifier(m)), id)'],
+    ['a quoting verb', 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %q", m), id)'],
+  ])('stays quiet: %s', async (_name, body) => {
+    expect(await reported('go', body)).toBe(false);
+  });
+});
+
+describe('#1893 Rust: a query beside bound values', () => {
+  it.each([
+    ['a format', 'RUN'],
+    ['a name in the format', 'conn.execute(&format!("SELECT * FROM t WHERE id = ?1 AND a = {m}"), [id]).unwrap();'],
+    ['a field in the format', 'conn.execute(&format!("SELECT * FROM t WHERE id = ?1 AND a = {}", q.other), [id]).unwrap();'],
+    ['a local', 'let sql = format!("SELECT * FROM t WHERE id = ?1 AND a = {}", m);\nconn.execute(&sql, [id]).unwrap();'],
+    ['below a test for being there', 'if m.is_empty() { return HttpResponse::BadRequest().finish(); }\nprintln!("{}", m);\nRUN'],
+  ])('is reported: %s', async (_name, body) => {
+    expect(await reported('rust', body)).toBe(true);
+  });
+
+  it.each([
+    ['fixed text', 'conn.execute("SELECT * FROM t WHERE id = ?1 AND a = ?2", [id, m]).unwrap();'],
+    ['a bound pattern', 'conn.execute("SELECT * FROM t WHERE a LIKE ?1", [format!("%{}%", m)]).unwrap();'],
+    ['a comparison', 'if m != "a" { return HttpResponse::BadRequest().finish(); }\nRUN'],
+    ['a list check', 'if !ALLOWED.contains(&m.as_str()) { return HttpResponse::BadRequest().finish(); }\nRUN'],
+    ['a check of each letter', 'if !m.chars().all(|c| c.is_alphanumeric()) { return HttpResponse::BadRequest().finish(); }\nRUN'],
+    ['a match', 'match m.as_str() { "a" => {}, _ => return HttpResponse::BadRequest().finish() }\nRUN'],
+    ['a choice', 'let d = match m.as_str() { "desc" => "DESC", _ => "ASC" };\nconn.execute(&format!("SELECT * FROM t WHERE id = ?1 ORDER BY a {}", d), [id]).unwrap();'],
+    ['a number', 'conn.execute(&format!("SELECT * FROM t WHERE id = ?1 LIMIT {}", q.page), [id]).unwrap();'],
+    ['a quoted name', 'conn.execute(&format!("SELECT * FROM t WHERE id = ?1 AND a = {}", quote(&m)), [id]).unwrap();'],
+  ])('stays quiet: %s', async (_name, body) => {
+    expect(await reported('rust', body)).toBe(false);
+  });
+});
+
+describe('#1893: size', () => {
+  const ask = async (rows: string[], line: number): Promise<{ raw: boolean[]; time: number }> => {
+    const tree = await parse(`def f():\n    m = request.args.get("m")\n${rows.map(r => `    ${r}`).join('\n')}\n`, 'python');
+    const isRaw = rawQueryText(tree.rootNode, 'python')!;
+    const start = performance.now();
+    const raw = rows.slice(line).map((_, i) => isRaw({ method_name: 'execute', location: { line: 3 + line + i, column: 4 } }, 0));
+    return { raw, time: performance.now() - start };
+  };
+
+  it('reads a function with many queries once', async () => {
+    const { raw, time } = await ask(Array.from({ length: 2000 }, () => 'db.execute(f"SELECT * FROM t WHERE id = ? AND a = {m}", [id])'), 0);
+    expect(raw.every(Boolean)).toBe(true);
+    expect(time).toBeLessThan(10_000);
+  }, 60_000);
+
+  it('does not follow thousands of steps', async () => {
+    const steps = Array.from({ length: 5000 }, (_, i) => `q${i + 1} = q${i} + " AND a = 1"`);
+    expect((await ask(['q0 = "SELECT * FROM t WHERE b = " + m', ...steps, 'db.execute(q5000, [id])'], 5001)).raw).toEqual([false]);
+    const sum = `db.execute("a" + m${' + "b"'.repeat(5000)}, [id])`;
+    expect((await ask([sum], 0)).raw).toEqual([false]);
+  }, 60_000);
+});
