@@ -39,6 +39,7 @@ import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js'
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
 import { boundQueryCalls, callsDecidingSink } from '../bound-query.js';
 import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
+import { jsDomHrefFlows } from '../js-dom-href-writes.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
@@ -658,7 +659,7 @@ function makeConstPropVeto(
     return starts.some(start => {
       const seen = new Set<number>();
       const stack = [start];
-      while (stack.length > 0 && seen.size < 256) {
+      while (stack.length > 0) {
         const id = stack.pop()!;
         if (seen.has(id) || graph.taintBarrierDefIds.has(id)) continue;
         seen.add(id);
@@ -1275,6 +1276,14 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       if (isFP) continue;
 
       pushIfNew(f);
+    }
+
+    // Supplement: `el.href = x` where `x` starts with input of the page (#1915).
+    if ((ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string') {
+      for (const f of jsDomHrefFlows(ctx.code, sinks)) {
+        const known = flows.some(g => g.sink_type === 'xss' && g.sink_line === f.sink_line && !g.sanitized);
+        if (!known && !constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
+      }
     }
 
     // Supplement: Go package-scope var flows (cognium-dev #243).

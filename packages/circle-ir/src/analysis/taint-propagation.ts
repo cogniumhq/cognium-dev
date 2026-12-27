@@ -18,7 +18,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { SINK_TYPES } from '../types/index.js';
-import { jsAssignedValueText, jsCallbackMayStore, jsOperandVerdict, jsRequestAddressText, jsSingleCallCallee, maskJsLiterals, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead } from './js-operand-text.js';
+import { jsAssignedValueText, jsCallbackMayStore, jsObjectLiteralMember, jsOperandVerdict, jsRequestAddressText, jsSingleCallCallee, jsValueIsConverted, jsValueIsCounted, jsValueIsRequestRead, maskJsLiterals } from './js-operand-text.js';
 import type { JsOperandScope } from './js-operand-text.js';
 import { CodeGraph } from '../graph/index.js';
 import { defValueSpan, inPlaceUpdateSpan, isCompoundAssignmentTo, isCompoundDef, walkBackwardDefs } from './dfg-walk.js';
@@ -32,6 +32,7 @@ import { jsTemplateContinuation } from './js-source-text.js';
 import { JS_PASS_THROUGH_STEPS, JS_SYNC_CALLBACK_METHODS } from '../core/extractors/js-sync-callbacks.js';
 import { jsPassThroughRoot } from './js-array-steps.js';
 import { laterArgumentRows } from './argument-rows.js';
+import { readsMessageData, windowMessageHandlers } from './js-message-events.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -345,6 +346,49 @@ export function propagateTaint(
     if (!yieldsToRealSource(taintByDefId.get(tv.defId), tv)) taintByDefId.set(tv.defId, tv);
   }
 
+  /**
+   * #1928: whether the member read `path` (`o.html`) reads the value `use`
+   * holds. A parameter does not count: `req` carries more than its input. The
+   * `data` of a window's `message` event does. Nor does a property an object
+   * literal fills with something else, one that is given a fixed text before
+   * `line`, or any but the one written when only a write of a property made the
+   * object hold the value (`o.tag = n`). A length is a count, not text, unless
+   * an object literal names a property so.
+   */
+  let messageHandlers: ReturnType<typeof windowMessageHandlers> | undefined;
+  const memberOf = (path: string, use: DFGUse, line: number): boolean => {
+    const [root, name] = path.split(/\??\./, 2);
+    if (root !== use.variable || !name || use.def_id === null) return false;
+    const def = defById.get(use.def_id);
+    if (!def) return false;
+    const isCount = /\.(?:length|byteLength)$/.test(path);
+    if (isCount && (def.kind === 'param' || path !== `${root}.${name}`)) return false;
+    if (def.kind === 'param') {
+      return readsMessageData(messageHandlers ??= windowMessageHandlers(sourceCode ?? ''), path, def.line);
+    }
+    const writes: string[] = [];
+    const write = new RegExp(`^\\s*${use.variable.replace(/\$/g, '\\$')}\\.${name.replace(/\$/g, '\\$')}\\s*=(?![=>])(.*)$`);
+    for (let l = def.line + 1; l < line; l++) {
+      const written = write.exec(lineText(l) ?? '')?.[1];
+      if (written !== undefined) writes.push(written);
+    }
+    if (writes.length > 0 && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(writes[writes.length - 1]!.trim())) return false;
+    const chains = (graph.chainsByToDef.get(def.id) ?? []).filter(c => allTaintedDefIds.has(c.from_def));
+    if (chains.length === 0 && !sources.some(s => s.line === def.line)) return writes.length > 0;
+    const value = jsAssignedValueText(def, lineText);
+    // `const { origin, data } = e; el.innerHTML = data.html;` on one row: the
+    // graph links every name of the row to `data`, and only `e` is its value.
+    const taken = def.line === line && def.column !== undefined && /^[^{}=]{0,200}\}\s*=\s*([A-Za-z_$][\w$]*)/.exec((lineText(line) ?? '').slice(def.column))?.[1];
+    if (taken && !chains.some(c => c.via === taken)) return false;
+    const held = value === undefined ? undefined : jsObjectLiteralMember(value, name);
+    if (held === undefined) return !isCount;
+    if (held === null) return false;
+    const read = blankStringLiterals(held);
+    return chains.some(c => readsName(read, c.via) &&
+      // `{ user: req.user }` holds a part of the request nobody sends.
+      (defById.get(c.from_def)?.kind !== 'param' || jsValueIsRequestRead(read) || !new RegExp(`(?<![\\w$.])${c.via.replace(/\$/g, '\\$')}\\s*\\??\\.`).test(read)));
+  };
+
   // Step 3: Check which sinks are reachable from tainted variables
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
@@ -396,7 +440,8 @@ export function propagateTaint(
         const candidateUses = arg.variable && !compoundConcat && address === expr
           ? usesOfArg.filter(u => u.variable === arg.variable ||
               (jsLike && /^(?:global|globalThis)\./.test(u.variable) &&
-                u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)))
+                u.variable.startsWith(`${arg.variable}.`) && expr.includes(u.variable)) ||
+              (jsLike && memberOf(arg.variable!, u, sink.line)))
           : usesOfArg;
         {
           // Find if this variable use is tainted
@@ -418,6 +463,11 @@ export function propagateTaint(
                 const dropped = operandDropped?.(expr, use.variable, sink.line);
                 if ((dropped === 'all' || dropped?.has(sink.type)) && !jsCallbackMayStore(expr) && !callbackStoredOnTheWay(use.def_id)) continue;
                 const taintInfo = taintByDefId.get(use.def_id);
+                // `fetch(config.get('api').url)`: what a `get()` reads from the
+                // configuration is the operator's, no reason to follow it
+                // into its properties.
+                if (jsLike && taintInfo && arg.variable?.startsWith(`${use.variable}.`) &&
+                    sources.filter(src => src.line === taintInfo.sourceLine).every(src => src.type === 'plugin_param' || src.type === 'config_param')) continue;
                 // #589: taint that survived only an HTML-encoder hop is clean for
                 // every sink type except the ones it still reaches.
                 if (taintInfo?.survivesOnlyFor && !taintInfo.survivesOnlyFor.has(sink.type)) continue;
