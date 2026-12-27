@@ -60,6 +60,9 @@ const OWN_TOKEN_RE = /^(?!\w*(?:cookie|session))\w*(?:Token|JWT|Api_?Key|Signatu
 const SESSION_RE =
   /\.\s*(?:a?user|session|COOKIES|get_signed_cookie)\b|["'](?:HTTP_COOKIE|Cookie)["']|\bgetattr\s*\([^\n]*["'](?:user|session|COOKIES)["']|\bvars\s*\(|\b(?:a?get_user|a?login|a?logout|update_session_auth_hash)\s*\(|\b(?:\w*SessionAuth\w*|django_auth)\b/;
 
+/** Names this file reads that keep a finding, or that say how a REST view is read. */
+const KEEPS_RE = new RegExp(`^(?:${LOGIN_NAME}|\\w*(?:APIView|ViewSet)|api_view|action|permission_classes|authentication_classes|\\w*SessionAuth\\w*|django_auth|a?get_user|a?logout|method_decorator)$`, 'i');
+
 /** One statement, over all of its rows. */
 interface Statement { row: number; end: number; indent: number; text: string }
 
@@ -118,10 +121,30 @@ function blocksOf(statements: readonly Statement[]): Block[] {
  */
 export function djangoSessionUse(source: string): (at: number) => boolean {
   const codeOnly = pythonCodeOnly(source);
-  const code = codeOnly.split('\n');
+  // `from … import APIView as Base`: read `Base` as what it is.
+  const renamed = new Map<string, string>();
+  for (const s of statementsOf(codeOnly.split('\n'))) {
+    if (!/^(?:from|import)\b/.test(s.text)) continue;
+    for (const m of s.text.matchAll(/(?<!\w)(\w+)\s{1,9}as\s{1,9}(\w+)/g)) {
+      if (KEEPS_RE.test(m[1]) && !KEEPS_RE.test(m[2])) renamed.set(m[2], m[1]);
+    }
+  }
+  const asWritten = readSessionUse(source, codeOnly, new Map());
+  if (renamed.size === 0) return asWritten;
+  // Read both ways: a name can have a second meaning, so another reading may
+  // keep a finding but never lower it.
+  const asImported = readSessionUse(source, codeOnly, renamed);
+  return (at) => asWritten(at) || asImported(at);
+}
+
+/** The test for a file in which the names of `renamed` are read as what they are imported from. */
+function readSessionUse(source: string, codeOnly: string, renamed: ReadonlyMap<string, string>): (at: number) => boolean {
   const drfViewNames = drfViewLocalNames(codeOnly);
+  const plain = (row: string): string =>
+    renamed.size === 0 ? row : row.replace(/(?<![\w.])[A-Za-z_]\w*/g, (name) => renamed.get(name) ?? name);
+  const code = codeOnly.split('\n').map(plain);
   // With its strings: an f-string can read the session too.
-  const withStrings = pythonCodeOnly(source, 'keep').split('\n');
+  const withStrings = pythonCodeOnly(source, 'keep').split('\n').map(plain);
   const statements = statementsOf(code);
   const blocks = blocksOf(statements);
   const named = new Map<string, Block[]>();

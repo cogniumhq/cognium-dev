@@ -89,11 +89,11 @@ describe('#1888 repeated conditional assignments to one variable', () => {
 describe('#1921 an `else if` chain that assigns nothing', () => {
   it('takes time in proportion to its length', async () => {
     const chain = (n: number): string =>
-      `function f(a) {\n  ${Array.from({ length: n }, (_, i) => `if (a === ${i}) { log(${i}); }`).join(' else ')}\n}\n`;
+      `function f(a) {\n  ${Array.from({ length: n }, (_, i) => `if (a === ${i}) { log(${i}); }`).join('\n  else ')}\n}\n`;
     const time = async (code: string): Promise<number> => {
       const t = performance.now();
       const r = await analyze(code, 'h.js', 'javascript');
-      expect(r.calls.every((c) => c.in_method === 'f')).toBe(true);
+      expect(r.calls.filter((c) => c.in_method === 'f')).toHaveLength(600);
       return performance.now() - t;
     };
     const flat = (n: number): string => `function f(a) {\n${Array.from({ length: n }, (_, i) => `  if (a === ${i}) { log(${i}); }`).join('\n')}\n}\n`;
