@@ -350,7 +350,6 @@ export function propagateTaint(
   taintedVars.push(...initialTaint);
 
   // Step 2: Propagate taint through def-use chains
-
   const propagatedTaint = propagateThroughChains(
     initialTaint,
     graph.chainsByFromDef,
@@ -590,7 +589,7 @@ export function propagateTaint(
                         source,
                         sink,
                         taintInfo,
-                        jsLike && source.type !== 'interprocedural_param' ? nameAssignedOn(graph, source.line, taintInfo.variable) : undefined,
+                        jsLike && source.type !== 'interprocedural_param' ? nameAssignedOn(graph, source.line, taintInfo.variable, taintInfo.defId) : undefined,
                       );
                       flows.push(flow);
 
@@ -721,6 +720,10 @@ function readNames(text: string): Set<string> {
 
 /** Locations of sources that name exactly one parameter binding (#586, #587). */
 const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request) /;
+
+/** A source of `jsLoopValues`: `id of req.query.ids`. */
+export const isJsLoopSource = (source: TaintSource): boolean =>
+  source.variable !== undefined && source.location.startsWith(`${source.variable} of `);
 
 const IDENT_START = /[A-Za-z_$]/;
 const IDENT_PART = /[\w$]/;
@@ -1055,13 +1058,17 @@ function jsConstantListParamsAfter(
 const isIdentChar = (c: string | undefined): boolean =>
   c !== undefined && (c === '_' || c === '$' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
 
+const CONDITION_HEADER = /^(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/;
+/** #1955: in JS/TS, what a `for (…)` header binds is seeded by name. */
+const JS_HEADER = /^(?:\}\s*)?(?:else\s+)?(?:if|while|for(?:\s+await)?)\s*\(/;
+
 /**
  * True when `code` (one trimmed source line) is an `if` / `else if` / `while`
- * header whose parenthesised condition closes on that same line.
+ * header (JS/TS: or a `for` header) whose parentheses close on that same line.
  */
-function isCompleteConditionHeader(code: string | undefined): boolean {
+function isCompleteConditionHeader(code: string | undefined, jsLike: boolean): boolean {
   if (!code) return false;
-  const m = /^(?:\}\s*)?(?:else\s+)?(?:if|while)\s*\(/.exec(code);
+  const m = (jsLike ? JS_HEADER : CONDITION_HEADER).exec(code);
   if (!m) return false;
   // Blank out string / char literals so their parens do not count.
   const text = code.slice(m[0].length - 1).replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, '""');
@@ -1093,27 +1100,63 @@ function hasSecondStatement(code: string | undefined): boolean {
  * be isolated (no match, more than one match, a destructuring or other form the
  * scan does not read) so the line-granular behaviour is kept.
  */
-function lineDefinitionLacksUse(lineCode: string, variable: string, via: string): boolean {
+function lineDefinitionLacksUse(row: RowScan, variable: string, via: string): boolean {
   if (!/^[A-Za-z_$][\w$]*$/.test(variable) || !/^[A-Za-z_$][\w$]*$/.test(via)) return false;
-  // Blank string / char / template literals so `;` and identifiers inside them do not count.
-  let text = lineCode.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, m => '"' + ' '.repeat(Math.max(0, m.length - 2)) + '"');
-  // Drop a trailing `//` comment. Any `/` left over may open a regex literal
-  // (`/;/.test(q)`) whose `;` or `=` would mislead the scan, so keep the
-  // line-granular behaviour.
-  text = text.replace(/(^|[\s;{}])\/\/.*$/, '$1');
-  if (text.includes('/')) return false;
+  let value = row.values.get(variable);
+  if (value === undefined) row.values.set(variable, (value = onlyValueOnLine(row, variable) ?? null));
+  if (value === null) return false;
+  const key = `${variable} ${via}`;
+  let lacks = row.lacks.get(key);
+  // An identifier inside a literal (`$"make {q}"`, `f"{q}"`, `${q}`) counts as a read.
+  if (lacks === undefined) row.lacks.set(key, (lacks = !new RegExp(String.raw`(?<![.\w$])${via.replace(/\$/g, '\\$')}(?![\w$])`).test(value)));
+  return lacks;
+}
+
+/**
+ * What the two scans above found on a row. On a row that holds many functions
+ * each of its definitions is linked to each of its uses, so the same questions
+ * come again and again for one long text. Only the last row is kept.
+ */
+interface RowScan {
+  code: string;
+  hasSecond?: boolean;
+  /** The row without the content of its literals; undefined when a `/` is left that may open a regex. */
+  text?: string;
+  /** By variable, the text of its one initializer; null when it cannot be told. */
+  values: Map<string, string | null>;
+  /** By `variable via`, whether that initializer does not read `via`. */
+  lacks: Map<string, boolean>;
+}
+let lastRow: RowScan | undefined;
+function rowScan(code: string): RowScan {
+  if (lastRow?.code !== code) {
+    // Blank string / char / template literals so `;` and identifiers inside them do not count.
+    // Drop a trailing `//` comment. Any `/` left over may open a regex literal
+    // (`/;/.test(q)`) whose `;` or `=` would mislead the scan, so keep the
+    // line-granular behaviour.
+    const text = code
+      .replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, m => '"' + ' '.repeat(Math.max(0, m.length - 2)) + '"')
+      .replace(/(^|[\s;{}])\/\/.*$/, '$1');
+    lastRow = { code, values: new Map(), lacks: new Map(), ...(text.includes('/') ? {} : { text }) };
+  }
+  return lastRow!;
+}
+
+/** The text of the one initializer `variable` has on the row, or undefined when it cannot be isolated. */
+function onlyValueOnLine({ code, text }: RowScan, variable: string): string | undefined {
+  if (text === undefined) return undefined;
   const name = variable.replace(/\$/g, '\\$');
   // A second write to the variable on the line (compound assignment, `++`/`--`,
   // or a destructuring assignment target such as `[a, b] = [b, a]`) means the
   // first initializer is not its only value.
-  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*%&|^])=`).test(text)) return false;
-  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\+\+|--)|(?:\+\+|--)\s*${name}(?![\w$])`).test(text)) return false;
+  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*%&|^])=`).test(text)) return undefined;
+  if (new RegExp(String.raw`(?<![.\w$])${name}\s*(?:\+\+|--)|(?:\+\+|--)\s*${name}(?![\w$])`).test(text)) return undefined;
   for (const d of text.matchAll(/[\[{]([^[\]{}]*)[\]}]\s*=(?![=>])/g)) {
-    if (new RegExp(String.raw`(?<![.\w$])${name}(?![\w$])`).test(d[1]!)) return false;
+    if (new RegExp(String.raw`(?<![.\w$])${name}(?![\w$])`).test(d[1]!)) return undefined;
   }
   const declRe = new RegExp(String.raw`(?<![.\w$])${name}\s*(?::=|=|:[^=;]*=)(?![=>])`, 'g');
   const matches = [...text.matchAll(declRe)];
-  if (matches.length !== 1) return false;
+  if (matches.length !== 1) return undefined;
   const m = matches[0]!;
   // The initializer runs to the next `;` at its own nesting depth, or to the
   // closer of the block / call it sits in. When neither is on this line the
@@ -1126,13 +1169,11 @@ function lineDefinitionLacksUse(lineCode: string, variable: string, via: string)
     else if (c === ')' || c === ']' || c === '}') { if (--depth < 0) { end = i; break; } }
     else if (c === ';' && depth === 0) { end = i; break; }
   }
-  if (end < 0) return false;
+  if (end < 0) return undefined;
   const bounded = text.slice(m.index! + m[0].length, end).trim();
-  if (bounded === '' || /[-+*%&|^!~<>=?:,.([{]$/.test(bounded)) return false;
-  // Judge the original text of the initializer: an identifier inside a literal
-  // (`$"make {q}"`, `f"{q}"`, `${q}`) counts as a read. Blanking keeps offsets.
-  const rhs = lineCode.slice(m.index! + m[0].length, end);
-  return !new RegExp(String.raw`(?<![.\w$])${via.replace(/\$/g, '\\$')}(?![\w$])`).test(rhs);
+  if (bounded === '' || /[-+*%&|^!~<>=?:,.([{]$/.test(bounded)) return undefined;
+  // The original text of the initializer: blanking keeps offsets.
+  return code.slice(m.index! + m[0].length, end);
 }
 
 /**
@@ -1217,7 +1258,7 @@ function findInitialTaint(
             if (!to) continue;
             // The graph links a use to every definition on its line; keep the
             // neighbour only when its own statement reads the linked variable.
-            if (c.via && lineCode && lineDefinitionLacksUse(lineCode, to.variable, c.via)) continue;
+            if (c.via && lineCode && lineDefinitionLacksUse(rowScan(lineCode), to.variable, c.via)) continue;
             seedable.add(c.to_def);
           }
         }
@@ -1242,6 +1283,9 @@ function findInitialTaint(
       // entries of `FIELDS` only, whatever the callback reads.
       if (jsLike && lineText && def.kind === 'local' && jsHoldsConstantEntries(def, defsByLine, lineText)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
+      // #1955: a loop value is what the header gives that name; what else the
+      // row defines gets it through the graph.
+      if (jsLike && isJsLoopSource(source) && def.variable !== source.variable) continue;
       // cognium-dev #308 (from cognium-ai#326 / #289): an
       // `interprocedural_param` source names exactly one parameter
       // (`source.variable`, set for Java/C#). Every parameter shares the
@@ -1339,7 +1383,7 @@ function findInitialTaint(
     const nextLineConstantParams = constantListParams && lineText
       ? jsConstantListParamsAfter(source.line, callsByLine.get(source.line + 1), defsByLine, lineText)
       : null;
-    const defsNextLine = isCompleteConditionHeader(source.code)
+    const defsNextLine = isCompleteConditionHeader(source.code, jsLike)
       ? []
       : (defsByLine.get(source.line + 1) ?? []).filter(d => !(closesOwnStatement && (d.kind === 'local' || nextLineConstantParams?.has(d.variable))));
     // cognium-dev#490: a source with no binding of its own (a handler signature)
@@ -1371,7 +1415,7 @@ function findInitialTaint(
       if (callsOnSourceLine.length > 0) {
         if (source.variable && def.variable !== source.variable) continue;
         if (nextMulti && sourceLineNames.length > 0 &&
-            sourceLineNames.every(n => lineDefinitionLacksUse(nextCode!, def.variable, n))) continue;
+            sourceLineNames.every(n => lineDefinitionLacksUse(rowScan(nextCode!), def.variable, n))) continue;
         tainted.push({
           variable: def.variable,
           defId: def.id,
@@ -2060,6 +2104,11 @@ function startsStatementOnConditionRow(def: DFGDef, lineText: (line: number) => 
   return depth === 0 && BEFORE_STATEMENT.test(before);
 }
 
+/** #1955: `v` in `for (const v of r)`, which holds what `r` does, whatever another header on the row reads. */
+function isLoopName(def: DFGDef, lineText: (line: number) => string | undefined): boolean {
+  return def.column !== undefined && /^\s+(?:of|in)\s/.test(lineText(def.line)?.slice(def.column + def.variable.length) ?? '');
+}
+
 /**
  * Propagate taint through def-use chains.
  * Accepts a pre-computed chainsByFromDef index (from CodeGraph) — no internal
@@ -2095,6 +2144,8 @@ function propagateThroughChains(
     if (t.sourceLine === t.line) seededOnOwnLine.add(t.defId);
   }
 
+  const rows = new Map<number, RowScan>();
+
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
   const visited = new Set<number>(queue);
@@ -2112,6 +2163,9 @@ function propagateThroughChains(
 
       const targetDef = defById.get(chain.to_def);
       if (!targetDef) continue;
+      // A plain value is there already: only a restricted one is replaced below.
+      const held = visited.has(chain.to_def) ? taintInfoByDefId.get(chain.to_def) : undefined;
+      if (held && !held.survivesOnlyFor && !held.jsonTransforms && !held.cleanedSeed) continue;
       // #1305: a use on a one-line `try { … } catch (e) { … }` does not flow
       // into the catch binding.
       if (jsLike && isInlineCatchBinding(targetDef, lineText?.(targetDef.line))) continue;
@@ -2120,15 +2174,16 @@ function propagateThroughChains(
       // with a second statement the link holds only when the use is in the
       // definition's own statement.
       if (chain.via && lineText) {
-        const code = lineText(targetDef.line)?.trim();
-        if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, targetDef.variable, chain.via)) continue;
+        let row = rows.get(targetDef.line);
+        if (!row) rows.set(targetDef.line, (row = rowScan((lineText(targetDef.line) ?? '').trim())));
+        if ((row.hasSecond ??= hasSecondStatement(row.code)) && lineDefinitionLacksUse(row, targetDef.variable, chain.via)) continue;
       }
 
       // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
       // condition and the definition on one line; what only the condition reads
       // is not in the value.
       if (jsLike && chain.via && lineText && chain.via !== targetDef.variable
-        && (BRANCH_ROW.test(lineText(targetDef.line) ?? '') || startsStatementOnConditionRow(targetDef, lineText))) {
+        && (BRANCH_ROW.test(lineText(targetDef.line) ?? '') || startsStatementOnConditionRow(targetDef, lineText) || isLoopName(targetDef, lineText))) {
         const value = defValueSpan(targetDef, lineText);
         const code = value && !value.open ? maskJsLiterals(value.text) : undefined;
         // A `/` may start a pattern whose brackets end the value too early.
@@ -3029,10 +3084,24 @@ function checkSanitized(
   return { sanitized: false };
 }
 
-/** The variable assigned on `line`, when `variable` is not and there is only one. */
-function nameAssignedOn(graph: CodeGraph, line: number, variable: string): string | undefined {
-  const names = new Set((graph.defsByLine.get(line) ?? []).map(d => d.variable));
-  return names.size === 1 && !names.has(variable) ? [...names][0] : undefined;
+/**
+ * The variable assigned on `line`, when `variable` is not. Of several, the one
+ * whose value reaches `variable` at `defId` (`for (const [k, v] of Object.entries(req.query))`).
+ */
+function nameAssignedOn(graph: CodeGraph, line: number, variable: string, defId: number): string | undefined {
+  const defs = graph.defsByLine.get(line) ?? [];
+  const names = new Set(defs.map(d => d.variable));
+  if (names.has(variable)) return undefined;
+  if (names.size === 1) return defs[0]!.variable;
+  const seen = new Set([defId]);
+  for (const id of seen) {
+    const giver = defs.find(d => d.id === id);
+    if (giver) return giver.variable;
+    for (const chain of graph.chainsByToDef.get(id) ?? []) {
+      if ((graph.defById.get(chain.from_def)?.line ?? 0) >= line) seen.add(chain.from_def);
+    }
+  }
+  return undefined;
 }
 
 /**

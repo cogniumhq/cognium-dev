@@ -24,7 +24,8 @@ import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
 import { balancedEnd, expressionAt, maskComments, skipLiteral } from './_source-text.js';
 import { pythonCodeOnly } from '../python-imported-name.js';
-import { pythonNameValues } from '../python-name-values.js';
+import { pythonBlocks, pythonNameValues } from '../python-name-values.js';
+import { isWholeDirectory, pythonWholeDirectorySinks } from '../python-whole-directory.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
@@ -2521,17 +2522,6 @@ function isBytesIO(expr: string): boolean {
   return m !== null && balancedEnd(expr, m[0].length - 1) === expr.length;
 }
 
-/** `"/"`, `"."`, `os.sep`, `os.getcwd()`, `app.root_path`, and what `os.path.dirname(__file__)` rests on. */
-const PY_WHOLE_DIRECTORY_RE = /^(?:[rRuU]?(["'])(?:[A-Za-z]:)?[\\/.]*\1|os\.(?:sep|curdir|pardir)|(?:os\.getcwd|(?:pathlib\.)?Path\.cwd)\(\)|(?:\w+\.)+root_path|__file__)$/;
-const PY_SAME_DIRECTORY_RE = /^(?:(.*)\.(?:parent|resolve\(\)|absolute\(\))|(?:str|(?:pathlib\.)?Path|os\.path\.(?:abspath|realpath|normpath|dirname))\((.*)\))$/s;
-
-/** Is this the root of the disk or of the program, which holds more than files to hand out? */
-function isWholeDirectory(expr: string): boolean {
-  let e = expr.trim();
-  for (let m; (m = PY_SAME_DIRECTORY_RE.exec(e));) e = (m[1] ?? m[2]).trim();
-  return PY_WHOLE_DIRECTORY_RE.test(e);
-}
-
 /**
  * The sink of `send_from_directory(…)` at its `directory=`, where that is given
  * by name. Below the root of the disk or of the program the file counts too, as
@@ -2554,35 +2544,6 @@ function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code
 
 const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|orig_filename|iterdir|zipfile\s*\.\s*Path)\b/;
 
-/** The functions of a Python file (comments and strings blanked): the text up to the `)` of the parameters, and the first and last line. */
-function pythonFunctionRanges(blank: string): Array<{ head: string; from: number; to: number }> {
-  const rows: Array<{ start: number; indent: number }> = [];
-  let depth = 0;
-  let start = 0;
-  let continued = false;
-  for (const text of blank.split('\n')) {
-    // A row that is empty, or goes on inside a bracket or after a backslash, ends no function.
-    const goesOn = depth > 0 || continued;
-    rows.push({ start, indent: goesOn || text.trim() === '' ? Infinity : text.length - text.trimStart().length });
-    continued = /\\\r?$/.test(text);
-    for (const c of text) {
-      if (c === '(' || c === '[' || c === '{') depth++;
-      else if ((c === ')' || c === ']' || c === '}') && depth > 0) depth--;
-    }
-    start += text.length + 1;
-  }
-  const out: Array<{ head: string; from: number; to: number }> = [];
-  let row = 0;
-  for (const m of blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)) {
-    while (row + 1 < rows.length && rows[row + 1]!.start <= m.index) row++;
-    // A bracket that stays open was not read right (`f"{len("(")}"` of Python 3.12): then nothing ends the function.
-    let to = depth > 0 ? rows.length : row + 1;
-    while (to < rows.length && rows[to]!.indent > rows[row]!.indent) to++;
-    out.push({ head: blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)), from: row + 1, to });
-  }
-  return out;
-}
-
 /**
  * A test for "this expression is `io.BytesIO(…)`, or a name that is only ever
  * set to one", for one file. Undefined when the file reads the names in an
@@ -2596,7 +2557,7 @@ function pythonMemoryFiles(source: string): ((expr: string, atLine: number) => b
   if (PY_ARCHIVE_NAMES_RE.test(blank)) return undefined;
   const valuesOf = pythonNameValues(blank);
   // The parameters of a function count in its body, also in a function inside it; those of a lambda in the whole file.
-  const defs = pythonFunctionRanges(blank);
+  const defs = pythonBlocks(blank, 'def');
   const lambdas = [...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]);
   const isParameterAt = (name: string, atLine: number): boolean => {
     const named = new RegExp(`\\b${name}\\b`);
@@ -4088,7 +4049,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
     // Python: `send_from_directory(path=name, directory="/srv")`; the directory
     // counts wherever it stands.
-    if (language === 'python') filtered = filtered.map(sink => pythonDirectoryByName(sink, calls, ctx.code));
+    if (language === 'python') {
+      filtered = pythonWholeDirectorySinks(filtered.map(sink => pythonDirectoryByName(sink, calls, ctx.code)), calls, ctx.code);
+    }
 
     // Stage 2 — clean array elements
     filtered = filterCleanArraySinks(filtered, calls, constProp.taintedArrayElements, constProp.symbols);

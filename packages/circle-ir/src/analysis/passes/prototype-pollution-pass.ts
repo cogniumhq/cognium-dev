@@ -334,7 +334,8 @@ function isAssign(t: string | undefined): boolean {
 
 function lineOf(code: string, pos: number): number {
   let line = 1;
-  for (let i = code.lastIndexOf('\n', pos - 1); i >= 0; i = code.lastIndexOf('\n', i - 1)) line++;
+  // Forwards: `lastIndexOf('\n', -1)` finds a newline at index 0 again and again (#1967).
+  for (let i = code.indexOf('\n'); i >= 0 && i < pos; i = code.indexOf('\n', i + 1)) line++;
   return line;
 }
 
