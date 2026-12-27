@@ -28,6 +28,17 @@ interface Dialect {
   tells?: ReadonlySet<string>;
   /** Calls that only show or count what they are given. */
   shows: RegExp;
+  /** Calls that take the text of a query. */
+  queries: RegExp;
+  /**
+   * What may stand at the name of the request: one value, with its key in the
+   * first group that matched, or something that holds no value of a query or a
+   * form. Everything else (`validate(request)`, `args = request.args`) could be
+   * a check of all values.
+   */
+  requestUse: RegExp;
+  /** Decorators that do not look at the values of the request. */
+  decorators?: RegExp;
 }
 
 const DIALECTS: Readonly<Record<string, Dialect>> = {
@@ -37,7 +48,10 @@ const DIALECTS: Readonly<Record<string, Dialect>> = {
     read: /^(?:await\s+)?(?:flask\.|self\.)?request\.(?:args|form|values|cookies|headers|json|GET|POST|query_params|path_params|query|match_info)(?:\.get\(\s*(?:"[^"]*"|'[^']*')\s*(?:,\s*(?:default\s*=\s*)?(?:"[^"]*"|'[^']*'|None)\s*)?\)|\[[^[\]()]*\])$/,
     keeps: new Set(['strip', 'lstrip', 'rstrip', 'lower', 'upper', 'title']),
     passes: new Set(['str']),
-    shows: /^(?:print|len|str|jsonify|(?:\w+\.)*(?:debug|info|warning|error|exception|log))$/,
+    shows: /^(?:print|len|str|jsonify|(?:\w+\.)*_?(?:log|logger|logging)\.(?:debug|info|warning|warn|error|exception|critical|log))$/i,
+    queries: /\.(?:execute|executemany|executescript|raw|query|fetch|fetchrow|fetchval|fetch_all|fetch_one|fetch_val)$/,
+    requestUse: /request\.(?:(?:args|form|values|cookies|headers|json|GET|POST|query_params|path_params|query|match_info)(?:\.(?:get|getlist)\(\s*|\[\s*)(?:"([^"\\]*)"|'([^'\\]*)')\s*[\]),]|(?:method|path|remote_addr|endpoint|host|is_json|user|session|files|app|state|client)\b)/y,
+    decorators: /^@(?:\w+\.)*(?:route|get|post|put|delete|patch|websocket|api_route|login_required|jwt_required|auth_required|permission_required|require_http_methods|require_GET|require_POST|csrf_exempt|cross_origin|staticmethod|classmethod|wraps)\b/,
   },
   go: {
     functions: new Set(['function_declaration', 'method_declaration', 'func_literal']),
@@ -45,7 +59,9 @@ const DIALECTS: Readonly<Record<string, Dialect>> = {
     read: /^(?:r|req|request)\.(?:(?:URL\.Query\(\)|PostForm|Form|Header)\.Get|FormValue|PostFormValue|PathValue)\([^()]*\)$|^(?:c|ctx|context)\.(?:Query|DefaultQuery|QueryParam|Param|Params|PostForm|DefaultPostForm|FormValue|GetHeader)\([^()]*\)$|^mux\.Vars\(\w+\)\["[^"]*"\]$/,
     keeps: new Set(),
     passes: new Set(['strings.TrimSpace', 'strings.ToLower', 'strings.ToUpper', 'string']),
-    shows: /^(?:len|(?:log|slog|logger|fmt)\.\w+)$/,
+    shows: /^(?:len|(?:\w+\.)*(?:log|slog|logger)\.(?:Print|Debug|Info|Warn|Warning|Error|Fatal|Panic)(?:f|ln|w|Context)?|fmt\.(?:F?Print(?:f|ln)?|Errorf))$/i,
+    queries: /\.(?:Query|QueryRow|Queryx|QueryRowx|NamedQuery|Exec|NamedExec|MustExec|Raw)(?:Context)?$/,
+    requestUse: /(?:r|req|request|c|ctx|context)(?:\.(?:(?:URL\.Query\(\)|PostForm|Form|Header)(?:\.Get\(|\[)|(?:FormValue|PostFormValue|PathValue|Query|DefaultQuery|QueryParam|Param|Params|PostForm|DefaultPostForm|GetHeader|Cookie)\()"([^"\\]*)"\s*[\]),]|(?<=mux\.Vars\((?:r|req|request))\)\["([^"\\]*)"\]|\.(?:Context\(|Request\.Context\(|Method\b|Body\b|RemoteAddr\b|Host\b|ParseForm\(|URL\.Path\b|(?:JSON|IndentedJSON|String|HTML|Data|Status|SendStatus|SendString|NoContent|Redirect|Error|Abort\w*|Next|Set|Get|GetString|GetInt|MustGet|Header|Writer)\b))/y,
   },
   rust: {
     functions: new Set(['function_item', 'closure_expression']),
@@ -56,6 +72,8 @@ const DIALECTS: Readonly<Record<string, Dialect>> = {
     passes: new Set(['String::from']),
     tells: new Set(['is_empty', 'len']),
     shows: /^drop$/,
+    queries: /(?:^|\.|::)(?:execute|execute_batch|query|query_row|query_map|query_one|query_opt|query_drop|query_first|query_as|query_scalar|sql_query|exec|exec_drop|exec_first|exec_map)$/,
+    requestUse: /\w+\.(?:get\("([^"\\]*)"\)|([A-Za-z_]\w*)(?![\w(]))/y,
   },
 };
 
@@ -75,6 +93,10 @@ interface FunctionFacts {
   code: string;
   /** The answer for each name that was asked; false while it is worked out. */
   holding: Map<string, boolean>;
+  /** The names asked for as the raw value itself. */
+  raw: Map<string, boolean>;
+  /** By name of the request, how often each key is read from it; null when it is used in another way. */
+  keys: Map<string, Map<string, number> | null>;
 }
 
 interface Written { value: SyntaxNode | undefined; adds: boolean }
@@ -111,7 +133,7 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
   const read = (node: SyntaxNode): FunctionFacts => {
     let facts = factsOf.get(node.id);
     if (facts) return facts;
-    facts = { node, parents: new Map(), names: new Map(), code: node.text, holding: new Map() };
+    facts = { node, parents: new Map(), names: new Map(), code: node.text, holding: new Map(), raw: new Map(), keys: new Map() };
     factsOf.set(node.id, facts);
     const todo: SyntaxNode[] = [node];
     while (todo.length > 0) {
@@ -176,25 +198,57 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
     return !!parameters && new RegExp(`\\b${name}\\b\\)?\\s*:\\s*(?:\\w+::)*(?:Query|Path|Form|Json)\\s*<`).test(parameters.text);
   };
 
+  /** How often each key is read from the request; undefined when something else is done with it. */
+  const keysReadFrom = (request: string, facts: FunctionFacts): Map<string, number> | undefined => {
+    let keys = facts.keys.get(request);
+    if (keys !== undefined) return keys ?? undefined;
+    keys = new Map();
+    const parameters = facts.node.childForFieldName('parameters');
+    for (const id of facts.names.get(request) ?? []) {
+      if (isIn(parameters, id)) continue;
+      dialect.requestUse.lastIndex = id.startIndex - facts.node.startIndex;
+      const use = dialect.requestUse.exec(facts.code);
+      if (!use) { keys = null; break; }
+      const key = use[1] ?? use[2];
+      if (key !== undefined) keys.set(key, (keys.get(key) ?? 0) + 1);
+    }
+    facts.keys.set(request, keys);
+    return keys ?? undefined;
+  };
+
+  /** A decorator, or the function around a closure, can check the request before the function runs. */
+  const mayBeCheckedOutside = (facts: FunctionFacts, request: string): boolean => {
+    const { node } = facts;
+    if (dialect.decorators && node.parent?.type === 'decorated_definition') {
+      return node.parent.namedChildren.some(c => c?.type === 'decorator' && !dialect.decorators!.test(c.text));
+    }
+    if (!/^(?:lambda|func_literal|closure_expression)$/.test(node.type)) return false;
+    const parameters = node.childForFieldName('parameters');
+    return !(facts.names.get(request) ?? []).some(id => isIn(parameters, id));
+  };
+
+  /** Rust: a value that its type checks while it is read. */
+  const CHECKED_BY_TYPE = /\b(?:deserialize_with|with|try_from)\s*=|\bDeserialize\s*<'\w+>\s*for\b/;
   let source: string | undefined;
+  let readsFreely: boolean | undefined;
   /** Is `text` a read of the request, and the only one of that value? The other could be a check. */
   const isRequestRead = (text: string, facts: FunctionFacts): boolean => {
     if (!dialect.read.test(text)) return false;
-    let value = text;
+    let request: string, key: string | undefined;
     if (language === 'rust') {
-      // `q.m.clone()` and `q.m` are one value.
-      value = /^&?(\w+(?:\.get\("[^"]*"\)|\.\w+))/.exec(text)![1]!;
-      if (!isExtractor(facts, /\w+/.exec(value)![0])) return false;
+      const [, name, quoted, field] = /^&?(\w+)\.(?:get\("([^"]*)"\)|(\w+))/.exec(text)!;
+      request = name!;
+      key = quoted ?? field;
+      if (!isExtractor(facts, request)) return false;
+      source ??= root.text;
       // `q.page` can be a number.
-      const field = /\.(\w+)$/.exec(value)?.[1];
-      if (field && !new RegExp(`\\b${field}\\s*:\\s*(?:Option\\s*<\\s*)?String\\b`).test(source ??= root.text)) return false;
+      if (field && !new RegExp(`\\b${field}\\s*:\\s*(?:Option\\s*<\\s*)?String\\b`).test(source)) return false;
+      if (!(readsFreely ??= !CHECKED_BY_TYPE.test(source))) return false;
+    } else {
+      request = language === 'python' ? 'request' : /^(?:mux\.Vars\()?(\w+)/.exec(text)![1]!;
+      key = /["']([^"']*)["']/.exec(text)?.[1];
     }
-    const { code } = facts;
-    const first = code.indexOf(value);
-    for (let at = first; at >= 0; at = code.indexOf(value, at + 1)) {
-      if (at > first && !/[\w$]/.test(code[at + value.length] ?? '')) return false;
-    }
-    return true;
+    return key !== undefined && keysReadFrom(request, facts)?.get(key) === 1 && !mayBeCheckedOutside(facts, request);
   };
 
   const readsRequest = (node: SyntaxNode, facts: FunctionFacts): boolean =>
@@ -221,7 +275,7 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
         // The query with the value in its text, which may bind it too. One that only
         // binds it can be the check: `SELECT 1 FROM columns WHERE name = ?`.
         const query = parent.childForFieldName('arguments')?.namedChildren[/Context$/.test(text) ? 1 : 0];
-        return isQuery(text) && !!query && facts.names.get(id.text)!.some(use => isIn(query, use));
+        return dialect.queries.test(text) && !!query && (isIn(query, id) || facts.names.get(id.text)!.some(use => isIn(query, use)));
       }
       if (/^(?:attribute|selector_expression|field_expression)$/.test(type)) {
         const method = (parent.childForFieldName('attribute') ?? parent.childForFieldName('field'))?.text ?? '';
@@ -257,13 +311,17 @@ export function rawQueryText(root: SyntaxNode, language: string): RawQueryText |
   const other = (binary: SyntaxNode, node: SyntaxNode): string =>
     (isIn(binary.childForFieldName('left'), node) ? binary.childForFieldName('right') : binary.childForFieldName('left'))?.text ?? '';
   const isEmptyValue = (text: string): boolean => /^(?:""|''|``|nil|None)$/.test(text);
-  const isQuery = (callee: string): boolean => /(?:^|\.)\w*(?:execute|query|raw|exec)\w*$/i.test(callee);
 
   /** A value that the function reads from the request once and does not check. */
   const isRawName = (name: string, facts: FunctionFacts): boolean => {
-    const writes = writesOf(facts, name);
-    if (writes?.length !== 1 || writes[0]!.adds || !writes[0]!.value || !isRawValue(writes[0]!.value, facts)) return false;
-    return usesAreHarmless(name, facts, new Set());
+    let answer = facts.raw.get(name);
+    if (answer === undefined) {
+      const writes = writesOf(facts, name);
+      answer = writes?.length === 1 && !writes[0]!.adds && !!writes[0]!.value && isRawValue(writes[0]!.value, facts)
+        && usesAreHarmless(name, facts, new Set());
+      facts.raw.set(name, answer);
+    }
+    return answer;
   };
 
   /** `request.args.get("m")`, also with `.strip()`, `or ""` or in `str(…)`. */

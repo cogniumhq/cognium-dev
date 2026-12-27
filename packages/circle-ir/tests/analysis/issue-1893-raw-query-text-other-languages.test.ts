@@ -21,11 +21,11 @@ const PROGRAMS: Record<Language, (body: string) => string> = {
 import sqlite3
 ALLOWED = {"a", "b"}
 @app.route("/x")
-def f():
+${body.startsWith('@') ? body.slice(0, body.indexOf('\n') + 1) : ''}def f():
     db = sqlite3.connect("x").cursor()
     m = request.args.get("m")
     id = request.args.get("id")
-${indent(body, '    ')}
+${indent(body.replace(/^@.*\n/, ''), '    ')}
     return "ok"
 `,
   go: body => `package main
@@ -78,6 +78,8 @@ describe('#1893 Python: a query beside bound values', () => {
     ['bound as well', 'db.execute(f"SELECT * FROM {m} WHERE a = ?", [m])'],
     ['below a test for being there', 'if not m:\n    abort(400)\nif m is None or m == "":\n    abort(400)\nRUN'],
     ['below a log', 'print(m)\napp.logger.info("m %s", m)\nRUN'],
+    ['below a login check', '@login_required\nRUN'],
+    ['the request is used for other things', 'if request.method == "POST" and request.user:\n    print(request.path)\nRUN'],
     ['another key is checked', 'if request.args["q2"] not in ALLOWED:\n    pass\nq = request.args["q"]\ndb.execute(f"SELECT * FROM t WHERE id = ? AND b = {q}", [id])'],
   ])('is reported: %s', async (_name, body) => {
     expect(await reported('python', body)).toBe(true);
@@ -108,6 +110,16 @@ describe('#1893 Python: a query beside bound values', () => {
     ['a number by the framework', 'n = request.args.get("n", type=int)\ndb.execute(f"SELECT * FROM t WHERE id = ? LIMIT {n}", [id])'],
     ['a number in the format', 'db.execute("SELECT * FROM t WHERE id = ? LIMIT %d" % m, [id])\ndb.execute(f"SELECT * FROM t WHERE id = ? LIMIT {m:d}", [id])'],
     ['a quoted name', 'db.execute(f"SELECT * FROM t WHERE id = ? ORDER BY {quote_ident(m)}", [id])'],
+    ...['valid_query_column', 'is_raw_ok', 'rules.query_allowed', 'rules.log', 'checker.error', 'validate_execute_arg']
+      .map(check => [`a check named ${check}`, `if not ${check}(m):\n    abort(400)\nRUN`]),
+    ['a check of all values', 'errors = Schema().validate(request.args)\nif errors:\n    abort(400)\nRUN'],
+    ['a check of the request', 'validate(request)\nRUN'],
+    ['a check of each value', 'for k, v in request.args.items():\n    if v not in ALLOWED:\n        abort(400)\nRUN'],
+    ...['request.args["m"]', "request.args.get('m')", 'request.args.get("m", "")', 'request.values.get("m")']
+      .map(same => [`a list check of ${same}`, `if ${same} not in ALLOWED:\n    abort(400)\nRUN`]),
+    ['a list check through a name for the request', 'args = request.args\nif args.get("m") not in ALLOWED:\n    abort(400)\nRUN'],
+    ['a decorator that checks', '@validate_args(m=ALLOWED)\nRUN'],
+    ['a check around a closure', 'if request.args["q"] not in ALLOWED:\n    abort(400)\nrun(lambda: db.execute("SELECT * FROM t WHERE id = ? AND a = " + request.args["q"], [id]))'],
     ['a text that is set again', 'sql = "x" + m\nsql = "SELECT * FROM t WHERE a = ?"\ndb.execute(sql, [m])'],
   ])('stays quiet: %s', async (_name, body) => {
     expect(await reported('python', body)).toBe(false);
@@ -123,6 +135,7 @@ describe('#1893 Go: a query beside bound values', () => {
     ['+=', 'q := "SELECT * FROM t WHERE id = ?"\nif m != "" {\n\tq += " ORDER BY " + m\n}\ndb.Query(q, []any{id}...)'],
     ['a context', 'db.QueryContext(r.Context(), fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", m), id)'],
     ['a read in place', 'db.Exec("DELETE FROM t WHERE id = ? AND a = "+r.FormValue("a"), []any{id}...)'],
+    ['the request is used for other things', 'if r.Method != "POST" {\n\treturn\n}\nlog.Println(r.URL.Path, m)\nRUN'],
     ['a trimmed read', 'n := strings.TrimSpace(r.FormValue("n"))\ndb.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", n), id)'],
   ])('is reported: %s', async (_name, body) => {
     expect(await reported('go', body)).toBe(true);
@@ -141,6 +154,10 @@ describe('#1893 Go: a query beside bound values', () => {
     ['a default', 'if m != "a" {\n\tm = "b"\n}\nRUN'],
     ['a number check', 'if _, err := strconv.Atoi(m); err != nil {\n\treturn\n}\nRUN'],
     ['a quoted name', 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %s", pq.QuoteIdentifier(m)), id)'],
+    ...['!isValidQueryColumn(m)', '!v.ExecAllowed(m)', '!logger.Allowed(m)', '!fmt.Valid(m)', 'checkRawInput(m) != nil', 'validate(r) != nil',
+      '!slices.Contains(allowed, r.FormValue("m"))'].map(check => [`a check: ${check}`, `if ${check} {\n\treturn\n}\nRUN`]),
+    ['a check through a name for the values', 'q := r.URL.Query()\nif !slices.Contains(allowed, q.Get("m")) {\n\treturn\n}\nRUN'],
+    ['a check of each value', 'for _, v := range r.URL.Query() {\n\tif !cols[v[0]] {\n\t\treturn\n\t}\n}\nRUN'],
     ['a quoting verb', 'db.Query(fmt.Sprintf("SELECT * FROM t WHERE id = ? ORDER BY %q", m), id)'],
   ])('stays quiet: %s', async (_name, body) => {
     expect(await reported('go', body)).toBe(false);
@@ -164,6 +181,8 @@ describe('#1893 Rust: a query beside bound values', () => {
     ['a comparison', 'if m != "a" { return HttpResponse::BadRequest().finish(); }\nRUN'],
     ['a list check', 'if !ALLOWED.contains(&m.as_str()) { return HttpResponse::BadRequest().finish(); }\nRUN'],
     ['a check of each letter', 'if !m.chars().all(|c| c.is_alphanumeric()) { return HttpResponse::BadRequest().finish(); }\nRUN'],
+    ...['!valid_query_field(&m)', '!is_raw_ok(&m)', 'q.validate().is_err()', 'q.0.validate().is_err()']
+      .map(check => [`a check: ${check}`, `if ${check} { return HttpResponse::BadRequest().finish(); }\nRUN`]),
     ['a match', 'match m.as_str() { "a" => {}, _ => return HttpResponse::BadRequest().finish() }\nRUN'],
     ['a choice', 'let d = match m.as_str() { "desc" => "DESC", _ => "ASC" };\nconn.execute(&format!("SELECT * FROM t WHERE id = ?1 ORDER BY a {}", d), [id]).unwrap();'],
     ['a number', 'conn.execute(&format!("SELECT * FROM t WHERE id = ?1 LIMIT {}", q.page), [id]).unwrap();'],
@@ -171,6 +190,14 @@ describe('#1893 Rust: a query beside bound values', () => {
   ])('stays quiet: %s', async (_name, body) => {
     expect(await reported('rust', body)).toBe(false);
   });
+});
+
+it('#1893 Rust: a field that is checked while it is read stays quiet', async () => {
+  const code = PROGRAMS.rust(RUN.rust);
+  const checked = code.replace('{ m: String', '{ #[serde(deserialize_with = "only_columns")] m: String');
+  expect(checked).not.toBe(code);
+  const ir = await analyze(checked, FILES.rust, 'rust', {});
+  expect((ir.taint.flows ?? []).filter(f => f.sink_type === 'sql_injection')).toEqual([]);
 });
 
 describe('#1893: size', () => {
@@ -186,6 +213,16 @@ describe('#1893: size', () => {
     const { raw, time } = await ask(Array.from({ length: 2000 }, () => 'db.execute(f"SELECT * FROM t WHERE id = ? AND a = {m}", [id])'), 0);
     expect(raw.every(Boolean)).toBe(true);
     expect(time).toBeLessThan(10_000);
+  }, 60_000);
+
+  it('reads a Rust function with many queries once', async () => {
+    const rows = Array.from({ length: 1000 }, () => 'conn.execute(&format!("SELECT * FROM t WHERE id = ?1 AND a = {}", m), [id.clone()]).unwrap();');
+    const code = PROGRAMS.rust(rows.join('\n'));
+    const isRaw = rawQueryText((await parse(code, 'rust')).rootNode, 'rust')!;
+    const first = code.slice(0, code.indexOf('conn.execute')).split('\n').length;
+    const start = performance.now();
+    expect(rows.every((_, i) => isRaw({ method_name: 'execute', location: { line: first + i, column: 4 } }, 0))).toBe(true);
+    expect(performance.now() - start).toBeLessThan(10_000);
   }, 60_000);
 
   it('does not follow thousands of steps', async () => {
