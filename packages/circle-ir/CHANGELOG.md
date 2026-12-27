@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **JS/TS: a very long file no longer takes minutes.** Several steps read the whole file, or built a pattern for every top-level name, once per row or call, so the time grew with the square of the length. Each now works from an index of the file. The same goes for minified rows and for looking up what a call in a long file refers to. A library file of 65,000 rows takes about a quarter of the time; the results are the same.
+
 ## [4.33.0] - 2026-12-27
 
 ### Fixed

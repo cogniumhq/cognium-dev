@@ -82,8 +82,9 @@ export function constLookupTables(code: string, language: string): Set<string> {
       `|Object\\.(?:assign|defineProperty|defineProperties|setPrototypeOf)\\s*\\(\\s*${esc}\\b` +
       `|\\bdelete\\s+${esc}\\b`,
     );
-    if (write.test(code)) continue;
     if (!onlyReadByLookup(code, name, m.index! + m[1]!.length + m[0].slice(m[1]!.length).indexOf(name, 5))) continue;
+    // After the read check, which stops at the first other use: this one reads the whole file.
+    if (write.test(code)) continue;
     out.add(name);
   }
   return out;

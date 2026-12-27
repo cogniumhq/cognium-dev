@@ -2317,6 +2317,33 @@ function detectGoPackageGlobalFlows(
 }
 
 /**
+ * For a row, the `names` that stand right before one of its `=`, in the order of
+ * `names`. Only these can be written on the row, so a file with thousands of
+ * rows and top-level names is read once instead of once per name. A name may
+ * start inside a longer run of name characters, where a `\b` can match (`$`
+ * next to a letter).
+ */
+function namesBeforeEquals(names: ReadonlySet<string>): (row: string) => string[] {
+  const order = new Map([...names].map((name, i) => [name, i]));
+  let longest = 0;
+  for (const name of names) longest = Math.max(longest, name.length);
+  const isWord = (ch: string | undefined): boolean => ch !== undefined && /\w/.test(ch);
+  return row => {
+    const found = new Set<string>();
+    for (let eq = row.indexOf('='); eq >= 0; eq = row.indexOf('=', eq + 1)) {
+      let end = eq;
+      while (end > 0 && /\s/.test(row[end - 1]!)) end--;
+      for (let at = end - 1; at >= 0 && end - at <= longest && /[\w$]/.test(row[at]!); at--) {
+        if (isWord(row[at]) === isWord(row[at - 1])) continue;
+        const name = row.slice(at, end);
+        if (order.has(name)) found.add(name);
+      }
+    }
+    return [...found].sort((a, b) => order.get(a)! - order.get(b)!);
+  };
+}
+
+/**
  * cognium-dev#686 — module-level `let`/`var` written in one handler and read
  * in another. Per-function DFG cannot link these; text-scan supplement.
  */
@@ -2361,31 +2388,46 @@ function detectJsModuleScopeFlows(
   }
   const writes: ModuleWrite[] = [];
 
+  // Every pattern is built once per name, not once per name and row.
+  const esc = (name: string): string => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const once = (build: (name: string) => RegExp): ((name: string) => RegExp) => {
+    const built = new Map<string, RegExp>();
+    return name => {
+      let re = built.get(name);
+      if (!re) built.set(name, re = build(name));
+      return re;
+    };
+  };
+  const declOf = once(v => new RegExp(`\\b(?:export\\s+)?(?:let|const|var)\\s+${esc(v)}\\b`));
+  const writeOf = once(v => new RegExp(`\\b${esc(v)}\\s*=\\s*([^;]+)`));
+  const useOf = once(v => new RegExp(`(?<![A-Za-z0-9_$])${esc(v)}(?![A-Za-z0-9_$])`));
+  const writtenOn = namesBeforeEquals(moduleVars);
+  const sourceOnLine = new Map<number, (typeof sources)[number]>();
+  const sourceOfName = new Map<string, (typeof sources)[number]>();
+  for (const s of sources) {
+    if (!sourceOnLine.has(s.line)) sourceOnLine.set(s.line, s);
+    if (typeof s.variable === 'string' && !sourceOfName.has(s.variable)) sourceOfName.set(s.variable, s);
+  }
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (unreachableLines.has(i + 1)) continue;
-    for (const lhs of moduleVars) {
-      const declRe = new RegExp(
-        `\\b(?:export\\s+)?(?:let|const|var)\\s+${lhs.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`,
-      );
-      if (declRe.test(line)) continue;
-      const m = line.match(
-        new RegExp(`\\b${lhs.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*([^;]+)`),
-      );
+    for (const lhs of writtenOn(line)) {
+      if (declOf(lhs).test(line)) continue;
+      const m = line.match(writeOf(lhs));
       if (!m) continue;
       const rhs = m[1];
 
       let taintedBy: { line: number; type: string } | null = null;
-      const onLine = sources.filter(s => s.line === i + 1);
-      if (onLine.length > 0) {
-        taintedBy = { line: onLine[0].line, type: onLine[0].type };
+      const onLine = sourceOnLine.get(i + 1);
+      if (onLine) {
+        taintedBy = { line: onLine.line, type: onLine.type };
       } else if (JS_HTTP_SOURCE_RE.test(rhs)) {
         taintedBy = { line: i + 1, type: 'http_body' };
       } else {
         for (const v of sourceVarNames) {
-          const re = new RegExp(`(?<![A-Za-z0-9_$])${v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_$])`);
-          if (re.test(rhs)) {
-            const src = sources.find(s => s.variable === v);
+          if (useOf(v).test(rhs)) {
+            const src = sourceOfName.get(v);
             if (src) {
               taintedBy = { line: src.line, type: src.type };
               break;
@@ -2405,8 +2447,7 @@ function detectJsModuleScopeFlows(
     if (!sinkLineText) continue;
     for (const w of writes) {
       if (w.line >= sink.line) continue;
-      const re = new RegExp(`(?<![A-Za-z0-9_$])${w.varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_$])`);
-      if (!re.test(sinkLineText)) continue;
+      if (!useOf(w.varName).test(sinkLineText)) continue;
       flows.push({
         source_line: w.sourceLine,
         sink_line: sink.line,

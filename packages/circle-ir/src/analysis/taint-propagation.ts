@@ -2063,8 +2063,25 @@ function identifierOutsideJsonCalls(
   def: DFGDef,
   text: string | undefined,
   jsonSans: TaintSanitizer[],
+  outsideByDef: Map<number, string | null>,
 ): boolean {
   if (!text || !/^[A-Za-z_$][\w$]*$/.test(variable)) return false;
+  let outside = outsideByDef.get(def.id);
+  if (outside === undefined) outsideByDef.set(def.id, outside = textOutsideCalls(def, text, jsonSans));
+  if (outside === null) return false;
+  const re = new RegExp(
+    `(?:^|[^A-Za-z0-9_$])${variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
+  );
+  return re.test(outside);
+}
+
+/**
+ * The right-hand side of `def` in `text` without the calls of `jsonSans` and
+ * without the text of its strings, or null when none of the calls is in it. On
+ * a minified row thousands of names reach each definition, so the caller keeps
+ * the answer per definition.
+ */
+function textOutsideCalls(def: DFGDef, text: string, jsonSans: TaintSanitizer[]): string | null {
   const v = def.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const lhs = new RegExp(`(?:^|[^\\w$.])${v}\\s*(?::[^=;]+?)?=(?![=>])`).exec(text);
   const rhs = lhs ? text.slice(lhs.index + lhs[0].length) : text;
@@ -2082,11 +2099,7 @@ function identifierOutsideJsonCalls(
     }
   }
   const masked = maskSanitizerCalls(rhs, refs);
-  if (masked === rhs) return false;
-  const re = new RegExp(
-    `(?:^|[^A-Za-z0-9_$])${variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
-  );
-  return re.test(blankStringLiterals(masked));
+  return masked === rhs ? null : blankStringLiterals(masked);
 }
 
 function withoutJsonValueTransforms(
@@ -2203,6 +2216,8 @@ function propagateThroughChains(
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
   const visited = new Set<number>(queue);
+  const outsideJson = new Map<number, string | null>();
+  const outsideSanitizers = new Map<number, string | null>();
 
   while (queue.length > 0) {
     const currentDefId = queue.shift()!;
@@ -2284,8 +2299,8 @@ function propagateThroughChains(
         const keptOld = keepsOld || (!!span?.update && viaName === targetDef.variable);
         const sanitizerCalls = keptOld ? [] : jsonAtTarget.filter(s => !isPartialValueTransform(s) && !!hopText && sanitizerCalledIn(s, hopText));
         const jsonHop = [
-          ...(jsonCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, jsonCalls) ? jsonCalls : []),
-          ...(sanitizerCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, sanitizerCalls) ? sanitizerCalls : []),
+          ...(jsonCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, jsonCalls, outsideJson) ? jsonCalls : []),
+          ...(sanitizerCalls.length > 0 && !identifierOutsideJsonCalls(viaName, targetDef, hopText, sanitizerCalls, outsideSanitizers) ? sanitizerCalls : []),
         ];
         // #1778: a definition whose own line reads a source inside the
         // sanitizer is reported from that source. Another source reaching it

@@ -3138,6 +3138,12 @@ function findJavaScriptAssignmentSources(
   const assignmentRe = /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+)?(\w+)\s*=)\s*/g;
   const rhsOwnStmt = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^;}"'`])*/;
   const jsLineAt = (n: number): string | undefined => lines[n - 1];
+  const helperAnswers = new Map<string, boolean>();
+  const helperReturnsNoParam = (name: string): boolean => {
+    let answer = helperAnswers.get(name);
+    if (answer === undefined) helperAnswers.set(name, answer = jsHelperReturnsNoParam(sourceCode, name));
+    return answer;
+  };
   for (let lineNum = 0; lineNum < lines.length; lineNum++) {
     const line = lines[lineNum];
     const lineNumber = lineNum + 1;
@@ -3163,7 +3169,7 @@ function findJavaScriptAssignmentSources(
       // parameter (a literal, or a literal slot of a local array) — the request
       // value goes in but never comes out.
       const wholeCall = /^\s*([A-Za-z_$][\w$]*)\s*\([^]*\)\s*;?\s*$/.exec(rhs);
-      if (wholeCall && jsHelperReturnsNoParam(sourceCode, wholeCall[1]!)) continue;
+      if (wholeCall && helperReturnsNoParam(wholeCall[1]!)) continue;
       // #1784: `v = +req.query.limit`, `v = req.query.n | 0`: only a number or
       // a boolean made of the request value. The whole value is judged, over
       // all its lines (`v = req.query.a == null` with `? '' : req.query.b`

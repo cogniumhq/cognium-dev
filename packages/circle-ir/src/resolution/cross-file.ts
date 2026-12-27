@@ -1714,6 +1714,32 @@ export class CrossFileResolver {
     return undefined;
   }
 
+  private readonly constructedByFile = new WeakMap<CircleIR, ReadonlySet<string>>();
+
+  /**
+   * The names of a file with a def on a row that calls a constructor or a
+   * function of that name. Kept per file: receivers are looked up call by call.
+   */
+  private constructedNames(ir: CircleIR): ReadonlySet<string> {
+    let names = this.constructedByFile.get(ir);
+    if (!names) {
+      const calledOnLine = new Map<number, Set<string>>();
+      for (const call of ir.calls) {
+        const called = calledOnLine.get(call.location.line);
+        if (called) called.add(call.method_name);
+        else calledOnLine.set(call.location.line, new Set([call.method_name]));
+      }
+      const constructed = new Set<string>();
+      for (const def of ir.dfg.defs) {
+        const called = calledOnLine.get(def.line);
+        if (called && (called.has('<init>') || called.has(def.variable))) constructed.add(def.variable);
+      }
+      names = constructed;
+      this.constructedByFile.set(ir, names);
+    }
+    return names;
+  }
+
   /**
    * Infer the type of a receiver variable
    */
@@ -1730,18 +1756,9 @@ export class CrossFileResolver {
     // Check file's IR for variable declarations
     const ir = this.fileIRs.get(fromFile);
     if (ir) {
-      // Look in DFG defs for type hints
-      for (const def of ir.dfg.defs) {
-        if (def.variable === receiver) {
-          // Try to find type from calls at this line
-          const callsAtLine = ir.calls.filter(c => c.location.line === def.line);
-          for (const call of callsAtLine) {
-            // Constructor call?
-            if (call.method_name === receiver || call.method_name === '<init>') {
-              return this.symbolTable.resolveTypeName(receiver, fromFile);
-            }
-          }
-        }
+      // Look in DFG defs for type hints: a constructor call on the def's line.
+      if (this.constructedNames(ir).has(receiver)) {
+        return this.symbolTable.resolveTypeName(receiver, fromFile);
       }
     }
 

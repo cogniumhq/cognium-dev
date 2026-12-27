@@ -16,7 +16,6 @@ export function jsHelperReturnsNoParam(sourceCode: string, rawName: string): boo
   const name = rawName.replace(/\$/g, '\\$');
   const decls = [...sourceCode.matchAll(new RegExp(`\\bfunction\\s+${name}\\s*\\(([^)]*)\\)\\s*\\{`, 'g'))];
   if (decls.length !== 1) return false;
-  if (new RegExp(`(?:const|let|var)\\s+${name}\\s*=`).test(sourceCode)) return false;
   const open = (decls[0].index ?? 0) + decls[0][0].length - 1;
   let depth = 0;
   let close = -1;
@@ -45,7 +44,8 @@ export function jsHelperReturnsNoParam(sourceCode: string, rawName: string): boo
     const el = elems[Number(slot[2])];
     if (el === undefined || !literal.test(el)) return false;
   }
-  return true;
+  // Last, because it reads the whole file and few helpers get this far.
+  return !new RegExp(`(?:const|let|var)\\s+${name}\\s*=`).test(sourceCode);
 }
 
 /** Calls whose result is always a number, whatever the argument. */
@@ -166,9 +166,6 @@ export function jsHelperReturnsNumber(sourceCode: string, rawName: string): bool
   );
   const decls = [...sourceCode.matchAll(decl)];
   if (decls.length !== 1) return false;
-  if (new RegExp(`\\b(?:let|var)\\s+${name}\\s*=|(?<![\\w$.])${name}\\s*=(?![=>])[^=]`).test(
-    sourceCode.slice(0, decls[0]!.index) + sourceCode.slice(decls[0]!.index! + decls[0]![0].length),
-  )) return false;
   const open = decls[0]!.index! + decls[0]![0].length - 1;
   const close = closeAt(sourceCode, open);
   if (close < 0) return false;
@@ -188,5 +185,9 @@ export function jsHelperReturnsNumber(sourceCode: string, rawName: string): bool
     if (after.startsWith('\n') && !/^\s*(?:[}A-Za-z_$]|$)/.test(after)) return false;
     if (!isNumericExpr(m[1]!, body, params, 0)) return false;
   }
-  return returns > 0;
+  if (returns === 0) return false;
+  // Last, because it reads the whole file: a second write to the name.
+  return !new RegExp(`\\b(?:let|var)\\s+${name}\\s*=|(?<![\\w$.])${name}\\s*=(?![=>])[^=]`).test(
+    sourceCode.slice(0, decls[0]!.index) + sourceCode.slice(decls[0]!.index! + decls[0]![0].length),
+  );
 }

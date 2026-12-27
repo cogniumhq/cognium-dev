@@ -259,12 +259,11 @@ interface WindowScan {
 }
 
 function scanWindow(
-  code: string,
+  lines: readonly string[],
   language: string,
   startLine: number,
   endLine: number,
 ): WindowScan {
-  const lines = code.split('\n');
   const lo = Math.max(0, startLine - 1);
   const hi = Math.min(lines.length, endLine);
   const out: WindowScan = { vary: false, auth: false };
@@ -369,6 +368,7 @@ export class CacheNoVaryPass implements AnalysisPass<CacheNoVaryResult> {
       });
     };
 
+    const lines = code.split('\n');
     for (const [handlerKey, calls] of callsByHandler) {
       const handler = handlerKey === '<top>' ? null : handlerKey;
 
@@ -404,7 +404,7 @@ export class CacheNoVaryPass implements AnalysisPass<CacheNoVaryResult> {
       const winStart = Math.max(1, minLine - 5);
       const winEnd = maxLine + 5;
 
-      const winScan = scanWindow(code, language, winStart, winEnd);
+      const winScan = scanWindow(lines, language, winStart, winEnd);
       if (winScan.cachePublic) cachePublicHits.push(winScan.cachePublic);
       const vary = varyFromCalls || winScan.vary;
       const auth = authFromCalls || winScan.auth;
