@@ -1183,19 +1183,45 @@ function catchBindingNames(code: string | undefined): Set<string> {
   return new Set(binding.match(/[A-Za-z_$][\w$]*/g) ?? []);
 }
 
+/** Argument inside `new Error(…)` when `expr` is only that constructor call. */
+function jsNewErrorArg(expr: string): string | undefined {
+  const trimmed = expr.trim();
+  if (!trimmed.startsWith('new Error(')) return undefined;
+  const open = trimmed.indexOf('(');
+  let depth = 0;
+  for (let i = open; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return trimmed.slice(open + 1, i).trim();
+    }
+  }
+  return undefined;
+}
+
 /** cognium-dev#1958: `throw new Error(cmd)` → `catch (e)` on one trimmed line. */
 function jsThrowCatchRelayHop(lineCode: string | undefined, via: string): boolean {
   if (!lineCode || !via) return false;
-  const m = /\btry\s*\{([^}]*)\}\s*catch/.exec(lineCode);
-  if (!m) return false;
-  const tryBody = m[1]!;
+  const tryIdx = lineCode.search(/\btry\s*\{/);
+  if (tryIdx < 0) return false;
+  const catchIdx = lineCode.indexOf('catch', tryIdx);
+  if (catchIdx < 0) return false;
+  const brace = lineCode.indexOf('{', tryIdx);
+  if (brace < 0 || brace >= catchIdx) return false;
+  const tryBody = lineCode.slice(brace + 1, catchIdx).replace(/\}$/, '');
   const id = via.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const asRead = new RegExp(`(?<![\\w$.])${id}(?![\\w$])`);
-  for (const tm of tryBody.matchAll(/\bthrow\s+([^;]+)/g)) {
-    let expr = tm[1]!.trim();
-    const errArg = /^new\s+Error\s*\(\s*([^)]*)\)\s*$/.exec(expr);
-    if (errArg) expr = errArg[1]!.trim();
-    if (asRead.test(expr)) return true;
+  let searchFrom = 0;
+  while (searchFrom < tryBody.length) {
+    const throwIdx = tryBody.indexOf('throw', searchFrom);
+    if (throwIdx < 0) break;
+    const semi = tryBody.indexOf(';', throwIdx);
+    const expr = tryBody.slice(throwIdx + 5, semi < 0 ? tryBody.length : semi).trim();
+    const errArg = jsNewErrorArg(expr);
+    const payload = errArg ?? expr;
+    if (asRead.test(payload)) return true;
+    searchFrom = throwIdx + 5;
   }
   return false;
 }
@@ -1210,10 +1236,13 @@ function jsThrowCatchRelays(lines: readonly string[]): JsThrowCatchRelay[] {
   const out: JsThrowCatchRelay[] = [];
   for (let i = 0; i < lines.length; i++) {
     const row = lines[i]!;
-    const inline = /\btry\s*\{[^}]*\bthrow\s+new\s+Error\s*\(\s*([A-Za-z_$][\w$]*)\s*\)[^}]*\}\s*catch\s*\(\s*([A-Za-z_$][\w$]*)/.exec(row);
-    if (inline) {
-      out.push({ payloadVar: inline[1]!, catchLine: i + 1, catchVar: inline[2]! });
-      continue;
+    if (/\btry\s*\{/.test(row) && /\}\s*catch\s*\(/.test(row)) {
+      const inlineThrow = /\bthrow\s+new\s+Error\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/.exec(row);
+      const inlineCatch = /\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/.exec(row);
+      if (inlineThrow && inlineCatch) {
+        out.push({ payloadVar: inlineThrow[1]!, catchLine: i + 1, catchVar: inlineCatch[1]! });
+        continue;
+      }
     }
     const thrown = /\bthrow\s+new\s+Error\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/.exec(row);
     if (!thrown) continue;
