@@ -4,9 +4,13 @@
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/analyzer.js';
+import { lazyJsBindings } from '../../src/analysis/js-bindings.js';
+import { jsOtherVariable } from '../../src/analysis/js-other-variable.js';
+import { initParser, parse } from '../../src/core/parser.js';
 
 beforeAll(async () => {
   await initAnalyzer();
+  await initParser();
 });
 
 const FIRST = `const n = req.query.n;
@@ -59,8 +63,30 @@ describe('#1963: locals of one name in two handlers', () => {
     ['a list of the file', "for (const n of queue) {\n    exec('ls ' + n);\n  }", 'const n = req.query.n;\n  queue.push(n);\n  res.json({});', 'const queue = [];'],
     ['a variable of the file, by another name', "const n = last;\n  exec('ls ' + n);", 'const n = req.query.n;\n  last = n;\n  res.json({});', "let last = '';"],
     ['a function that gives it back', "const n = getLast();\n  exec('ls ' + n);", 'const n = req.query.n;\n  setLast(n);\n  res.json({});', "let last = '';\nfunction setLast(v) { last = v; }\nfunction getLast() { return last; }"],
+    ['a field of the file behind two functions', "const n = load();\n  exec('ls ' + n);", 'const n = req.query.n;\n  save(n);\n  res.json({});', 'const box = {};\nfunction save(v) { box.x = v; }\nfunction load() { return box.x; }'],
+    ['a list filled two functions away', "const n = queue[0];\n  exec('ls ' + n);", 'const n = req.query.n;\n  keep(n);\n  res.json({});', 'const queue = [];\nconst add = (v) => queue.push(v);\nconst keep = (v) => add(v);'],
+    ['a field set by Object.assign', "const n = res.locals.item;\n  exec('ls ' + n);", 'const n = req.query.n;\n  Object.assign(res.locals, { item: n });\n  next();', undefined],
     ['a read of the whole request', "const n = getCmd(req);\n  exec('ls ' + n);", undefined, "const { getCmd } = require('./cmd');"],
   ])('stays reported: %s', async (_name, second, first, above) => {
     expect(await reports(second, first, above)).toBe(true);
   });
+});
+
+describe('#1963: time', () => {
+  it('asks about every pair of many handlers that read one list', async () => {
+    const count = 1600;
+    const handlers = Array.from({ length: count }, (_, i) => i % 2
+      ? `app.get('/h${i}', (req, res) => {\n  const n = req.query.n;\n});`
+      : `app.get('/h${i}', (req, res) => {\n  const n = LIST[0]; exec(n);\n});`);
+    const tree = await parse(['const LIST = [1];', ...handlers].join('\n'), 'javascript');
+    const isOther = jsOtherVariable(lazyJsBindings(tree.rootNode));
+    const start = performance.now();
+    let others = 0;
+    for (let source = 1; source < count; source += 2) {
+      for (let sink = 0; sink < count; sink += 2) if (isOther('n', 3 * source + 3, 3 * sink + 3)) others++;
+    }
+    expect(others).toBe((count / 2) ** 2);
+    // 640,000 pairs: one second; with a walk over the uses of `LIST` for each, 80.
+    expect(performance.now() - start).toBeLessThan(15_000);
+  }, 180_000);
 });
