@@ -12,6 +12,7 @@ import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.j
 import type { TaintConfig } from '../../types/config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import { analyzeTaint } from '../taint-matcher.js';
+import { windowMessageHandlers, withWindowMessageSources } from '../js-message-events.js';
 import { getLanguagePlugin } from '../../languages/index.js';
 import { createWithJdkTypes } from '../../resolution/type-hierarchy.js';
 
@@ -103,7 +104,9 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
     }
 
     return {
-      sources: taint.sources,
+      sources: language === 'javascript' || language === 'typescript'
+        ? withWindowMessageSources(taint.sources, windowMessageHandlers(code))
+        : taint.sources,
       sinks: taint.sinks,
       sanitizers: taint.sanitizers ?? [],
       sanitizerMethods,
