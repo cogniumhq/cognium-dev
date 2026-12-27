@@ -123,7 +123,7 @@ import { mergeHtmlResults } from './analysis/html/html-merge.js';
 import { gateJsxUrlAttributeFlows, reactBlocksJavascriptUrls } from './analysis/jsx-url-attribute-gate.js';
 import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { lazyJsBindings } from './analysis/js-bindings.js';
-import { jsCheckedValues } from './analysis/js-checked-value.js';
+import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
@@ -1689,6 +1689,7 @@ async function analyzeFile(
     language === 'java' || language === 'python'
       ? guardedValues(tree.rootNode, language, isImplicitlyAnchoredAllowlistRegex) : undefined,
     options.pythonStarNames?.get(filePath),
+    jsNames && jsCommandTakesAsProgram(jsNames),
   ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
   // with the curated <Class>#<method> registry (configs/sink-semantics.json).
