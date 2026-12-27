@@ -19,6 +19,8 @@ export interface JsBinding {
   exported?: string;
   /** A parameter: the function (or `catch`) it belongs to. A loop variable: the `for … of` / `for … in`. */
   owner?: SyntaxNode;
+  /** A function, class or enum: where it is declared. */
+  declaration?: SyntaxNode;
   /** Where the name can be used: a function, a block, a loop or the whole file. */
   scope: SyntaxNode;
   /** Where the name stands besides its declaration. */
@@ -195,10 +197,10 @@ export class JsBindings {
     } else if (FUNCTIONS.has(node.type)) {
       for (const field of ['parameters', 'parameter']) for (const n of patternNames(node.childForFieldName(field))) bind(node, n, 'param').owner = node;
       const name = node.childForFieldName('name');
-      if (name?.type === 'identifier') bind(node.type.endsWith('_declaration') ? this.scopeOf(node) : node, name, 'function');
+      if (name?.type === 'identifier') bind(node.type.endsWith('_declaration') ? this.scopeOf(node) : node, name, 'function').declaration ??= node;
     } else if (/^(?:abstract_)?class_declaration$|^enum_declaration$/.test(node.type)) {
       const name = node.childForFieldName('name');
-      if (name) bind(this.scopeOf(node), name, 'class');
+      if (name) bind(this.scopeOf(node), name, 'class').declaration ??= node;
     }
   }
 }

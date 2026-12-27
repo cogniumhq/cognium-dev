@@ -2065,6 +2065,25 @@ function startsStatementOnConditionRow(def: DFGDef, lineText: (line: number) => 
   return depth === 0 && BEFORE_STATEMENT.test(before);
 }
 
+/** Does a line read `via` only beside the value that it gives `def`? */
+function valueLacksUse(def: DFGDef, via: string, lineText: (line: number) => string | undefined, jsLike: boolean): boolean {
+  // #490: the graph links a use to every definition on its line; on a line
+  // with a second statement the link holds only when the use is in the
+  // definition's own statement.
+  const code = lineText(def.line)?.trim();
+  if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, def.variable, via)) return true;
+
+  // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
+  // condition and the definition on one line; what only the condition reads
+  // is not in the value.
+  if (!jsLike || via === def.variable
+    || !(BRANCH_ROW.test(lineText(def.line) ?? '') || startsStatementOnConditionRow(def, lineText))) return false;
+  const value = defValueSpan(def, lineText);
+  const text = value && !value.open ? maskJsLiterals(value.text) : undefined;
+  // A `/` may start a pattern whose brackets end the value too early.
+  return text !== undefined && !text.includes('/') && !readsName(text.replaceAll('...', ' '), via);
+}
+
 /**
  * Propagate taint through def-use chains.
  * Accepts a pre-computed chainsByFromDef index (from CodeGraph) — no internal
@@ -2098,6 +2117,16 @@ function propagateThroughChains(
     if (t.sourceLine === t.line) seededOnOwnLine.add(t.defId);
   }
 
+  // Does the value of a definition leave out what its line reads? A name with
+  // many definitions reaches each of them from all the ones before.
+  const unread = new Map<string, boolean>();
+  const isUnread = (def: DFGDef, via: string, lineAt: (line: number) => string | undefined): boolean => {
+    const key = `${def.id}:${via}`;
+    let known = unread.get(key);
+    if (known === undefined) unread.set(key, (known = valueLacksUse(def, via, lineAt, jsLike)));
+    return known;
+  };
+
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
   const visited = new Set<number>(queue);
@@ -2119,24 +2148,7 @@ function propagateThroughChains(
       // into the catch binding.
       if (jsLike && isInlineCatchBinding(targetDef, lineText?.(targetDef.line))) continue;
 
-      // #490: the graph links a use to every definition on its line; on a line
-      // with a second statement the link holds only when the use is in the
-      // definition's own statement.
-      if (chain.via && lineText) {
-        const code = lineText(targetDef.line)?.trim();
-        if (code && hasSecondStatement(code) && lineDefinitionLacksUse(code, targetDef.variable, chain.via)) continue;
-      }
-
-      // #1914: `if (req.query.long) { sql = 'SELECT ' + id; } else {` puts the
-      // condition and the definition on one line; what only the condition reads
-      // is not in the value.
-      if (jsLike && chain.via && lineText && chain.via !== targetDef.variable
-        && (BRANCH_ROW.test(lineText(targetDef.line) ?? '') || startsStatementOnConditionRow(targetDef, lineText))) {
-        const value = defValueSpan(targetDef, lineText);
-        const code = value && !value.open ? maskJsLiterals(value.text) : undefined;
-        // A `/` may start a pattern whose brackets end the value too early.
-        if (code !== undefined && !code.includes('/') && !readsName(code.replaceAll('...', ' '), chain.via)) continue;
-      }
+      if (chain.via && lineText && isUnread(targetDef, chain.via, lineText)) continue;
 
       // #1773: `marks = ids.map(() => '?').join(',')` keeps none of `ids`;
       // `cells = ids.map(escapeHtml)` keeps it only for the sinks `escapeHtml`
