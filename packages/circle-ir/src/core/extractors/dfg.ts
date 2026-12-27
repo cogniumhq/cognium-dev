@@ -353,6 +353,12 @@ function buildJavaScriptDFG(tree: Tree, cache?: NodeCache): DFG {
   }
 }
 
+/** Statements that hold other statements: read as those of a function body, also at the top of a file. */
+const JS_BLOCK_STATEMENTS: ReadonlySet<string> = new Set([
+  'if_statement', 'for_statement', 'for_in_statement', 'while_statement', 'do_statement',
+  'try_statement', 'switch_statement', 'statement_block', 'labeled_statement', 'with_statement',
+]);
+
 function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
   const defs: DFGDef[] = [];
   const uses: DFGUse[] = [];
@@ -455,13 +461,19 @@ function buildJavaScriptDFGBody(tree: Tree, cache?: NodeCache): DFG {
     }
   }
 
-  // Process top-level expression statements (e.g., eval(payload), func calls)
-  // These are not inside any function body, so they need explicit handling
-  const topLevelStmts = tree.rootNode.children.filter(
-    node => node.type === 'expression_statement'
-  );
-  for (const stmt of topLevelStmts) {
-    const expr = stmt.child(0);
+  // Process the other top-level statements in the order they are written:
+  // expression statements (eval(payload), func calls) and blocks (#1923). They
+  // are not inside any function body, so they need explicit handling.
+  for (const stmt of tree.rootNode.children) {
+    if (!stmt) continue;
+    if (JS_BLOCK_STATEMENTS.has(stmt.type)) {
+      const result = processStatement(stmt, defIdCounter, useIdCounter, scopeStack, true, { defs, uses });
+      addResult(defs, uses, result);
+      defIdCounter = result.nextDefId;
+      useIdCounter = result.nextUseId;
+      continue;
+    }
+    const expr = stmt.type === 'expression_statement' ? stmt.child(0) : null;
     if (expr) {
       const result = processExpression(expr, defIdCounter, useIdCounter, scopeStack, true);
       defs.push(...result.defs);
@@ -974,7 +986,7 @@ function processStatement(
       // block of an `if` / `else` / loop / `try` may not, so (#582) its defs are
       // carried out as alternates, as for Java (#692).
       const alwaysRuns = stmt.parent?.type === 'block' || stmt.parent?.type === 'synchronized_statement' ||
-        (isJavaScript && stmt.parent?.type === 'statement_block');
+        (isJavaScript && (stmt.parent?.type === 'statement_block' || stmt.parent?.type === 'program'));
       lastPoppedBlock = popped;
       carryBranchDefsOut(popped, scopeStack, alwaysRuns);
       break;

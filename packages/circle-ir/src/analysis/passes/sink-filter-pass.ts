@@ -16,7 +16,10 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { builtStatementReader } from '../python-sql-builder.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
+import { laterArgumentRows } from '../argument-rows.js';
+import { namesOutsideSanitizers } from '../js-sanitized-operands.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
 import { balancedEnd, expressionAt, skipLiteral } from './_source-text.js';
@@ -55,6 +58,7 @@ import {
   type JsGuardedNames,
   type JsGuardLines,
   type JsGuardTaint,
+  type JsGuardTaintScope,
   type JsRejectGuard,
 } from '../js-guard-lines.js';
 import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
@@ -2374,7 +2378,7 @@ function regexBodyAdmitsPercent(src: string): boolean {
  *   `if (!p.success) { … return|throw; … }`; `p.data` then carries the
  *   guarded value.
  */
-function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint): JsGuardLines {
+function jsAnchoredAllowlistRejectGuardedLines(code: string, scope: JsGuardTaintScope): JsGuardLines {
   const guards: JsRejectGuard[] = [];
   const lines = code.split('\n');
   const codeLines = jsCodeLines(lines);
@@ -2454,7 +2458,8 @@ function jsAnchoredAllowlistRejectGuardedLines(code: string, taint: JsGuardTaint
   }
   // #1856: a guard covers only the lines that read what it tested (or a value
   // made only of it) and no other request value or tainted name.
-  return jsGuardCoveredLines(lines, guards, taint);
+  const taint = jsGuardTaint(code, scope.tracked, scope.sources, scope.readsSource);
+  return jsGuardCoveredLines(lines, guards, taint, { code, ...scope });
 }
 
 /** Is all of `expr` one `io.BytesIO(…)`? */
@@ -2495,6 +2500,35 @@ function pythonDirectoryByName(sink: TaintSink, calls: readonly CallInfo[], code
 
 const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|orig_filename|iterdir|zipfile\s*\.\s*Path)\b/;
 
+/** The functions of a Python file (comments and strings blanked): the text up to the `)` of the parameters, and the first and last line. */
+function pythonFunctionRanges(blank: string): Array<{ head: string; from: number; to: number }> {
+  const rows: Array<{ start: number; indent: number }> = [];
+  let depth = 0;
+  let start = 0;
+  let continued = false;
+  for (const text of blank.split('\n')) {
+    // A row that is empty, or goes on inside a bracket or after a backslash, ends no function.
+    const goesOn = depth > 0 || continued;
+    rows.push({ start, indent: goesOn || text.trim() === '' ? Infinity : text.length - text.trimStart().length });
+    continued = /\\\r?$/.test(text);
+    for (const c of text) {
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if ((c === ')' || c === ']' || c === '}') && depth > 0) depth--;
+    }
+    start += text.length + 1;
+  }
+  const out: Array<{ head: string; from: number; to: number }> = [];
+  let row = 0;
+  for (const m of blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)) {
+    while (row + 1 < rows.length && rows[row + 1]!.start <= m.index) row++;
+    // A bracket that stays open was not read right (`f"{len("(")}"` of Python 3.12): then nothing ends the function.
+    let to = depth > 0 ? rows.length : row + 1;
+    while (to < rows.length && rows[to]!.indent > rows[row]!.indent) to++;
+    out.push({ head: blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)), from: row + 1, to });
+  }
+  return out;
+}
+
 /**
  * A test for "this expression is `io.BytesIO(…)`, or a name that is only ever
  * set to one", for one file. Undefined when the file reads the names in an
@@ -2502,19 +2536,24 @@ const PY_ARCHIVE_NAMES_RE = /\b(?:namelist|infolist|filelist|NameToInfo|getinfo|
  * opens the archive is where that is reported, wherever it was read from.
  * `extractall` cleans the names itself.
  */
-function pythonMemoryFiles(source: string): ((expr: string) => boolean) | undefined {
+function pythonMemoryFiles(source: string): ((expr: string, atLine: number) => boolean) | undefined {
   const code = pythonCodeOnly(source, 'keep');
   const blank = pythonCodeOnly(source);
   if (PY_ARCHIVE_NAMES_RE.test(blank)) return undefined;
   const valuesOf = pythonNameValues(blank);
-  const heads = [...blank.matchAll(/\bdef[ \t]+\w+[ \t]*\(/g)].map(m => blank.slice(m.index, balancedEnd(blank, m.index + m[0].length - 1)))
-    .concat([...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]));
-  const isParameter = (name: string): boolean => heads.some(head => new RegExp(`\\b${name}\\b`).test(head));
-  return expr => {
+  // The parameters of a function count in its body, also in a function inside it; those of a lambda in the whole file.
+  const defs = pythonFunctionRanges(blank);
+  const lambdas = [...blank.matchAll(/\blambda\b[^:\n]*/g)].map(m => m[0]);
+  const isParameterAt = (name: string, atLine: number): boolean => {
+    const named = new RegExp(`\\b${name}\\b`);
+    return lambdas.some(head => named.test(head))
+      || defs.some(def => def.from <= atLine && atLine <= def.to && named.test(def.head));
+  };
+  return (expr, atLine) => {
     if (isBytesIO(expr.trim())) return true;
     if (!/^[A-Za-z_]\w*$/.test(expr)) return false;
     const values = valuesOf(expr);
-    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameter(expr);
+    return !!values && values.length > 0 && values.every(at => isBytesIO(expressionAt(code, at).trim())) && !isParameterAt(expr, atLine);
   };
 }
 
@@ -2624,7 +2663,7 @@ function jsSsrfHostGuardedLines(
     }
     guards.push({ startLine: i, endLine, names: [guardedVar] });
   }
-  return jsGuardCoveredLines(lines, guards, taint, focus);
+  return jsGuardCoveredLines(lines, guards, taint, undefined, focus);
 }
 
 /** Options of an HTTP client that form the request's target (#1867). */
@@ -4041,12 +4080,21 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
       const sourceLines = ctx.code.split('\n');
 
+      const callsOfSink = (sink: TaintSink): CallInfo[] =>
+        (callsByLine.get(sink.line) ?? []).filter(c => !sink.method || c.method_name === sink.method.split('.').pop());
+
+      // A same-file helper named like a sanitizer that does not cover where its
+      // result is written.
+      const holdsUncovering = (row: number): boolean => (callsByLine.get(row) ?? []).some(c =>
+        !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
+        && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
+
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
-        const sinkLineText = sourceLines[sink.line - 1] ?? '';
+        const ownRow = sourceLines[sink.line - 1] ?? '';
 
         // 6a-pre. Probe / codegen text that only mentions `.innerHTML =` in literals (#1652).
-        if (jsInnerHtmlSinkTextOnlyInStringLiterals(sinkLineText)) return false;
+        if (jsInnerHtmlSinkTextOnlyInStringLiterals(ownRow)) return false;
 
         // 6a. If a sanitizer is used on this line, suppress the finding.
         // The sanitizer covers its own operand. A source operand that is
@@ -4054,10 +4102,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // A same-file helper named like one (`escapeHtml`) that does not cover
         // where its result is written (a DOM-text escape inside `alt="…"`) is
         // not a sanitizer here: the flow decides.
-        const uncovering = (callsByLine.get(sink.line) ?? []).some(c =>
-          !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
-          && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
-        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(sinkLineText))) {
+        const uncovering = holdsUncovering(sink.line);
+        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
@@ -4068,6 +4114,27 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           );
           if (!rawOperand) return false;
         }
+
+        // #1924: from here on, the arguments written below the sink's row
+        // (`document.write(⏎ html⏎ )`) count with it, the rows as one line.
+        const rowsByCall = callsOfSink(sink).map(c => ({ call: c, rows: laterArgumentRows(c, sourceLines) })).filter(({ rows }) => rows.size > 0);
+        const laterRows = [...new Set(rowsByCall.flatMap(({ rows }) => [...rows.values()].flat()))].sort((a, z) => a - z);
+
+        // As 6a, for a sanitizer on one of those rows: nothing but what it
+        // returns is written (`res.send(⏎ escapeHtml(name)⏎ )`).
+        if (laterRows.length > 0 && !uncovering && !laterRows.some(holdsUncovering)) {
+          let sanitized = false;
+          let raw = false;
+          for (const arg of rowsByCall.flatMap(({ call }) => call.arguments)) {
+            const text = arg.expression ?? '';
+            const names = namesOutsideSanitizers(text, JS_XSS_SANITIZERS);
+            if (names) sanitized = true;
+            raw ||= names ? names.length > 0 : !/^\s*(?:'[^']*'|"[^"]*"|`[^`$]*`|[\d.]*)\s*$/.test(text);
+          }
+          if (sanitized && !raw) return false;
+        }
+
+        const sinkLineText = [ownRow, ...laterRows.map(row => (sourceLines[row - 1] ?? '').trim())].join(' ');
 
         // 6b. If the RHS is a pure string literal, suppress (e.g., `.innerHTML = "<div>Hello</div>"`)
         //     Match: `.innerHTML = "..."` or `.innerHTML = '...'` or `.innerHTML = `...``
@@ -5263,10 +5330,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // the guarded (or one-hop derived) variable.
     if (['javascript', 'typescript'].includes(language)) {
       // The tracked names, and every name a source assigns (`const m = req.get('x-m')`).
-      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code, jsGuardTaint(
-        ctx.code, langSources.jsTaintedVars.keys(), sources,
-        text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
-      ));
+      const guardScope: JsGuardTaintScope = {
+        tracked: langSources.jsTaintedVars.keys(),
+        trackedAt: langSources.jsTaintedIntroLines,
+        sources,
+        readsSource: text => JS_TAINTED_PATTERNS.some(p => p.pattern.test(text)),
+      };
+      const allowlistGuarded = jsAnchoredAllowlistRejectGuardedLines(ctx.code, guardScope);
       const CREDITED: SinkType[] = [
         'command_injection',
         'xpath_injection',
@@ -5594,6 +5664,15 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       });
     }
 
+    // Stage 18b — Python: a statement built with SQLAlchemy binds its values.
+    if (language === 'python' && filtered.some(sink => sink.type === 'sql_injection' && sink.method === 'execute')) {
+      const isBuilt = builtStatementReader(ctx.code);
+      if (isBuilt) {
+        filtered = filtered.filter(sink =>
+          sink.type !== 'sql_injection' || sink.method !== 'execute' || !isBuilt(sink.line));
+      }
+    }
+
     // Stage 19 — Python sql_injection regex-allowlist-quoter wrapper
     // suppression. (cognium-dev #215 — Sprint 53; port of Java Stage 15)
     //
@@ -5667,7 +5746,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       filtered = filtered.filter(sink => {
         if (!inMemory || sink.type !== 'path_traversal' || sink.method !== 'ZipFile') return true;
         const opened = calls.filter(c => c.location.line === sink.line && c.method_name === 'ZipFile');
-        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? ''));
+        return opened.length === 0 || !opened.every(c => inMemory(c.arguments[0]?.expression ?? '', sink.line));
       });
     }
 
