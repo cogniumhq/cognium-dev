@@ -24,31 +24,69 @@ export function sameNode(a: Node | null | undefined, b: Node | null | undefined)
   return !!a && !!b && a.startIndex === b.startIndex && a.endIndex === b.endIndex && a.type === b.type;
 }
 
-/** Per tree: node id → the nearest function that encloses it, or null (`jsEnclosingFunction`). */
-const enclosingByTree = new WeakMap<Tree, Map<number, Node | null>>();
+interface FunctionRange { start: number; end: number; node: Node; outer: number }
+
+/** Per tree: its functions in the order they start, each with the index of the one around it (`jsEnclosingFunction`). */
+const functionsByTree = new WeakMap<Tree, FunctionRange[]>();
+
+function functionsOf(tree: Tree): FunctionRange[] {
+  let found = functionsByTree.get(tree);
+  if (found) return found;
+  found = [];
+  // One walk with a cursor, which makes a `Node` for the functions only: a
+  // `Node` for each part of the file keeps the whole tree in memory (#1921).
+  const isFunction = new Map<number, boolean>();
+  const open: number[] = [];
+  const cursor = tree.walk();
+  for (let down = true; ;) {
+    if (down) {
+      const id = cursor.nodeTypeId;
+      let is = isFunction.get(id);
+      if (is === undefined) isFunction.set(id, is = JS_FUNCTION_NODES.has(cursor.nodeType));
+      if (is) {
+        const node = cursor.currentNode;
+        while (open.length > 0 && found[open[open.length - 1]!]!.end <= node.startIndex) open.pop();
+        found.push({ start: node.startIndex, end: node.endIndex, node, outer: open[open.length - 1] ?? -1 });
+        open.push(found.length - 1);
+      }
+      if (cursor.gotoFirstChild()) continue;
+    }
+    if (cursor.gotoNextSibling()) { down = true; continue; }
+    if (!cursor.gotoParent()) break;
+    down = false;
+  }
+  cursor.delete();
+  functionsByTree.set(tree, found);
+  return found;
+}
 
 /**
  * The nearest function node that encloses `node` (not `node` itself), or null
- * at the top level. Read from one walk of the tree down from its root: going
+ * at the top level. Found by position among the functions of the tree: going
  * up through `parent` costs a walk down from the root for each step, which
  * made a long `else if` chain cubic (cognium-dev#1888).
  */
 export function jsEnclosingFunction(node: Node): Node | null {
-  let byId = enclosingByTree.get(node.tree);
-  if (!byId) {
-    byId = new Map();
-    const stack: Array<[Node, Node | null]> = [[node.tree.rootNode, null]];
-    while (stack.length > 0) {
-      const [at, enclosing] = stack.pop()!;
-      byId.set(at.id, enclosing);
-      const inner = JS_FUNCTION_NODES.has(at.type) ? at : enclosing;
-      for (const child of at.children) if (child) stack.push([child, inner]);
-    }
-    enclosingByTree.set(node.tree, byId);
+  const start = node.startIndex;
+  const end = node.endIndex;
+  if (start === end) {
+    // A token the parser put in: at the edge of a function, its position does not say on which side.
+    for (let p = node.parent; p; p = p.parent) if (JS_FUNCTION_NODES.has(p.type)) return p;
+    return null;
   }
-  const found = byId.get(node.id);
-  if (found !== undefined) return found;
-  for (let p = node.parent; p; p = p.parent) if (JS_FUNCTION_NODES.has(p.type)) return p;
+  const functions = functionsOf(node.tree);
+  let low = -1;
+  let high = functions.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >> 1;
+    if (functions[mid]!.start <= start) low = mid; else high = mid - 1;
+  }
+  while (low >= 0) {
+    const f = functions[low]!;
+    // A function of the same extent is `node` itself or stands inside it.
+    if (f.end >= end && (f.start < start || f.end > end)) return f.node;
+    low = f.outer;
+  }
   return null;
 }
 

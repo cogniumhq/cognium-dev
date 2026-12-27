@@ -667,6 +667,8 @@ function processStatement(
   scopeStack: Map<string, number>[],
   isJavaScript: boolean,
   out?: BlockOut,
+  /** The type of the node `stmt` stands in, when the caller knows it. */
+  parentType?: string,
 ): BlockResult {
   const defs: DFGDef[] = out?.defs ?? [];
   const uses: DFGUse[] = out?.uses ?? [];
@@ -771,7 +773,7 @@ function processStatement(
       let armA: Map<string, number> | null = null;
       let armB: Map<string, number> | null = null;
       if (consequence) {
-        const result = processArm(consequence, defId, useId, scopeStack, isJavaScript, { defs, uses });
+        const result = processArm(consequence, stmt, defId, useId, scopeStack, isJavaScript, { defs, uses });
         armA = result.popped;
         addResult(defs, uses, result);
         defId = result.nextDefId;
@@ -779,7 +781,7 @@ function processStatement(
       }
 
       if (alternative) {
-        const result = processArm(alternative, defId, useId, scopeStack, isJavaScript, { defs, uses });
+        const result = processArm(alternative, stmt, defId, useId, scopeStack, isJavaScript, { defs, uses });
         armB = result.popped;
         addResult(defs, uses, result);
         defId = result.nextDefId;
@@ -908,7 +910,7 @@ function processStatement(
       if (body) {
         const topAlts = alternateDefs.get(currentScope(scopeStack));
         const before = new Map([...topAlts ?? []].map(([name, ids]) => [name, [...ids]]));
-        const result = processArm(body, defId, useId, scopeStack, isJavaScript);
+        const result = processArm(body, stmt, defId, useId, scopeStack, isJavaScript);
         defs.push(...result.defs);
         uses.push(...result.uses);
         defId = result.nextDefId;
@@ -985,8 +987,9 @@ function processStatement(
       // JS: a bare `{ … }` inside a statement_block likewise always runs; the
       // block of an `if` / `else` / loop / `try` may not, so (#582) its defs are
       // carried out as alternates, as for Java (#692).
-      const alwaysRuns = stmt.parent?.type === 'block' || stmt.parent?.type === 'synchronized_statement' ||
-        (isJavaScript && (stmt.parent?.type === 'statement_block' || stmt.parent?.type === 'program'));
+      const within = parentType ?? stmt.parent?.type;
+      const alwaysRuns = within === 'block' || within === 'synchronized_statement' ||
+        (isJavaScript && (within === 'statement_block' || within === 'program'));
       lastPoppedBlock = popped;
       carryBranchDefsOut(popped, scopeStack, alwaysRuns);
       break;
@@ -1578,18 +1581,23 @@ function processJavaLambdaExpression(
   return { defs, uses, nextDefId: defId, nextUseId: useId };
 }
 
+/**
+ * `visitor` gets the parent of an identifier from the walk: `node.parent` is a
+ * walk down from the root (#1921).
+ */
 function walkTreeForUses(
   node: Node,
-  visitor: (node: Node) => void,
+  visitor: (node: Node, parent: Node | null) => void,
 ): void {
   const stack: Node[] = [node];
+  const parents: (Node | null)[] = [node.type === 'identifier' ? node.parent : null];
   while (stack.length > 0) {
     const current = stack.pop()!;
-    visitor(current);
+    visitor(current, parents.pop()!);
     if (current.type === 'lambda_expression' && javaDefUseColumns) continue;
     for (let i = current.childCount - 1; i >= 0; i--) {
       const child = current.child(i);
-      if (child) stack.push(child);
+      if (child) { stack.push(child); parents.push(current); }
     }
   }
 }
@@ -1603,7 +1611,7 @@ function extractUses(
   const uses: DFGUse[] = [];
   let id = startId;
 
-  walkTreeForUses(node, (n) => {
+  walkTreeForUses(node, (n, parent) => {
     // A `global.x` / `globalThis.x` read uses the property's own def (#1372).
     const globalProp = isJavaScript ? jsGlobalPropertyName(n) : null;
     if (globalProp !== null) {
@@ -1621,7 +1629,6 @@ function extractUses(
     }
     if (n.type === 'identifier') {
       // Check if it's not a method name or type name
-      const parent = n.parent;
       if (parent) {
         // Skip if it's a method name (Java: method_invocation, JS: call_expression)
         if (parent.type === 'method_invocation') {
@@ -2139,6 +2146,7 @@ function inNestedBlock(arm: Node): boolean {
  */
 function processArm(
   node: Node,
+  owner: Node,
   defId: number,
   useId: number,
   scopeStack: Map<string, number>[],
@@ -2149,20 +2157,20 @@ function processArm(
   const isBlock = arm.type === 'block' || arm.type === 'statement_block';
   const inEnclosingScope = isJavaScript
     // The body of `do … while` always runs.
-    ? !isBlock && arm.parent?.type === 'do_statement'
+    ? !isBlock && owner.type === 'do_statement'
     : isBlock ? !inAlwaysRunBlock(arm) : !inNestedBlock(arm) && !isBracelessIfElseArm(arm);
   if (inEnclosingScope) {
     lastPoppedBlock = null;
-    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out);
+    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out, arm === node ? owner.type : node.type);
     return { ...result, popped: null };
   }
   if (isBlock) {
     lastPoppedBlock = null;
-    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out);
+    const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out, arm === node ? owner.type : node.type);
     return { ...result, popped: lastPoppedBlock };
   }
   scopeStack.push(new Map());
-  const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out);
+  const result = processStatement(arm, defId, useId, scopeStack, isJavaScript, out, arm === node ? owner.type : node.type);
   const popped = scopeStack.pop()!;
   // `if (c) var w = x;`: a `var` belongs to the function, not to the arm.
   const own = isJavaScript ? declaredNames.get(popped) : undefined;
