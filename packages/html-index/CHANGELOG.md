@@ -2,6 +2,16 @@
 
 All notable changes to `@cognium/html-index` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-27
+
+No observation changes: the same input gives the same result, and `schemaVersion` and every digest are unchanged.
+
+### Performance
+- **A page with many style rules is read much faster (#1976).** `labelInName` and `elements[].css` tested every rule of the page against each element they read, and read its selector and declarations again each time. Each rule is now read once and filed by the id, class, type or attribute its subject must carry, and an element is tested against the rules filed under what it carries. With 4,000 rules that match nothing, a page of 800 elements takes the same time as one whose rules set nothing these fields report. A rule whose subject is on the page is still tested against each such element.
+
+### Changed
+- postcss moves from 8.5.34 to 8.5.35; the range is `^8.5.35` (#1651).
+
 ## [0.3.1] - 2026-12-07
 
 No behavior change. Published through the tag-based release workflow with npm provenance (`publishConfig.provenance`), postcss moves from 8.5.30 to 8.5.34 within the existing `^8.5.29` range, and internal references were removed from the changelog and docs (#1548, #1554).
