@@ -7,6 +7,7 @@
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/index.js';
+import { jsCodeLines } from '../../src/analysis/js-guard-lines.js';
 
 beforeAll(async () => { await initAnalyzer(); });
 
@@ -121,6 +122,53 @@ describe('#1867 JS/TS ssrf host guard', () => {
       const code = `${HEAD}app.get('/x', async (req, res) => {\n  const u = req.query.u;\n  ${START}\n  await axios.get(u);\n});\n`
         + "app.get('/y', async (req, res) => {\n  const u = req.query.u;\n  await axios.get(u);\n});\n";
       expect((await ssrf(code)).some((f) => f.source === 12 && f.sink === 13)).toBe(true);
+    });
+  });
+
+  // #1897 review: a regex literal holding `/*` above the guard is no comment;
+  // the rows below it stay code.
+  describe('a regex literal with /* in it above', () => {
+    const REGEXES = [
+      String.raw`const trimSlash = (s) => String(s).replace(/\/*$/, '');`,
+      String.raw`const lead = /^\/*/;`,
+      String.raw`const tag = (s) => /<\/*(?:applet|embed)/i.test(s);`,
+      String.raw`const slashOrStar = /[/*]/;`,
+    ];
+    const withTop = (top: string, body: string[]): string => `${top}\n${handler(body)}`;
+    it.each(REGEXES)('another value in the target is reported: %s', async (top) => {
+      expect(await ssrf(withTop(top, ['const u = req.query.u;', 'const m = req.query.m;', START, 'await axios.get(u + m);']))).not.toEqual([]);
+      expect(await ssrf(withTop(top, ['const u = req.query.u;', 'const m = req.query.m;', START, 'await axios', '  // the call', '  .get(u + m);']))).not.toEqual([]);
+    });
+    it.each(REGEXES)('the tested value stays clean: %s', async (top) => {
+      expect(await ssrf(withTop(top, ['const u = req.query.u;', START, 'await axios.get(u);']))).toEqual([]);
+    });
+    it('a block comment below it is still a comment', async () => {
+      expect(await ssrf(withTop(REGEXES[0]!, ['const u = req.query.u;', 'const m = req.query.m;', START, 'await axios', '  /*', '  .get(u + m)', '  */', '  .get(u);']))).toEqual([]);
+    });
+    it('a division before a block comment leaves the comment out', async () => {
+      expect(await ssrf(handler(['const u = req.query.u;', 'const m = req.query.m;', 'const half = u.length / 2;', START, 'await axios', '  /*', '  .get(u + m)', '  */', '  .get(u);']))).toEqual([]);
+    });
+    it.each(REGEXES)('the rows below it stay code: %s', (top) => {
+      expect(jsCodeLines([top, 'const a = 1;', '/* gone */ const b = 2;'])).toEqual([top.replace(/'[^']*'/g, "''"), 'const a = 1;', '           const b = 2;']);
+    });
+    it('a regex that does not close on its row leaves the row as written', () => {
+      expect(jsCodeLines(['x = /[/*', 'const a = 1;'])[1]).toBe('const a = 1;');
+    });
+    it.each(REGEXES)('the other value in a script block beside a pattern check is reported: %s', async (top) => {
+      const code = `${top}\nconst app = require('express')(); const escapeHtml = require('escape-html');\n`
+        + "app.get('/x', (req, res) => {\n  const n = req.query.n;\n  const m = req.query.m;\n"
+        + "  if (!/^[a-z]+$/.test(n)) return res.status(400).end();\n"
+        + "  res.send(`<p>${n}</p>\n<script>var x = ${escapeHtml(m)};</script>`);\n});\n";
+      const r = await analyze(code, 'app.js', 'javascript');
+      expect((r.taint.flows ?? []).some((f) => f.sink_type === 'xss')).toBe(true);
+    });
+    it('the other value beside a pattern check of a command is reported', async () => {
+      const code = String.raw`const trimSlash = (s) => String(s).replace(/\/*$/, '');` + "\n"
+        + "const app = require('express')();\nconst { exec } = require('child_process');\n"
+        + "app.get('/x', (req, res) => {\n  const n = req.query.n;\n  const m = req.query.m;\n"
+        + "  if (!/^[a-z]+$/.test(n)) return res.status(400).end();\n  exec('ls ' + n + ' ' +\n    m);\n});\n";
+      const r = await analyze(code, 'app.js', 'javascript');
+      expect((r.taint.flows ?? []).some((f) => f.sink_type === 'command_injection')).toBe(true);
     });
   });
 });

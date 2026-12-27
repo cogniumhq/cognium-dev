@@ -10,6 +10,7 @@
 import type { SinkType, TaintFlowInfo } from '../types/index.js';
 import { expressRegistrations } from './js-express-handlers.js';
 import { maskJsLiterals } from './js-operand-text.js';
+import { readRegexLiteral } from './js-crlf-strip.js';
 
 /** A reject guard: the line where its body ends (0-based) and the names it tests. */
 export interface JsRejectGuard {
@@ -204,10 +205,21 @@ function withoutLineComment(line: string): string {
   return line;
 }
 
+/** Whether a `/` after `before` (the row so far) starts a value, so a regex literal, rather than a division. */
+function regexMayStart(before: string): boolean {
+  const t = before.trimEnd();
+  if (t === '') return true;
+  if ('(,=:[!&|?{};+-*%<>~^'.includes(t[t.length - 1]!)) return true;
+  return /(?:^|[^\w$.])(?:return|typeof|case|do|else|in|of|void|delete|instanceof|new|throw|yield|await)$/.test(t);
+}
+
 /**
  * The lines with each `/* … *\/` comment blanked, columns kept, also the rows
  * inside one that runs over several lines and do not start with `*` (#1897
- * review). Quotes on a row and templates over rows are skipped.
+ * review). Quotes on a row and templates over rows are skipped, and so are
+ * regex literals (`s.replace(/\/*$/, '')`, `/[/*]/`): a `/` where a value
+ * starts opens one. A row with such a `/` that does not close on it is kept
+ * as written from there: a comment left in costs at most a report.
  */
 function withoutBlockComments(lines: readonly string[]): string[] {
   let inComment = false;
@@ -226,6 +238,11 @@ function withoutBlockComments(lines: readonly string[]): string[] {
         return out + line.slice(i);
       } else if (c === '/' && line[i + 1] === '*') {
         inComment = true; out += '  '; i++;
+      } else if (c === '/' && regexMayStart(out)) {
+        const rx = readRegexLiteral(line, i);
+        if (!rx) return out + line.slice(i);
+        out += line.slice(i, rx.end);
+        i = rx.end - 1;
       } else {
         out += c;
         if (c === '`') inTemplate = true; else if (c === '"' || c === "'") quote = c;
