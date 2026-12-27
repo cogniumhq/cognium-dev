@@ -38,6 +38,15 @@
  *   it is a source too. The `<name>` placeholders of a route
  *   decorator on the same view (`@bp.route('/docs/<slug>')`) are request
  *   input as well.
+ * - **Graphene.** GraphQL hands the arguments of a query to the resolver by
+ *   name, after the parent value and `info`: `def resolve_user(root, info,
+ *   name)`, `def mutate(root, info, **kwargs)` and, for a Relay mutation,
+ *   `def mutate_and_get_payload(cls, root, info, **input)`. A function given
+ *   as `resolver=` to a field works the same way. Each argument after `info`
+ *   is a source unless its declaration (`Field(User, id=Int())`, `class
+ *   Arguments:`, `class Input:`) or annotation is of a type Graphene converts
+ *   to a value that is not text (`Int`, `Float`, `Boolean`, `Date`, `UUID`,
+ *   an `Enum` declared in the file, lists of these).
  *
  * Every source names its parameter (`variable`) and enclosing function
  * (`in_method`), so the data-flow seed covers that binding only.
@@ -46,7 +55,7 @@
  * from the source starting at the function's `def` line.
  */
 
-import type { SourceType, TaintSource, TypeInfo, MethodInfo } from '../types/index.js';
+import type { CircleIR, SourceType, TaintSource, TypeInfo, MethodInfo } from '../types/index.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from './python-class-views.js';
 
 // ---------------------------------------------------------------------------
@@ -671,11 +680,181 @@ function findWebargsFunctions(code: string, lines: string[], types: TypeInfo[]):
 }
 
 // ---------------------------------------------------------------------------
+// Graphene
+// ---------------------------------------------------------------------------
+
+/** `import graphene`, `from graphene import relay`, `from graphene_django import DjangoObjectType`. */
+const GRAPHENE_IMPORT_RE = /^[ \t]*(?:import|from)[ \t]+graphene(?:_\w+)?\b/m;
+const GRAPHENE_MUTATION_METHODS = new Set(['mutate', 'mutate_and_get_payload']);
+/** Graphene scalars whose value is not text once the resolver runs. */
+const GRAPHENE_NON_TEXT = new Set([
+  'Int', 'Float', 'Boolean', 'BigInt', 'Decimal', 'Date', 'DateTime', 'Time', 'UUID',
+]);
+/** Wrappers around the type of an argument: `Argument(Int)`, `List(Int)`, `NonNull(Int)`. */
+const GRAPHENE_WRAPPERS = new Set(['Argument', 'List', 'NonNull']);
+const PY_NAME_RE = /^[\p{L}_][\p{L}\p{N}_]*$/u;
+const DICT_KEY_RE = /^(['"])([\p{L}_][\p{L}\p{N}_]*)\1\s*:/u;
+
+/** `name = value` → its two sides; null for any other text. */
+function namedValue(text: string): { name: string; value: string } | null {
+  const eq = topLevelEquals(text);
+  if (eq < 0) return null;
+  const name = text.slice(0, eq).trim();
+  return PY_NAME_RE.test(name) ? { name, value: text.slice(eq + 1).trim() } : null;
+}
+
+/** The declared arguments of one field or mutation: name → type expression. */
+type GrapheneArgs = Map<string, string>;
+
+/** True when a declared argument type (`graphene.Int(required=True)`, `List(NonNull(Int))`) is not text. */
+function isNonTextGrapheneType(expr: string, enums: ReadonlySet<string>): boolean {
+  const t = expr.trim();
+  const open = t.indexOf('(');
+  const name = lastSegment(open >= 0 ? t.slice(0, open) : t);
+  if (GRAPHENE_NON_TEXT.has(name) || enums.has(name)) return true;
+  if (open < 0 || !GRAPHENE_WRAPPERS.has(name)) return false;
+  const close = closeBracket(t, open);
+  if (close < 0) return false;
+  const first = splitTopLevel(t.slice(open + 1, close), ',')[0]?.text ?? '';
+  return isNonTextGrapheneType(namedValue(first)?.value ?? first, enums);
+}
+
+/** Arguments a field call declares: its keywords, and the entries of a literal `args={...}`. */
+function grapheneFieldArgs(call: string): GrapheneArgs {
+  const args: GrapheneArgs = new Map();
+  for (const piece of splitTopLevel(call, ',')) {
+    const kw = namedValue(piece.text);
+    if (!kw) continue;
+    const { name, value } = kw;
+    if (name === 'args' && value.startsWith('{')) {
+      const close = closeBracket(value, 0);
+      if (close < 0) continue;
+      for (const entry of splitTopLevel(value.slice(1, close), ',')) {
+        const item = entry.text.trim();
+        const key = DICT_KEY_RE.exec(item);
+        if (key) args.set(key[2], item.slice(key[0].length));
+      }
+    } else {
+      args.set(name, value);
+    }
+  }
+  return args;
+}
+
+/** Fields assigned in `text`: name → declared arguments (`resolver` included, as written). */
+function grapheneFields(text: string): Map<string, GrapheneArgs> {
+  const fields = new Map<string, GrapheneArgs>();
+  const re = /^[ \t]*([\p{L}_][\p{L}\p{N}_]*)[ \t]*=[ \t]*[\p{L}_][\p{L}\p{N}_.]*[ \t]*\(/gmu;
+  for (const m of text.matchAll(re)) {
+    const open = m.index + m[0].length - 1;
+    const close = closeBracket(text, open);
+    if (close > 0) fields.set(m[1], grapheneFieldArgs(text.slice(open + 1, close)));
+  }
+  return fields;
+}
+
+/** Arguments a mutation declares in its nested `class Arguments:` / `class Input:`. */
+function grapheneMutationArgs(classLines: readonly string[]): GrapheneArgs {
+  const args: GrapheneArgs = new Map();
+  const at = classLines.findIndex(l => /^\s+class\s+(?:Arguments|Input)\b/.test(l));
+  if (at < 0) return args;
+  const indentOf = (l: string): number => l.length - l.trimStart().length;
+  const indent = indentOf(classLines[at]);
+  for (let i = at + 1; i < classLines.length; i++) {
+    const l = classLines[i];
+    if (l.trim() === '') continue;
+    if (indentOf(l) <= indent) break;
+    const field = namedValue(l);
+    // A long declaration goes on below: `ids = List(⏎ NonNull(Int))`.
+    if (field) args.set(field.name, [field.value, ...classLines.slice(i + 1, i + 10)].join('\n'));
+  }
+  return args;
+}
+
+/** `class Dns:`, `class Dns():`, `class Dns(object):`. */
+const BASELESS_CLASS_RE = /^\s*class\s+\w+\s{0,8}(?:\((?:\s{0,8}object)?\s{0,8}\)\s{0,8})?:/;
+
+/**
+ * Index of the first query argument of a resolver. The parameter called `info`
+ * comes right before them; under another name it is the second one, or the
+ * third after the `cls` of a class method.
+ */
+function firstGrapheneArgument(params: readonly PyParam[]): number {
+  const info = params.findIndex(p => /^_*info$/.test(p.name));
+  if (info >= 0) return info + 1;
+  return params[0]?.name === 'cls' ? 3 : 2;
+}
+
+function findGrapheneFunctions(code: string, lines: string[], types: TypeInfo[]): PythonWebFunction[] {
+  if (!GRAPHENE_IMPORT_RE.test(code)) return [];
+  const enums = new Set(enumClasses(code));
+  // `Color = graphene.Enum('Color', …)`, `Color = Enum.from_enum(…)`.
+  for (const m of code.matchAll(/^[ \t]*(\w+)[ \t]*=[ \t]*(?:[\w.]*\.)?Enum(?:\.from_enum)?[ \t]*\(/gm)) enums.add(m[1]);
+  // Functions a field names: `name = String(resolver=resolve_full_name)`.
+  const named = new Map<string, GrapheneArgs>();
+  for (const args of grapheneFields(code).values()) {
+    const resolver = args.get('resolver');
+    if (resolver) named.set(resolver, args);
+  }
+  const out: PythonWebFunction[] = [];
+  for (const type of types) {
+    const inClass = type.name !== '<module>';
+    let classLines: string[] | undefined;
+    let fields: Map<string, GrapheneArgs> | undefined;
+    for (const method of type.methods) {
+      let declared = inClass ? undefined : named.get(method.name);
+      if (inClass) {
+        const field = /^resolve_(\w+)$/u.exec(method.name)?.[1];
+        const mutation = GRAPHENE_MUTATION_METHODS.has(method.name);
+        if (!field && !mutation) continue;
+        classLines ??= lines.slice(type.start_line - 1, type.end_line);
+        if (mutation) {
+          declared = grapheneMutationArgs(classLines);
+        } else if (field) {
+          fields ??= grapheneFields(classLines.join('\n'));
+          // A class without a base that has no such field is no GraphQL type.
+          if (!fields.has(field) && BASELESS_CLASS_RE.test(classLines.find(l => /^\s*class\b/.test(l)) ?? '')) continue;
+          declared = fields.get(field) ?? new Map();
+        }
+      }
+      if (!declared) continue;
+      const sig = readSignature(lines, method.start_line);
+      if (!sig) continue;
+      const sources: TaintSource[] = [];
+      for (const p of sig.params.slice(firstGrapheneArgument(sig.params))) {
+        if (p.special ? !(p.doubleStar && p.name) : isNonTextAnnotation(baseTypeNames(p.annotation), enums)) continue;
+        const argType = p.special ? undefined : declared.get(p.name);
+        if (argType !== undefined && isNonTextGrapheneType(argType, enums)) continue;
+        sources.push(paramSource('http_param', `${GRAPHENE_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
+      }
+      out.push({ method, handler: true, sources });
+    }
+  }
+  return out;
+}
+
+/**
+ * True for a method GraphQL runs for a query: a resolver or mutation of a class
+ * in a file that imports Graphene, or a function a field names with `resolver=`
+ * (known by the sources of its arguments).
+ */
+export function isGrapheneEntryMethod(ir: CircleIR, type: TypeInfo, method: MethodInfo): boolean {
+  if (!ir.imports.some(i => /^graphene(?:_\w+)?(?:\.|$)/.test(i.from_package ?? i.imported_name))) return false;
+  if (type.name !== '<module>') {
+    return method.name.startsWith('resolve_') || GRAPHENE_MUTATION_METHODS.has(method.name);
+  }
+  return ir.taint.sources.some(s =>
+    s.in_method === method.name && s.line >= method.start_line && s.line <= method.end_line &&
+    s.location.startsWith(`${GRAPHENE_LOCATION} '`));
+}
+
+// ---------------------------------------------------------------------------
 // Shared
 // ---------------------------------------------------------------------------
 
 const FASTAPI_LOCATION = 'FastAPI parameter';
 const WEBARGS_LOCATION = 'webargs parameter';
+const GRAPHENE_LOCATION = 'GraphQL argument';
 
 /**
  * Names of the catch-all `**kwargs` parameters of the function whose `def` is
@@ -695,7 +874,8 @@ export function pythonCatchAllParams(lines: string[], defLine: number): string[]
 export function isPythonWebParamSource(source: { location?: string; variable?: string }): boolean {
   const loc = source.location ?? '';
   return source.variable !== undefined &&
-    (loc.startsWith(`${FASTAPI_LOCATION} '`) || loc.startsWith(`${WEBARGS_LOCATION} '`));
+    (loc.startsWith(`${FASTAPI_LOCATION} '`) || loc.startsWith(`${WEBARGS_LOCATION} '`) ||
+      loc.startsWith(`${GRAPHENE_LOCATION} '`));
 }
 
 function* allFunctions(types: TypeInfo[]): Generator<MethodInfo> {
@@ -726,7 +906,7 @@ function paramSource(
 export interface PythonWebFunction {
   method: MethodInfo;
   /**
-   * True for a FastAPI route handler or a webargs-decorated view: every
+   * True for a FastAPI route handler, a webargs-decorated view or a Graphene resolver: every
    * parameter that is request input is in `sources`, so a parameter that is
    * not (`request`, a `Depends(...)` value) carries no request data.
    */
@@ -736,20 +916,21 @@ export interface PythonWebFunction {
 }
 
 /**
- * FastAPI route handlers, functions with FastAPI parameter markers, and
- * webargs-decorated views in one Python file.
+ * FastAPI route handlers, functions with FastAPI parameter markers,
+ * webargs-decorated views and Graphene resolvers in one Python file.
  */
 export function findPythonWebFunctions(code: string, types: TypeInfo[]): PythonWebFunction[] {
   const lines = code.split('\n');
   return [
     ...findFastApiFunctions(code, lines, types),
     ...findWebargsFunctions(code, lines, types),
+    ...findGrapheneFunctions(code, lines, types),
   ];
 }
 
 /**
- * Parameter sources for FastAPI route handlers and webargs-decorated views in
- * one Python file. See the module comment for what counts.
+ * Parameter sources for FastAPI route handlers, webargs-decorated views and
+ * Graphene resolvers in one Python file. See the module comment for what counts.
  */
 export function findPythonWebParamSources(code: string, types: TypeInfo[]): TaintSource[] {
   return findPythonWebFunctions(code, types).flatMap(f => f.sources);

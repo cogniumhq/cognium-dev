@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Python: the arguments of a Graphene resolver are user input.** GraphQL passes the arguments of a query to `resolve_<field>(root, info, name)`, `mutate(root, info, **kwargs)` or a Relay `mutate_and_get_payload(cls, root, info, **input)` as ordinary parameters, so `os.popen("ping " + name)` in a resolver was not reported. They are sources now, also in a function a field names with `resolver=`. An argument declared as `Int`, `Float`, `Boolean`, a date, `UUID` or an enumeration of the file is not text and stays quiet. A resolver also counts as an entry point, so a flow that starts in one is kept in a project that has decorated routes as well.
 - **Python: a token read without its signature check is found under more imports.** `jwt-verify-disabled` knew only `jwt.decode(…)`; now also `from jwt import decode`, `import jwt as pyjwt`, another name for either, and `jose.jwt` of python-jose.
 
 ## [4.34.0] - 2026-12-29

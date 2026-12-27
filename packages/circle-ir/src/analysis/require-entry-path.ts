@@ -79,10 +79,11 @@ import type {
   TaintPath,
   TypeInfo,
 } from '../types/index.js';
-import { classifyEntryPointTier, isSupertypeLifecycleMethod } from './entry-point-detection.js';
+import { classifyEntryPointTier, isSupertypeLifecycleMethod, pathLooksLikeLibraryOrTest } from './entry-point-detection.js';
 import { findJenkinsLifecycleMethods } from './jenkins-lifecycle-entries.js';
 import { defaultExportName } from './js-default-export.js';
 import { findRequestReaders } from './request-reader-entries.js';
+import { isGrapheneEntryMethod } from './python-web-params.js';
 
 // ---------------------------------------------------------------------------
 // Public rule id + constants
@@ -256,6 +257,8 @@ export function applyRequireEntryPath(
   // on languages where the classifier's positive signal is thin.
   const entryPointKeysByLanguage = countEntryPointKeysByLanguage(graph, entryPointKeys);
 
+  const byFile = new Map(fileAnalyses.map(fa => [fa.file, fa.analysis]));
+
   // Methods Jenkins calls on a plugin's steps and builders (#1757). Added
   // after the count, so they keep flows and never cause a drop: a plugin
   // whose only entry points are these still falls under the guard above.
@@ -269,9 +272,14 @@ export function applyRequireEntryPath(
   for (const { file, type, method } of findRequestReaders(fileAnalyses, sourceLinesByFile)) {
     entryPointKeys.add(makeMethodKey(file, type.name, method.name, method.start_line));
   }
+  // Resolvers and mutations GraphQL runs for a query, in the same way.
+  for (const { key, file, method, enclosingType, language } of graph.methodsByKey.values()) {
+    if (language !== 'python' || pathLooksLikeLibraryOrTest(file)) continue;
+    const ir = byFile.get(file);
+    if (ir && isGrapheneEntryMethod(ir, enclosingType, method)) entryPointKeys.add(key);
+  }
 
   const profileResolver = makeProfileResolver(options.projectProfile);
-  const byFile = new Map(fileAnalyses.map(fa => [fa.file, fa.analysis]));
   const pathsBySink = new Map<string, TaintPath[]>();
   for (const tp of options.crossFileTaintPaths ?? []) {
     const key = `${tp.sink.file}:${tp.sink.line}`;
