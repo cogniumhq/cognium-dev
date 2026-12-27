@@ -22,6 +22,8 @@ export interface JsLineQuery {
   cleaning: readonly string[];
   /** The raw value: a name (`u`), or a read (`req.query.a`). */
   value: string;
+  /** The names in the file that raw values are read into or from. */
+  sources?: ReadonlySet<string>;
 }
 
 /** Undefined when the line is not read. */
@@ -32,6 +34,8 @@ type Raw = Set<string>;
 
 /** A longer line is a bundle. */
 const MAX_COLUMNS = 2000;
+/** What one question may look at. Loops and callbacks inside each other are read again on each level. */
+const MAX_STEPS = 20_000;
 const STATEMENT = /_(?:statement|declaration)$/;
 const FUNCTION = /^(?:arrow_function|function_expression|function|function_declaration|method_definition|generator_function|generator_function_declaration)$/;
 const CALL = /^(?:call_expression|new_expression)$/;
@@ -83,11 +87,14 @@ class LineWalk {
   private raw: Raw;
   /** The value got a new text on this line. */
   private replaced = false;
+  /** The names that hold what a sanitizer made on this line. */
+  private readonly clean = new Set<string>();
+  private steps = 0;
   /** The results of the function that the walk is in are raw. */
   private returnsRaw = false;
   private readonly cleaning: ReadonlySet<string>;
 
-  constructor(private readonly query: JsLineQuery) {
+  constructor(private readonly query: JsLineQuery, private readonly sources: readonly string[]) {
     this.raw = new Set([query.value]);
     this.cleaning = new Set(query.cleaning);
   }
@@ -96,7 +103,7 @@ class LineWalk {
 
   /** Runs a statement or an expression; false when it always leaves the block. */
   run(node: SyntaxNode): boolean {
-    if (this.reached) return false;
+    if (this.reached || ++this.steps > MAX_STEPS) return false;
     switch (node.type) {
       case 'statement_block':
       case 'else_clause':
@@ -164,8 +171,10 @@ class LineWalk {
   private loop(node: SyntaxNode, enter: () => void): boolean {
     const body = node.childForFieldName('body');
     for (let round = 0; round < 2; round++) {
+      const before = this.raw;
       enter();
       this.either([body, null]);
+      if (this.raw.size === before.size && [...this.raw].every(r => before.has(r))) break;
     }
     return true;
   }
@@ -174,7 +183,7 @@ class LineWalk {
 
   /** The sinks, assignments and functions inside an expression. */
   private visit(node: SyntaxNode | null): void {
-    if (!node || this.reached) return;
+    if (!node || this.reached || ++this.steps > MAX_STEPS) return;
     if (FUNCTION.test(node.type)) { this.enter(node, () => false); return; }
     if (CALL.test(node.type)) { this.call(node); return; }
     if (STATEMENT.test(node.type) && node.type !== 'expression_statement' && !LEAVES.test(node.type)
@@ -293,12 +302,62 @@ class LineWalk {
     const isRaw = path === this.query.value && !this.replaced ? this.firstValue(value) : undefined;
     if (isRaw !== undefined) this.replaced = true;
     const parts = isRaw ? [''] : this.partsOf(value);
+    if (this.isCleaned(value)) this.clean.add(path);
+    else this.clean.delete(path);
     this.forget(path);
     for (const part of parts) this.raw.add(path + part);
   }
 
+  /** Does an expression hold what a sanitizer made on this line, and nothing raw? */
+  private isCleaned(value: SyntaxNode): boolean {
+    const made = this.clean.size > 0 && value.descendantsOfType(['identifier', 'shorthand_property_identifier']).some(n => !!n && this.clean.has(n.text));
+    return (made || this.cleaningCalls(value).length > 0) && !this.holdsAny(value);
+  }
+
+  /** `holds` for every raw value of the file. */
+  private holdsAny(value: SyntaxNode): boolean {
+    const { raw } = this;
+    this.raw = new Set([...raw, ...this.sources]);
+    for (const name of this.clean) this.forget(name);
+    const result = this.holds(value);
+    this.raw = raw;
+    return result;
+  }
+
+  private cleaningCalls(value: SyntaxNode): SyntaxNode[] {
+    return value.descendantsOfType(['call_expression', 'new_expression'])
+      .filter((c): c is SyntaxNode => !!c && (this.cleaning.has(calledName(c)) || PLAIN_FUNCTION.test(calledName(c))));
+  }
+
+  /** `const [a, b] = [clean(u), u]`, `const { a, b } = { a: clean(u), b: u }`: the value for each name; undefined for other forms. */
+  private pairs(target: SyntaxNode, value: SyntaxNode): [SyntaxNode, SyntaxNode][] | undefined {
+    if (target.parent?.type !== 'variable_declarator') return undefined;
+    const names = children(target);
+    const given = children(value);
+    if (target.type === 'array_pattern' && value.type === 'array') {
+      const hasGap = [target, value].some(list => list.childCount !== 2 * list.namedChildCount + 1);
+      return hasGap || names.length > given.length || [...names, ...given].some(n => /^(?:spread_element|rest_pattern|assignment_pattern)$/.test(n.type)) ? undefined
+        : names.map((n, i) => [n, given[i]!]);
+    }
+    if (target.type !== 'object_pattern' || value.type !== 'object') return undefined;
+    const found: [SyntaxNode, SyntaxNode][] = [];
+    for (const n of names) {
+      const key = n.type === 'shorthand_property_identifier_pattern' ? n.text : n.type === 'pair_pattern' ? keyText(n.childForFieldName('key')) : undefined;
+      const same = given.filter(g => (g.type === 'pair' ? keyText(g.childForFieldName('key')) : g.text) === key);
+      const name = n.type === 'pair_pattern' ? n.childForFieldName('value') : n;
+      if (key === undefined || same.length !== 1 || !name || given.some(g => g.type === 'spread_element')) return undefined;
+      found.push([name, same[0]!.type === 'pair' ? same[0]!.childForFieldName('value')! : same[0]!]);
+    }
+    return found;
+  }
+
   /** `const { a, b: c } = o` */
   private pattern(target: SyntaxNode, value: SyntaxNode): void {
+    const pairs = this.pairs(target, unwrap(value) ?? value);
+    if (pairs) {
+      for (const [name, given] of pairs) this.assign(name, given);
+      return;
+    }
     const from = pathOf(value);
     if (target.type !== 'object_pattern' || from === undefined) { this.bind(target, this.holds(value)); return; }
     for (const c of children(target)) {
@@ -312,8 +371,8 @@ class LineWalk {
    * unless a sanitizer made it; then what went into the sanitizer was raw.
    */
   private firstValue(value: SyntaxNode): boolean {
-    const cleaned = value.descendantsOfType(['call_expression', 'new_expression'])
-      .filter((c): c is SyntaxNode => !!c && this.cleaning.has(calledName(c)));
+    if (this.isCleaned(value)) return false;
+    const cleaned = this.cleaningCalls(value).filter(c => this.cleaning.has(calledName(c)));
     if (cleaned.length === 0) return !/^(?:string|number|true|false|null|undefined|array|object)$/.test(value.type) || this.holds(value);
     for (const call of cleaned) {
       const args = callArguments(call);
@@ -362,7 +421,7 @@ class LineWalk {
   /** Can the text of an expression hold the raw value? */
   private holds(node: SyntaxNode | null): boolean {
     const at = unwrap(node);
-    if (!at) return false;
+    if (!at || ++this.steps > MAX_STEPS) return false;
     const path = pathOf(at);
     if (path !== undefined) return this.holdsPath(path);
     if (FUNCTION.test(at.type)) return false;
@@ -411,7 +470,7 @@ class LineWalk {
 
 /** The lookup for a file. The statements of a line are looked for when it is first asked about; each question is answered once. */
 export function jsLineValues(root: SyntaxNode): JsLineValues {
-  const lines = new Map<number, { statements: SyntaxNode[]; text: string; answers: Map<string, boolean> }>();
+  const lines = new Map<number, { statements: SyntaxNode[]; names: ReadonlySet<string>; answers: Map<string, boolean> }>();
   return query => {
     const row = query.line - 1;
     let line = lines.get(row);
@@ -419,15 +478,16 @@ export function jsLineValues(root: SyntaxNode): JsLineValues {
       let statements = statementsOn(root, row);
       const last = statements[statements.length - 1];
       if (last && last.endPosition.row === row && last.endPosition.column > MAX_COLUMNS) statements = [];
-      lines.set(row, (line = { statements, text: statements.map(s => s.text).join('\n'), answers: new Map() }));
+      lines.set(row, (line = { statements, names: new Set(statements.flatMap(s => s.text.match(/[\w$]+/g) ?? [])), answers: new Map() }));
     }
     if (line.statements.length === 0) return undefined;
     const name = /^[\w$]+/.exec(query.value)?.[0];
-    if (!name || !line.text.includes(name)) return false;
-    const question = JSON.stringify([query.value, [...new Set(query.cleaning)], query.sinks]);
+    if (!name || !line.names.has(name)) return false;
+    const sources = [...line.names].filter(n => query.sources?.has(n));
+    const question = JSON.stringify([query.value, [...new Set(query.cleaning)], query.sinks, sources]);
     let answer = line.answers.get(question);
     if (answer === undefined) {
-      const walk = new LineWalk(query);
+      const walk = new LineWalk(query, sources);
       for (const statement of line.statements) if (!walk.run(statement)) break;
       line.answers.set(question, (answer = walk.reached));
     }

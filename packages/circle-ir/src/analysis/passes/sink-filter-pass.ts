@@ -69,6 +69,7 @@ import {
   identifierOutsideSanitizerCallsInConcatOperand,
   jsInlineReadOutsideSanitizerCalls,
   jsReadPath,
+  jsSourceNames,
 } from '../taint-propagation.js';
 import { parseJavaArrayAccessExpression } from '../java-array-element-keys.js';
 import { readsUnchecked, type GuardedSink, type GuardedSinkLookup, type GuardedValues } from '../guarded-values.js';
@@ -4171,6 +4172,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       // keep more sinks; alone they do not start dropping them.
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
       const sourceLines = ctx.code.split('\n');
+      const namesOfSources = jsSourceNames(sources);
       const sourceNames = [...new Set(sources.flatMap(s => (s.variable ? [s.variable] : [])))];
 
       const callsOfSink = (sink: TaintSink): CallInfo[] =>
@@ -4201,7 +4203,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
           );
-          const js = { sinks: filtered, values: taintMatcher.jsLineValues };
+          const js = { sinks: filtered, values: taintMatcher.jsLineValues, sources: namesOfSources };
           const rawOperand = sourceNames.some(name => identifierOutsideSanitizerCalls(name, callsAtSink, covering, sink.type, js)) || jsInlineReadOutsideSanitizerCalls({ source_line: sink.line, sink_type: sink.type }, sources, callsAtSink, covering, js);
           if (!rawOperand) return false;
         }
@@ -4368,7 +4370,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
           const name = (sink.method ?? '').split('.').pop()!;
           const rawInOwnStatement = sinkLineText.split(';').some(s => s.includes(`${name}(`) && !encodes.test(s))
             && sources.some(s => !!s.variable && taintMatcher.jsLineValues?.({
-              line: sink.line, value: s.variable, cleaning: ['encodeURIComponent', 'encodeURI'], sinks: [{ name, positions: sink.argPositions }],
+              line: sink.line, value: s.variable, sources: jsSourceNames(sources), cleaning: ['encodeURIComponent', 'encodeURI'], sinks: [{ name, positions: sink.argPositions }],
             }));
           if (!rawInOwnStatement) return false;
         }
@@ -6622,7 +6624,7 @@ export function filterSanitizedSinks(
   // variable; its object (`req` of `req.query.b`) is the operand to check, so
   // `'<p>' + Number(req.query.n) + req.query.b` keeps the sink.
   const jsLike = language === 'javascript' || language === 'typescript' || language === 'tsx';
-  const js = jsLike ? { sinks, values: jsLineValues } : undefined;
+  const js = jsLike ? { sinks, values: jsLineValues, sources: jsSourceNames(sources ?? []) } : undefined;
   const inlineRoots = new Map<number, Map<string, string>>();
   if (jsLike) {
     for (const source of sources ?? []) {

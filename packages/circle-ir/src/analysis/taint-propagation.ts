@@ -452,6 +452,7 @@ export function propagateTaint(
       .some(c => allTaintedDefIds.has(c.from_def) && defById.get(c.from_def)?.line !== line));
 
   // Step 3: Check which sinks are reachable from tainted variables
+  const jsLine: JsLineSinks | undefined = jsLike ? { sinks, values: options.jsLineValues, sources: jsSourceNames(sources) } : undefined;
   for (const sink of sinks) {
     const usesAtSink = usesByLine.get(sink.line) ?? [];
     const callsAtSink = callsByLine.get(sink.line) ?? [];
@@ -524,7 +525,7 @@ export function propagateTaint(
                   const re = new RegExp(`(?:^|[^A-Za-z0-9_$])${use.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`);
                   if (!re.test(address)) continue;
                 }
-                if (!inSink && !jsRawOnLine({ sinks, values: options.jsLineValues }, sink.line, use.variable, lineRefs, sink.type)) continue;
+                if (!inSink && !jsRawOnLine(jsLine!, sink.line, use.variable, lineRefs, sink.type)) continue;
                 // #1773: the argument keeps none of this operand's text for this
                 // sink (`ids.map(() => '?').join(',')`, `ids.length`).
                 const dropped = inSink ? operandDropped?.(expr, use.variable, sink.line) : undefined;
@@ -556,7 +557,7 @@ export function propagateTaint(
                       callsOfArg,
                       sanitizersOfArg,
                       sink.type,
-                      jsLike ? { sinks, values: options.jsLineValues } : undefined,
+                      jsLine,
                     )
                   ) {
                     const stripped = new Map(sanMap);
@@ -2522,12 +2523,22 @@ function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: st
 }
 
 /** The sinks of a JS/TS file, and which raw values reach them on a line (#1895). */
-export interface JsLineSinks { sinks: readonly TaintSink[]; values?: JsLineValues }
+export interface JsLineSinks { sinks: readonly TaintSink[]; values?: JsLineValues; sources?: ReadonlySet<string> }
+
+/** The names that the sources of a JS/TS file are read into, or read from (`req`). */
+export function jsSourceNames(sources: readonly TaintSource[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const { variable, location } of sources) {
+    if (variable) names.add(variable);
+    for (const [, object] of (location ?? '').slice(0, 300).matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\??\.(?:query|body|params|param|headers|header|get|cookies|url|originalUrl|request)\b/g)) names.add(object!);
+  }
+  return names;
+}
 
 /** #1895: does `value` reach a sink of `sinkType` on `line` without going through one of the sanitizer calls? */
 function jsRawOnLine(js: JsLineSinks, line: number, value: string, refs: readonly SanitizerCallRef[], sinkType: string): boolean {
   return js.values?.({
-    line, value, cleaning: refs.map(r => r.methodName),
+    line, value, cleaning: refs.map(r => r.methodName), sources: js.sources,
     sinks: js.sinks.filter(s => s.line === line && s.type === sinkType)
       .map(s => ({ name: (s.method ?? '').replace('()', '').split('.').pop()!, positions: s.argPositions })),
   }) ?? false;

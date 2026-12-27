@@ -61,6 +61,10 @@ const RAW: [string, string][] = [
   ['after a return in a branch', `${SAFE} if (!u) { return res.write(u); } res.write(v);`],
   ['a `catch`', `try { ${SAFE} res.write(v); } catch (e) { res.write(u); }`],
   ['a `switch`', "switch (u) { case 'a': res.write(escapeHtml(u)); break; default: res.write(u); }"],
+  ['a second local with both', `${SAFE} const s = v + u; res.write(s);`],
+  ['a second local with a default', `${SAFE} const s = v || u; res.write(s);`],
+  ['the raw one of two names', 'const [a, b] = [escapeHtml(u), u]; res.write(b);'],
+  ['the raw one of two keys', 'const { a, b: c } = { a: escapeHtml(u), b: u }; res.write(c);'],
   ['a later callback', `${SAFE} setTimeout(() => res.write(u), 5);`],
 ];
 
@@ -77,6 +81,7 @@ describe('#1895: the raw value beside a sanitizer call on the line is reported',
     ['a request read beside the local', 'const v = escapeHtml(req.query.a); res.write(v + req.query.a);'],
     ['two locals', 'const a = escapeHtml(req.query.a), b = req.query.b; res.write(a + b);'],
     ['a destructured value', 'const { user: raw } = req.query; const v = escapeHtml(raw); res.write(v); res.write(raw);'],
+    ['a request read in the second local', 'const v = escapeHtml(req.query.a); const s = v + req.query.b; res.write(s);'],
     ['the value of an entry', 'for (const [k, x] of Object.entries(req.query)) res.write(escapeHtml(k) + x);'],
   ])('%s', async (_name, statements) => {
     expect(await reported(statements)).toContain('xss');
@@ -85,6 +90,7 @@ describe('#1895: the raw value beside a sanitizer call on the line is reported',
   it.each([
     ['sql_injection', "const id = Number(u); db.query('select ' + id); db.query('select ' + u);"],
     ['path_traversal', "const p = path.basename(u); fs.readFile('/d/' + p, cb); fs.readFile('/d/' + u, cb);"],
+    ['path_traversal', "const p = path.basename(u), full = path.join('/d', u, p); fs.readFileSync(full);"],
     ['open_redirect', 'const q = encodeURIComponent(u); res.redirect(u);'],
     ['open_redirect', 'audit(encodeURIComponent(u)); res.redirect(u);'],
     ['xss', 'const v = escapeHtml(u); el.innerHTML = v + u;'],
@@ -125,6 +131,10 @@ describe('#1895: a line that writes the escaped value only stays quiet', () => {
     ['the escaped property of two', 'const o = { k: escapeHtml(u), raw: u }; res.write(o.k);'],
     ['a destructured escaped property', "const { v, w } = { v: escapeHtml(u), w: 'a' }; res.write(v + w);"],
     ['the key is raw', `${SAFE} const m = { [u]: v }; res.write(m.a);`],
+    ['a second local', `${SAFE} const s = v; res.write(s);`],
+    ['a second local with text', `${SAFE} const s = '<b>' + v; res.write(s);`],
+    ['the escaped one of two names', 'const [a, b] = [escapeHtml(u), u]; audit(b); res.write(a);'],
+    ['the escaped one of two keys', 'const { a, b } = { a: escapeHtml(u), b: u }; audit(b); res.write(a);'],
     ['the text of a node', `${SAFE} el.textContent = u; el.innerHTML = v;`],
     ['another callback', `${SAFE} setTimeout(() => audit(u), 5); res.write(v);`],
   ])('%s', async (_name, statements) => {
@@ -136,11 +146,23 @@ describe('#1895: a line that writes the escaped value only stays quiet', () => {
     ['a number in a query', "const id = Number(u); db.query('select ' + id); audit(u);"],
     ['a bound value', "const id = parseInt(u, 10); db.query('select ' + id, [u]);"],
     ['a base name', "const p = path.basename(u); fs.readFile('/d/' + p, cb); audit(u);"],
+    ['a base name in a second local', "const p = path.basename(u), full = path.join('/d', p); fs.readFileSync(full);"],
+    ['a base name of a request read', "const p = path.basename(req.query.f); const full = path.join('/d', p); fs.readFileSync(full);"],
+    ['a number in a second local', "const n = Number(req.query.n); const q = 'select 1 limit ' + n; db.query(q);"],
     ['the content of a file', "const p = path.basename(u); fs.writeFile('/d/' + p, u, cb);"],
     ['an encoded query value', "const q = encodeURIComponent(u); audit(u); res.redirect('/a?b=' + q);"],
   ])('%s', async (_name, statements) => {
     expect(await reported(statements)).not.toEqual(expect.arrayContaining([expect.stringMatching(/sql_injection|path_traversal|open_redirect/)]));
   });
+
+  it.each([
+    ['loops', 'for (const x of [u]) { '.repeat(24) + 'res.write(escapeHtml(x)); res.write(v);' + ' }'.repeat(24)],
+    ['callbacks', `res.write(escapeHtml(v) + ${'[u].map(x => '.repeat(24)}x${')'.repeat(24)}.join(''));`],
+  ])('%s inside each other finish', async (_name, statements) => {
+    const start = performance.now();
+    expect(await reported(`const v = req.query.other;\n  ${statements}`)).toContain('xss');
+    expect(performance.now() - start).toBeLessThan(20_000);
+  }, 60_000);
 
   it('a line of a bundle is not walked', async () => {
     expect(await reported(`${SAFE} res.write(v); ${'audit(1);'.repeat(300)}`)).not.toContain('xss');
