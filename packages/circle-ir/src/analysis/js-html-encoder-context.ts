@@ -413,13 +413,9 @@ function leadingValues(node: SyntaxNode | null, scope: SyntaxNode, into: Values,
     case 'string':
       return;
     case 'template_string': {
-      let at = node.startIndex + 1;
-      for (const child of node.namedChildren) {
-        if (child?.type !== 'template_substitution') continue;
-        if (fixedStart(node.text.slice(at - node.startIndex, child.startIndex - node.startIndex))) return;
-        leadingValues(child.namedChild(0), scope, into, depth + 1);
-        return;
-      }
+      // The first value, when only space is written before it.
+      const first = node.namedChildren.find(c => c?.type === 'template_substitution');
+      if (first && !fixedStart(node.text.slice(1, first.startIndex - node.startIndex))) leadingValues(first.namedChild(0), scope, into, depth + 1);
       return;
     }
     case 'binary_expression': {
