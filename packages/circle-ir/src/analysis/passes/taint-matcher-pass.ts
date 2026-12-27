@@ -6,6 +6,7 @@
  * extracts @sanitizer-annotated method names from type declarations.
  */
 
+import { withJsHtmlEncoderContexts } from '../js-html-encoder-context.js';
 import type { JsWrapperLookup } from '../js-sanitizer-wrapper.js';
 import type { TaintSource, TaintSink, TaintSanitizer } from '../../types/index.js';
 import type { TaintConfig } from '../../types/config.js';
@@ -105,7 +106,11 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
         ? withWindowMessageSources(taint.sources, windowMessageHandlers(code))
         : taint.sources,
       sinks: taint.sinks,
-      sanitizers: taint.sanitizers ?? [],
+      // cognium-dev#1901: an HTML encoder in a script, a style, an event
+      // handler, an unquoted attribute or a decoder does not clean for xss.
+      sanitizers: language === 'javascript' || language === 'typescript'
+        ? withJsHtmlEncoderContexts(taint.sanitizers ?? [], code)
+        : taint.sanitizers ?? [],
       sanitizerMethods,
       config: mergedConfig,
     };

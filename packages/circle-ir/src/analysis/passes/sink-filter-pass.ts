@@ -16,6 +16,7 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { jsHtmlEncoderUncoveredRows } from '../js-html-encoder-context.js';
 import { builtStatementReader } from '../python-sql-builder.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { laterArgumentRows } from '../argument-rows.js';
@@ -4021,6 +4022,17 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         !c.receiver && JS_XSS_SANITIZERS.some(p => p.test(`${c.method_name}(`))
         && !jsHelperCallCleansHtml(ctx.code, sourceLines, c.method_name, c.location.line, c.location.column));
 
+      // #1901: rows where an HTML encoder's output lands in a script, a style,
+      // an event handler, an unquoted attribute or a decoder.
+      let encoderUncovered: Set<number> | undefined;
+      const encoderUncoveredIn = (sink: TaintSink): boolean => {
+        encoderUncovered ??= jsHtmlEncoderUncoveredRows(ctx.code);
+        if (encoderUncovered.size === 0) return false;
+        const span = Math.max(0, ...callsOfSink(sink).flatMap(c => c.arguments.map(a => (a.expression ?? '').split('\n').length - 1)));
+        for (let row = sink.line; row <= sink.line + span; row++) if (encoderUncovered.has(row)) return true;
+        return false;
+      };
+
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
         const ownRow = sourceLines[sink.line - 1] ?? '';
@@ -4034,7 +4046,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // A same-file helper named like one (`escapeHtml`) that does not cover
         // where its result is written (a DOM-text escape inside `alt="…"`) is
         // not a sanitizer here: the flow decides.
-        const uncovering = holdsUncovering(sink.line);
+        const uncovering = holdsUncovering(sink.line) || encoderUncoveredIn(sink);
         if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
