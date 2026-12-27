@@ -409,23 +409,28 @@ class LineWalk {
   }
 }
 
-/** The lookup for a file. The statements of a line are looked for when it is first asked about. */
+/** The lookup for a file. The statements of a line are looked for when it is first asked about; each question is answered once. */
 export function jsLineValues(root: SyntaxNode): JsLineValues {
-  const lines = new Map<number, SyntaxNode[]>();
+  const lines = new Map<number, { statements: SyntaxNode[]; text: string; answers: Map<string, boolean> }>();
   return query => {
     const row = query.line - 1;
-    let statements = lines.get(row);
-    if (!statements) {
-      statements = statementsOn(root, row);
+    let line = lines.get(row);
+    if (!line) {
+      let statements = statementsOn(root, row);
       const last = statements[statements.length - 1];
       if (last && last.endPosition.row === row && last.endPosition.column > MAX_COLUMNS) statements = [];
-      lines.set(row, statements);
+      lines.set(row, (line = { statements, text: statements.map(s => s.text).join('\n'), answers: new Map() }));
     }
-    if (statements.length === 0) return undefined;
+    if (line.statements.length === 0) return undefined;
     const name = /^[\w$]+/.exec(query.value)?.[0];
-    if (!name || !statements.some(s => s.text.includes(name))) return false;
-    const walk = new LineWalk(query);
-    for (const statement of statements) if (!walk.run(statement)) break;
-    return walk.reached;
+    if (!name || !line.text.includes(name)) return false;
+    const question = JSON.stringify([query.value, [...new Set(query.cleaning)], query.sinks]);
+    let answer = line.answers.get(question);
+    if (answer === undefined) {
+      const walk = new LineWalk(query);
+      for (const statement of line.statements) if (!walk.run(statement)) break;
+      line.answers.set(question, (answer = walk.reached));
+    }
+    return answer;
   };
 }

@@ -4208,6 +4208,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       // keep more sinks; alone they do not start dropping them.
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
       const sourceLines = ctx.code.split('\n');
+      const sourceNames = [...new Set(sources.flatMap(s => (s.variable ? [s.variable] : [])))];
 
       const callsOfSink = (sink: TaintSink): CallInfo[] =>
         (callsByLine.get(sink.line) ?? []).filter(c => !sink.method || c.method_name === sink.method.split('.').pop());
@@ -4238,9 +4239,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
           );
           const js = { sinks: filtered, values: taintMatcher.jsLineValues };
-          const rawOperand = sources.some(s =>
-            !!s.variable && identifierOutsideSanitizerCalls(s.variable, callsAtSink, covering, sink.type, js),
-          ) || jsInlineReadOutsideSanitizerCalls({ source_line: sink.line, sink_type: sink.type }, sources, callsAtSink, covering, js);
+          const rawOperand = sourceNames.some(name => identifierOutsideSanitizerCalls(name, callsAtSink, covering, sink.type, js)) || jsInlineReadOutsideSanitizerCalls({ source_line: sink.line, sink_type: sink.type }, sources, callsAtSink, covering, js);
           if (!rawOperand) return false;
         }
 
@@ -6651,9 +6650,10 @@ export function filterSanitizedSinks(
 ): CircleIR['taint']['sinks'] {
   if (!sanitizers || sanitizers.length === 0) return sinks;
 
-  const sourceVars: string[] = [];
+  // Each name once: many handlers name their value alike.
+  const sourceVars = new Set<string>();
   for (const source of sources ?? []) {
-    if (source.variable && /^[A-Za-z_$][\w$]*$/.test(source.variable)) sourceVars.push(source.variable);
+    if (source.variable && /^[A-Za-z_$][\w$]*$/.test(source.variable)) sourceVars.add(source.variable);
   }
   // #1818: a JS/TS request read written in the sink call itself has no
   // variable; its object (`req` of `req.query.b`) is the operand to check, so
