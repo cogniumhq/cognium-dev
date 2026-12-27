@@ -350,6 +350,8 @@ export function propagateTaint(
 
   // Step 2: Propagate taint through def-use chains
 
+  const throwCatchRelays = jsLike && sourceLines.length > 0 ? jsThrowCatchRelays(sourceLines) : [];
+
   const propagatedTaint = propagateThroughChains(
     initialTaint,
     graph.chainsByFromDef,
@@ -374,6 +376,7 @@ export function propagateTaint(
         return value === undefined || jsCallbackMayStore(value) ? undefined : operandDropped(value, via, def.line);
       }
       : undefined,
+    throwCatchRelays,
   );
   // #589: variables that survived only an HTML-encoder hop (`survivesOnlyFor`)
   // are not general taint, so they stay out of the reported `taintedVars`; they
@@ -1178,6 +1181,88 @@ function catchBindingNames(code: string | undefined): Set<string> {
   if (!m) return new Set();
   const binding = /^\s*[{[]/.test(m[1]!) ? m[1]! : m[1]!.split(':')[0]!;
   return new Set(binding.match(/[A-Za-z_$][\w$]*/g) ?? []);
+}
+
+/** cognium-dev#1958: `throw new Error(cmd)` → `catch (e)` on one trimmed line. */
+function jsThrowCatchRelayHop(lineCode: string | undefined, via: string): boolean {
+  if (!lineCode || !via) return false;
+  const m = /\btry\s*\{([^}]*)\}\s*catch/.exec(lineCode);
+  if (!m) return false;
+  const tryBody = m[1]!;
+  const id = via.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const asRead = new RegExp(`(?<![\\w$.])${id}(?![\\w$])`);
+  for (const tm of tryBody.matchAll(/\bthrow\s+([^;]+)/g)) {
+    let expr = tm[1]!.trim();
+    const errArg = /^new\s+Error\s*\(\s*([^)]*)\)\s*$/.exec(expr);
+    if (errArg) expr = errArg[1]!.trim();
+    if (asRead.test(expr)) return true;
+  }
+  return false;
+}
+
+interface JsThrowCatchRelay {
+  payloadVar: string;
+  catchLine: number;
+  catchVar: string;
+}
+
+function jsThrowCatchRelays(lines: readonly string[]): JsThrowCatchRelay[] {
+  const out: JsThrowCatchRelay[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const row = lines[i]!;
+    const inline = /\btry\s*\{[^}]*\bthrow\s+new\s+Error\s*\(\s*([A-Za-z_$][\w$]*)\s*\)[^}]*\}\s*catch\s*\(\s*([A-Za-z_$][\w$]*)/.exec(row);
+    if (inline) {
+      out.push({ payloadVar: inline[1]!, catchLine: i + 1, catchVar: inline[2]! });
+      continue;
+    }
+    const thrown = /\bthrow\s+new\s+Error\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/.exec(row);
+    if (!thrown) continue;
+    for (let j = i; j < Math.min(i + 10, lines.length); j++) {
+      const caught = /\bcatch\s*\(\s*([A-Za-z_$][\w$]*)/.exec(lines[j]!);
+      if (caught) {
+        out.push({ payloadVar: thrown[1]!, catchLine: j + 1, catchVar: caught[1]! });
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function seedJsThrowCatchFromRelay(
+  payloadVar: string,
+  from: TaintedVariable,
+  relays: readonly JsThrowCatchRelay[],
+  defById: Map<number, DFGDef>,
+  taintInfoByDefId: Map<number, TaintedVariable>,
+  propagated: TaintedVariable[],
+  queue: number[],
+  visited: Set<number>,
+  taintedDefIds: Set<number>,
+): void {
+  for (const r of relays) {
+    if (r.payloadVar !== payloadVar) continue;
+    for (const catchDef of defById.values()) {
+      if (catchDef.line !== r.catchLine || catchDef.variable !== r.catchVar) continue;
+      if (visited.has(catchDef.id)) continue;
+      const tv: TaintedVariable = {
+        variable: catchDef.variable,
+        defId: catchDef.id,
+        line: catchDef.line,
+        sourceType: from.sourceType,
+        sourceLine: from.sourceLine,
+        confidence: from.confidence * 0.95,
+        ...(from.jsonTransforms ? { jsonTransforms: from.jsonTransforms } : {}),
+        ...(from.cleanedSeed ? { cleanedSeed: true } : {}),
+      };
+      if (!yieldsToRealSource(taintInfoByDefId.get(catchDef.id), tv)) {
+        taintInfoByDefId.set(catchDef.id, tv);
+        propagated.push(tv);
+        taintedDefIds.add(catchDef.id);
+        visited.add(catchDef.id);
+        queue.push(catchDef.id);
+      }
+    }
+  }
 }
 
 function findInitialTaint(
@@ -2043,11 +2128,11 @@ function propagateThroughChains(
   jsLike = false,
   /** #1773: the sink types the value of `def` no longer carries `via` to. */
   operandDropped?: (def: DFGDef, via: string, from?: DFGDef) => 'all' | ReadonlySet<string> | undefined,
+  throwCatchRelays: readonly JsThrowCatchRelay[] = [],
 ): TaintedVariable[] {
   const propagated: TaintedVariable[] = [];
   const isTransform = valueTransformTest(jsLike);
   const hopSanitizersByLine = withoutJsonValueTransforms(sanitizersByLine, isTransform);
-  const taintedDefIds = new Set<number>(initialTaint.map(t => t.defId));
   const taintInfoByDefId = new Map<number, TaintedVariable>();
 
   for (const t of initialTaint) {
@@ -2063,6 +2148,12 @@ function propagateThroughChains(
   // BFS to propagate taint
   const queue = [...initialTaint.map(t => t.defId)];
   const visited = new Set<number>(queue);
+  const taintedDefIds = new Set<number>(initialTaint.map(t => t.defId));
+  if (jsLike && throwCatchRelays.length > 0) {
+    for (const t of initialTaint) {
+      seedJsThrowCatchFromRelay(t.variable, t, throwCatchRelays, defById, taintInfoByDefId, propagated, queue, visited, taintedDefIds);
+    }
+  }
 
   while (queue.length > 0) {
     const currentDefId = queue.shift()!;
@@ -2078,8 +2169,12 @@ function propagateThroughChains(
       const targetDef = defById.get(chain.to_def);
       if (!targetDef) continue;
       // #1305: a use on a one-line `try { … } catch (e) { … }` does not flow
-      // into the catch binding.
-      if (jsLike && isInlineCatchBinding(targetDef, lineText?.(targetDef.line))) continue;
+      // into the catch binding, except #1958: `throw new Error(cmd)` carries
+      // `cmd` into `catch (e)`.
+      if (jsLike && isInlineCatchBinding(targetDef, lineText?.(targetDef.line))) {
+        const via = chain.via || currentTaint.variable;
+        if (!jsThrowCatchRelayHop(lineText?.(targetDef.line), via)) continue;
+      }
 
       // #490: the graph links a use to every definition on its line; on a line
       // with a second statement the link holds only when the use is in the
@@ -2207,6 +2302,9 @@ function propagateThroughChains(
           taintedDefIds.add(targetDef.id);
           taintInfoByDefId.set(targetDef.id, newTaint);
           queue.push(targetDef.id);
+          if (jsLike && throwCatchRelays.length > 0) {
+            seedJsThrowCatchFromRelay(newTaint.variable, newTaint, throwCatchRelays, defById, taintInfoByDefId, propagated, queue, visited, taintedDefIds);
+          }
           continue;
         }
 
@@ -2215,6 +2313,9 @@ function propagateThroughChains(
         taintInfoByDefId.set(targetDef.id, newTaint);
         visited.add(targetDef.id);
         queue.push(targetDef.id);
+        if (jsLike && throwCatchRelays.length > 0) {
+          seedJsThrowCatchFromRelay(newTaint.variable, newTaint, throwCatchRelays, defById, taintInfoByDefId, propagated, queue, visited, taintedDefIds);
+        }
       }
     }
   }
