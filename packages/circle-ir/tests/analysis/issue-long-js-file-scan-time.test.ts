@@ -30,18 +30,25 @@ app.get('/b', (_, res) => {
 `;
 
 /**
- * How many times longer the scan of the long input takes than that of the short
- * one. The seconds depend on the machine and on what else runs there; the growth
- * does not.
+ * How many times more CPU time the scan of the long input takes than that of the
+ * short one. The seconds depend on the machine; the growth does not. A busy
+ * machine can still slow down one of the two scans, so a growth over `limit`
+ * counts only when it is over it three times in a row.
  */
-const growth = async (scan: (size: number) => Promise<void>, short: number, long: number): Promise<number> => {
+const growth = async (scan: (size: number) => Promise<void>, short: number, long: number, limit: number): Promise<number> => {
   const time = async (size: number): Promise<number> => {
-    const start = performance.now();
+    const start = process.cpuUsage();
     await scan(size);
-    return performance.now() - start;
+    const { user, system } = process.cpuUsage(start);
+    return user + system;
   };
-  const before = await time(short);
-  return (await time(long)) / before;
+  await scan(short); // The first scan also pays for compiling the engine's code.
+  let least = Infinity;
+  for (let i = 0; i < 3 && least >= limit; i++) {
+    const before = await time(short);
+    least = Math.min(least, (await time(long)) / before);
+  }
+  return least;
 };
 
 describe('long JS files', () => {
@@ -59,7 +66,7 @@ function step${i}(a) {
       expect(await flowsOf(code)).toEqual(['command_injection 4>8']);
     };
     // About 5 for 4 times the names; 14 to 22 when every name reads the file.
-    expect(await growth(scan, 750, 3000)).toBeLessThan(10);
+    expect(await growth(scan, 750, 3000, 10)).toBeLessThan(10);
   }, 600_000);
 
   it('reads a minified row that writes the same names again and again once per definition', async () => {
@@ -70,7 +77,7 @@ function step${i}(a) {
       expect(await flowsOf(`${'\n'.repeat(8)}${row}\n`)).toEqual(['xss 9>9']);
     };
     // 12 to 15 for 3 times the row; 30 and more when each name reads it again.
-    expect(await growth(scan, 30, 90)).toBeLessThan(22);
+    expect(await growth(scan, 30, 90, 22)).toBeLessThan(22);
   }, 600_000);
 
   it('follows calls out of a file without reading it again for each function', async () => {
@@ -88,7 +95,7 @@ function step${i}(a) {
       expect(taint_paths.some(p => p.source.file === 'app.js' && p.sink.file === 'store.js')).toBe(true);
     };
     // 5 to 8 for 4 times the functions; over 30 when each one reads the file.
-    expect(await growth(scan, 625, 2500)).toBeLessThan(16);
+    expect(await growth(scan, 625, 2500, 16)).toBeLessThan(16);
   }, 600_000);
 });
 
