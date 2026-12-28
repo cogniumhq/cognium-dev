@@ -88,6 +88,16 @@ exports.track = function track(req, res) {
     expect(dropped).toBeGreaterThan(0);
   });
 
+  it('keeps the flow when the server loads its routes by file name', async () => {
+    const { sinks } = await scan([
+      ['routes/track.ts', handler('export function track (req: Request, res: Response) {', '}')],
+      ['server.ts', `${TS_APP}for (const f of fs.readdirSync('routes')) require('./routes/' + f).register(app)
+app.listen(3000)
+`],
+    ], 'typescript');
+    expect(sinks).toContain('routes/track.ts:nosql_injection:4');
+  });
+
   it('still drops the flow in a test file', async () => {
     const { sinks } = await scan([
       ['routes/track.spec.ts', handler('export function track (req: Request, res: Response) {', '}')],
