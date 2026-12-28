@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`analyzeProject`, JS/TS and Go: a route handler whose registration is not in the scan keeps its flows (#1982).** A scan of a `routes/` folder or of changed files holds the handlers but not the file that registers them, so `require-entry-path` counted them as unreachable and dropped their high and critical flows. Until 4.30.2 most were still reported through a same-file row in `taint_paths`. An exported JS/TS function that reads the HTTP request, in a file no scanned file imports, now counts as reachable, and so does a Go function that takes a `gin.Context`, `echo.Context`, `fiber.Ctx` or `fasthttp.RequestCtx`. When the importing file is in the scan, the route rules decide as before. The change only keeps flows; it never turns the gate on for a language. **Consumer impact:** scans of a part of a JS/TS or Go service can report flows that 4.31.0 to 4.33.0 dropped.
+- **`analyzeProject`, JS/TS: a route handler exported as the module itself is an entry point (#1985).** With `module.exports = track` in `routes/t.js` and `const t = require('./routes/t'); app.get('/t', t)`, `require-entry-path` did not find the handler and dropped its high and critical flows. It is found now, also behind a wrapper (`module.exports = asyncHandler(track)`), as an unnamed function, and as an ES default export in a file with several functions. The change only keeps flows.
 
 ## [4.33.0] - 2026-12-27
 

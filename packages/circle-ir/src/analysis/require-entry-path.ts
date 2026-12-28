@@ -237,11 +237,15 @@ export function applyRequireEntryPath(
   const fileContext = buildFileContext(fileAnalyses);
 
   // Classify entry points once — reused for every finding.
+  const sourceLinesByFile = options.sourceLinesByFile ?? new Map<string, ReadonlyArray<string>>();
+  const defaultExportHandlers = new Set<string>();
   const entryPointKeys = collectEntryPointKeys(
     graph,
     fileContext,
     indexTypesByName(fileAnalyses),
     fileAnalyses,
+    sourceLinesByFile,
+    defaultExportHandlers,
   );
 
   // Per-language entry-point-key count — used by the safety guard
@@ -257,9 +261,11 @@ export function applyRequireEntryPath(
   for (const { file, type, method } of findJenkinsLifecycleMethods(fileAnalyses)) {
     entryPointKeys.add(makeMethodKey(file, type.name, method.name, method.start_line));
   }
+  // Handlers registered through a default export (#1985), after the count too.
+  for (const key of defaultExportHandlers) entryPointKeys.add(key);
   // Functions that read an HTTP request, for a scan without the file that
   // registers them (#1982). After the count for the same reason.
-  for (const { file, type, method } of findRequestReaders(fileAnalyses, options.sourceLinesByFile ?? new Map())) {
+  for (const { file, type, method } of findRequestReaders(fileAnalyses, sourceLinesByFile)) {
     entryPointKeys.add(makeMethodKey(file, type.name, method.name, method.start_line));
   }
 
@@ -724,6 +730,8 @@ function collectEntryPointKeys(
   fileContext: Map<string, FileClassifierContext>,
   typesByName: Map<string, TypeInfo[]>,
   fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
+  sourceLinesByFile: ReadonlyMap<string, ReadonlyArray<string>>,
+  defaultExportHandlers: Set<string>,
 ): Set<string> {
   const entryPoints = new Set<string>();
   for (const rec of graph.methodsByKey.values()) {
@@ -739,7 +747,7 @@ function collectEntryPointKeys(
       entryPoints.add(rec.key);
     }
   }
-  addCrossFileJsTsRouteHandlerEntryPoints(fileAnalyses, graph, entryPoints);
+  addCrossFileJsTsRouteHandlerEntryPoints(fileAnalyses, graph, entryPoints, sourceLinesByFile, defaultExportHandlers);
   addDjangoUrlconfEntryPoints(fileAnalyses, graph, entryPoints);
   return entryPoints;
 }
@@ -868,6 +876,9 @@ function addCrossFileJsTsRouteHandlerEntryPoints(
   fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
   graph: ProjectMethodGraph,
   entryPoints: Set<string>,
+  sourceLinesByFile: ReadonlyMap<string, ReadonlyArray<string>>,
+  /** Collects the handlers found through the text of a default export. */
+  defaultExportHandlers: Set<string>,
 ): void {
   const knownFiles = new Set(fileAnalyses.map(fa => fa.file));
   const byFile = new Map(fileAnalyses.map(fa => [fa.file, fa.analysis]));
@@ -917,6 +928,8 @@ function addCrossFileJsTsRouteHandlerEntryPoints(
 
       if (!member) {
         if (!imp.is_wildcard) addExportedHandler(targetFile, imp.imported_name, head, 0);
+        // `const t = require('./t')` or `import t from './t'`, then `t`.
+        if (imp.is_wildcard || imp.imported_name === 'default') addDefaultExport(targetFile);
       } else if (imp.is_wildcard) {
         // `import * as handlers` / `const handlers = require(...)`, then `handlers.run`.
         addExportedHandler(targetFile, member, member, 0);
@@ -927,6 +940,15 @@ function addCrossFileJsTsRouteHandlerEntryPoints(
           if (rec?.file === targetFile && rec.className === imp.imported_name) entryPoints.add(key);
         }
       }
+    }
+  }
+
+  /** Collect the module-scope function `file` exports as the module itself or as `default`. */
+  function addDefaultExport(file: string): void {
+    const name = defaultExportName(sourceLinesByFile.get(file) ?? []);
+    for (const key of (name && graph.methodsByName.get(name)) || []) {
+      const rec = graph.methodsByKey.get(key);
+      if (rec?.file === file && rec.className === '<module>') defaultExportHandlers.add(key);
     }
   }
 
@@ -959,6 +981,27 @@ function addCrossFileJsTsRouteHandlerEntryPoints(
       if (next && next !== file) addExportedHandler(next, reExport ? symbol : imp.imported_name, symbol, hop + 1);
     }
   }
+}
+
+/** The start of `module.exports = …`, `exports = module.exports = …`, `export = …` or `export default …`. */
+const DEFAULT_EXPORT = /^\s*(?:(?:(?:module\.)?exports\s*=(?!=)\s*)+|export\s*=\s*|export\s+default\s+)/;
+
+/**
+ * The name the IR gives the function a JS/TS file exports as a whole: that of
+ * `= track`, `= function track (…)` and the first argument of `= wrap(track)`,
+ * `default` for a function without a name. Null for anything else.
+ */
+function defaultExportName(lines: ReadonlyArray<string>): string | null {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const start = DEFAULT_EXPORT.exec(lines[i]!);
+    if (!start) continue;
+    const value = [lines[i]!.slice(start[0].length), ...lines.slice(i + 1, i + 3)].join(' ').trim();
+    const fn = /^(?:async\s+)?function\s*\*?\s*([\w$]*)/.exec(value);
+    if (fn) return fn[1] || 'default';
+    if (/^(?:async\s*)?(?:\([^()]*\)[^=;]*|[\w$]+\s*)=>/.test(value)) return 'default';
+    return /^(?:[\w$.]+\(\s*)?([A-Za-z_$][\w$]*)\s*(?:[;,)]|$|\s)/.exec(value)?.[1] ?? null;
+  }
+  return null;
 }
 
 /** Resolve a relative ES module import to a file path present in the scan. */
