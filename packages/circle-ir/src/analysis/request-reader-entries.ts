@@ -26,7 +26,7 @@
  * reached.
  */
 
-import type { CircleIR, MethodInfo, SourceType, TypeInfo } from '../types/index.js';
+import type { CircleIR, MethodInfo, SourceType, TaintSource, TypeInfo } from '../types/index.js';
 import { pathLooksLikeLibraryOrTest } from './entry-point-detection.js';
 import { closing } from './js-source-text.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
@@ -138,9 +138,14 @@ function isParameter(text: string, at: number, name: string): boolean {
   return callee === '' || text[skipBack(text, called - callee.length) - 1] !== '.';
 }
 
-/** Whether the request read on `line` starts at a parameter of `method` or of a function inside it. */
-function readsParameter(method: MethodInfo, line: number, lines: ReadonlyArray<string>, masked: ReadonlyArray<string>): boolean {
-  const names = requestNames(lines[line - 1] ?? '');
+/**
+ * Whether the request read of `source` starts at a parameter of `method` or of a
+ * function inside it. The source of a call over several lines is on the first
+ * one; its location holds the argument that reads the request.
+ */
+function readsParameter(method: MethodInfo, source: TaintSource, lines: ReadonlyArray<string>, masked: ReadonlyArray<string>): boolean {
+  const { line, location } = source;
+  const names = new Set([...requestNames(lines[line - 1] ?? ''), ...requestNames(location ?? '')]);
   if (names.size === 0) return false;
   if ((method.parameters ?? []).some(p => names.has(p.name))) return true;
   const text = masked.slice(method.start_line - 1, line).join('\n');
@@ -161,13 +166,13 @@ export function findRequestReaders(
     const language = (analysis.meta.language ?? '').toLowerCase();
     let reads: (method: MethodInfo) => boolean;
     if (JSTS.has(language)) {
-      const sourceLines = new Set((analysis.taint?.sources ?? []).filter(s => REQUEST_SOURCES.has(s.type)).map(s => s.line));
+      const sources = (analysis.taint?.sources ?? []).filter(s => REQUEST_SOURCES.has(s.type));
       const lines = sourceLinesByFile.get(file);
-      if (sourceLines.size === 0 || !lines?.some(l => EXPORT.test(l))) continue;
+      if (sources.length === 0 || !lines?.some(l => EXPORT.test(l))) continue;
       const masked = maskLiterals(lines.join('\n')).split('\n');
       imported ??= importedModules(fileAnalyses);
       if (imported.has(moduleOf(file))) continue;
-      reads = m => [...sourceLines].some(line => line >= m.start_line && line <= m.end_line && readsParameter(m, line, lines, masked));
+      reads = m => sources.some(s => s.line >= m.start_line && s.line <= m.end_line && readsParameter(m, s, lines, masked));
     } else if (language === 'go') {
       reads = m => GO_HANDLER.test((m.return_type ?? '').trim())
         || (m.parameters ?? []).some(p => GO_REQUEST_CONTEXT.test((p.type ?? '').replace(/\s+/g, '')));

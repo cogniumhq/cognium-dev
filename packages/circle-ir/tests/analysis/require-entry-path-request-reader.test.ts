@@ -53,6 +53,24 @@ ${tail}
     expect(dropped).toBe(0);
   });
 
+  it('keeps the flow of a read on a later line of a call', async () => {
+    const { sinks } = await scan([
+      ['routes/review.ts', `import { type Request, type Response } from 'express'
+import * as db from '../data/mongodb'
+export function updateReview () {
+  return (req: Request, res: Response) => {
+    db.reviewsCollection.update(
+      { _id: req.body.id },
+      { $set: { message: 'x' } }
+    ).then((result: unknown) => { res.json(result) })
+  }
+}
+`],
+      ['app.ts', TS_APP],
+    ], 'typescript');
+    expect(sinks).toContain('routes/review.ts:nosql_injection:5');
+  });
+
   it('keeps the flow of a destructured parameter', async () => {
     const { sinks } = await scan([
       ['routes/key.ts', `import path from 'path'
