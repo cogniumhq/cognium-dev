@@ -45,7 +45,7 @@ describe('require-entry-path: a handler that is its module (#1985)', () => {
   it.each([
     ['module.exports = track', track('module.exports = track;')],
     ['exports = module.exports = track', track('exports = module.exports = track;')],
-    ['module.exports = wrap(track)', track("module.exports = require('express-async-handler')(track);").replace("require('express-async-handler')(track)", 'asyncHandler(track)')],
+    ['module.exports = wrap(track)', track('module.exports = asyncHandler(track);')],
     ['module.exports = utils.wrap(track, options)', track('module.exports = utils.wrap(track, {});')],
     ['a value on the next line', track('module.exports =\n  track;')],
     ['a named function expression', `const db = require('mysql').createConnection({});
@@ -80,9 +80,31 @@ module.exports = async (req, res) => {
     expect(sql).toEqual(['routes/t.ts']);
   });
 
+  it('keeps the flow of an arrow function with a parameter on each row', async () => {
+    const { sql } = await scan([
+      ['app.ts', app("import t from './routes/t'")],
+      ['routes/t.ts', `import mysql from 'mysql';
+import { type NextFunction, type Request, type Response } from 'express';
+const db = mysql.createConnection({});
+export function other(req: Request, res: Response) { res.end(); }
+export default async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  db.query("SELECT * FROM t WHERE id = '" + req.query.id + "'");
+};
+`],
+    ]);
+    expect(sql).toEqual(['routes/t.ts']);
+  });
+
   it.each([
     ['another function is exported', 'module.exports = other;'],
     ['the export is only in a comment', '// module.exports = track;\nmodule.exports = other;'],
+    ['the export is only in a block comment', 'module.exports = other;\n/*\nmodule.exports = track;\n*/'],
+    ['the export is only in a template', 'module.exports = other;\nother.help = `\nmodule.exports = track;\n`;'],
+    ['only the local `exports` is assigned', 'exports = track;'],
     ['an object is exported', 'module.exports = { other };'],
   ])('still drops the flow when %s', async (_name, exported) => {
     const files: Array<[string, string]> = [['app.js', app(REQUIRE)], ['routes/t.js', track(exported)]];
