@@ -4,15 +4,19 @@
  * or routes loaded by name. No route names them, and `require-entry-path`
  * dropped every flow inside them as unreachable.
  *
- * - JS/TS: the function contains a taint source that is a part of a request.
- *   The parameters cannot tell: the usual shape is a factory without
- *   parameters that returns the handler, and the IR lists only the factory.
- *   Its file must export something and no scanned file may import it. With the
+ * - JS/TS: the function contains a taint source that is a part of a request,
+ *   read from a parameter of it or of a function inside it. The usual shape is
+ *   a factory without parameters that returns the handler, and the IR lists
+ *   only the factory, so the parameters are read from the text. The answer to
+ *   a call the function makes (`(await fetch(u)).headers`) is no request.
+ *   The file must export something and no scanned file may import it. With the
  *   importer in the scan, the route rules see whether the function is
  *   registered; without an export, nothing outside can register it. Tests and
  *   `export * from` files do not count as importers: they register nothing.
- * - Go: a parameter has the request context type of a web framework. The
- *   `net/http` signature is in the classifier already.
+ *   Not seen: an import through a path alias and a dynamic `import()`.
+ * - Go: a parameter has the request context type of a web framework, or the
+ *   function returns a handler of one. The `net/http` signature is in the
+ *   classifier already.
  *
  * Files under test and library paths are left out, as in the classifier.
  *
@@ -24,6 +28,8 @@
 
 import type { CircleIR, MethodInfo, SourceType, TypeInfo } from '../types/index.js';
 import { pathLooksLikeLibraryOrTest } from './entry-point-detection.js';
+import { closing } from './js-source-text.js';
+import { maskLiterals } from './passes/prototype-pollution-pass.js';
 
 const JSTS: ReadonlySet<string> = new Set(['javascript', 'typescript', 'tsx', 'jsx']);
 
@@ -35,13 +41,114 @@ const REQUEST_SOURCES: ReadonlySet<SourceType> = new Set<SourceType>([
 /** `*gin.Context`, `echo.Context`, `*fiber.Ctx`, `*fasthttp.RequestCtx`, with a `/v2` import too. */
 const GO_REQUEST_CONTEXT = /^\*?(?:gin\.Context|echo\.Context|fiber\.Ctx|fasthttp\.RequestCtx)$/;
 
+const GO_HANDLER = /^(?:gin\.HandlerFunc|echo\.HandlerFunc|fiber\.Handler|fasthttp\.RequestHandler)$/;
+
 export interface RequestReader {
   file: string;
   type: TypeInfo;
   method: MethodInfo;
 }
 
-const EXPORT = /\bexports?\b/;
+/** An export that binds a value: `export …` other than a type, `module.exports`, `exports.x`. */
+const EXPORT = /^\s*export\b(?! (?:type|interface)\b)|\bexports(?: ?=(?!=)|[.[])/;
+
+const NAME = /^[A-Za-z_$]/;
+const TOKENS = /[A-Za-z_$][\w$]*|\?\.|\.{3}|\S/g;
+
+/** The parts of a request, as members of it and as names destructured from it. */
+const PARTS: ReadonlySet<string> = new Set([
+  'query', 'param', 'params', 'body', 'header', 'headers', 'cookies', 'signedCookies', 'file', 'files', 'url',
+  'originalUrl', 'path', 'hostname', 'get', 'request', 'req', 'nextUrl', 'json', 'formData', 'text',
+]);
+const RESPONSES: ReadonlySet<string> = new Set(['res', 'resp', 'response', 'reply']);
+
+/**
+ * The names a line reads a request part from: `req` in `req.query.q` and in
+ * `const { body } = req`, `params` in `params.id`. Names of a response are left out.
+ */
+function requestNames(line: string): Set<string> {
+  const names = new Set<string>();
+  const tokens = line.match(TOKENS) ?? [];
+  const member = (t: string | undefined): boolean => t === '.' || t === '?.';
+  tokens.forEach((token, i) => {
+    if (!NAME.test(token) || member(tokens[i - 1]) || RESPONSES.has(token.toLowerCase())) return;
+    const next = tokens[i + 1];
+    const reads = member(next) && PARTS.has(tokens[i + 2] ?? '');
+    const isPart = PARTS.has(token) && (member(next) || next === '[');
+    const isWhole = tokens[i - 1] === '=' && (next === undefined || next === ';');
+    if (reads || isPart || isWhole) names.add(token);
+  });
+  return names;
+}
+
+const skipBack = (text: string, at: number): number => {
+  while (at > 0 && /\s/.test(text[at - 1]!)) at--;
+  return at;
+};
+const wordBefore = (text: string, at: number): string => {
+  let from = at;
+  while (from > 0 && /[\w$]/.test(text[from - 1]!)) from--;
+  return text.slice(from, at);
+};
+
+const NO_FUNCTION: ReadonlySet<string> = new Set(['if', 'for', 'while', 'switch', 'catch', 'with']);
+/** Longest parameter list and return type that are read. */
+const MAX_SPAN = 600;
+
+/**
+ * Whether the name at `at` is a parameter of a function, a destructured one
+ * included. Not of a callback given to a member call (`.then(r => …)`): it gets
+ * what that call hands it. `text` has its literals and comments masked.
+ */
+function isParameter(text: string, at: number, name: string): boolean {
+  let start = at;
+  const after = text.slice(at + name.length, at + name.length + MAX_SPAN).trimStart();
+  if (!after.startsWith('=>')) {
+    const before = skipBack(text, at);
+    const previous = text[before - 1];
+    if (previous === undefined || !'({[,:.'.includes(previous)) return false;
+    let depth = 0;
+    let inPattern = false;
+    for (start = at - 1; ; start--) {
+      const c = text[start];
+      if (c === undefined || c === ';' || at - start > MAX_SPAN) return false;
+      if (c === ')' || c === ']' || c === '}') depth++;
+      else if (c === '(' || c === '[' || c === '{') {
+        if (depth > 0) depth--;
+        else if (c === '(') break;
+        else inPattern = true;
+      }
+    }
+    if (previous === ':' && !inPattern) return false; // A type.
+    const end = closing(text, start);
+    if (end < 0) return false;
+    const rest = text.slice(end + 1, end + 1 + MAX_SPAN).trimStart();
+    const arrow = rest.indexOf('=>');
+    const typed = rest.startsWith(':') && arrow > 0 && !/[;{]/.test(rest.slice(0, arrow));
+    const body = rest.startsWith('{') && !NO_FUNCTION.has(wordBefore(text, skipBack(text, start)));
+    if (arrow !== 0 && !typed && !body) return false;
+  }
+  let head = skipBack(text, start);
+  for (const word of ['async', 'function']) {
+    if (wordBefore(text, head) === word) head = skipBack(text, head - word.length);
+  }
+  if (text[head - 1] !== '(') return true;
+  const called = skipBack(text, head - 1);
+  const callee = wordBefore(text, called);
+  return callee === '' || text[skipBack(text, called - callee.length) - 1] !== '.';
+}
+
+/** Whether the request read on `line` starts at a parameter of `method` or of a function inside it. */
+function readsParameter(method: MethodInfo, line: number, lines: ReadonlyArray<string>, masked: ReadonlyArray<string>): boolean {
+  const names = requestNames(lines[line - 1] ?? '');
+  if (names.size === 0) return false;
+  if ((method.parameters ?? []).some(p => names.has(p.name))) return true;
+  const text = masked.slice(method.start_line - 1, line).join('\n');
+  for (const m of text.matchAll(/[A-Za-z_$][\w$]*/g)) {
+    if (names.has(m[0]) && isParameter(text, m.index, m[0])) return true;
+  }
+  return false;
+}
 
 export function findRequestReaders(
   fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
@@ -54,13 +161,16 @@ export function findRequestReaders(
     const language = (analysis.meta.language ?? '').toLowerCase();
     let reads: (method: MethodInfo) => boolean;
     if (JSTS.has(language)) {
-      const lines = (analysis.taint?.sources ?? []).filter(s => REQUEST_SOURCES.has(s.type)).map(s => s.line);
-      if (lines.length === 0 || !sourceLinesByFile.get(file)?.some(l => EXPORT.test(l))) continue;
+      const sourceLines = new Set((analysis.taint?.sources ?? []).filter(s => REQUEST_SOURCES.has(s.type)).map(s => s.line));
+      const lines = sourceLinesByFile.get(file);
+      if (sourceLines.size === 0 || !lines?.some(l => EXPORT.test(l))) continue;
+      const masked = maskLiterals(lines.join('\n')).split('\n');
       imported ??= importedModules(fileAnalyses);
       if (imported.has(moduleOf(file))) continue;
-      reads = m => lines.some(line => line >= m.start_line && line <= m.end_line);
+      reads = m => [...sourceLines].some(line => line >= m.start_line && line <= m.end_line && readsParameter(m, line, lines, masked));
     } else if (language === 'go') {
-      reads = m => (m.parameters ?? []).some(p => GO_REQUEST_CONTEXT.test((p.type ?? '').replace(/\s+/g, '')));
+      reads = m => GO_HANDLER.test((m.return_type ?? '').trim())
+        || (m.parameters ?? []).some(p => GO_REQUEST_CONTEXT.test((p.type ?? '').replace(/\s+/g, '')));
     } else {
       continue;
     }
