@@ -43,11 +43,48 @@ ${tail}
 
   it.each([
     ['a factory that returns the handler', 'export function track () {\n  return (req: Request, res: Response) => {', '  }\n}', 5],
+    ['a factory of a handler with a return type', 'export const track = () => async (req: Request, res: Response): Promise<void> => {', '}', 4],
+    ['an object literal method', 'export const track = {\n  run (req: Request, res: Response) {', '  }\n}', 5],
+    ['a function given to a wrapper', 'export const track = asyncHandler(async function (req: Request, res: Response) {', '})', 4],
     ['a function declaration', 'export function track (req: Request, res: Response) {', '}', 4],
   ])('keeps the flow in %s', async (_name, head, tail, line) => {
     const { sinks, dropped } = await scan([['routes/track.ts', handler(head, tail)], ['app.ts', TS_APP]], 'typescript');
     expect(sinks).toContain(`routes/track.ts:nosql_injection:${line}`);
     expect(dropped).toBe(0);
+  });
+
+  it('keeps the flow of a read on a later line of a call', async () => {
+    const { sinks } = await scan([
+      ['routes/review.ts', `import { type Request, type Response } from 'express'
+import * as db from '../data/mongodb'
+export function updateReview () {
+  return (req: Request, res: Response) => {
+    db.reviewsCollection.update(
+      { _id: req.body.id },
+      { $set: { message: 'x' } }
+    ).then((result: unknown) => { res.json(result) })
+  }
+}
+`],
+      ['app.ts', TS_APP],
+    ], 'typescript');
+    expect(sinks).toContain('routes/review.ts:nosql_injection:5');
+  });
+
+  it('keeps the flow of a destructured parameter', async () => {
+    const { sinks } = await scan([
+      ['routes/key.ts', `import path from 'path'
+import { type Request, type Response } from 'express'
+export function keyFile () {
+  return ({ params, query }: Request, res: Response) => {
+    const file = params.file
+    res.sendFile(path.resolve('keys/' + file))
+  }
+}
+`],
+      ['app.ts', TS_APP],
+    ], 'typescript');
+    expect(sinks).toContain('routes/key.ts:path_traversal:6');
   });
 
   it('keeps the flow in a helper the handler calls', async () => {
@@ -86,6 +123,33 @@ exports.track = function track(req, res) {
     const { sinks, dropped } = await track(['setup.ts', `import { track } from '${spec}'\nexport const later = track\n`]);
     expect(sinks).toEqual([]);
     expect(dropped).toBeGreaterThan(0);
+  });
+
+  const reader = (code: string) => scan([['jobs/poll.js', code], ['app.ts', TS_APP.replace("import express from 'express'", "const express = require('express')")]], 'javascript');
+
+  it.each([
+    ['a request bag of a parameter', 'exports.run = async (ctx) => {\n  const { dir } = ctx.request.query;\n  exec("ls " + dir);\n};', 4],
+    ['a handler inside a class method', 'class Jobs {\n  run(req, res) {\n    exec("ls " + req.query.dir);\n  }\n}\nmodule.exports = Jobs;', 4],
+  ])('keeps the flow of %s', async (_name, body, line) => {
+    const code = `const { exec } = require('child_process');\n${body}\n`;
+    expect((await reader(code)).sinks).toContain(`jobs/poll.js:command_injection:${line}`);
+  });
+
+  it.each([
+    ['the answer to a call', 'exports.poll = async () => {\n  const answer = await fetch(process.env.API);\n  const dir = answer.headers.get("x-dir");\n  exec("ls " + dir);\n};'],
+    ['the argument of a `then` callback', 'exports.poll = () => fetch(process.env.API).then(r => {\n  const dir = r.headers.get("x-dir");\n  exec("ls " + dir);\n});'],
+    ['a response parameter', 'exports.poll = (response) => {\n  const dir = response.headers.get("x-dir");\n  exec("ls " + dir);\n};'],
+    ['a local object named req', 'exports.poll = () => {\n  const req = { query: process.env.API };\n  exec("ls " + req.query);\n};'],
+  ])('still drops a flow from %s', async (_name, body) => {
+    expect((await reader(`const { exec } = require('child_process');\n${body}\n`)).sinks).toEqual([]);
+  });
+
+  it.each(['// nothing to export here', 'const s = "exports";', 'export type T = string'])('still drops the flow when the file only has `%s`', async (line) => {
+    const { sinks } = await scan([
+      ['routes/track.ts', handler('function track (req: Request, res: Response) {', `}\n${line}`)],
+      ['app.ts', TS_APP],
+    ], 'typescript');
+    expect(sinks).toEqual([]);
   });
 
   it('keeps the flow when the server loads its routes by file name', async () => {
@@ -153,6 +217,15 @@ func handler(${sig}) {
   ])('keeps the flow in a %s handler', async (_name, imp, sig, read) => {
     const { sinks, dropped } = await scan([['user.go', go(imp, sig, read)], ['main.go', GO_APP]], 'go');
     expect(sinks).toContain('user.go:sql_injection:13');
+    expect(dropped).toBe(0);
+  });
+
+  it('keeps the flow in a function that returns a gin handler', async () => {
+    const code = go('github.com/gin-gonic/gin', '', 'c.Param("id")')
+      .replace('func handler() {', 'func handler() gin.HandlerFunc {\n\treturn func(c *gin.Context) {')
+      .replace('id))\n}', 'id))\n\t}\n}');
+    const { sinks, dropped } = await scan([['user.go', code], ['main.go', GO_APP]], 'go');
+    expect(sinks).toContain('user.go:sql_injection:14');
     expect(dropped).toBe(0);
   });
 
