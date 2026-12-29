@@ -3,7 +3,7 @@
  * (Connexion) as taint sources.
  */
 
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { analyzeProject, initAnalyzer } from '../../src/analyzer.js';
 import { isPythonWebParamSource } from '../../src/analysis/python-web-params.js';
 
@@ -214,6 +214,17 @@ describe('what is not such a source', () => {
     expect(r.args).toEqual(isSource ? ['http_param get_item.q'] : []);
   });
 
+  it.each([
+    ['allOf: [{$ref: "#/x-id"}, {description: a}]', false],
+    ['anyOf: [{type: integer}, {type: string, enum: [a]}]', false],
+    ['oneOf: [{type: integer}, {type: string}]', true],
+    ['anyOf: []', true],
+    ['format: uuid, type: string', true],
+  ])('a schema put together from parts, %s: a source is %s', async (schema, isSource) => {
+    const r = await scan([...spec.slice(0, 6), `        - {name: q, in: query, schema: {${schema}}}`, 'x-id: {type: integer}'], ['def get_item(q): pass']);
+    expect(r.args).toEqual(isSource ? ['http_param get_item.q'] : []);
+  });
+
   it('a function of the same name in another module', async () => {
     const r = await scan([...spec.slice(0, 6), '        - {name: q, in: query, schema: {type: string}}'], ['x = 1'], {
       'shop/items.py': 'def get_item(q): pass\n',
@@ -226,5 +237,32 @@ describe('what is not such a source', () => {
     const q = ['        - {name: q, in: query, schema: {type: string}}'];
     expect((await scan([...spec.slice(1, 6), ...q], ['def get_item(q): pass'])).args).toEqual([]);
     expect((await scan([...spec.slice(0, 6), ...q, 'x: *missing'], ['def get_item(q): pass'])).args).toEqual([]);
+  });
+});
+
+describe('reading the resources', () => {
+  const API = "openapi: 3.0.1\npaths: {/x: {get: {operationId: api.items.get_item, parameters: [{name: q, in: query, schema: {type: string}}]}}}\n";
+  const files = Array.from({ length: 6 }, (_, i) => ({ filePath: `api/m${i}.py`, code: 'def get_item(q): pass\n', language: 'python' as const }));
+  const sources = async (resources: Map<string, string>) =>
+    (await analyzeProject([{ ...files[0], filePath: 'api/items.py' }], { resources })).files[0].analysis.taint.sources.filter(isPythonWebParamSource).length;
+
+  it.each([['', {}], [' with the pom.xml given apart', { dependencyContext: { java: { pomXml: '<project/>' } } }]])('once for all files%s', async (_, options) => {
+    const resources = new Map([['a.yml', 'a: 1\n'], ['api.yml', API]]);
+    const search = vi.spyOn(String.prototype, 'includes');
+    try {
+      await analyzeProject(files, { resources, ...options });
+      expect(search.mock.calls.filter(([text]) => text === 'operationId')).toHaveLength(2);
+    } finally {
+      search.mockRestore();
+    }
+  });
+
+  it('again when the caller changes the map', async () => {
+    const resources = new Map([['api.yml', 'a: 1\n']]);
+    expect(await sources(resources)).toBe(0);
+    resources.set('api.yml', API);
+    expect(await sources(resources)).toBe(1);
+    resources.clear();
+    expect(await sources(resources)).toBe(0);
   });
 });

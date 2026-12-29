@@ -73,13 +73,21 @@ function allowsOnlyWords(pattern: string): boolean {
   });
 }
 
-function kindOf(schema: Node, root: Node): OpenApiArgument {
+function kindOf(schema: Node, root: Node, depth = 0): OpenApiArgument {
   const items = schema.type === 'array' ? resolveRef(schema.items, root) : schema;
   if (items.type === 'file' || items.format === 'binary') return 'file';
   // OpenAPI 3.1: `type: [integer, 'null']`.
   const types: unknown[] = Array.isArray(items.type) ? items.type.filter(t => t !== 'null') : [items.type];
   if ((types.length > 0 && types.every(t => CONVERTED_TYPES.has(t))) || Array.isArray(items.enum)) return 'checked';
-  return typeof items.pattern === 'string' && allowsOnlyWords(items.pattern) ? 'checked' : 'text';
+  if (typeof items.pattern === 'string' && allowsOnlyWords(items.pattern)) return 'checked';
+  // One part of `allOf` is enough to check the value; of `anyOf` and `oneOf` every choice must.
+  const parts = (list: unknown): OpenApiArgument[] =>
+    depth < 2 && Array.isArray(list) && list.length <= 50 ? list.map(p => kindOf(resolveRef(p, root), root, depth + 1)) : [];
+  if (parts(items.allOf).includes('checked')) return 'checked';
+  return [items.anyOf, items.oneOf].some(list => {
+    const kinds = parts(list);
+    return kinds.length > 0 && kinds.every(k => k === 'checked');
+  }) ? 'checked' : 'text';
 }
 
 /**
@@ -153,25 +161,40 @@ function handlersOf(text: string): OpenApiHandler[] {
 /** Handlers by the name of the function. */
 type HandlerIndex = ReadonlyMap<string, readonly OpenApiHandler[]>;
 
-/** The last answer: the files of one scan are read one after another with the same resources. */
-let last: { texts: readonly string[]; index: HandlerIndex } = { texts: [], index: new Map() };
+/**
+ * The index by the resources it was read from: the files of one scan are read
+ * one after another with the same map, and searching every text again for each
+ * would cost files × size of the resources. `texts` are the values it was read
+ * from. They are the strings of the map itself, so comparing them is quick, and
+ * a map changed in place is read again.
+ */
+const indexes = new WeakMap<ReadonlyMap<string, string>, { texts: readonly string[]; index: HandlerIndex }>();
 
 function handlerIndex(resources: ReadonlyMap<string, string>): HandlerIndex {
-  const texts: string[] = [];
-  for (const [path, text] of resources) {
-    if (SPEC_FILE_RE.test(path) && text.includes('operationId') && SPEC_VERSION_RE.test(text)) texts.push(text);
+  const known = indexes.get(resources);
+  if (known && known.texts.length === resources.size) {
+    let i = 0;
+    let same = true;
+    for (const text of resources.values()) {
+      if (text !== known.texts[i++]) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return known.index;
   }
-  if (texts.length !== last.texts.length || texts.some((t, i) => t !== last.texts[i])) {
-    const index = new Map<string, OpenApiHandler[]>();
-    for (const handler of texts.flatMap(handlersOf)) {
+  const index = new Map<string, OpenApiHandler[]>();
+  for (const [path, text] of resources) {
+    if (!SPEC_FILE_RE.test(path) || !text.includes('operationId') || !SPEC_VERSION_RE.test(text)) continue;
+    for (const handler of handlersOf(text)) {
       const name = handler.target.slice(handler.target.lastIndexOf('.') + 1);
       const same = index.get(name);
       if (same) same.push(handler);
       else index.set(name, [handler]);
     }
-    last = { texts, index };
   }
-  return last.index;
+  indexes.set(resources, { texts: [...resources.values()], index });
+  return index;
 }
 
 /**

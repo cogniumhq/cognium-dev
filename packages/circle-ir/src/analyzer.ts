@@ -924,7 +924,7 @@ function escapeRegExp(s: string): string {
 function resourcesWithJavaManifests(options: AnalyzerOptions): ReadonlyMap<string, string> | undefined {
   const pom = options.dependencyContext?.java?.pomXml;
   const gradle = options.dependencyContext?.java?.buildGradle;
-  if (!options.resources && !pom && !gradle) return options.resources;
+  if (!pom && !gradle) return options.resources;
   const map = new Map(options.resources ?? []);
   const keys = [...map.keys()];
   if (pom && !keys.some(k => /(?:^|[\\/])pom\.xml$/i.test(k))) map.set('pom.xml', pom);
@@ -1920,7 +1920,9 @@ async function analyzeFile(
   // Run the pipeline. Merge caller-supplied Java manifests into resources so
   // the spring4shell pass can read a pom / Gradle file the same way
   // analyzeProject does from `options.resources` (#1659).
-  const pipelineResources = resourcesWithJavaManifests(options);
+  // A Python file has no use for them, and gets the caller's map, which the
+  // OpenAPI handlers are read from once.
+  const pipelineResources = language === 'python' ? options.resources : resourcesWithJavaManifests(options);
   const { results, findings } = pipeline.run(graph, code, language, config, pipelineResources, {
     deadline: fileDeadline,
     onExpired: (phase) => new AnalysisTimeoutError(filePath, Date.now() - (fileDeadline - fileTimeoutMs), phase),
