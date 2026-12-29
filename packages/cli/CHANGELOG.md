@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.34.0] - 2026-12-29
+
 ### Changed
 
+- Lockstep release with circle-ir 4.34.0.
 - **`cognium` 5.3.2, up from 5.2.0**, as the lowest version the forwarder accepts and as the Action's default `version`. It runs on circle-ir 4.32.0 instead of 4.27.0.
 
 ## [4.33.0] - 2026-12-27
