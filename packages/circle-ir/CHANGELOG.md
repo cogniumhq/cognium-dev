@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.34.0] - 2026-12-29
+
 ### Fixed
 
 - **JS/TS: `drive.files.list` and other `.files` API clients are not `path_traversal` (#1994).** `java.nio.file.Files` sinks matched any receiver whose last segment is `files`, so googleapis Drive calls were reported. Those sinks are Java-only now; local `fs.readFile` in the same file is still reported.
