@@ -270,6 +270,11 @@ const PROVIDER_PATTERNS: ProviderPattern[] = [
   },
 ];
 
+/** True when `text` holds a key of a known provider or a private key; documentation keys (`…EXAMPLE`) do not count. */
+export function hasProviderKeyShape(text: string): boolean {
+  return !/EXAMPLE/.test(text) && PROVIDER_PATTERNS.some(p => p.severity !== 'low' && p.regex.test(text));
+}
+
 // ---------------------------------------------------------------------------
 // Named-credential patterns (layer 1b)
 //
