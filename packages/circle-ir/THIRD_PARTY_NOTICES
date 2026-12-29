@@ -20,6 +20,7 @@ tree-sitter-python      0.25.0          MIT      dist/wasm/tree-sitter-python.wa
 tree-sitter-rust        (not recorded)  MIT      dist/wasm/tree-sitter-rust.wasm
 tree-sitter-typescript  0.23.2          MIT      dist/wasm/tree-sitter-tsx.wasm, dist/wasm/tree-sitter-typescript.wasm
 web-tree-sitter         0.27.3          MIT      dist/browser/circle-ir.js, dist/core/circle-ir-core.js, dist/core/circle-ir-core.cjs, dist/wasm/web-tree-sitter.wasm
+yaml                    2.9.1           ISC      dist/browser/circle-ir.js
 
 WebAssembly files, with SHA-256 and origin:
 
@@ -378,3 +379,24 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+==============================================================================
+yaml 2.9.1 (ISC)
+Source: https://github.com/eemeli/yaml
+Shipped in: dist/browser/circle-ir.js
+
+--- LICENSE ------------------------------------------------------------------
+
+Copyright Eemeli Aro <eemeli@gmail.com>
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
