@@ -705,6 +705,12 @@ function namedValue(text: string): { name: string; value: string } | null {
 
 /** The declared arguments of one field or mutation: name → type expression. */
 type GrapheneArgs = Map<string, string>;
+/** Stands in `GrapheneArgs` for arguments declared where they are not read (`String(**COMMON)`, `class Arguments(Base)`). */
+const MORE_ARGUMENTS = '**';
+/** Fields with the arguments written there and no others; a connection field adds its own (`after`, filters). */
+const GRAPHENE_PLAIN_FIELDS = new Set([...GRAPHENE_NON_TEXT, 'Field', 'List', 'String', 'ID', 'JSONString']);
+/** Keywords of a field that describe the field, and are no arguments of it. */
+const GRAPHENE_FIELD_OPTIONS = new Set(['required', 'description', 'deprecation_reason', 'default_value']);
 
 /** True when a declared argument type (`graphene.Int(required=True)`, `List(NonNull(Int))`) is not text. */
 function isNonTextGrapheneType(expr: string, enums: ReadonlySet<string>): boolean {
@@ -727,8 +733,12 @@ function grapheneFieldArgs(call: string): GrapheneArgs {
   const args: GrapheneArgs = new Map();
   for (const piece of splitTopLevel(call, ',')) {
     const kw = namedValue(piece.text);
-    if (!kw) continue;
+    if (!kw) {
+      if (piece.text.trim().startsWith('**')) args.set(MORE_ARGUMENTS, '');
+      continue;
+    }
     const { name, value } = kw;
+    if (GRAPHENE_FIELD_OPTIONS.has(name)) continue;
     if (name === 'args' && value.startsWith('{')) {
       const close = closeBracket(value, 0);
       if (close < 0) continue;
@@ -736,6 +746,7 @@ function grapheneFieldArgs(call: string): GrapheneArgs {
         const item = entry.text.trim();
         const key = DICT_KEY_RE.exec(item);
         if (key) args.set(key[2], item.slice(key[0].length));
+        else if (item) args.set(MORE_ARGUMENTS, '');
       }
     } else {
       args.set(name, value);
@@ -744,14 +755,23 @@ function grapheneFieldArgs(call: string): GrapheneArgs {
   return args;
 }
 
+/** True when the declaration names every argument there can be, and none is text: `**kwargs` holds no text then. */
+function holdsNoText(declared: GrapheneArgs, enums: ReadonlySet<string>): boolean {
+  const types = [...declared].filter(([name]) => name !== 'resolver');
+  return types.length > 0 && types.every(([, type]) => isNonTextGrapheneType(type, enums));
+}
+
 /** Fields assigned in `text`: name → declared arguments (`resolver` included, as written). */
 function grapheneFields(text: string): [string, GrapheneArgs][] {
   const fields: [string, GrapheneArgs][] = [];
-  const re = /^[ \t]*([\p{L}_][\p{L}\p{N}_]*)[ \t]*=[ \t]*[\p{L}_][\p{L}\p{N}_.]*[ \t]*\(/gmu;
+  const re = /^[ \t]*([\p{L}_][\p{L}\p{N}_]*)[ \t]*=[ \t]*([\p{L}_][\p{L}\p{N}_.]*)[ \t]*\(/gmu;
   for (const m of text.matchAll(re)) {
     const open = m.index + m[0].length - 1;
     const close = closeBracket(text, open);
-    if (close > 0) fields.push([m[1], grapheneFieldArgs(text.slice(open + 1, close))]);
+    if (close < 0) continue;
+    const args = grapheneFieldArgs(text.slice(open + 1, close));
+    if (!GRAPHENE_PLAIN_FIELDS.has(lastSegment(m[2]))) args.set(MORE_ARGUMENTS, '');
+    fields.push([m[1], args]);
   }
   return fields;
 }
@@ -763,6 +783,7 @@ function grapheneMutationArgs(classLines: readonly string[]): GrapheneArgs {
   if (at < 0) return args;
   const indentOf = (l: string): number => l.length - l.trimStart().length;
   const indent = indentOf(classLines[at]);
+  if (!BASELESS_CLASS_RE.test(classLines[at])) args.set(MORE_ARGUMENTS, '');
   for (let i = at + 1; i < classLines.length; i++) {
     const l = classLines[i];
     if (l.trim() === '') continue;
@@ -770,6 +791,7 @@ function grapheneMutationArgs(classLines: readonly string[]): GrapheneArgs {
     const field = namedValue(l);
     // A long declaration goes on below: `ids = List(⏎ NonNull(Int))`.
     if (field) args.set(field.name, [field.value, ...classLines.slice(i + 1, i + 10)].join('\n'));
+    else if (/^\s*[\p{L}_][\p{L}\p{N}_]*\s*:/u.test(l)) args.set(MORE_ARGUMENTS, ''); // `host: str = String()`
   }
   return args;
 }
@@ -825,7 +847,9 @@ function findGrapheneFunctions(code: string, lines: string[], types: TypeInfo[])
       if (!sig) continue;
       const sources: TaintSource[] = [];
       for (const p of sig.params.slice(firstGrapheneArgument(sig.params))) {
-        if (p.special ? !(p.doubleStar && p.name) : !declared.some(args => args.has(p.name)) && isNonTextAnnotation(baseTypeNames(p.annotation), enums)) continue;
+        if (p.special) {
+          if (!p.doubleStar || !p.name || (declared.length > 0 && declared.every(args => holdsNoText(args, enums)))) continue;
+        } else if (!declared.some(args => args.has(p.name)) && isNonTextAnnotation(baseTypeNames(p.annotation), enums)) continue;
         // Quiet only when every declaration of the argument says so.
         const argTypes = p.special ? [] : declared.map(args => args.get(p.name));
         if (argTypes.length > 0 && argTypes.every(t => t !== undefined && isNonTextGrapheneType(t, enums))) continue;

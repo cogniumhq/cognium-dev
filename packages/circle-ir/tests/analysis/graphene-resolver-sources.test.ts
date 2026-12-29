@@ -165,6 +165,42 @@ describe('Graphene resolver arguments are taint sources', () => {
     expect(hasFlow(r, 'command_injection', 5, 6)).toBe(true);
   });
 
+  it.each([
+    ['numbers only', 'graphene.String(n=graphene.Int(), all=graphene.Boolean(), description="x")', []],
+    ['a text among them', 'graphene.String(n=graphene.Int(), host=graphene.String())', ['resolve_ping.kw']],
+    ['none declared', 'graphene.String()', ['resolve_ping.kw']],
+    ['some declared elsewhere', 'graphene.String(n=graphene.Int(), **COMMON)', ['resolve_ping.kw']],
+    ['some in a dict elsewhere', 'graphene.String(args={"n": graphene.Int(), **COMMON})', ['resolve_ping.kw']],
+    ['a connection, which adds its own', 'relay.ConnectionField(Hosts, n=graphene.Int())', ['resolve_ping.kw']],
+  ])('**kwargs of a resolver: %s', async (_, field, expected) => {
+    const r = await run([
+      'import os',
+      'import graphene',
+      'from graphene import relay',
+      'class Query(graphene.ObjectType):',
+      `    ping = ${field}`,
+      '    def resolve_ping(root, info, **kw):',
+      '        os.system(f"ping {kw[\'n\']}")',
+    ]);
+    expect(args(r)).toEqual(expected);
+  });
+
+  it.each([
+    ['numbers only', 'class Arguments:', []],
+    ['with more in a base class', 'class Arguments(HostArguments):', ['mutate.kw']],
+  ])('**kwargs of a mutation: %s', async (_, head, expected) => {
+    const r = await run([
+      'import os',
+      'import graphene',
+      'class Ping(graphene.Mutation):',
+      `    ${head}`,
+      '        n = graphene.Int()',
+      '    def mutate(root, info, **kw):',
+      '        os.system(f"ping {kw}")',
+    ]);
+    expect(args(r)).toEqual(expected);
+  });
+
   it('an argument handed to a helper in another file', async () => {
     const r = await analyzeProject([
       { filePath: 'app/helpers.py', language: 'python', code: 'import os\n\ndef run_cmd(cmd):\n    return os.popen(cmd).read()\n' },
