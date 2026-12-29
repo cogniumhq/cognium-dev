@@ -2212,20 +2212,21 @@ function jsRegexpPatternOnlyViaEscapeHelper(code: string, lines: string[], sinkL
 const CONST_BASE_TEMPLATE_RE = /`\$\{\s*([A-Za-z_$][\w$]*)\s*\}\//g;
 
 /**
- * True when `name` is bound exactly once in the file, by `const`, to a string
- * literal http(s) origin with a literal host, and is never reassigned.
+ * The http(s) URL with a literal host that `name` holds, when it is bound
+ * exactly once in the file, by `const`, to that string literal, and never
+ * reassigned.
  */
-function isConstLiteralOrigin(code: string, name: string): boolean {
+function constLiteralOrigin(code: string, name: string): string | undefined {
   const esc = name.replace(/\$/g, '\\$');
   const decl = new RegExp(`(?:^|[^\\w$.])(const|let|var)\\s+${esc}\\s*(?::\\s*string\\s*)?=\\s*(['"\`])(https?://[^/'"\`\\s$]+(?:/[^'"\`$]*)?)\\2`, 'gm');
   const decls = [...code.matchAll(decl)];
-  if (decls.length !== 1 || decls[0][1] !== 'const') return false;
-  if (!literalEndsInitializer(code, decls[0].index! + decls[0][0].length)) return false;
+  if (decls.length !== 1 || decls[0][1] !== 'const') return undefined;
+  if (!literalEndsInitializer(code, decls[0].index! + decls[0][0].length)) return undefined;
   const anyBinding = new RegExp(`(?:^|[^\\w$.])(?:const|let|var)\\s+${esc}\\b`, 'g');
-  if ([...code.matchAll(anyBinding)].length !== 1) return false;
+  if ([...code.matchAll(anyBinding)].length !== 1) return undefined;
   const reassign = new RegExp(`(?:^|[^\\w$.])${esc}\\s*(?:[-+]?=)(?!=)`, 'g');
   const rest = code.slice(0, decls[0].index) + code.slice(decls[0].index! + decls[0][0].length);
-  return !reassign.test(rest) ;
+  return reassign.test(rest) ? undefined : decls[0][3];
 }
 
 /**
@@ -5388,17 +5389,16 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // literal host (only the path is interpolated).
     if (['javascript', 'typescript'].includes(language)) {
       const sourceLines = ctx.code.split('\n');
-      const origins = new Map<string, boolean>();
+      const origins = new Map<string, string | undefined>();
       let plain: string | undefined;
       let names: JsFileNames | undefined;
-      const isFixedOrigin = (name: string): boolean => {
-        let fixed = origins.get(name);
-        if (fixed === undefined) {
+      const fixedOrigin = (name: string): string | undefined => {
+        if (!origins.has(name)) {
           plain ??= maskComments(ctx.code);
-          fixed = isConstLiteralOrigin(plain, name) && !(names ??= new JsFileNames(ctx.code)).isShadowed(name);
-          origins.set(name, fixed);
+          const origin = constLiteralOrigin(plain, name);
+          origins.set(name, origin !== undefined && !(names ??= new JsFileNames(ctx.code)).isShadowed(name) ? origin : undefined);
         }
-        return fixed;
+        return origins.get(name);
       };
       filtered = filtered.filter(sink => {
         if (sink.type !== 'ssrf') return true;
@@ -5407,14 +5407,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // `${API_BASE}/path` where API_BASE is bound once by `const` to a
         // literal origin: the authority is constant and closed by `/` (#680).
         for (const m of sinkLineText.matchAll(CONST_BASE_TEMPLATE_RE)) {
-          if (isFixedOrigin(m[1])) return false;
+          if (fixedOrigin(m[1]) !== undefined) return false;
         }
         // The same built with `+`, read from this sink's own call (#1995).
         const method = sink.method?.replace(/\(\)$/, '').split('.').pop();
         const requests = calls.filter(c => c.location.line === sink.line && c.method_name === method
           && (sink.callColumn === undefined || c.location.column === sink.callColumn));
         return requests.length === 0
-          || !requests.every(c => jsRequestHostIsFixed(c, isFixedOrigin));
+          || !requests.every(c => jsRequestHostIsFixed(c, fixedOrigin));
       });
     }
 

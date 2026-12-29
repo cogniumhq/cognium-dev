@@ -23,6 +23,23 @@ import { expressionAt, maskComments } from './passes/_source-text.js';
  * `\`, which a URL parser reads as `/`.
  */
 const FIXED_ORIGIN_LITERAL = /^(['"`])https?:\/\/[A-Za-z0-9.-]+(?::\d+)?[/?#](?:(?!\1)[^\\$\n])*\1(?=\s*\+)/i;
+/**
+ * A fixed host where the path alone is the attack: the metadata service of a
+ * cloud host hands out credentials (`/latest/meta-data/iam/…`). By address
+ * (link-local, Alibaba, Oracle, Azure; an IPv4 address may also be written as
+ * one number or in hexadecimal and octal parts) and by name.
+ */
+const METADATA_HOST = /^(?:169\.254(?:\.\d+){1,2}|100\.100\.100\.200|192\.0\.0\.192|168\.63\.129\.16|0x[\da-f.x]+|0\d[\d.x]*|\d+|(?:rancher-)?metadata|metadata\.(?:google\.internal|goog|azure\.internal|tencentyun\.com|platformequinix\.com)|api\.metadata\.cloud\.ibm\.com|instance-data(?:\.ec2\.internal)?)\.?$/i;
+
+/**
+ * Does `url` start with an origin whose path does no harm? It has a plain host:
+ * no `user@`, and no `[…]` address, one of which is a metadata service too.
+ */
+function hasHarmlessOrigin(url: string): boolean {
+  const host = /^https?:\/\/([A-Za-z0-9.-]+)(?::\d+)?(?=[/?#]|$)/i.exec(url)?.[1];
+  return host !== undefined && !METADATA_HOST.test(host);
+}
+
 /** `BASE + '/…'`: a name, then a whole literal that starts with `/`. */
 const NAME_THEN_PATH = /^([A-Za-z_$][\w$]*)\s*\+\s*(['"`])\/(?:(?!\2)[^\\$\n])*\2(?=\s*(?:\+|$))/;
 /**
@@ -83,16 +100,15 @@ function namesNoTarget(text: string): boolean {
 
 /**
  * True when the first argument of `call` is a concatenation that starts with a
- * literal origin, or with a name `isFixedOrigin` knows to hold one, and no
- * other argument can move the request.
+ * literal origin, or with a name `fixedOrigin` knows the literal origin of, and
+ * no other argument can move the request. Never for a cloud metadata service.
  */
-export function jsRequestHostIsFixed(call: CallInfo, isFixedOrigin: (name: string) => boolean): boolean {
+export function jsRequestHostIsFixed(call: CallInfo, fixedOrigin: (name: string) => string | undefined): boolean {
   const args = [...call.arguments].sort((a, b) => a.position - b.position);
   const url = (args[0]?.expression ?? '').trim();
-  if (!FIXED_ORIGIN_LITERAL.test(url)) {
-    const base = NAME_THEN_PATH.exec(url)?.[1];
-    if (base === undefined || !isFixedOrigin(base)) return false;
-  }
+  const base = NAME_THEN_PATH.exec(url)?.[1];
+  const origin = FIXED_ORIGIN_LITERAL.test(url) ? url.slice(1) : base === undefined ? undefined : fixedOrigin(base);
+  if (origin === undefined || !hasHarmlessOrigin(origin)) return false;
   if (!isPlainConcatenation(url)) return false;
   // `fetch` takes no target from its options.
   if (call.method_name === 'fetch') return true;

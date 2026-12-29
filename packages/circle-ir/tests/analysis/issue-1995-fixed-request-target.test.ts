@@ -76,6 +76,35 @@ describe('#1995 ssrf: a literal host joined with `+`', () => {
   ])('reported: %s', async statement => {
     expect(await reported(statement)).toBe(true);
   });
+
+  // A cloud metadata service: the path alone reads credentials.
+  it.each([
+    "fetch('http://169.254.169.254/latest/meta-data/' + req.query.p);",
+    "const META = 'http://169.254.169.254'; fetch(META + '/latest/' + req.query.p);",
+    "const META = 'http://[fd00:ec2::254]'; fetch(META + '/latest/' + req.query.p);",
+    "const META = 'http://u@169.254.169.254'; fetch(META + '/latest/' + req.query.p);",
+    "fetch('http://168.63.129.16/machine/' + req.query.p);",
+    "fetch('http://api.metadata.cloud.ibm.com/instance_identity/v1/' + req.query.p);",
+    "fetch('http://rancher-metadata/latest/' + req.query.p);",
+    "fetch('https://metadata.platformequinix.com/' + req.query.p);",
+    "axios.get('http://169.254.170.2:80/v2/' + req.query.p);",
+    "http.get('http://metadata.google.internal/computeMetadata/v1/' + req.query.p);",
+    "fetch('http://Metadata.Google.Internal./computeMetadata/v1/' + req.query.p);",
+    "fetch('http://2852039166/latest/' + req.query.p);",
+    "fetch('http://0xa9.0xfe.0xa9.0xfe/latest/' + req.query.p);",
+    "fetch('http://100.100.100.200/latest/meta-data/' + req.query.p);",
+  ])('reported, metadata service: %s', async statement => {
+    expect(await reported(statement)).toBe(true);
+  });
+
+  it.each([
+    "fetch('http://10.0.0.5/v1/' + req.query.id);",
+    "fetch('https://metadata.example.com/v1/' + req.query.id);",
+    "fetch('https://api.example.com/169.254.169.254/' + req.query.id);",
+    "fetch('http://169.254.169.254/latest/meta-data/iam/');",
+  ])('not reported, no metadata path from the request: %s', async statement => {
+    expect(await reported(statement)).toBe(false);
+  });
 });
 
 describe('#1995 ssrf: a response cannot choose the request it answers', () => {
