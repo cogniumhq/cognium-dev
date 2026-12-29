@@ -171,6 +171,11 @@ describe('Graphene resolver arguments are taint sources', () => {
     ['none declared', 'graphene.String()', ['resolve_ping.kw']],
     ['some declared elsewhere', 'graphene.String(n=graphene.Int(), **COMMON)', ['resolve_ping.kw']],
     ['some in a dict elsewhere', 'graphene.String(args={"n": graphene.Int(), **COMMON})', ['resolve_ping.kw']],
+    ['numbers with comments between', 'graphene.String(\n        # the count\n        n=graphene.Int(),  # and (all\n        all=graphene.Boolean()  # of them\n    )', []],
+    ['a text below a comment line', 'graphene.String(n=graphene.Int(),\n        # the host\n        # to ping\n        host=graphene.String())', ['resolve_ping.kw']],
+    ['a text after a comment in args', 'graphene.String(args={\n        "n": graphene.Int(),  # the count\n        "host": graphene.String()})', ['resolve_ping.kw']],
+    ['more after a comment', 'graphene.String(n=graphene.Int(),  # the count\n        **COMMON)', ['resolve_ping.kw']],
+    ['a text after a comment', 'graphene.String(\n        n=graphene.Int(),  # the count\n        host=graphene.String())', ['resolve_ping.kw']],
     ['a connection, which adds its own', 'relay.ConnectionField(Hosts, n=graphene.Int())', ['resolve_ping.kw']],
   ])('**kwargs of a resolver: %s', async (_, field, expected) => {
     const r = await run([
@@ -188,6 +193,9 @@ describe('Graphene resolver arguments are taint sources', () => {
   it.each([
     ['numbers only', 'class Arguments:', []],
     ['with more in a base class', 'class Arguments(HostArguments):', ['mutate.kw']],
+    ['with a comment first', 'class Arguments:\n    # what to ping', []],
+    ['with two on one line', 'class Arguments:\n        host = graphene.String(); m = graphene.Int()', ['mutate.kw']],
+    ['with two in one assignment', 'class Arguments:\n        host, user = graphene.String(), graphene.String()', ['mutate.kw']],
   ])('**kwargs of a mutation: %s', async (_, head, expected) => {
     const r = await run([
       'import os',
@@ -199,6 +207,20 @@ describe('Graphene resolver arguments are taint sources', () => {
       '        os.system(f"ping {kw}")',
     ]);
     expect(args(r)).toEqual(expected);
+  });
+
+  it('a number after a comment is quiet, a text is not', async () => {
+    const r = await run([
+      'import os',
+      'import graphene',
+      'class Query(graphene.ObjectType):',
+      '    ping = graphene.String(',
+      '        host=graphene.String(),  # the host',
+      '        n=graphene.Int())',
+      '    def resolve_ping(root, info, host, n):',
+      '        os.system(f"ping {host} {n}")',
+    ]);
+    expect(args(r)).toEqual(['resolve_ping.host']);
   });
 
   it('an argument handed to a helper in another file', async () => {

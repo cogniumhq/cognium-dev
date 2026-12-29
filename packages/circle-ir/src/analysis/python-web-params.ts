@@ -695,6 +695,9 @@ const GRAPHENE_WRAPPERS = new Set(['Argument', 'List', 'NonNull']);
 const PY_NAME_RE = /^[\p{L}_][\p{L}\p{N}_]*$/u;
 const DICT_KEY_RE = /^(['"])([\p{L}_][\p{L}\p{N}_]*)\1\s*:/u;
 
+/** Comments in front of an argument: `n=Int(),  # the count⏎ host=String()`. */
+const LEADING_COMMENTS_RE = /^(?:\s*#[^\n]*(?:\n|$))+/;
+
 /** `name = value` → its two sides; null for any other text. */
 function namedValue(text: string): { name: string; value: string } | null {
   const eq = topLevelEquals(text);
@@ -732,9 +735,10 @@ function isNonTextGrapheneType(expr: string, enums: ReadonlySet<string>): boolea
 function grapheneFieldArgs(call: string): GrapheneArgs {
   const args: GrapheneArgs = new Map();
   for (const piece of splitTopLevel(call, ',')) {
-    const kw = namedValue(piece.text);
+    const text = piece.text.replace(LEADING_COMMENTS_RE, '').trim();
+    const kw = namedValue(text);
     if (!kw) {
-      if (piece.text.trim().startsWith('**')) args.set(MORE_ARGUMENTS, '');
+      if (text.startsWith('**')) args.set(MORE_ARGUMENTS, '');
       continue;
     }
     const { name, value } = kw;
@@ -743,7 +747,7 @@ function grapheneFieldArgs(call: string): GrapheneArgs {
       const close = closeBracket(value, 0);
       if (close < 0) continue;
       for (const entry of splitTopLevel(value.slice(1, close), ',')) {
-        const item = entry.text.trim();
+        const item = entry.text.replace(LEADING_COMMENTS_RE, '').trim();
         const key = DICT_KEY_RE.exec(item);
         if (key) args.set(key[2], item.slice(key[0].length));
         else if (item) args.set(MORE_ARGUMENTS, '');
@@ -786,12 +790,13 @@ function grapheneMutationArgs(classLines: readonly string[]): GrapheneArgs {
   if (!BASELESS_CLASS_RE.test(classLines[at])) args.set(MORE_ARGUMENTS, '');
   for (let i = at + 1; i < classLines.length; i++) {
     const l = classLines[i];
-    if (l.trim() === '') continue;
+    if (l.trim() === '' || l.trimStart().startsWith('#')) continue;
     if (indentOf(l) <= indent) break;
+    if (l.includes(';')) args.set(MORE_ARGUMENTS, '');
     const field = namedValue(l);
     // A long declaration goes on below: `ids = List(⏎ NonNull(Int))`.
     if (field) args.set(field.name, [field.value, ...classLines.slice(i + 1, i + 10)].join('\n'));
-    else if (/^\s*[\p{L}_][\p{L}\p{N}_]*\s*:/u.test(l)) args.set(MORE_ARGUMENTS, ''); // `host: str = String()`
+    else if (/^\s*[\p{L}_][\p{L}\p{N}_]*\s*[:,]/u.test(l)) args.set(MORE_ARGUMENTS, ''); // `host: str = String()`, `a, b = …`
   }
   return args;
 }
