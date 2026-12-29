@@ -385,10 +385,13 @@ export interface AnalyzerOptions {
    *
    * The phase walks the project's files several times. Each walk is charged
    * one unit per file it starts, so the same project and options are cut at
-   * the same file on every run and every host. A project of N files needs at
+   * the same file on every run and every host, given the files come in the
+   * same order. The limit cuts whole walks short, so half the units do not
+   * give half the paths. A project of N files needs at
    * most about 8 × N units, by language. When the limit is passed the phase
    * stops as with `crossFileBudgetMs`: paths found so far are kept and
-   * `ProjectAnalysis.cross_file_budget_exceeded` is set.
+   * `ProjectAnalysis.cross_file_budget_exceeded` is set, also when the part
+   * left out had no path to add.
    *
    * The count is taken between files, so it cannot stop one file that never
    * finishes.

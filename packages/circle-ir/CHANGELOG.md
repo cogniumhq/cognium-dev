@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.0] - 2026-12-29
+
 ### Added
 
 - **`AnalyzerOptions.crossFileWorkBudget`: a limit for the cross-file phase that cuts in the same place on every run (#1993).** It counts file visits instead of time. Off by default. A cut sets `cross_file_budget_exceeded`, as `crossFileBudgetMs` does.
