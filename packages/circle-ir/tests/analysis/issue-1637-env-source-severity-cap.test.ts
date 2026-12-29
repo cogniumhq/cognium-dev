@@ -5,6 +5,8 @@
  * whoever deploys the program. A flow from them stays reported, with its
  * confidence and `exploitable` flag unchanged, but its severity is capped:
  * at `high` into command/code injection, at `medium` into any other sink.
+ * Where the taint layer can tell that no other input is behind the flow, it
+ * tags it, and the finding is `medium` for every sink (#1995).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { analyze, analyzeForAPI, initAnalyzer } from '../../src/analyzer.js';
@@ -73,7 +75,7 @@ describe('env_input severity cap — end to end', () => {
     await initAnalyzer();
   });
 
-  it('analyze + generateFindings: System.getenv into Runtime.exec is high, not critical', async () => {
+  it('analyze + generateFindings: System.getenv into Runtime.exec is medium (#1995)', async () => {
     const r = await analyze(JAVA_ENV_EXEC, 'Runner.java', 'java');
     const findings = generateFindings(
       r.taint.sources,
@@ -88,7 +90,7 @@ describe('env_input severity cap — end to end', () => {
     );
     const cmdi = findings.filter((f) => f.type === 'command_injection' && f.source.type === 'env_input');
     expect(cmdi.length).toBeGreaterThan(0);
-    for (const f of cmdi) expect(f.severity).toBe('high');
+    for (const f of cmdi) expect(f.severity).toBe('medium');
   });
 
   it('analyzeForAPI: System.getenv into Runtime.exec is high, not critical', async () => {

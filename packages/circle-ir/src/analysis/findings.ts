@@ -39,6 +39,7 @@ import { sanitizerCoversSink } from './sanitizer-index.js';
 import { walkBackwardDefs } from './dfg-walk.js';
 import { isProvablyLiteralExpression } from './literal-expression.js';
 import { ruleSinkType } from './template-injection.js';
+import { operatorInputSeverity } from './tool-arguments.js';
 import { declAt } from '../path-set/path-set.js';
 import { digest128 } from '../stable-ids/hash.js';
 import { buildHelperReturnDefs, valueEscapesChains } from './java-helper-return-gate.js';
@@ -753,6 +754,22 @@ export function generateFindings(
     const key = `${f.sink.line}:${f.type}`;
     if (argvOnlyKeys.has(key) && !otherFlowKeys.has(key) && (f.severity === 'critical' || f.severity === 'high')) {
       f.severity = 'medium';
+    }
+  }
+
+  // a sink whose every flow starts at the program's own arguments or
+  // environment: at most medium (#1995).
+  const flowsAt = new Map<string, TaintFlowInfo[]>();
+  for (const fl of flows) {
+    const key = `${fl.sink_line}:${fl.sink_type}`;
+    const at = flowsAt.get(key);
+    if (at) at.push(fl);
+    else flowsAt.set(key, [fl]);
+  }
+  for (const f of deduped) {
+    const all = flowsAt.get(`${f.sink.line}:${f.type}`) ?? [];
+    if (all.length > 0 && all.every(fl => operatorInputSeverity('high', fl.tags) === 'medium')) {
+      f.severity = operatorInputSeverity(f.severity, all[0].tags);
     }
   }
 

@@ -5,8 +5,9 @@
  * the `String[]` of `main`, an option read from a commons-cli `CommandLine`,
  * a Mojo `@Parameter`. The flow still reports, tagged
  * `tool-arguments:local-input` and at half its confidence, so a reader can
- * see the input is the tool's own arguments. Other sources, other sinks, and
- * a helper that a non-`main` caller also feeds keep the plain finding.
+ * see the input is the tool's own arguments. Other sources, and a helper that
+ * a non-`main` caller also feeds, keep the plain finding. Flows into other
+ * sinks carry the tag too, at full confidence (#1995).
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { analyze, analyzeProject, initAnalyzer } from '../../src/analyzer.js';
@@ -178,7 +179,7 @@ describe('path traversal from the tool\'s own arguments', () => {
     expect(pt(r.taint.flows, 5).some(tagged)).toBe(false);
   });
 
-  it('tags only path traversal: main args into a command keep the plain finding', async () => {
+  it('main args into a command: tagged, at full confidence (#1995)', async () => {
     const code = [
       'public class Run {',
       '  public static void main(String[] args) throws Exception {',
@@ -189,7 +190,8 @@ describe('path traversal from the tool\'s own arguments', () => {
     const r = await analyze(code, 'Run.java', 'java');
     const cmd = r.taint.flows.filter(f => f.sink_type === 'command_injection');
     expect(cmd.length).toBeGreaterThan(0);
-    expect(cmd.some(tagged)).toBe(false);
+    expect(cmd.every(tagged)).toBe(true);
+    expect(Math.max(...cmd.map(f => f.confidence))).toBeGreaterThan(0.6);
   });
 
   it('tags a cross-file path from a CommandLine option, and its flow in the sink file', async () => {

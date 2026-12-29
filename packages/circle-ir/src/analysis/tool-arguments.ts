@@ -1,21 +1,52 @@
 /**
- * A path-traversal flow whose source is the tool's own arguments.
+ * Flows from input the person who runs the program controls: its own arguments
+ * and its environment (operator input).
+ *
+ * Such a flow is still reported, tagged so that a report rates it `medium` at
+ * most and says why (cognium-dev#1995): `tool-arguments:local-input` for the
+ * command line, `environment:operator-input` for an environment variable or a
+ * system property, each with `operator-input:only`, which carries the rule
+ * ({@link operatorInputSeverity}).
+ *
+ * A flow names one source only, so the tags are set when the whole value at
+ * the sink is known to be the operator's (`operator-value.ts`). A request, a
+ * socket or an unknown call anywhere in it, or a variable a remote party fills
+ * (`QUERY_STRING`, `GITHUB_HEAD_REF`), keeps the severity.
  *
  * A command-line tool or a Maven plugin opens the files its own user names:
  * the `String[]` of `main`, an option read from a commons-cli `CommandLine`,
  * a Mojo `@Parameter`; in a Node CLI, `process.argv` (also read through
  * commander, yargs or `node:util` `parseArgs`). Whoever passes that path
  * already runs the tool with their own rights, so for a local tool the flow is
- * lower risk. It is still reported (the same code can end up behind a
- * server): the flow is tagged `tool-arguments:local-input` and its confidence
- * is halved. Severity is unchanged. Java and JS/TS.
+ * lower risk. The same code can end up behind a server, so it stays reported.
+ * For path traversal in Java and JS/TS the confidence is halved as well.
  */
-import type { CircleIR, MethodInfo, TaintFlowInfo, TaintPath, TaintSource, TypeInfo } from '../types/index.js';
+import { OperatorValues } from './operator-value.js';
+import type { CircleIR, MethodInfo, Severity, TaintFlowInfo, TaintPath, TaintSource, TypeInfo } from '../types/index.js';
 
 export const TOOL_ARGUMENTS_TAG = 'tool-arguments:local-input';
 
 /** The words a reader sees next to a tagged finding. */
 export const TOOL_ARGUMENTS_NOTE = "input from the tool's own arguments (lower risk for a local tool)";
+
+export const ENVIRONMENT_INPUT_TAG = 'environment:operator-input';
+
+/** The words a reader sees next to a finding tagged {@link ENVIRONMENT_INPUT_TAG}. */
+export const ENVIRONMENT_INPUT_NOTE = 'input from an environment variable (set by whoever runs the program)';
+
+/**
+ * The value at the sink is made of the program's own arguments, its
+ * environment and constants, and of nothing else. This tag lowers the
+ * severity; the other two only say where the input comes from.
+ */
+export const OPERATOR_INPUT_TAG = 'operator-input:only';
+
+const isSourceTag = (tag: string): boolean => tag === TOOL_ARGUMENTS_TAG || tag === ENVIRONMENT_INPUT_TAG;
+
+/** The severity of a finding whose flow or path carries `tags`: at most `medium` with {@link OPERATOR_INPUT_TAG}. */
+export function operatorInputSeverity<S extends string>(severity: S, tags: readonly string[] | undefined): S | Extract<Severity, 'medium'> {
+  return (severity === 'critical' || severity === 'high') && tags?.includes(OPERATOR_INPUT_TAG) ? 'medium' : severity;
+}
 
 const CONFIDENCE_FACTOR = 0.5;
 
@@ -108,9 +139,13 @@ function interproceduralParam(s: TaintSource): { param: string; fn: string } | u
   return /^[A-Za-z_$][\w$]*$/.test(param) && /^[A-Za-z_$][\w$]*$/.test(fn) ? { param, fn } : undefined;
 }
 
-/** A read of the process's command line: `process.argv` (directly or handed to a parser). */
+/**
+ * A read of the process's command line: `process.argv` (directly or handed to a
+ * parser). The text of a request handler, an `http_param` source, may contain
+ * one too, so the type counts.
+ */
 const isArgvRead = (s: TaintSource): boolean =>
-  s.type !== 'interprocedural_param' && /(?<![\w$.])process\s*\.\s*argv\b/.test(sourceRead(s));
+  (s.type === 'io_input' || s.type === 'cli_arg') && /(?<![\w$.])process\s*\.\s*argv\b/.test(sourceRead(s));
 
 const wordRe = (name: string): RegExp => new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`);
 
@@ -221,7 +256,9 @@ function jsToolArgumentParams(ir: ToolArgumentsIR, lines: readonly string[]): Se
 function jsToolArgumentSourceKeys(ir: ToolArgumentsIR, lines: readonly string[]): Set<string> {
   const keys = new Set<string>();
   const argv = ir.taint.sources.filter(isArgvRead);
-  for (const s of argv) keys.add(`${s.line}:${s.type}`);
+  // Another read of the same type on that line (`readline`) is told apart by nothing in a flow.
+  const mixed = new Set(ir.taint.sources.filter(s => !isArgvRead(s)).map(s => `${s.line}:${s.type}`));
+  for (const s of argv) if (!mixed.has(`${s.line}:${s.type}`)) keys.add(`${s.line}:${s.type}`);
   const params = argv.length > 0 ? jsToolArgumentParams(ir, lines) : new Set<string>();
   if (params.size === 0) return keys;
   const fns = ir.types.find(t => t.name === '<module>')?.methods ?? [];
@@ -235,11 +272,25 @@ function jsToolArgumentSourceKeys(ir: ToolArgumentsIR, lines: readonly string[])
   return keys;
 }
 
+/** C#: `static void Main(string[] args)`. */
+const isCSharpMain = (m: MethodInfo): boolean =>
+  m.name === 'Main' && m.modifiers.includes('static')
+  && m.parameters.length === 1 && (m.parameters[0].type ?? '').replace(/\s+/g, '') === 'string[]';
+
 /** `line:type` keys of the file's taint sources that are the tool's own arguments. */
 export function toolArgumentSourceKeys(ir: ToolArgumentsIR, lines?: readonly string[]): Set<string> {
   const keys = new Set<string>();
+  for (const s of ir.taint.sources) {
+    if (s.type === 'cli_arg') keys.add(`${s.line}:${s.type}`);
+    if (ir.meta.language === 'go' && s.type === 'io_input' && /(?<![\w.])os\s*\.\s*Args\b/.test(sourceRead(s))) keys.add(`${s.line}:${s.type}`);
+    if (ir.meta.language === 'csharp' && s.type === 'interprocedural_param' && s.variable) {
+      const at = methodOfParam(ir, s.line, s.variable);
+      if (at && isCSharpMain(at.method)) keys.add(`${s.line}:${s.type}`);
+    }
+  }
   if ((ir.meta.language === 'javascript' || ir.meta.language === 'typescript') && lines) {
-    return jsToolArgumentSourceKeys(ir, lines);
+    for (const key of jsToolArgumentSourceKeys(ir, lines)) keys.add(key);
+    return keys;
   }
   if (ir.meta.language !== 'java') return keys;
   const cli = importsCommonsCli(ir);
@@ -256,48 +307,134 @@ export function toolArgumentSourceKeys(ir: ToolArgumentsIR, lines?: readonly str
   return keys;
 }
 
-function mark(item: { tags?: string[]; confidence: number }): void {
-  item.tags = [...(item.tags ?? []), TOOL_ARGUMENTS_TAG];
-  item.confidence *= CONFIDENCE_FACTOR;
+/** What marks a file's flows: which tag each operator source gets, and what else can reach a place. */
+interface OperatorSources {
+  /** `line:type` of a source → its tag. */
+  tags: Map<string, string>;
+  /** Does the function around `line` read a request above it? */
+  requestAt(line: number): boolean;
+  /** Made on first use: following values reads the whole file. */
+  values(): OperatorValues;
 }
 
-/** Tag the file's own path-traversal flows whose source is a tool argument (`lines`: the file's source, for JS/TS). */
+const ENVIRONMENT_TYPES: ReadonlySet<string> = new Set(['env_input', 'env_var']);
+
+function operatorSources(ir: ToolArgumentsIR, lines: readonly string[] | undefined): OperatorSources {
+  const tags = new Map<string, string>();
+  for (const s of ir.taint.sources) if (ENVIRONMENT_TYPES.has(s.type)) tags.set(`${s.line}:${s.type}`, ENVIRONMENT_INPUT_TAG);
+  for (const key of toolArgumentSourceKeys(ir, lines)) tags.set(key, TOOL_ARGUMENTS_TAG);
+  const requests = ir.taint.sources.filter(s => s.type.startsWith('http_') || s.type === 'network_input');
+  const methods = ir.types.flatMap(t => t.methods);
+  const enclosing = memo((line: number): MethodInfo | undefined => {
+    let best: MethodInfo | undefined;
+    for (const m of methods) {
+      if (line < m.start_line || line > m.end_line) continue;
+      if (!best || m.end_line - m.start_line < best.end_line - best.start_line) best = m;
+    }
+    return best;
+  });
+  let values: OperatorValues | undefined;
+  return {
+    tags,
+    requestAt: memo((line: number): boolean => requests.some(s => s.line <= line && enclosing(s.line) === enclosing(line))),
+    values: () => values ??= new OperatorValues(ir, lines ?? [], m => isMain(m) || isCSharpMain(m)
+      || ir.types.some(t => t.methods.includes(m) && isMojoParameterSetter(t, m))),
+  };
+}
+
+/** `fn`, computed once per line. */
+function memo<T>(fn: (line: number) => T): (line: number) => T {
+  const known = new Map<number, T>();
+  return line => {
+    if (!known.has(line)) known.set(line, fn(line));
+    return known.get(line)!;
+  };
+}
+
+/** The names of the sinks of a type on a line, as the calls there spell them. */
+function sinkMethods(ir: ToolArgumentsIR, line: number, type: string): string[] {
+  return ir.taint.sinks.filter(s => s.line === line && s.type === type)
+    .map(s => (s.method ?? '').replace(/\(\)$/, '').split(/\.|::/).pop()!);
+}
+
+function mark(item: { tags?: string[]; confidence: number }, tag: string, only: boolean, halve: boolean): void {
+  item.tags = [...(item.tags ?? []), tag, ...(only ? [OPERATOR_INPUT_TAG] : [])];
+  if (halve) item.confidence *= CONFIDENCE_FACTOR;
+}
+
+/** Path traversal from the command line of a Java or JS/TS tool keeps half its confidence. */
+const halves = (ir: ToolArgumentsIR, sinkType: string, tag: string): boolean =>
+  sinkType === 'path_traversal' && tag === TOOL_ARGUMENTS_TAG && /^(?:java|javascript|typescript)$/.test(ir.meta.language);
+
+/**
+ * Tag the file's own flows whose source is operator input (`lines`: the
+ * file's source), when nothing else can be in the value at the sink. A
+ * path-traversal flow from the command line of a Java or JS/TS tool is tagged
+ * in any case, as before #1995; its severity is lowered on the same condition.
+ */
 export function markToolArgumentFlows(ir: ToolArgumentsIR, lines?: readonly string[]): void {
   const flows = ir.taint.flows ?? [];
-  if (!flows.some(f => f.sink_type === 'path_traversal')) return;
-  const keys = toolArgumentSourceKeys(ir, lines);
-  if (keys.size === 0) return;
+  if (flows.length === 0) return;
+  const operator = operatorSources(ir, lines);
+  if (operator.tags.size === 0) return;
   for (const f of flows) {
-    if (f.sink_type === 'path_traversal' && keys.has(`${f.source_line}:${f.source_type}`) && !f.tags?.includes(TOOL_ARGUMENTS_TAG)) mark(f);
+    const tag = operator.tags.get(`${f.source_line}:${f.source_type}`);
+    if (!tag || f.tags?.some(isSourceTag)) continue;
+    const only = !operator.requestAt(f.sink_line)
+      && operator.values().sinkIsOperators(f.sink_line, sinkMethods(ir, f.sink_line, f.sink_type), undefined);
+    const halve = halves(ir, f.sink_type, tag);
+    if (only || halve) mark(f, tag, only, halve);
   }
 }
 
 /**
- * Tag cross-file path-traversal paths whose source, in its own file, is a
- * tool argument, and the copy of each in the sink file's flows
- * (`promoteCrossFilePathsToSinkFlows`).
+ * Tag cross-file paths whose source, in its own file, is operator input, and
+ * the copy of each in the sink file's flows (`promoteCrossFilePathsToSinkFlows`).
  */
 export function markCrossFileToolArgumentPaths(
   fileAnalyses: Array<{ file: string; analysis: ToolArgumentsIR }>,
   taintPaths: TaintPath[],
   sourceLines?: ReadonlyMap<string, readonly string[]>,
 ): void {
-  const keysByFile = new Map<string, Set<string>>();
+  const irs = new Map(fileAnalyses.map(f => [f.file, f.analysis]));
+  const byFile = new Map<string, OperatorSources>();
+  const operatorIn = (file: string): OperatorSources | undefined => {
+    let found = byFile.get(file);
+    const ir = irs.get(file);
+    if (!found && ir) byFile.set(file, found = operatorSources(ir, sourceLines?.get(file)));
+    return found;
+  };
   for (const tp of taintPaths) {
-    if (tp.sink.type !== 'path_traversal' || tp.tags?.includes(TOOL_ARGUMENTS_TAG)) continue;
-    let keys = keysByFile.get(tp.source.file);
-    if (!keys) {
-      const fa = fileAnalyses.find(f => f.file === tp.source.file);
-      keys = fa ? toolArgumentSourceKeys(fa.analysis, sourceLines?.get(tp.source.file)) : new Set();
-      keysByFile.set(tp.source.file, keys);
-    }
-    if (!keys.has(`${tp.source.line}:${tp.source.type}`)) continue;
-    mark(tp);
+    if (tp.tags?.some(isSourceTag)) continue;
+    const source = operatorIn(tp.source.file);
+    const tag = source?.tags.get(`${tp.source.line}:${tp.source.type}`);
+    if (!source || !tag) continue;
+    const halve = halves(irs.get(tp.source.file)!, tp.sink.type, tag);
+    const only = pathIsOperators(tp, irs, operatorIn);
+    if (!only && !halve) continue;
+    mark(tp, tag, only, halve);
     if (tp.source.file === tp.sink.file) continue;
-    const sinkFlows: TaintFlowInfo[] = fileAnalyses.find(f => f.file === tp.sink.file)?.analysis.taint.flows ?? [];
+    const sinkFlows: TaintFlowInfo[] = irs.get(tp.sink.file)?.taint.flows ?? [];
     for (const f of sinkFlows) {
       if (f.sink_line === tp.sink.line && f.sink_type === tp.sink.type && f.source_line === tp.source.line
-        && f.source_type === tp.source.type && !f.tags?.includes(TOOL_ARGUMENTS_TAG)) mark(f);
+        && f.source_type === tp.source.type && !f.tags?.some(isSourceTag)) mark(f, tag, only, halve);
     }
   }
+}
+
+/** Does nothing but operator input join the path at its source, at any hop or at its sink? */
+function pathIsOperators(
+  tp: TaintPath,
+  irs: ReadonlyMap<string, ToolArgumentsIR>,
+  operatorIn: (file: string) => OperatorSources | undefined,
+): boolean {
+  const places = [{ file: tp.source.file, line: tp.source.line }, ...tp.hops.filter(h => h.file !== tp.sink.file || h.line !== tp.sink.line)];
+  // The functions the path goes into: their parameters hold what the calls on it hand over.
+  const entered = new Set(places.flatMap(p => (irs.get(p.file)?.calls ?? []).filter(c => c.location.line === p.line).map(c => c.method_name)));
+  const operatorAt = (p: { file: string; line: number }, check: (v: OperatorValues) => boolean): boolean => {
+    const at = operatorIn(p.file);
+    return !!at && !at.requestAt(p.line) && check(at.values());
+  };
+  return places.every(p => operatorAt(p, v => v.hopIsOperators(p.line, entered)))
+    && operatorAt(tp.sink, v => v.sinkIsOperators(tp.sink.line, sinkMethods(irs.get(tp.sink.file)!, tp.sink.line, tp.sink.type), entered));
 }
