@@ -7,7 +7,7 @@
 
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,11 +31,20 @@ export function loadJavaCompiler() {
   const classDir = join(tmpdir(), 'stable-ids-java-ast-' + hash);
   const classFile = join(classDir, 'JavaAst.class');
   if (!existsSync(classFile)) {
-    mkdirSync(classDir, { recursive: true });
+    // Test files run in parallel processes: compile aside and move the finished
+    // folder into place, so that no process loads a class file half written.
+    const buildDir = mkdtempSync(classDir + '-');
     try {
-      execFileSync('javac', ['-d', classDir, JAVA_AST_SRC], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+      execFileSync('javac', ['-d', buildDir, JAVA_AST_SRC], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (e) {
+      rmSync(buildDir, { recursive: true, force: true });
       throw new Error('stable-ids java labeller: failed to compile JavaAst.java with javac (JDK 17+ required): ' + (e.stderr || e.message), { cause: e });
+    }
+    try {
+      renameSync(buildDir, classDir);
+    } catch (e) {
+      rmSync(buildDir, { recursive: true, force: true });
+      if (!existsSync(classFile)) throw e; // Otherwise another process was first.
     }
   }
   let version;

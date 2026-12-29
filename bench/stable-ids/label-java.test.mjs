@@ -1,4 +1,9 @@
 // Unit tests for the independent JDK 17 Java labelling rule (node --test).
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { declarationsOfJava, isLabelledJavaPath, javaModulePath, labelJavaPair } from './label-java.mjs';
@@ -122,3 +127,34 @@ test('java parse errors set declarations aside as parse-error', () => {
   assert.ok(r.records.every(x => x.judgement === 'parse-error'));
 });
 
+test('java labeller: a second process does not load a class file the first is still writing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'stable-ids-race-'));
+  try {
+    // A javac that stops half way through the class file, then finishes.
+    const bin = join(dir, 'bin');
+    const cache = join(dir, 'cache');
+    mkdirSync(bin);
+    mkdirSync(cache);
+    const real = execFileSync('sh', ['-c', 'command -v javac'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'javac'), `#!/bin/sh
+printf '\\312\\376\\272\\276' > "$2/JavaAst.class"
+touch "${dir}/started"
+while [ ! -e "${dir}/go" ]; do sleep 0.05; done
+exec "${real}" "$@"
+`, { mode: 0o755 });
+    const load = `import(${JSON.stringify(new URL('./label-java.mjs', import.meta.url).href)}).then(m => m.loadJavaCompiler())`;
+    const run = path => promisify(execFile)(process.execPath, ['-e', load], { env: { ...process.env, TMPDIR: cache, PATH: path } });
+
+    const first = run(`${bin}:${process.env.PATH}`);
+    while (!existsSync(join(dir, 'started'))) await new Promise(r => setTimeout(r, 20));
+    try {
+      await run(process.env.PATH);
+    } finally {
+      writeFileSync(join(dir, 'go'), '');
+      await first;
+    }
+    assert.equal(readdirSync(cache).length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
