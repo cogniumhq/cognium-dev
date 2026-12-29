@@ -60,18 +60,46 @@ const PARTS: ReadonlySet<string> = new Set([
   'query', 'param', 'params', 'body', 'header', 'headers', 'cookies', 'signedCookies', 'file', 'files', 'url',
   'originalUrl', 'path', 'hostname', 'get', 'request', 'req', 'nextUrl', 'json', 'formData', 'text',
 ]);
-const RESPONSES: ReadonlySet<string> = new Set(['res', 'resp', 'response', 'reply']);
+/** `res`, `reply`, `apiResponse`. */
+const RESPONSE_NAME = /^(?:res|reply)$|resp(?:onse)?$/i;
+const RESPONSE_TYPE = /^\??\s*:\s*\w*Response\b/;
 
 /**
- * The names a line reads a request part from: `req` in `req.query.q` and in
+ * The tokens of `code` without the arguments of a call whose answer is read:
+ * `(await fetch(opts.url)).headers` reads the answer, not `opts`.
+ */
+function readTokens(code: string): string[] {
+  const tokens: string[] = code.match(TOKENS) ?? [];
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    kept.push(tokens[i]!);
+    if (tokens[i] !== '(' || tokens[i + 1] !== 'await') continue;
+    let depth = 1;
+    let args = -1;
+    let end = i + 1;
+    for (; end < tokens.length && depth > 0; end++) {
+      if (tokens[end] === '(' && depth++ === 1) args = end;
+      else if (tokens[end] === ')') depth--;
+    }
+    if (depth > 0) continue;
+    // `end` is behind the `)` of the group.
+    if (args < 0 || (tokens[end] !== '.' && tokens[end] !== '?.')) continue;
+    kept.push(...tokens.slice(i + 1, args + 1), ')', ')');
+    i = end - 1;
+  }
+  return kept;
+}
+
+/**
+ * The names `code` reads a request part from: `req` in `req.query.q` and in
  * `const { body } = req`, `params` in `params.id`. Names of a response are left out.
  */
-function requestNames(line: string): Set<string> {
+function requestNames(code: string): Set<string> {
   const names = new Set<string>();
-  const tokens = line.match(TOKENS) ?? [];
+  const tokens = readTokens(code);
   const member = (t: string | undefined): boolean => t === '.' || t === '?.';
   tokens.forEach((token, i) => {
-    if (!NAME.test(token) || member(tokens[i - 1]) || RESPONSES.has(token.toLowerCase())) return;
+    if (!NAME.test(token) || member(tokens[i - 1]) || RESPONSE_NAME.test(token)) return;
     const next = tokens[i + 1];
     const reads = member(next) && PARTS.has(tokens[i + 2] ?? '');
     const isPart = PARTS.has(token) && (member(next) || next === '[');
@@ -103,6 +131,7 @@ const MAX_SPAN = 600;
 function isParameter(text: string, at: number, name: string): boolean {
   let start = at;
   const after = text.slice(at + name.length, at + name.length + MAX_SPAN).trimStart();
+  if (RESPONSE_TYPE.test(after)) return false;
   if (!after.startsWith('=>')) {
     const before = skipBack(text, at);
     const previous = text[before - 1];
@@ -120,9 +149,10 @@ function isParameter(text: string, at: number, name: string): boolean {
       }
     }
     if (previous === ':' && !inPattern) return false; // A type.
-    const end = closing(text, start);
+    const list = text.slice(start, start + 2 * MAX_SPAN);
+    const end = closing(list, 0);
     if (end < 0) return false;
-    const rest = text.slice(end + 1, end + 1 + MAX_SPAN).trimStart();
+    const rest = text.slice(start + end + 1, start + end + 1 + MAX_SPAN).trimStart();
     const arrow = rest.indexOf('=>');
     const typed = rest.startsWith(':') && arrow > 0 && !/[;{]/.test(rest.slice(0, arrow));
     const body = rest.startsWith('{') && !NO_FUNCTION.has(wordBefore(text, skipBack(text, start)));
@@ -139,20 +169,54 @@ function isParameter(text: string, at: number, name: string): boolean {
 }
 
 /**
- * Whether the request read of `source` starts at a parameter of `method` or of a
- * function inside it. The source of a call over several lines is on the first
- * one; its location holds the argument that reads the request.
+ * The names `source` reads the request from. A location `<expression> in <method>`
+ * holds the expression that is read, also when it stands on a later line of the
+ * call. Other locations are cut short, so the line is read too.
  */
-function readsParameter(method: MethodInfo, source: TaintSource, lines: ReadonlyArray<string>, masked: ReadonlyArray<string>): boolean {
+function namesOfSource(source: TaintSource, namesOfLine: (line: number) => ReadonlySet<string>): ReadonlySet<string> {
   const { line, location } = source;
-  const names = new Set([...requestNames(lines[line - 1] ?? ''), ...requestNames(location ?? '')]);
-  if (names.size === 0) return false;
-  if ((method.parameters ?? []).some(p => names.has(p.name))) return true;
-  const text = masked.slice(method.start_line - 1, line).join('\n');
-  for (const m of text.matchAll(/[A-Za-z_$][\w$]*/g)) {
-    if (names.has(m[0]) && isParameter(text, m.index, m[0])) return true;
+  const at = location.lastIndexOf(' in ');
+  if (at > 0 && /^[\w$]+$/.test(location.slice(at + 4))) return requestNames(location.slice(0, at));
+  return new Set([...requestNames(location), ...namesOfLine(line)]);
+}
+
+/** A request source, and the last line up to it where a name it reads is a parameter. */
+interface RequestRead {
+  line: number;
+  names: ReadonlySet<string>;
+  parameterLine: number;
+}
+
+/** The request reads of a JS/TS file. The text is read once for all of them. */
+function requestReads(sources: ReadonlyArray<TaintSource>, lines: ReadonlyArray<string>): RequestRead[] {
+  const byLine = new Map<number, ReadonlySet<string>>();
+  const namesOfLine = (line: number): ReadonlySet<string> => {
+    let names = byLine.get(line);
+    if (!names) byLine.set(line, names = requestNames(lines[line - 1] ?? ''));
+    return names;
+  };
+  const reads = sources.map(s => ({ line: s.line, names: namesOfSource(s, namesOfLine), parameterLine: 0 }))
+    .filter(r => r.names.size > 0)
+    .sort((a, b) => a.line - b.line);
+  if (reads.length === 0) return reads;
+
+  const wanted = new Set(reads.flatMap(r => [...r.names]));
+  const text = maskLiterals(lines.join('\n'));
+  const lastLine = new Map<string, number>();
+  let next = 0;
+  const settle = (before: number): void => {
+    for (; next < reads.length && reads[next]!.line < before; next++) {
+      const read = reads[next]!;
+      for (const name of read.names) read.parameterLine = Math.max(read.parameterLine, lastLine.get(name) ?? 0);
+    }
+  };
+  let line = 1;
+  for (const m of text.matchAll(/\n|[A-Za-z_$][\w$]*/g)) {
+    if (m[0] === '\n') settle(++line);
+    else if (wanted.has(m[0]) && lastLine.get(m[0]) !== line && isParameter(text, m.index, m[0])) lastLine.set(m[0], line);
   }
-  return false;
+  settle(Infinity);
+  return reads;
 }
 
 export function findRequestReaders(
@@ -169,10 +233,11 @@ export function findRequestReaders(
       const sources = (analysis.taint?.sources ?? []).filter(s => REQUEST_SOURCES.has(s.type));
       const lines = sourceLinesByFile.get(file);
       if (sources.length === 0 || !lines?.some(l => EXPORT.test(l))) continue;
-      const masked = maskLiterals(lines.join('\n')).split('\n');
       imported ??= importedModules(fileAnalyses);
       if (imported.has(moduleOf(file))) continue;
-      reads = m => sources.some(s => s.line >= m.start_line && s.line <= m.end_line && readsParameter(m, s, lines, masked));
+      const found = requestReads(sources, lines);
+      reads = m => found.some(r => r.line >= m.start_line && r.line <= m.end_line
+        && (r.parameterLine >= m.start_line || (m.parameters ?? []).some(p => r.names.has(p.name))));
     } else if (language === 'go') {
       reads = m => GO_HANDLER.test((m.return_type ?? '').trim())
         || (m.parameters ?? []).some(p => GO_REQUEST_CONTEXT.test((p.type ?? '').replace(/\s+/g, '')));
