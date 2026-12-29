@@ -227,7 +227,7 @@ describe('require-entry-path gates taint_paths (#1752)', () => {
           '  const name = req.query.name;',
           '  convert(name);',
           '}',
-          'module.exports = { idle };',
+          // No export: an exported reader that no file imports is kept (#1982).
         ),
         convert,
         js('server.js',

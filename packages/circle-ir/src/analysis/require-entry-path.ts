@@ -81,6 +81,7 @@ import type {
 } from '../types/index.js';
 import { classifyEntryPointTier, isSupertypeLifecycleMethod } from './entry-point-detection.js';
 import { findJenkinsLifecycleMethods } from './jenkins-lifecycle-entries.js';
+import { findRequestReaders } from './request-reader-entries.js';
 
 // ---------------------------------------------------------------------------
 // Public rule id + constants
@@ -202,6 +203,8 @@ export interface ApplyRequireEntryPathOptions {
    * changed, so the caller can still use the full one before it removes them.
    */
   droppedTaintPaths?: Set<TaintPath>;
+  /** Each file's source lines, to see whether a JS/TS file exports anything. */
+  sourceLinesByFile?: ReadonlyMap<string, ReadonlyArray<string>>;
 }
 
 /**
@@ -252,6 +255,11 @@ export function applyRequireEntryPath(
   // after the count, so they keep flows and never cause a drop: a plugin
   // whose only entry points are these still falls under the guard above.
   for (const { file, type, method } of findJenkinsLifecycleMethods(fileAnalyses)) {
+    entryPointKeys.add(makeMethodKey(file, type.name, method.name, method.start_line));
+  }
+  // Functions that read an HTTP request, for a scan without the file that
+  // registers them (#1982). After the count for the same reason.
+  for (const { file, type, method } of findRequestReaders(fileAnalyses, options.sourceLinesByFile ?? new Map())) {
     entryPointKeys.add(makeMethodKey(file, type.name, method.name, method.start_line));
   }
 
