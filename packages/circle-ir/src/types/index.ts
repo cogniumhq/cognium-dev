@@ -1298,8 +1298,8 @@ export interface ProjectAnalysis {
   taint_paths: TaintPath[];
   findings: Finding[];
   /**
-   * Set to `true` when the cross-file phase exceeded its wall-time budget
-   * (see `AnalyzerOptions.crossFileBudgetMs`). When `true`, `taint_paths`
+   * Set to `true` when the cross-file phase exceeded a budget the caller set
+   * (`AnalyzerOptions.crossFileBudgetMs`, `crossFileWorkBudget`). When `true`, `taint_paths`
    * may be incomplete — remaining inter-procedural / field-binding / aliasing
    * sub-phases were skipped. Downstream consumers should not treat
    * `taint_paths` as authoritative when this flag is set.

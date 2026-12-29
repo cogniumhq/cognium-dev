@@ -36,7 +36,7 @@ export interface CrossFilePassResult {
   /** Type hierarchy across all files. */
   typeHierarchy: TypeHierarchy;
   /**
-   * Set when the cross-file budget (`options.budgetMs`) was exceeded
+   * Set when a cross-file budget (`options.budgetMs`, `options.workBudget`) was exceeded
    * mid-phase. When `true`, `taintPaths` may be incomplete — remaining
    * sub-phases were skipped. Added in 3.89.0 (#141).
    */
@@ -49,10 +49,17 @@ export interface CrossFilePassOptions {
    * disables the breaker (unlimited). On exceed, partial `taintPaths` are
    * kept, the remaining sub-phases are skipped, and `budgetExceeded` is set.
    *
-   * Threaded from `AnalyzerOptions.crossFileBudgetMs` (default 300_000ms /
-   * 5 min) in 3.89.0 to mitigate #141 (langchain4j hang).
+   * Threaded from `AnalyzerOptions.crossFileBudgetMs` (off by default since
+   * cognium-dev#1993). Added in 3.89.0 to mitigate #141 (langchain4j hang).
    */
   budgetMs?: number;
+  /**
+   * Work budget for the entire cross-file phase, in file visits: each of its
+   * walks over the project is charged one unit per file it starts. `0` or
+   * `undefined` disables it. On exceed it behaves like `budgetMs`, but the cut
+   * lands in the same place on every run and every machine.
+   */
+  workBudget?: number;
 }
 
 export class CrossFilePass {
@@ -65,16 +72,26 @@ export class CrossFilePass {
     const resolver = projectGraph.resolver;
     const budgetMs = options.budgetMs ?? 0;
     const startMs = Date.now();
+    const workBudget = options.workBudget ?? 0;
+    let visits = 0;
+    let stopped = false;
     const budgetExceeded = (): boolean =>
-      budgetMs > 0 && Date.now() - startMs > budgetMs;
+      (budgetMs > 0 && Date.now() - startMs > budgetMs)
+      || (workBudget > 0 && visits > workBudget);
+    /** Asked by every walk before it starts on a file: charges the visit. */
+    const stopBeforeFile = (): boolean => {
+      visits++;
+      if (budgetExceeded()) stopped = true;
+      return stopped;
+    };
     const fileCount = projectGraph.filePaths.length;
-    logger.info('cross-file: starting', { files: fileCount, budgetMs });
+    logger.info('cross-file: starting', { files: fileCount, budgetMs, workBudget });
 
     // --- 1. Cross-file taint flows → TaintPath[] ----------------------------
     const phase1Start = Date.now();
     logger.debug('cross-file: phase 1/4 starting (findCrossFileTaintFlows)');
     resolver.setSourceLines?.(sourceLines);  // optional: resolver stubs in tests lack it
-    const flows = resolver.findCrossFileTaintFlows(budgetExceeded);
+    const flows = resolver.findCrossFileTaintFlows(stopBeforeFile);
     // #366 — phase 1 can now stop mid-walk, so the flag has to be set here
     // too; previously `exceeded` could only become true at a phase boundary.
     const phase1Truncated = budgetExceeded();
@@ -172,15 +189,15 @@ export class CrossFilePass {
     if (budgetExceeded()) {
       exceeded = true;
       logger.warn('cross-file: budget exceeded after phase 1/4, skipping phases 2-4', {
-        budgetMs, elapsedMs: Date.now() - startMs, partialPaths: taintPaths.length,
+        budgetMs, workBudget, elapsedMs: Date.now() - startMs, partialPaths: taintPaths.length,
       });
     } else {
       const phase2Start = Date.now();
       logger.debug('cross-file: phase 2/4 starting (findInterproceduralTaintPaths)');
-      const phase2 = resolver.findInterproceduralTaintPaths(budgetExceeded);
+      const phase2 = resolver.findInterproceduralTaintPaths(stopBeforeFile);
       ipPaths.push(...phase2);
       // JS/TS: values a module function hands back through a callback.
-      ipPaths.push(...(resolver.findJsCallbackTaintPaths?.(budgetExceeded) ?? []));
+      ipPaths.push(...(resolver.findJsCallbackTaintPaths?.(stopBeforeFile) ?? []));
       logger.info('cross-file: phase 2/4 done', {
         paths: phase2.length, elapsedMs: Date.now() - phase2Start,
       });
@@ -189,15 +206,15 @@ export class CrossFilePass {
     if (!exceeded && budgetExceeded()) {
       exceeded = true;
       logger.warn('cross-file: budget exceeded after phase 2/4, skipping phases 3-4', {
-        budgetMs, elapsedMs: Date.now() - startMs, partialPaths: taintPaths.length + ipPaths.length,
+        budgetMs, workBudget, elapsedMs: Date.now() - startMs, partialPaths: taintPaths.length + ipPaths.length,
       });
     } else if (!exceeded) {
       const phase3Start = Date.now();
       logger.debug('cross-file: phase 3/4 starting (findFieldBindingTaintPaths)');
-      const phase3 = resolver.findFieldBindingTaintPaths(budgetExceeded);
+      const phase3 = resolver.findFieldBindingTaintPaths(stopBeforeFile);
       ipPaths.push(...phase3);
-      const phase3b = resolver.findCSharpStaticFieldTaintPaths(budgetExceeded);
-      const phase3c = resolver.findJavaStaticFieldTaintPaths(budgetExceeded);
+      const phase3b = resolver.findCSharpStaticFieldTaintPaths(stopBeforeFile);
+      const phase3c = resolver.findJavaStaticFieldTaintPaths(stopBeforeFile);
       ipPaths.push(...phase3b, ...phase3c);
       logger.info('cross-file: phase 3/4 done', {
         paths: phase3.length + phase3b.length, elapsedMs: Date.now() - phase3Start,
@@ -207,13 +224,14 @@ export class CrossFilePass {
     if (!exceeded && budgetExceeded()) {
       exceeded = true;
       logger.warn('cross-file: budget exceeded after phase 3/4, skipping phase 4', {
-        budgetMs, elapsedMs: Date.now() - startMs, partialPaths: taintPaths.length + ipPaths.length,
+        budgetMs, workBudget, elapsedMs: Date.now() - startMs, partialPaths: taintPaths.length + ipPaths.length,
       });
     } else if (!exceeded) {
       const phase4Start = Date.now();
       logger.debug('cross-file: phase 4/4 starting (findCrossInstanceAliasingPaths)');
-      const phase4 = findCrossInstanceAliasingPaths(projectGraph, sourceLines);
+      const phase4 = findCrossInstanceAliasingPaths(projectGraph, sourceLines, stopBeforeFile);
       ipPaths.push(...phase4);
+      exceeded = stopped;
       logger.info('cross-file: phase 4/4 done', {
         paths: phase4.length, elapsedMs: Date.now() - phase4Start,
       });
@@ -470,6 +488,7 @@ function csharpCalleeReachesSink(
 function findCrossInstanceAliasingPaths(
   projectGraph: ProjectGraph,
   _sourceLines: Map<string, string[]>,
+  stopBeforeFile: () => boolean,
 ): InterproceduralTaintPath[] {
   const paths: InterproceduralTaintPath[] = [];
 
@@ -489,6 +508,7 @@ function findCrossInstanceAliasingPaths(
   if (typeIndex.size === 0) return paths;
 
   for (const filePath of projectGraph.filePaths) {
+    if (stopBeforeFile()) break;
     const ir = projectGraph.getIR(filePath);
     if (!ir) continue;
     if (ir.meta.language !== 'java') continue;

@@ -2179,7 +2179,7 @@ export class CrossFileResolver {
    * Find cross-file taint flows
    */
   /**
-   * Optional wall-clock deadline for the three project-wide walks
+   * Optional budget check, asked once per file by the project-wide walks
    * (cognium-dev#366). Returns true once the caller's budget is spent.
    *
    * `CrossFilePass` already had a budget, but it was only evaluated BETWEEN
