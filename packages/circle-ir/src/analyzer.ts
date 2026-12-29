@@ -369,15 +369,31 @@ export interface AnalyzerOptions {
    * skipped, any taint paths produced so far are kept, and the resulting
    * `ProjectAnalysis.cross_file_budget_exceeded` flag is set to `true`.
    *
-   * - `0` disables the breaker (unlimited).
-   * - Omitting the field uses the default of `300_000` (5 minutes), chosen
-   *   to comfortably cover large monorepos (~2K files) at post-3.89.0
-   *   pre-index speeds while still catching pathological hangs.
-   * - Consumers operating in CI on >5K-file projects may want to bump this.
+   * `0` or omitted disables it (cognium-dev#1993; the default was `300_000`).
+   * It is wall-clock, so where it cuts depends on how busy the host is and two
+   * identical runs can differ. For a limit that cuts in the same place every
+   * time, use `crossFileWorkBudget`. The work is synchronous: a caller that
+   * must return by a deadline has to set this, or stop the process.
    *
    * Added in circle-ir 3.89.0 to mitigate #141 (langchain4j 30-min hang).
    */
   crossFileBudgetMs?: number;
+
+  /**
+   * Deterministic work limit for the cross-file phase, in file visits
+   * (cognium-dev#1993). `0` or omitted disables it.
+   *
+   * The phase walks the project's files several times. Each walk is charged
+   * one unit per file it starts, so the same project and options are cut at
+   * the same file on every run and every host. A project of N files needs at
+   * most about 8 × N units, by language. When the limit is passed the phase
+   * stops as with `crossFileBudgetMs`: paths found so far are kept and
+   * `ProjectAnalysis.cross_file_budget_exceeded` is set.
+   *
+   * The count is taken between files, so it cannot stop one file that never
+   * finishes.
+   */
+  crossFileWorkBudget?: number;
 
   /**
    * Wall-clock budget (ms) for the PER-FILE phase of `analyzeProject`
@@ -2992,12 +3008,12 @@ async function analyzeProjectKeepingTrees(
   }
 
   // 2. Cross-file analysis
-  //    Apply default budget of 300s if not specified by caller. `0` disables.
-  const crossFileBudgetMs = options.crossFileBudgetMs ?? 300_000;
+  //    No limit unless the caller sets one: a default wall-clock limit made
+  //    the same scan give different findings on a busy host (#1993).
   const crossFileResult = new CrossFilePass().run(
     projectGraph,
     sourceLinesByFile,
-    { budgetMs: crossFileBudgetMs },
+    { budgetMs: options.crossFileBudgetMs, workBudget: options.crossFileWorkBudget },
   );
 
   // 2.3.5 (#1187) — JS/TS test-only sources must not taint production sinks.

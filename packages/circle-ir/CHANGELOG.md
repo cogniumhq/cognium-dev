@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`AnalyzerOptions.crossFileWorkBudget`: a limit for the cross-file phase that cuts in the same place on every run (#1993).** It counts file visits instead of time. Off by default. A cut sets `cross_file_budget_exceeded`, as `crossFileBudgetMs` does.
+
+### Changed
+
+- **`analyzeProject`: no default time limit on the cross-file phase (#1993).** `crossFileBudgetMs` was `300_000` when unset, so a large project could lose cross-file findings on a busy machine and keep them on an idle one. Unset now means unlimited, as `0` always did. **Consumer impact:** a scan whose cross-file phase needs more than five minutes now runs to its end instead of returning part of the findings. A caller that must return in time sets `crossFileBudgetMs`, or `crossFileWorkBudget` for a repeatable result.
+
 ### Fixed
 
 - **Python: the arguments of a Graphene resolver are user input.** GraphQL passes the arguments of a query to `resolve_<field>(root, info, name)`, `mutate(root, info, **kwargs)` or a Relay `mutate_and_get_payload(cls, root, info, **input)` as ordinary parameters, so `os.popen("ping " + name)` in a resolver was not reported. They are sources now, also in a function a field names with `resolver=`. An argument declared as `Int`, `Float`, `Boolean`, a date, `UUID` or an enumeration of the file is not text and stays quiet. A resolver also counts as an entry point, so a flow that starts in one is kept in a project that has decorated routes as well.
