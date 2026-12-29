@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`analyzeProject`: no default time limit on the cross-file phase (#1993).** `crossFileBudgetMs` was `300_000` when unset, so a large project could lose cross-file findings on a busy machine and keep them on an idle one. Unset now means unlimited, as `0` always did. **Consumer impact:** a scan whose cross-file phase needs more than five minutes now runs to its end instead of returning part of the findings. A caller that must return in time sets `crossFileBudgetMs`, or `crossFileWorkBudget` for a repeatable result.
 
+### Fixed
+
+- **Python: a token read without its signature check is found under more imports.** `jwt-verify-disabled` knew only `jwt.decode(…)`; now also `from jwt import decode`, `import jwt as pyjwt`, another name for either, and `jose.jwt` of python-jose.
+
 ## [4.34.0] - 2026-12-29
 
 ### Fixed
