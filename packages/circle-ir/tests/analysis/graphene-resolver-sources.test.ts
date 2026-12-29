@@ -110,6 +110,61 @@ describe('Graphene resolver arguments are taint sources', () => {
     expect(args(r)).toEqual(['run_ping.host']);
   });
 
+  it('a resolver= function whose field has a namesake in another class', async () => {
+    const r = await run([
+      'import os',
+      'import graphene',
+      'def run_ping(root, info, host):',
+      '    os.system("ping " + host)',
+      'class Query(graphene.ObjectType):',
+      '    ping = graphene.String(host=graphene.String(), resolver=run_ping)',
+      'class Status(graphene.ObjectType):',
+      '    ping = graphene.String()',
+    ]);
+    expect(hasFlow(r, 'command_injection', 3, 4)).toBe(true);
+  });
+
+  it('a function two fields share is quiet only when both declare a number', async () => {
+    const both = (type: string) => run([
+      'import os',
+      'import graphene',
+      'def run_ping(root, info, host):',
+      '    os.system(f"ping {host}")',
+      'class Query(graphene.ObjectType):',
+      `    ping = graphene.String(host=graphene.${type}(), resolver=run_ping)`,
+      '    trace = graphene.String(host=graphene.Int(), resolver=run_ping)',
+    ]);
+    expect(args(await both('String'))).toEqual(['run_ping.host']);
+    expect(args(await both('Int'))).toEqual([]);
+  });
+
+  it('an argument declared elsewhere, above one that is a number', async () => {
+    const r = await run([
+      'import os',
+      'import graphene',
+      'HOST = graphene.String(required=True)',
+      'class Ping(graphene.Mutation):',
+      '    class Arguments:',
+      '        host = HOST',
+      '        count = graphene.Int()',
+      '    def mutate(root, info, host, count):',
+      '        os.system("ping " + host)',
+    ]);
+    expect(args(r)).toEqual(['mutate.host']);
+  });
+
+  it('the declaration counts, not an annotation that says otherwise', async () => {
+    const r = await run([
+      'import os',
+      'import graphene',
+      'class Query(graphene.ObjectType):',
+      '    ping = graphene.String(host=graphene.ID())',
+      '    def resolve_ping(root, info, host: int):',
+      '        os.system(f"ping {host}")',
+    ]);
+    expect(hasFlow(r, 'command_injection', 5, 6)).toBe(true);
+  });
+
   it('an argument handed to a helper in another file', async () => {
     const r = await analyzeProject([
       { filePath: 'app/helpers.py', language: 'python', code: 'import os\n\ndef run_cmd(cmd):\n    return os.popen(cmd).read()\n' },

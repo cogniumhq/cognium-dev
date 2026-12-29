@@ -710,7 +710,10 @@ type GrapheneArgs = Map<string, string>;
 function isNonTextGrapheneType(expr: string, enums: ReadonlySet<string>): boolean {
   const t = expr.trim();
   const open = t.indexOf('(');
-  const name = lastSegment(open >= 0 ? t.slice(0, open) : t);
+  const callee = open >= 0 ? t.slice(0, open).trimEnd() : t;
+  // A value without a call (`host = HOST_ARG`) says nothing about its type.
+  if (!/^[\p{L}\p{N}_.]+$/u.test(callee)) return false;
+  const name = lastSegment(callee);
   if (GRAPHENE_NON_TEXT.has(name) || enums.has(name)) return true;
   if (open < 0 || !GRAPHENE_WRAPPERS.has(name)) return false;
   const close = closeBracket(t, open);
@@ -742,13 +745,13 @@ function grapheneFieldArgs(call: string): GrapheneArgs {
 }
 
 /** Fields assigned in `text`: name → declared arguments (`resolver` included, as written). */
-function grapheneFields(text: string): Map<string, GrapheneArgs> {
-  const fields = new Map<string, GrapheneArgs>();
+function grapheneFields(text: string): [string, GrapheneArgs][] {
+  const fields: [string, GrapheneArgs][] = [];
   const re = /^[ \t]*([\p{L}_][\p{L}\p{N}_]*)[ \t]*=[ \t]*[\p{L}_][\p{L}\p{N}_.]*[ \t]*\(/gmu;
   for (const m of text.matchAll(re)) {
     const open = m.index + m[0].length - 1;
     const close = closeBracket(text, open);
-    if (close > 0) fields.set(m[1], grapheneFieldArgs(text.slice(open + 1, close)));
+    if (close > 0) fields.push([m[1], grapheneFieldArgs(text.slice(open + 1, close))]);
   }
   return fields;
 }
@@ -791,16 +794,16 @@ function findGrapheneFunctions(code: string, lines: string[], types: TypeInfo[])
   // `Color = graphene.Enum('Color', …)`, `Color = Enum.from_enum(…)`.
   for (const m of code.matchAll(/^[ \t]*(\w+)[ \t]*=[ \t]*(?:[\w.]*\.)?Enum(?:\.from_enum)?[ \t]*\(/gm)) enums.add(m[1]);
   // Functions a field names: `name = String(resolver=resolve_full_name)`.
-  const named = new Map<string, GrapheneArgs>();
-  for (const args of grapheneFields(code).values()) {
+  const named = new Map<string, GrapheneArgs[]>();
+  for (const [, args] of grapheneFields(code)) {
     const resolver = args.get('resolver');
-    if (resolver) named.set(resolver, args);
+    if (resolver) named.set(resolver, [...(named.get(resolver) ?? []), args]);
   }
   const out: PythonWebFunction[] = [];
   for (const type of types) {
     const inClass = type.name !== '<module>';
     let classLines: string[] | undefined;
-    let fields: Map<string, GrapheneArgs> | undefined;
+    let fields: [string, GrapheneArgs][] | undefined;
     for (const method of type.methods) {
       let declared = inClass ? undefined : named.get(method.name);
       if (inClass) {
@@ -809,12 +812,12 @@ function findGrapheneFunctions(code: string, lines: string[], types: TypeInfo[])
         if (!field && !mutation) continue;
         classLines ??= lines.slice(type.start_line - 1, type.end_line);
         if (mutation) {
-          declared = grapheneMutationArgs(classLines);
+          declared = [grapheneMutationArgs(classLines)];
         } else if (field) {
           fields ??= grapheneFields(classLines.join('\n'));
           // A class without a base that has no such field is no GraphQL type.
-          if (!fields.has(field) && BASELESS_CLASS_RE.test(classLines.find(l => /^\s*class\b/.test(l)) ?? '')) continue;
-          declared = fields.get(field) ?? new Map();
+          declared = fields.filter(([name]) => name === field).map(([, args]) => args);
+          if (declared.length === 0 && BASELESS_CLASS_RE.test(classLines.find(l => /^\s*class\b/.test(l)) ?? '')) continue;
         }
       }
       if (!declared) continue;
@@ -822,9 +825,10 @@ function findGrapheneFunctions(code: string, lines: string[], types: TypeInfo[])
       if (!sig) continue;
       const sources: TaintSource[] = [];
       for (const p of sig.params.slice(firstGrapheneArgument(sig.params))) {
-        if (p.special ? !(p.doubleStar && p.name) : isNonTextAnnotation(baseTypeNames(p.annotation), enums)) continue;
-        const argType = p.special ? undefined : declared.get(p.name);
-        if (argType !== undefined && isNonTextGrapheneType(argType, enums)) continue;
+        if (p.special ? !(p.doubleStar && p.name) : !declared.some(args => args.has(p.name)) && isNonTextAnnotation(baseTypeNames(p.annotation), enums)) continue;
+        // Quiet only when every declaration of the argument says so.
+        const argTypes = p.special ? [] : declared.map(args => args.get(p.name));
+        if (argTypes.length > 0 && argTypes.every(t => t !== undefined && isNonTextGrapheneType(t, enums))) continue;
         sources.push(paramSource('http_param', `${GRAPHENE_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
       }
       out.push({ method, handler: true, sources });
