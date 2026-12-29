@@ -44,7 +44,7 @@ inputs:
     required: false
     # Kept equal to the cognium version in package-lock.json, which CI's
     # self-scan runs (scripts/action-pins.test.mjs).
-    default: '5.2.0'
+    default: '5.3.2'
 
 outputs:
   sarif-file:
