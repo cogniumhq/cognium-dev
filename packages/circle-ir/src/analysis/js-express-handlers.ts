@@ -181,9 +181,10 @@ export function projectExpressHandlers(
       const target = resolveJsRelativeModule(f.file, imp.from_package, known);
       if (!target || target === f.file) continue;
       if (member) add(target, member);
-      else if (imp.imported_name === 'default') {
+      else if (imp.imported_name === 'default' || imp.is_wildcard) {
         const name = defaultExportName(sourceLines.get(target) ?? []);
         if (name) add(target, name);
+        else if (imp.is_wildcard) add(target, 'default');
       } else if (!imp.is_wildcard) add(target, imp.imported_name);
     }
   }

@@ -908,7 +908,12 @@ function addCrossFileJsTsRouteHandlerEntryPoints(
       if (!targetFile) continue;
 
       if (!member) {
-        if (!imp.is_wildcard) addExportedHandler(targetFile, imp.imported_name, head, 0);
+        if (!imp.is_wildcard) {
+          addExportedHandler(targetFile, imp.imported_name, head, 0);
+        } else {
+          // CommonJS: `const t = require('./routes/t'); app.get('/t', t);`
+          addExportedHandler(targetFile, 'default', head, 0);
+        }
       } else if (imp.is_wildcard) {
         // `import * as handlers` / `const handlers = require(...)`, then `handlers.run`.
         addExportedHandler(targetFile, member, member, 0);
