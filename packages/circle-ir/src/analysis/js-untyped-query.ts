@@ -194,7 +194,8 @@ function functionName(head: string): string | undefined {
  * The name a function body can be registered by: a declaration or a bound
  * expression (see `functionName`), a method (`async list(req, res) {`), a
  * class property (`list: RequestHandler = async (req, res) =>`), an object
- * key (`list: (req, res) =>`) or an exports member (`exports.list = …`).
+ * key (`list: (req, res) =>`) or an exports member (`exports.list = …`);
+ * `default` for `module.exports = …` and `export default …`.
  */
 function handlerName(head: string): string | undefined {
   let h = head.trimEnd();
@@ -241,7 +242,7 @@ function handlerName(head: string): string | undefined {
   } else if (c.endsWith(':')) {
     name = trailingIdentifier(c.slice(0, -1).replace(/['"]$/, ''));
   }
-  return name && name !== 'exports' && name !== 'default' ? name : undefined;
+  return name === 'exports' ? 'default' : name;
 }
 
 /**
