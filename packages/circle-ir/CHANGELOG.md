@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Python: a token read without its signature check is found under more imports.** `jwt-verify-disabled` knew only `jwt.decode(…)`; now also `from jwt import decode`, `import jwt as pyjwt`, another name for either, and `jose.jwt` of python-jose.
+
 ## [4.34.0] - 2026-12-29
 
 ### Fixed

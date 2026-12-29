@@ -10,6 +10,8 @@
  *     - `jwt.decode(token, ..., options={"verify_signature": False})`
  *     - `jwt.decode(token, ..., verify=False)`         — pre-2.0 PyJWT
  *     - `jwt.decode(token, ..., algorithms=["none"])`  — accepts unsigned tokens
+ *     The same call as `decode(...)` after `from jwt import decode`, and under
+ *     another name (`import jwt as pyjwt`, `from jwt import decode as read`).
  *   JavaScript / TypeScript (jsonwebtoken):
  *     - `jwt.verify(token, secret, { algorithms: ['none'] })`
  *     - `jwt.verify(token, null, ...)` / `jwt.verify(token, '', ...)` — empty key
@@ -56,6 +58,21 @@ const PY_ALG_NONE_RE = /\balgorithms\s*=\s*[\[\(][^\]\)]*["']none["']/i;
 
 // JS `algorithms: [..., 'none', ...]` inside an options literal (any position).
 const JS_ALG_NONE_RE = /\balgorithms\s*:\s*\[[^\]]*["']none["']/i;
+
+/** Modules with a `decode(token, key, options=…)`: PyJWT, and `jose.jwt` of python-jose. */
+const PY_JWT_MODULES = new Set(['jwt', 'jose.jwt']);
+
+/** True when `call` is PyJWT's or python-jose's `decode`, however the file imports it. */
+function isPythonJwtDecode(call: CallInfo, imports: readonly ImportInfo[]): boolean {
+  if (call.receiver) {
+    if (call.method_name !== 'decode') return false;
+    return call.receiver === 'jwt' || imports.some(i =>
+      i.alias === call.receiver && (PY_JWT_MODULES.has(i.from_package ?? i.imported_name) ||
+        (i.from_package === 'jose' && i.imported_name === 'jwt')));
+  }
+  return imports.some(i =>
+    i.imported_name === 'decode' && PY_JWT_MODULES.has(i.from_package ?? '') && (i.alias ?? 'decode') === call.method_name);
+}
 
 const JSONWEBTOKEN_PACKAGES = new Set(['jsonwebtoken']);
 
@@ -268,7 +285,7 @@ export class JwtVerifyDisabledPass
 
     if (language === 'python') {
       // PyJWT: jwt.decode(token, key, options={...}, algorithms=[...], verify=...)
-      if (receiver === 'jwt' && method === 'decode') {
+      if (isPythonJwtDecode(call, imports)) {
         for (const arg of call.arguments) {
           const expr = (arg.expression ?? '').trim();
           if (!expr) continue;
