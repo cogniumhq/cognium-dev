@@ -7,7 +7,9 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import { analyzeProject, initAnalyzer } from '../../src/analyzer.js';
+import { findRequestReaders } from '../../src/analysis/request-reader-entries.js';
 import type { SupportedLanguage } from '../../src/core/parser.js';
+import type { CircleIR } from '../../src/types/index.js';
 
 const TS_APP = `import express from 'express'
 const app = express()
@@ -128,17 +130,22 @@ exports.track = function track(req, res) {
   const reader = (code: string) => scan([['jobs/poll.js', code], ['app.ts', TS_APP.replace("import express from 'express'", "const express = require('express')")]], 'javascript');
 
   it.each([
-    ['a request bag of a parameter', 'exports.run = async (ctx) => {\n  const { dir } = ctx.request.query;\n  exec("ls " + dir);\n};', 4],
-    ['a handler inside a class method', 'class Jobs {\n  run(req, res) {\n    exec("ls " + req.query.dir);\n  }\n}\nmodule.exports = Jobs;', 4],
-  ])('keeps the flow of %s', async (_name, body, line) => {
+    ['the awaited body of the request', 'exports.run = async (request) => {\n  const dir = (await request.json()).dir;\n  exec("ls " + dir);\n};', 'command_injection:4'],
+    ['an address from the request in a call', 'exports.run = async (req, res) => {\n  const page = await fetch(req.query.url);\n  res.send(page.status);\n};', 'ssrf:3'],
+    ['a request bag of a parameter', 'exports.run = async (ctx) => {\n  const { dir } = ctx.request.query;\n  exec("ls " + dir);\n};', 'command_injection:4'],
+    ['a handler inside a class method', 'class Jobs {\n  run(req, res) {\n    exec("ls " + req.query.dir);\n  }\n}\nmodule.exports = Jobs;', 'command_injection:4'],
+  ])('keeps the flow of %s', async (_name, body, sink) => {
     const code = `const { exec } = require('child_process');\n${body}\n`;
-    expect((await reader(code)).sinks).toContain(`jobs/poll.js:command_injection:${line}`);
+    expect((await reader(code)).sinks).toContain(`jobs/poll.js:${sink}`);
   });
 
   it.each([
     ['the answer to a call', 'exports.poll = async () => {\n  const answer = await fetch(process.env.API);\n  const dir = answer.headers.get("x-dir");\n  exec("ls " + dir);\n};'],
     ['the argument of a `then` callback', 'exports.poll = () => fetch(process.env.API).then(r => {\n  const dir = r.headers.get("x-dir");\n  exec("ls " + dir);\n});'],
     ['a response parameter', 'exports.poll = (response) => {\n  const dir = response.headers.get("x-dir");\n  exec("ls " + dir);\n};'],
+    ['the answer to a call with a url from a parameter', 'exports.poll = async (opts) => {\n  const dir = (await fetch(opts.url)).headers.get("x-dir");\n  exec("ls " + dir);\n};'],
+    ['a `then` callback after such a call', 'exports.poll = async (opts) => {\n  const answer = await fetch(opts.url).then(r => r.json());\n  exec("ls " + answer.dir);\n};'],
+    ['a parameter named after a response', 'exports.poll = (apiResponse) => {\n  const dir = apiResponse.headers.get("x-dir");\n  exec("ls " + dir);\n};'],
     ['a local object named req', 'exports.poll = () => {\n  const req = { query: process.env.API };\n  exec("ls " + req.query);\n};'],
   ])('still drops a flow from %s', async (_name, body) => {
     expect((await reader(`const { exec } = require('child_process');\n${body}\n`)).sinks).toEqual([]);
@@ -244,5 +251,40 @@ func handler(${sig}) {
       ['tool.go', go('os', '', 'os.Getenv("ID")').replace('func handler', 'func tool')],
     ], 'go');
     expect(dropped).toBe(0);
+  });
+});
+
+describe('findRequestReaders', () => {
+  it('reads a file with many functions and reads on a row once', () => {
+    const rows = Array.from({ length: 10 }, (_, row) => Array.from({ length: 100 }, (_, i) => {
+      const n = row * 100 + i;
+      return `export async function f${n}(u${n}) { const a${n} = await fetch(u${n}); return a${n}.headers.get("x"); }`;
+    }).join(' '));
+    rows.push('export function last(req) { return req.query.q; }');
+    const at = (n: number) => Math.floor(n / 100) + 1;
+    const all = Array.from({ length: 1000 }, (_, n) => n);
+    const analysis = {
+      meta: { language: 'javascript' },
+      imports: [],
+      types: [{
+        name: '<module>',
+        methods: [
+          ...all.map(n => ({ name: `f${n}`, start_line: at(n), end_line: at(n), parameters: [{ name: `u${n}` }] })),
+          { name: 'last', start_line: 11, end_line: 11, parameters: [{ name: 'req' }] },
+        ],
+      }],
+      taint: {
+        sources: [
+          ...all.map(n => ({ type: 'http_header', line: at(n), location: `a${n}.headers.get() in f${n}` })),
+          { type: 'http_param', line: 11, location: 'req.query.q in last' },
+        ],
+      },
+    } as unknown as CircleIR;
+    const start = process.cpuUsage();
+    const found = findRequestReaders([{ file: 'dense.js', analysis }], new Map([['dense.js', rows]]));
+    const { user, system } = process.cpuUsage(start);
+    expect(found.map(f => f.method.name)).toEqual(['last']);
+    // Under 0.1 s; over 30 s when each function reads the row again for each source.
+    expect((user + system) / 1e6).toBeLessThan(10);
   });
 });
