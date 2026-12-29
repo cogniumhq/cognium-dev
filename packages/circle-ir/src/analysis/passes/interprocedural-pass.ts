@@ -748,9 +748,21 @@ function appendCalleeSourceCallerSinkFlows(
   returnReachCode?: string,
 ): void {
   const types = graph.ir.types ?? [];
+  const sinksOfMethod = new Map<string, TaintSink[]>();
+  for (const sink of sinks) {
+    if (sink.type === 'external_taint_escape') continue;
+    const method = enclosingMethodName(types, sink.line);
+    if (method === null || method === undefined) continue;
+    const own = sinksOfMethod.get(method);
+    if (own) own.push(sink);
+    else sinksOfMethod.set(method, [sink]);
+  }
   for (const edge of interProc.callEdges) {
     const callee = interProc.methodNodes.get(edge.calleeMethod);
     if (!callee) continue;
+    // Most calls have no sink after them in their method: nothing to follow.
+    const sinksAfter = (sinksOfMethod.get(edge.callerMethod) ?? []).filter(s => s.line > edge.callLine);
+    if (sinksAfter.length === 0) continue;
 
     // Java and JS/TS (with #992's try defs): a source the callee overwrites before it returns
     // (`bar = map.get("keyB"); bar = map.get("keyA"); return bar;`) does not
@@ -792,10 +804,7 @@ function appendCalleeSourceCallerSinkFlows(
       assignee.line,
     );
 
-    for (const sink of sinks) {
-      if (sink.type === 'external_taint_escape') continue;
-      if (sink.line <= edge.callLine) continue;
-      if (enclosingMethodName(types, sink.line) !== edge.callerMethod) continue;
+    for (const sink of sinksAfter) {
       const sinkVar = sinkVariableConsumingDerived(graph, sink, derivedLocals);
       if (!sinkVar) continue;
       if (additionalFlows.some(f => f.source_line === calleeSources[0].line && f.sink_line === sink.line)) {
