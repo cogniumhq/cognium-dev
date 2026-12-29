@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **JS/TS: a very long file no longer takes minutes.** Several steps read the whole file, or built a pattern for every top-level name, once per row or call, so the time grew with the square of the length. Each now works from an index of the file. The same goes for minified rows and for looking up what a call in a long file refers to. A library file of 65,000 rows takes about a quarter of the time; the results are the same.
+- **`analyzeProject`, JS/TS and Go: a route handler whose registration is not in the scan keeps its flows (#1982).** A scan of a `routes/` folder or of changed files holds the handlers but not the file that registers them, so `require-entry-path` counted them as unreachable and dropped their high and critical flows. Until 4.30.2 most were still reported through a same-file row in `taint_paths`. A JS/TS function that reads the HTTP request from a parameter now counts as reachable when its file exports something and no scanned file imports it; the answer to an outgoing call is no request. So does a Go function that takes a `gin.Context`, `echo.Context`, `fiber.Ctx` or `fasthttp.RequestCtx`, or returns such a handler. When the importing file is in the scan, the route rules decide as before. The change only keeps flows; it never turns the gate on for a language. **Consumer impact:** scans of a part of a JS/TS or Go service can report flows that 4.31.0 to 4.33.0 dropped.
 
 ## [4.33.0] - 2026-12-27
 
