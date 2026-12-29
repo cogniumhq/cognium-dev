@@ -2667,6 +2667,14 @@ function localMapReceiverDoesNotEscape(lines: string[], recv: string): boolean {
 /** The `Map` methods that store their second argument (#1855). */
 const JS_MAP_WRITES: ReadonlySet<string> = new Set(['set', 'getOrInsert', 'getOrInsertComputed']);
 
+/** The rows of a file that contain `Map`, kept per file: receivers are looked up call by call. */
+const mapLines = new WeakMap<string[], string[]>();
+function linesNamingMap(sourceLines: string[]): string[] {
+  let named = mapLines.get(sourceLines);
+  if (!named) mapLines.set(sourceLines, named = sourceLines.filter(l => l.includes('Map')));
+  return named;
+}
+
 /** True when `receiver` is declared as `new Map()` / typed Map in this file (#985, #900). */
 function isJsMapTypedReceiver(
   receiver: string | null | undefined,
@@ -2685,7 +2693,7 @@ function isJsMapTypedReceiver(
   const mapType = new RegExp(
     `\\b#?${n}\\s*\\??\\s*:\\s*(?:Readonly)?(?:Weak)?Map\\s*<`,
   );
-  return sourceLines.some(l => mapCtor.test(l) || mapType.test(l));
+  return linesNamingMap(sourceLines).some(l => mapCtor.test(l) || mapType.test(l));
 }
 
 function isInMemoryMapGetReceiver(
