@@ -18,6 +18,7 @@
 
 import type { CircleIR } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
+import { defaultExportName } from './js-default-export.js';
 import { closing } from './js-source-text.js';
 import { resolveJsRelativeModule } from './js-project-modules.js';
 
@@ -154,7 +155,8 @@ export function expressRegistrations(code: string, maskedCode?: string): Express
  * that another file registers as Express handlers through an import:
  * `router.get('/u', users.list)` with `users` imported from `./users` names
  * `list` in that file; `router.get('/u', list)` with `{ list }` imported
- * names `list`; a default import names the file's default-exported function.
+ * names `list`; a default import, and `const list = require('./list')`, name
+ * the function the file exports as a whole.
  */
 export function projectExpressHandlers(
   files: ReadonlyArray<{ file: string; analysis: CircleIR }>,
@@ -181,18 +183,11 @@ export function projectExpressHandlers(
       const target = resolveJsRelativeModule(f.file, imp.from_package, known);
       if (!target || target === f.file) continue;
       if (member) add(target, member);
-      else if (imp.imported_name === 'default') {
+      else if (imp.imported_name === 'default' || imp.is_wildcard) {
         const name = defaultExportName(sourceLines.get(target) ?? []);
         if (name) add(target, name);
-      } else if (!imp.is_wildcard) add(target, imp.imported_name);
+      } else add(target, imp.imported_name);
     }
   }
   return out;
-}
-
-/** The name of a module's default-exported function (`export default function list`, `export default list`, `module.exports = list`). */
-function defaultExportName(lines: readonly string[]): string | undefined {
-  const code = lines.join('\n');
-  const m = /export\s+default\s+(?:async\s+)?function(?:\s*\*)?\s*([A-Za-z_$][\w$]*)|export\s+default\s+([A-Za-z_$][\w$]*)[ \t]*;?$|module\.exports\s*=\s*([A-Za-z_$][\w$]*)[ \t]*;?$/m.exec(code);
-  return m ? (m[1] ?? m[2] ?? m[3]) : undefined;
 }

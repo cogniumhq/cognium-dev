@@ -170,6 +170,37 @@ module.exports = router;
     expect(await untyped(handlers('module.exports.show = show;'), 'src/routes.js')).toEqual([]);
   });
 
+  describe('a handler that is its module, registered in another file', () => {
+    const body = `{
+  if (!allowed(req.query.page)) return res.status(400).end();
+  res.render(req.query.page);
+}`;
+    const project = async (load: string, exported: string): Promise<string[]> => {
+      const r = await analyzeProject([
+        { filePath: 'app.js', code: `const express = require('express');\n${load}\nconst app = express();\napp.get('/p', show);\n`, language: 'javascript' },
+        { filePath: 'routes/show.js', code: `function allowed(p) {\n  return !p.includes('..');\n}\n${exported}\n`, language: 'javascript' },
+      ]);
+      return r.files.flatMap(f => f.analysis.taint.flows.filter(x => x.sink_type === 'improper_type_validation')
+        .map(x => `${f.file}:${x.source_line}->${x.sink_line}`));
+    };
+    const REQUIRE = "const show = require('./routes/show');";
+
+    it.each([
+      ['module.exports = page', REQUIRE, `function page(req, res) ${body}\nmodule.exports = page;`],
+      ['module.exports = wrap(page)', REQUIRE, `function page(req, res) ${body}\nmodule.exports = asyncHandler(page);`],
+      ['module.exports = an arrow function', REQUIRE, `module.exports = async (req, res) => ${body};`],
+      ['module.exports = a function without a name', REQUIRE, `module.exports = function (req, res) ${body};`],
+      ['export default page', "import show from './routes/show';", `function page(req, res) ${body}\nexport default page;`],
+      ['export default an arrow function', "import show from './routes/show';", `export default async (req, res) => ${body};`],
+    ])('%s', async (_name, load, exported) => {
+      expect(await project(load, exported)).toEqual(['routes/show.js:5->2']);
+    });
+
+    it('not a function the module does not export', async () => {
+      expect(await project(REQUIRE, `function page(req, res) ${body}\nmodule.exports = allowed;`)).toEqual([]);
+    });
+  });
+
   it('any name for the request parameter', async () => {
     expect(await speculative(app(`app.get('/search', async (r: Request, res: Response) => {
   const q = r.query.q as string;
