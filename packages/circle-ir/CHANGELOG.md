@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.34.0] - 2026-12-29
+
 ### Fixed
 
 - **Config files: `hardcoded-credential` reports secrets, not everything under a credential-named key.** References to a secret manager or a build variable (`op://…`, `$(NAME)`), file paths, header names and schemes (`tokenHeader: Authorization`), types in an API definition (`secretKey: string`), example values of an OpenAPI document, form placeholders and names of credential files are no longer reported. A weak default in a compose, dev, example, benchmark or CI file (`POSTGRES_PASSWORD: password`) is reported at `low` instead of `high`, and so is a text to be replaced (`changethis`, `my_password`) in any file. A value with the shape of a real key, or a password that mixes its characters, stays `high` in those files too. An access key id with a known provider shape (`AKIA…`) is now reported.
