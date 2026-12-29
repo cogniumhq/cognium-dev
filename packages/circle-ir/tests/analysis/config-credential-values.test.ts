@@ -118,6 +118,8 @@ describe('where the project lies does not matter', () => {
     ['all files', ['/srv/shop/staging/docker-compose.yml', '/srv/shop/staging/dev/app.yml']],
     ['a relative path', ['deploy/prod/docker-compose.yml']],
     ['a Windows path', ['C:\\shop\\Production\\docker-compose.yml']],
+    ['a folder name of two words', ['deploy-prod/docker-compose.yml', 'eu_prod/docker-compose.yml', 'envs/production.eu/docker-compose.yml', 'prod-eu/dev/app.yml']],
+    ['a short name', ['deploy/prd/docker-compose.yml', 'docker-compose.preprod.yml']],
   ])('unless it is a folder for production: %s', (_name, files) => {
     const text = 'db:\n  password: orchard77\n';
     expect(scanProjectResources(new Map(files.map(f => [f, text]))).map(f => f.severity)).toEqual(files.map(() => 'high'));
@@ -126,6 +128,13 @@ describe('where the project lies does not matter', () => {
   it('a relative path keeps all its folders', () => {
     expect(scanProjectResources(new Map([['examples/a/app.yml', 'db:\n  password: orchard77\n']])).map(f => f.severity)).toEqual(['low']);
   });
+});
+
+it('a word for a scheme is a weak password under a password key', () => {
+  for (const value of ['basic', 'token']) {
+    expect(creds('config/app.yml', `db:\n  password: ${value}\n`)).toEqual(['2:high']);
+    expect(creds('config/app.yml', `db:\n  auth_token: ${value}\n`)).toEqual([]);
+  }
 });
 
 describe('what is no secret is not reported', () => {

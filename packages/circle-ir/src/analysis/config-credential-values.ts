@@ -90,7 +90,8 @@ export function isNoSecret(value: string, leaf: string, path: string, kind: Conf
   const real = looksLikeRealSecret(value);
   if (kind.apiDocument || (describesSecret(leaf) && (!real || /ids?$/i.test(leaf)))) return true;
   if (!real && path.split('.').slice(0, -1).some(p => TEXT_PARENTS.has(p))) return true;
-  if (AUTH_SCHEME_RE.test(value) || /^x(?:-[a-z]{1,30}){1,6}$/i.test(value)) return true;
+  // `password: basic` is a weak password, `token: bearer` a scheme.
+  if ((AUTH_SCHEME_RE.test(value) && !/pass|pwd/i.test(leaf)) || /^x(?:-[a-z]{1,30}){1,6}$/i.test(value)) return true;
   if (TYPE_WORD_RE.test(value) || GENERIC_TYPE_RE.test(value)) return true;
   if (kind.typeDefinitions && /^[A-Z][A-Za-z]*$/.test(value)) return true;
   if (MANAGER_REFERENCE_RE.test(value) || isFilePath(value)) return true;
@@ -114,12 +115,11 @@ const DEV_DIRS: ReadonlySet<string> = new Set([
 const DEV_WORDS: ReadonlySet<string> = new Set([
   'dev', 'devel', 'development', 'local', 'example', 'examples', 'sample', 'samples', 'demo', 'benchmark', 'e2e', 'tests',
 ]);
-const LIVE_WORDS: ReadonlySet<string> = new Set(['prod', 'production', 'staging', 'live']);
+const LIVE_WORDS: ReadonlySet<string> = new Set(['prod', 'prd', 'production', 'preprod', 'staging', 'live']);
 
 /** A compose file, or a file of a development, example, benchmark or CI setup. `root` counts only when it names a live setup. */
 export function isDevelopmentConfig(file: string, root = ''): boolean {
-  const all = file.toLowerCase().split(/[\\/]/);
-  if ((all.pop() ?? '').split(/[-_.]/).some(w => LIVE_WORDS.has(w)) || all.some(d => LIVE_WORDS.has(d))) return false;
+  if (file.toLowerCase().split(/[-_.\\/]/).some(w => LIVE_WORDS.has(w))) return false;
   const parts = file.slice(root.length).toLowerCase().split(/[\\/]/);
   const nameWords = (parts.pop() ?? '').split(/[-_.]/);
   if (nameWords.includes('compose') || nameWords.some(w => DEV_WORDS.has(w))) return true;
