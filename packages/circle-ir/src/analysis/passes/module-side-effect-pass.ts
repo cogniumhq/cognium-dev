@@ -14,6 +14,10 @@
  *       `child_process.{exec,spawn,execSync,spawnSync}`,
  *       `https.request`, `http.request`,
  *       `fetch` / `axios.*` whose args reference `process.env` or `os.homedir`.
+ *       A variable that is only the start of the URL
+ *       (`fetch(process.env.API_BASE + '/v1')`) is the configured address,
+ *       not data sent away, and does not count when nothing but literals is
+ *       added to it.
  *     - `package.json` source-text scan (when `meta.file` ends with
  *       `package.json`): a `scripts.(pre|post)?install` value that invokes a
  *       shell (`curl`, `wget`, `node -e`, `sh -c`, `eval`). Benign install
@@ -45,6 +49,8 @@
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
+import { maskJsLiterals } from '../js-operand-text.js';
+import { UNREAD_NAME } from '../js-request-target.js';
 import type { CallInfo, CircleIR } from '../../types/index.js';
 
 // JavaScript / TypeScript ----------------------------------------------------
@@ -74,6 +80,17 @@ const JS_NETWORK_MAYBE = new Set([
 ]);
 const JS_ENV_SIGNAL_RE =
   /\bprocess\.env\b|\bos\.homedir\b|\/etc\/(passwd|shadow)\b|\.ssh\/id_(rsa|dsa|ed25519)\b|\bhomedir\b/;
+/** `process.env.NAME` as the start of a URL: alone, or before a path or a query, joined with `+` or in a template. */
+const JS_ENV_BASE_URL_RE = /^(?:`\$\{\s*process\.env\.\w+\s*\}(?=[/?`])|process\.env\.\w+(?=\s*(?:$|\+\s*['"`][/?])))/;
+
+/** Does `text` read no name but the keys of an object: `+ '/v1'`, `{ method: 'POST' }`? */
+function onlyLiterals(text: string): boolean {
+  // What is left of a template starts inside it.
+  const masked = maskJsLiterals(/^[/?].*`/s.test(text) ? '`' + text : text === '`' ? '' : text);
+  // `a ? token : b`: the name before the colon is a value.
+  return masked !== undefined && !masked.includes('?') && !UNREAD_NAME.test(masked)
+    && !/(?<![\w$.])(?!(?:true|false|null|undefined)\b)[A-Za-z_$][\w$]*(?!\s*:|[\w$])/.test(masked);
+}
 
 // package.json install-script regexes. Benign install commands that we
 // explicitly do NOT flag.
@@ -228,8 +245,12 @@ export class ModuleSideEffectPass implements AnalysisPass<ModuleSideEffectResult
       // fetch + env-signal qualifier (process.env / os.homedir / sensitive file
       // path in any argument expression).
       if (JS_NETWORK_MAYBE.has(method) && receiver === '') {
-        for (const arg of call.arguments) {
-          if (JS_ENV_SIGNAL_RE.test(arg.expression ?? '')) {
+        const texts = call.arguments.map(a => (a.expression ?? '').trim());
+        const url = call.arguments.findIndex(a => a.position === 0);
+        const rest = texts.map((t, i) => (i === url ? t.replace(JS_ENV_BASE_URL_RE, '') : t));
+        const baseUrlOnly = url >= 0 && rest[url] !== texts[url] && rest.every(onlyLiterals);
+        for (const text of baseUrlOnly ? rest : texts) {
+          if (JS_ENV_SIGNAL_RE.test(text)) {
             return {
               pattern: 'module-level fetch of process.env',
               api: method,

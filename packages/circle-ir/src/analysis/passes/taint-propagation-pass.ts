@@ -29,6 +29,7 @@ import { ARGV_NO_SHELL_TAG, JS_SPAWN_METHODS, classifyJsSpawnTaint, stripInMetho
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { reportUncheckedValues } from '../guarded-values.js';
 import { jsDropGuardedFlows } from '../js-guard-lines.js';
+import { dropOwnResponseFlows } from '../js-request-target.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
 import { javaCanonicalStartsWithAllBare } from '../java-canonical-prefix.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
@@ -1879,6 +1880,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // is argument injection at most: tag the flow so it reports at medium.
     if ((ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string') {
       const code = ctx.code;
+      finalFlows = dropOwnResponseFlows(finalFlows, sources, sinks, calls, code);
       const spawnSinks = sinks.filter(k => k.type === 'command_injection' && JS_SPAWN_METHODS.has(k.method ?? ''));
       if (spawnSinks.length > 0) {
         finalFlows = finalFlows.filter(f => {

@@ -22,6 +22,7 @@ import { laterArgumentRows } from '../argument-rows.js';
 import { namesOutsideSanitizers } from '../js-sanitized-operands.js';
 import { pythonOwnAddressRedirects } from '../python-own-address.js';
 import { jsNamedRoutes } from '../js-named-route.js';
+import { JsFileNames, jsRequestHostIsFixed } from '../js-request-target.js';
 import { balancedEnd, expressionAt, maskComments, skipLiteral } from './_source-text.js';
 import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonBlocks, pythonNameValues } from '../python-name-values.js';
@@ -2224,7 +2225,7 @@ function isConstLiteralOrigin(code: string, name: string): boolean {
   if ([...code.matchAll(anyBinding)].length !== 1) return false;
   const reassign = new RegExp(`(?:^|[^\\w$.])${esc}\\s*(?:[-+]?=)(?!=)`, 'g');
   const rest = code.slice(0, decls[0].index) + code.slice(decls[0].index! + decls[0][0].length);
-  return !reassign.test(rest);
+  return !reassign.test(rest) ;
 }
 
 /**
@@ -5387,6 +5388,18 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // literal host (only the path is interpolated).
     if (['javascript', 'typescript'].includes(language)) {
       const sourceLines = ctx.code.split('\n');
+      const origins = new Map<string, boolean>();
+      let plain: string | undefined;
+      let names: JsFileNames | undefined;
+      const isFixedOrigin = (name: string): boolean => {
+        let fixed = origins.get(name);
+        if (fixed === undefined) {
+          plain ??= maskComments(ctx.code);
+          fixed = isConstLiteralOrigin(plain, name) && !(names ??= new JsFileNames(ctx.code)).isShadowed(name);
+          origins.set(name, fixed);
+        }
+        return fixed;
+      };
       filtered = filtered.filter(sink => {
         if (sink.type !== 'ssrf') return true;
         const sinkLineText = sourceLines[sink.line - 1] ?? '';
@@ -5394,9 +5407,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // `${API_BASE}/path` where API_BASE is bound once by `const` to a
         // literal origin: the authority is constant and closed by `/` (#680).
         for (const m of sinkLineText.matchAll(CONST_BASE_TEMPLATE_RE)) {
-          if (isConstLiteralOrigin(ctx.code, m[1])) return false;
+          if (isFixedOrigin(m[1])) return false;
         }
-        return true;
+        // The same built with `+`, read from this sink's own call (#1995).
+        const method = sink.method?.replace(/\(\)$/, '').split('.').pop();
+        const requests = calls.filter(c => c.location.line === sink.line && c.method_name === method
+          && (sink.callColumn === undefined || c.location.column === sink.callColumn));
+        return requests.length === 0
+          || !requests.every(c => jsRequestHostIsFixed(c, isFixedOrigin));
       });
     }
 

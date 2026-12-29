@@ -70,7 +70,7 @@ describe('log_injection (CWE-117) on JS/TS: a number cannot forge a log entry (#
       'const app = express();',
       'export async function show(req, res) {',
       '  const p = parseFloat(req.query.p);',
-      "  await fetch('http://internal/' + p);",
+      "  await fetch('http://internal:' + p);",
       '  res.end();',
       '}',
       "app.get('/show', show);",
