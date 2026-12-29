@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`AnalyzerOptions.crossFileWorkBudget`: a limit for the cross-file phase that cuts in the same place on every run (#1993).** It counts file visits instead of time. Off by default. A cut sets `cross_file_budget_exceeded`, as `crossFileBudgetMs` does.
+
+### Changed
+
+- **`analyzeProject`: no default time limit on the cross-file phase (#1993).** `crossFileBudgetMs` was `300_000` when unset, so a large project could lose cross-file findings on a busy machine and keep them on an idle one. Unset now means unlimited, as `0` always did. **Consumer impact:** a scan whose cross-file phase needs more than five minutes now runs to its end instead of returning part of the findings. A caller that must return in time sets `crossFileBudgetMs`, or `crossFileWorkBudget` for a repeatable result.
+
 ## [4.34.0] - 2026-12-29
 
 ### Fixed
