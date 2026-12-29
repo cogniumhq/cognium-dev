@@ -76,8 +76,9 @@ function step${i}(a) {
       const row = `(function(){var b=location.hash,c="";${Array.from({ length: size }, (_, i) => step(i)).join('')}document.write(c)})();`;
       expect(await flowsOf(`${'\n'.repeat(8)}${row}\n`)).toEqual(['xss 9>9']);
     };
-    // 12 to 15 for 3 times the row; 30 and more when each name reads it again.
-    expect(await growth(scan, 30, 90, 22)).toBeLessThan(22);
+    // 10 to 13 for 3 times the row; 17 to 25 when each name reads it again.
+    // Rows over 10 KB are not analysed, so the step cannot be larger.
+    expect(await growth(scan, 30, 90, 15)).toBeLessThan(15);
   }, 600_000);
 
   it('follows calls out of a file without reading it again for each function', async () => {
