@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Calls on an API client's `files` are not `path_traversal` (#1994).** `drive.files.list`, `drive.files.create` and `files.copy` of googleapis matched path rules meant for Java's `java.nio.file.Files` and an SFTP provider, or for Rust's `File`, because the receiver ends in `files`. Those rules apply to Java and Rust only now. In the other languages only a receiver named like `files` or `file` can lose a finding; `fs.readFile` and the like are reported as before.
+- **Python: a token read without its signature check is found under more imports.** `jwt-verify-disabled` knew only `jwt.decode(…)`; now also `from jwt import decode`, `import jwt as pyjwt`, another name for either, and `jose.jwt` of python-jose.
 
 ## [4.34.0] - 2026-12-29
 
