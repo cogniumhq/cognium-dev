@@ -116,11 +116,12 @@ const DEV_WORDS: ReadonlySet<string> = new Set([
 ]);
 const LIVE_WORDS: ReadonlySet<string> = new Set(['prod', 'production', 'staging', 'live']);
 
-/** A compose file, or a file of a development, example, benchmark or CI setup. */
-export function isDevelopmentConfig(path: string): boolean {
-  const parts = path.toLowerCase().split(/[\\/]/);
+/** A compose file, or a file of a development, example, benchmark or CI setup. `root` counts only when it names a live setup. */
+export function isDevelopmentConfig(file: string, root = ''): boolean {
+  const all = file.toLowerCase().split(/[\\/]/);
+  if ((all.pop() ?? '').split(/[-_.]/).some(w => LIVE_WORDS.has(w)) || all.some(d => LIVE_WORDS.has(d))) return false;
+  const parts = file.slice(root.length).toLowerCase().split(/[\\/]/);
   const nameWords = (parts.pop() ?? '').split(/[-_.]/);
-  if (nameWords.some(w => LIVE_WORDS.has(w)) || parts.some(d => LIVE_WORDS.has(d))) return false;
   if (nameWords.includes('compose') || nameWords.some(w => DEV_WORDS.has(w))) return true;
   return parts.some(d => DEV_DIRS.has(d) || DEV_WORDS.has(d.split(/[-_.]/).pop() ?? ''));
 }

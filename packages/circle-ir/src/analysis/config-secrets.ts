@@ -239,7 +239,7 @@ export function scanConfigResource(file: string, text: string, root = ''): SastF
   };
   const lines = configLines(file, text);
   const kind = configFileKind(text, lines.map(l => stripTrailingComment(l.value)));
-  const development = isDevelopmentConfig(file.slice(root.length));
+  const development = isDevelopmentConfig(file, root);
   for (const l of lines) {
     const leafLower = l.leaf.toLowerCase();
     const lastSeg = l.path.split('.').pop() ?? leafLower;

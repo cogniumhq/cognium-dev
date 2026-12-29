@@ -113,6 +113,16 @@ describe('where the project lies does not matter', () => {
     expect(found.map(f => f.severity)).toEqual(['high', 'low']);
   });
 
+  it.each([
+    ['the only file', ['/srv/shop/deploy/prod/docker-compose.yml']],
+    ['all files', ['/srv/shop/staging/docker-compose.yml', '/srv/shop/staging/dev/app.yml']],
+    ['a relative path', ['deploy/prod/docker-compose.yml']],
+    ['a Windows path', ['C:\\shop\\Production\\docker-compose.yml']],
+  ])('unless it is a folder for production: %s', (_name, files) => {
+    const text = 'db:\n  password: orchard77\n';
+    expect(scanProjectResources(new Map(files.map(f => [f, text]))).map(f => f.severity)).toEqual(files.map(() => 'high'));
+  });
+
   it('a relative path keeps all its folders', () => {
     expect(scanProjectResources(new Map([['examples/a/app.yml', 'db:\n  password: orchard77\n']])).map(f => f.severity)).toEqual(['low']);
   });
