@@ -2631,6 +2631,20 @@ const JS_ROUTE_REGISTER_METHODS = new Set([
   'get', 'post', 'put', 'delete', 'patch', 'use', 'all', 'head', 'options',
 ]);
 
+/**
+ * #2005 / #2019: skip a route-registration call when deciding if a same-line
+ * sanitizer fully wraps a sink — the handler callback text contains inner
+ * sanitizer uses that must not count as wrapping a different sink call.
+ */
+export function jsSkipRouteHandlerInSanitizerWrapCheck(
+  call: CallInfo,
+  sinks: readonly TaintSink[] | undefined,
+  line: number,
+): boolean {
+  return !!(sinks && JS_ROUTE_REGISTER_METHODS.has(call.method_name)
+    && jsMultipleSinkTypesOnLine(sinks, line));
+}
+
 function jsMultipleSinkTypesOnLine(sinks: readonly TaintSink[], line: number): boolean {
   const types = new Set<string>();
   for (const sink of sinks) {
@@ -2749,8 +2763,7 @@ export function identifierOutsideSanitizerCalls(
     // cognium-dev#2005: when two sink types share one physical line (`send(read(…))`
     // inside `app.get(…, () => { … })`), skip the route call so its handler text does
     // not revoke inner sanitizers (#1842/#1870 keep one sink type per line as before).
-    if (jsSinks && JS_ROUTE_REGISTER_METHODS.has(call.method_name)
-      && jsMultipleSinkTypesOnLine(jsSinks, call.location.line)) continue;
+    if (jsSkipRouteHandlerInSanitizerWrapCheck(call, jsSinks, call.location.line)) continue;
     // A same-line guard (`IsLocalUrl(next); Redirect(next)`) is not a
     // partial wrap. Only a call with an argument that itself contains the
     // sanitizer call can leave a raw operand: in that argument, or in a
@@ -2759,7 +2772,16 @@ export function identifierOutsideSanitizerCalls(
       const expr = arg.expression ?? '';
       return { expr, masked: expr ? maskSanitizerCalls(expr, refs) : expr };
     });
-    if (!masked.some(m => m.masked !== m.expr)) continue;
+    if (!masked.some(m => m.masked !== m.expr)) {
+      // #2019: a same-line sanitizer in another call (`parseInt(req…)`) must not
+      // hide raw `req` in a sink operand that does not wrap it (`exec('…'+req…)`).
+      for (const arg of call.arguments) {
+        const expr = arg.expression ?? '';
+        if (!expr) continue;
+        if (re.test(blankStringLiterals(maskLengthOf(expr)))) return true;
+      }
+      continue;
+    }
     for (const m of masked) {
       if (!m.masked) continue;
       if (jsSinks && m.masked !== m.expr) {
@@ -2878,10 +2900,15 @@ function isCleanedSeed(
   const rhs = span?.text ?? text?.slice(text.indexOf('=') + 1);
   if (!rhs) return true;
   const sinkTypes = new Set(sans.flatMap(s => s.sanitizes));
+  const rawOutsideSans = (variable: string) =>
+    [...sinkTypes].some(type => identifierOutsideSanitizerCallsInText(variable, rhs, sans, type) === true);
+  // Handler parameters are sources on their own line with no `chainsByToDef` entries;
+  // still judge raw vs sanitizer use from the line text (#2019).
+  if (def?.kind === 'param') return !rawOutsideSans(def.variable);
   return !(chainsByToDef.get(seed.defId) ?? []).some(chain => {
     const from = defById.get(chain.from_def);
     return from?.kind === 'param'
-      && [...sinkTypes].some(type => identifierOutsideSanitizerCallsInText(from.variable, rhs, sans, type) === true);
+      && rawOutsideSans(from.variable);
   });
 }
 
