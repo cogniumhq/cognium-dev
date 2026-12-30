@@ -61,4 +61,64 @@ app.get('/', h);
 `;
     expect(await commandInjectionLines(code)).toEqual([5]);
   });
+
+  it('reports async function and export async function handlers', async () => {
+    const asyncFn = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+async function h(q, r) {
+  exec('ls ' + q.query.dir);
+}
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(asyncFn)).toEqual([5]);
+
+    const exportAsync = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+export async function h(q, r) {
+  exec('ls ' + q.query.dir);
+}
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(exportAsync)).toEqual([5]);
+  });
+
+  it('reports handlers with a leading comment or a nested function declaration', async () => {
+    const commented = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+/* list */ function h(q, r) {
+  exec('ls ' + q.query.dir);
+}
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(commented)).toEqual([5]);
+
+    const nested = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+function reg() {
+  function h(q, r) {
+    exec('ls ' + q.query.dir);
+  }
+  app.get('/', h);
+}
+reg();
+`;
+    expect(await commandInjectionLines(nested)).toEqual([6]);
+  });
+
+  it('does not extend a semicolon-less expression body into a later function', async () => {
+    const code = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+const h = (q, r) => r.send('x')
+function other(q) {
+  exec('ls ' + q.query.dir);
+}
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(code)).toEqual([]);
+  });
 });
