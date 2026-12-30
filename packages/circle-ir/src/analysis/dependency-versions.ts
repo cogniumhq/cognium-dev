@@ -658,6 +658,7 @@ export function fileEnablesJacksonPolymorphism(source: string): boolean {
   if (!source) return false;
   if (/\benableDefaultTyping\s*\(/.test(source)) return true;
   if (/\bactivateDefaultTyping\s*\(/.test(source)) return true;
+  if (/\bactivateDefaultTypingAs\w+\s*\(|\bsetDefaultTyping\s*\(|\bDefaultTypeResolverBuilder\b/.test(source)) return true;
   // @JsonTypeInfo(use = Id.CLASS) / (use = Id.MINIMAL_CLASS) / (use = Id.NAME)
   // enables polymorphic type handling on the annotated field or type.
   // The exact `use` argument doesn't matter for the gate — any

@@ -108,6 +108,40 @@ describe('Python: statements built with SQLAlchemy', () => {
     expect(await sql(file('session.execute(select(User).where(extract(name, User.born) == 3))', 'from sqlalchemy import select, extract'))).toBeGreaterThan(0);
   });
 
+  describe('Core tables, lists built in a loop and typed parameters', () => {
+    const imports = 'import sqlalchemy as sa\nfrom app.models import User';
+
+    it.each([
+      ['a lightweight table', 't = sa.table("users", sa.column("name", sa.String))\nrows = session.execute(\n    sa.select(t.c.name).where(t.c.name == name)\n).fetchall()', ''],
+      ['a statement of a table', 't = sa.table("users", sa.column("name", sa.String))\nsession.execute(t.update().where(t.c.name == name).values(name=name))', ''],
+      ['conditions made in a loop', 'conds = [\n    sa.and_(User.id == i, User.name == name)\n    if i else (User.id == 0)\n    for i in ids\n]\nsession.execute(sa.select(User).where(sa.or_(*conds)))', ''],
+      ['a field of what a loop goes over', 'q = sa.select(User)\nfor model in models:\n    q = q.where(model.hidden == name)\nsession.execute(q)', ''],
+      ['a helper with type parameters', 'session.execute(visible(sa.select(User), name))', 'def visible[*Ts](q: sa.Select[*Ts], n) -> sa.Select[*Ts]:\n    return q.where(User.name == n)\n'],
+      ['the class itself', 'pass', '    @classmethod\n    def find(cls, *where: sa.ColumnExpressionArgument[bool]):\n        return db.session.execute(sa.select(cls).where(*where)).scalar()\n'],
+      ['SQL text in another function', 'session.execute(sa.select(User).where(User.name == name))', 'def ping(session):\n    session.scalar(sa.text("SELECT 1"))\n'],
+    ])('is no SQL text: %s', async (_name, body, rest) => {
+      expect(await sql(file(body, imports, rest))).toBe(0);
+    });
+
+    it.each([
+      ['texts made in a loop', 'conds = ["n = " + n for n in name]\nsession.execute(sa.select(User).where(*conds))', ''],
+      ['a text in one outcome of a loop', 'conds = [User.id == i if i else name for i in ids]\nsession.execute(sa.select(User).where(*conds))', ''],
+      ['a loop over texts', 'q = sa.select(User)\nfor part in name.split(","):\n    q = q.where(part)\nsession.execute(q)', ''],
+      ['a loop name that is also set', 'q = sa.select(User)\nfor c in models:\n    c = raw_col(name)\n    q = q.where(c.x == 1)\nsession.execute(q)', ''],
+      ['the update of something else', 't = make(name)\nsession.execute(t.update().where(User.id == 1))', ''],
+      ['a parameter without a type', 'pass', '    @classmethod\n    def find(cls, *where):\n        return db.session.execute(sa.select(cls).where(*where)).scalar()\n'],
+      ['SQL text in the same function', 'c = sa.text("n = " + name)\nsession.execute(sa.select(User).where(User.a == c))', ''],
+      ['SQL text of a helper', 'session.execute(sa.select(User).where(User.a == raw(name)))', 'def raw(n):\n    return sa.text("lower(" + n + ")")\n'],
+      ['SQL text of a helper of a helper', 'session.execute(sa.select(User).where(User.a == lower(name)))', 'def raw(n):\n    return sa.text("lower(" + n + ")")\n\ndef lower(n):\n    return raw(n)\n'],
+      ['SQL text in an attribute', 'self.prepare(name)\nsession.execute(sa.select(User).where(User.a == self.cond))', '    def prepare(self, n):\n        self.cond = sa.text("lower(" + n + ")")\n'],
+      ['SQL text given to the function', 'pass', 'def find(session, cond):\n    return session.execute(sa.select(User).where(User.a == cond))\n\ndef use(session, n):\n    return find(session, sa.text("lower(" + n + ")"))\n'],
+      ['SQL text of the module', 'session.execute(sa.select(User).where(User.a == COND))', 'COND = sa.text(request.args["c"])\n'],
+      ['SQL text of the function around it', 'pass', 'def outer(session, n):\n    cond = sa.text("lower(" + n + ")")\n    def inner():\n        return session.execute(sa.select(User).where(User.a == cond))\n    return inner()\n'],
+    ])('stays a sink: %s', async (_name, body, rest) => {
+      expect(await sql(file(body, imports, rest))).toBeGreaterThan(0);
+    });
+  });
+
   it('stays a sink where the names are not those of SQLAlchemy', async () => {
     const body = 'session.execute(select(User).where(t("n = " + name)))';
     expect(await sql(file(body, 'from sqlalchemy import select, text as t'))).toBeGreaterThan(0);

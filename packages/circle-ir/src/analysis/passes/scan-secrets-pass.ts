@@ -38,6 +38,8 @@
  * `todo-in-prod-pass`.
  */
 
+import { isAlphabet, isAnnotationKey, isPasswordVariable, isSentenceAboutCredential } from '../credential-shapes.js';
+import { flaskConfigIssues } from '../flask-config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { SastFinding, Severity, SarifLevel } from '../../types/index.js';
 import { pemHasInlineBody, isCliOptionKeyValue } from './_fp-allowlists.js';
@@ -391,6 +393,8 @@ function isLikelyCredentialAssignment(line: string): { name: string; value: stri
   // value is by construction not a JVM string secret.
   if (isCliOptionKeyValue(value)) return null;
 
+  if (isAlphabet(value) || isSentenceAboutCredential(value) || isAnnotationKey(value)) return null;
+
   return { name, value };
 }
 
@@ -494,6 +498,7 @@ const PLACEHOLDER_PASSWORD_WORDS = new Set([
  */
 function matchConnectionStringCredential(
   lineText: string,
+  isShell: boolean,
 ): { scheme: string; match: string } | null {
   const m = CONNECTION_STRING_RE.exec(lineText);
   if (!m) return null;
@@ -502,6 +507,7 @@ function matchConnectionStringCredential(
   if (PLACEHOLDER_PASSWORD_WORDS.has(password.toLowerCase())) return null;
   if (PLACEHOLDER_RE.test(password)) return null;
   if (PASSWORD_INTERPOLATION_RE.test(password)) return null;
+  if (isPasswordVariable(password, lineText, m.index, isShell)) return null;
   return { scheme: m[1], match: m[0].substring(0, 60) };
 }
 
@@ -738,6 +744,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
     // emission site (Layers 1 and 1b). Layer 2 (`hardcoded-credential-
     // entropy`) is deliberately NOT downgraded.
     const demoPath = DEMO_PATH_RE.test(file);
+    const isShell = /\.(?:sh|bash|zsh|ksh)$/i.test(file);
 
     const lines = code.split('\n');
     // Build dedup index keyed on `${line}:${rule_id}` for O(1) lookup.
@@ -871,7 +878,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
       const lineText = lines[i];
       const lineNum = i + 1;
 
-      const hit = matchConnectionStringCredential(lineText);
+      const hit = matchConnectionStringCredential(lineText, isShell);
       if (!hit) continue;
 
       const key = `${lineNum}:hardcoded-credential`;
@@ -919,7 +926,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
         if (!this.isCandidate(value)) continue;
         // #125 Gate 4 length floor: short high-entropy literals are too noisy.
         if (value.length < 32) continue;
-        if (!this.passesEntropyGate(value, lineText)) continue;
+        if (!this.passesEntropyGate(value, lineText) || isAlphabet(value)) continue;
 
         const key = `${lineNum}:hardcoded-credential-entropy`;
         if (seen.has(key)) continue;
@@ -1123,6 +1130,16 @@ export function scanSourceConfigIssues(file: string, code: string): SastFinding[
             'Use a short SESSION_COOKIE_AGE and expire sessions on browser close where possible.', false));
         }
       }
+    }
+  }
+  if (isPy) {
+    for (const issue of flaskConfigIssues(code)) {
+      out.push(issue.kind === 'debug'
+        ? mk(issue.line, 'flask-debug-enabled', 'CWE-489', issue.exposed ? 'high' : 'medium',
+          'Flask runs in debug mode: an error page shows the source and offers a console that runs code on the server',
+          'Leave debug off, and switch it on for local work with `flask run --debug`.', false)
+        : mk(issue.line, 'hardcoded-crypto-key', 'CWE-321', 'high', 'Flask signs its sessions with a key that is written in the code',
+          'Read the key from the environment with no default and replace the committed one.', true));
     }
   }
   const seedy = SEED_PATH_RE.test(file);

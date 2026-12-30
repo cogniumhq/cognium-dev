@@ -93,10 +93,12 @@ import {
 import { applyConfidenceFilter } from './analysis/confidence-filter.js';
 import { applyLibraryApiSurfaceDowngrade } from './analysis/library-api-surface-downgrade.js';
 import { coalesceNoteLevelFindings } from './analysis/note-coalescer.js';
+import { rawTemplateFlows, rawTemplateProbe, rawTemplates } from './analysis/python-raw-templates.js';
 import { applyRequireEntryPath } from './analysis/require-entry-path.js';
 import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } from './analysis/constant-caller-gate.js';
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
 import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
+import { tagBashOperatorSinks } from './analysis/bash-operator-value.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
 import { dropNoSqlSinks, familiesOnSqlOnly } from './analysis/sql-only-project.js';
 import { dropTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
@@ -129,6 +131,7 @@ import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
 import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
+import { jsLibraryCalls } from './analysis/js-library-calls.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
@@ -215,6 +218,8 @@ import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
 import { scanProjectResources, scanProjectLoginRateLimit } from './analysis/project-resources.js';
 import { scanProjectRecordOwner, RECORD_OWNER_PASS } from './analysis/project-record-owner.js';
+import { dropBoundMapperCalls } from './analysis/mybatis-binding.js';
+import { dropPathsCheckedByProjectHelpers } from './analysis/java-path-check.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion, springVersionVerdict } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
@@ -1714,11 +1719,13 @@ async function analyzeFile(
   // filter sees the added sinks. Java-only; no-op on other languages.
   if (!disabledPasses.has('mybatis-annotation-sql-sink'))
     pipeline.add(new MyBatisAnnotationSqlSinkPass());
+  const jsLookalike = jsNames && jsLookalikeCalls(tree.rootNode, jsNames);
+  const jsLibrary = jsNames && jsLibraryCalls(tree.rootNode, jsNames);
   pipeline.add(new SinkFilterPass(
     options.javaOpensResponseStream === true,
     jsNames && jsResponseDataSinkLines(tree.rootNode, code),
     jsNames && jsCheckedValues(jsNames),
-    jsNames && jsLookalikeCalls(tree.rootNode, jsNames),
+    jsLookalike && jsLibrary && ((...call) => jsLookalike(...call) || jsLibrary(...call)),
     language === 'java' || language === 'python'
       ? guardedValues(tree.rootNode, language, isImplicitlyAnchoredAllowlistRegex) : undefined,
     options.pythonStarNames?.get(filePath),
@@ -2038,6 +2045,9 @@ async function analyzeFile(
     const added = mass.flows.filter(f => !have.has(f.sink_line));
     if (added.length > 0) taint.flows = [...(taint.flows ?? []), ...added];
   }
+
+  // Bash: the tag that #1995 gives a flow is set on the sink, from the text of the command.
+  if (language === 'bash') tagBashOperatorSinks({ types, calls }, taint.sinks, code);
 
   // 3.105.0 — propagate tags from `TaintSink.tags` onto every emitted
   // `TaintFlowInfo.tags` so downstream consumers (CLI, SARIF) can apply
@@ -2968,6 +2978,26 @@ async function analyzeProjectKeepingTrees(
     }
   }
 
+  // 1.4 — Python: a request value that a view hands to a template that prints it
+  //     raw (`{{ query|safe }}`). Only a view that names such a template is
+  //     analysed again, with the value in place of the call.
+  const rawPages = rawTemplates(files);
+  if (rawPages.length > 0) {
+    const codeOf = new Map(files.map(f => [f.filePath, f.code]));
+    for (const { file, analysis } of fileAnalyses) {
+      if (analysis.meta.language !== 'python') continue;
+      const probe = rawTemplateProbe(codeOf.get(file) ?? '', file, rawPages);
+      if (!probe) continue;
+      const ir = await analyze(probe.code, file, 'python', fileOptions);
+      const known = analysis.taint.flows ?? [];
+      const flows = rawTemplateFlows(ir.taint.flows ?? [], probe.rows, known);
+      if (flows.length === 0) continue;
+      const has = (line: number): boolean => analysis.taint.sinks.some(s => s.type === 'xss' && s.line === line);
+      analysis.taint.sinks = [...analysis.taint.sinks, ...ir.taint.sinks.filter(s => s.type === 'xss' && flows.some(f => f.sink_line === s.line) && !has(s.line))];
+      analysis.taint.flows = [...known, ...flows];
+    }
+  }
+
   // 1.5 (#637) — a C# call that resolves to a method in another project file
   //     is not an `external_taint_escape`; drop it before the cross-file phase
   //     so the callee-reach check decides what is reported. Java and TypeScript
@@ -2977,6 +3007,12 @@ async function analyzeProjectKeepingTrees(
   //     default export from source text, so it gets the lines first.
   projectGraph.resolver.setSourceLines(sourceLinesByFile);
   dropEscapesToProjectCallees(fileAnalyses, projectGraph);
+
+  // 1.51 — Java: a path a helper of another file confines to its directory, and
+  //     a mapper call whose SQL binds every value, are no sinks. Before the
+  //     cross-file phase, so no path is followed to them.
+  dropPathsCheckedByProjectHelpers(fileAnalyses, sourceLinesByFile);
+  dropBoundMapperCalls(fileAnalyses, options.resources);
 
   // 1.52 — JS/TS, Python: a project whose only database is asked in SQL has no
   //     query objects to inject an operator into.
@@ -3087,7 +3123,7 @@ async function analyzeProjectKeepingTrees(
     gateProjectFramingFindings(fileAnalyses, sourceLinesByFile, options.resources);
   }
   if (!disabledPasses.includes('spring4shell')) {
-    gateSpring4ShellByVersion(fileAnalyses, options.resources);
+    gateSpring4ShellByVersion(fileAnalyses, options.resources, sourceLinesByFile);
   }
 
   // 3. Import-graph analysis (circular deps + orphan modules)

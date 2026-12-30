@@ -27,6 +27,7 @@
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
+import { isAlphabet, isAnnotationKey } from '../credential-shapes.js';
 import { PLACEHOLDER_RE, applyDemoDowngrade, isGeneratedFile, isTestFile } from './scan-secrets-pass.js';
 import { DEMO_PATH_RE } from './source-semantics-pass.js';
 import { identifierWords, isMinified, maskComments } from './_source-text.js';
@@ -45,7 +46,7 @@ const DESCRIPTIVE_WORDS: ReadonlySet<string> = new Set([
   'alg', 'encoder', 'encoding', 'charset', 'provider', 'mode', 'policy', 'status', 'state', 'strength', 'page', 'view', 'template',
   'route', 'topic', 'queue', 'cache', 'length', 'size', 'rule', 'rules', 'validator', 'version', 'kind', 'category', 'issuer',
   'audience', 'subject', 'claim', 'claims', 'expiry', 'expiration', 'ttl', 'separator', 'delimiter', 'role', 'permission', 'authority',
-  'grant', 'mapping', 'annotation', 'bean', 'tag', 'constant', 'reset', 'change', 'required', 'valid', 'invalid', 'mismatch',
+  'chars', 'characters', 'alphabet', 'grant', 'mapping', 'annotation', 'bean', 'tag', 'constant', 'reset', 'change', 'required', 'valid', 'invalid', 'mismatch',
 ]);
 
 /** Values that name a slot, a type, a check or a state. */
@@ -59,7 +60,7 @@ const NON_SECRET_VALUES: ReadonlySet<string> = new Set([
 const ACTION_WORDS: ReadonlySet<string> = new Set([
   'reset', 'forgot', 'forget', 'forgotten', 'change', 'update', 'show', 'hide', 'toggle', 'set', 'edit', 'save', 'send', 'request',
   'recover', 'restore', 'lost', 'confirm', 'check', 'verify', 'validate', 'enter', 'create', 'generate', 'remove', 'clear', 'submit',
-  'fetch', 'load', 'require', 'has', 'is', 'use', 'with', 'no', 'on', 'handle',
+  'fetch', 'load', 'require', 'has', 'is', 'use', 'with', 'without', 'skip', 'allow', 'needs', 'no', 'on', 'handle',
 ]);
 
 const CREDENTIAL_WORD_RE = /pass(?:word|wd|phrase|code)?s?\b|passw|pwd|secret|token|credential|api[-_ ]?key|private[-_ ]?key|access[-_ ]?key/i;
@@ -88,7 +89,7 @@ export function isCredentialValue(value: string, kind: CredentialKind): boolean 
   // Names of constants and settings (`USER_ACCESS_TOKEN`).
   if (/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(v) && CREDENTIAL_WORD_RE.test(v.replace(/_/g, ' '))) return false;
   // One repeated character: a mask such as '****' or 'xxxx'.
-  if (/^(.)\1+$/.test(v)) return false;
+  if (/^(.)\1+$/.test(v) || isAlphabet(v) || isAnnotationKey(v)) return false;
   // Paths and addresses in plain words (`user/reset`, `app.acme.test/backup`).
   if (/^[a-z][a-z.-]*(?:\/[a-z][a-z.-]*)+$/i.test(v)) return false;
   // Dotted property keys (`spring.datasource.password`) and qualified names.
