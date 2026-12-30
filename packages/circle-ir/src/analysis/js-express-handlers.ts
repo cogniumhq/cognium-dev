@@ -255,8 +255,18 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
   return out;
 }
 
+/**
+ * Names treated like `req` for file-wide member-read patterns (`q.query`, …).
+ * Single-letter handler parameters are excluded: they still get line-scoped
+ * sources from {@link expressHandlerRequestParams} (#2026 slice S2) but must
+ * not bleed into unrelated locals with the same name.
+ */
 export function expressHandlerRequestParamNames(code: string, maskedCode?: string): ReadonlySet<string> {
-  return new Set(expressHandlerRequestParams(code, maskedCode).map((p) => p.name));
+  return new Set(
+    expressHandlerRequestParams(code, maskedCode)
+      .map((p) => p.name)
+      .filter((name) => name.length > 1),
+  );
 }
 
 /**
