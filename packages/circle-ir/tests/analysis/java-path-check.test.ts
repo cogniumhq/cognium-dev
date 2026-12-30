@@ -48,6 +48,8 @@ describe('Java path check helper in the same file', () => {
     ['a check in a loop', USE.replace('checkInside(root, target);', 'while (more()) {\n      checkInside(root, target);\n    }')],
     ['a check in a lambda', USE.replace('checkInside(root, target);', 'Runnable check = () -> {\n      checkInside(root, target);\n    };')],
     ['a check whose exception is caught', USE.replace('checkInside(root, target);', 'try {\n      checkInside(root, target);\n    } catch (SecurityException e) {\n      log.warn("outside");\n    }')],
+    ['a path from outside a try that swallows', '    Path target = root;\n    try {\n      target = root.resolve(entry.getName());\n      checkInside(root, target);\n    } catch (IllegalStateException e) {\n      log();\n    }\n    Files.copy(zip, target);'],
+    ['a path from outside a loop that is left early', '    Path target = root;\n    for (int i = 0; i < 2; i++) {\n      target = root.resolve(entry.getName());\n      if (strict) break;\n      checkInside(root, target);\n    }\n    Files.copy(zip, target);'],
     ['a path built again after the check', USE.replace('    Files.copy', '    target = root.resolve(entry.getName());\n    Files.copy')],
     ['another path beside it', `${USE}\n    Files.move(root.resolve(entry.getName()), target);`],
   ])('reports %s', async (_n, use) => {

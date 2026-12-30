@@ -147,6 +147,8 @@ export function javaPathCheckedLines(
       if (mention.test(lines[l])) { used = true; break; }
     }
     if (decl < 0 || used) continue;
+    // Set, not declared: the path is known outside the block too, where the check may not have run.
+    if (!new RegExp(`^\\s*(?:final\\s+)?(?:(?:java\\.nio\\.file\\.)?Path|var)\\s+${name}\\s*=(?!=)`).test(lines[decl])) continue;
     let end = decl;
     while (end < i && !lines[end].includes(';')) end++;
     if (end >= i) continue;
