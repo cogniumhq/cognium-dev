@@ -742,7 +742,7 @@ function readNames(text: string): Set<string> {
 }
 
 /** Locations of sources that name exactly one parameter binding (#586, #587). */
-const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request) /;
+const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request|Express handler request parameter) /;
 
 /** A source of `jsLoopValues`: `id of req.query.ids`. */
 export const isJsLoopSource = (source: TaintSource): boolean =>

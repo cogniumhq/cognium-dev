@@ -43,6 +43,7 @@ import { defValueSpan } from '../dfg-walk.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
+import { expressHandlerRequestParamNames, expressHandlerRequestParams } from '../js-express-handlers.js';
 import {
   findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
 } from '../js-stored-content.js';
@@ -103,6 +104,49 @@ export const JS_REQUEST_MEMBERS: ReadonlyMap<string, ReadonlyMap<string, SourceT
 /** The source type of `object.member` when it is a request member of `JS_REQUEST_MEMBERS`. */
 export function jsRequestMemberType(object: string, member: string | undefined): SourceType | undefined {
   return member === undefined ? undefined : JS_REQUEST_MEMBERS.get(object)?.get(member);
+}
+
+const JS_CANONICAL_REQUEST_OBJECTS = new Set(['req', 'request', 'ctx']);
+
+function isJsRequestObjectName(name: string, expressParams: ReadonlySet<string>): boolean {
+  return JS_CANONICAL_REQUEST_OBJECTS.has(name) || expressParams.has(name);
+}
+
+function jsRequestMemberTypeForObject(
+  object: string,
+  member: string | undefined,
+  expressParams: ReadonlySet<string>,
+): SourceType | undefined {
+  const direct = jsRequestMemberType(object, member);
+  if (direct) return direct;
+  if (member && expressParams.has(object)) return JS_REQUEST_MEMBERS.get('req')?.get(member);
+  return undefined;
+}
+
+/** File-scoped taint patterns: canonical request members plus Express handler param names (#2022). */
+function expressHandlerRequestPatterns(sourceCode: string): Array<{ pattern: RegExp; type: TaintSource['type'] }> {
+  const reqMembers = JS_REQUEST_MEMBERS.get('req')!;
+  const out: Array<{ pattern: RegExp; type: TaintSource['type'] }> = [];
+  for (const name of expressHandlerRequestParamNames(sourceCode)) {
+    const esc = name.replace(/[$]/g, '\\$&');
+    for (const [member, type] of reqMembers) {
+      out.push({ pattern: new RegExp(String.raw`\b${esc}\.${member}\b`), type });
+    }
+  }
+  return out;
+}
+
+function javascriptFileTaintedPatterns(
+  sourceCode: string,
+  isRouteHandler: boolean,
+): Array<{ pattern: RegExp; type: TaintSource['type'] }> {
+  const patterns: Array<{ pattern: RegExp; type: TaintSource['type'] }> = isRouteHandler
+    ? [...JS_TAINTED_PATTERNS, { pattern: /\bparams\s*[.[]/, type: 'http_path' as const }]
+    : [...JS_TAINTED_PATTERNS];
+  patterns.push(...expressHandlerRequestPatterns(sourceCode));
+  patterns.push(...destructuredRequestPatterns(sourceCode));
+  patterns.push(...vueRouteFieldPatterns(sourceCode));
+  return patterns;
 }
 
 export const JS_TAINTED_PATTERNS = [
@@ -3135,11 +3179,8 @@ function findJavaScriptAssignmentSources(
   const isRouteHandler =
     /export\s+(?:async\s+)?(?:function\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|loader|action)\b|const\s+(?:GET|POST|PUT|PATCH|DELETE|loader|action)\b)/.test(sourceCode)
     && /\{[^}]*\bparams\b[^}]*\}/.test(sourceCode);
-  const patterns: Array<{ pattern: RegExp; type: TaintSource['type'] }> = isRouteHandler
-    ? [...JS_TAINTED_PATTERNS, { pattern: /\bparams\s*[.[]/, type: 'http_path' as const }]
-    : [...JS_TAINTED_PATTERNS];
-  patterns.push(...destructuredRequestPatterns(sourceCode));
-  patterns.push(...vueRouteFieldPatterns(sourceCode));
+  const patterns = javascriptFileTaintedPatterns(sourceCode, isRouteHandler);
+  const expressParams = expressHandlerRequestParamNames(sourceCode);
 
   // #667: `REGISTRY[req.query.mod]` on a constant table yields a value the
   // program wrote, not request data.
@@ -3230,7 +3271,7 @@ function findJavaScriptAssignmentSources(
   // payload for the 'message' / 'text' / 'binary' events. Scoped by
   // event-name allowlist to avoid firing on unrelated `.on('drain', cb)`
   // / `.on('close', cb)` etc. that carry non-user-input.
-  for (const s of findJsDestructuredDeclarationSources(sourceCode, patterns, types)) {
+  for (const s of findJsDestructuredDeclarationSources(sourceCode, patterns, types, expressParams)) {
     if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
   }
 
@@ -3252,6 +3293,7 @@ function findJavaScriptAssignmentSources(
   sources.push(...findJavaScriptCallbackParamSources(sourceCode));
   sources.push(...findJavaScriptSubscribeCallbackParamSources(sourceCode));
   sources.push(...findExpressDestructuredRequestSources(sourceCode));
+  sources.push(...findExpressHandlerRequestParamSources(sourceCode));
   for (const s of findVueRouteSources(sourceCode)) {
     if (!sources.some(x => x.line === s.line && x.variable === s.variable)) sources.push(s);
   }
@@ -3306,16 +3348,17 @@ function findJsDestructuredDeclarationSources(
   sourceCode: string,
   patterns: ReadonlyArray<{ pattern: RegExp; type: TaintSource['type'] }>,
   types: readonly TypeInfo[],
+  expressParams: ReadonlySet<string> = new Set(),
 ): TaintSource[] {
   const sources: TaintSource[] = [];
   for (const d of jsDestructuringDeclarations(sourceCode)) {
-    const request = JS_REQUEST_OBJECT.test(d.object);
+    const request = isJsRequestObjectName(d.object, expressParams);
     if (!request && !/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(d.object)) continue;
     const hit = request ? undefined : patterns.find(p => p.pattern.test(d.object));
     if (!request && !hit) continue;
     for (const b of d.bindings) {
       const read = request ? requestBagRead(d.object, b.key) : d.object;
-      const type = request ? jsRequestMemberType(d.object, b.key) : hit?.type;
+      const type = request ? jsRequestMemberTypeForObject(d.object, b.key, expressParams) : hit?.type;
       if (!type) continue;
       const line = b.line;
       if (sources.some(s => s.line === line && s.variable === b.name)) continue;
@@ -3451,6 +3494,26 @@ const EXPRESS_REQUEST_KEYS: Record<string, TaintSource['type']> = {
  * `Router()` in the same file, so an arbitrary `({ query }) => …` callback is
  * not a source.
  */
+/**
+ * cognium-dev#2022 — registered Express handler whose first parameter is not
+ * named `req` / `request` / `ctx` still carries the request object.
+ */
+function findExpressHandlerRequestParamSources(sourceCode: string): TaintSource[] {
+  const sources: TaintSource[] = [];
+  for (const { name, line } of expressHandlerRequestParams(sourceCode)) {
+    if (sources.some((s) => s.line === line && s.variable === name)) continue;
+    sources.push({
+      type: 'http_param',
+      location: `Express handler request parameter ${name}`,
+      severity: 'high',
+      line,
+      confidence: 1.0,
+      variable: name,
+    });
+  }
+  return sources;
+}
+
 function findExpressDestructuredRequestSources(sourceCode: string): TaintSource[] {
   const sources: TaintSource[] = [];
   const receivers = new Set<string>();
@@ -5544,6 +5607,14 @@ export function buildJavaScriptTaintedVars(
     for (const [name, line] of seeds) introLines.set(name, [line]);
   }
   const note = (name: string, line: number) => noteJsTaintedIntroduction(tainted, introLines, name, line);
+  const isRouteHandler =
+    /export\s+(?:async\s+)?(?:function\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|loader|action)\b|const\s+(?:GET|POST|PUT|PATCH|DELETE|loader|action)\b)/.test(sourceCode)
+    && /\{[^}]*\bparams\b[^}]*\}/.test(sourceCode);
+  const filePatterns = javascriptFileTaintedPatterns(sourceCode, isRouteHandler);
+  const expressParams = expressHandlerRequestParamNames(sourceCode);
+  for (const p of expressHandlerRequestParams(sourceCode)) {
+    if (!tainted.has(p.name)) note(p.name, p.line);
+  }
   const lines = sourceCode.split('\n');
   const destructurings = new Map<number, ReturnType<typeof jsDestructuringDeclarations>>();
   for (const d of jsDestructuringDeclarations(sourceCode)) {
@@ -5608,7 +5679,7 @@ export function buildJavaScriptTaintedVars(
     const loop = jsForOfHeaderRe.exec(line);
     if (loop && !isInsideStringLiteral(line, loop.index)) {
       const iterated = line.slice(loop.index + loop[0].length);
-      if (JS_TAINTED_PATTERNS.some((p) => p.pattern.test(iterated)) || [...tainted.keys()].some((v) => mentionsName(iterated, v))) {
+      if (filePatterns.some((p) => p.pattern.test(iterated)) || [...tainted.keys()].some((v) => mentionsName(iterated, v))) {
         for (const name of loop[1].match(/[A-Za-z_$][\w$]*/g) ?? []) {
           if (!tainted.has(name)) {
             note(name, i + 1);
@@ -5632,7 +5703,7 @@ export function buildJavaScriptTaintedVars(
         receiver = jsReceiverText(above, above.length).trim() + receiver;
       }
       const value = jsElementValueText(receiver);
-      if (!JS_TAINTED_PATTERNS.some((p) => p.pattern.test(value)) && ![...tainted.keys()].some((v) => mentionsName(value, v))) continue;
+      if (!filePatterns.some((p) => p.pattern.test(value)) && ![...tainted.keys()].some((v) => mentionsName(value, v))) continue;
       for (const name of jsCallbackElementNames(line.slice(at + m[0].length), m[1]!)) {
         if (!tainted.has(name)) {
           note(name, i + 1);
@@ -5664,7 +5735,7 @@ export function buildJavaScriptTaintedVars(
       }
       if (isConstTableLookup(rhs + later, lookupTables)) continue; // #667
       const reads = (text: string): { direct: boolean; mentioned: string[] } => ({
-        direct: JS_TAINTED_PATTERNS.some((p) => p.pattern.test(text)),
+        direct: filePatterns.some((p) => p.pattern.test(text)),
         mentioned: tainted.size > 0 ? [...tainted.keys()].filter((v) => mentionsName(text, v)) : [],
       });
       const first = reads(rhs);
@@ -5686,12 +5757,12 @@ export function buildJavaScriptTaintedVars(
     // `const { name } = body` with `body` tainted bind tainted names. Like the
     // container names above, they keep sinks but do not start dropping them.
     for (const d of destructurings.get(i + 1) ?? []) {
-      const request = JS_REQUEST_OBJECT.test(d.object);
+      const request = isJsRequestObjectName(d.object, expressParams);
       const whole = !request && (
-        JS_TAINTED_PATTERNS.some((p) => p.pattern.test(d.rhs)) || [...tainted.keys()].some((v) => mentionsName(d.rhs, v)));
+        filePatterns.some((p) => p.pattern.test(d.rhs)) || [...tainted.keys()].some((v) => mentionsName(d.rhs, v)));
       for (const b of d.bindings) {
         if (tainted.has(b.name)) continue;
-        if (!whole && !(request && jsRequestMemberType(d.object, b.key))) continue;
+        if (!whole && !(request && jsRequestMemberTypeForObject(d.object, b.key, expressParams))) continue;
         note(b.name, b.line);
         viaContainer.add(b.name);
       }
@@ -5703,7 +5774,7 @@ export function buildJavaScriptTaintedVars(
       const at = m.index ?? 0;
       if (isInsideStringLiteral(line, at)) continue;
       const args = jsCallArguments(lines, i, at + m[0].length);
-      if (JS_TAINTED_PATTERNS.some((p) => p.pattern.test(args)) || [...tainted.keys()].some((v) => mentionsName(args, v))) {
+      if (filePatterns.some((p) => p.pattern.test(args)) || [...tainted.keys()].some((v) => mentionsName(args, v))) {
         if (!tainted.has(m[1])) {
           note(m[1], i + 1);
           viaContainer.add(m[1]);
