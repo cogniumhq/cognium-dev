@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **JS/TS: JavaScript and TypeScript scans no longer re-walk the whole file for every destructuring when resolving Express handler request aliases.** Handler aliases are computed once per file; scan time scales about linearly with file size on large handler-heavy files again.
+
 - **JS/TS: Express request aliases (`q`, `rq`, …) are handler-scoped.** Member reads on a registered handler's first parameter count only inside that handler's body, so a one-letter name on a second route or an unrelated local with the same name is not treated as the request. Bare `q.id` stays quiet like `req.id`. JavaScript/TypeScript findings can move on Express apps that name the request object.
 
 - **Python: a value stays followed in a text built over several rows and past the other branch of an `if`.** `query = "... '%s'" % (` with the value on the next row lost the value, as did `if flag: command = "uptime -" + flag` with `else: command = "uptime"`. Both are reported when the text reaches a sink. An `else` that sets a fixed text for a value that is not in a list or does not match a pattern still replaces it.
