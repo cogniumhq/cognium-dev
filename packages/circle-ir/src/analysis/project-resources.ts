@@ -22,6 +22,7 @@
 import type { CircleIR, SastFinding } from '../types/index.js';
 import { isScannableConfigResource, scanConfigResource } from './config-secrets.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './project-noise-gates.js';
+import { MYBATIS_XML_RE } from './mybatis-binding.js';
 import { scanPlistSecrets } from './passes/scan-secrets-pass.js';
 import { scanProjectLoginRateLimit } from './project-login-rate-limit.js';
 
@@ -35,9 +36,9 @@ const DOT_RESOURCE_RE = /^\.env(?:\.[\w.-]+)?$/i;
 /** Largest resource file worth reading (bytes); the CLI uses the same cap. */
 export const MAX_RESOURCE_BYTES = 1_000_000;
 
-/** True when `path` is a project resource (config, plist, build manifest). */
+/** True when `path` is a project resource (config, plist, build manifest, MyBatis mapper XML). */
 export function isProjectResourceFile(path: string): boolean {
-  return RESOURCE_FILE_RE.test(path) && !RESOURCE_SKIP_RE.test(path);
+  return (RESOURCE_FILE_RE.test(path) && !RESOURCE_SKIP_RE.test(path)) || MYBATIS_XML_RE.test(path);
 }
 
 /** True for a dot-file name that is still a resource (`.env`, `.env.local`, ...). */
@@ -108,7 +109,7 @@ export function applyProjectNoiseGates<T>(findings: readonly T[], opts: ProjectN
   const fileAnalyses = [...byFile].map(([file, fs]) => ({ file, analysis: { findings: fs } as unknown as CircleIR }));
   const disabled = opts.disabledPasses ?? [];
   if (!disabled.includes('security-headers')) gateProjectFramingFindings(fileAnalyses, opts.sourceLinesByFile, opts.resources);
-  if (!disabled.includes('spring4shell')) gateSpring4ShellByVersion(fileAnalyses, opts.resources);
+  if (!disabled.includes('spring4shell')) gateSpring4ShellByVersion(fileAnalyses, opts.resources, opts.sourceLinesByFile);
   const kept = new Set<SastFinding>();
   for (const fa of fileAnalyses) for (const f of fa.analysis.findings ?? []) kept.add(f);
   if (opts.onCollapsed) {

@@ -9,6 +9,7 @@ import type { RawQueryText } from './raw-query-text.js';
 import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
+import { isDisprovedJavaSink } from './java-sink-evidence.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
 import { SHELL_OPTION_ON } from './js-spawn-argv.js';
 import { jsHelperReturnsNoParam, jsHelperReturnsNumber } from './js-helper-return.js';
@@ -3747,6 +3748,12 @@ function findSinks(
         }
 
         if (isDjangoRenderShortcut(call, pattern, language, sourceLines)) {
+          continue;
+        }
+
+        // A Java call that only shares its name with the sink (a record lookup
+        // by class, bean validation, a route-pattern parser, a fixed format).
+        if (language === 'java' && isDisprovedJavaSink(call, pattern, { sourceLines, types })) {
           continue;
         }
 

@@ -17,7 +17,9 @@
  *    Framework 5.3.18 / 5.2.20 (Spring Boot 2.5.12 / 2.6.6) and needs JDK 9+.
  *    `gateSpring4ShellByVersion` drops the findings when the build manifests
  *    in `AnalyzerOptions.resources` pin a fixed Spring version (or Java 8).
- *    With no manifest, or a version it cannot read, the findings stay.
+ *    With no manifest, or a version it cannot read, the servlet API decides:
+ *    Spring code on `jakarta.servlet` runs on Framework 6 or later. Without
+ *    that either, the findings stay.
  */
 
 import type { CircleIR, SastFinding } from '../types/index.js';
@@ -202,16 +204,53 @@ export function springVersionVerdict(resources: ReadonlyMap<string, string> | un
 }
 
 /**
+ * Does one file's import list show Spring on the `jakarta.servlet` API
+ * (`jakarta`: Framework 6 or later, where CVE-2022-22965 never existed) or on
+ * `javax.servlet` (`javax`: Framework 5 or earlier)?
+ */
+export function springServletApi(importedPackages: Iterable<string>): 'jakarta' | 'javax' | undefined {
+  let api: 'jakarta' | 'javax' | undefined;
+  let spring = false;
+  for (const p of importedPackages) {
+    if (p.startsWith('org.springframework.')) spring = true;
+    else if (p.startsWith('javax.servlet')) api = 'javax';
+    else if (p.startsWith('jakarta.servlet') && api === undefined) api = 'jakarta';
+  }
+  return spring ? api : undefined;
+}
+
+/** Every Spring file of the project that names the servlet API names Jakarta's, and at least one does. */
+function springOnJakartaServlet(sourceLinesByFile: ReadonlyMap<string, string[]>): boolean {
+  let jakarta = false;
+  for (const [file, lines] of sourceLinesByFile) {
+    if (!file.endsWith('.java')) continue;
+    const imported: string[] = [];
+    for (const line of lines) {
+      const m = /^\s*import\s+(?:static\s+)?([\w.]+)/.exec(line);
+      if (m) imported.push(m[1]);
+      else if (line.includes('{')) break;
+    }
+    const api = springServletApi(imported);
+    if (api === 'javax') return false;
+    if (api === 'jakarta') jakarta = true;
+  }
+  return jakarta;
+}
+
+/**
  * Drop `spring4shell` findings when the build manifests show a fixed Spring
  * (see `springVersionVerdict`). Mutates `fileAnalyses`; returns the number removed.
  */
 export function gateSpring4ShellByVersion(
   fileAnalyses: ReadonlyArray<FileAnalysis>,
   resources: ReadonlyMap<string, string> | undefined,
+  sourceLinesByFile?: ReadonlyMap<string, string[]>,
 ): number {
   let any = false;
   for (const fa of fileAnalyses) if ((fa.analysis.findings ?? []).some(f => f.rule_id === 'spring4shell')) { any = true; break; }
-  if (!any || springVersionVerdict(resources) !== 'fixed') return 0;
+  if (!any) return 0;
+  const verdict = springVersionVerdict(resources);
+  if (verdict !== 'fixed' && !(verdict === 'unknown' && sourceLinesByFile && springOnJakartaServlet(sourceLinesByFile))) return 0;
   let removed = 0;
   for (const fa of fileAnalyses) {
     const fs = fa.analysis.findings;

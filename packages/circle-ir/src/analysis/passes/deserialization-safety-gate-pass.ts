@@ -86,7 +86,14 @@ const FASTJSON_METHODS = new Set(['parseObject', 'parse']);
 const FASTJSON_CLASSES = new Set(['JSON', 'JSONObject']);
 
 const JACKSON_METHODS = new Set(['readValue', 'convertValue', 'treeToValue']);
-const JACKSON_CLASSES = new Set(['ObjectMapper', 'ObjectReader']);
+/**
+ * `JsonMapper` and the format mappers extend `ObjectMapper`. `var` is a local
+ * whose type the file does not write; only Jackson's `readValue` is a
+ * registered sink of that name.
+ */
+const JACKSON_CLASSES = new Set([
+  'ObjectMapper', 'ObjectReader', 'JsonMapper', 'YAMLMapper', 'CBORMapper', 'SmileMapper', 'CsvMapper', 'XmlMapper', 'var',
+]);
 
 const SNAKEYAML_METHODS = new Set(['load', 'loadAs', 'loadAll']);
 const SNAKEYAML_CLASSES = new Set(['Yaml']);
