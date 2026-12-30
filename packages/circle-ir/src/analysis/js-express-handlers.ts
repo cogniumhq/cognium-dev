@@ -180,16 +180,14 @@ function plainFirstParam(params: string): string | undefined {
 }
 
 /**
- * cognium-dev#2024 — Express error middleware is `(err, req, res, next)`; the
- * request object is the second parameter, not the error value.
+ * cognium-dev#2024 / #2026 — Express error middleware is `(err, req, res, next)`;
+ * the request object is the second parameter, not the error value. Express treats
+ * any four-parameter handler as error middleware regardless of the error name.
  */
 function aliasedExpressRequestParam(params: string): string | undefined {
   const parts = splitTopLevelParams(params);
-  if (parts.length === 4) {
-    const errName = plainIdentifierParam(parts[0] ?? '');
-    if (errName && /^(?:err|error)$/i.test(errName)) {
-      return plainIdentifierParam(parts[1] ?? '');
-    }
+  if (parts.length >= 4) {
+    return plainIdentifierParam(parts[1] ?? '');
   }
   return plainFirstParam(params);
 }
