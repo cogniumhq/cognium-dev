@@ -2773,12 +2773,30 @@ export function identifierOutsideSanitizerCalls(
       return { expr, masked: expr ? maskSanitizerCalls(expr, refs) : expr };
     });
     if (!masked.some(m => m.masked !== m.expr)) {
-      // #2019: a same-line sanitizer in another call (`parseInt(req…)`) must not
-      // hide raw `req` in a sink operand that does not wrap it (`exec('…'+req…)`).
-      for (const arg of call.arguments) {
-        const expr = arg.expression ?? '';
-        if (!expr) continue;
-        if (re.test(blankStringLiterals(maskLengthOf(expr)))) return true;
+      const sanitizerOnlyNestedInSinkArg = (other: CallInfo): boolean => {
+        for (const arg of call.arguments) {
+          const expr = arg.expression ?? '';
+          if (expr && expr.includes(`${other.method_name}(`)) return true;
+        }
+        return false;
+      };
+      const separateSanitizerCall = calls.some(
+        (c) => c !== call
+          && refs.some((r) => r.methodName === c.method_name)
+          && !sanitizerOnlyNestedInSinkArg(c),
+      );
+      // #2019: credit a same-line request read only when another sanitizer call
+      // on the line leaves the read raw in a sink operand (not locals like `m`).
+      if (separateSanitizerCall && read) {
+        const path = jsReadPath(read);
+        const readRe = new RegExp(
+          `(?:^|[^A-Za-z0-9_$])${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
+        );
+        for (const arg of call.arguments) {
+          const expr = arg.expression ?? '';
+          if (!expr) continue;
+          if (readRe.test(blankStringLiterals(maskLengthOf(expr)))) return true;
+        }
       }
       continue;
     }
@@ -2900,15 +2918,10 @@ function isCleanedSeed(
   const rhs = span?.text ?? text?.slice(text.indexOf('=') + 1);
   if (!rhs) return true;
   const sinkTypes = new Set(sans.flatMap(s => s.sanitizes));
-  const rawOutsideSans = (variable: string) =>
-    [...sinkTypes].some(type => identifierOutsideSanitizerCallsInText(variable, rhs, sans, type) === true);
-  // Handler parameters are sources on their own line with no `chainsByToDef` entries;
-  // still judge raw vs sanitizer use from the line text (#2019).
-  if (def?.kind === 'param') return !rawOutsideSans(def.variable);
   return !(chainsByToDef.get(seed.defId) ?? []).some(chain => {
     const from = defById.get(chain.from_def);
     return from?.kind === 'param'
-      && rawOutsideSans(from.variable);
+      && [...sinkTypes].some(type => identifierOutsideSanitizerCallsInText(from.variable, rhs, sans, type) === true);
   });
 }
 

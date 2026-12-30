@@ -4072,6 +4072,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       constProp.sanitizedVarUncovered,
       sanitizers,
     );
+
     // #1901: an HTML encoder call of the sink's statement whose output is not
     // clean where it lands (a script, a style, an event handler, an unquoted
     // attribute, a decoder) and whose arguments read a tainted name.
@@ -6722,13 +6723,6 @@ export function filterSanitizedSinks(
     for (const [read, root] of inlineRoots.get(sink.line) ?? []) {
       if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type, js, read)) return true;
     }
-    if (js && jsInlineReadOutsideSanitizerCalls(
-      { source_line: sink.line, sink_type: sink.type },
-      sources ?? [],
-      lineCalls,
-      covering,
-      js,
-    )) return true;
 
     for (const san of covering) {
       const sanMethodMatch = san.method.match(/(?:(\w+)\.)?(\w+)\(\)/);
