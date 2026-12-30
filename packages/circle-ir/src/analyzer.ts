@@ -129,6 +129,7 @@ import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
 import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
+import { jsLibraryCalls } from './analysis/js-library-calls.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
@@ -1714,11 +1715,13 @@ async function analyzeFile(
   // filter sees the added sinks. Java-only; no-op on other languages.
   if (!disabledPasses.has('mybatis-annotation-sql-sink'))
     pipeline.add(new MyBatisAnnotationSqlSinkPass());
+  const jsLookalike = jsNames && jsLookalikeCalls(tree.rootNode, jsNames);
+  const jsLibrary = jsNames && jsLibraryCalls(tree.rootNode, jsNames);
   pipeline.add(new SinkFilterPass(
     options.javaOpensResponseStream === true,
     jsNames && jsResponseDataSinkLines(tree.rootNode, code),
     jsNames && jsCheckedValues(jsNames),
-    jsNames && jsLookalikeCalls(tree.rootNode, jsNames),
+    jsLookalike && jsLibrary && ((...call) => jsLookalike(...call) || jsLibrary(...call)),
     language === 'java' || language === 'python'
       ? guardedValues(tree.rootNode, language, isImplicitlyAnchoredAllowlistRegex) : undefined,
     options.pythonStarNames?.get(filePath),

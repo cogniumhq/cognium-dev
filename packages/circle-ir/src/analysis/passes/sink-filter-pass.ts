@@ -5381,7 +5381,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // Stage 15j4 — JS/TS: library and language calls that share a name with a sink.
     if (this.jsLookalike) {
       const isLookalike = this.jsLookalike;
-      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'sql_injection', 'command_injection', 'xss', 'cache_poisoning'].includes(sink.type)
+      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'sql_injection', 'command_injection', 'xss', 'cache_poisoning', 'open_redirect', 'mass_assignment', 'prototype_pollution'].includes(sink.type)
         || !isLookalike(sink.type, sink.method ?? '', sink.line - 1, sink.callColumn));
     }
 
