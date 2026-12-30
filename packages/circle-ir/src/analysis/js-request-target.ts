@@ -356,9 +356,20 @@ export function dropOwnResponseFlows(
       const call = calls.find(c => c.location.line === sink.line && c.location.column === sink.callColumn
         && c.method_name === sink.method?.replace(/\(\)$/, '').split('.').pop());
       const url = call?.arguments.find(a => a.position === 0)?.expression;
-      if (url === undefined || !names.isFixedByOperator(url)) return false;
+      if (call === undefined || url === undefined || !names.isFixedByOperator(url)) return false;
       const after = continuation(text, sink.callColumn);
-      return after !== undefined && reads.every(s => {
+      if (after === undefined) return false;
+      // A later request in the continuation, to an address the answer may name, is reported by this flow alone.
+      const offsetOf = (c: CallInfo): number => {
+        let at = c.location.column;
+        for (let i = f.sink_line; i < c.location.line; i++) at += rows[i - 1]!.length + 1;
+        return at;
+      };
+      const sendsOn = calls.some(c => c !== call && c.method_name === call.method_name && c.location.line >= sink.line
+        && offsetOf(c) >= after.from && offsetOf(c) < after.to
+        && !names.isFixedByOperator(c.arguments.find(a => a.position === 0)?.expression ?? ''));
+      if (sendsOn) return false;
+      return reads.every(s => {
         const read = stripInMethodSuffix(s.location ?? '');
         if (read === '') return false;
         let seen = false;
