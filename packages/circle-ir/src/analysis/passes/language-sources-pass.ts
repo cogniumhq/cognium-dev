@@ -50,6 +50,7 @@ import { jsLoopValues } from '../js-loop-values.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { isJavaNonTextParamType } from '../java-param-types.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
+import { findSqlTextInQueries } from '../python-sql-text.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { pythonNameIsOnly } from '../python-imported-name.js';
 import { PythonRejectGuards } from '../python-reject-guards.js';
@@ -402,6 +403,22 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     // -- Python: framework parameters bound from the request (FastAPI, webargs, GraphQL, OpenAPI) --
     if (language === 'python') {
       additionalSources.push(...findPythonWebParamSources(code, types, { filePath: graph.ir.meta.file, resources: ctx.resources }));
+    }
+
+    // -- Python: SQL text inside a query built with SQLAlchemy --
+    if (language === 'python') {
+      for (const c of findSqlTextInQueries(code, graph.ir.calls, graph.ir.imports)) {
+        additionalSinks.push({
+          type: 'sql_injection',
+          cwe: 'CWE-89',
+          line: c.location.line,
+          location: `SQL text in a query at line ${c.location.line}`,
+          confidence: 0.9,
+          method: c.method_name,
+          argPositions: [0],
+          ...(c.location.column !== undefined ? { callColumn: c.location.column } : {}),
+        });
+      }
     }
 
     // -- Python: Django `__regex` / `__iregex` lookups with a pattern from the request --

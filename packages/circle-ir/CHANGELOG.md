@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Python: SQL text inside an SQLAlchemy query is a sink.** `Post.query.filter(text("title = '%s'" % name)).all()` was not reported, nor was `text(…)` in `where`, `order_by`, `having` or `from_statement`; only `execute(text(…))` was. Values given with `bindparams` or `params` stay quiet, and a statement that `execute` reports is not reported twice.
 - **Python: the arguments of a handler named in an OpenAPI file are user input.** Connexion calls the function an `operationId` names (`api.users.get_user`) with the path, query, form and body values of the request as arguments, and nothing in the Python file says so. When the caller passes the project's YAML files in `resources`, OpenAPI 3 and Swagger 2 files among them are read: those arguments are sources and the functions entry points. A value the file declares as `integer`, `number`, `boolean` or one of a list is left out. `isProjectResourceFile` also accepts `openapi*.json` and `swagger*.json`.
 - **Python: `select(Model)` of a query builder is no XPath query.** `session.scalar(select(User).filter_by(name=name))` was reported as `xpath_injection`. A `select` counts now only in a file that uses the elementpath library.
 - **Python: the arguments of a Graphene resolver are user input.** GraphQL passes the arguments of a query to `resolve_<field>(root, info, name)`, `mutate(root, info, **kwargs)` or a Relay `mutate_and_get_payload(cls, root, info, **input)` as ordinary parameters, so `os.popen("ping " + name)` in a resolver was not reported. They are sources now, also in a function a field names with `resolver=`. An argument declared as `Int`, `Float`, `Boolean`, a date, `UUID` or an enumeration of the file is not text and stays quiet. A resolver also counts as an entry point, so a flow that starts in one is kept in a project that has decorated routes as well.
-- **Large projects: the step that follows values between files is faster.** A question about the fields of a class (`typeHasField`) walked the types of every file, once for each field read in Java. It now uses an index that is built once. Findings do not change.
+- **Large projects: the step that follows values between files is faster.** A question about the fields of a class (`typeHasField`) walked the types of every file, once for each field read. It now uses an index that is built once. Findings do not change.
 
 ## [4.35.0] - 2026-12-29
 
