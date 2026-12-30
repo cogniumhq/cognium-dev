@@ -15,8 +15,13 @@
  *   `export * from` files do not count as importers: they register nothing.
  *   Not seen: an import through a path alias and a dynamic `import()`.
  * - Go: a parameter has the request context type of a web framework, or the
- *   function returns a handler of one. The `net/http` signature is in the
- *   classifier already.
+ *   function returns a handler of one. The two-parameter `net/http` signature
+ *   is in the classifier already; here a function with more parameters counts
+ *   that takes both the response writer and the request, as the handlers of
+ *   httprouter and of a project's own wrapper do.
+ * - Java: a parameter the web framework fills from the request
+ *   (`@RequestParam String id`), and a method or class with an annotation of the project that is made of a mapping one
+ *   (`@interface ApiGet` under `@RequestMapping`).
  *
  * Files under test and library paths are left out, as in the classifier.
  *
@@ -27,7 +32,7 @@
  */
 
 import type { CircleIR, MethodInfo, SourceType, TaintSource, TypeInfo } from '../types/index.js';
-import { pathLooksLikeLibraryOrTest } from './entry-point-detection.js';
+import { annotationName, javaAnnotationMakesEntry, pathLooksLikeLibraryOrTest } from './entry-point-detection.js';
 import { closing } from './js-source-text.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 
@@ -41,6 +46,9 @@ const REQUEST_SOURCES: ReadonlySet<SourceType> = new Set<SourceType>([
 /** `*gin.Context`, `echo.Context`, `*fiber.Ctx`, `*fasthttp.RequestCtx`, with a `/v2` import too. */
 const GO_REQUEST_CONTEXT = /^\*?(?:gin\.Context|echo\.Context|fiber\.Ctx|fasthttp\.RequestCtx)$/;
 
+const GO_RESPONSE_WRITER = /^http\.ResponseWriter$/;
+const GO_HTTP_REQUEST = /^\*http\.Request$/;
+
 const GO_HANDLER = /^(?:gin\.HandlerFunc|echo\.HandlerFunc|fiber\.Handler|fasthttp\.RequestHandler)$/;
 
 export interface RequestReader {
@@ -48,6 +56,12 @@ export interface RequestReader {
   type: TypeInfo;
   method: MethodInfo;
 }
+
+/** Parameter annotations of Spring MVC, JAX-RS and Micronaut that bind a part of the request. */
+const JAVA_REQUEST_BINDINGS: ReadonlySet<string> = new Set([
+  'RequestParam', 'RequestBody', 'RequestPart', 'RequestHeader', 'PathVariable', 'CookieValue', 'ModelAttribute', 'MatrixVariable',
+  'QueryParam', 'PathParam', 'FormParam', 'HeaderParam', 'CookieParam', 'MatrixParam', 'BeanParam', 'QueryValue',
+]);
 
 /** An export that binds a value: `export …` other than a type, `module.exports`, `exports.x`. */
 const EXPORT = /^\s*export\b(?! (?:type|interface)\b)|\bexports(?: ?=(?!=)|[.[])/;
@@ -219,16 +233,68 @@ function requestReads(sources: ReadonlyArray<TaintSource>, lines: ReadonlyArray<
   return reads;
 }
 
+/** Whether a Go function takes the response writer and the request, at any position. */
+function goTakesWriterAndRequest(method: MethodInfo): boolean {
+  const types = (method.parameters ?? []).map(p => (p.type ?? '').replace(/\s+/g, ''));
+  return types.some(t => GO_RESPONSE_WRITER.test(t)) && types.some(t => GO_HTTP_REQUEST.test(t));
+}
+
+function javaReadsRequest(method: MethodInfo): boolean {
+  return (method.parameters ?? []).some(p => (p.annotations ?? []).some(a => JAVA_REQUEST_BINDINGS.has(annotationName(a))));
+}
+
+/** Annotations written directly above `@interface Name`, with other modifiers between them. */
+const ANNOTATION_USE = /^\s*@(?!interface\b)([\w.]+)/;
+const ANNOTATION_DECLARATION = /@interface\s+(\w+)/;
+
+/**
+ * The project's own annotations that make a method, or every method of a class,
+ * an entry point because they carry an annotation that does. The IR has no
+ * annotation declarations, so the text is read.
+ */
+function composedEntryAnnotations(
+  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
+  sourceLinesByFile: ReadonlyMap<string, ReadonlyArray<string>>,
+): { method: ReadonlySet<string>; type: ReadonlySet<string> } {
+  const carriedBy = new Map<string, string[]>();
+  for (const { file, analysis } of fileAnalyses) {
+    if ((analysis.meta.language ?? '').toLowerCase() !== 'java') continue;
+    let above: string[] = [];
+    for (const line of sourceLinesByFile.get(file) ?? []) {
+      const use = ANNOTATION_USE.exec(line);
+      if (use) above.push(annotationName(use[1]!));
+      const declared = ANNOTATION_DECLARATION.exec(line);
+      if (declared) carriedBy.set(declared[1]!, above);
+      // A row that ends a declaration or opens a body ends the annotations above it.
+      if (declared || /[;{}]\s*$/.test(line) && !/\}\s*\)\s*$/.test(line)) above = [];
+    }
+  }
+  const method = new Set<string>();
+  const type = new Set<string>();
+  // Repeated for an annotation made of another one of the project.
+  for (let size = -1; size < method.size + type.size;) {
+    size = method.size + type.size;
+    for (const [name, carried] of carriedBy) {
+      for (const a of carried) {
+        if (method.has(a) || javaAnnotationMakesEntry(a, 'method')) method.add(name);
+        if (type.has(a) || javaAnnotationMakesEntry(a, 'type')) type.add(name);
+      }
+    }
+  }
+  return { method, type };
+}
+
 export function findRequestReaders(
   fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
   sourceLinesByFile: ReadonlyMap<string, ReadonlyArray<string>>,
 ): RequestReader[] {
   const readers: RequestReader[] = [];
   let imported: ReadonlySet<string> | undefined;
+  let composed: ReturnType<typeof composedEntryAnnotations> | undefined;
   for (const { file, analysis } of fileAnalyses) {
     if (pathLooksLikeLibraryOrTest(file)) continue;
     const language = (analysis.meta.language ?? '').toLowerCase();
-    let reads: (method: MethodInfo) => boolean;
+    let reads: (method: MethodInfo, type: TypeInfo) => boolean;
     if (JSTS.has(language)) {
       const sources = (analysis.taint?.sources ?? []).filter(s => REQUEST_SOURCES.has(s.type));
       const lines = sourceLinesByFile.get(file);
@@ -240,12 +306,18 @@ export function findRequestReaders(
         && (r.parameterLine >= m.start_line || (m.parameters ?? []).some(p => r.names.has(p.name))));
     } else if (language === 'go') {
       reads = m => GO_HANDLER.test((m.return_type ?? '').trim())
+        || goTakesWriterAndRequest(m)
         || (m.parameters ?? []).some(p => GO_REQUEST_CONTEXT.test((p.type ?? '').replace(/\s+/g, '')));
+    } else if (language === 'java') {
+      const own = composed ??= composedEntryAnnotations(fileAnalyses, sourceLinesByFile);
+      reads = (m, t) => javaReadsRequest(m)
+        || (m.annotations ?? []).some(a => own.method.has(annotationName(a)))
+        || (t.annotations ?? []).some(a => own.type.has(annotationName(a)));
     } else {
       continue;
     }
     for (const type of analysis.types ?? []) {
-      for (const method of type.methods ?? []) if (reads(method)) readers.push({ file, type, method });
+      for (const method of type.methods ?? []) if (reads(method, type)) readers.push({ file, type, method });
     }
   }
   return readers;

@@ -31,6 +31,9 @@ import { isWholeDirectory, pythonWholeDirectorySinks } from '../python-whole-dir
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
+import { setsDeclaredAttribute } from '../python-setattr-keys.js';
+import { isSiteOwnAddress } from '../java-redirect-address.js';
+import { fixedQueryText } from '../fixed-sql-text.js';
 import type {
   TaintSource,
   TaintSink,
@@ -5167,6 +5170,35 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (FETCH_GLOBAL_RECEIVER_RE.test(sinkLineText)) return true;
         return !FETCH_MEMBER_RECEIVER_RE.test(sinkLineText);
       });
+    }
+
+    // Stage 15f6 — Java, Go: a query whose text is written out in the code is no
+    // injection, whatever it binds. The matcher knows a literal with
+    // placeholders; this also covers a constant and a statement a lambda prepares.
+    if ((language === 'java' || language === 'go') && filtered.some(sink => sink.type === 'sql_injection')) {
+      const isFixed = fixedQueryText(ctx.code, graph.ir.types, language);
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'sql_injection' || !sink.argPositions?.length) return true;
+        const own = calls.filter(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        return own.length === 0 || !own.every(c => sink.argPositions!.every(position => isFixed(c, position)));
+      });
+    }
+
+    // Stage 15f8 — Java: a redirect whose address starts on the own site or on a fixed host.
+    if (language === 'java' && filtered.some(sink => sink.type === 'open_redirect')) {
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'open_redirect' || sink.argPositions?.length !== 1) return true;
+        const own = calls.filter(c => c.location.line === sink.line && c.method_name === sink.method);
+        return own.length === 0 || !own.every(c =>
+          isSiteOwnAddress(c.arguments.find(a => a.position === sink.argPositions![0])?.expression ?? ''));
+      });
+    }
+
+    // Stage 15f7 — Python: `setattr(obj, key, value)` with a key the program picks.
+    if (language === 'python' && filtered.some(sink => sink.method === 'setattr')) {
+      const lines = ctx.code.split('\n');
+      filtered = filtered.filter(sink => sink.method !== 'setattr' || !setsDeclaredAttribute(lines, sink.line));
     }
 
     // Stage 15f3 — JS/TS: `.get` / `.all` / `.run` / `.each` / `.iterate` /

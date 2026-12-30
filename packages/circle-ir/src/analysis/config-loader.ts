@@ -280,6 +280,9 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   { method: 'uri', class: 'Request', type: 'http_path', severity: 'high', return_tainted: true },
 
   // Apache Camel
+  // Spring: a handler that takes the whole request.
+  { method: 'getBody', class: 'HttpEntity', type: 'http_body', severity: 'high', return_tainted: true },
+  { method: 'getBody', class: 'RequestEntity', type: 'http_body', severity: 'high', return_tainted: true },
   { method: 'getBody', class: 'Message', type: 'http_body', severity: 'high', return_tainted: true },
   { method: 'getBody', class: 'Exchange', type: 'http_body', severity: 'high', return_tainted: true },
   { method: 'getIn', class: 'Exchange', type: 'http_body', severity: 'high', return_tainted: true },
@@ -1002,6 +1005,8 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
 // =========================================================================
 const OPEN_REDIRECT_FRAMEWORK_SINKS: SinkPattern[] = [
   // --- Python: django / starlette / fastapi -------------------------------
+  // `for key, value in request.json.items(): setattr(user, key, value)`: the caller picks the field.
+  { method: 'setattr', type: 'mass_assignment', cwe: 'CWE-915', severity: 'high', arg_positions: [1], languages: ['python'] },
   { method: 'HttpResponseRedirect',          type: 'open_redirect', cwe: 'CWE-601', severity: 'medium', arg_positions: [0], languages: ['python'] },
   { method: 'HttpResponsePermanentRedirect', type: 'open_redirect', cwe: 'CWE-601', severity: 'medium', arg_positions: [0], languages: ['python'] },
   { method: 'RedirectResponse',              type: 'open_redirect', cwe: 'CWE-601', severity: 'medium', arg_positions: [0], languages: ['python'] },
@@ -1964,6 +1969,11 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'search', class: 'DirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['java'] },
   { method: 'search', class: 'InitialDirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['java'] },
   { method: 'search', class: 'LdapContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['java'] },
+  // UnboundID LDAP SDK: `search(base, scope, filter)`; Spring LDAP: `search(base, filter, mapper)`.
+  ...['LDAPConnection', 'LDAPConnectionPool', 'LDAPInterface', 'FullLDAPInterface', 'InMemoryDirectoryServer'].map((cls): SinkPattern =>
+    ({ method: 'search', class: cls, type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 2], languages: ['java'] })),
+  ...['LdapTemplate', 'LdapOperations'].flatMap(cls => ['search', 'searchForObject', 'authenticate'].map((method): SinkPattern =>
+    ({ method, class: cls, type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0, 1], languages: ['java'] }))),
   { method: 'lookup', class: 'Context', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'lookup', class: 'InitialContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'list', class: 'DirContext', type: 'ldap_injection', cwe: 'CWE-90', severity: 'high', arg_positions: [0], languages: ['java'] },
@@ -3434,6 +3444,9 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'fetchval', type: 'sql_injection', cwe: 'CWE-89', severity: 'critical', arg_positions: [0], languages: ['python'] },
 
   // Go Open Redirect — net/http.Redirect(w, r, url, code)
+  // html/template: a value of these types is written into the page as it is.
+  ...['HTML', 'HTMLAttr', 'JS', 'CSS', 'URL'].map((method): SinkPattern =>
+    ({ method, class: 'template', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [0], languages: ['go'], requires_import: ['html/template'] })),
   { method: 'Redirect', class: 'http', type: 'open_redirect', cwe: 'CWE-601', severity: 'medium', arg_positions: [2], languages: ['go'] },
 
   // Go SSRF — fasthttp Client instance methods (class 'Client' does not
@@ -3714,6 +3727,10 @@ export const DEFAULT_SANITIZERS: SanitizerPattern[] = [
 
   // Go html/template escape helpers (#102 FP-27) — registered explicitly because
   // configs/sinks/golang.json is not loaded at runtime.
+  // UnboundID LDAP SDK: a filter built from parts, or a value encoded for one.
+  ...['encodeValue', 'createEqualityFilter', 'createPresenceFilter', 'createSubstringFilter', 'createApproximateMatchFilter',
+    'createGreaterOrEqualFilter', 'createLessOrEqualFilter'].map((method): SanitizerPattern =>
+    ({ method, class: 'Filter', removes: ['ldap_injection', 'external_taint_escape'], languages: ['java'] })),
   // html.EscapeString / template.HTMLEscapeString escape HTML metacharacters, not
   // CR/LF, so they carry no log_injection credit (#605); JSEscapeString is left as is.
   { method: 'EscapeString', class: 'html', removes: ['xss', 'external_taint_escape', 'open_redirect'] },

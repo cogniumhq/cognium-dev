@@ -30,6 +30,17 @@ import { bashWordStartsNothing } from './bash-command-words.js';
 const ARGV_CONTAINER_ARG_RE =
   /^\s*(?:Arrays\s*\.\s*asList|List\s*\.\s*of|Collections\s*\.\s*singletonList)\s*\(|^\s*new\s+String\s*\[\s*\]\s*\{/;
 
+const JDBC_TEMPLATE_METHODS: ReadonlySet<string> = new Set([
+  'query', 'queryForObject', 'queryForList', 'queryForMap', 'queryForRowSet', 'queryForStream', 'update', 'batchUpdate',
+]);
+
+/** `jdbcTemplate.update(SQL, id)`: only arguments behind the query string hold the value. */
+function isJdbcTemplateBoundArgsCall(call: CallInfo, taintedPositions: readonly number[]): boolean {
+  return JDBC_TEMPLATE_METHODS.has(call.method_name)
+    && /(?:^|\.)(?:NamedParameter)?Jdbc(?:Template|Operations)$/i.test(call.receiver_type ?? call.receiver ?? '')
+    && taintedPositions.every(position => position > 0);
+}
+
 /** JS/TS globals that parse or decode a URL string and return the result. */
 const JS_PURE_URL_HELPERS: ReadonlySet<string> = new Set(['URLSearchParams', 'URL', 'decodeURIComponent', 'decodeURI']);
 
@@ -746,6 +757,10 @@ export function analyzeInterprocedural(
           // Go sqlx: the value is a bound parameter after the query string.
           if (graph.ir.meta.language === 'go' && isGoSqlxBoundArgsCall(call, taintedArgPositions, graph.ir.imports ?? [],
             { types: graph.ir.types, lines: goSourceLines() })) {
+            continue;
+          }
+          // Spring JdbcTemplate: what follows the query string is bound to it.
+          if (graph.ir.meta.language === 'java' && isJdbcTemplateBoundArgsCall(call, taintedArgPositions)) {
             continue;
           }
           // C# — same gate, same reason (#474, sibling of #455/#468).
