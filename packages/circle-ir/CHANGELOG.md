@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **JS/TS: named Express handler aliases after #2037 S3.** `async function`, `export async function`, handlers with a leading comment, and nested `function` declarations match again; semicolon-less expression bodies no longer extend the alias into a later `function` on the next line.
+
 - **JS/TS: more named Express handler shapes keep the request alias through registration.** `export const h = (q, r) => …` and an arrow whose expression continues on the following line keep the handler-scoped request alias through the rest of the expression, so flows such as `q.query` inside them report again.
 
 - **JS/TS: JavaScript and TypeScript scans no longer re-walk the whole file for every destructuring when resolving Express handler request aliases.** Handler aliases are computed once per file; scan time scales about linearly with file size on large handler-heavy files again.
