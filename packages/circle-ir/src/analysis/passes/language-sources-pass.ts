@@ -43,6 +43,8 @@ import { defValueSpan } from '../dfg-walk.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
+import { pythonTupleLoopTargets } from '../python-loop-targets.js';
+import { bindsRequestParameter, buildersWithMarkup, formatsMarkup, javaLocationHeaderSinks } from '../java-spring-web.js';
 import { expressHandlerRequestParamNames, expressHandlerRequestParams } from '../js-express-handlers.js';
 import {
   findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
@@ -976,6 +978,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
           });
         }
       }
+      additionalSinks.push(...javaLocationHeaderSinks(code, graph.ir.calls, types.flatMap(t => t.methods)));
       credit(findJavaInlineCrlfStripLogSanitizers(code));
       // cognium-dev#293: the same strip, but living in a user-defined helper.
       credit(findCrlfWrapperFunctionSanitizers(code, 'java'));
@@ -3975,9 +3978,12 @@ function findPythonAssignmentSources(sourceCode: string, language: string): Tain
     // produced nothing. The file was detected purely by proximity to an
     // unrelated parameter.
     //
-    // Single-target only, matching `buildPythonTaintedVars`; a tuple target
-    // (`for k, v in …`) is left alone rather than guessing which half carries
-    // the taint.
+    // A tuple target (`for k, v in …`) gives a source for each half that
+    // `pythonTupleLoopTargets` can tell to be a part of the request.
+    for (const { name, from } of pythonTupleLoopTargets(line)) {
+      const type = PYTHON_TAINTED_PATTERNS.find(p => p.pattern.test(from))?.type;
+      if (type) sources.push({ type, location: `for ${name} in ${from.trim().substring(0, 50)}`, severity: 'high', line: lineNumber, confidence: 0.95, variable: name });
+    }
     const forTargetMatch = line.match(/^\s*for\s+([\p{L}\p{N}_]+)\s+in\s+(.+?)\s*:\s*$/u);
     if (forTargetMatch) {
       const [, iterVar, iterExpr] = forTargetMatch;
@@ -4536,6 +4542,11 @@ export function buildPythonTaintedVars(
       const isPropagated = [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(iterExpr));
       if (isDirectSource || isPropagated) tainted.set(iterVar, i + 1);
       continue;
+    }
+
+    for (const { name, from } of pythonTupleLoopTargets(line)) {
+      if (PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(from))
+        || [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(from))) tainted.set(name, i + 1);
     }
 
     const assignMatch = line.match(/^\s*([\p{L}\p{N}_]+)\s*=\s*(.+)$/u);
@@ -16996,12 +17007,13 @@ export function findJavaSpringReturnXSSSinks(
   for (const t of types) {
     const ann = t.annotations ?? [];
     const isRest = ann.some(a => /^RestController\b/.test(a));
-    if (!isRest && !ann.some(a => /^Controller\b/.test(a))) continue;
+    const isController = isRest || ann.some(a => /^Controller\b/.test(a));
+    if (!isController && !t.methods.some(bindsRequestParameter)) continue;
     const classProduces = springProducesValue(ann);
     const classBody = isRest || ann.some(a => /^ResponseBody\b/.test(a));
 
     for (const m of t.methods) {
-      if (!m.annotations.some(a => SPRING_MAPPING_ANN.test(a))) continue;
+      if (!(isController && m.annotations.some(a => SPRING_MAPPING_ANN.test(a))) && !bindsRequestParameter(m)) continue;
       // Method-level produces overrides class-level; only non-HTML suppresses.
       const methodProduces = springProducesValue(m.annotations);
       const produces = methodProduces ?? classProduces;
@@ -17041,6 +17053,9 @@ export function findJavaSpringReturnXSSSinks(
         carriers.set(n, { sourceLine: from ? from[1].sourceLine : m.start_line, assignLine });
       }
 
+      const builders = buildersWithMarkup(lines.slice(m.start_line - 1, m.end_line), new Set(carriers.keys()), javaExprLooksLikeHtml);
+      for (const [n, b] of builders) carriers.set(n, { sourceLine: carriers.get(b.from)!.sourceLine, assignLine: m.start_line + b.row });
+
       for (let i = m.start_line - 1; i < Math.min(m.end_line, lines.length); i++) {
         if (!/^\s*return\b/.test(lines[i] ?? '')) continue;
         let stmt = lines[i];
@@ -17066,9 +17081,9 @@ export function findJavaSpringReturnXSSSinks(
         const hit = [...carriers].find(([c, info]) => info.assignLine <= sinkLine && refers(expr, c));
         if (!hit) continue;
         const [name, info] = hit;
-        let htmlish = javaExprLooksLikeHtml(expr);
+        let htmlish = builders.has(name) || javaExprLooksLikeHtml(expr) || formatsMarkup(expr, bodyText);
         if (!htmlish && new RegExp(`^\\s*${esc(name)}\\s*$`).test(expr) && info.assignLine !== info.sourceLine) {
-          htmlish = javaExprLooksLikeHtml(lines[info.assignLine - 1] ?? '');
+          htmlish = javaExprLooksLikeHtml(lines[info.assignLine - 1] ?? '') || formatsMarkup(lines[info.assignLine - 1] ?? '', bodyText);
         }
         if (!htmlish) continue;
         // Suppress only when an xss sanitizer's operand is the returned carrier

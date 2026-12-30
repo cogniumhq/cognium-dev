@@ -93,6 +93,7 @@ import {
 import { applyConfidenceFilter } from './analysis/confidence-filter.js';
 import { applyLibraryApiSurfaceDowngrade } from './analysis/library-api-surface-downgrade.js';
 import { coalesceNoteLevelFindings } from './analysis/note-coalescer.js';
+import { rawTemplateFlows, rawTemplateProbe, rawTemplates } from './analysis/python-raw-templates.js';
 import { applyRequireEntryPath } from './analysis/require-entry-path.js';
 import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } from './analysis/constant-caller-gate.js';
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
@@ -2965,6 +2966,26 @@ async function analyzeProjectKeepingTrees(
     if (language === 'html' || language === 'vue') {
       const srcs = extractScriptSrcs(code);
       if (srcs.length > 0) scriptSrcsByPage.set(filePath, srcs);
+    }
+  }
+
+  // 1.4 — Python: a request value that a view hands to a template that prints it
+  //     raw (`{{ query|safe }}`). Only a view that names such a template is
+  //     analysed again, with the value in place of the call.
+  const rawPages = rawTemplates(files);
+  if (rawPages.length > 0) {
+    const codeOf = new Map(files.map(f => [f.filePath, f.code]));
+    for (const { file, analysis } of fileAnalyses) {
+      if (analysis.meta.language !== 'python') continue;
+      const probe = rawTemplateProbe(codeOf.get(file) ?? '', file, rawPages);
+      if (!probe) continue;
+      const ir = await analyze(probe.code, file, 'python', fileOptions);
+      const known = analysis.taint.flows ?? [];
+      const flows = rawTemplateFlows(ir.taint.flows ?? [], probe.rows, known);
+      if (flows.length === 0) continue;
+      const has = (line: number): boolean => analysis.taint.sinks.some(s => s.type === 'xss' && s.line === line);
+      analysis.taint.sinks = [...analysis.taint.sinks, ...ir.taint.sinks.filter(s => s.type === 'xss' && flows.some(f => f.sink_line === s.line) && !has(s.line))];
+      analysis.taint.flows = [...known, ...flows];
     }
   }
 

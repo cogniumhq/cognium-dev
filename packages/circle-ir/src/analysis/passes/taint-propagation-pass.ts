@@ -5693,6 +5693,16 @@ function detectExpressionScanFlows(
     return false;
   };
 
+  // Go: the value of `rows, err := db.Query(…)`, also in the header of an `if`
+  // (`if _, err := db.Exec(…); err != nil {`), without the names it is bound to.
+  const goAssignedText = (row: string): string => {
+    const line = row.trim();
+    const bound = /^(?:\}\s*else\s)?[\w.*[\]"', ]+(?::=|(?<![=!<>])=(?!=))/.exec(line);
+    const value = bound ? line.slice(bound[0].length) : line;
+    const test = value.lastIndexOf('; ');
+    return bound && /^(?:\}\s*else\s+)?(?:if|switch)\s/.test(line) && test >= 0 ? value.slice(0, test) : value;
+  };
+
   // cognium-dev #83: inline-source colocation.
   //
   // When a source expression is used INLINE as a sink argument — e.g.
@@ -5792,7 +5802,9 @@ function detectExpressionScanFlows(
         // Strip a possible declaration/assignment LHS: `TYPE var =` or
         // `var =`. Matches single `=` only (not ==, !=, <=, >=).
         const assignMatch = sinkCode.match(/^\s*(?:[A-Za-z_][\w.<>[\]\s,?]*\s+)?[A-Za-z_]\w*\s*=(?!=)\s*/);
-        const rhs = assignMatch ? sinkCode.slice(assignMatch[0].length) : sinkCode;
+        const rhs = language === 'go'
+          ? goAssignedText(sinkCode)
+          : assignMatch ? sinkCode.slice(assignMatch[0].length) : sinkCode;
         if (new RegExp(`\\b${sourceVar.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(rhs)) {
           continue;
         }
