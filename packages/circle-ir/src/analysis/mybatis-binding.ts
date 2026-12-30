@@ -130,9 +130,8 @@ export function dropBoundMapperCalls(
       });
       (bound ? dropped : kept).add(sink.line);
     }
-    for (const l of kept) dropped.delete(l);
     if (dropped.size === 0) continue;
-    const gone = (type: string, line: number): boolean => type === 'mybatis_mapper_call' && dropped.has(line);
+    const gone = (type: string, line: number): boolean => type === 'mybatis_mapper_call' && dropped.has(line) && !kept.has(line);
     // In place: the project graph holds the same arrays.
     for (let i = taint.sinks.length - 1; i >= 0; i--) {
       if (gone(taint.sinks[i].type, taint.sinks[i].line)) { taint.sinks.splice(i, 1); removed++; }

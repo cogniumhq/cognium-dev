@@ -29,6 +29,10 @@ const JAVA_NUMBER_READ = /[A-Za-z_]\w*(?:\.(?:get|orElseThrow|getAsInt|getAsLong
 const JAVA_NUMBER_TYPE = /^(?:int|long|short|byte|double|float|boolean|Integer|Long|Short|Byte|Double|Float|Boolean)$/;
 const JAVA_OPTIONAL_NUMBER = /^(?:Optional<(?:Integer|Long|Short|Boolean)>|Optional(?:Int|Long))$/;
 
+/** What follows a name that is set. */
+const JAVA_SET = /^\s*(\+?=)(?!=)/;
+const GO_SET = /^(?:[ \t]+string)?[ \t]*(\+=|:=|=(?!=))/;
+
 /** Deepest chain of constants made of constants that is followed. */
 const MAX_DEPTH = 5;
 
@@ -159,7 +163,7 @@ export function fixedQueryText(
       const line = code.lastIndexOf('\n', at) + 1;
       const before = code.slice(line, at);
       const after = code.slice(at + name.length, at + name.length + 200);
-      const set = (language === 'java' ? /^\s*(\+?=)(?!=)/ : /^(?:[ \t]+string)?[ \t]*(\+=|:=|=(?!=))/).exec(after);
+      const set = after.match(language === 'java' ? JAVA_SET : GO_SET);
       // Set together with others or through a pointer: `sql, args := …`, `Read(&sql)`.
       const other = language === 'go' && (/&\s*$/.test(before) || /^\s*,[^\n]*?:?=(?!=)/.test(after));
       if (!set && !other) continue;
