@@ -100,7 +100,7 @@ type Held = readonly [row: number, origin: ReadonlySet<string> | undefined];
 export class PythonDerivedArguments {
   private readonly lines: readonly string[];
   private guards: GuardedLines[] | undefined;
-  private readonly functions = new Map<number, { next: number; held: Map<string, ReadonlySet<string>>; rows: Map<string, Held[]> }>();
+  private readonly functions = new Map<number, { next: number; names: Map<string, Held[]> }>();
 
   constructor(private readonly code: string, private readonly sanitizersAt: (line: number) => readonly string[]) {
     this.lines = code.split('\n');
@@ -108,7 +108,9 @@ export class PythonDerivedArguments {
 
   /** `seeds`: the names bound from the request in the function, with the row. */
   holds(from: number, at: number, seeds: ReadonlyMap<string, number>, name: string): boolean {
-    const origin = this.originsBefore(from, at, seeds).get(name)?.filter(([row]) => row < at).at(-1)?.[1];
+    const names = this.originsBefore(from, at, seeds);
+    let origin: ReadonlySet<string> | undefined;
+    for (const [row, made] of names.get(name) ?? []) if (row < at) origin = made;
     return origin !== undefined && !this.isChecked(origin, from, at);
   }
 
@@ -119,14 +121,12 @@ export class PythonDerivedArguments {
    */
   private originsBefore(from: number, at: number, seeds: ReadonlyMap<string, number>): ReadonlyMap<string, readonly Held[]> {
     let read = this.functions.get(from);
-    if (!read) this.functions.set(from, read = { next: from, held: new Map(), rows: new Map() });
-    const { held, rows } = read;
+    if (!read) this.functions.set(from, read = { next: from, names: new Map() });
+    const { names } = read;
     const set = (name: string, row: number, origin: ReadonlySet<string> | undefined): void => {
-      if (origin) held.set(name, origin);
-      else if (!held.delete(name)) return;
-      const changes = rows.get(name);
+      const changes = names.get(name);
       if (changes) changes.push([row, origin]);
-      else rows.set(name, [[row, origin]]);
+      else if (origin) names.set(name, [[row, origin]]);
     };
     while (read.next < at) {
       const line = read.next;
@@ -145,16 +145,20 @@ export class PythonDerivedArguments {
       if (target !== undefined && !isSeed) {
         const sanitizers: string[] = [];
         for (let l = line; l <= last; l++) sanitizers.push(...this.sanitizersAt(l));
-        const names = new Set(held.keys());
-        if (holdsText(assign![3]!, names, sanitizers)) {
+        const held = new Map<string, ReadonlySet<string>>();
+        for (const [name, changes] of names) {
+          const origin = changes.at(-1)?.[1];
+          if (origin) held.set(name, origin);
+        }
+        if (holdsText(assign![3]!, new Set(held.keys()), sanitizers)) {
           const origin = new Set([target]);
-          for (const n of names) if (pythonMentions(assign![3]!, new Set([n]), [])) for (const o of held.get(n)!) origin.add(o);
+          for (const [n, made] of held) if (pythonMentions(assign![3]!, new Set([n]), [])) for (const o of made) origin.add(o);
           set(target, line, origin);
         } else if (assign![2] === '=' && !this.isInBranch(line, from)) set(target, line, undefined);
       }
       read.next = last + 1;
     }
-    return rows;
+    return names;
   }
 
   /** Is the row further in than the first row of the body? */
