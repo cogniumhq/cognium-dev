@@ -27,7 +27,7 @@ import { scanProjectLoginRateLimit } from './project-login-rate-limit.js';
 
 export { scanProjectLoginRateLimit, projectHasLoginDefence, LOGIN_RATE_LIMIT_RULE_ID } from './project-login-rate-limit.js';
 
-const RESOURCE_FILE_RE = /(?:\.(?:properties|plist|ya?ml)|(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|[^\\/]+\.env|pom\.xml|build\.gradle(?:\.kts)?|package\.json|requirements[\w.-]*\.txt|pyproject\.toml|Pipfile))$/i;
+const RESOURCE_FILE_RE = /(?:\.(?:properties|plist|ya?ml)|(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|[^\\/]+\.env|pom\.xml|build\.gradle(?:\.kts)?|package\.json|(?:openapi|swagger)[\w.-]*\.json|requirements[\w.-]*\.txt|pyproject\.toml|Pipfile))$/i;
 /** Lockfiles and other generated YAML: large, and never application config. */
 const RESOURCE_SKIP_RE = /(?:^|[\\/])(?:pnpm-lock\.ya?ml|yarn\.lock|[^\\/]*-lock\.ya?ml)$/i;
 const DOT_RESOURCE_RE = /^\.env(?:\.[\w.-]+)?$/i;

@@ -504,7 +504,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       if (ctx.language !== 'python') return undefined;
       if (!pyWebHandlers) {
         pyWebHandlers = new Map();
-        for (const fn of findPythonWebFunctions(ctx.code, ctx.graph.ir.types)) {
+        for (const fn of findPythonWebFunctions(ctx.code, ctx.graph.ir.types, { filePath: ctx.graph.ir.meta.file, resources: ctx.resources })) {
           if (fn.handler) pyWebHandlers.set(fn.method, new Set(fn.sources.map(src => src.variable!)));
         }
       }

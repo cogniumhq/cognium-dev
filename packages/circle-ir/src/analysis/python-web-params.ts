@@ -47,6 +47,11 @@
  *   Arguments:`, `class Input:`) or annotation is of a type Graphene converts
  *   to a value that is not text (`Int`, `Float`, `Boolean`, `Date`, `UUID`,
  *   an `Enum` declared in the file, lists of these).
+ * - **OpenAPI (Connexion).** A function an OpenAPI file names in `operationId`
+ *   (`api.users.get_user`) receives the path, query, form and body values of
+ *   the operation as arguments of the same name. Each is a source unless the
+ *   file gives it a type that is converted (`integer`, `number`, `boolean`) or
+ *   a list of allowed values.
  *
  * Every source names its parameter (`variable`) and enclosing function
  * (`in_method`), so the data-flow seed covers that binding only.
@@ -56,6 +61,7 @@
  */
 
 import type { CircleIR, SourceType, TaintSource, TypeInfo, MethodInfo } from '../types/index.js';
+import { openApiHandlerLookup } from './openapi-handlers.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from './python-class-views.js';
 
 // ---------------------------------------------------------------------------
@@ -866,12 +872,49 @@ function findGrapheneFunctions(code: string, lines: string[], types: TypeInfo[])
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// OpenAPI
+// ---------------------------------------------------------------------------
+
+/** What of the project, besides the text of the file, says how a function is called. */
+export interface PythonWebContext {
+  filePath: string;
+  /** Project resource files, where the OpenAPI specifications are. */
+  resources?: ReadonlyMap<string, string>;
+}
+
+/** The class a method is declared in; null for a function of the module. */
+const classNameOf = (type: TypeInfo): string | null => (type.name === '<module>' ? null : type.name);
+
+function findOpenApiFunctions(lines: string[], types: TypeInfo[], ctx: PythonWebContext): PythonWebFunction[] {
+  const handlersFor = openApiHandlerLookup(ctx.resources);
+  const out: PythonWebFunction[] = [];
+  for (const type of types) {
+    for (const method of type.methods) {
+      const operations = handlersFor(ctx.filePath, classNameOf(type), method.name);
+      const sig = operations.length > 0 ? readSignature(lines, method.start_line) : null;
+      if (!sig) continue;
+      const sources: TaintSource[] = [];
+      for (const p of sig.params) {
+        // Operations may share a handler; the argument is text when it is in one.
+        const kinds = p.special
+          ? operations.flatMap(o => (p.doubleStar && p.name ? [...o.args.values()] : []))
+          : operations.map(o => o.args.get(p.name));
+        const source = kinds.includes('text') ? 'http_param' : kinds.includes('file') ? 'file_input' : undefined;
+        if (source) sources.push(paramSource(source, `${OPENAPI_LOCATION} '${p.name}' in ${method.name}`, p, method, sig));
+      }
+      out.push({ method, handler: true, sources });
+    }
+  }
+  return out;
+}
+
 /**
  * True for a method GraphQL runs for a query: a resolver or mutation of a class
  * in a file that imports Graphene, or a function a field names with `resolver=`
  * (known by the sources of its arguments).
  */
-export function isGrapheneEntryMethod(ir: CircleIR, type: TypeInfo, method: MethodInfo): boolean {
+function isGrapheneEntryMethod(ir: CircleIR, type: TypeInfo, method: MethodInfo): boolean {
   if (!ir.imports.some(i => /^graphene(?:_\w+)?(?:\.|$)/.test(i.from_package ?? i.imported_name))) return false;
   if (type.name !== '<module>') {
     return method.name.startsWith('resolve_') || GRAPHENE_MUTATION_METHODS.has(method.name);
@@ -881,6 +924,18 @@ export function isGrapheneEntryMethod(ir: CircleIR, type: TypeInfo, method: Meth
     s.location.startsWith(`${GRAPHENE_LOCATION} '`));
 }
 
+/**
+ * Test for the Python methods a framework runs for a request though nothing on
+ * the method says so: Graphene resolvers, and functions an OpenAPI file names.
+ */
+export function pythonWebEntryTest(
+  resources: ReadonlyMap<string, string> | undefined,
+): (filePath: string, ir: CircleIR, type: TypeInfo, method: MethodInfo) => boolean {
+  const handlersFor = openApiHandlerLookup(resources);
+  return (filePath, ir, type, method) =>
+    isGrapheneEntryMethod(ir, type, method) || handlersFor(filePath, classNameOf(type), method.name).length > 0;
+}
+
 // ---------------------------------------------------------------------------
 // Shared
 // ---------------------------------------------------------------------------
@@ -888,6 +943,7 @@ export function isGrapheneEntryMethod(ir: CircleIR, type: TypeInfo, method: Meth
 const FASTAPI_LOCATION = 'FastAPI parameter';
 const WEBARGS_LOCATION = 'webargs parameter';
 const GRAPHENE_LOCATION = 'GraphQL argument';
+const OPENAPI_LOCATION = 'OpenAPI parameter';
 
 /**
  * Names of the catch-all `**kwargs` parameters of the function whose `def` is
@@ -908,7 +964,7 @@ export function isPythonWebParamSource(source: { location?: string; variable?: s
   const loc = source.location ?? '';
   return source.variable !== undefined &&
     (loc.startsWith(`${FASTAPI_LOCATION} '`) || loc.startsWith(`${WEBARGS_LOCATION} '`) ||
-      loc.startsWith(`${GRAPHENE_LOCATION} '`));
+      loc.startsWith(`${GRAPHENE_LOCATION} '`) || loc.startsWith(`${OPENAPI_LOCATION} '`));
 }
 
 function* allFunctions(types: TypeInfo[]): Generator<MethodInfo> {
@@ -939,7 +995,7 @@ function paramSource(
 export interface PythonWebFunction {
   method: MethodInfo;
   /**
-   * True for a FastAPI route handler, a webargs-decorated view or a Graphene resolver: every
+   * True for a FastAPI route handler, a webargs-decorated view, a Graphene resolver or an OpenAPI handler: every
    * parameter that is request input is in `sources`, so a parameter that is
    * not (`request`, a `Depends(...)` value) carries no request data.
    */
@@ -950,21 +1006,23 @@ export interface PythonWebFunction {
 
 /**
  * FastAPI route handlers, functions with FastAPI parameter markers,
- * webargs-decorated views and Graphene resolvers in one Python file.
+ * webargs-decorated views, Graphene resolvers and OpenAPI handlers in one
+ * Python file.
  */
-export function findPythonWebFunctions(code: string, types: TypeInfo[]): PythonWebFunction[] {
+export function findPythonWebFunctions(code: string, types: TypeInfo[], ctx?: PythonWebContext): PythonWebFunction[] {
   const lines = code.split('\n');
   return [
     ...findFastApiFunctions(code, lines, types),
     ...findWebargsFunctions(code, lines, types),
     ...findGrapheneFunctions(code, lines, types),
+    ...(ctx ? findOpenApiFunctions(lines, types, ctx) : []),
   ];
 }
 
 /**
- * Parameter sources for FastAPI route handlers, webargs-decorated views and
- * Graphene resolvers in one Python file. See the module comment for what counts.
+ * Parameter sources for FastAPI route handlers, webargs-decorated views,
+ * Graphene resolvers and OpenAPI handlers in one Python file. See the module comment for what counts.
  */
-export function findPythonWebParamSources(code: string, types: TypeInfo[]): TaintSource[] {
-  return findPythonWebFunctions(code, types).flatMap(f => f.sources);
+export function findPythonWebParamSources(code: string, types: TypeInfo[], ctx?: PythonWebContext): TaintSource[] {
+  return findPythonWebFunctions(code, types, ctx).flatMap(f => f.sources);
 }

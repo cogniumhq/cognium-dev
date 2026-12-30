@@ -5860,6 +5860,12 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       }
     }
 
+    // Stage 18c — Python: `select(Model)` is a query of SQLAlchemy or another
+    // builder; only the elementpath library has a `select` that reads XPath.
+    if (language === 'python' && !/\belementpath\b/.test(ctx.code)) {
+      filtered = filtered.filter(sink => sink.type !== 'xpath_injection' || sink.method !== 'select');
+    }
+
     // Stage 19 — Python sql_injection regex-allowlist-quoter wrapper
     // suppression. (cognium-dev #215 — Sprint 53; port of Java Stage 15)
     //
