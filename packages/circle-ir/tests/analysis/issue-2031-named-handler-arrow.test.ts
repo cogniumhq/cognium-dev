@@ -28,4 +28,37 @@ describe('issue #2031 named expression-bodied Express handler', () => {
   it('reports command_injection for q.query.dir inside const h = (q, r) => …', async () => {
     expect(await commandInjectionLines(vulnerable)).toEqual([4]);
   });
+
+  it('reports when the arrow body continues on the next line', async () => {
+    const code = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+const h = (q, r) =>
+  exec('ls ' + q.query.dir);
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(code)).toEqual([5]);
+  });
+
+  it('reports when the handler is export const', async () => {
+    const code = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+export const h = (q, r) => exec('ls ' + q.query.dir);
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(code)).toEqual([4]);
+  });
+
+  it('reports when the named handler uses a multi-line block body', async () => {
+    const code = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+const h = (q, r) => {
+  exec('ls ' + q.query.dir);
+};
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(code)).toEqual([5]);
+  });
 });
