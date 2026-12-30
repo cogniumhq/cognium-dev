@@ -215,6 +215,8 @@ import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
 import { scanProjectResources, scanProjectLoginRateLimit } from './analysis/project-resources.js';
 import { scanProjectRecordOwner, RECORD_OWNER_PASS } from './analysis/project-record-owner.js';
+import { dropBoundMapperCalls } from './analysis/mybatis-binding.js';
+import { dropPathsCheckedByProjectHelpers } from './analysis/java-path-check.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion, springVersionVerdict } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
 import { WeakHashPass } from './analysis/passes/weak-hash-pass.js';
@@ -2978,6 +2980,12 @@ async function analyzeProjectKeepingTrees(
   projectGraph.resolver.setSourceLines(sourceLinesByFile);
   dropEscapesToProjectCallees(fileAnalyses, projectGraph);
 
+  // 1.51 — Java: a path a helper of another file confines to its directory, and
+  //     a mapper call whose SQL binds every value, are no sinks. Before the
+  //     cross-file phase, so no path is followed to them.
+  dropPathsCheckedByProjectHelpers(fileAnalyses, sourceLinesByFile);
+  dropBoundMapperCalls(fileAnalyses, options.resources);
+
   // 1.52 — JS/TS, Python: a project whose only database is asked in SQL has no
   //     query objects to inject an operator into.
   if (fileAnalyses.some(f => f.analysis.taint.sinks.some(k => k.type === 'nosql_injection'))) {
@@ -3087,7 +3095,7 @@ async function analyzeProjectKeepingTrees(
     gateProjectFramingFindings(fileAnalyses, sourceLinesByFile, options.resources);
   }
   if (!disabledPasses.includes('spring4shell')) {
-    gateSpring4ShellByVersion(fileAnalyses, options.resources);
+    gateSpring4ShellByVersion(fileAnalyses, options.resources, sourceLinesByFile);
   }
 
   // 3. Import-graph analysis (circular deps + orphan modules)

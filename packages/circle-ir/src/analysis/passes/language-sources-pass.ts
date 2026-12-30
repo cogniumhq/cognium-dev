@@ -27,6 +27,7 @@ import type { TaintMatcherResult } from './taint-matcher-pass.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import { attachSourceLineCode } from '../taint-matcher.js';
 import { javaReplaceCrLfCoverage } from '../java-crlf-strip.js';
+import { javaOwnPathCheckLines } from '../java-path-check.js';
 import { javaCallArgument, javaCanonicalBaseLacksSeparator } from '../java-canonical-prefix.js';
 import { findGoStringsReplacerSanitizers } from '../go-strings-replacer.js';
 import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js';
@@ -956,6 +957,13 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       // cognium-dev#269: `!file.getCanonicalPath().startsWith(base)` reject
       // guard (the java.io.File OWASP-recommended containment defence).
       credit(findJavaCanonicalPathStartsWithGuardSanitizers(code));
+      // The same check in a helper: `checkInside(root, path);`.
+      credit([...javaOwnPathCheckLines(code, types, graph.ir.meta.package)].map(line => ({
+        type: 'java_path_check_helper',
+        method: 'startsWith',
+        line,
+        sanitizes: ['path_traversal', 'external_taint_escape'],
+      })));
       // cognium-dev#293: `if (!Set.of("a", "b").contains(key)) throw` allow-list guard.
       credit(findJavaLiteralAllowlistGuardSanitizers(code));
       // cognium-dev#668: `!<literal set>.contains(cls)` reject guard before reflection.
