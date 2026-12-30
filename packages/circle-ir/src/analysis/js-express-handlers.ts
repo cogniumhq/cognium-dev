@@ -19,7 +19,7 @@
 import type { CircleIR } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { defaultExportName } from './js-default-export.js';
-import { closing, functionBodies, lineStarts } from './js-source-text.js';
+import { closing, functionBodies, lineOf, lineStarts } from './js-source-text.js';
 import { resolveJsRelativeModule } from './js-project-modules.js';
 
 const VERBS = new Set(['get', 'post', 'put', 'patch', 'delete', 'all', 'head', 'options']);
@@ -226,6 +226,29 @@ function normalizeParamList(params: string): string {
   return params.replace(/\s+/g, ' ').trim();
 }
 
+/** `const h = (q, r) => expr` — no `{` body for {@link functionBodies}. */
+function expressionArrowNamedHandler(
+  code: string,
+  localName: string,
+  params: string,
+): { startLine: number; endLine: number } | undefined {
+  const norm = normalizeParamList(params);
+  const id = localName.replace(/[$]/g, '\\$&');
+  const re = new RegExp(
+    String.raw`(?:^|[;\n])\s*(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
+    'm',
+  );
+  const m = re.exec(code);
+  if (!m?.[1] || normalizeParamList(m[1]) !== norm) return undefined;
+  const starts = lineStarts(code);
+  const startLine = lineOf(starts, m.index!);
+  const afterArrow = code.indexOf('=>', m.index!) + 2;
+  let end = afterArrow;
+  while (end < code.length && code[end] !== '\n' && code[end] !== ';') end++;
+  const endLine = lineOf(starts, Math.max(afterArrow, end - 1));
+  return { startLine, endLine: Math.max(startLine, endLine) };
+}
+
 function handlerBodyForNamedRef(
   masked: string,
   bodies: ReturnType<typeof functionBodies>,
@@ -282,7 +305,12 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
     const name = aliasedExpressRequestParam(params);
     if (!name) continue;
     const fn = handlerBodyForNamedRef(masked, bodies, local, params);
-    if (fn) add(name, fn.startLine, fn.endLine);
+    if (fn) {
+      add(name, fn.startLine, fn.endLine);
+      continue;
+    }
+    const expr = expressionArrowNamedHandler(code, local, params);
+    if (expr) add(name, expr.startLine, expr.endLine);
   }
 
   return out;
