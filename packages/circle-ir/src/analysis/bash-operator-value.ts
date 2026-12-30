@@ -11,9 +11,10 @@
  * fills (`QUERY_STRING`, `GITHUB_HEAD_REF`) is a "no". So is the script's own
  * argument in a CGI program, where the web server passes the request in it.
  *
- * `read -p` is the one thing the two answers differ in: it shows a prompt only
- * on a terminal, so its answer is typed by whoever runs the script. It counts
- * for {@link BashOperatorValues.isTyped} and not for `isOperators`.
+ * {@link BashOperatorValues.isTheirs} asks for less: that nobody but the person
+ * who runs the script, or the owner of the machine, can choose the value. It
+ * also takes the answer to `read -p`, which shows a prompt only on a terminal,
+ * and what a command tells about the machine (`timedatectl`, `cat /etc/TZ`).
  */
 import type { CallInfo, CircleIR, TaintSink } from '../types/index.js';
 import { OPERATOR_INPUT_TAG, TOOL_ARGUMENTS_TAG } from './tool-arguments.js';
@@ -41,8 +42,24 @@ const PURE_COMMANDS: ReadonlySet<string> = new Set([
   'cd', 'pwd', 'dirname', 'basename', 'realpath', 'readlink', 'echo', 'printf', 'tr', 'date', 'uname', 'whoami', 'id', 'mktemp', 'hostname', 'nproc',
 ]);
 
-/** What a text is made of: names to follow, and whether something in it is unknown. */
-interface Parts { names: string[]; unknown: boolean }
+/** Commands that tell about the machine, and filters for what they print. */
+const MACHINE_COMMANDS: ReadonlySet<string> = new Set([
+  ...PURE_COMMANDS, 'timedatectl', 'hostnamectl', 'localectl', 'locale', 'lsb_release', 'getconf', 'getent', 'command', 'which', 'type', 'arch', 'dpkg-architecture',
+  'groups', 'lscpu', 'lsblk', 'df', 'du', 'free', 'stat', 'seq', 'uuidgen', 'ip', 'ifconfig', 'true',
+]);
+const FILTERS: ReadonlySet<string> = new Set(['cat', 'grep', 'egrep', 'sed', 'awk', 'cut', 'head', 'tail', 'sort', 'uniq', 'wc', 'rev']);
+
+/** Does `$(…)` tell about the machine? A filter at its start has to read a file of the system. */
+function tellsAboutMachine(inner: string): boolean {
+  if (/[<>`]/.test(inner)) return false;
+  return inner.split(/&&|\|\||;|\n/).every(list => list.split('|').every((part, i) => {
+    const name = /^\s*(?:[A-Za-z_]\w*=\S*\s+){0,5}([\w.-]*)/.exec(part)?.[1] ?? '';
+    return MACHINE_COMMANDS.has(name) || (FILTERS.has(name) && (i > 0 || /\s\/(?:etc|proc|sys)\//.test(part)));
+  }));
+}
+
+/** What a text is made of: names to follow, whether something in it is unknown, and whether something only the machine tells is. */
+interface Parts { names: string[]; unknown: boolean; machine: boolean }
 
 const ALL_ARGUMENTS = '@';
 const inFunction = (fn: string | null | undefined, name: string): string => `${fn ?? ''}\u0000${name}`;
@@ -95,7 +112,7 @@ function addName(name: string, fn: string | null | undefined, out: Parts): void 
 }
 
 /** The names a word or a list of words reads, seen from inside function `fn`. */
-function partsOf(text: string, fn: string | null | undefined, out: Parts = { names: [], unknown: false }): Parts {
+function partsOf(text: string, fn: string | null | undefined, out: Parts = { names: [], unknown: false, machine: false }): Parts {
   let quoted = false;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
@@ -117,7 +134,11 @@ function partsOf(text: string, fn: string | null | undefined, out: Parts = { nam
       // `$(( … ))` is a number.
       if (!(inner.startsWith('(') && inner.endsWith(')'))) {
         const commands = inner.split(/&&|\|\|?|;|\n/).map(s => s.trim());
-        if (/[<>`]/.test(inner.replace(/2>\s*(?:\/dev\/null|&1)/g, '')) || !commands.every(s => PURE_COMMANDS.has(/^\w*/.exec(s)![0]))) out.unknown = true;
+        const quiet = inner.replace(/2>\s*(?:\/dev\/null|&1)/g, '');
+        if (/[<>`]/.test(quiet) || !commands.every(s => PURE_COMMANDS.has(/^\w*/.exec(s)![0]))) {
+          if (tellsAboutMachine(quiet)) out.machine = true;
+          else out.unknown = true;
+        }
         partsOf(inner, fn, out);
       }
       i = end;
@@ -149,9 +170,9 @@ const FOR_RE = /\bfor[ \t]+([A-Za-z_]\w*)(?:[ \t]+in\b([^;\n]*))?/g;
 export class BashOperatorValues {
   /** What each name is given, over the whole file. */
   private readonly madeOf = new Map<string, Set<string>>();
-  /** Names with a value that is not the operator's; `prompts` are typed at a prompt. */
+  /** Names with a value that is not the operator's; `local` are typed at a prompt, or told by the machine. */
   private readonly foreign = new Set<string>();
-  private readonly prompts = new Set<string>();
+  private readonly local = new Set<string>();
   private readonly written = new Set<string>();
   private readonly functions = new Map<string, { from: number; to: number; renumbers: boolean }>();
   /** Any variable may have been written in a way that is not seen. */
@@ -177,8 +198,8 @@ export class BashOperatorValues {
     return this.known(text, fn, false);
   }
 
-  /** The same, or typed at a prompt of the script. */
-  isTyped(text: string, fn: string | null | undefined): boolean {
+  /** Chosen by the person who runs the script or by the owner of the machine. */
+  isTheirs(text: string, fn: string | null | undefined): boolean {
     return this.known(text, fn, true);
   }
 
@@ -192,18 +213,19 @@ export class BashOperatorValues {
     return false;
   }
 
-  private known(text: string, fn: string | null | undefined, typed: boolean): boolean {
+  private known(text: string, fn: string | null | undefined, theirs: boolean): boolean {
     if (this.unknownWrites) return false;
     const parts = partsOf(text, fn);
-    return !parts.unknown && parts.names.every(n => {
+    return !parts.unknown && (theirs || !parts.machine) && parts.names.every(n => {
       this.define(n);
-      return !this.foreign.has(n) && (typed || !this.prompts.has(n));
+      return !this.foreign.has(n) && (theirs || !this.local.has(n));
     });
   }
 
   private give(name: string, text: string, fn: string | null | undefined): void {
     const parts = partsOf(text, fn);
     if (parts.unknown) this.foreign.add(name);
+    if (parts.machine) this.local.add(name);
     this.make(name, parts.names);
   }
 
@@ -283,7 +305,7 @@ export class BashOperatorValues {
         for (const n of names) {
           if (!/^[A-Za-z_]\w*$/.test(n)) return this.dynamicWrite();
           this.written.add(n);
-          (typed ? this.prompts : this.foreign).add(n);
+          (typed ? this.local : this.foreign).add(n);
         }
         return;
       }
@@ -359,7 +381,7 @@ export class BashOperatorValues {
         else readBy.set(n, [name]);
       }
     }
-    for (const marked of [this.foreign, this.prompts]) {
+    for (const marked of [this.foreign, this.local]) {
       const queue = [...marked];
       for (let n; (n = queue.pop()) !== undefined;) {
         for (const by of readBy.get(n) ?? []) {

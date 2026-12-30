@@ -65,6 +65,14 @@ describe('Bash: a tainted word that starts no command', () => {
       'ask "Port" "8000"', 'PORT=$result', 'sed -i "s/8000/$PORT/" app.conf')).toEqual([]);
   });
 
+  it('what the machine tells about itself', async () => {
+    expect(await ran('zone=$(timedatectl show -p Timezone --value)', 'x="$1$zone"', 'sed -i "s/UTC/$x/" app.conf')).toEqual([]);
+    expect(await ran('x=$(cat /etc/TZ)', 'sed -i "s/UTC/$x/" app.conf')).toEqual([]);
+    expect(await ran('x=$(cat upload.txt)', 'sed -i "s/UTC/$x/" app.conf')).not.toEqual([]);
+    expect(await ran('x=$(cat /etc/TZ; curl -s https://example.com/v)', 'sed -i "s/UTC/$x/" app.conf')).not.toEqual([]);
+    expect(await ran('x="$1$(git log -1 --format=%s)"', 'sed -i "s/UTC/$x/" app.conf')).not.toEqual([]);
+  });
+
   it('a function whose name holds a dot or a colon has its own arguments', async () => {
     const r = await analyze('#!/bin/bash\napp.install() {\n  setup $1\n}\nlog::info() {\n  setup $1\n}\napp.install a\nlog::info b\n', 'job.sh', 'bash');
     expect(r.taint.sources).toEqual([]);

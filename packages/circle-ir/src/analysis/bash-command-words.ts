@@ -142,7 +142,7 @@ export function bashWordStartsNothing(call: CallInfo, at: number, values: () => 
   const word = words[at];
   if (word === undefined || word.length < 2 || !word.startsWith('"') || !word.endsWith('"')) return false;
   const fn = call.in_method;
-  const typed = (): boolean => values().isTyped(word, fn);
+  const theirs = (): boolean => values().isTheirs(word, fn);
   const command = commandAround(call.method_name, words, at);
 
   if (ALL_ARGUMENTS_RE.test(word)) {
@@ -150,7 +150,7 @@ export function bashWordStartsNothing(call: CallInfo, at: number, values: () => 
     const ran = [own, ...words.slice(0, at).filter(isLiteral).map(programName)];
     if (ran.some(n => RUN_THEIR_TEXT.has(n) || n === 'find')) return false;
     if (ran.some(n => SHELLS.has(n) || INTERPRETER_RE.test(n)) && words.slice(0, at).some(w => /^["']?-\w*[ce]/.test(w))) return false;
-    return typed();
+    return theirs();
   }
   if (command.kind !== 'program') return false;
   const { name, before } = command;
@@ -162,8 +162,8 @@ export function bashWordStartsNothing(call: CallInfo, at: number, values: () => 
   if (/^(?:g?sed|[gmn]?awk)$/.test(name)) {
     // The program of `sed` or `awk` can start commands. A file named after it is no part of the program.
     const program = before.findIndex((w, i) => /^'/.test(w) && !/^-(?:v|F|f|i)$/.test(before[i - 1] ?? ''));
-    if (program >= 0 && !before.some(w => /^-\w*f/.test(w)) && !/^-(?:e|v|f)$/.test(previous ?? '')) return !mayBeOption || !name.endsWith('sed') || typed();
-    return name.endsWith('sed') && typed();
+    if (program >= 0 && !before.some(w => /^-\w*f/.test(w)) && !/^-(?:e|v|f)$/.test(previous ?? '')) return !mayBeOption || !name.endsWith('sed') || theirs();
+    return name.endsWith('sed') && theirs();
   }
   if (name === 'find') return before.length === 0 && !several;
   if (RUN_THEIR_TEXT.has(name)) return false;
@@ -175,11 +175,11 @@ export function bashWordStartsNothing(call: CallInfo, at: number, values: () => 
     if (before.some(w => /^(?:-c$|--config-env|--exec-path)/.test(w))) return false;
     if (sub !== undefined && GIT_SUBCOMMANDS.has(sub)) return true;
     // `"$x"` in place of the subcommand may name an alias.
-    if (sub === undefined && !typed()) return false;
+    if (sub === undefined && !theirs()) return false;
   }
-  if (OPTIONS_RUN_PROGRAMS.has(name)) return (!mayBeOption && !(previous !== undefined && isOption(previous)) && !body.includes('=')) || typed();
+  if (OPTIONS_RUN_PROGRAMS.has(name)) return (!mayBeOption && !(previous !== undefined && isOption(previous)) && !body.includes('=')) || theirs();
   if (NAMED_AS_RUNNER_RE.test(name) && name !== './self') return false;
-  return !mayBeOption || typed();
+  return !mayBeOption || theirs();
 }
 
 /**
