@@ -13,7 +13,8 @@ import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
 import { SHELL_OPTION_ON } from './js-spawn-argv.js';
 import { jsHelperReturnsNoParam, jsHelperReturnsNumber } from './js-helper-return.js';
 import type { ArgumentInfo, CallInfo, MethodInfo, TypeInfo, ImportInfo, TaintSource, TaintSink, TaintSanitizer, Taint, SourceType, SinkType, SupportedLanguage } from '../types/index.js';
-import { javaWikiTagInheritedContextReceiver } from './passes/language-sources-pass.js';
+import { javaWikiTagInheritedContextReceiver, JS_REQUEST_MEMBERS } from './passes/language-sources-pass.js';
+import { expressHandlerRequestParamNames } from './js-express-handlers.js';
 import { isJavaNonTextParamType } from './java-param-types.js';
 import { DOM_ASSIGNMENT_SINK_METHODS, isProvablyLiteralExpression } from './literal-expression.js';
 import type { TaintConfig, SourcePattern, SinkPattern, SanitizerPattern } from '../types/config.js';
@@ -761,6 +762,7 @@ function findSources(
   const hasPropertyPatterns = propertyPatterns.length > 0;
 
   const jsCode = (language === 'javascript' || language === 'typescript') && sourceLines ? sourceLines.join('\n') : undefined;
+  const expressArgPatterns = jsCode ? expressHandlerArgumentContainedPatterns(jsCode) : [];
   const noParamHelper = new Map<string, boolean>();
   for (const call of calls) {
     // #992: a request value passed to a same-file helper that returns none of
@@ -773,7 +775,11 @@ function findSources(
     }
     for (const arg of call.arguments) {
       if (arg.expression) {
-        const taintCheck = isJavaScriptTaintedArgument(arg.expression, hasPropertyPatterns ? patterns : undefined);
+        const taintCheck = isJavaScriptTaintedArgument(
+          arg.expression,
+          hasPropertyPatterns ? patterns : undefined,
+          expressArgPatterns,
+        );
         if (taintCheck.isTainted && taintCheck.sourceType) {
           const location = `${arg.expression} in ${call.in_method || 'anonymous'}`;
           // cognium-dev #900 S2 — multiple `req.query.*` / `req.params.*` on one
@@ -3983,9 +3989,23 @@ function compileJsSourcePatterns(sourcePatterns: SourcePattern[]): CompiledJsSou
  * This handles patterns like req.params.id, req.query.name, req.body.data
  * Also handles binary expressions like 'str' + req.params.id
  */
+function expressHandlerArgumentContainedPatterns(jsCode: string): CompiledJsSourcePatterns['contained'] {
+  const reqMembers = JS_REQUEST_MEMBERS.get('req');
+  if (!reqMembers) return [];
+  const out: CompiledJsSourcePatterns['contained'] = [];
+  for (const name of expressHandlerRequestParamNames(jsCode)) {
+    const esc = name.replace(/[$]/g, '\\$&');
+    for (const [member, sourceType] of reqMembers) {
+      out.push({ pattern: new RegExp(String.raw`\b${esc}\.${member}\b`), sourceType });
+    }
+  }
+  return out;
+}
+
 function isJavaScriptTaintedArgument(
   argExpression: string,
-  sourcePatterns?: SourcePattern[]
+  sourcePatterns?: SourcePattern[],
+  extraContained: CompiledJsSourcePatterns['contained'] = [],
 ): { isTainted: boolean; sourceType: SourceType | null } {
   // H1 (#254 3.171.0): compile once and reuse. See CompiledJsSourcePatterns.
   let compiled: CompiledJsSourcePatterns;
@@ -4008,7 +4028,7 @@ function isJavaScriptTaintedArgument(
   }
 
   // Then check contained patterns (binary expressions like 'str' + req.params.id)
-  for (const { pattern, sourceType } of compiled.contained) {
+  for (const { pattern, sourceType } of [...compiled.contained, ...extraContained]) {
     if (pattern.test(argExpression)) {
       return { isTainted: true, sourceType };
     }

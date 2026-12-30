@@ -19,7 +19,7 @@
 import type { CircleIR } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { defaultExportName } from './js-default-export.js';
-import { closing } from './js-source-text.js';
+import { closing, functionBodies, lineStarts } from './js-source-text.js';
 import { resolveJsRelativeModule } from './js-project-modules.js';
 
 const VERBS = new Set(['get', 'post', 'put', 'patch', 'delete', 'all', 'head', 'options']);
@@ -148,6 +148,98 @@ export function expressRegistrations(code: string, maskedCode?: string): Express
     }
   }
   return out;
+}
+
+function splitTopLevelParams(list: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i]!;
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ',' && depth === 0) {
+      out.push(list.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  out.push(list.slice(start).trim());
+  return out.filter((p) => p.length > 0);
+}
+
+/** The first simple identifier parameter of a parameter list (not destructuring). */
+function plainFirstParam(params: string): string | undefined {
+  const first = splitTopLevelParams(params)[0] ?? '';
+  if (first.startsWith('{') || first.startsWith('[')) return undefined;
+  const m = /^([A-Za-z_$][\w$]*)/.exec(first.trim());
+  return m?.[1];
+}
+
+function namedHandlerParamList(code: string, localName: string): string | undefined {
+  const id = localName.replace(/[$]/g, '\\$&');
+  const patterns = [
+    new RegExp(String.raw`function\s+${id}\s*\(([^)]*)\)`),
+    new RegExp(String.raw`(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?function\s*\*?\s*\(([^)]*)\)`),
+    new RegExp(String.raw`(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`),
+  ];
+  for (const re of patterns) {
+    const m = re.exec(code);
+    if (m?.[1]) return m[1];
+  }
+  return undefined;
+}
+
+export interface ExpressHandlerRequestParam {
+  /** First parameter name of a registered Express handler when it is not `req` / `request` / `ctx`. */
+  name: string;
+  /** 1-based line of the handler's opening. */
+  line: number;
+}
+
+/**
+ * cognium-dev#2022 — Express handlers may name the request object anything
+ * (`(q, res) => …`, `function h(q, r)`). Member reads on that name (`q.query`)
+ * are the same client data as on `req`.
+ */
+export function expressHandlerRequestParams(code: string, maskedCode?: string): ExpressHandlerRequestParam[] {
+  const masked = maskedCode ?? maskLiterals(code);
+  if (!/\.\s*(?:get|post|put|patch|delete|all|head|options|use)\s*\(/.test(code)) return [];
+  const starts = lineStarts(code);
+  const bodies = functionBodies(masked, starts);
+  const regs = expressRegistrations(code, masked);
+  const out: ExpressHandlerRequestParam[] = [];
+  const seen = new Set<string>();
+
+  const add = (name: string, line: number): void => {
+    if (!name || /^(?:req|request|ctx|res|response|next)$/.test(name) || seen.has(name)) return;
+    seen.add(name);
+    out.push({ name, line });
+  };
+
+  for (const [s, e] of regs.inline) {
+    const fn = bodies.filter((b) => b.open >= s && b.open < e).sort((a, b) => a.open - b.open)[0];
+    if (!fn) continue;
+    const name = plainFirstParam(fn.params);
+    if (name) add(name, fn.startLine);
+  }
+
+  for (const ref of regs.refs) {
+    const local = ref.includes('.') ? ref.slice(ref.lastIndexOf('.') + 1) : ref;
+    const params = namedHandlerParamList(code, local);
+    if (!params) continue;
+    const name = plainFirstParam(params);
+    if (!name) continue;
+    const re = new RegExp(String.raw`\b${local.replace(/[$]/g, '\\$&')}\b`);
+    const at = re.exec(code)?.index;
+    const line = at === undefined ? 1 : code.slice(0, at).split('\n').length;
+    add(name, line);
+  }
+
+  return out;
+}
+
+export function expressHandlerRequestParamNames(code: string, maskedCode?: string): ReadonlySet<string> {
+  return new Set(expressHandlerRequestParams(code, maskedCode).map((p) => p.name));
 }
 
 /**
