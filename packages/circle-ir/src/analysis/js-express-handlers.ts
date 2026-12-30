@@ -167,12 +167,31 @@ function splitTopLevelParams(list: string): string[] {
   return out.filter((p) => p.length > 0);
 }
 
+/** A simple identifier parameter (not destructuring). */
+function plainIdentifierParam(param: string): string | undefined {
+  if (param.startsWith('{') || param.startsWith('[')) return undefined;
+  const m = /^([A-Za-z_$][\w$]*)/.exec(param.trim());
+  return m?.[1];
+}
+
 /** The first simple identifier parameter of a parameter list (not destructuring). */
 function plainFirstParam(params: string): string | undefined {
-  const first = splitTopLevelParams(params)[0] ?? '';
-  if (first.startsWith('{') || first.startsWith('[')) return undefined;
-  const m = /^([A-Za-z_$][\w$]*)/.exec(first.trim());
-  return m?.[1];
+  return plainIdentifierParam(splitTopLevelParams(params)[0] ?? '');
+}
+
+/**
+ * cognium-dev#2024 — Express error middleware is `(err, req, res, next)`; the
+ * request object is the second parameter, not the error value.
+ */
+function aliasedExpressRequestParam(params: string): string | undefined {
+  const parts = splitTopLevelParams(params);
+  if (parts.length === 4) {
+    const errName = plainIdentifierParam(parts[0] ?? '');
+    if (errName && /^(?:err|error)$/i.test(errName)) {
+      return plainIdentifierParam(parts[1] ?? '');
+    }
+  }
+  return plainFirstParam(params);
 }
 
 function namedHandlerParamList(code: string, localName: string): string | undefined {
@@ -219,7 +238,7 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
   for (const [s, e] of regs.inline) {
     const fn = bodies.filter((b) => b.open >= s && b.open < e).sort((a, b) => a.open - b.open)[0];
     if (!fn) continue;
-    const name = plainFirstParam(fn.params);
+    const name = aliasedExpressRequestParam(fn.params);
     if (name) add(name, fn.startLine);
   }
 
@@ -227,7 +246,7 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
     const local = ref.includes('.') ? ref.slice(ref.lastIndexOf('.') + 1) : ref;
     const params = namedHandlerParamList(code, local);
     if (!params) continue;
-    const name = plainFirstParam(params);
+    const name = aliasedExpressRequestParam(params);
     if (!name) continue;
     const re = new RegExp(String.raw`\b${local.replace(/[$]/g, '\\$&')}\b`);
     const at = re.exec(code)?.index;
