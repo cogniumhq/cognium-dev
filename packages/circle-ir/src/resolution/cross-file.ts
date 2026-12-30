@@ -632,6 +632,9 @@ export class CrossFileResolver {
   /** Project classes and interfaces by FQN and by simple name, built on first use. */
   private projectTypeIndex?: { byFqn: Map<string, ProjectType[]>; byName: Map<string, ProjectType[]> };
 
+  /** Type simple name → the field names any project type of that name declares (see `typeHasField`). */
+  private fieldNamesByType?: Map<string, Set<string>>;
+
   constructor(
     symbolTable: SymbolTable,
     typeHierarchy: TypeHierarchyResolver
@@ -667,6 +670,7 @@ export class CrossFileResolver {
 
   addFile(filePath: string, ir: CircleIR): void {
     this.projectTypeIndex = undefined;
+    this.fieldNamesByType = undefined;
     this.pythonFilesByModuleName = undefined;
     this.pythonSinkReach.clear();
     this.injectedReceivers.delete(filePath);
@@ -4309,13 +4313,18 @@ export class CrossFileResolver {
    * declares a field named `fieldName`.
    */
   private typeHasField(typeName: string, fieldName: string): boolean {
-    for (const [, ir] of this.fileIRs) {
-      for (const t of ir.types) {
-        if (t.name !== typeName) continue;
-        if ((t.fields ?? []).some(f => f.name === fieldName)) return true;
+    if (!this.fieldNamesByType) {
+      const index = new Map<string, Set<string>>();
+      for (const ir of this.fileIRs.values()) {
+        for (const type of ir.types) {
+          let names = index.get(type.name);
+          if (!names) index.set(type.name, names = new Set());
+          for (const field of type.fields ?? []) names.add(field.name);
+        }
       }
+      this.fieldNamesByType = index;
     }
-    return false;
+    return this.fieldNamesByType.get(typeName)?.has(fieldName) ?? false;
   }
 
   /**
@@ -5241,6 +5250,8 @@ export class CrossFileResolver {
    */
   clear(): void {
     this.fileIRs.clear();
+    this.projectTypeIndex = undefined;
+    this.fieldNamesByType = undefined;
     this.methodTaintInfo.clear();
     this.methodTaintInfoByFile.clear();
     this.fieldTaintInfo.clear();
