@@ -17,6 +17,7 @@
  */
 
 import { builtStatementReader } from '../python-sql-builder.js';
+import { djangoCommandReader } from '../python-django-command.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { laterArgumentRows } from '../argument-rows.js';
 import { namesOutsideSanitizers } from '../js-sanitized-operands.js';
@@ -5884,6 +5885,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         filtered = filtered.filter(sink =>
           sink.type !== 'sql_injection' || sink.method !== 'execute' || !isBuilt(sink.line));
       }
+    }
+
+    // Python: `super().execute(*args, **options)` in a management command of
+    // Django runs the command.
+    if (language === 'python' && filtered.some(sink => sink.type === 'sql_injection' && sink.method === 'execute')) {
+      const runsCommand = djangoCommandReader(ctx.code, graph.ir.meta.file);
+      filtered = filtered.filter(sink => sink.type !== 'sql_injection' || sink.method !== 'execute' || !runsCommand(sink.line));
     }
 
     // Stage 18c — Python: `select(Model)` is a query of SQLAlchemy or another
