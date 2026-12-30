@@ -195,25 +195,70 @@ function aliasedExpressRequestParam(params: string): string | undefined {
 /** Optional `export` / `export default` before a top-level handler binding. */
 const EXPORT_PREFIX = String.raw`(?:export\s+(?:default\s+)?)?`;
 
-/** Optional block or line comments before a handler binding. */
-const LEADING_COMMENTS = String.raw`(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*|\s)*`;
+/** Advance `pos` past ASCII whitespace and line/block comments (linear time). */
+function skipLeadingCommentsWhitespace(code: string, pos: number): number {
+  let i = pos;
+  while (i < code.length) {
+    const ch = code[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++;
+      continue;
+    }
+    if (code.startsWith('//', i)) {
+      const nl = code.indexOf('\n', i + 2);
+      i = nl === -1 ? code.length : nl + 1;
+      continue;
+    }
+    if (code.startsWith('/*', i)) {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function skipHorizontalWhitespace(code: string, pos: number): number {
+  let i = pos;
+  while (i < code.length && (code[i] === ' ' || code[i] === '\t' || code[i] === '\r')) i++;
+  return i;
+}
+
+/** Start indices of handler declarations (`^`, or after `;`, newline, and optionally `{`). */
+function handlerDeclStarts(code: string, allowBrace: boolean): number[] {
+  const out: number[] = [];
+  const add = (i: number): void => {
+    out.push(skipLeadingCommentsWhitespace(code, skipHorizontalWhitespace(code, i)));
+  };
+  add(0);
+  for (let i = 1; i < code.length; i++) {
+    const prev = code[i - 1]!;
+    if (prev === ';' || prev === '\n' || (allowBrace && prev === '{')) add(i);
+  }
+  return out;
+}
 
 function namedHandlerParamList(code: string, localName: string): string | undefined {
   const id = localName.replace(/[$]/g, '\\$&');
-  const patterns = [
-    new RegExp(
-      String.raw`(?:^|[;\n{])\s*${LEADING_COMMENTS}${EXPORT_PREFIX}(?:async\s+)?function\s+${id}\s*\(([^)]*)\)`,
-    ),
-    new RegExp(
-      String.raw`(?:^|[;\n])\s*${LEADING_COMMENTS}${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?function\s*\*?\s*\(([^)]*)\)`,
-    ),
-    new RegExp(
-      String.raw`(?:^|[;\n])\s*${LEADING_COMMENTS}${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
-    ),
-  ];
-  for (const re of patterns) {
-    const m = re.exec(code);
-    if (m?.[1]) return m[1];
+  const fnPat = new RegExp(
+    String.raw`^${EXPORT_PREFIX}(?:async\s+)?function\s+${id}\s*\(([^)]*)\)`,
+  );
+  const funExprPat = new RegExp(
+    String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?function\s*\*?\s*\(([^)]*)\)`,
+  );
+  const arrowPat = new RegExp(
+    String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
+  );
+  const captureAt = (declStart: number, re: RegExp): string | undefined => re.exec(code.slice(declStart))?.[1];
+
+  for (const start of handlerDeclStarts(code, true)) {
+    const params = captureAt(start, fnPat);
+    if (params) return params;
+  }
+  for (const start of handlerDeclStarts(code, false)) {
+    const params = captureAt(start, funExprPat) ?? captureAt(start, arrowPat);
+    if (params) return params;
   }
   return undefined;
 }
@@ -240,8 +285,15 @@ function normalizeParamList(params: string): string {
 
 const NEW_STATEMENT_LINE =
   /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\b|class\b|const\b|let\b|var\b|import\b|app\.|router\.|[\w$]+\.(?:get|post|put|patch|delete|use)\s*\()/;
-const SINGLE_LINE_EXPR_BODY =
-  /^[^\S\n]*(?:[^\s;{}\n]|\/\/|\/\*).*(?<![+,\-?:&|=])\s*$/;
+
+/** Single-line expression arrow body (ASI boundary); avoids super-linear `.*` + `\s*` regexes. */
+function isSingleLineExpressionBody(line: string): boolean {
+  if (!/^[^\S\n]*(?:[^\s;{}\n]|\/\/|\/\*)/.test(line)) return false;
+  const trimmed = line.trimEnd();
+  if (trimmed.length === 0) return false;
+  const last = trimmed[trimmed.length - 1]!;
+  return !'+,-?:&|='.includes(last);
+}
 
 /** End offset of an expression-bodied arrow (after `=>`), including multiline bodies without a semicolon. */
 function expressionArrowBodyEnd(code: string, from: number): number {
@@ -286,7 +338,7 @@ function expressionArrowBodyEnd(code: string, from: number): number {
         continue;
       }
       const rest = code.slice(i + 1);
-      if (sawExpr && (SINGLE_LINE_EXPR_BODY.test(line) || /;\s*$/.test(line.trimEnd()))) {
+      if (sawExpr && (isSingleLineExpressionBody(line) || /;\s*$/.test(line.trimEnd()))) {
         const nl = rest.indexOf('\n');
         const first = rest.slice(0, nl >= 0 ? nl : rest.length);
         if (NEW_STATEMENT_LINE.test(first)) return i;
@@ -310,14 +362,19 @@ function expressionArrowNamedHandler(
   const norm = normalizeParamList(params);
   const id = localName.replace(/[$]/g, '\\$&');
   const re = new RegExp(
-    String.raw`(?:^|[;\n])\s*${LEADING_COMMENTS}${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
-    'm',
+    String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
   );
-  const m = re.exec(code);
-  if (!m?.[1] || normalizeParamList(m[1]) !== norm) return undefined;
+  let matchIndex: number | undefined;
+  for (const declStart of handlerDeclStarts(code, false)) {
+    const m = re.exec(code.slice(declStart));
+    if (!m?.[1] || normalizeParamList(m[1]) !== norm) continue;
+    matchIndex = declStart + m.index!;
+    break;
+  }
+  if (matchIndex === undefined) return undefined;
   const starts = lineStarts(code);
-  const startLine = lineOf(starts, m.index!);
-  const afterArrow = code.indexOf('=>', m.index!) + 2;
+  const startLine = lineOf(starts, matchIndex);
+  const afterArrow = code.indexOf('=>', matchIndex) + 2;
   const endPos = expressionArrowBodyEnd(code, afterArrow);
   const endLine = lineOf(starts, Math.max(afterArrow, endPos - 1));
   return { startLine, endLine: Math.max(startLine, endLine) };
@@ -331,16 +388,19 @@ function handlerBodyForNamedRef(
 ): ReturnType<typeof functionBodies>[number] | undefined {
   const norm = normalizeParamList(params);
   const id = localName.replace(/[$]/g, '\\$&');
-  const fnDecl = new RegExp(
-    String.raw`${LEADING_COMMENTS}${EXPORT_PREFIX}(?:async\s+)?function\s+${id}\s*\(`,
-  );
+  const fnDecl = new RegExp(String.raw`^${EXPORT_PREFIX}(?:async\s+)?function\s+${id}\s*\(`);
   const arrowDecl = new RegExp(
-    String.raw`${LEADING_COMMENTS}${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?(?:function\s*\*?\s*\(|\([^)]*\)\s*=>|\w+\s*=>)`,
+    String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?(?:function\s*\*?\s*\(|\([^)]*\)\s*=>|\w+\s*=>)`,
   );
   for (const b of bodies) {
     if (normalizeParamList(b.params) !== norm) continue;
     const before = masked.slice(Math.max(0, b.open - 400), b.open);
-    if (fnDecl.test(before) || arrowDecl.test(before)) return b;
+    if (
+      handlerDeclStarts(before, true).some((start) => fnDecl.test(before.slice(start))) ||
+      handlerDeclStarts(before, false).some((start) => arrowDecl.test(before.slice(start)))
+    ) {
+      return b;
+    }
   }
   return undefined;
 }
