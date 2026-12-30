@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.35.1] - 2026-12-30
+
+### Fixed
+
+- **JS/TS: a request value below a template literal keeps its severity.** When the `${…}` of a template literal held a quote, in a nested template, a string, a pattern (`${v.replace(/'/g, '')}`) or a comment, the assignments below it were not read, and a command injection from a request there was rated `medium` as if it came from the command line. It is `critical` again, as in 4.34.0.
+- **`COMMIT_MSG` and `PULL_DESCRIPTION` are not operator input.** A shell command built from either was rated `medium`; it keeps its severity, as `COMMIT_MESSAGE` did.
+- **JS/TS: `module-side-effect` sees a spread.** A module-level `fetch(process.env.B + '/v1', { headers: { ...h } })`, `{ ...h() }` or `...h` is reported again when the spread may send a value.
+- **JS/TS: a second request to an address the first answer names is `ssrf` high again.** The flow from the response was dropped as the request's own response, also when the continuation sent another request. When the chain is written over several rows, as in `fetch(process.env.API + '/items')`, then `.then(r => r.json())` and `.then(j => fetch(j.next))` on their own rows, the `ssrf` was `medium` in 4.35.0 and is `high` again. A response that is only read stays quiet. The `module-side-effect` finding that 4.34.0 gave this shape is not restored: it came from the environment variable used as the base URL, which 4.35.0 stopped reporting on purpose.
+
 ## [4.35.0] - 2026-12-29
 
 ### Added
