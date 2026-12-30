@@ -95,3 +95,13 @@ describe('a request value in an LDAP filter', () => {
     expect(await has('ldap_injection', controller(body, { result: 'Object' }))).toBe(false);
   });
 });
+
+describe('the body of a request taken as a whole', () => {
+  it.each(['HttpEntity<String> v', 'RequestEntity<String> v'])('is user input in show(%s)', async param => {
+    expect(await has('ldap_injection', controller('String f = "(uid=" + v.getBody() + ")";\nreturn ldapTemplate.search("ou=people", f, mapper);', { param, result: 'Object' }))).toBe(true);
+  });
+
+  it('is not the body of an answer', async () => {
+    expect(await has('ldap_injection', controller('String f = "(uid=" + v.getBody() + ")";\nreturn ldapTemplate.search("ou=people", f, mapper);', { param: 'ResponseEntity<String> v', result: 'Object', mapping: '' }))).toBe(false);
+  });
+});
