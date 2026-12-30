@@ -32,6 +32,7 @@ describe('Java path check helper in the same file', () => {
     ['compares without normalizing', '    if (p.startsWith(root)) return;\n    throw new SecurityException("outside");'],
     ['accepts more than the directory', '    if (p.normalize().startsWith(root) || relaxed) return;\n    throw new SecurityException("outside");'],
     ['returns before the test', '    if (relaxed) return;\n    if (!p.normalize().startsWith(root)) throw new SecurityException("outside");'],
+    ['tests only under a condition', '    if (strict) {\n      if (!p.normalize().startsWith(root)) throw new SecurityException("outside");\n    }'],
     ['swallows its own exception', '    try {\n      if (!p.normalize().startsWith(root)) throw new SecurityException("outside");\n    } catch (Exception e) { }'],
   ])('does not credit a helper that %s', async (_n, body) => {
     expect((await own(body)).length).toBeGreaterThan(0);
@@ -41,6 +42,7 @@ describe('Java path check helper in the same file', () => {
     ['a check of another path', USE.replace('checkInside(root, target)', 'checkInside(root, other)')],
     ['a check against another directory', USE.replace('checkInside(root, target)', 'checkInside(temp, target)')],
     ['a check in one branch', USE.replace('checkInside(root, target);', 'if (strict) {\n      checkInside(root, target);\n    }').replace('Path target = root', 'Path target = zip == null ? null : root')],
+    ['a check under a condition without braces', USE.replace('    checkInside', '    if (strict)\n      checkInside')],
     ['a path built again after the check', USE.replace('    Files.copy', '    target = root.resolve(entry.getName());\n    Files.copy')],
     ['another path beside it', `${USE}\n    Files.move(root.resolve(entry.getName()), target);`],
   ])('reports %s', async (_n, use) => {

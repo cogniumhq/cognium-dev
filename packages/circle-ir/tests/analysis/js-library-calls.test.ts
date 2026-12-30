@@ -52,6 +52,7 @@ describe('library calls that only share a name with a sink', () => {
     ['text written into a bound template', `${drizzle}await db.execute(sql\`SELECT * FROM a ORDER BY \${sql.raw(req.query.o)}\`);`, 'sql_injection:execute'],
     ['a plain template', `${drizzle}await db.execute(\`SELECT * FROM a WHERE id = \${req.query.id}\`);`, 'sql_injection:execute'],
     ['a tag of the file', 'const sql = (s, ...v) => String.raw(s, ...v);\nawait db.execute(sql`SELECT * FROM a WHERE id = ${req.query.id}`);', 'sql_injection:execute'],
+    ['a part made in another file', 'import { sql } from "drizzle-orm";\nimport { orderBy } from "./order";\nawait db.execute(sql`SELECT * FROM a ${orderBy(req.query.id)}`);', 'sql_injection:execute'],
     ['a tag of an unknown module', 'import { sql } from "./sql";\nawait db.execute(sql`SELECT * FROM a WHERE id = ${req.query.id}`);', 'sql_injection:execute'],
     ['a search with an object', 'const u = await users.find({ name: req.query.n });', 'nosql_injection:find'],
     ['a find taken from a collection', 'const { find } = db.collection("users");\nfind({ name: req.query.n });', 'nosql_injection:find'],

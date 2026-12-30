@@ -106,6 +106,13 @@ describe('Bash: still a command injection', () => {
     ['a function of another file that runs its text', 'run_cmd "ls $x"'],
     ['git with a setting', 'git -c "$x" show HEAD'],
     ['an awk program', 'awk "{ print $x }" f'],
+    ['ansible', 'ansible all -m shell -a "rm -rf /srv/$x"'],
+    ['vagrant ssh', 'vagrant ssh -c "ls /srv/$x"'],
+    ['gcloud ssh', 'gcloud compute ssh vm --command "ls /srv/$x"'],
+    ['gcloud ssh, in one word', 'gcloud compute ssh vm "--command=ls /srv/$x"'],
+    ['aws ssm', 'aws ssm send-command --document-name AWS-RunShellScript --parameters "commands=ls /srv/$x"'],
+    ['mongosh --eval', "mongosh --eval \"db.users.find({n:'$x'})\""],
+    ['an unknown program after --eval', 'dbtool --eval "drop $x"'],
   ])('%s', async (_, row) => {
     for (const from of [REQUEST, ARGUMENT]) {
       const r = await analyze(`#!/bin/bash\n${from}\n${row}\n`, 'job.sh', 'bash');

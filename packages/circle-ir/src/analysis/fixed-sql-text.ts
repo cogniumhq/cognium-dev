@@ -124,9 +124,11 @@ export function fixedQueryText(
 
   function decide(name: string, method: MethodInfo | undefined, depth: number): boolean {
     if ((method?.parameters ?? []).some(p => p.name === name)) return false;
+    // `this.sql = …`: a method sets the field.
+    const setAsField = language === 'java' && new RegExp(`\\.\\s{0,20}${name}\\s{0,20}\\+?=(?!=)`).test(code);
     const inside: Assignment[] = [];
     const outside: Assignment[] = [];
-    let elsewhere = false;
+    let elsewhere = setAsField;
     const own = method && spanOf(method);
     for (const a of assignmentsOf(name)) {
       if (own && a.at >= own[0] && a.at < own[1]) inside.push(a);

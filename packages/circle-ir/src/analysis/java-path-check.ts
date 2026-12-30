@@ -60,9 +60,9 @@ export function javaPathCheckHelpers(
         const rejects = new RegExp(String.raw`\bif\s*\(\s*!\s*${test}\s*\)\s*\{?\s*throw\s+new\b`);
         const hit = passes.exec(body) ?? rejects.exec(body);
         if (!hit) continue;
-        // Nothing before the test may leave the method or change the values.
+        // Nothing before the test may leave the method, skip the test or change the values.
         const before = body.slice(0, hit.index);
-        if (/\breturn\b|\btry\b/.test(before)) break;
+        if (/\b(?:return|try|if|else|for|while|do|switch|catch)\b|->/.test(before)) break;
         if (new RegExp(String.raw`(?<![\w.])(?:${p}|${b})\s*=(?!=)`).test(before)) break;
         // An overload must hand over to this one.
         const overloads = type.methods.filter(o => o !== m && o.name === m.name && o.parameters.length === 2);
@@ -124,6 +124,10 @@ export function javaPathCheckedLines(
   for (let i = 0; i < lines.length; i++) {
     const call = callRe.exec(lines[i]);
     if (!call) continue;
+    // `if (strict)` on the line before, without braces, runs the check only sometimes.
+    let last = i - 1;
+    while (last >= 0 && lines[last].trim() === '') last--;
+    if (last < 0 || !/[;{}]\s*$/.test(lines[last])) continue;
     const helper = isHelper(call[1], call[2]);
     if (!helper) continue;
     const method = javaMethodAt(types, i + 1);

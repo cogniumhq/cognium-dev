@@ -31,12 +31,17 @@ const ARGV_CONTAINER_ARG_RE =
   /^\s*(?:Arrays\s*\.\s*asList|List\s*\.\s*of|Collections\s*\.\s*singletonList)\s*\(|^\s*new\s+String\s*\[\s*\]\s*\{/;
 
 const JDBC_TEMPLATE_METHODS: ReadonlySet<string> = new Set([
-  'query', 'queryForObject', 'queryForList', 'queryForMap', 'queryForRowSet', 'queryForStream', 'update', 'batchUpdate',
+  'query', 'queryForObject', 'queryForList', 'queryForMap', 'queryForRowSet', 'queryForStream', 'update',
 ]);
 
-/** `jdbcTemplate.update(SQL, id)`: only arguments behind the query string hold the value. */
+/** `new Object[] {…}`, `List.of(…)`, `rows.toArray()`: rows of values, no further statement. */
+const VALUE_ROWS_RE = /^(?:new\s+(?:java\.util\.)?(?:Object\s*\[|ArrayList\b|MapSqlParameterSource\b|BatchPreparedStatementSetter\b)|List\s*\.\s*of\s*\(|Arrays\s*\.\s*asList\s*\(|Collections\s*\.\s*singletonList\s*\()/;
+
+/** `jdbcTemplate.update(SQL, id)`: only arguments behind the query string hold the value. `batchUpdate(a, b)` runs both texts. */
 function isJdbcTemplateBoundArgsCall(call: CallInfo, taintedPositions: readonly number[]): boolean {
-  return JDBC_TEMPLATE_METHODS.has(call.method_name)
+  const batch = call.method_name === 'batchUpdate';
+  if (batch && !VALUE_ROWS_RE.test((call.arguments.find(a => a.position === 1)?.expression ?? '').trim())) return false;
+  return (batch || JDBC_TEMPLATE_METHODS.has(call.method_name))
     && /(?:^|\.)(?:NamedParameter)?Jdbc(?:Template|Operations)$/i.test(call.receiver_type ?? call.receiver ?? '')
     && taintedPositions.every(position => position > 0);
 }

@@ -133,7 +133,18 @@ class LibraryCalls {
     if (node?.type !== 'call_expression' || node.childForFieldName('arguments')?.type !== 'template_string') return false;
     const tag = this.kept(unwrap(node.childForFieldName('function')));
     if (tag?.kind !== 'import' || !SQL_TAG_MODULE_RE.test(tag.module ?? '')) return false;
+    if (this.callsAnotherFile(node.childForFieldName('arguments'))) return false;
     return !(this.rawSql ??= RAW_SQL_RE.test(maskComments(this.code)));
+  }
+
+  /** `` sql`… ${orderBy(x)}` `` with a function of another file of the project, which may give raw text. */
+  private callsAnotherFile(node: SyntaxNode | null): boolean {
+    if (!node) return false;
+    if (node.type === 'call_expression') {
+      const made = this.kept(unwrap(node.childForFieldName('function')));
+      if (made?.kind === 'import' && /^(?:\.|@\/|~\/|#)/.test(made.module ?? '')) return true;
+    }
+    return node.namedChildren.some(c => this.callsAnotherFile(c));
   }
 
   private searchesInMemory(method: string, callee: SyntaxNode | null, owner: SyntaxNode | null, args: SyntaxNode[]): boolean {

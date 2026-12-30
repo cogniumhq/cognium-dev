@@ -32,15 +32,19 @@ export function isAlphabet(value: string): boolean {
 
 const CREDENTIAL_NOUN_RE = /^(?:passwords?|passwd|passphrases?|passcodes?|secrets?|tokens?|keys?|credentials?|username|usernames)$/i;
 
+/** `Invalid API key`, `Confirm password`: how a message or a label starts, and no passphrase. */
+const MESSAGE_START_RE = /^(?:Invalid|Incorrect|Wrong|Missing|Unknown|Expired|Enter|Confirm|Repeat|Reset|Change|Forgot|Please|Unmatched)$/i;
+
 /**
  * A sentence about a credential: `Current account password.` A passphrase is
- * made of words too, so one of them has to name a credential.
+ * made of words too, and may well hold "secret" or "password". So the text has
+ * to name a credential, and to end like a sentence or start like a message.
  */
 export function isSentenceAboutCredential(value: string): boolean {
   const words = value.trim().split(' ');
   if (words.length < 2 || !words.every(w => /^['"(]?\p{L}+(?:['’-]\p{L}+)*[)'"]?[.,:;!?…]{0,3}$/u.test(w))) return false;
   if (!words.some(w => CREDENTIAL_NOUN_RE.test(w.replace(/[^\p{L}]/gu, '')))) return false;
-  return words.length >= 3 || /[.!?:…]$/.test(value.trim());
+  return /[.!?:…]$/.test(value.trim()) || (words.length >= 3 && MESSAGE_START_RE.test(words[0]!));
 }
 
 /** The key of a label or an annotation: a domain, and a name in words (`backup.example.com/admin-password`). */

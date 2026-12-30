@@ -331,11 +331,26 @@ export function expressHandlerAliasNamesAtLine(
   line: number,
   maskedCode?: string,
 ): ReadonlySet<string> {
-  const out = new Set<string>();
-  for (const a of expressHandlerRequestAliases(code, maskedCode)) {
-    if (line >= a.startLine && line <= a.endLine) out.add(a.name);
-  }
-  return out;
+  return buildExpressHandlerAliasIndex(code, maskedCode).namesAtLine(line);
+}
+
+/** Handler request aliases resolved once per file; use in per-line or per-declaration loops. */
+export function buildExpressHandlerAliasIndex(
+  code: string,
+  maskedCode?: string,
+): { namesAtLine(line: number): ReadonlySet<string> } {
+  const aliases = expressHandlerRequestAliases(code, maskedCode);
+  const empty = new Set<string>() as ReadonlySet<string>;
+  return {
+    namesAtLine(line: number): ReadonlySet<string> {
+      let out: Set<string> | undefined;
+      for (const a of aliases) {
+        if (line < a.startLine || line > a.endLine) continue;
+        (out ??= new Set()).add(a.name);
+      }
+      return out ?? empty;
+    },
+  };
 }
 
 /** @deprecated Prefer {@link expressHandlerAliasNamesAtLine}; union of all handler alias names. */

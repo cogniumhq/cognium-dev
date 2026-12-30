@@ -39,6 +39,7 @@ describe('hardcoded credentials: what stays reported', () => {
     ['a comparison with a password', "if (options.password === 'invite') invite()"],
     ['a password in an odd field', "if (withoutPassword === 'Wint3r!2024') open()"],
     ['a passphrase', "const dbPassword = 'correct Horse battery Staple'"],
+    ['a passphrase that holds the word secret', "const DB_PASSWORD = 'this is my secret password'"],
     ['a sentence with a number in it', "const adminPassword = 'my Password is Winter24'"],
     ['a path in place of a name', "const apiSecret = 'k8.corp.net/Xy12zT9qLm4'"],
     ['a password that starts with a dollar', "const url = 'postgres://app:$ecret99x@db:5432/app'"],

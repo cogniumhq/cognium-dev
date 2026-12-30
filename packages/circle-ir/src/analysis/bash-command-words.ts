@@ -28,6 +28,7 @@ const RUN_THEIR_TEXT: ReadonlySet<string> = new Set([
   'eval', 'source', '.', 'su', 'sg', 'ssh', 'mosh', 'autossh', 'sshpass', 'xargs', 'parallel', 'watch', 'trap', 'at', 'batch', 'crontab',
   'script', 'expect', 'screen', 'tmux', 'entr', 'alias', 'complete', 'compgen', 'bind', 'enable', 'hash', 'let', 'unset', 'osascript',
   'xterm', 'systemd-run', 'start-stop-daemon', 'runuser', 'machinectl', 'gdb', 'socat',
+  'ansible', 'mongosh', 'mongo', 'pssh', 'pdsh', 'clush',
 ]);
 
 /** They run the command in their arguments: how many words of their own come first (options left out), the command counted in. */
@@ -64,6 +65,13 @@ const OPTIONS_RUN_PROGRAMS: ReadonlySet<string> = new Set([
   'gmake', 'ninja', 'nc', 'ncat', 'sed', 'gsed', 'git', 'hg', 'svn', 'wget', 'ip', 'cpio', 'install', 'pg_dump', 'dmsetup', 'openvpn', 'gcc', 'go', 'cargo', 'mvn', 'gradle',
 ]);
 const GREPS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'zgrep', 'rg', 'ag', 'ack']);
+
+/** The word after such an option is code or a command, for a program that is not known otherwise: `vagrant ssh -c "…"`. */
+const CODE_OPTION_RE = /^--?(?:c|e|a|x|eval|execute|exec|expr|expression|command|cmd|commands|run|shell|script|parameters|args|cli-input-json)$/i;
+/** The same with the text in the word itself: `"--command=ls $x"`. */
+const CODE_IN_WORD_RE = /^--(?:eval|execute|exec|expr|expression|command|cmd|commands|run|shell|script|parameters|args)=/i;
+/** `vagrant ssh box "…"`, `aws ssm …`: a subcommand that hands text to a shell. */
+const RUNNING_SUBCOMMANDS: ReadonlySet<string> = new Set(['ssh', 'ssm', 'exec', 'shell', 'eval', 'rsh', 'sh', 'bash']);
 
 /** A function of another file by such a name may well run the text it gets. */
 const NAMED_AS_RUNNER_RE = /(?:^|[._:-])(?:run|exec|execute|eval|cmd|command|sh|shell|try|retry|do|sudo|as_root|with)(?:$|[._:-])|(?:^|_)(?:run|exec)/i;
@@ -179,6 +187,8 @@ export function bashWordStartsNothing(call: CallInfo, at: number, values: () => 
   }
   if (OPTIONS_RUN_PROGRAMS.has(name)) return (!mayBeOption && !(previous !== undefined && isOption(previous)) && !body.includes('=')) || theirs();
   if (NAMED_AS_RUNNER_RE.test(name) && name !== './self') return false;
+  if (name !== './self' && (CODE_IN_WORD_RE.test(body) || (previous !== undefined && CODE_OPTION_RE.test(previous))
+    || before.some(w => RUNNING_SUBCOMMANDS.has(w)))) return false;
   return !mayBeOption || theirs();
 }
 
