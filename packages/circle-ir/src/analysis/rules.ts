@@ -419,6 +419,8 @@ const RULE_TITLES: Record<string, string> = {
   'actuator-exposed': 'All actuator endpoints exposed',
   'debug-enabled-config': 'Debug mode enabled in config',
   'django-debug-enabled': 'Django DEBUG enabled',
+  'django-weak-password-hasher': 'Django stores passwords with a fast hash',
+  'insecure-deserialization-config': 'Session read with pickle from a cookie',
   'flask-debug-enabled': 'Flask debug mode enabled',
   'spring4shell': 'Spring4Shell',
   // quality rules: say what is wrong, not the pass's short name

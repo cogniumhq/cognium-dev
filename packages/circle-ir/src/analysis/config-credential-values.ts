@@ -41,6 +41,23 @@ export function describesSecret(leaf: string): boolean {
   return DESCRIBING_WORDS.has(words[words.length - 1]) || kebab(leaf).endsWith('-start-with');
 }
 
+const ENTRY_KEY_RE = /(?:^|-)(?:password|passwd|token|credentials?|(?:[a-z0-9]+-)+secret)-key$/;
+
+/**
+ * True when a setting of a deployment file names the place of a secret and is
+ * not the secret: the entry of a Kubernetes Secret (`userPasswordKey: password`,
+ * `secretKey: SMTP_PASSWORD`), the Secret itself (`existingSecret: app-secrets`),
+ * an annotation of an operator (`vault.example/agent-inject-secret-db: …`), or a
+ * value nothing uses (`step-one-unused`).
+ */
+export function namesSecretEntry(leaf: string, value: string): boolean {
+  if (/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value) || /^(?:default|unused|dummy)$|[-_](?:unused|dummy|placeholder)$/i.test(value)) return true;
+  if (looksLikeRealSecret(value)) return false;
+  // `AWS_SECRET_KEY` is a variable of the program, and `jwtSecretKey: orchard` a weak key.
+  const entry = !/^[A-Z0-9_]+$/.test(leaf) && ENTRY_KEY_RE.test(kebab(leaf)) && /pass|token|secret|key|cred/i.test(value);
+  return leaf.includes('/') || entry || /^existing-?secret/i.test(kebab(leaf));
+}
+
 /** Parents whose children are texts of a form or a documentation page. */
 const TEXT_PARENTS: ReadonlySet<string> = new Set([
   'placeholder', 'placeholders', 'example', 'examples', 'relabeling', 'label', 'labels', 'description', 'descriptions',
@@ -51,6 +68,8 @@ const TYPE_WORD_RE = /^(?:string|str|int|integer|long|number|float|double|boolea
 const GENERIC_TYPE_RE = /^(?:list|set|map|dict|record|array|optional|nullable|literal)<[^>]/i;
 const MANAGER_REFERENCE_RE = /^(?:projects\/[^/]{1,80}\/secrets\/|(?:op|awssm|secretsmanager|aws-sm|aws-ssm|ssm|gcpsm|gsm|akv|keyvault|azurekeyvault|doppler|infisical|bws|sops|vault|env|secretref|secretkeyref):)/i;
 const TEMPLATE_RE = /\$\{\{?[^{}]{1,200}\}|\$\([^()]{1,200}\)|\{\{[^{}]{1,200}\}\}|<%[^%]{1,200}%>/g;
+/** `^_^password^_^`, `##token##`: a mark of a program's own on both sides of a name. */
+const MARKED_NAME_RE = /^([^\w\s]{1,3}|[^\w\s]\w[^\w\s])[A-Za-z_]{2,60}\1$/;
 /** A text no program runs with. */
 const FILL_IN_RE = /X{8}|填写|请输入|你的|您的/i;
 /** A text to be replaced that works all the same when nobody does. */
@@ -95,6 +114,7 @@ export function isNoSecret(value: string, leaf: string, path: string, kind: Conf
   if (TYPE_WORD_RE.test(value) || GENERIC_TYPE_RE.test(value)) return true;
   if (kind.typeDefinitions && /^[A-Z][A-Za-z]*$/.test(value)) return true;
   if (MANAGER_REFERENCE_RE.test(value) || isFilePath(value)) return true;
+  if (MARKED_NAME_RE.test(value)) return true;
   if ((!real || /X{8}/i.test(value)) && FILL_IN_RE.test(value)) return true;
   if (CREDENTIAL_NAME_RE.test(value) && /[-_.](?:creds|credentials)$/.test(value)) return true;
   if (VERSION_RE.test(value) && !/pass|pwd/i.test(leaf)) return true;
@@ -156,6 +176,8 @@ export function looksLikeRealSecret(value: string): boolean {
   if (classes >= 3 && packed.length >= 12) return true;
   if (/^[0-9a-f]{24,}$/i.test(packed) && digit && (lower || upper) && entropy(packed) >= 3) return true;
   if (lower && upper && packed.length >= 24 && entropy(packed) >= 4) return true;
+  // One word and a short number (`devstorage123`) is easy to guess.
+  if (/^[a-z]{1,16}\d{1,4}$/.test(value)) return false;
   const longest = rest.split(/[-_.:]/).reduce((a, b) => (b.length > a.length ? b : a), '');
   return longest.length >= 12 && /[0-9]/.test(longest) && /[A-Za-z]/.test(longest) && entropy(longest) >= 3;
 }

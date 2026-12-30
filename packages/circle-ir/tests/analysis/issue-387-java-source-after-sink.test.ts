@@ -106,7 +106,8 @@ describe('#387 Java: a source read after the sink does not pair with it when no 
   it('keeps every loop-carried, flow-backed finding including the backwards pair', async () => {
     const { flows, findings } = await run(LOOP, 'LoopCarry.java');
     expect(flows.length).toBeGreaterThan(0);
-    expect(findings).toHaveLength(4);
+    // Trust boundary only: storing a value in the session writes no page.
+    expect(findings.map(f => f.type)).toEqual(['trust_boundary', 'trust_boundary']);
     // #1660 — sink 13 is flow-backed from the earlier `saved` read. Dedup
     // keeps that proven path over a later loop-carried proximity pairing.
     expect(findings.some(f => f.sink.line === 13 && f.verification.flow_backed === true)).toBe(true);
@@ -152,8 +153,8 @@ public class Reader {
 const CONFIG_READ = `import java.io.*;
 
 public class SettingsLoader {
+    private File file;
     public String load() throws IOException {
-        File file = new File("/etc/app/settings.txt");
         FileInputStream in = new FileInputStream(file);
         BufferedReader reader = new BufferedReader(new InputStreamReader(in, "UTF-8"));
         String line = reader.readLine();

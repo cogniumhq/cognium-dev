@@ -33,24 +33,53 @@ const REQUEST = /(?:^|\.|[a-z_])(?:req|request|ctx|context|event|query|body|para
 
 const children = (node: SyntaxNode | null): SyntaxNode[] => (node?.namedChildren ?? []).filter((c): c is SyntaxNode => !!c && c.type !== 'comment');
 
+/** Functions of Node's own modules that make a path, an address or a random name out of nothing but their arguments. */
+const MAKES_NAME: readonly [RegExp, RegExp][] = [
+  [/^(?:node:)?path(?:\/(?:posix|win32))?$/, /^(?:join|resolve|normalize|dirname|basename|extname|relative|format|parse)$/],
+  [/^(?:node:)?url$/, /^(?:fileURLToPath|pathToFileURL)$/],
+  [/^(?:node:)?os$/, /^(?:tmpdir|homedir)$/],
+  [/^(?:node:)?crypto$/, /^(?:randomUUID|randomBytes|randomInt)$/],
+  [/^(?:node:)?fs(?:\/promises)?$/, /^(?:mkdtemp|mkdtempSync)$/],
+];
+/** The entries of a folder: one name each, never a way out of the folder. */
+const LISTS_FOLDER = /^(?:readdir|readdirSync)$/;
+/** What the running program knows of itself. */
+const OWN_PLACE = /^(?:__dirname|__filename|process\.(?:execPath|platform|arch|pid)|import\.meta\.(?:url|dirname|filename))$/;
+
+/**
+ * `text`: no request value is in it; a checked one may be, and what a module of the program or the environment gives may be.
+ * `path`, `command`: every part is written in this file, or made of such parts by Node's own modules.
+ * `page`: every part is a text written in this file; what another module gives, and a name or function read again while it is being read, are none.
+ */
+type Asked = 'text' | 'path' | 'command' | 'page';
+
 /** The names of which it is known whether every value they are given is fixed. */
-const answers = new WeakMap<JsBinding, boolean>();
+const answersFor: Readonly<Record<Asked, WeakMap<JsBinding, boolean>>> = { text: new WeakMap(), path: new WeakMap(), command: new WeakMap(), page: new WeakMap() };
 
 class FixedText {
   private reads = 0;
   /** The names being read: `sql = sql + '…'` asks for `sql` again. */
   private readonly open = new Set<JsBinding>();
+  /** The functions whose returns are being read. */
+  private readonly openFunctions = new Set<number>();
 
   private readonly checks: JsTextChecks;
+  /** Its own answers when the parts are listed: a name that was read before would add none. */
+  private readonly answers = new WeakMap<JsBinding, boolean>();
 
-  constructor(private readonly names: JsBindings) {
+  constructor(private readonly names: JsBindings, private readonly asked: Asked = 'text', private readonly parts?: string[]) {
     this.checks = new JsTextChecks(names, node => this.fixed(node), () => ++this.reads <= MAX_READS);
   }
 
   fixed(expression: SyntaxNode | null | undefined): boolean {
     const node = unwrap(expression);
     if (!node || ++this.reads > MAX_READS) return false;
-    if (LITERAL.test(node.type)) return true;
+    if (this.parts) {
+      if (node.type === 'string') this.parts.push(node.text.slice(1, -1));
+      else if (node.type === 'template_string') this.parts.push(...node.text.slice(1, -1).split(/\$\{[^}]*\}/));
+      else if (/^(?:__dirname|__filename|import\.meta\.(?:url|dirname|filename))$/.test(node.text)) this.parts.push('__dirname');
+    }
+    if (LITERAL.test(node.type)) return this.asked !== 'page' || node.type !== 'number';
     switch (node.type) {
       case 'identifier':
       case 'shorthand_property_identifier':
@@ -61,6 +90,7 @@ class FixedText {
         const operator = node.childForFieldName('operator')?.text ?? '';
         // A falsy left side of `&&` is `''`, `0`, `null` and the like.
         if (operator === '&&') return this.fixed(node.childForFieldName('right'));
+        if (this.asked === 'page' && !/^(?:\+|\|\||\?\?)$/.test(operator)) return false;
         return !/^(?:\+|\|\||\?\?)$/.test(operator)
           || (this.fixed(node.childForFieldName('left')) && this.fixed(node.childForFieldName('right')));
       }
@@ -81,7 +111,7 @@ class FixedText {
         return this.call(node);
       case 'new_expression': {
         const name = calledName(node);
-        return name === 'Date' || (/^(?:Set|Map|Array)$/.test(name) && callArguments(node).every(a => this.fixed(a)));
+        return name === 'Date' || ((/^(?:Set|Map|Array)$/.test(name) || (this.asked !== 'text' && name === 'URL')) && callArguments(node).every(a => this.fixed(a)));
       }
       default:
         return false;
@@ -92,15 +122,18 @@ class FixedText {
 
   private name(node: SyntaxNode): boolean {
     const binding = this.names.of(node);
-    if (!binding) return /^(?:undefined|NaN|Infinity)$/.test(node.text);
-    if (binding.kind === 'import' || this.checks.isChecked(node, binding)) return true;
+    if (!binding) return /^(?:undefined|NaN|Infinity)$/.test(node.text) || (this.asked !== 'text' && OWN_PLACE.test(node.text));
+    if (binding.kind === 'import' && this.asked === 'page') return false;
+    if (binding.kind === 'import') return this.asked === 'text' || (!REQUEST.test(node.text) && this.keepsFixed(binding));
+    if (this.asked === 'text' && this.checks.isChecked(node, binding)) return true;
     if (binding.declaration?.type === 'enum_declaration') return !binding.changes;
     if (binding.kind !== 'value' && binding.kind !== 'param') return false;
+    const answers = this.parts ? this.answers : answersFor[this.asked];
     const known = answers.get(binding);
     if (known !== undefined) return known;
-    if (this.open.has(binding)) return true;
+    if (this.open.has(binding)) return this.asked !== 'page';
     // An answer found while another name is being read holds only together with that one.
-    const alone = this.open.size === 0 && !this.checks.isOpen;
+    const alone = this.open.size === 0 && this.openFunctions.size === 0 && !this.checks.isOpen;
     this.open.add(binding);
     const fixed = (binding.kind === 'param' ? this.parameter(node.text, binding) : this.declared(binding)) && this.keepsFixed(binding);
     this.open.delete(binding);
@@ -218,8 +251,34 @@ class FixedText {
 
   // --- members and calls --------------------------------------------------
 
+  /** `TEXTS[code]` with `const TEXTS = { a: 'not found' }`: texts alone, and the file does nothing with the table but read from it. */
+  private isReadFromTable(node: SyntaxNode): boolean {
+    const object = unwrap(node.childForFieldName('object'));
+    const binding = object?.type === 'identifier' ? this.names.of(object) : undefined;
+    let table = unwrap(binding?.init);
+    const declaration = binding?.init && this.names.parent(this.names.parent(binding.init) ?? binding.init);
+    if (!binding || !table || binding.kind !== 'value' || binding.part || binding.owner || binding.changes || !/^const\b/.test(declaration?.text ?? '')) return false;
+    if (table.type === 'call_expression' && table.childForFieldName('function')?.text === 'Object.freeze') table = unwrap(callArguments(table)[0]);
+    if (!table || !/^(?:object|array)$/.test(table.type)) return false;
+    const isText = (n: SyntaxNode | null): boolean => unwrap(n)?.type === 'string' || (unwrap(n)?.type === 'template_string' && this.fixed(n));
+    if (!children(table).every(c => isText(c.type === 'pair' ? c.childForFieldName('value') : c))) return false;
+    return binding.uses.every(use => {
+      const read = this.names.parent(use);
+      if (!read || !/^(?:member|subscript)_expression$/.test(read.type) || read.childForFieldName('object')?.id !== use.id) return false;
+      const up = this.names.parent(read);
+      return !!up && !/^(?:update|unary)_expression$|_pattern$|^for_in/.test(up.type)
+        && !(/assignment_expression$/.test(up.type) && up.childForFieldName('left')?.id === read.id)
+        && !(up.type === 'call_expression' && up.childForFieldName('function')?.id === read.id);
+    });
+  }
+
   private member(node: SyntaxNode): boolean {
+    if (this.asked === 'page') return this.isReadFromTable(node);
     const property = node.childForFieldName('property')?.text;
+    if (this.asked !== 'text') {
+      return OWN_PLACE.test(node.text)
+        || (!(property && REQUEST.test(property)) && this.fixed(node.childForFieldName('object')));
+    }
     if (property === 'length' || property === 'size' || /^process\.env\.\w+$/.test(node.text)) return true;
     let object = unwrap(node.childForFieldName('object'));
     const path: string[] = [property ?? ''];
@@ -239,9 +298,17 @@ class FixedText {
     const callee = unwrap(node.childForFieldName('function'));
     const args = callArguments(node);
     const givenFixed = (): boolean => args.every(a => this.fixed(a.type === 'spread_element' ? a.namedChild(0) : a));
+    if (this.asked !== 'text' && callee) {
+      const [module, called] = this.moduleCall(callee);
+      if (module !== undefined) {
+        return givenFixed() && (MAKES_NAME.some(([m, f]) => m.test(module) && f.test(called))
+          || (this.asked === 'path' && LISTS_FOLDER.test(called) && /^(?:node:)?fs(?:\/promises)?$/.test(module)));
+      }
+      if (callee.text === 'process.cwd') return true;
+    }
     if (callee?.type === 'identifier') {
       const binding = this.names.of(callee);
-      if (!binding) return PLAIN_FUNCTION.test(name) || (name === 'require' && args[0]?.type === 'string') || (/^(?:String|Array)$/.test(name) && givenFixed());
+      if (!binding) return PLAIN_FUNCTION.test(name) || (name === 'require' && this.asked !== 'page' && args[0]?.type === 'string') || (/^(?:String|Array)$/.test(name) && givenFixed());
       const fn = functionCalled(this.names, callee);
       if (fn) return this.returnsFixed(fn);
       return !REQUEST.test(name) && givenFixed() && (binding.kind === 'import' || (!binding.changes && this.fixed(binding.init)));
@@ -264,12 +331,29 @@ class FixedText {
     return OWN_TEXT.test(name) || givenFixed() || (WITH_ARGUMENTS.test(name) && givenFixed());
   }
 
+  /** The module and the function of `join(…)`, `path.join(…)`, `fs.promises.readdir(…)`; no module for a call of anything else. */
+  private moduleCall(callee: SyntaxNode): [string | undefined, string] {
+    let root: SyntaxNode | null = callee;
+    while (root?.type === 'member_expression') root = unwrap(root.childForFieldName('object'));
+    const inline = /^require\(\s*["']([^"']+)["']\s*\)$/.exec(root?.text ?? '')?.[1];
+    const binding = root?.type === 'identifier' ? this.names.of(root) : undefined;
+    const module = inline ?? (binding?.changes ? undefined
+      : binding?.kind === 'import' ? binding.module : /^require\(\s*["']([^"']+)["']\s*\)(?:\.\w+)?$/.exec(unwrap(binding?.init)?.text ?? '')?.[1]);
+    const called = callee.type === 'member_expression' ? callee.childForFieldName('property')?.text : binding?.exported ?? callee.text;
+    return [module, called ?? ''];
+  }
+
   /** Is every value that the function returns fixed? */
   private returnsFixed(fn: SyntaxNode): boolean {
     const body = fn.childForFieldName('body');
     if (!body) return false;
-    if (body.type !== 'statement_block') return this.fixed(body);
-    return returnsOf(fn).every(r => !r.namedChild(0) || this.fixed(r.namedChild(0)));
+    // A function that calls itself gives what its other returns give.
+    if (this.openFunctions.has(fn.id)) return this.asked !== 'page';
+    this.openFunctions.add(fn.id);
+    const fixed = body.type !== 'statement_block' ? this.fixed(body)
+      : returnsOf(fn).every(r => !r.namedChild(0) || this.fixed(r.namedChild(0)));
+    this.openFunctions.delete(fn.id);
+    return fixed;
   }
 }
 
@@ -289,4 +373,21 @@ export function jsFixedArguments(names: () => JsBindings): JsFixedArgument {
 /** Is the text of an expression fixed by the program? */
 export function isFixedJsText(names: JsBindings, expression: SyntaxNode | null | undefined): boolean {
   return new FixedText(names).fixed(expression);
+}
+
+/**
+ * Is a path (or a command) written in this file: from literals, the place of
+ * the program and what Node's `path` makes of them? A parameter counts when
+ * every call of its function is in the file and gives such a value, and so
+ * does a name another module offers. What is read from a file or the
+ * environment, or a function of another module gives, is not.
+ */
+export function isOwnJsText(names: JsBindings, expression: SyntaxNode | null | undefined, asked: 'path' | 'command' | 'page'): boolean {
+  return new FixedText(names, asked).fixed(expression);
+}
+
+/** The texts and places that a path of the program is made of, all of them over all calls; undefined for any other path. */
+export function ownPathParts(names: JsBindings, expression: SyntaxNode | null | undefined): string[] | undefined {
+  const parts: string[] = [];
+  return new FixedText(names, 'path', parts).fixed(expression) ? parts : undefined;
 }

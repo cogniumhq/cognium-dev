@@ -22,7 +22,7 @@
  * For path traversal in Java and JS/TS the confidence is halved as well.
  */
 import { OperatorValues } from './operator-value.js';
-import type { CircleIR, MethodInfo, Severity, TaintFlowInfo, TaintPath, TaintSource, TypeInfo } from '../types/index.js';
+import type { CircleIR, DFGChain, MethodInfo, Severity, TaintFlowInfo, TaintPath, TaintSource, TypeInfo } from '../types/index.js';
 
 export const TOOL_ARGUMENTS_TAG = 'tool-arguments:local-input';
 
@@ -158,6 +158,7 @@ function onlyCalledHere(lines: readonly string[], name: string, fn: MethodInfo):
   const re = new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`, 'g');
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? '';
+    if (!line.includes(name)) continue;
     if (/(?:^|[;{}]\s*)export\b/.test(line) && re.test(line)) return false;
     re.lastIndex = 0;
     if (/\b(?:module\.)?exports\b/.test(line) && re.test(line)) return false;
@@ -172,17 +173,34 @@ function onlyCalledHere(lines: readonly string[], name: string, fn: MethodInfo):
   return true;
 }
 
+const chainsFromCache = new WeakMap<CircleIR['dfg'], Map<number, DFGChain[]>>();
+
+/** The chains out of each definition, indexed once per file. */
+function chainsByFromDef(ir: ToolArgumentsIR): ReadonlyMap<number, DFGChain[]> {
+  if (!ir.dfg) return new Map();
+  let byDef = chainsFromCache.get(ir.dfg);
+  if (!byDef) {
+    chainsFromCache.set(ir.dfg, byDef = new Map());
+    for (const chain of ir.dfg.chains ?? []) {
+      const from = byDef.get(chain.from_def);
+      if (from) from.push(chain);
+      else byDef.set(chain.from_def, [chain]);
+    }
+  }
+  return byDef;
+}
+
 /** The names DFG-derived, in `ir`, from the defs on `lines` (and from `seedDefIds`). */
 function derivedNames(ir: ToolArgumentsIR, lines: ReadonlySet<number>, seedDefIds: readonly number[]): Set<string> {
   const defs = ir.dfg?.defs ?? [];
-  const chains = ir.dfg?.chains ?? [];
+  const chainsFrom = chainsByFromDef(ir);
   const seen = new Set<number>(seedDefIds);
   for (const d of defs) if (lines.has(d.line)) seen.add(d.id);
   const frontier = [...seen];
   while (frontier.length > 0) {
     const cur = frontier.pop()!;
-    for (const c of chains) {
-      if (c.from_def !== cur || seen.has(c.to_def)) continue;
+    for (const c of chainsFrom.get(cur) ?? []) {
+      if (seen.has(c.to_def)) continue;
       seen.add(c.to_def);
       frontier.push(c.to_def);
     }

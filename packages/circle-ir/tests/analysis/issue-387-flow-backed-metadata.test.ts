@@ -107,15 +107,16 @@ describe('#387 — verification.flow_backed', () => {
   it('is false — not undefined — when the caller passes an EMPTY flows array', async () => {
     // An empty `taint.flows` is the taint layer saying it proved nothing in
     // this file, which is where unbacked pairings concentrate. The path below
-    // is a constant; the request parameter never reaches it. If these read
+    // is a setting; the request parameter never reaches it. If these read
     // "unknown", a consumer keeping `flow_backed !== false` retains precisely
     // the findings the field exists to let it drop.
     const code = [
       'import javax.servlet.http.*;',
       'public class V extends HttpServlet {',
+      '  private final String CONF;',
       '  protected void doGet(HttpServletRequest request, HttpServletResponse response) throws Exception {',
       '    String p = request.getParameter("p");',
-      '    java.io.File f = new java.io.File("/etc/app.conf");',
+      '    java.io.File f = new java.io.File(CONF);',
       '    new java.io.FileInputStream(f);',
       '  }',
       '}',

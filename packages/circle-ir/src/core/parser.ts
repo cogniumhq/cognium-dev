@@ -432,16 +432,31 @@ export function getNodesFromCache(node: Node, type: string, cache?: NodeCache): 
   return findNodes(node, type);
 }
 
+const parentCache = new WeakMap<Tree, Map<number, Node | null>>();
+
+/**
+ * `node.parent`, asked for once per node. The grammar runtime finds a parent by
+ * going down from the root, so climbing from every node of a deeply nested
+ * expression would cost the cube of its depth.
+ */
+export function parentOf(node: Node): Node | null {
+  let known = parentCache.get(node.tree);
+  if (!known) parentCache.set(node.tree, known = new Map());
+  let parent = known.get(node.id);
+  if (parent === undefined) known.set(node.id, parent = node.parent);
+  return parent;
+}
+
 /**
  * Find the first ancestor of a node that matches the given type.
  */
 export function findAncestor(node: Node, type: string): Node | null {
-  let current = node.parent;
+  let current = parentOf(node);
   while (current) {
     if (current.type === type) {
       return current;
     }
-    current = current.parent;
+    current = parentOf(current);
   }
   return null;
 }

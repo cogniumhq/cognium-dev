@@ -81,6 +81,7 @@ export class PredictableSecretPass implements AnalysisPass<PredictableSecretResu
     for (const { call, api } of weak) {
       const line = call.location.line;
       if (seenLines.has(line)) continue;
+      if (language === 'python' && picksReadyValue(lines[line - 1] ?? '')) continue;
       const scope = enclosing(ctx, line);
       const purpose = this.purpose(statementAt(lines, line), scope, call);
       if (!purpose) continue;
@@ -131,6 +132,16 @@ export class PredictableSecretPass implements AnalysisPass<PredictableSecretResu
     }
     return null;
   }
+}
+
+/**
+ * Python `api_key = random.choice(api_keys)`: one of the values that exist
+ * already is picked, none is made. The plural of the target has to be the name
+ * of the list, so a draw from an alphabet or a word list stays.
+ */
+function picksReadyValue(row: string): boolean {
+  const m = /^\s*(?:\w+\.)*(\w+)\s*=\s*random\.choice\(\s*(?:\w+\.)*(\w+)\s*\)\s*$/.exec(row);
+  return m !== null && m[2].toLowerCase().endsWith(`${m[1].toLowerCase()}s`);
 }
 
 /** `new Random()` kept in a variable: the generator the enclosing method draws from. */

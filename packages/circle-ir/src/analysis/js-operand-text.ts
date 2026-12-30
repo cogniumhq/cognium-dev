@@ -121,19 +121,36 @@ function isIdentChar(ch: string | undefined): boolean {
  * offsets are unchanged. Undefined when a literal is not closed.
  */
 export function maskJsLiterals(text: string): string | undefined {
-  const out = text.split('');
+  // Asked again and again for one value, once per name that could be in it.
+  if (lastMasked?.text === text) lastMasked.text = text; // the same string object compares at once next time
+  else lastMasked = { text, masked: maskLiterals(text) };
+  return lastMasked.masked;
+}
+
+let lastMasked: { text: string; masked: string | undefined } | undefined;
+
+function maskLiterals(text: string): string | undefined {
+  if (!/["'`]/.test(text)) return text;
+  let out = '';
+  // Everything before `kept` is in `out`.
+  let kept = 0;
+  const blank = (from: number, to: number): void => {
+    if (from >= to) return;
+    out += text.slice(kept, from) + ' '.repeat(to - from);
+    kept = to;
+  };
   // Each entry is the brace depth at which a `${` opened, inside a template.
   const templates: number[] = [];
   let depth = 0;
   let i = 0;
   const blankTemplate = (): boolean => {
     // `i` is just after a backtick or `}` that resumes template text.
+    const start = i;
     while (i < text.length) {
       const c = text[i];
-      if (c === '\\') { out[i] = ' '; if (i + 1 < text.length) out[i + 1] = ' '; i += 2; continue; }
-      if (c === '`') { i++; return true; }
-      if (c === '$' && text[i + 1] === '{') { templates.push(depth); depth++; i += 2; return true; }
-      out[i] = ' ';
+      if (c === '\\') { i += 2; continue; }
+      if (c === '`') { blank(start, i); i++; return true; }
+      if (c === '$' && text[i + 1] === '{') { blank(start, i); templates.push(depth); depth++; i += 2; return true; }
       i++;
     }
     return false;
@@ -141,13 +158,10 @@ export function maskJsLiterals(text: string): string | undefined {
   while (i < text.length) {
     const c = text[i];
     if (c === '"' || c === "'") {
-      i++;
-      while (i < text.length && text[i] !== c) {
-        if (text[i] === '\\') { out[i] = ' '; i++; }
-        if (i < text.length) out[i] = ' ';
-        i++;
-      }
+      const start = ++i;
+      while (i < text.length && text[i] !== c) i += text[i] === '\\' ? 2 : 1;
       if (i >= text.length) return undefined;
+      blank(start, i);
       i++;
       continue;
     }
@@ -168,7 +182,7 @@ export function maskJsLiterals(text: string): string | undefined {
     }
     i++;
   }
-  return templates.length === 0 ? out.join('') : undefined;
+  return templates.length === 0 ? out + text.slice(kept) : undefined;
 }
 
 /** Index of the bracket closing the one at `open` in masked text, or -1. */

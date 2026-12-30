@@ -38,7 +38,11 @@
  * `todo-in-prod-pass`.
  */
 
-import { isAlphabet, isAnnotationKey, isPasswordVariable, isSentenceAboutCredential } from '../credential-shapes.js';
+import { connectionTextPassword } from '../connection-text-credentials.js';
+import {
+  isAlphabet, isAnnotationKey, isCredentialRoute, isDocumentationExample, isNameInWords, isPasswordVariable, isPatternText,
+  isSentenceAboutCredential,
+} from '../credential-shapes.js';
 import { flaskConfigIssues } from '../flask-config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { SastFinding, Severity, SarifLevel } from '../../types/index.js';
@@ -338,6 +342,16 @@ function charClassDiversity(s: string): number {
   return n;
 }
 
+/**
+ * Letters-only value that says what the identifier says: an upper-case variable
+ * name behind an `Env…` constant, or a CamelCase value made of the first words
+ * of the identifier.
+ */
+function namesItsOwnSlot(name: string, value: string): boolean {
+  if (/^(?:env|Env|ENV)(?=[A-Z_])/.test(name) && /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value)) return true;
+  return /^[A-Z][a-z]*[A-Z][A-Za-z]*$/.test(value) && name.toLowerCase().startsWith(value.toLowerCase());
+}
+
 /** Variable / parameter / field declarations whose IDENTIFIER carries the credential keyword. */
 function isLikelyCredentialAssignment(line: string): { name: string; value: string } | null {
   // Skip function declarations: `def login(password): ...`, `func auth(token string) {`
@@ -393,7 +407,12 @@ function isLikelyCredentialAssignment(line: string): { name: string; value: stri
   // value is by construction not a JVM string secret.
   if (isCliOptionKeyValue(value)) return null;
 
+  // A constant that names an environment variable or a slot repeats its own
+  // name: `EnvClientSecret = "APP_CLIENT_SECRET"`, `JwtSecretKey = "JwtSecret"`.
+  if (namesItsOwnSlot(name, value)) return null;
+
   if (isAlphabet(value) || isSentenceAboutCredential(value) || isAnnotationKey(value)) return null;
+  if (isCredentialRoute(value) || isDocumentationExample(value)) return null;
 
   return { name, value };
 }
@@ -501,14 +520,23 @@ function matchConnectionStringCredential(
   isShell: boolean,
 ): { scheme: string; match: string } | null {
   const m = CONNECTION_STRING_RE.exec(lineText);
-  if (!m) return null;
-  const password = m[3];
-  if (/^\d+$/.test(password)) return null; // `host:8080@` — a port, not a password
-  if (PLACEHOLDER_PASSWORD_WORDS.has(password.toLowerCase())) return null;
-  if (PLACEHOLDER_RE.test(password)) return null;
-  if (PASSWORD_INTERPOLATION_RE.test(password)) return null;
-  if (isPasswordVariable(password, lineText, m.index, isShell)) return null;
-  return { scheme: m[1], match: m[0].substring(0, 60) };
+  if (m) {
+    if (/^\d+$/.test(m[3])) return null; // `host:8080@` — a port, not a password
+    if (isPatternText(m[2] + ':' + m[3])) return null; // a pattern that reads addresses
+    return isNoLiteralPassword(m[3], lineText, m.index, isShell) ? null : { scheme: m[1], match: m[0].substring(0, 60) };
+  }
+  const text = connectionTextPassword(lineText);
+  if (!text || isNoLiteralPassword(text.password, lineText, text.at, isShell)) return null;
+  return { scheme: text.form, match: lineText.slice(Math.max(0, text.at - 30), text.at + text.password.length).trim() };
+}
+
+/** A placeholder, a mask, a part that is filled in, or a variable. */
+function isNoLiteralPassword(password: string, lineText: string, at: number, isShell: boolean): boolean {
+  return PLACEHOLDER_PASSWORD_WORDS.has(password.toLowerCase())
+    || PLACEHOLDER_RE.test(password)
+    || PASSWORD_INTERPOLATION_RE.test(password)
+    || /^(.)\1*$/.test(password)
+    || isPasswordVariable(password, lineText, at, isShell);
 }
 
 // ---------------------------------------------------------------------------
@@ -786,11 +814,11 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
       for (const pattern of PROVIDER_PATTERNS) {
         const m = pattern.regex.exec(lineText);
         if (!m) continue;
+        if (isDocumentationExample(m[0])) continue;
 
         // Padded placeholders (`rk_live_placeholder…`, `sk_test_placeholder…`,
         // `glpat-placeholder…`) are not credentials. Length alone does not
-        // reject them. Scoped to these patterns so the AWS example key
-        // (`AKIA…EXAMPLE`) is unchanged. (#574, #576, #577)
+        // reject them. (#574, #576, #577)
         if (
           (pattern.name === 'Stripe live restricted key' ||
             pattern.name === 'Stripe test secret key' ||
@@ -927,6 +955,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
         // #125 Gate 4 length floor: short high-entropy literals are too noisy.
         if (value.length < 32) continue;
         if (!this.passesEntropyGate(value, lineText) || isAlphabet(value)) continue;
+        if (isNameInWords(extractEnclosingFieldName(lineText) ?? '', value)) continue;
 
         const key = `${lineNum}:hardcoded-credential-entropy`;
         if (seen.has(key)) continue;
@@ -1063,6 +1092,8 @@ export function scanPlistSecrets(file: string, text: string): SastFinding[] {
 // ---------------------------------------------------------------------------
 
 const DJANGO_SETTINGS_PATH_RE = /(?:^|[\\/])(?:settings(?:_\w+)?\.py|settings[\\/][\w-]+\.py|config[\\/]settings\.py)$/i;
+/** Settings of a test run or a pipeline: a fast hasher is right there. */
+const NO_PRODUCTION_SETTINGS_RE = /(?:^|[\\/_.-])(?:tests?|testing|ci|pytest)(?:[\\/_.-])/i;
 const SEED_PATH_RE = /(?:^|[\\/_.-])(?:seeds?|seeder|seeding|fixtures?|bootstrap|init[-_]?db|initdb|init[-_]?data|initial[-_]?data|demo[-_]?data|populate|sample[-_]?data|dev[-_]?data|data[-_]?(?:loader|initiali[sz]er|seeder))(?:[\\/_.-]|$)|(?:DataLoader|DataInitiali[sz]er|DataSeeder|DbSeeder|DatabaseSeeder|SeedData|Bootstrap\w*|InitData\w*)\.(?:java|kt|ts|js|py)$/i;
 /** A password hash / encode call fed a string literal: the plaintext ships in the code. */
 const HASH_LITERAL_RE =
@@ -1099,6 +1130,13 @@ export function scanSourceConfigIssues(file: string, code: string): SastFinding[
     fix,
   });
   const isPy = /\.py$/i.test(file);
+  const hashers = isPy && !NO_PRODUCTION_SETTINGS_RE.test(file)
+    ? /^PASSWORD_HASHERS\s*=\s*[[(]\s*(?:#[^\n]*\n\s*)*["']django\.contrib\.auth\.hashers\.((?:Unsalted)?(?:MD5|SHA1)|Crypt)PasswordHasher["']/m.exec(code) : null;
+  if (hashers && DJANGO_SETTINGS_PATH_RE.test(file)) {
+    out.push(mk(code.slice(0, hashers.index).split('\n').length, 'django-weak-password-hasher', 'CWE-916', 'high',
+      `Django stores new passwords as ${hashers[1]} hashes, which are guessed by the billion once the table leaks`,
+      'Remove PASSWORD_HASHERS, or put `PBKDF2PasswordHasher`, `ScryptPasswordHasher` or `Argon2PasswordHasher` first.', false));
+  }
   if (isPy && DJANGO_SETTINGS_PATH_RE.test(file) && /\b(?:INSTALLED_APPS|MIDDLEWARE|ROOT_URLCONF|DATABASES)\b/.test(code)) {
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];
@@ -1121,6 +1159,12 @@ export function scanSourceConfigIssues(file: string, code: string): SastFinding[
       if (/^SESSION_COOKIE_HTTPONLY\s*=\s*False\b/.test(l)) {
         out.push(mk(i + 1, 'cookie-httponly-disabled', 'CWE-1004', 'medium', 'Django session cookie is readable from JavaScript',
           'Leave SESSION_COOKIE_HTTPONLY = True.', false));
+      }
+      if (/^SESSION_SERIALIZER\s*=\s*["'][\w.]*\.PickleSerializer["']/.test(l)
+        && /^SESSION_ENGINE\s*=\s*["'][\w.]*\.signed_cookies["']/m.test(code)) {
+        out.push(mk(i + 1, 'insecure-deserialization-config', 'CWE-502', 'high',
+          'Django reads the session with pickle from a cookie that the browser holds: whoever knows SECRET_KEY can run code on the server',
+          'Leave SESSION_SERIALIZER at its default (JSONSerializer).', false));
       }
       const age = /^SESSION_COOKIE_AGE\s*=([\d\s*]+)$/.exec(l.trim());
       if (age) {

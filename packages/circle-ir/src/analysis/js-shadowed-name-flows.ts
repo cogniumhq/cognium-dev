@@ -144,20 +144,27 @@ function walk(n: SyntaxNode, visit: (n: SyntaxNode) => void, deep: boolean, root
 
 /** Is `name` assigned (`=`, `+=`, `++`, a destructuring, `for (name of …)`) anywhere under `scope`? */
 function assigns(scope: SyntaxNode, name: string): boolean {
-  let found = false;
+  return cached(runCache?.assigned, scope, assignedNames).has(name);
+}
+
+function assignedNames(scope: SyntaxNode): Set<string> {
+  const names = new Set<string>();
   walk(scope, (n) => {
-    if (found) return;
     if (n.type === 'assignment_expression' || n.type === 'augmented_assignment_expression') {
       const left = n.childForFieldName('left');
-      if (left && (left.type === 'identifier' ? left.text === name : patternNames(left).has(name))) found = true;
+      // `a.b = 1` assigns no name.
+      if (left?.type === 'identifier') names.add(left.text);
+      else patternNames(left, names);
     } else if (n.type === 'update_expression') {
-      if (n.childForFieldName('argument')?.text === name) found = true;
+      const argument = n.childForFieldName('argument');
+      if (argument) names.add(argument.text);
     } else if (n.type === 'for_in_statement' && n.childForFieldName('kind') === null) {
       const left = n.childForFieldName('left');
-      if (left && (left.text === name || patternNames(left).has(name))) found = true;
+      if (left) names.add(left.text);
+      patternNames(left, names);
     }
   }, true);
-  return found;
+  return names;
 }
 
 /** Is `name` declared anywhere under `scope` (a `var`, `let`, `const`, function, class, parameter or `catch` binding)? */
@@ -171,68 +178,76 @@ function declares(scope: SyntaxNode, name: string): boolean {
   return found;
 }
 
-/** A `var`, or a function declared in a nested block, hoisted to the function or file `scope`. */
-function hoists(scope: SyntaxNode, name: string): boolean {
-  let found = false;
+const HOISTED: Binding = { kind: 'other' };
+
+/** Each `var`, and each function declared in a nested block, hoisted to the function or file `scope`. */
+function hoistedNames(scope: SyntaxNode): Set<string> {
+  const names = new Set<string>();
   walk(scope, (n) => {
-    if (found) return;
     if (n.type === 'variable_declaration') {
-      for (const d of named(n)) if (d.type === 'variable_declarator' && patternNames(d.childForFieldName('name')).has(name)) found = true;
-    } else if (FUNCTION_DECLARATIONS.has(n.type) && n.id !== scope.id && n.childForFieldName('name')?.text === name) {
-      found = true;
+      for (const d of named(n)) if (d.type === 'variable_declarator') patternNames(d.childForFieldName('name'), names);
+    } else if (FUNCTION_DECLARATIONS.has(n.type) && n.id !== scope.id) {
+      const name = n.childForFieldName('name')?.text;
+      if (name) names.add(name);
     }
   }, false);
-  return found;
+  return names;
 }
 
-/** Does an `import` statement bind `name`? */
-function importsName(decl: SyntaxNode, name: string): boolean {
-  let found = false;
-  walk(decl, (n) => { if (n.type === 'identifier' && n.text === name) found = true; }, true);
-  return found;
+function hoists(scope: SyntaxNode, name: string): boolean {
+  return cached(runCache?.hoisted, scope, hoistedNames).has(name);
 }
 
 /**
- * Per-run cache of what a function body hoists and what a block declares, by
- * scope node id and `hoists <name>` / `block <name>`. Every flow and every receiver resolves names up to
- * the file's top level, which is otherwise walked again for each lookup.
+ * What a run has read of the file, by node id: the names a scope hoists or
+ * assigns, what a block declares, and the calls by line. Every flow and every
+ * receiver resolves names up to the file's top level, which is otherwise walked
+ * again for each lookup.
  */
-let scopeCache: Map<number, Map<string, Binding | null>> | null = null;
+interface RunCache {
+  hoisted: Map<number, Set<string>>;
+  assigned: Map<number, Set<string>>;
+  blocks: Map<number, Map<string, Binding>>;
+  calls?: Map<number, SyntaxNode[]>;
+}
+let runCache: RunCache | null = null;
 
-function cachedInScope(scope: SyntaxNode, key: string, compute: () => Binding | null): Binding | null {
-  if (!scopeCache) return compute();
-  let byKey = scopeCache.get(scope.id);
-  if (!byKey) scopeCache.set(scope.id, byKey = new Map());
-  const hit = byKey.get(key);
-  if (hit !== undefined) return hit;
-  const value = compute();
-  byKey.set(key, value);
+function cached<T>(known: Map<number, T> | undefined, scope: SyntaxNode, compute: (scope: SyntaxNode) => T): T {
+  if (!known) return compute(scope);
+  let value = known.get(scope.id);
+  if (value === undefined) known.set(scope.id, value = compute(scope));
   return value;
 }
 
-/** The binding `name` has among the statements of block `p` (and, for the file, its hoisted names); null when none. */
-function blockBinding(p: SyntaxNode, name: string): Binding | null {
+/** The bindings among the statements of block `p`, by name; the first statement to bind a name counts. */
+function blockBindings(p: SyntaxNode): Map<string, Binding> {
+  const bindings = new Map<string, Binding>();
+  const add = (name: string, binding: Binding): void => {
+    if (!bindings.has(name)) bindings.set(name, binding);
+  };
   const stmts = p.type === 'switch_body' ? named(p).flatMap((c) => named(c)) : named(p);
   for (const s of stmts) {
     const decl = s.type === 'export_statement' ? s.childForFieldName('declaration') : s;
     if (!decl) continue;
     if (decl.type === 'lexical_declaration') {
       for (const d of named(decl)) {
-        if (d.type === 'variable_declarator' && patternNames(d.childForFieldName('name')).has(name)) {
-          return { kind: 'lexical', declarator: d, declaration: decl };
-        }
+        if (d.type !== 'variable_declarator') continue;
+        for (const name of patternNames(d.childForFieldName('name'))) add(name, { kind: 'lexical', declarator: d, declaration: decl });
       }
-    } else if ((FUNCTION_DECLARATIONS.has(decl.type) || decl.type === 'class_declaration') && decl.childForFieldName('name')?.text === name) {
-      return { kind: 'other' };
-    } else if (decl.type === 'import_statement' && importsName(decl, name)) {
-      return { kind: 'import' };
+    } else if (FUNCTION_DECLARATIONS.has(decl.type) || decl.type === 'class_declaration') {
+      const name = decl.childForFieldName('name')?.text;
+      if (name) add(name, HOISTED);
+    } else if (decl.type === 'import_statement') {
+      walk(decl, (n) => { if (n.type === 'identifier') add(n.text, { kind: 'import' }); }, true);
     }
   }
-  if (p.type === 'program' && hoists(p, name)) return { kind: 'other' };
-  return null;
+  return bindings;
 }
 
-const HOISTED: Binding = { kind: 'other' };
+/** The binding `name` has among the statements of block `p` (and, for the file, its hoisted names); null when none. */
+function blockBinding(p: SyntaxNode, name: string): Binding | null {
+  return cached(runCache?.blocks, p, blockBindings).get(name) ?? (p.type === 'program' && hoists(p, name) ? HOISTED : null);
+}
 
 /** The binding a read of `name` at `id` resolves to; null when the file does not declare it. */
 function resolve(id: SyntaxNode, name: string): Binding | null {
@@ -245,10 +260,9 @@ function resolve(id: SyntaxNode, name: string): Binding | null {
       }
       if (p.type !== 'arrow_function' && !FUNCTION_DECLARATIONS.has(p.type) && p.childForFieldName('name')?.text === name) return { kind: 'other' };
       const body = p.childForFieldName('body');
-      if (body && cachedInScope(body, `hoists ${name}`, () => (hoists(body, name) ? HOISTED : null))) return { kind: 'other' };
+      if (body && hoists(body, name)) return { kind: 'other' };
     } else if (p.type === 'statement_block' || p.type === 'program' || p.type === 'switch_body' || p.type === 'class_body') {
-      const scope = p;
-      const found = cachedInScope(scope, `block ${name}`, () => blockBinding(scope, name));
+      const found = blockBinding(p, name);
       if (found) return found;
     } else if (p.type === 'for_in_statement') {
       const left = p.childForFieldName('left');
@@ -371,17 +385,22 @@ function calleeOf(call: SyntaxNode): SyntaxNode | null {
 
 /** Calls and `new` expressions starting on `line` (1-based) whose callee ends in one of `methods`. */
 function sinkCalls(root: SyntaxNode, line: number, methods: Set<string>): SyntaxNode[] {
-  const out: SyntaxNode[] = [];
-  const visit = (n: SyntaxNode): void => {
-    if (n.startPosition.row + 1 > line || n.endPosition.row + 1 < line) return;
-    if ((n.type === 'call_expression' || n.type === 'new_expression') && n.startPosition.row + 1 === line) {
-      const m = calleeName(calleeOf(n));
-      if (m && methods.has(m)) out.push(n);
-    }
-    for (const c of n.namedChildren) if (c) visit(c);
-  };
-  visit(root);
-  return out;
+  let byLine = runCache?.calls;
+  if (!byLine) {
+    byLine = new Map();
+    if (runCache) runCache.calls = byLine;
+    const calls = byLine;
+    walk(root, (n) => {
+      if (n.type !== 'call_expression' && n.type !== 'new_expression') return;
+      const row = calls.get(n.startPosition.row + 1);
+      if (row) row.push(n);
+      else calls.set(n.startPosition.row + 1, [n]);
+    }, true);
+  }
+  return (byLine.get(line) ?? []).filter((n) => {
+    const m = calleeName(calleeOf(n));
+    return !!m && methods.has(m);
+  });
 }
 
 /** Is `sink` one of the examined `calls` (by method name, and by start column when the sink has one)? */
@@ -472,11 +491,11 @@ export function dropJsShadowedNameFlows(
   if (opaqueFile) return flows;
 
   const argumentsCache = new Map<number, boolean>();
-  scopeCache = new Map();
+  runCache = { hoisted: new Map(), assigned: new Map(), blocks: new Map() };
   try {
     return filterCleared(flows, candidates, sinks, root, nameOf, argumentsCache);
   } finally {
-    scopeCache = null;
+    runCache = null;
   }
 }
 

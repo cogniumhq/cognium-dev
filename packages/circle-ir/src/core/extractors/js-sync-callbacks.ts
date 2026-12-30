@@ -4,7 +4,7 @@
  * functions around them. Used by the DFG builder and by constant propagation.
  */
 import type { Node, Tree } from 'web-tree-sitter';
-import { getNodeText } from '../parser.js';
+import { getNodeText, parentOf } from '../parser.js';
 
 /**
  * #1768: array methods that call a callback passed as their first argument
@@ -71,7 +71,7 @@ export function jsEnclosingFunction(node: Node): Node | null {
   const end = node.endIndex;
   if (start === end) {
     // A token the parser put in: at the edge of a function, its position does not say on which side.
-    for (let p = node.parent; p; p = p.parent) if (JS_FUNCTION_NODES.has(p.type)) return p;
+    for (let p = parentOf(node); p; p = parentOf(p)) if (JS_FUNCTION_NODES.has(p.type)) return p;
     return null;
   }
   const functions = functionsOf(node.tree);

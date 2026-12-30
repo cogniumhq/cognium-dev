@@ -62,6 +62,7 @@
 
 import type { CircleIR, SourceType, TaintSource, TypeInfo, MethodInfo } from '../types/index.js';
 import { openApiHandlerLookup } from './openapi-handlers.js';
+import { isPythonHandlerMethod } from './python-server-requests.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from './python-class-views.js';
 
 // ---------------------------------------------------------------------------
@@ -926,14 +927,35 @@ function isGrapheneEntryMethod(ir: CircleIR, type: TypeInfo, method: MethodInfo)
 
 /**
  * Test for the Python methods a framework runs for a request though nothing on
- * the method says so: Graphene resolvers, and functions an OpenAPI file names.
+ * the method says so: Graphene resolvers, functions an OpenAPI file names, the
+ * methods of an `http.server` or Tornado handler class, and functions that take
+ * the request as a parameter and read a part of it (aiohttp, Starlette and
+ * Sanic views registered by a call, Falcon responders).
  */
 export function pythonWebEntryTest(
   resources: ReadonlyMap<string, string> | undefined,
 ): (filePath: string, ir: CircleIR, type: TypeInfo, method: MethodInfo) => boolean {
   const handlersFor = openApiHandlerLookup(resources);
   return (filePath, ir, type, method) =>
-    isGrapheneEntryMethod(ir, type, method) || handlersFor(filePath, classNameOf(type), method.name).length > 0;
+    isGrapheneEntryMethod(ir, type, method) || handlersFor(filePath, classNameOf(type), method.name).length > 0
+    || isPythonHandlerMethod(type, method) || takesAndReadsRequest(ir, method);
+}
+
+const REQUEST_PARTS: ReadonlySet<SourceType> = new Set<SourceType>(['http_param', 'http_body', 'http_header', 'http_cookie', 'http_path', 'http_query']);
+
+/** Their handlers are plain functions that a call registers (`app.router.add_get("/", show)`, `Route("/", show)`). */
+const REGISTERS_BY_CALL_RE = /^(?:aiohttp|aiohttp_jinja2|starlette|sanic|pyramid)(?:\.|$)/;
+
+/**
+ * `async def show(request): … request.query["id"]` in a file that uses such a
+ * framework, or a Falcon responder. In a Flask or Django project a function
+ * with a `request` parameter may be a helper, and its routes say who calls it.
+ */
+function takesAndReadsRequest(ir: CircleIR, method: MethodInfo): boolean {
+  if (!/^on_(?:get|post|put|patch|delete|head)(?:_|$)/.test(method.name)
+    && !ir.imports.some(i => REGISTERS_BY_CALL_RE.test(i.from_package ?? i.imported_name))) return false;
+  if (!method.parameters.some(p => p.name === 'request' || p.name === 'req')) return false;
+  return ir.taint.sources.some(s => REQUEST_PARTS.has(s.type) && s.line > method.start_line && s.line <= method.end_line);
 }
 
 // ---------------------------------------------------------------------------

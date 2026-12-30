@@ -1,5 +1,5 @@
 /**
- * cognium-dev #1187 — JS/TS and Python project scans: drop cross-file taint paths
+ * cognium-dev #1187 — JS/TS, Python, Java and Go project scans: drop cross-file taint paths
  * whose attacker source lives in a test/spec file but whose sink is in production code.
  */
 import type { SourceType, TaintPath } from '../types/index.js';
@@ -29,6 +29,12 @@ const PYTHON_REQUEST_NAME = /\b(?:request|req)\b/;
 
 /** What a script reads by itself. Every other source can come from a visitor. */
 const SCRIPT_SOURCES: ReadonlySet<SourceType> = new Set<SourceType>(['io_input', 'env_input', 'env_var', 'cli_arg', 'file_input', 'config_param']);
+
+/**
+ * The test tree of Maven and Gradle (`src/test/java`, `src/integrationTest/kotlin`),
+ * which is compiled apart and never packaged, and the `_test.go` files `go build` leaves out.
+ */
+const JVM_GO_TEST_FILE = /(?:^|\/)src\/(?:test|it|\w+Test|testFixtures)\/(?:java|kotlin|groovy|scala)\/|_test\.go$/;
 
 const JS_TS_FILE = /\.(?:[cm]?[jt]sx?)$/i;
 
@@ -71,7 +77,7 @@ function holdsPythonTests(lines: readonly string[], source: SourceType): boolean
 }
 
 /**
- * Removes cross-file paths from test-only sources into production sinks (JS/TS, Python).
+ * Removes cross-file paths from test-only sources into production sinks.
  * Production→production and test→test paths are preserved.
  */
 export function dropTestToProductionTaintPaths(paths: TaintPath[], linesOf: ReadonlyMap<string, readonly string[]> = new Map()): TaintPath[] {
@@ -82,6 +88,7 @@ export function dropTestToProductionTaintPaths(paths: TaintPath[], linesOf: Read
     if (test === undefined) {
       const lines = linesOf.get(file);
       test = isJsTsTestFilePath(file)
+        || JVM_GO_TEST_FILE.test(normPath(file))
         || (isPythonTestFilePath(file) && (!lines || /(?:^|[\\/])conftest\.py$/.test(file) || holdsPythonTests(pythonCodeOnly(lines.join('\n')).split('\n'), source)));
       known.set(key, test);
     }

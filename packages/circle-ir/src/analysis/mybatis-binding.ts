@@ -9,8 +9,13 @@
  * lists it). A call is dropped only when the statement was read and holds no
  * `${`, or when every parameter of the method is a number or a boolean. A
  * statement that cannot be read keeps the finding.
+ *
+ * The other way round, a mapper method of the project whose statement pastes a
+ * `String` parameter with `${…}` runs that parameter as SQL, whatever the
+ * method is called (`addPastedMapperCalls`).
  */
-import type { CircleIR, MethodInfo, TypeInfo } from '../types/index.js';
+import type { CallInfo, CircleIR, MethodInfo, TaintFlowInfo, TypeInfo } from '../types/index.js';
+import { heldValueAt } from './java-spring-handlers.js';
 
 export const MYBATIS_XML_RE = /(?:mapper[^\\/]*|(?:^|[\\/])(?:mappers|mybatis)[\\/].*|(?:^|[\\/])mapper[\\/].*)\.xml$/i;
 
@@ -20,9 +25,13 @@ const NOT_TEXT_TYPE_RE = /^(?:(?:java\.lang\.)?(?:Integer|Long|Short|Byte|Double
 
 /** Statement id → whether its text, includes resolved, holds only bound values. */
 type Statements = Map<string, boolean>;
+/** Statement id → the names its own text pastes in with `${name}`. */
+type Pasted = Map<string, Set<string>>;
+
+const PASTED_NAME = /\$\{\s*([A-Za-z_]\w*)\s*\}/g;
 
 /** Mapper namespace → statements of a MyBatis XML file. Null for another XML file. */
-function readMapperXml(text: string): { namespace: string; statements: Statements } | null {
+function readMapperXml(text: string): { namespace: string; statements: Statements; pasted: Pasted } | null {
   const plain = text.replace(/<!--(?:[^-]|-(?!->))*-->/g, '');
   const ns = /<mapper\s[^>]*?\bnamespace\s*=\s*["']([^"']+)["']/.exec(plain);
   if (!ns) return null;
@@ -49,10 +58,17 @@ function readMapperXml(text: string): { namespace: string; statements: Statement
     return true;
   };
   const statements: Statements = new Map();
+  const pasted: Pasted = new Map();
   for (const tag of ['select', 'insert', 'update', 'delete']) {
-    for (const [id, body] of bodies(tag)) statements.set(id, (statements.get(id) ?? true) && bound(body, 0));
+    for (const [id, body] of bodies(tag)) {
+      statements.set(id, (statements.get(id) ?? true) && bound(body, 0));
+      // A name set in the statement itself (`<bind>`, `<foreach>`) is no parameter.
+      const own = new Set([...body.matchAll(/\b(?:name|item|index)\s*=\s*["'](\w+)["']/g)].map(m => m[1]));
+      const names = [...body.matchAll(PASTED_NAME)].map(m => m[1]).filter(n => !own.has(n));
+      if (names.length > 0) pasted.set(id, new Set([...(pasted.get(id) ?? []), ...names]));
+    }
   }
-  return { namespace: ns[1], statements };
+  return { namespace: ns[1], statements, pasted };
 }
 
 /** The statement written in an annotation: true bound, false not, undefined when there is none to read. */
@@ -72,15 +88,11 @@ function onlyNumbers(method: MethodInfo): boolean {
   return method.parameters.length > 0 && method.parameters.every(p => NOT_TEXT_TYPE_RE.test((p.type ?? '').trim()));
 }
 
-/** Drop mapper calls whose statement binds every value. Mutates `taint.sinks` and `taint.flows`; returns the number of sinks removed. */
-export function dropBoundMapperCalls(
-  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
-  resources: ReadonlyMap<string, string> | undefined,
-): number {
-  const holding = fileAnalyses.filter(f => f.analysis.taint.sinks.some(s => s.type === 'mybatis_mapper_call'));
-  if (holding.length === 0) return 0;
+type Interfaces = Map<string, Array<{ fqn: string; type: TypeInfo }>>;
 
-  const interfaces = new Map<string, Array<{ fqn: string; type: TypeInfo }>>();
+/** The interfaces of the project by simple name. */
+function mapperInterfaces(fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>): Interfaces {
+  const interfaces: Interfaces = new Map();
   for (const { analysis } of fileAnalyses) {
     if (analysis.meta.language !== 'java') continue;
     for (const type of analysis.types) {
@@ -91,6 +103,29 @@ export function dropBoundMapperCalls(
       interfaces.set(type.name, list);
     }
   }
+  return interfaces;
+}
+
+/** The interface of the project that a call names by its receiver type. */
+function calledInterface(call: CallInfo, analysis: CircleIR, interfaces: Interfaces): { fqn: string; type: TypeInfo } | undefined {
+  const name = (call.receiver_type ?? '').split('.').pop() ?? '';
+  const candidates = interfaces.get(name) ?? [];
+  const pkg = analysis.meta.package ?? analysis.types[0]?.package ?? '';
+  const imported = analysis.imports.find(i => !i.is_wildcard && i.imported_name === name)?.from_package;
+  return candidates.length === 1 && (imported === undefined || candidates[0].fqn === `${imported}.${name}`)
+    ? candidates[0]
+    : candidates.find(c => c.fqn === `${imported ?? pkg}.${name}`);
+}
+
+/** Drop mapper calls whose statement binds every value. Mutates `taint.sinks` and `taint.flows`; returns the number of sinks removed. */
+export function dropBoundMapperCalls(
+  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
+  resources: ReadonlyMap<string, string> | undefined,
+): number {
+  const holding = fileAnalyses.filter(f => f.analysis.taint.sinks.some(s => s.type === 'mybatis_mapper_call'));
+  if (holding.length === 0) return 0;
+
+  const interfaces = mapperInterfaces(fileAnalyses);
   // One namespace can be spread over files, or be there once per database.
   const xml = new Map<string, Statements[]>();
   for (const [path, text] of resources ?? []) {
@@ -109,8 +144,7 @@ export function dropBoundMapperCalls(
 
   let removed = 0;
   for (const { analysis } of holding) {
-    const { taint, imports, calls } = analysis;
-    const pkg = analysis.meta.package ?? analysis.types[0]?.package ?? '';
+    const { taint, calls } = analysis;
     const dropped = new Set<number>();
     const kept = new Set<number>();
     for (const sink of taint.sinks) {
@@ -118,12 +152,7 @@ export function dropBoundMapperCalls(
       const at = calls.filter(c => c.location.line === sink.line && c.method_name === sink.method
         && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
       const bound = at.length > 0 && at.every(call => {
-        const name = (call.receiver_type ?? '').split('.').pop() ?? '';
-        const candidates = interfaces.get(name) ?? [];
-        const imported = imports.find(i => !i.is_wildcard && i.imported_name === name)?.from_package;
-        const target = candidates.length === 1 && (imported === undefined || candidates[0].fqn === `${imported}.${name}`)
-          ? candidates[0]
-          : candidates.find(c => c.fqn === `${imported ?? pkg}.${name}`);
+        const target = calledInterface(call, analysis, interfaces);
         // MyBatis allows no overloads; with one, the call cannot be told.
         const methods = target?.type.methods.filter(m => m.name === call.method_name) ?? [];
         return target !== undefined && methods.length === 1 && isBound(target.fqn, methods[0]);
@@ -140,4 +169,86 @@ export function dropBoundMapperCalls(
     for (let i = flows.length - 1; i >= 0; i--) if (gone(flows[i].sink_type, flows[i].sink_line)) flows.splice(i, 1);
   }
   return removed;
+}
+
+const isText = (type: string | null | undefined): boolean => /^(?:java\.lang\.)?(?:String|CharSequence)$/.test((type ?? '').trim());
+
+/** Positions of the `String` parameters whose name is pasted into the statement. */
+function pastedPositions(method: MethodInfo, names: ReadonlySet<string>): number[] {
+  return method.parameters.flatMap((p, i) => {
+    if (!isText(p.type)) return [];
+    const named = p.annotations.map(a => /^@?(?:[\w.]+\.)?Param\s*\(\s*(?:value\s*=\s*)?"([^"]+)"/.exec(a)?.[1]).find(n => n);
+    const single = method.parameters.length === 1 && !named;
+    return names.has(named ?? p.name) || (single && names.size === 1) ? [i] : [];
+  });
+}
+
+/**
+ * A `sql_injection` sink for each call of a mapper method that pastes one of
+ * its `String` parameters, and the flow of a request value handed to it in the
+ * same method. The project step follows values that come from other files.
+ */
+export function addPastedMapperCalls(
+  fileAnalyses: ReadonlyArray<{ file: string; analysis: CircleIR }>,
+  resources: ReadonlyMap<string, string> | undefined,
+  sourceLines: ReadonlyMap<string, readonly string[]>,
+): number {
+  const pasted = new Map<string, Set<string>>();
+  const note = (key: string, names: Iterable<string>): void => {
+    pasted.set(key, new Set([...(pasted.get(key) ?? []), ...names]));
+  };
+  for (const [path, text] of resources ?? []) {
+    if (!/\.xml$/i.test(path) || !text.includes('<mapper') || !text.includes('${')) continue;
+    const mapper = readMapperXml(text);
+    for (const [id, names] of mapper?.pasted ?? []) note(`${mapper!.namespace}.${id}`, names);
+  }
+  const java = fileAnalyses.filter(f => f.analysis.meta.language === 'java');
+  if (pasted.size === 0) return 0;
+  const interfaces = mapperInterfaces(java);
+  let added = 0;
+  for (const { file, analysis } of java) {
+    for (const call of analysis.calls) {
+      if (!call.receiver_type) continue;
+      const target = calledInterface(call, analysis, interfaces);
+      const names = target && pasted.get(`${target.fqn}.${call.method_name}`);
+      const methods = names ? target.type.methods.filter(m => m.name === call.method_name) : [];
+      if (!names || methods.length !== 1) continue;
+      const positions = pastedPositions(methods[0], names);
+      const line = call.location.line;
+      const { taint } = analysis;
+      if (positions.length === 0 || taint.sinks.some(s => s.type === 'sql_injection' && s.line === line)) continue;
+      taint.sinks.push({
+        type: 'sql_injection',
+        cwe: 'CWE-89',
+        line,
+        location: `${call.receiver ?? ''}.${call.method_name}() pastes its argument into the statement of the mapper`,
+        method: call.method_name,
+        ...(target ? { class: target.type.name } : {}),
+        confidence: 0.9,
+        argPositions: positions,
+        ...(call.location.column === undefined ? {} : { callColumn: call.location.column }),
+      });
+      added++;
+      for (const position of positions) {
+        const expression = call.arguments.find(a => a.position === position)?.expression ?? '';
+        const held = heldValueAt(expression, line, sourceLines.get(file) ?? [], analysis.types, taint.sources);
+        if (!held) continue;
+        const flow: TaintFlowInfo = {
+          source_line: held.line,
+          sink_line: line,
+          source_type: held.type,
+          sink_type: 'sql_injection',
+          path: [
+            { variable: held.name, line: held.line, type: 'source' },
+            { variable: held.name, line, type: 'sink' },
+          ],
+          confidence: 0.9,
+          sanitized: false,
+        };
+        (taint.flows ??= []).push(flow);
+        break;
+      }
+    }
+  }
+  return added;
 }

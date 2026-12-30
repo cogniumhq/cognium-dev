@@ -31,6 +31,47 @@ describe('hardcoded credentials: what is none', () => {
   });
 });
 
+describe('hardcoded credentials: names, routes and examples', () => {
+  /** Put together here, so that no scanner of repositories takes this file for a leak. */
+  const awsExample = 'AKIA' + 'IOSFODNN7' + 'EXAMPLE';
+  const jwtHead = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.';
+  const jwtExample = jwtHead + 'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ' + '.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c';
+  const jwtOther = jwtHead + 'eyJzdWIiOiI4ODEyIiwicm9sZSI6ImFkbWluIn0' + '.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c';
+
+  it.each([
+    ['the key of a translation', 'export const a = <Trans i18nKey="accountSettingsConfirmRemovalDescription" />', 'src/a.tsx'],
+    ['one with a number', 'export const a = <Trans i18nKey="accountSettingsFrequentQuestionAnswer12" />', 'src/a.tsx'],
+    ['the name of a stored setting', "const LAST_SEEN_KEY = 'dashboardWelcomeBannerLastShownAt'", 'src/a.ts'],
+    ['the example token of the JWT tutorials', `const docs = { example: '${jwtExample}' }`, 'src/a.ts'],
+    ['a route', "const REMOVE_PASSWORD = '/api/v1/accounts/remove-password'", 'src/a.ts'],
+    ['a route with a parameter', "const paths = { user_set_password: 'accounts/:id/set-password/' }", 'src/a.ts'],
+    ['a pattern for addresses', "const re = /(?:tcp:\\/\\/)?(?:[^@/]*@)?(?:\\[[^\\]]*\\]|[^:/@]*)(?::(\\d+))?/", 'src/a.ts'],
+    ['a pattern in a text', "const re = '(?:tcp://)?(?:[^@/]*@)?(?:[[^]]*]|[^:/@]*)(?::([0-9]+))?/?'", 'src/a.ts'],
+    ['a password struck out', "const shown = 'https://user:********@example.com/x'", 'src/a.ts'],
+  ])('%s', async (_name, code, file) => {
+    expect(await found(code, file)).toBe(0);
+  });
+
+  it('Rust: the name under which a value is kept', async () => {
+    expect(await found('const AUTH_TOKEN_STORE_KEY: &str = "auth_token";', 'src/auth.rs', 'rust')).toBe(0);
+    expect(await found('const CSRF_TOKEN_HEADER: &str = "X-CSRF-Token";', 'src/auth.rs', 'rust')).toBe(0);
+    expect(await found('const ADMIN_TOKEN: &str = "admin-token";', 'src/auth.rs', 'rust')).toBeGreaterThan(0);
+    expect(await found('const AUTH_TOKEN_STORE_KEY: &str = "zK81pQvLm2";', 'src/auth.rs', 'rust')).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['a drawn key without a digit', "const API_KEY = 'qZxLmBsVtRkYnWcHdJfGpTaQrEuXoNiSvKe'"],
+    ['a password in words', "const DB_PASSWORD_VALUE = 'correctHorseBatteryStapleWinterSun'"],
+    ['a secret in words', "const JWT_SECRET = 'correctHorseBatteryStapleWinterSun7x'"],
+    ['the example key of AWS, which may stand in for one', `const id = { accessKeyId: '${awsExample}' }`],
+    ['a token that is no example', `const t = { example: '${jwtOther}' }`],
+    ['a password that starts with a slash', "const adminPassword = '/Winter/2024/sun-Shine'"],
+    ['a password with a star', "const url = 'https://user:*Wint3r*@example.com/x'"],
+  ])('stays reported: %s', async (_name, code) => {
+    expect(await found(code)).toBeGreaterThan(0);
+  });
+});
+
 describe('hardcoded credentials: what stays reported', () => {
   it.each([
     ['a password in alphabetical order', "const adminPassword = 'abcdefgh1234'"],
