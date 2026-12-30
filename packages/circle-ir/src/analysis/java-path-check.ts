@@ -150,6 +150,10 @@ export function javaPathCheckedLines(
     let end = decl;
     while (end < i && !lines[end].includes(';')) end++;
     if (end >= i) continue;
+    // The check runs whenever the path is built only in the same block: not in
+    // an `if`, a loop, a `try` or a lambda that opens in between.
+    const between = lines.slice(end, i).join('\n');
+    if (between.slice(between.indexOf(';') + 1).includes('{')) continue;
     const statement = lines.slice(decl, end + 1).join('\n');
     const value = statement.slice(statement.search(assigned)).replace(/^\w+\s*=\s*/, '');
     const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -43,6 +43,11 @@ describe('Java path check helper in the same file', () => {
     ['a check against another directory', USE.replace('checkInside(root, target)', 'checkInside(temp, target)')],
     ['a check in one branch', USE.replace('checkInside(root, target);', 'if (strict) {\n      checkInside(root, target);\n    }').replace('Path target = root', 'Path target = zip == null ? null : root')],
     ['a check under a condition without braces', USE.replace('    checkInside', '    if (strict)\n      checkInside')],
+    ['a check in a braced branch', USE.replace('checkInside(root, target);', 'if (strict) {\n      checkInside(root, target);\n    }')],
+    ['a check in an else', USE.replace('checkInside(root, target);', 'if (lax) {\n      count++;\n    } else {\n      checkInside(root, target);\n    }')],
+    ['a check in a loop', USE.replace('checkInside(root, target);', 'while (more()) {\n      checkInside(root, target);\n    }')],
+    ['a check in a lambda', USE.replace('checkInside(root, target);', 'Runnable check = () -> {\n      checkInside(root, target);\n    };')],
+    ['a check whose exception is caught', USE.replace('checkInside(root, target);', 'try {\n      checkInside(root, target);\n    } catch (SecurityException e) {\n      log.warn("outside");\n    }')],
     ['a path built again after the check', USE.replace('    Files.copy', '    target = root.resolve(entry.getName());\n    Files.copy')],
     ['another path beside it', `${USE}\n    Files.move(root.resolve(entry.getName()), target);`],
   ])('reports %s', async (_n, use) => {
