@@ -121,4 +121,35 @@ app.get('/', h);
 `;
     expect(await commandInjectionLines(code)).toEqual([]);
   });
+
+  it('does not extend expression body when a blank line separates a later function', async () => {
+    const code = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+const h = (q, r) => r.send('x')
+
+function other(q) {
+  exec('ls ' + q.query.dir);
+}
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(code)).toEqual([]);
+  });
+
+  it('stays fast when many comment lines precede named handlers', async () => {
+    const comments = Array.from({ length: 2000 }, () => '// license').join('\n');
+    const handlers = Array.from({ length: 20 }, (_, i) => {
+      return `const h${i} = (q, r) => r.send(String(q.query.x));
+app.get('/${i}', h${i});`;
+    }).join('\n');
+    const code = `const express = require('express');
+const app = express();
+${comments}
+${handlers}
+`;
+    const t0 = performance.now();
+    await analyze(code, 'app.js', 'javascript');
+    const ms = performance.now() - t0;
+    expect(ms).toBeLessThan(3000);
+  }, 30_000);
 });

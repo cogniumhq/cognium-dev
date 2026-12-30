@@ -228,8 +228,11 @@ function skipHorizontalWhitespace(code: string, pos: number): number {
 /** Start indices of handler declarations (`^`, or after `;`, newline, and optionally `{`). */
 function handlerDeclStarts(code: string, allowBrace: boolean): number[] {
   const out: number[] = [];
+  let last = -1;
   const add = (i: number): void => {
-    out.push(skipLeadingCommentsWhitespace(code, skipHorizontalWhitespace(code, i)));
+    if (i <= last) return;
+    last = skipLeadingCommentsWhitespace(code, skipHorizontalWhitespace(code, i));
+    out.push(last);
   };
   add(0);
   for (let i = 1; i < code.length; i++) {
@@ -339,8 +342,7 @@ function expressionArrowBodyEnd(code: string, from: number): number {
       }
       const rest = code.slice(i + 1);
       if (sawExpr && (isSingleLineExpressionBody(line) || /;\s*$/.test(line.trimEnd()))) {
-        const nl = rest.indexOf('\n');
-        const first = rest.slice(0, nl >= 0 ? nl : rest.length);
+        const first = /\S[^\n]*/.exec(rest)?.[0] ?? '';
         if (NEW_STATEMENT_LINE.test(first)) return i;
       }
       if (sawExpr && /;\s*$/.test(line)) return i + 1;
