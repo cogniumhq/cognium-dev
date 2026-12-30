@@ -2797,10 +2797,12 @@ export function identifierOutsideSanitizerCalls(
         for (const arg of call.arguments) {
           const expr = arg.expression ?? '';
           if (!expr) continue;
-          const rawText = blankStringLiterals(maskLengthOf(expr));
+          // #2019: bracket member reads before blanking literals — otherwise
+          // `req.query['name']` loses its key when `'name'` is stripped.
+          const rawText = blankStringLiterals(maskLengthOf(jsReadPath(expr)));
           if (!readRe.test(rawText)) continue;
           const maskedExpr = maskSanitizerCalls(expr, refs);
-          const maskedText = blankStringLiterals(maskLengthOf(maskedExpr));
+          const maskedText = blankStringLiterals(maskLengthOf(jsReadPath(maskedExpr)));
           // #1842 / ReDoS quiet: read inside `escapeRegExp(req…)` in this operand.
           if (readRe.test(maskedText)) return true;
         }

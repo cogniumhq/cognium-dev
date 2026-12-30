@@ -19,7 +19,7 @@
 import type { CircleIR } from '../types/index.js';
 import { maskLiterals } from './passes/prototype-pollution-pass.js';
 import { defaultExportName } from './js-default-export.js';
-import { closing, functionBodies, lineStarts } from './js-source-text.js';
+import { closing, functionBodies, lineOf, lineStarts } from './js-source-text.js';
 import { resolveJsRelativeModule } from './js-project-modules.js';
 
 const VERBS = new Set(['get', 'post', 'put', 'patch', 'delete', 'all', 'head', 'options']);
@@ -211,6 +211,62 @@ export interface ExpressHandlerRequestParam {
   name: string;
   /** 1-based line of the handler's opening. */
   line: number;
+  /** 1-based line of the handler body's closing brace (inclusive). */
+  endLine: number;
+}
+
+/** Handler-scoped Express request alias (#2026). */
+export interface ExpressHandlerRequestAlias {
+  name: string;
+  startLine: number;
+  endLine: number;
+}
+
+function normalizeParamList(params: string): string {
+  return params.replace(/\s+/g, ' ').trim();
+}
+
+/** `const h = (q, r) => expr` — no `{` body for {@link functionBodies}. */
+function expressionArrowNamedHandler(
+  code: string,
+  localName: string,
+  params: string,
+): { startLine: number; endLine: number } | undefined {
+  const norm = normalizeParamList(params);
+  const id = localName.replace(/[$]/g, '\\$&');
+  const re = new RegExp(
+    String.raw`(?:^|[;\n])\s*(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
+    'm',
+  );
+  const m = re.exec(code);
+  if (!m?.[1] || normalizeParamList(m[1]) !== norm) return undefined;
+  const starts = lineStarts(code);
+  const startLine = lineOf(starts, m.index!);
+  const afterArrow = code.indexOf('=>', m.index!) + 2;
+  let end = afterArrow;
+  while (end < code.length && code[end] !== '\n' && code[end] !== ';') end++;
+  const endLine = lineOf(starts, Math.max(afterArrow, end - 1));
+  return { startLine, endLine: Math.max(startLine, endLine) };
+}
+
+function handlerBodyForNamedRef(
+  masked: string,
+  bodies: ReturnType<typeof functionBodies>,
+  localName: string,
+  params: string,
+): ReturnType<typeof functionBodies>[number] | undefined {
+  const norm = normalizeParamList(params);
+  const id = localName.replace(/[$]/g, '\\$&');
+  const fnDecl = new RegExp(String.raw`function\s+${id}\s*\(`);
+  const arrowDecl = new RegExp(
+    String.raw`(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?(?:function\s*\*?\s*\(|\([^)]*\)\s*=>|\w+\s*=>)`,
+  );
+  for (const b of bodies) {
+    if (normalizeParamList(b.params) !== norm) continue;
+    const before = masked.slice(Math.max(0, b.open - 400), b.open);
+    if (fnDecl.test(before) || arrowDecl.test(before)) return b;
+  }
+  return undefined;
 }
 
 /**
@@ -227,17 +283,19 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
   const out: ExpressHandlerRequestParam[] = [];
   const seen = new Set<string>();
 
-  const add = (name: string, line: number): void => {
-    if (!name || /^(?:req|request|ctx|res|response|next)$/.test(name) || seen.has(name)) return;
-    seen.add(name);
-    out.push({ name, line });
+  const add = (name: string, startLine: number, endLine: number): void => {
+    if (!name || /^(?:req|request|ctx|res|response|next)$/.test(name)) return;
+    const key = `${name}\0${startLine}\0${endLine}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ name, line: startLine, endLine });
   };
 
   for (const [s, e] of regs.inline) {
     const fn = bodies.filter((b) => b.open >= s && b.open < e).sort((a, b) => a.open - b.open)[0];
     if (!fn) continue;
     const name = aliasedExpressRequestParam(fn.params);
-    if (name) add(name, fn.startLine);
+    if (name) add(name, fn.startLine, fn.endLine);
   }
 
   for (const ref of regs.refs) {
@@ -246,27 +304,43 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
     if (!params) continue;
     const name = aliasedExpressRequestParam(params);
     if (!name) continue;
-    const re = new RegExp(String.raw`\b${local.replace(/[$]/g, '\\$&')}\b`);
-    const at = re.exec(code)?.index;
-    const line = at === undefined ? 1 : code.slice(0, at).split('\n').length;
-    add(name, line);
+    const fn = handlerBodyForNamedRef(masked, bodies, local, params);
+    if (fn) {
+      add(name, fn.startLine, fn.endLine);
+      continue;
+    }
+    const expr = expressionArrowNamedHandler(code, local, params);
+    if (expr) add(name, expr.startLine, expr.endLine);
   }
 
   return out;
 }
 
-/**
- * Names treated like `req` for file-wide member-read patterns (`q.query`, …).
- * Single-letter handler parameters are excluded: they still get line-scoped
- * sources from {@link expressHandlerRequestParams} (#2026 slice S2) but must
- * not bleed into unrelated locals with the same name.
- */
+/** Registered Express handlers whose first parameter aliases `req`, with body line spans. */
+export function expressHandlerRequestAliases(code: string, maskedCode?: string): ExpressHandlerRequestAlias[] {
+  return expressHandlerRequestParams(code, maskedCode).map((p) => ({
+    name: p.name,
+    startLine: p.line,
+    endLine: p.endLine,
+  }));
+}
+
+/** Express handler request aliases in scope on `line` (1-based). */
+export function expressHandlerAliasNamesAtLine(
+  code: string,
+  line: number,
+  maskedCode?: string,
+): ReadonlySet<string> {
+  const out = new Set<string>();
+  for (const a of expressHandlerRequestAliases(code, maskedCode)) {
+    if (line >= a.startLine && line <= a.endLine) out.add(a.name);
+  }
+  return out;
+}
+
+/** @deprecated Prefer {@link expressHandlerAliasNamesAtLine}; union of all handler alias names. */
 export function expressHandlerRequestParamNames(code: string, maskedCode?: string): ReadonlySet<string> {
-  return new Set(
-    expressHandlerRequestParams(code, maskedCode)
-      .map((p) => p.name)
-      .filter((name) => name.length > 1),
-  );
+  return new Set(expressHandlerRequestParams(code, maskedCode).map((p) => p.name));
 }
 
 /**
