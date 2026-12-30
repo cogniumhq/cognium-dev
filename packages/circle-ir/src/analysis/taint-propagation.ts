@@ -2604,6 +2604,35 @@ function jsRawOnLine(js: JsLineSinks, line: number, value: string, refs: readonl
   }) ?? false;
 }
 
+/** Express/Fastify-style route registration; not a taint sink call. */
+const JS_ROUTE_REGISTER_METHODS = new Set([
+  'get', 'post', 'put', 'delete', 'patch', 'use', 'all', 'head', 'options',
+]);
+
+function jsMultipleSinkTypesOnLine(sinks: readonly TaintSink[], line: number): boolean {
+  const types = new Set<string>();
+  for (const sink of sinks) {
+    if (sink.line === line) types.add(sink.type);
+    if (types.size > 1) return true;
+  }
+  return false;
+}
+
+/** True when `methodName` on `line` is a sink of some type other than `sinkType`. */
+function jsSinkOfOtherType(
+  sinks: readonly TaintSink[],
+  line: number,
+  methodName: string,
+  sinkType: string,
+): boolean {
+  for (const sink of sinks) {
+    if (sink.line !== line || sink.type === sinkType) continue;
+    const name = (sink.method ?? '').replace('()', '').split('.').pop()!;
+    if (name === methodName) return true;
+  }
+  return false;
+}
+
 /** The names of the calls that are sinks of `sinkType` on `line`; undefined when one is not a call by name. */
 function sinkMethodsOn(sinks: readonly TaintSink[], line: number, sinkType: string): ReadonlySet<string> | undefined {
   const methods = new Set<string>();
@@ -2648,6 +2677,12 @@ export function identifierOutsideSanitizerCalls(
   let wrapped = false;
   for (const call of calls) {
     if (refs.some(r => r.methodName === call.method_name)) continue;
+    if (jsSinks && jsSinkOfOtherType(jsSinks, call.location.line, call.method_name, sinkType)) continue;
+    // cognium-dev#2005: when two sink types share one physical line (`send(read(…))`
+    // inside `app.get(…, () => { … })`), skip the route call so its handler text does
+    // not revoke inner sanitizers (#1842/#1870 keep one sink type per line as before).
+    if (jsSinks && JS_ROUTE_REGISTER_METHODS.has(call.method_name)
+      && jsMultipleSinkTypesOnLine(jsSinks, call.location.line)) continue;
     // A same-line guard (`IsLocalUrl(next); Redirect(next)`) is not a
     // partial wrap. Only a call with an argument that itself contains the
     // sanitizer call can leave a raw operand: in that argument, or in a
