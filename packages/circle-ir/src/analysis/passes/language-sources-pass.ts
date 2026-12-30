@@ -43,7 +43,7 @@ import { defValueSpan } from '../dfg-walk.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
-import { expressHandlerAliasNamesAtLine, expressHandlerRequestAliases } from '../js-express-handlers.js';
+import { buildExpressHandlerAliasIndex, expressHandlerRequestAliases } from '../js-express-handlers.js';
 import {
   findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
 } from '../js-stored-content.js';
@@ -3364,8 +3364,9 @@ function findJsDestructuredDeclarationSources(
   types: readonly TypeInfo[],
 ): TaintSource[] {
   const sources: TaintSource[] = [];
+  const expressHandlerAliases = buildExpressHandlerAliasIndex(sourceCode);
   for (const d of jsDestructuringDeclarations(sourceCode)) {
-    const expressAt = expressHandlerAliasNamesAtLine(sourceCode, d.line);
+    const expressAt = expressHandlerAliases.namesAtLine(d.line);
     const request = isJsRequestObjectName(d.object, expressAt);
     if (!request && !/^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+$/.test(d.object)) continue;
     const hit = request ? undefined : patterns.find(
@@ -5615,6 +5616,7 @@ export function buildJavaScriptTaintedVars(
     destructurings.set(d.line, at);
   }
   const lookupTables = constLookupTables(sourceCode, language);
+  const expressHandlerAliases = buildExpressHandlerAliasIndex(sourceCode);
   const lineAt = (n: number): string | undefined => lines[n - 1];
 
   // Seed with WebSocket `.on('message', cb)` callback-param names (#213
@@ -5749,7 +5751,7 @@ export function buildJavaScriptTaintedVars(
     // `const { name } = body` with `body` tainted bind tainted names. Like the
     // container names above, they keep sinks but do not start dropping them.
     for (const d of destructurings.get(i + 1) ?? []) {
-      const expressAt = expressHandlerAliasNamesAtLine(sourceCode, i + 1);
+      const expressAt = expressHandlerAliases.namesAtLine(i + 1);
       const request = isJsRequestObjectName(d.object, expressAt);
       const whole = !request && (
         jsFilePatternMatches(filePatterns, d.rhs, i + 1) || [...tainted.keys()].some((v) => mentionsName(d.rhs, v)));
