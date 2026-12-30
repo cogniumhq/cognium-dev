@@ -49,6 +49,7 @@ import {
 import { jsLoopValues } from '../js-loop-values.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { isJavaNonTextParamType } from '../java-param-types.js';
+import { blankCalls, pythonLogicalLine, pythonMentions } from '../python-derived-names.js';
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findSqlTextInQueries } from '../python-sql-text.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
@@ -4310,6 +4311,42 @@ export function pythonReadsRequest(expr: string): boolean {
  * parameters); a caller that passes them scans one function body at a time,
  * so the names stay local to that function.
  */
+/**
+ * Python: is `row` in an `else` or `elif` block, and `setRow` in a
+ * block before it of the same statement? What the one sets, the other does not
+ * replace. Not when the `if` compares the value with a list or a pattern: then
+ * the block sets what takes the place of a value that did not pass.
+ */
+function setInOtherBranch(lines: readonly string[], row: number, setRow: number, name: string): boolean {
+  const indentOf = (l: string): number => l.length - l.trimStart().length;
+  let indent = indentOf(lines[row]!);
+  // Used in this block too: there it is the fixed text.
+  for (let i = row + 1; i < lines.length; i++) {
+    if (lines[i]!.trim() === '') continue;
+    if (indentOf(lines[i]!) < indent) break;
+    if (pythonMentions(lines[i]!, new Set([name]), [])) return false;
+  }
+  let isBranch = false;
+  for (let i = row - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    const own = indentOf(line);
+    if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
+    if (own > indent || (own === indent && !isBranch)) continue;
+    // The first row further out is the head of the block; at its depth, the statement goes on upwards.
+    if (own === indent && !/^\s*(?:if|elif|else)\b/.test(line)) return false;
+    if (own < indent && isBranch) return false;
+    indent = own;
+    if (/^\s*(?:if|elif)\b/.test(line) && /\bin\b|\bnot\s+\w+(?:\.\w+)*\s*\(|match\s*\(|\bis\w+\s*\(|(?:valid|allow|safe|check|verif)\w*\s*\(/i.test(line)) return false;
+    if (/^\s*if\b/.test(line)) return isBranch && setRow > i;
+    if (!/^\s*(?:elif|else)\b/.test(line)) return false;
+    isBranch = true;
+  }
+  return false;
+}
+
+/** Calls whose result is a number or quoted: on the first row the sanitizer of that row says so, further down nothing does. */
+const NUMBER_OR_QUOTED = ['int', 'float', 'bool', 'len', 'quote'];
+
 export function buildPythonTaintedVars(
   sourceCode: string,
   seeds?: ReadonlyMap<string, number>,
@@ -4440,7 +4477,11 @@ export function buildPythonTaintedVars(
 
     const assignMatch = line.match(/^\s*([\p{L}\p{N}_]+)\s*=\s*(.+)$/u);
     if (!assignMatch) continue;
-    const [, lhs, rhsRaw] = assignMatch;
+    const lhs = assignMatch[1];
+    // `query = "... %s" % (`: the value stands on the rows below. Only for a
+    // text made of others; a call over several rows gives whatever it gives.
+    const statement = /[([{,\\]\s*(?:#.*)?$/.test(line) ? pythonLogicalLine(lines, i + 1).text.replace(/^[^=]*=\s*/, '') : '';
+    const rhsRaw = /^[(\s]*[rRfF]{0,2}["']/.test(statement) ? blankCalls(statement, NUMBER_OR_QUOTED) : assignMatch[2];
 
     // Maintain the integer-constant map used to fold conditional expressions.
     const constValue = evaluatePythonConstExpression(rhsRaw.trim(), intConsts);
@@ -4541,7 +4582,7 @@ export function buildPythonTaintedVars(
         new RegExp(`^\\s*if\\s+not\\s+${lhs}\\s*:`).test(prevNonBlank) ||
         new RegExp(`^\\s*if\\s+${lhs}\\s+is\\s+None\\s*:`).test(prevNonBlank)
       );
-      if (!isNullGuard) tainted.delete(lhs);
+      if (!isNullGuard && !setInOtherBranch(lines, i, tainted.get(lhs)! - 1, lhs)) tainted.delete(lhs);
     }
   }
 
