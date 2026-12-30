@@ -69,6 +69,7 @@ import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
   jsInlineReadOutsideSanitizerCalls,
+  jsSkipRouteHandlerInSanitizerWrapCheck,
   jsReadPath,
   jsRequestObjects,
   jsSourceNames,
@@ -6729,6 +6730,7 @@ export function filterSanitizedSinks(
       const sanMethodName = sanMethodMatch[2];
       const sanClassName = sanMethodMatch[1];
       for (const call of lineCalls) {
+        if (jsSkipRouteHandlerInSanitizerWrapCheck(call, js?.sinks, sink.line)) continue;
         if (call.method_name === sanMethodName) continue;
         for (const arg of call.arguments) {
           const expr = arg.expression || '';
