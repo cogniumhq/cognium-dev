@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **JS/TS: more named Express handler shapes keep the request alias through registration.** `export const h = (q, r) => …` and an arrow whose expression continues on the following line keep the handler-scoped request alias through the rest of the expression, so flows such as `q.query` inside them report again.
+
 - **JS/TS: JavaScript and TypeScript scans no longer re-walk the whole file for every destructuring when resolving Express handler request aliases.** Handler aliases are computed once per file; scan time scales about linearly with file size on large handler-heavy files again.
 
 - **JS/TS: Express request aliases (`q`, `rq`, …) are handler-scoped.** Member reads on a registered handler's first parameter count only inside that handler's body, so a one-letter name on a second route or an unrelated local with the same name is not treated as the request. Bare `q.id` stays quiet like `req.id`. JavaScript/TypeScript findings can move on Express apps that name the request object.
