@@ -161,6 +161,38 @@ describe('#1659 spring4shell checks a declared Spring version', () => {
     expect(s4s(r).length).toBeGreaterThan(0);
   });
 
+  const withImport = (name: string) => pojoController.replace(/^import /m, `import ${name};\nimport `);
+
+  it('does not fire on a controller that uses jakarta.servlet (Framework 6 or later)', async () => {
+    const r = await analyze(withImport('jakarta.servlet.http.HttpServletRequest'), 'AccountController.java', 'java');
+    expect(s4s(r)).toEqual([]);
+  });
+
+  it('STILL fires on javax.servlet, and on jakarta.servlet beside a manifest with a vulnerable version', async () => {
+    const javax = await analyze(withImport('javax.servlet.http.HttpServletRequest'), 'AccountController.java', 'java');
+    expect(s4s(javax).length).toBeGreaterThan(0);
+    const pinned = await analyze(withImport('jakarta.servlet.http.HttpServletRequest'), 'AccountController.java', 'java', {
+      resources: new Map([['pom.xml', bootPom('2.5.6')]]),
+    });
+    expect(s4s(pinned).length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['jakarta.servlet.Filter', undefined, 0],
+    ['javax.servlet.Filter', undefined, 1],
+    ['jakarta.servlet.Filter', 'javax.servlet.Filter', 1],
+  ])('analyzeProject takes the servlet API of the project: %s, %s', async (first, second, count) => {
+    const other = (name: string, i: number) => ({
+      filePath: `F${i}.java`, language: 'java' as const,
+      code: `import org.springframework.stereotype.Component;\nimport ${name};\n@Component class F${i} { }\n`,
+    });
+    const r = await analyzeProject([
+      { filePath: 'AccountController.java', code: pojoController, language: 'java' },
+      ...[first, second].filter((n): n is string => n !== undefined).map(other),
+    ]);
+    expect(r.files.flatMap(f => (f.analysis.findings ?? []).filter(x => x.rule_id === 'spring4shell'))).toHaveLength(count);
+  });
+
   it('analyzeProject drops spring4shell on a fixed Boot pom', async () => {
     const r = await analyzeProject(
       [{ filePath: 'AccountController.java', code: pojoController, language: 'java' }],
