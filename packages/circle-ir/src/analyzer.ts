@@ -97,6 +97,7 @@ import { applyRequireEntryPath } from './analysis/require-entry-path.js';
 import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } from './analysis/constant-caller-gate.js';
 import { promoteCrossFilePathsToSinkFlows } from './analysis/promote-cross-file-flows.js';
 import { addFlowCarrierSteps } from './analysis/carrier-steps.js';
+import { tagBashOperatorSinks } from './analysis/bash-operator-value.js';
 import { markCrossFileToolArgumentPaths, markToolArgumentFlows } from './analysis/tool-arguments.js';
 import { dropNoSqlSinks, familiesOnSqlOnly } from './analysis/sql-only-project.js';
 import { dropTestToProductionTaintPaths } from './analysis/test-to-production-taint-gate.js';
@@ -2041,6 +2042,9 @@ async function analyzeFile(
     const added = mass.flows.filter(f => !have.has(f.sink_line));
     if (added.length > 0) taint.flows = [...(taint.flows ?? []), ...added];
   }
+
+  // Bash: the tag that #1995 gives a flow is set on the sink, from the text of the command.
+  if (language === 'bash') tagBashOperatorSinks({ types, calls }, taint.sinks, code);
 
   // 3.105.0 — propagate tags from `TaintSink.tags` onto every emitted
   // `TaintFlowInfo.tags` so downstream consumers (CLI, SARIF) can apply

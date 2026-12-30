@@ -22,6 +22,8 @@ import type {
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
 import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
+import { bashOperatorValues } from './bash-operator-value.js';
+import { bashWordStartsNothing } from './bash-command-words.js';
 
 
 /** cognium-dev#626 — in-place Java argv container passed as a call argument. */
@@ -549,22 +551,7 @@ export function analyzeInterprocedural(
   }
 
   // Build taint map from DFG via CodeGraph (eliminates O(N) scan per source)
-  const seedIds = new Set<number>();
-  for (const source of sources) {
-    for (const def of graph.defsAtLine(source.line)) {
-      seedIds.add(def.id);
-    }
-    // Bash positional params ($1..$9, $@, $*) live as synthetic param defs at
-    // line 0; the source emits at the use line. Seed by variable name against
-    // line-0 param defs so cross-procedure taint actually starts.
-    if (source.variable) {
-      for (const def of graph.defsAtLine(0)) {
-        if (def.kind === 'param' && def.variable === source.variable) {
-          seedIds.add(def.id);
-        }
-      }
-    }
-  }
+  const seedIds = sourceDefIds(graph, sources);
   const taintedDefIds = graph.propagateTaintedDefIds(seedIds);
 
   // Get tainted variables from constant propagation (tracks collections with tainted elements)
@@ -828,6 +815,16 @@ export function analyzeInterprocedural(
           const bashSqlCliTools = new Set(['sqlite3', 'mysql', 'psql', 'mariadb']);
           const isBashSqlCli = isBash && bashSqlCliTools.has(call.method_name);
 
+          // Bash: a quoted word of an ordinary command starts no other command.
+          if (isBash && !isBashSqlCli && typeof options.sourceCode === 'string') {
+            const code = options.sourceCode;
+            const values = () => bashOperatorValues(graph.ir, code);
+            const starting = taintedArgPositions.filter(p => !bashWordStartsNothing(call, p, values));
+            if (starting.length === 0) continue;
+            taintedArgVars.splice(0, Infinity, ...taintedArgVars.filter((_, i) => starting.includes(taintedArgPositions[i]!)));
+            taintedArgPositions.splice(0, Infinity, ...starting);
+          }
+
           const sink: TaintSink = isBashSqlCli
             ? {
                 type: 'sql_injection',
@@ -940,6 +937,27 @@ export function analyzeInterprocedural(
     taintedReturns,
     propagatedSinks,
   };
+}
+
+/** The defs the sources start at. */
+export function sourceDefIds(graph: CodeGraph, sources: readonly TaintSource[]): Set<number> {
+  const seedIds = new Set<number>();
+  for (const source of sources) {
+    for (const def of graph.defsAtLine(source.line)) {
+      seedIds.add(def.id);
+    }
+    // Bash positional params ($1..$9, $@, $*) live as synthetic param defs at
+    // line 0; the source emits at the use line. Seed by variable name against
+    // line-0 param defs so cross-procedure taint actually starts.
+    if (source.variable) {
+      for (const def of graph.defsAtLine(0)) {
+        if (def.kind === 'param' && def.variable === source.variable) {
+          seedIds.add(def.id);
+        }
+      }
+    }
+  }
+  return seedIds;
 }
 
 /**

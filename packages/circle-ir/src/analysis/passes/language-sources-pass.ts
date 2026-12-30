@@ -54,7 +54,7 @@ import { blankCalls, pythonLogicalLine, pythonMentions } from '../python-derived
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findSqlTextInQueries } from '../python-sql-text.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
-import { pythonNameIsOnly } from '../python-imported-name.js';
+import { pythonCodeOnly, pythonNameIsOnly } from '../python-imported-name.js';
 import { PythonRejectGuards } from '../python-reject-guards.js';
 import { jsNavigationTargets } from '../js-navigation-target.js';
 import { jsGuardCoveredLines, jsGuardTaint, type JsGuardedNames, type JsRejectGuard } from '../js-guard-lines.js';
@@ -6521,7 +6521,8 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
   // is intentionally simple — it won't perfectly handle strings/heredocs
   // containing literal braces, but is sufficient for the common case and
   // matches how tree-sitter-bash defines `function_definition` scopes.
-  const fnHeaderRe = /^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*\(\s*\)\s*\{?\s*$|^\s*function\s+[A-Za-z_][\w-]*\s*\{?\s*$/;
+  // A name may hold `.` and `:` (`app.install()`, `log::info()`).
+  const fnHeaderRe = /^\s*(?:function\s+)?[A-Za-z_][\w.:-]*\s*\(\s*\)\s*\{?\s*$|^\s*function\s+[A-Za-z_][\w.:-]*\s*\{?\s*$/;
   let braceDepth = 0;
 
   for (let i = 0; i < lines.length; i++) {
@@ -6538,7 +6539,7 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
       const positionalRe = /\$([1-9@*])|\$\{([1-9@*])\}/g;
       // A one-line definition `name() { …; }` keeps its body on the header
       // line: only text before the opening brace is at the top level.
-      const header = /^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*(?:\(\s*\))?\s*\{/.exec(line);
+      const header = /^\s*(?:function\s+)?[A-Za-z_][\w.:-]*\s*(?:\(\s*\))?\s*\{/.exec(line);
       const isFnHeader = header !== null && (/\(\s*\)/.test(header[0]) || /^\s*function\s/.test(header[0]));
       // `$1` inside single quotes is literal text (an awk or sed program), not
       // a positional parameter.
@@ -6563,7 +6564,7 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
     // Update brace depth AFTER scanning the line, so positional params on
     // the function-header line itself (rare; usually empty) still count as
     // top-level. The `{` opens the body for subsequent lines.
-    if (fnHeaderRe.test(line) || /^\s*[A-Za-z_][\w-]*\s*\(\s*\)\s*\{/.test(line)) {
+    if (fnHeaderRe.test(line) || /^\s*[A-Za-z_][\w.:-]*\s*\(\s*\)\s*\{/.test(line)) {
       // Function header (with or without inline `{`).
       const openBracesOnLine = (line.match(/\{/g) ?? []).length;
       const closeBracesOnLine = (line.match(/\}/g) ?? []).length;
@@ -6802,6 +6803,29 @@ function isArchiveOutputContext(line: string, tmpRel: string): boolean {
   return false;
 }
 
+/** The machine itself, or the address of its cloud's metadata: no network another party can read. */
+const BASH_SAME_MACHINE_URL_RE =
+  /\bhttp:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|169\.254\.169\.254)(?::[\w${}]{1,40})?(?=[/?#"'\s\\)]|$)/g;
+
+/**
+ * The first name under `/tmp` a line may create. `../tmp/x`, `$HOME/tmp/x` and
+ * `"$ROOT"/tmp/x` are other directories, and `rm /tmp/x` creates nothing.
+ */
+function sharedTempFile(line: string): string | undefined {
+  for (const m of line.matchAll(/(?:\/var)?\/tmp\/([^\s"'$]+)/g)) {
+    const before = line.slice(0, m.index);
+    const last = before.slice(-1);
+    // `-o/tmp/x`: the value of an option.
+    if (/[\w.~})\]/-]/.test(last) && !/(?:^|\s)-\w$|\bfile:\/\/$/.test(before)) continue;
+    // A quote that closes: `"$ROOT"/tmp/x`.
+    if (/["']/.test(last) && before.split(last).length % 2 === 1) continue;
+    const command = before.slice(Math.max(before.lastIndexOf(';'), before.lastIndexOf('&'), before.lastIndexOf('|'), before.lastIndexOf('('), before.lastIndexOf('`')) + 1);
+    if (/^\s*(?:(?:then|do|else|!|\{|sudo|trap\s+["'])\s*)*(?:rm|rmdir|unlink)\s/.test(command) && !command.includes('>')) continue;
+    return m[1]!;
+  }
+  return undefined;
+}
+
 export function findBashPatternFindings(sourceCode: string, file: string): SastFinding[] {
   const findings: SastFinding[] = [];
   const lines = sourceCode.split('\n');
@@ -6847,7 +6871,7 @@ export function findBashPatternFindings(sourceCode: string, file: string): SastF
     }
 
     // 2. Cleartext HTTP in curl/wget
-    if (/\b(curl|wget)\b/.test(trimmed) && /\bhttp:\/\//.test(trimmed)) {
+    if (/\b(curl|wget)\b/.test(trimmed) && /\bhttp:\/\/(?!LOCAL)/.test(trimmed.replace(BASH_SAME_MACHINE_URL_RE, 'http://LOCAL'))) {
       findings.push({
         id: `cleartext-transmission-${file}-${lineNumber}`,
         pass: 'language-sources',
@@ -6864,9 +6888,8 @@ export function findBashPatternFindings(sourceCode: string, file: string): SastF
     }
 
     // 3. Predictable /tmp file (no variable in path)
-    const tmpMatch = trimmed.match(/\/tmp\/([^\s"'$]+)/);
-    if (tmpMatch && !/mktemp/.test(trimmed)) {
-      const tmpRel = tmpMatch[1];
+    const tmpRel = /mktemp/.test(trimmed) ? undefined : sharedTempFile(trimmed);
+    if (tmpRel !== undefined) {
       const tmpPath = `/tmp/${tmpRel}`;
       // Sprint 65 (#216): suppress when path is checksum-verified or is an
       // archive WRITE target. Both shapes are benign-by-construction.
@@ -15035,13 +15058,22 @@ export function findPythonTaintedFormatStringFindings(
   // Percent format: `<name> % <rhs>` where `<name>` is tainted and not a
   // string literal. Avoid false-fire on `2 % x` etc. by gating on
   // taintedVar appearing as the LHS of `%`.
-  const percentRe = /\b(\w+)\s*%\s*[\(\[\{"'\w]/;
+  const percentRe = /\b(\w+)\s*%\s*[\(\[\{"'\w]/g;
   // str.format(...) or str.format_map({...}): `<name>.format(` /
   // `<name>.format_map(`. Both are the same receiver-taint risk shape;
   // format_map accepts a mapping instead of *args, but the attribute-
   // leak / DoS surface is identical. cognium-dev #264 (.format_map
   // extension, 3.181.0).
-  const dotFormatRe = /\b(\w+)\s*\.\s*(?:format|format_map)\s*\(/;
+  const dotFormatRe = /\b(\w+)\s*\.\s*(?:format|format_map)\s*\(/g;
+  // `"document %s"` is text, whatever variable is called `document`; the call
+  // around it can stand on another row. Code in an f-string is still code.
+  let codeRows: string[] | undefined;
+  const isCode = (row: number, at: number, name: string): boolean => {
+    codeRows ??= pythonCodeOnly(code).split('\n');
+    return codeRows[row]!.startsWith(name, at) || /\{[^{}"']*$/.test(lines[row]!.slice(0, at));
+  };
+  const taintedFormat = (re: RegExp, row: number): boolean =>
+    [...lines[row]!.matchAll(re)].some(m => taintedVars.has(m[1]!) && isCode(row, m.index, m[1]!));
   const seen = new Set<string>();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -15049,8 +15081,7 @@ export function findPythonTaintedFormatStringFindings(
     if (t.startsWith('#')) continue;
 
     // Percent format
-    const pm = line.match(percentRe);
-    if (pm && taintedVars.has(pm[1])) {
+    if (taintedFormat(percentRe, i)) {
       // Avoid string literal LHS (already a literal would have been
       // assigned as a literal, but we double-check the var was tainted —
       // which the check above asserts).
@@ -15079,8 +15110,7 @@ export function findPythonTaintedFormatStringFindings(
     }
 
     // str.format
-    const dm = line.match(dotFormatRe);
-    if (dm && taintedVars.has(dm[1])) {
+    if (taintedFormat(dotFormatRe, i)) {
       const key = `${i + 1}:dotformat`;
       if (!seen.has(key)) {
         seen.add(key);
