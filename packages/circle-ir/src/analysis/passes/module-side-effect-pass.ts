@@ -89,7 +89,7 @@ function onlyLiterals(text: string): boolean {
   const masked = maskJsLiterals(/^[/?].*`/s.test(text) ? '`' + text : text === '`' ? '' : text);
   // `a ? token : b`: the name before the colon is a value.
   return masked !== undefined && !masked.includes('?') && !UNREAD_NAME.test(masked)
-    && !/(?<![\w$.])(?!(?:true|false|null|undefined)\b)[A-Za-z_$][\w$]*(?!\s*:|[\w$])/.test(masked);
+    && !/(?<![\w$]|(?<!\.\.)\.)(?!(?:true|false|null|undefined)\b)[A-Za-z_$][\w$]*(?!\s*:|[\w$])/.test(masked);
 }
 
 // package.json install-script regexes. Benign install commands that we
