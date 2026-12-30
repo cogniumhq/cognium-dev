@@ -38,6 +38,7 @@
  * `todo-in-prod-pass`.
  */
 
+import { flaskConfigIssues } from '../flask-config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { SastFinding, Severity, SarifLevel } from '../../types/index.js';
 import { pemHasInlineBody, isCliOptionKeyValue } from './_fp-allowlists.js';
@@ -1123,6 +1124,16 @@ export function scanSourceConfigIssues(file: string, code: string): SastFinding[
             'Use a short SESSION_COOKIE_AGE and expire sessions on browser close where possible.', false));
         }
       }
+    }
+  }
+  if (isPy) {
+    for (const issue of flaskConfigIssues(code)) {
+      out.push(issue.kind === 'debug'
+        ? mk(issue.line, 'flask-debug-enabled', 'CWE-489', issue.exposed ? 'high' : 'medium',
+          'Flask runs in debug mode: an error page shows the source and offers a console that runs code on the server',
+          'Leave debug off, and switch it on for local work with `flask run --debug`.', false)
+        : mk(issue.line, 'hardcoded-crypto-key', 'CWE-321', 'high', 'Flask signs its sessions with a key that is written in the code',
+          'Read the key from the environment with no default and replace the committed one.', true));
     }
   }
   const seedy = SEED_PATH_RE.test(file);
