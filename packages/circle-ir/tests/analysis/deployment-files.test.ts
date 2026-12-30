@@ -11,7 +11,9 @@ const scan = (file: string, text: string | string[], deploymentFiles = true) =>
   scanProjectResources(new Map([[file, Array.isArray(text) ? text.join('\n') : text]]), { deploymentFiles })
     .map(f => `${f.line} ${f.rule_id} ${f.cwe} ${f.severity}`);
 
-const PEM = '-----BEGIN PRIVATE KEY-----\nMIIBVgIBADANBgkqhkiG9w0BAQEFAASCAUAwggE8\n-----END PRIVATE KEY-----\n';
+// No key: the frame of one around a made-up text. Put together here, so that the repository holds nothing that looks like a key.
+const frame = (word: string): string => `-----${word} PRIVATE KEY-----`;
+const PEM = `${frame('BEGIN')}\nbm90LWEta2V5LW9ubHktYS10ZXN0LXRleHQ\n${frame('END')}\n`;
 const SECRET_HIGH = 'hardcoded-credential CWE-798 high';
 const KEY_HIGH = 'hardcoded-credential CWE-321 high';
 
