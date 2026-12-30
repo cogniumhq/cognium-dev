@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Java: a request value in the `Location` header of a redirect is `open_redirect`.** `headers.setLocation(URI.create(url))`, `ResponseEntity.status(302).header("Location", url)` and the other ways to set it. Only with a 3xx status: with `201 Created` the header names the new object. A redirect to `"/orders/" + id` or to a fixed host is no longer reported, for `sendRedirect` and `RedirectView` either.
 - **Java: LDAP searches of the UnboundID SDK and of Spring's `LdapTemplate` are `ldap_injection` sinks.** A filter made with `Filter.createEqualityFilter` or a value encoded with `Filter.encodeValue` is quiet.
 - **Java Spring: the body of an `HttpEntity` or `RequestEntity` parameter is user input.**
+- **JS/TS: named Express handler aliases after #2037 S3.** `async function`, `export async function`, handlers with a leading comment, and nested `function` declarations match again; semicolon-less expression bodies no longer extend the alias into a later `function` on the next line.
+
 - **JS/TS: more named Express handler shapes keep the request alias through registration.** `export const h = (q, r) => …` and an arrow whose expression continues on the following line keep the handler-scoped request alias through the rest of the expression, so flows such as `q.query` inside them report again.
 
 - **JS/TS: JavaScript and TypeScript scans no longer re-walk the whole file for every destructuring when resolving Express handler request aliases.** Handler aliases are computed once per file; scan time scales about linearly with file size on large handler-heavy files again.
