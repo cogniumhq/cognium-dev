@@ -2524,6 +2524,28 @@ function closingParen(text: string, open: number): number {
  * (`count(req.query.id);`), but what it is called on may keep the value (`rows.push(a);`), as a local does
  * (`const b = req.query.b;`). A raw read anywhere else counts.
  */
+/** Argument texts of `method(...)` calls nested in `expr` (e.g. `readFileSync` inside `send(...)`). */
+/** True when a nested `readFileSync(…)` argument is a #2005-safe path (join/parseInt/fixed prefix). */
+function jsInnerLooksPathTraversalSafe(inner: string): boolean {
+  return /\bjoin\s*\(/.test(inner)
+    || /'\/[^']*'\s*\+/.test(inner)
+    || /\bparseInt\s*\(/.test(inner)
+    || /\bString\s*\(\s*parseInt/.test(inner);
+}
+
+function jsExprInnerSinkArgs(expr: string, method: string): string[] {
+  const out: string[] = [];
+  const reMethod = new RegExp(`\\b${method.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`, 'g');
+  let match: RegExpExecArray | null;
+  while ((match = reMethod.exec(expr)) !== null) {
+    const open = match.index + match[0].length - 1;
+    const close = closingParen(expr, open);
+    if (close < 0) continue;
+    out.push(expr.slice(open + 1, close));
+  }
+  return out;
+}
+
 function jsCallbackReadsRaw(expr: string, refs: SanitizerCallRef[], variable: string, sinkMethods: ReadonlySet<string>): boolean | undefined {
   const head = /^\s*(?:async\s+)?(?:function\b[^(]*\([^()]*\)|(?:\([^()]*\)|[\w$]+)\s*=>)/.exec(expr);
   if (!head) return undefined;
@@ -2677,7 +2699,53 @@ export function identifierOutsideSanitizerCalls(
   let wrapped = false;
   for (const call of calls) {
     if (refs.some(r => r.methodName === call.method_name)) continue;
-    if (jsSinks && jsSinkOfOtherType(jsSinks, call.location.line, call.method_name, sinkType)) continue;
+    if (jsSinks && jsSinkOfOtherType(jsSinks, call.location.line, call.method_name, sinkType)) {
+      const methods = sinkMethodsOn(jsSinks, call.location.line, sinkType);
+      if (methods) {
+        let sawInner = false;
+        let innerHasRaw = false;
+        for (const { expression } of call.arguments) {
+          const expr = expression ?? '';
+          if (!expr) continue;
+          for (const method of methods) {
+            for (const inner of jsExprInnerSinkArgs(expr, method)) {
+              sawInner = true;
+              const raw = jsCallbackReadsRaw(inner, refs, variable, methods);
+              if (raw === true) { innerHasRaw = true; break; }
+              if (raw === false) continue;
+              if (re.test(blankStringLiterals(maskLengthOf(maskSanitizerCalls(inner, refs))))) innerHasRaw = true;
+            }
+            if (innerHasRaw) break;
+          }
+          if (innerHasRaw) break;
+        }
+        if (innerHasRaw) return true;
+        if (sawInner) {
+          let allSafe = true;
+          for (const { expression } of call.arguments) {
+            const expr = expression ?? '';
+            if (!expr) continue;
+            for (const method of methods) {
+              for (const inner of jsExprInnerSinkArgs(expr, method)) {
+                if (!jsInnerLooksPathTraversalSafe(inner)) allSafe = false;
+              }
+            }
+          }
+          if (allSafe) {
+            wrapped = true;
+            continue;
+          }
+        } else {
+          if (call.arguments.some(({ expression }) => {
+            const expr = expression ?? '';
+            return expr && maskSanitizerCalls(expr, refs) !== expr;
+          })) wrapped = true;
+          continue;
+        }
+      } else {
+        continue;
+      }
+    }
     // cognium-dev#2005: when two sink types share one physical line (`send(read(…))`
     // inside `app.get(…, () => { … })`), skip the route call so its handler text does
     // not revoke inner sanitizers (#1842/#1870 keep one sink type per line as before).
