@@ -6521,7 +6521,8 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
   // is intentionally simple — it won't perfectly handle strings/heredocs
   // containing literal braces, but is sufficient for the common case and
   // matches how tree-sitter-bash defines `function_definition` scopes.
-  const fnHeaderRe = /^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*\(\s*\)\s*\{?\s*$|^\s*function\s+[A-Za-z_][\w-]*\s*\{?\s*$/;
+  // A name may hold `.` and `:` (`app.install()`, `log::info()`).
+  const fnHeaderRe = /^\s*(?:function\s+)?[A-Za-z_][\w.:-]*\s*\(\s*\)\s*\{?\s*$|^\s*function\s+[A-Za-z_][\w.:-]*\s*\{?\s*$/;
   let braceDepth = 0;
 
   for (let i = 0; i < lines.length; i++) {
@@ -6538,7 +6539,7 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
       const positionalRe = /\$([1-9@*])|\$\{([1-9@*])\}/g;
       // A one-line definition `name() { …; }` keeps its body on the header
       // line: only text before the opening brace is at the top level.
-      const header = /^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*(?:\(\s*\))?\s*\{/.exec(line);
+      const header = /^\s*(?:function\s+)?[A-Za-z_][\w.:-]*\s*(?:\(\s*\))?\s*\{/.exec(line);
       const isFnHeader = header !== null && (/\(\s*\)/.test(header[0]) || /^\s*function\s/.test(header[0]));
       // `$1` inside single quotes is literal text (an awk or sed program), not
       // a positional parameter.
@@ -6563,7 +6564,7 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
     // Update brace depth AFTER scanning the line, so positional params on
     // the function-header line itself (rare; usually empty) still count as
     // top-level. The `{` opens the body for subsequent lines.
-    if (fnHeaderRe.test(line) || /^\s*[A-Za-z_][\w-]*\s*\(\s*\)\s*\{/.test(line)) {
+    if (fnHeaderRe.test(line) || /^\s*[A-Za-z_][\w.:-]*\s*\(\s*\)\s*\{/.test(line)) {
       // Function header (with or without inline `{`).
       const openBracesOnLine = (line.match(/\{/g) ?? []).length;
       const closeBracesOnLine = (line.match(/\}/g) ?? []).length;

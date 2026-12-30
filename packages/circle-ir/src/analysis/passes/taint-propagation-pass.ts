@@ -11,6 +11,8 @@
  * Depends on: sink-filter, constant-propagation
  */
 
+import { bashDropOwnOutputFlows } from '../bash-command-words.js';
+import { bashOperatorValues } from '../bash-operator-value.js';
 import type { TaintMatcherResult } from './taint-matcher-pass.js';
 import type { CFGBlock, DFGDef, MethodInfo, TaintFlowInfo, TaintSanitizer } from '../../types/index.js';
 import type { CircleIR } from '../../types/index.js';
@@ -1941,6 +1943,8 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       const defsAt = (line: number): string[] => (graph.defsByLine.get(line) ?? []).map(d => d.variable);
       finalFlows = jsDropGuardedFlows(finalFlows, guardedNames, defsAt);
     }
+
+    if (ctx.language === 'bash') finalFlows = bashDropOwnOutputFlows(finalFlows, sources, sinks, calls, ctx.code, () => bashOperatorValues(graph.ir, ctx.code));
 
     return { flows: finalFlows };
   }

@@ -53,6 +53,9 @@ import { LIBRARY_API_SURFACE_TAG } from '../library-api-surface-downgrade.js';
 import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
+import { bashOperatorValues } from '../bash-operator-value.js';
+import { bashWordStartsNothing } from '../bash-command-words.js';
+import { sourceDefIds } from '../interprocedural.js';
 import { jsHelperCallCleansHtml } from '../js-html-escape-helper.js';
 import {
   jsCodeLines,
@@ -5674,6 +5677,28 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // `"https://${host}/x"` or `"https://api.example.com${p}"` (no `/` to
     // close the authority, so `$p` may be `@evil.com`) keeps the sink.
     if (language === 'bash') {
+      // `exec "$@"`, `bash build.sh "$x"`: a sink by the name of the command,
+      // where no tainted word can start another command.
+      const commandLines = new Set(filtered.filter(s => s.type === 'command_injection').map(s => s.line));
+      if (commandLines.size > 0) {
+        const callsAt = new Map<number, CallInfo[]>();
+        for (const c of calls) {
+          if (!commandLines.has(c.location.line)) continue;
+          const there = callsAt.get(c.location.line);
+          if (there) there.push(c);
+          else callsAt.set(c.location.line, [c]);
+        }
+        const tainted = graph.propagateTaintedDefIds(sourceDefIds(graph, sources));
+        const values = () => bashOperatorValues(graph.ir, ctx.code);
+        filtered = filtered.filter(sink => {
+          if (sink.type !== 'command_injection') return true;
+          const made = (callsAt.get(sink.line) ?? []).filter(c => c.method_name === sink.method);
+          const words = made.flatMap(call => call.arguments
+            .filter(a => a.variable && graph.usesAtLine(sink.line).some(u => u.variable === a.variable && u.def_id !== null && tainted.has(u.def_id)))
+            .map(a => bashWordStartsNothing(call, call.arguments.indexOf(a), values)));
+          return words.length === 0 || words.includes(false);
+        });
+      }
       const sourceLines = ctx.code.split('\n');
       filtered = filtered.filter(sink => {
         if (sink.type !== 'ssrf') return true;
