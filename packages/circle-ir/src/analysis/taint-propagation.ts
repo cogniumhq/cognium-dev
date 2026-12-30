@@ -2787,7 +2787,9 @@ export function identifierOutsideSanitizerCalls(
       );
       // #2019: credit a same-line request read only when another sanitizer call
       // on the line leaves the read raw in a sink operand (not locals like `m`).
-      if (separateSanitizerCall && read) {
+      if (separateSanitizerCall && read && jsSinks) {
+        const sinkMethods = sinkMethodsOn(jsSinks, call.location.line, sinkType);
+        if (sinkMethods?.has(call.method_name)) {
         const path = jsReadPath(read);
         const readRe = new RegExp(
           `(?:^|[^A-Za-z0-9_$])${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
@@ -2795,7 +2797,13 @@ export function identifierOutsideSanitizerCalls(
         for (const arg of call.arguments) {
           const expr = arg.expression ?? '';
           if (!expr) continue;
-          if (readRe.test(blankStringLiterals(maskLengthOf(expr)))) return true;
+          const rawText = blankStringLiterals(maskLengthOf(expr));
+          if (!readRe.test(rawText)) continue;
+          const maskedExpr = maskSanitizerCalls(expr, refs);
+          const maskedText = blankStringLiterals(maskLengthOf(maskedExpr));
+          // #1842 / ReDoS quiet: read inside `escapeRegExp(req…)` in this operand.
+          if (readRe.test(maskedText)) return true;
+        }
         }
       }
       continue;
