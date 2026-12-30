@@ -23,10 +23,12 @@ async function sinkTypes(body: string): Promise<string[]> {
 }
 
 const N = 'req.query.name';
+const B = "req.query['name']";
 
 describe('#2019: callback one-line handlers', () => {
   it.each([
     { body: `const i = parseInt(${N}); cp.exec('ls ' + ${N}, (e, r) => res.send(r));`, types: ['command_injection'] },
+    { body: `const i = parseInt(${B}); cp.exec('ls ' + ${B}, (e, r) => res.send(r));`, types: ['command_injection'] },
     { body: `const i = parseInt(${N}); db.query('select ' + ${N}, (e, r) => res.send(r));`, types: ['sql_injection'] },
     { body: `const i = encodeURIComponent(${N}); axios.get(${N}).then(r => res.send(r.data));`, types: ['ssrf'] },
     { body: `const f = path.basename(${N}); fs.readFile('/d/' + ${N}, (e, d) => res.send(d));`, types: ['path_traversal'] },
