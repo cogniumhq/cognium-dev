@@ -206,7 +206,10 @@ export function fixedQueryText(
     const method = methods
       .filter(m => m.start_line <= call.location.line && call.location.line <= m.end_line)
       .sort((a, b) => b.start_line - a.start_line)[0];
-    const end = fixedUntil(text, 0, method, 0, starts[call.location.line - 1] ?? code.length);
+    const limit = starts[call.location.line - 1] ?? code.length;
+    // `mapper.updateRole(id)`: a number alone is a value of a query kept elsewhere, not its text.
+    if (language === 'java' && numberAt(text, 0, method, limit) === text) return false;
+    const end = fixedUntil(text, 0, method, 0, limit);
     return end >= 0 && text.slice(end).trim() === '';
   };
 }
