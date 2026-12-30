@@ -438,7 +438,7 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
 
   for (const ref of regs.refs) {
     const local = ref.includes('.') ? ref.slice(ref.lastIndexOf('.') + 1) : ref;
-    const params = namedHandlerParamList(code, local);
+    const params = namedHandlerParamList(masked, local);
     if (!params) continue;
     const name = aliasedExpressRequestParam(params);
     if (!name) continue;
@@ -447,7 +447,7 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
       add(name, fn.startLine, fn.endLine);
       continue;
     }
-    const expr = expressionArrowNamedHandler(code, local, params);
+    const expr = expressionArrowNamedHandler(masked, local, params);
     if (expr) add(name, expr.startLine, expr.endLine);
   }
 
