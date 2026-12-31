@@ -9,8 +9,7 @@ beforeAll(async () => {
   await initAnalyzer();
 });
 
-function scaledUrlSearchParams(n: number): string {
-  const read = 'new URLSearchParams(location.search)';
+function scaledEncodedWrites(n: number, read: string): string {
   return Array.from({ length: n }, (_, i) => (
     `function f${i}(form) {\n`
     + `  const data${i} = ${read};\n`
@@ -18,6 +17,26 @@ function scaledUrlSearchParams(n: number): string {
     + `  window.location.href = "/go/${i}?u=" + encodeURIComponent(v${i});\n`
     + '}\n'
   )).join('');
+}
+
+function scaledUrlSearchParams(n: number): string {
+  return scaledEncodedWrites(n, 'new URLSearchParams(location.search)');
+}
+
+function scaledRawRedirect(n: number, read: string): string {
+  return Array.from({ length: n }, (_, i) => (
+    `function f${i}(form) {\n`
+    + `  const data${i} = ${read};\n`
+    + `  const v${i} = data${i}.get("next");\n`
+    + `  location.href = v${i};\n`
+    + '}\n'
+  )).join('');
+}
+
+async function analyzeMs(code: string, file = 'scaled-page.js'): Promise<number> {
+  const t0 = performance.now();
+  await analyze(code, file, 'javascript');
+  return performance.now() - t0;
 }
 
 const redirectLines = async (code: string): Promise<number[]> =>
@@ -51,5 +70,36 @@ describe('#2048 sink-filter step 6a scaling', () => {
     const result = await analyze(code, 'xss-mixed.js', 'javascript');
     const xss = result.taint.flows.filter((f) => f.sink_type === 'xss');
     expect(xss.length).toBeGreaterThan(0);
+  });
+});
+
+describe('#2048 S3 near-linear scaling (both dom reads)', () => {
+  const maxDoubleRatio = 5;
+
+  it('URLSearchParams encoded writes: doubling functions is sub-quadratic', async () => {
+    const base = 320;
+    const tBase = await analyzeMs(scaledUrlSearchParams(base), 'usp-base.js');
+    const tDouble = await analyzeMs(scaledUrlSearchParams(base * 2), 'usp-double.js');
+    expect(tDouble).toBeLessThan(tBase * maxDoubleRatio);
+  }, 45_000);
+
+  it('FormData encoded writes: doubling functions is sub-quadratic', async () => {
+    const read = 'new FormData(form)';
+    const base = 320;
+    const tBase = await analyzeMs(scaledEncodedWrites(base, read), 'fd-base.js');
+    const tDouble = await analyzeMs(scaledEncodedWrites(base * 2, read), 'fd-double.js');
+    expect(tDouble).toBeLessThan(tBase * maxDoubleRatio);
+  }, 45_000);
+
+  it('raw redirect finding count scales with sink count, not filter work', async () => {
+    const read = 'new URLSearchParams(location.search)';
+    const countRedirects = async (n: number) => {
+      const result = await analyze(scaledRawRedirect(n, read), `raw-${n}.js`, 'javascript');
+      return (result.findings ?? []).filter((f) => f.rule_id === 'open_redirect').length;
+    };
+    const small = await countRedirects(24);
+    const large = await countRedirects(48);
+    expect(large).toBe(small * 2);
+    expect(small).toBeGreaterThan(0);
   });
 });
