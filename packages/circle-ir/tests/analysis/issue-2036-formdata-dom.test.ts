@@ -45,4 +45,16 @@ describe('issue #2036 — FormData field values as DOM input', () => {
     const lines = await xssSinkLines(code);
     expect(lines).toEqual([]);
   });
+
+  it('stays quiet for empty FormData used only as a POST body', async () => {
+    const code = `function upload(url) {
+  var fd = new FormData();
+  return fetch(url, { method: "POST", body: fd });
+}
+`;
+    const r = await analyze(code, 'page.js', 'javascript');
+    expect(r.taint.sources.filter((s) => s.type === 'dom_input')).toEqual([]);
+    const lines = await xssSinkLines(code);
+    expect(lines).toEqual([]);
+  });
 });
