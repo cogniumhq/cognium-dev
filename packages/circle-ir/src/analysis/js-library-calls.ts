@@ -446,7 +446,7 @@ class LibraryCalls {
         return this.isUrlOfSite(node, depth);
       case 'member_expression':
         // `url.href`, `req.nextUrl`
-        return node.childForFieldName('property')?.text === 'href' ? inside(node.childForFieldName('object')) : this.isOwnAddress(node);
+        return node.childForFieldName('property')?.text === 'href' ? inside(node.childForFieldName('object')) : /^nextUrl$/.test(node.childForFieldName('property')?.text ?? '') && this.isOwnAddress(node);
       case 'call_expression': {
         const callee = unwrap(node.childForFieldName('function'));
         const of = callee?.type === 'member_expression' && callArguments(node).length === 0 ? callee.childForFieldName('object') : null;
@@ -507,7 +507,7 @@ class LibraryCalls {
     const inside = body.descendantsOfType(['assignment_expression', 'augmented_assignment_expression', 'call_expression']);
     return inside.every((n) => {
       if (!n) return true;
-      if (n.type === 'call_expression') return !/^(?:merge\w*|extend|defaultsDeep|assign\w*|set|defineProperty|defineProperties|reduce)$/i.test(calledName(n));
+      if (n.type === 'call_expression') return !/^(?:\w*(?:merge|extend|assign|copy|defaults)\w*|set|defineProperty|defineProperties|reduce)$/i.test(calledName(n));
       let left = unwrap(n.childForFieldName('left'));
       while (left?.type === 'member_expression') left = unwrap(left.childForFieldName('object'));
       return left?.type !== 'subscript_expression';

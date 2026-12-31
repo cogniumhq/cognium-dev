@@ -68,8 +68,8 @@ const TYPE_WORD_RE = /^(?:string|str|int|integer|long|number|float|double|boolea
 const GENERIC_TYPE_RE = /^(?:list|set|map|dict|record|array|optional|nullable|literal)<[^>]/i;
 const MANAGER_REFERENCE_RE = /^(?:projects\/[^/]{1,80}\/secrets\/|(?:op|awssm|secretsmanager|aws-sm|aws-ssm|ssm|gcpsm|gsm|akv|keyvault|azurekeyvault|doppler|infisical|bws|sops|vault|env|secretref|secretkeyref):)/i;
 const TEMPLATE_RE = /\$\{\{?[^{}]{1,200}\}|\$\([^()]{1,200}\)|\{\{[^{}]{1,200}\}\}|<%[^%]{1,200}%>/g;
-/** `^_^password^_^`, `##token##`: a mark of a program's own on both sides of a name. */
-const MARKED_NAME_RE = /^([^\w\s]{1,3}|[^\w\s]\w[^\w\s])[A-Za-z_]{2,60}\1$/;
+/** `^_^password^_^`, `##token##`: a mark of a program's own on both sides of the name of a setting. `!Welcome!` is a password. */
+const MARKED_NAME_RE = /^([#%@$^~|&]{1,3}|[^\w\s]\w[^\w\s])(?=[a-zA-Z_]*(?:[Pp]ass|[Pp]wd|[Tt]oken|[Ss]ecret|[Kk]ey|[Cc]red))_{0,3}[a-z][A-Za-z_]{1,60}\1$/;
 /** A text no program runs with. */
 const FILL_IN_RE = /X{8}|填写|请输入|你的|您的/i;
 /** A text to be replaced that works all the same when nobody does. */

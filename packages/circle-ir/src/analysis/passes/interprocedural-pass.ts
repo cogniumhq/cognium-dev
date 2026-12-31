@@ -1512,8 +1512,8 @@ function isSubscribeCallbackForwardingToCallee(
  * Java: may a source in another method reach a call made in `callerMethod`?
  * It can when that method calls `callerMethod`, directly or through others, and
  * hands the value down; when it is called from there, and hands the value back
- * (cognium-dev#1700); or when it stores something in a field, which any method
- * can read later. Two methods without such a tie have no value in common, even
+ * (cognium-dev#1700); or when it, or a method or constructor it calls, stores
+ * something in a field, which any method can read later. Two methods without such a tie have no value in common, even
  * when both name a local the same.
  * A call counts as a call to a method of this file when it has no receiver, or the
  * receiver is `this`, `super`, a type declared in the file or an object of one;
@@ -1579,6 +1579,10 @@ function makeJavaSourceReaches(
       reachable.set(caller, around);
     }
     if (around.has(fn.name)) return true;
+    // A setter or a constructor it calls may keep the value; a record or a generated constructor has no body to read.
+    const handedOn = closure(callees.get(fn.name) ?? [], callees);
+    for (const name of handedOn) if (typeNames.has(name)) return true;
+    if ((ir.types ?? []).some(t => t.methods.some(m => handedOn.has(m.name) && writesField(m)))) return true;
     return !/^\s*return\b/.test(lines[sourceLine - 1] ?? '') && writesField(fn);
   };
 }

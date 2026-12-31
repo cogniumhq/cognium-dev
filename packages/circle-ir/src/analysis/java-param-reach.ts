@@ -21,6 +21,9 @@ function codeOnly(text: string): string {
     m => m.replace(/[^\n]/g, ' '));
 }
 
+/** `SQL`, `Sql`: a name with a capital that is neither called nor the owner of what follows. */
+const NAME_IN_CAPITALS_RE = /(?<![\w$.])[A-Z_$][\w$]{0,80}(?![\w$]|\s{0,20}[.(<])/;
+
 const KEYWORDS: ReadonlySet<string> = new Set([
   'new', 'return', 'if', 'else', 'for', 'while', 'try', 'catch', 'final', 'var', 'null', 'true', 'false', 'throw', 'instanceof',
   'switch', 'case', 'default', 'int', 'long', 'boolean', 'double', 'float', 'short', 'byte', 'char', 'yield', 'do', 'finally',
@@ -39,7 +42,7 @@ export function makeJavaParamReach(code: string, types: readonly TypeInfo[], cal
   const lines = codeOnly(code).split('\n');
   const own = new Set(types.flatMap(t => t.methods.map(m => m.name)));
   const fields = new Set(types.flatMap(t => (t.fields ?? []).filter(f => !(f.modifiers.includes('static') && f.modifiers.includes('final'))).map(f => f.name)));
-  const statements = new Map<number, Array<{ text: string; names: string[] }>>();
+  const statements = new Map<number, Array<{ text: string; names: string[]; opens: boolean }>>();
   const cache = new Map<string, boolean>();
 
   /** Does the code call a method of this file, or read a field? What those hold is not followed. */
@@ -60,20 +63,22 @@ export function makeJavaParamReach(code: string, types: readonly TypeInfo[], cal
 
     let parts = statements.get(method.startLine);
     if (!parts) {
-      parts = lines.slice(method.startLine - 1, method.endLine).join('\n').split(/[;{}]/).map(text => ({ text, names: namesIn(text) }));
+      parts = lines.slice(method.startLine - 1, method.endLine).join('\n').split(/([;{}])/).flatMap((text, i, all) => (i % 2 ? [] : [{ text, names: namesIn(text), opens: all[i + 1] === '{' }]));
       statements.set(method.startLine, parts);
     }
     const local = new Set(method.parameters.map(p => p.name));
     for (const p of parts) for (const m of p.text.matchAll(/(?:\bvar|[\w>\]])\s+([a-z_]\w*)\s*(?:=(?!=)|:|$)/g)) local.add(m[1]);
 
     const first = namesIn(read);
+    // `exec(SQL)` and `exec(q.text)`: what a name in capitals or a field of an object holds is not followed.
+    if (NAME_IN_CAPITALS_RE.test(read) || first.some(n => new RegExp(`(?<![\\w.])${n.replace(/\$/g, '\\$&')}\\s*\\.\\s*\\w+(?!\\w|\\s*\\()`).test(read))) return true;
     if (leavesMethod(read, first, local)) return true;
     const sinkCall = `${at[0].method_name}(${(at[0].arguments[0].expression ?? '').trim()}`;
     const wanted = new Set(first);
     const used = new Set<number>();
     for (const name of wanted) {
       if (tainted.includes(name)) return true;
-      const gives = new RegExp(`(?<![\\w.])${name.replace(/\$/g, '\\$&')}\\s*(?:\\[[^\\]]*\\]\\s*)?(?:(?:[-+*/%|&^]|<<|>>>?)?=(?!=)|:(?!:)|->|,[^;]*->|\\)\\s*->|\\.\\s*\\w+\\s*\\(|$)|\\w>?\\s+${name.replace(/\$/g, '\\$&')}\\s*(?:\\)|&&|\\|\\||,)|\\(\\s*(?:[^()]*,\\s*)?${name.replace(/\$/g, '\\$&')}\\s*[,)]`);
+      const gives = new RegExp(`(?<![\\w.])${name.replace(/\$/g, '\\$&')}\\s*(?:\\[[^=;]*\\]\\s*)?(?:(?:[-+*/%|&^]|<<|>>>?)?=(?!=)|:(?!:)|->|,[^;]*->|\\)\\s*->|\\.\\s*\\w+\\s*\\(|$)|\\w>?\\s+${name.replace(/\$/g, '\\$&')}\\s*(?:\\)|&&|\\|\\||,)|[(,]\\s*${name.replace(/\$/g, '\\$&')}\\s*[,)]`);
       const assigned = new RegExp(`(?<![\\w.])${name.replace(/\$/g, '\\$&')}\\s*=(?!=)`);
       for (const [i, part] of parts.entries()) {
         // The sink reads the name; it gives it nothing.
@@ -81,6 +86,8 @@ export function makeJavaParamReach(code: string, types: readonly TypeInfo[], cal
         // The head of the method gives a parameter no value.
         if (i === 0 || used.has(i) || !part.names.includes(name) || !gives.test(part.text)) continue;
         used.add(i);
+        // `cmd = { "sh", name }`, `map(x -> { return … })`: the value goes on behind the brace.
+        if (part.opens && !/^\s*(?:if|for|while|else|try|catch|synchronized|do)\b/.test(part.text)) return true;
         if (leavesMethod(part.text, part.names, local)) return true;
         for (const n of part.names) wanted.add(n);
       }

@@ -195,4 +195,8 @@ describe('values that are no secret in a settings file', () => {
   it('is quiet about a name between the marks of a template', () => {
     expect(sev('define/app.yml', 'password: ^_^password^_^\ntoken: ##token##\n')).toEqual([]);
   });
+
+  it.each(['!Welcome!', '#Winter#', '**Orchard**', '!password!', '##Winter##'])('reports the password %s', (value) => {
+    expect(sev('config/app.yml', `password: "${value}"\n`)).toEqual(['high']);
+  });
 });

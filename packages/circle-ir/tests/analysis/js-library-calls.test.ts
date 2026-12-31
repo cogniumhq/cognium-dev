@@ -116,4 +116,17 @@ describe('library calls that only share a name with a sink', () => {
     expect(await sinks('app.get("/", (req, res) => { page.output(req.query.q); });')).toContain('xss:output');
     expect(await sinks('app.get("/", (req, res) => { page.output(req.query.q).end(); });')).toContain('xss:output');
   });
+
+  it.each([
+    ['the request target', 'app.get("/a", (req, res) => { res.redirect(req.url); });'],
+    ['the request target with a query', 'app.get("/a", (req, res) => { res.redirect(req.url + "?a=1"); });'],
+    ['the request target in Koa', 'router.get("/a", (ctx) => { ctx.redirect(ctx.request.url); });'],
+  ])('keeps a redirect to %s, which may start with two slashes', async (_what, code) => {
+    expect(await sinks(code)).toContain('open_redirect:redirect');
+  });
+
+  it('keeps an extend that hands its arguments to a deep merge', async () => {
+    const code = 'function extend(a, b) { return deepMerge(a, b); }\napp.post("/a", (req, res) => { extend(state, req.body); });';
+    expect(await sinks(code)).toContain('prototype_pollution:extend');
+  });
 });
