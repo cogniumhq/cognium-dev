@@ -2913,6 +2913,32 @@ export function jsInlineReadOutsideSanitizerCalls(
 }
 
 /**
+ * Step 6a (sink-filter): whether any `sourceNames` operand is still raw on a
+ * line that already has a covering sanitizer. Uses one word-set read of the
+ * sink call operands; the old check runs only for source names the set names
+ * (#2048 S1).
+ */
+export function jsSourceNamesRawOutsideSanitizerCalls(
+  sourceNames: readonly string[],
+  ownRow: string,
+  calls: CallInfo[],
+  sanitizers: TaintSanitizer[],
+  sinkType: string,
+  js?: JsLineSinks,
+): boolean {
+  const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
+  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
+  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  return sourceNames.some(name => {
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
+    const inOperands = operandWords !== null && operandWords.has(name);
+    const onRow = rowWords !== null && rowWords.has(name);
+    if (!inOperands && !onRow) return false;
+    return identifierOutsideSanitizerCalls(name, calls, sanitizers, sinkType, js);
+  });
+}
+
+/**
  * True when `variable` appears in `text` once covering sanitizer calls are
  * removed. Returns `null` when no covering sanitizer call is found in `text`
  * (the caller cannot tell a wrapped operand from a raw one).
