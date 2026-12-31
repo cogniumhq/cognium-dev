@@ -23,7 +23,7 @@ import type {
 import { CodeGraph } from '../graph/index.js';
 import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 import { bashOperatorValues } from './bash-operator-value.js';
-import { bashVariablesInCommandWord, bashWordStartsNothing } from './bash-command-words.js';
+import { bashCommandWordForwardsAllArguments, bashVariablesInCommandWord, bashWordStartsNothing } from './bash-command-words.js';
 
 
 /** cognium-dev#626 — in-place Java argv container passed as a call argument. */
@@ -823,7 +823,8 @@ export function analyzeInterprocedural(
           if (isBash && bashScriptFunctions.has(call.method_name)) {
             continue;
           }
-          if (isBash && commandNameTaintedVars.length > 0 && taintedArgPositions.length === 0) {
+          if (isBash && commandNameTaintedVars.length > 0 &&
+              !bashCommandWordForwardsAllArguments(call.method_name)) {
             propagatedSinks.push({
               type: 'command_injection',
               cwe: 'CWE-78',
@@ -833,7 +834,9 @@ export function analyzeInterprocedural(
               method: call.method_name,
               argPositions: [],
             });
-            continue;
+            if (taintedArgPositions.length === 0) {
+              continue;
+            }
           }
 
           // Bash argv-terminator gate (#216 FP #4): when `--` appears as an

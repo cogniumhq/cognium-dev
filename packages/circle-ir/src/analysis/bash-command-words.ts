@@ -79,13 +79,19 @@ const NAMED_AS_RUNNER_RE = /(?:^|[._:-])(?:run|exec|execute|eval|cmd|command|sh|
 const ALL_ARGUMENTS_RE = /^"\$(?:@|\{@(?::[^}"]*)?\})"$/;
 const isLiteral = (word: string): boolean => !/[$`]/.test(word);
 
+/** The simple-command name forwards the script's own arguments (`"$@"`, `$@`). */
+export function bashCommandWordForwardsAllArguments(word: string): boolean {
+  return ALL_ARGUMENTS_RE.test(word.trim());
+}
+
 /** Positional or named expansions in a simple-command name (`"$1"`, `$tool`). */
 export function bashVariablesInCommandWord(word: string): string[] {
   const trimmed = word.trim();
   if (trimmed.startsWith("'") && trimmed.endsWith("'")) return [];
   const inner = trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1) : trimmed;
+  const withoutEscapedDollars = inner.replace(/\\\$/g, '');
   const vars: string[] = [];
-  for (const m of inner.matchAll(/\$\{?(\d+|@|\*)\}?|\$([A-Za-z_]\w*)/g)) {
+  for (const m of withoutEscapedDollars.matchAll(/\$\{([A-Za-z_]\w*|\d+|@|\*)\}|\$(\d+|@|\*|[A-Za-z_]\w*)/g)) {
     const v = m[1] ?? m[2];
     if (v !== undefined) vars.push(v);
   }
