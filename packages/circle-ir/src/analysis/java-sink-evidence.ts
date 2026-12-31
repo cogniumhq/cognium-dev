@@ -307,6 +307,23 @@ const CONSOLE_CLASS_RE = /(?:^|\.)\w{0,40}Console$/;
 /** Sinks whose danger is in an argument: called without one, the method is another overload. */
 const NEEDS_ARGUMENT: ReadonlySet<SinkType> = new Set(['sql_injection', 'xss', 'path_traversal', 'nosql_injection', 'ldap_injection', 'redos']);
 
+/**
+ * `statement.executeQuery()` after `statement = c.prepareStatement(sql)` or
+ * `statement.addBatch(sql)`, when `sql` is not written out in the code.
+ */
+function runsBuiltText(call: CallInfo, facts: JavaFileFacts): boolean {
+  const method = javaMethodAt(facts.types, call.location.line);
+  if (!method || !facts.sourceLines || !/^\w+$/.test(call.receiver ?? '')) return false;
+  const before = facts.sourceLines.slice(method.start_line - 1, call.location.line).join('\n');
+  const given = new RegExp(`(?<![\\w.])${call.receiver}\\s*(?:=[^;=]*?\\.\\s*prepare(?:Statement|Call)|\\.\\s*addBatch)\\(\\s*("[^"\\n]*"\\s*[,)]|\\w+)?`, 'g');
+  return [...before.matchAll(given)].some(([, text]) => {
+    if (text === undefined) return true;
+    if (text.startsWith('"') || /^[A-Z][A-Z0-9_]+$/.test(text)) return false;
+    const init = javaLocalDeclaration(facts, text, call.location.line)?.init;
+    return !init || !/^"[^"]*"$/.test(init);
+  });
+}
+
 /** True when the matched Java sink is proven by the code to be another kind of call. */
 export function isDisprovedJavaSink(call: CallInfo, pattern: SinkPattern, facts: JavaFileFacts): boolean {
   const type = pattern.type;
@@ -316,7 +333,7 @@ export function isDisprovedJavaSink(call: CallInfo, pattern: SinkPattern, facts:
   // `statement.executeQuery()` runs what `prepareStatement(sql)` was given, and
   // `result.output()` reads a value. A method reference passes its argument later.
   if (NEEDS_ARGUMENT.has(type) && call.arguments.length === 0 && pattern.arg_positions.length > 0
-    && !call.reference_form && !call.is_constructor) return true;
+    && !call.reference_form && !call.is_constructor && !(type === 'sql_injection' && runsBuiltText(call, facts))) return true;
 
   // `requests`, `axios`, `etree` are modules of other languages, not Java classes.
   if (/^[a-z][\w]*$/.test(pattern.class ?? '') && pattern.class !== 'constructor') return true;

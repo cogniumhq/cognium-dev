@@ -36,6 +36,24 @@ describe('Java: the declared type of the receiver outweighs its name', () => {
   });
 });
 
+describe('Java: the row that runs a prepared statement', () => {
+  const runs = (before: string): string => file(
+    `  void run(Connection c, HttpServletRequest request) throws Exception {\n    String name = request.getParameter("name");\n    ${before}\n    statement.execute();\n  }`,
+    'import java.sql.*;\nimport javax.servlet.http.*;');
+  const rows = async (before: string): Promise<number> =>
+    (await sinks(runs(before), 'sql_injection')).filter(m => m === 'execute').length;
+
+  it('is reported when its text is put together', async () => {
+    expect(await rows('String sql = "select * from t where n=\'" + name + "\'";\n    PreparedStatement statement = c.prepareStatement(sql);')).toBe(1);
+    expect(await rows('CallableStatement statement =\n      c.prepareCall(\n        "{call " + name + "}");')).toBe(1);
+  });
+  it('is quiet when its text is written out', async () => {
+    expect(await rows('PreparedStatement statement = c.prepareStatement("select * from t where n=?");')).toBe(0);
+    expect(await rows('String sql = "select * from t where n=?";\n    PreparedStatement statement = c.prepareStatement(sql);')).toBe(0);
+    expect(await rows('PreparedStatement statement = c.prepareStatement(FIND);')).toBe(0);
+  });
+});
+
 describe('Java redos: the pattern has to come from outside', () => {
   it('is quiet on a literal and on a constant', async () => {
     const code = file('  static final String CODE = "[a-z]+";\n  boolean a(String s) { return s.matches("\\\\d+") || s.matches(CODE); }');
