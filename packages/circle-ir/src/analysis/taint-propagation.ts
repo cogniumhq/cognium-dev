@@ -35,6 +35,7 @@ import type { JsLineValues } from './js-line-values.js';
 import { jsEncoderLeavesRaw, type JsUncoveredEncoder } from './js-html-encoder-context.js';
 import { laterArgumentRows } from './argument-rows.js';
 import { readsMessageData, windowMessageHandlers } from './js-message-events.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from './js-navigation-target.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -478,6 +479,12 @@ export function propagateTaint(
     const callsAtSink = callsDecidingSink(sink, callsOnLine, graph.ir.meta.language);
     const bindsValues = callsAtSink !== callsOnLine;
     const sinkCalls = jsLike ? jsSinkCallParts(callsAtSink, sink, lineText(sink.line)) : callsAtSink;
+    const hrefPinsJs = jsLike && sink.type === 'xss'
+      && jsHrefAssignmentPinsJavascriptScheme(lineText(sink.line) ?? '');
+    const stripHrefJsEncoderCredit = (sans: TaintSanitizer[]): TaintSanitizer[] =>
+      hrefPinsJs
+        ? sans.filter(s => !isValuePreservingSanitizer(s) || !sanitizerCoversSink(s, sink.type))
+        : sans;
 
     // #1895: beside a sanitizer call, a raw value can get to the sink through
     // another statement of the line (`const v = clean(a), w = a; sink(v + w)`).
@@ -569,7 +576,17 @@ export function propagateTaint(
                   // every operand (#641). `escape(a) + b` still reaches the
                   // sink through `b`. An earlier `b = escape(b)` still credits.
                   let sanMap = sanitizersWithSpans();
-                  const sanitizersOfArg = [sink.line, ...rows].flatMap(r => sanitizersByLine.get(r) ?? []);
+                  if (hrefPinsJs) {
+                    const at = sanMap.get(sink.line);
+                    if (at) {
+                      const kept = stripHrefJsEncoderCredit(at);
+                      if (kept.length) sanMap.set(sink.line, kept);
+                      else sanMap.delete(sink.line);
+                    }
+                  }
+                  const sanitizersOfArg = stripHrefJsEncoderCredit(
+                    [sink.line, ...rows].flatMap(r => sanitizersByLine.get(r) ?? []),
+                  );
                   if (rows.length > 0 && sanitizersOfArg.length > 0) {
                     sanMap = new Map(sanMap).set(sink.line, sanitizersOfArg);
                   }
