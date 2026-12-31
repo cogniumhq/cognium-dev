@@ -23,12 +23,28 @@ import type {
 import { CodeGraph } from '../graph/index.js';
 import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 import { bashOperatorValues } from './bash-operator-value.js';
-import { bashWordStartsNothing } from './bash-command-words.js';
+import { bashVariablesInCommandWord, bashWordStartsNothing } from './bash-command-words.js';
 
 
 /** cognium-dev#626 — in-place Java argv container passed as a call argument. */
 const ARGV_CONTAINER_ARG_RE =
   /^\s*(?:Arrays\s*\.\s*asList|List\s*\.\s*of|Collections\s*\.\s*singletonList)\s*\(|^\s*new\s+String\s*\[\s*\]\s*\{/;
+
+function bashVariableIsTainted(
+  variable: string,
+  callLine: number,
+  graph: CodeGraph,
+  taintedDefIds: Set<number>,
+  taintedVarsFromCP: Set<string>,
+): boolean {
+  if (taintedVarsFromCP.has(variable)) return true;
+  const use = graph.usesAtLine(callLine).find(u => u.variable === variable);
+  if (use?.def_id !== null && use?.def_id !== undefined && taintedDefIds.has(use.def_id)) return true;
+  for (const def of graph.defsAtLine(0)) {
+    if (def.kind === 'param' && def.variable === variable && taintedDefIds.has(def.id)) return true;
+  }
+  return false;
+}
 
 const JDBC_TEMPLATE_METHODS: ReadonlySet<string> = new Set([
   'query', 'queryForObject', 'queryForList', 'queryForMap', 'queryForRowSet', 'queryForStream', 'update',
@@ -724,6 +740,15 @@ export function analyzeInterprocedural(
         }
       }
 
+      const commandNameTaintedVars: string[] = [];
+      if (graph.ir.meta.language === 'bash') {
+        for (const v of bashVariablesInCommandWord(call.method_name)) {
+          if (bashVariableIsTainted(v, call.location.line, graph, taintedDefIds, taintedVarsFromCP)) {
+            commandNameTaintedVars.push(v);
+          }
+        }
+      }
+
       // Resolve callee by receiver type when available (nested / inner classes).
       // A method of a built-in Map/Set receiver (`this.cache.set(k, v)`) is
       // never a method of a class in this file, whatever its name.
@@ -735,7 +760,7 @@ export function analyzeInterprocedural(
         // External method call - check if tainted data is escaping
         // Skip collection methods (data manipulation), sanitizer methods (data cleaning),
         // and safe utility methods (validation, normalization)
-        if (taintedArgPositions.length > 0 &&
+        if ((taintedArgPositions.length > 0 || commandNameTaintedVars.length > 0) &&
             !collectionMethods.has(call.method_name) &&
             !sanitizerMethods.has(call.method_name) &&
             !safeUtilityMethods.has(call.method_name) &&
@@ -796,6 +821,18 @@ export function analyzeInterprocedural(
           // Its arguments reach its own positional parameters through the DFG
           // (call-argument chains), so a real sink inside its body still fires.
           if (isBash && bashScriptFunctions.has(call.method_name)) {
+            continue;
+          }
+          if (isBash && commandNameTaintedVars.length > 0 && taintedArgPositions.length === 0) {
+            propagatedSinks.push({
+              type: 'command_injection',
+              cwe: 'CWE-78',
+              location: `Tainted data (${commandNameTaintedVars.join(', ')}) used as command name`,
+              line: call.location.line,
+              confidence: 0.65,
+              method: call.method_name,
+              argPositions: [],
+            });
             continue;
           }
 
