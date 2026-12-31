@@ -2949,12 +2949,16 @@ export function jsSourceVarsRawOutsideSanitizerCalls(
   sanitizers: TaintSanitizer[],
   sinkType: string,
   js?: JsLineSinks,
+  ownRow = '',
 ): boolean {
   const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
   const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
+  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
   for (const variable of sourceVars) {
     if (!/^[A-Za-z_$][\w$]*$/.test(variable)) continue;
-    if (operandWords !== null && !operandWords.has(variable)) continue;
+    const inOperands = operandWords !== null && operandWords.has(variable);
+    const onRow = rowWords !== null && rowWords.has(variable);
+    if (!inOperands && !onRow) continue;
     if (identifierOutsideSanitizerCalls(variable, calls, sanitizers, sinkType, js)) return true;
   }
   return false;
@@ -2970,12 +2974,16 @@ export function jsInlineRootsRawOutsideSanitizerCalls(
   sanitizers: TaintSanitizer[],
   sinkType: string,
   js?: JsLineSinks,
+  ownRow = '',
 ): boolean {
   const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
   const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
+  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
   for (const [read, root] of roots) {
     if (!/^[A-Za-z_$][\w$]*$/.test(root)) continue;
-    if (operandWords !== null && !operandWords.has(root)) continue;
+    const inOperands = operandWords !== null && operandWords.has(root);
+    const onRow = rowWords !== null && rowWords.has(root);
+    if (!inOperands && !onRow) continue;
     if (identifierOutsideSanitizerCalls(root, calls, sanitizers, sinkType, js, read)) return true;
   }
   return false;

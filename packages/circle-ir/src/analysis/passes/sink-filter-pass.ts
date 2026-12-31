@@ -6811,8 +6811,9 @@ export function filterSanitizedSinks(
 
     // A raw source operand keeps the sink (#641). The fully wrapped twin,
     // and a sanitizer call with no known source operand, still drops it.
-    if (jsSourceVarsRawOutsideSanitizerCalls(sourceVars, lineCalls, covering, sink.type, js)) return true;
-    if (jsInlineRootsRawOutsideSanitizerCalls(inlineRoots.get(sink.line) ?? [], lineCalls, covering, sink.type, js)) {
+    const ownRow = sink.code ?? '';
+    if (jsSourceVarsRawOutsideSanitizerCalls(sourceVars, lineCalls, covering, sink.type, js, ownRow)) return true;
+    if (jsInlineRootsRawOutsideSanitizerCalls(inlineRoots.get(sink.line) ?? [], lineCalls, covering, sink.type, js, ownRow)) {
       return true;
     }
 
