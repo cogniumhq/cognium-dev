@@ -27,6 +27,7 @@ import type { TaintMatcherResult } from './taint-matcher-pass.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import { attachSourceLineCode } from '../taint-matcher.js';
 import { javaReplaceCrLfCoverage } from '../java-crlf-strip.js';
+import { javaOwnPathCheckLines } from '../java-path-check.js';
 import { javaCallArgument, javaCanonicalBaseLacksSeparator } from '../java-canonical-prefix.js';
 import { findGoStringsReplacerSanitizers } from '../go-strings-replacer.js';
 import { findRustLiteralEqualityGuardSanitizers } from '../rust-literal-guard.js';
@@ -43,6 +44,8 @@ import { defValueSpan } from '../dfg-walk.js';
 import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtmlEscape } from '../js-html-escape-helper.js';
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
+import { pythonTupleLoopTargets } from '../python-loop-targets.js';
+import { bindsRequestParameter, buildersWithMarkup, formatsMarkup, javaLocationHeaderSinks } from '../java-spring-web.js';
 import { buildExpressHandlerAliasIndex, expressHandlerRequestAliases } from '../js-express-handlers.js';
 import {
   findJsDatabaseReadSources, findJsRemoteResponseSources, isJsStoredContentSource, type JsStoredContentIndex,
@@ -54,7 +57,7 @@ import { blankCalls, pythonLogicalLine, pythonMentions } from '../python-derived
 import { findPythonWebParamSources } from '../python-web-params.js';
 import { findSqlTextInQueries } from '../python-sql-text.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
-import { pythonNameIsOnly } from '../python-imported-name.js';
+import { pythonCodeOnly, pythonNameIsOnly } from '../python-imported-name.js';
 import { PythonRejectGuards } from '../python-reject-guards.js';
 import { jsNavigationTargets } from '../js-navigation-target.js';
 import { jsGuardCoveredLines, jsGuardTaint, type JsGuardedNames, type JsRejectGuard } from '../js-guard-lines.js';
@@ -971,6 +974,13 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       // cognium-dev#269: `!file.getCanonicalPath().startsWith(base)` reject
       // guard (the java.io.File OWASP-recommended containment defence).
       credit(findJavaCanonicalPathStartsWithGuardSanitizers(code));
+      // The same check in a helper: `checkInside(root, path);`.
+      credit([...javaOwnPathCheckLines(code, types, graph.ir.meta.package)].map(line => ({
+        type: 'java_path_check_helper',
+        method: 'startsWith',
+        line,
+        sanitizes: ['path_traversal', 'external_taint_escape'],
+      })));
       // cognium-dev#293: `if (!Set.of("a", "b").contains(key)) throw` allow-list guard.
       credit(findJavaLiteralAllowlistGuardSanitizers(code));
       // cognium-dev#668: `!<literal set>.contains(cls)` reject guard before reflection.
@@ -991,6 +1001,7 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
           });
         }
       }
+      additionalSinks.push(...javaLocationHeaderSinks(code, graph.ir.calls, types.flatMap(t => t.methods)));
       credit(findJavaInlineCrlfStripLogSanitizers(code));
       // cognium-dev#293: the same strip, but living in a user-defined helper.
       credit(findCrlfWrapperFunctionSanitizers(code, 'java'));
@@ -3972,9 +3983,12 @@ function findPythonAssignmentSources(sourceCode: string, language: string): Tain
     // produced nothing. The file was detected purely by proximity to an
     // unrelated parameter.
     //
-    // Single-target only, matching `buildPythonTaintedVars`; a tuple target
-    // (`for k, v in …`) is left alone rather than guessing which half carries
-    // the taint.
+    // A tuple target (`for k, v in …`) gives a source for each half that
+    // `pythonTupleLoopTargets` can tell to be a part of the request.
+    for (const { name, from } of pythonTupleLoopTargets(line)) {
+      const type = PYTHON_TAINTED_PATTERNS.find(p => p.pattern.test(from))?.type;
+      if (type) sources.push({ type, location: `for ${name} in ${from.trim().substring(0, 50)}`, severity: 'high', line: lineNumber, confidence: 0.95, variable: name });
+    }
     const forTargetMatch = line.match(/^\s*for\s+([\p{L}\p{N}_]+)\s+in\s+(.+?)\s*:\s*$/u);
     if (forTargetMatch) {
       const [, iterVar, iterExpr] = forTargetMatch;
@@ -4533,6 +4547,11 @@ export function buildPythonTaintedVars(
       const isPropagated = [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(iterExpr));
       if (isDirectSource || isPropagated) tainted.set(iterVar, i + 1);
       continue;
+    }
+
+    for (const { name, from } of pythonTupleLoopTargets(line)) {
+      if (PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(from))
+        || [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(from))) tainted.set(name, i + 1);
     }
 
     const assignMatch = line.match(/^\s*([\p{L}\p{N}_]+)\s*=\s*(.+)$/u);
@@ -6516,7 +6535,8 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
   // is intentionally simple — it won't perfectly handle strings/heredocs
   // containing literal braces, but is sufficient for the common case and
   // matches how tree-sitter-bash defines `function_definition` scopes.
-  const fnHeaderRe = /^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*\(\s*\)\s*\{?\s*$|^\s*function\s+[A-Za-z_][\w-]*\s*\{?\s*$/;
+  // A name may hold `.` and `:` (`app.install()`, `log::info()`).
+  const fnHeaderRe = /^\s*(?:function\s+)?[A-Za-z_][\w.:-]*\s*\(\s*\)\s*\{?\s*$|^\s*function\s+[A-Za-z_][\w.:-]*\s*\{?\s*$/;
   let braceDepth = 0;
 
   for (let i = 0; i < lines.length; i++) {
@@ -6533,7 +6553,7 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
       const positionalRe = /\$([1-9@*])|\$\{([1-9@*])\}/g;
       // A one-line definition `name() { …; }` keeps its body on the header
       // line: only text before the opening brace is at the top level.
-      const header = /^\s*(?:function\s+)?[A-Za-z_][\w-]*\s*(?:\(\s*\))?\s*\{/.exec(line);
+      const header = /^\s*(?:function\s+)?[A-Za-z_][\w.:-]*\s*(?:\(\s*\))?\s*\{/.exec(line);
       const isFnHeader = header !== null && (/\(\s*\)/.test(header[0]) || /^\s*function\s/.test(header[0]));
       // `$1` inside single quotes is literal text (an awk or sed program), not
       // a positional parameter.
@@ -6558,7 +6578,7 @@ function findBashTaintSources(sourceCode: string, dfg: DFG): TaintSource[] {
     // Update brace depth AFTER scanning the line, so positional params on
     // the function-header line itself (rare; usually empty) still count as
     // top-level. The `{` opens the body for subsequent lines.
-    if (fnHeaderRe.test(line) || /^\s*[A-Za-z_][\w-]*\s*\(\s*\)\s*\{/.test(line)) {
+    if (fnHeaderRe.test(line) || /^\s*[A-Za-z_][\w.:-]*\s*\(\s*\)\s*\{/.test(line)) {
       // Function header (with or without inline `{`).
       const openBracesOnLine = (line.match(/\{/g) ?? []).length;
       const closeBracesOnLine = (line.match(/\}/g) ?? []).length;
@@ -6797,6 +6817,29 @@ function isArchiveOutputContext(line: string, tmpRel: string): boolean {
   return false;
 }
 
+/** The machine itself, or the address of its cloud's metadata: no network another party can read. */
+const BASH_SAME_MACHINE_URL_RE =
+  /\bhttp:\/\/(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|169\.254\.169\.254)(?::[\w${}]{1,40})?(?=[/?#"'\s\\)]|$)/g;
+
+/**
+ * The first name under `/tmp` a line may create. `../tmp/x`, `$HOME/tmp/x` and
+ * `"$ROOT"/tmp/x` are other directories, and `rm /tmp/x` creates nothing.
+ */
+function sharedTempFile(line: string): string | undefined {
+  for (const m of line.matchAll(/(?:\/var)?\/tmp\/([^\s"'$]+)/g)) {
+    const before = line.slice(0, m.index);
+    const last = before.slice(-1);
+    // `-o/tmp/x`: the value of an option.
+    if (/[\w.~})\]/-]/.test(last) && !/(?:^|\s)-\w$|\bfile:\/\/$/.test(before)) continue;
+    // A quote that closes: `"$ROOT"/tmp/x`.
+    if (/["']/.test(last) && before.split(last).length % 2 === 1) continue;
+    const command = before.slice(Math.max(before.lastIndexOf(';'), before.lastIndexOf('&'), before.lastIndexOf('|'), before.lastIndexOf('('), before.lastIndexOf('`')) + 1);
+    if (/^\s*(?:(?:then|do|else|!|\{|sudo|trap\s+["'])\s*)*(?:rm|rmdir|unlink)\s/.test(command) && !command.includes('>')) continue;
+    return m[1]!;
+  }
+  return undefined;
+}
+
 export function findBashPatternFindings(sourceCode: string, file: string): SastFinding[] {
   const findings: SastFinding[] = [];
   const lines = sourceCode.split('\n');
@@ -6842,7 +6885,7 @@ export function findBashPatternFindings(sourceCode: string, file: string): SastF
     }
 
     // 2. Cleartext HTTP in curl/wget
-    if (/\b(curl|wget)\b/.test(trimmed) && /\bhttp:\/\//.test(trimmed)) {
+    if (/\b(curl|wget)\b/.test(trimmed) && /\bhttp:\/\/(?!LOCAL)/.test(trimmed.replace(BASH_SAME_MACHINE_URL_RE, 'http://LOCAL'))) {
       findings.push({
         id: `cleartext-transmission-${file}-${lineNumber}`,
         pass: 'language-sources',
@@ -6859,9 +6902,8 @@ export function findBashPatternFindings(sourceCode: string, file: string): SastF
     }
 
     // 3. Predictable /tmp file (no variable in path)
-    const tmpMatch = trimmed.match(/\/tmp\/([^\s"'$]+)/);
-    if (tmpMatch && !/mktemp/.test(trimmed)) {
-      const tmpRel = tmpMatch[1];
+    const tmpRel = /mktemp/.test(trimmed) ? undefined : sharedTempFile(trimmed);
+    if (tmpRel !== undefined) {
       const tmpPath = `/tmp/${tmpRel}`;
       // Sprint 65 (#216): suppress when path is checksum-verified or is an
       // archive WRITE target. Both shapes are benign-by-construction.
@@ -15030,13 +15072,22 @@ export function findPythonTaintedFormatStringFindings(
   // Percent format: `<name> % <rhs>` where `<name>` is tainted and not a
   // string literal. Avoid false-fire on `2 % x` etc. by gating on
   // taintedVar appearing as the LHS of `%`.
-  const percentRe = /\b(\w+)\s*%\s*[\(\[\{"'\w]/;
+  const percentRe = /\b(\w+)\s*%\s*[\(\[\{"'\w]/g;
   // str.format(...) or str.format_map({...}): `<name>.format(` /
   // `<name>.format_map(`. Both are the same receiver-taint risk shape;
   // format_map accepts a mapping instead of *args, but the attribute-
   // leak / DoS surface is identical. cognium-dev #264 (.format_map
   // extension, 3.181.0).
-  const dotFormatRe = /\b(\w+)\s*\.\s*(?:format|format_map)\s*\(/;
+  const dotFormatRe = /\b(\w+)\s*\.\s*(?:format|format_map)\s*\(/g;
+  // `"document %s"` is text, whatever variable is called `document`; the call
+  // around it can stand on another row. Code in an f-string is still code.
+  let codeRows: string[] | undefined;
+  const isCode = (row: number, at: number, name: string): boolean => {
+    codeRows ??= pythonCodeOnly(code).split('\n');
+    return codeRows[row]!.startsWith(name, at) || /\{[^{}"']*$/.test(lines[row]!.slice(0, at));
+  };
+  const taintedFormat = (re: RegExp, row: number): boolean =>
+    [...lines[row]!.matchAll(re)].some(m => taintedVars.has(m[1]!) && isCode(row, m.index, m[1]!));
   const seen = new Set<string>();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -15044,8 +15095,7 @@ export function findPythonTaintedFormatStringFindings(
     if (t.startsWith('#')) continue;
 
     // Percent format
-    const pm = line.match(percentRe);
-    if (pm && taintedVars.has(pm[1])) {
+    if (taintedFormat(percentRe, i)) {
       // Avoid string literal LHS (already a literal would have been
       // assigned as a literal, but we double-check the var was tainted —
       // which the check above asserts).
@@ -15074,8 +15124,7 @@ export function findPythonTaintedFormatStringFindings(
     }
 
     // str.format
-    const dm = line.match(dotFormatRe);
-    if (dm && taintedVars.has(dm[1])) {
+    if (taintedFormat(dotFormatRe, i)) {
       const key = `${i + 1}:dotformat`;
       if (!seen.has(key)) {
         seen.add(key);
@@ -16991,12 +17040,13 @@ export function findJavaSpringReturnXSSSinks(
   for (const t of types) {
     const ann = t.annotations ?? [];
     const isRest = ann.some(a => /^RestController\b/.test(a));
-    if (!isRest && !ann.some(a => /^Controller\b/.test(a))) continue;
+    const isController = isRest || ann.some(a => /^Controller\b/.test(a));
+    if (!isController && !t.methods.some(bindsRequestParameter)) continue;
     const classProduces = springProducesValue(ann);
     const classBody = isRest || ann.some(a => /^ResponseBody\b/.test(a));
 
     for (const m of t.methods) {
-      if (!m.annotations.some(a => SPRING_MAPPING_ANN.test(a))) continue;
+      if (!(isController && m.annotations.some(a => SPRING_MAPPING_ANN.test(a))) && !bindsRequestParameter(m)) continue;
       // Method-level produces overrides class-level; only non-HTML suppresses.
       const methodProduces = springProducesValue(m.annotations);
       const produces = methodProduces ?? classProduces;
@@ -17036,6 +17086,9 @@ export function findJavaSpringReturnXSSSinks(
         carriers.set(n, { sourceLine: from ? from[1].sourceLine : m.start_line, assignLine });
       }
 
+      const builders = buildersWithMarkup(lines.slice(m.start_line - 1, m.end_line), new Set(carriers.keys()), javaExprLooksLikeHtml);
+      for (const [n, b] of builders) carriers.set(n, { sourceLine: carriers.get(b.from)!.sourceLine, assignLine: m.start_line + b.row });
+
       for (let i = m.start_line - 1; i < Math.min(m.end_line, lines.length); i++) {
         if (!/^\s*return\b/.test(lines[i] ?? '')) continue;
         let stmt = lines[i];
@@ -17061,9 +17114,9 @@ export function findJavaSpringReturnXSSSinks(
         const hit = [...carriers].find(([c, info]) => info.assignLine <= sinkLine && refers(expr, c));
         if (!hit) continue;
         const [name, info] = hit;
-        let htmlish = javaExprLooksLikeHtml(expr);
+        let htmlish = builders.has(name) || javaExprLooksLikeHtml(expr) || formatsMarkup(expr, bodyText);
         if (!htmlish && new RegExp(`^\\s*${esc(name)}\\s*$`).test(expr) && info.assignLine !== info.sourceLine) {
-          htmlish = javaExprLooksLikeHtml(lines[info.assignLine - 1] ?? '');
+          htmlish = javaExprLooksLikeHtml(lines[info.assignLine - 1] ?? '') || formatsMarkup(lines[info.assignLine - 1] ?? '', bodyText);
         }
         if (!htmlish) continue;
         // Suppress only when an xss sanitizer's operand is the returned carrier

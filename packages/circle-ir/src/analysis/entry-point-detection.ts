@@ -457,6 +457,19 @@ function annotationsInclude(
   return false;
 }
 
+/** The simple name of an annotation as written: `@org.x.GetMapping("/a")` gives `GetMapping`. */
+export function annotationName(raw: string): string {
+  const bare = raw.trim().replace(/^@/, '');
+  const cut = bare.search(/[<(]/);
+  const written = (cut >= 0 ? bare.slice(0, cut) : bare).trim();
+  return written.slice(written.lastIndexOf('.') + 1);
+}
+
+/** Whether a Java annotation makes the method it stands on, or each method of the class, an entry point. */
+export function javaAnnotationMakesEntry(name: string, on: 'method' | 'type'): boolean {
+  return (on === 'method' ? TIER_1_METHOD_ANNOTATIONS : TIER_1_CLASS_ANNOTATIONS).has(name);
+}
+
 /**
  * True when a class annotation in `TIER_1_CLASS_ANNOTATED_METHODS` names the
  * method. The framework calls those methods with no arguments, so an
@@ -469,11 +482,7 @@ function classAnnotationNamesMethod(
   if (!method.name || method.parameters.length > 0) return false;
   const methodName = method.name;
   for (const raw of annotations ?? []) {
-    const bare = raw.startsWith('@') ? raw.slice(1) : raw;
-    const cut = bare.search(/[<(]/);
-    const written = (cut >= 0 ? bare.slice(0, cut) : bare).trim();
-    const simple = written.slice(written.lastIndexOf('.') + 1);
-    if (TIER_1_CLASS_ANNOTATED_METHODS.get(simple)?.has(methodName)) return true;
+    if (TIER_1_CLASS_ANNOTATED_METHODS.get(annotationName(raw))?.has(methodName)) return true;
   }
   return false;
 }

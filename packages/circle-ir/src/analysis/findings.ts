@@ -39,7 +39,7 @@ import { sanitizerCoversSink } from './sanitizer-index.js';
 import { walkBackwardDefs } from './dfg-walk.js';
 import { isProvablyLiteralExpression } from './literal-expression.js';
 import { ruleSinkType } from './template-injection.js';
-import { operatorInputSeverity } from './tool-arguments.js';
+import { OPERATOR_INPUT_TAG, operatorInputSeverity } from './tool-arguments.js';
 import { declAt } from '../path-set/path-set.js';
 import { digest128 } from '../stable-ids/hash.js';
 import { buildHelperReturnDefs, valueEscapesChains } from './java-helper-return-gate.js';
@@ -308,6 +308,12 @@ export function generateFindings(
         ((source.location ?? '').includes(`${sink.method}(`) ||
           (source.location ?? '').includes(`${sink.method}()`))
       ) {
+        continue;
+      }
+
+      // Bash: `key=$(cat "$f")` is a source and a sink in the same way.
+      if (language === 'bash' && source.line === sink.line && sink.method && !flows.some(fl => fl.sink_line === sink.line && fl.sink_type === sink.type && fl.source_type === source.type)
+        && ((source.location ?? '').includes(`=$(${sink.method} `) || source.location === `${sink.method}()`)) {
         continue;
       }
 
@@ -766,8 +772,11 @@ export function generateFindings(
     if (at) at.push(fl);
     else flowsAt.set(key, [fl]);
   }
+  // A Bash sink carries the tag itself: many have no flow of their own.
+  const operatorSinks = new Set(sinks.filter(s => s.tags?.includes(OPERATOR_INPUT_TAG)).map(s => `${s.line}:${s.type}`));
   for (const f of deduped) {
     const all = flowsAt.get(`${f.sink.line}:${f.type}`) ?? [];
+    if (all.length === 0 && operatorSinks.has(`${f.sink.line}:${f.type}`)) f.severity = operatorInputSeverity(f.severity, [OPERATOR_INPUT_TAG]);
     if (all.length > 0 && all.every(fl => operatorInputSeverity('high', fl.tags) === 'medium')) {
       f.severity = operatorInputSeverity(f.severity, all[0].tags);
     }

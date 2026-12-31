@@ -17,6 +17,7 @@
  */
 
 import { builtStatementReader } from '../python-sql-builder.js';
+import { djangoCommandReader } from '../python-django-command.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
 import { laterArgumentRows } from '../argument-rows.js';
 import { namesOutsideSanitizers } from '../js-sanitized-operands.js';
@@ -30,6 +31,9 @@ import { isWholeDirectory, pythonWholeDirectorySinks } from '../python-whole-dir
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
+import { setsDeclaredAttribute } from '../python-setattr-keys.js';
+import { isSiteOwnAddress } from '../java-redirect-address.js';
+import { fixedQueryText } from '../fixed-sql-text.js';
 import type {
   TaintSource,
   TaintSink,
@@ -53,6 +57,9 @@ import { LIBRARY_API_SURFACE_TAG } from '../library-api-surface-downgrade.js';
 import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
+import { bashOperatorValues } from '../bash-operator-value.js';
+import { bashWordStartsNothing } from '../bash-command-words.js';
+import { sourceDefIds } from '../interprocedural.js';
 import { jsHelperCallCleansHtml } from '../js-html-escape-helper.js';
 import {
   jsCodeLines,
@@ -5165,6 +5172,35 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       });
     }
 
+    // Stage 15f6 — Java, Go: a query whose text is written out in the code is no
+    // injection, whatever it binds. The matcher knows a literal with
+    // placeholders; this also covers a constant and a statement a lambda prepares.
+    if ((language === 'java' || language === 'go') && filtered.some(sink => sink.type === 'sql_injection')) {
+      const isFixed = fixedQueryText(ctx.code, graph.ir.types, language);
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'sql_injection' || !sink.argPositions?.length) return true;
+        const own = calls.filter(c => c.location.line === sink.line && c.method_name === sink.method
+          && (sink.callColumn === undefined || c.location.column === undefined || c.location.column === sink.callColumn));
+        return own.length === 0 || !own.every(c => sink.argPositions!.every(position => isFixed(c, position)));
+      });
+    }
+
+    // Stage 15f8 — Java: a redirect whose address starts on the own site or on a fixed host.
+    if (language === 'java' && filtered.some(sink => sink.type === 'open_redirect')) {
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'open_redirect' || sink.argPositions?.length !== 1) return true;
+        const own = calls.filter(c => c.location.line === sink.line && c.method_name === sink.method);
+        return own.length === 0 || !own.every(c =>
+          isSiteOwnAddress(c.arguments.find(a => a.position === sink.argPositions![0])?.expression ?? ''));
+      });
+    }
+
+    // Stage 15f7 — Python: `setattr(obj, key, value)` with a key the program picks.
+    if (language === 'python' && filtered.some(sink => sink.method === 'setattr')) {
+      const lines = ctx.code.split('\n');
+      filtered = filtered.filter(sink => sink.method !== 'setattr' || !setsDeclaredAttribute(lines, sink.line));
+    }
+
     // Stage 15f3 — JS/TS: `.get` / `.all` / `.run` / `.each` / `.iterate` /
     // `.pluck` on a prepared statement take bound parameters, not SQL. The
     // `Connection` rows (sqlite3's `db.get(sql, …)`) also matched
@@ -5381,7 +5417,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // Stage 15j4 — JS/TS: library and language calls that share a name with a sink.
     if (this.jsLookalike) {
       const isLookalike = this.jsLookalike;
-      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'sql_injection', 'command_injection', 'xss', 'cache_poisoning'].includes(sink.type)
+      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'sql_injection', 'command_injection', 'xss', 'cache_poisoning', 'open_redirect', 'mass_assignment', 'prototype_pollution'].includes(sink.type)
         || !isLookalike(sink.type, sink.method ?? '', sink.line - 1, sink.callColumn));
     }
 
@@ -5674,6 +5710,28 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // `"https://${host}/x"` or `"https://api.example.com${p}"` (no `/` to
     // close the authority, so `$p` may be `@evil.com`) keeps the sink.
     if (language === 'bash') {
+      // `exec "$@"`, `bash build.sh "$x"`: a sink by the name of the command,
+      // where no tainted word can start another command.
+      const commandLines = new Set(filtered.filter(s => s.type === 'command_injection').map(s => s.line));
+      if (commandLines.size > 0) {
+        const callsAt = new Map<number, CallInfo[]>();
+        for (const c of calls) {
+          if (!commandLines.has(c.location.line)) continue;
+          const there = callsAt.get(c.location.line);
+          if (there) there.push(c);
+          else callsAt.set(c.location.line, [c]);
+        }
+        const tainted = graph.propagateTaintedDefIds(sourceDefIds(graph, sources));
+        const values = () => bashOperatorValues(graph.ir, ctx.code);
+        filtered = filtered.filter(sink => {
+          if (sink.type !== 'command_injection') return true;
+          const made = (callsAt.get(sink.line) ?? []).filter(c => c.method_name === sink.method);
+          const words = made.flatMap(call => call.arguments
+            .filter(a => a.variable && graph.usesAtLine(sink.line).some(u => u.variable === a.variable && u.def_id !== null && tainted.has(u.def_id)))
+            .map(a => bashWordStartsNothing(call, call.arguments.indexOf(a), values)));
+          return words.length === 0 || words.includes(false);
+        });
+      }
       const sourceLines = ctx.code.split('\n');
       filtered = filtered.filter(sink => {
         if (sink.type !== 'ssrf') return true;
@@ -5859,6 +5917,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         filtered = filtered.filter(sink =>
           sink.type !== 'sql_injection' || sink.method !== 'execute' || !isBuilt(sink.line));
       }
+    }
+
+    // Python: `super().execute(*args, **options)` in a management command of
+    // Django runs the command.
+    if (language === 'python' && filtered.some(sink => sink.type === 'sql_injection' && sink.method === 'execute')) {
+      const runsCommand = djangoCommandReader(ctx.code, graph.ir.meta.file);
+      filtered = filtered.filter(sink => sink.type !== 'sql_injection' || sink.method !== 'execute' || !runsCommand(sink.line));
     }
 
     // Stage 18c — Python: `select(Model)` is a query of SQLAlchemy or another

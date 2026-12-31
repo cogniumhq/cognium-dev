@@ -45,12 +45,14 @@
  *   - When a pom.xml or Gradle build file is available, skips the finding
  *     if the declared Spring version is already fixed for CVE-2022-22965
  *     (Framework ≥ 5.3.18 / 5.2.20, or Spring Boot ≥ 2.5.12 / 2.6.6 / 2.7).
- *     With no manifest, or a version that cannot be read, the finding stays.
+ *     With no manifest, or a version that cannot be read, a file that uses
+ *     `jakarta.servlet` is on Framework 6 or later and is skipped too;
+ *     otherwise the finding stays.
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { MethodInfo, ParameterInfo, TypeInfo } from '../../types/index.js';
-import { springVersionVerdict } from '../project-noise-gates.js';
+import { springServletApi, springVersionVerdict } from '../project-noise-gates.js';
 
 export interface Spring4ShellPassResult {
   /** Number of controller methods inspected. */
@@ -162,7 +164,9 @@ export class Spring4ShellPass implements AnalysisPass<Spring4ShellPassResult> {
     // CVE-2022-22965 is a Spring Framework bug fixed in 5.3.18 / 5.2.20.
     // A build manifest that pins a later version (including Spring Boot 3+
     // / 4+) makes every POJO-binding hit a false positive (#1659).
-    if (springVersionVerdict(ctx.resources) === 'fixed') {
+    const verdict = springVersionVerdict(ctx.resources);
+    if (verdict === 'fixed'
+      || (verdict === 'unknown' && springServletApi((graph.ir.imports ?? []).map(i => i.from_package ?? '')) === 'jakarta')) {
       return { controllerMethodsScanned: 0, findingsEmitted: 0 };
     }
 
