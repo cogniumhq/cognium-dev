@@ -126,3 +126,13 @@ export function namesAPlace(name: string, value: string): boolean {
   const own = new Set(name.toLowerCase().split('_'));
   return value.toLowerCase().replace(/^x-/, '').split(/[-_]/).every(word => own.has(word));
 }
+
+/**
+ * Letters-only value that says what the identifier says: an upper-case variable
+ * name behind an `Env…` constant, or a CamelCase value made of the first words
+ * of the identifier.
+ */
+export function namesItsOwnSlot(name: string, value: string): boolean {
+  if (/^(?:env|Env|ENV)(?=[A-Z_])/.test(name) && /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value)) return true;
+  return /^[A-Z][a-z]*[A-Z][A-Za-z]*$/.test(value) && name.toLowerCase().startsWith(value.toLowerCase());
+}

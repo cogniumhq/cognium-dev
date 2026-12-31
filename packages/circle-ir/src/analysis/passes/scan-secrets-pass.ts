@@ -41,7 +41,7 @@
 import { connectionTextPassword } from '../connection-text-credentials.js';
 import {
   isAlphabet, isAnnotationKey, isCredentialRoute, isDocumentationExample, isNameInWords, isPasswordVariable, isPatternText,
-  isSentenceAboutCredential,
+  isSentenceAboutCredential, namesItsOwnSlot,
 } from '../credential-shapes.js';
 import { djangoSettingsRisks } from '../django-settings-risks.js';
 import { flaskConfigIssues } from '../flask-config.js';
@@ -341,16 +341,6 @@ function charClassDiversity(s: string): number {
   if (/[0-9]/.test(s)) n++;
   if (/[^a-zA-Z0-9]/.test(s)) n++;
   return n;
-}
-
-/**
- * Letters-only value that says what the identifier says: an upper-case variable
- * name behind an `Env…` constant, or a CamelCase value made of the first words
- * of the identifier.
- */
-function namesItsOwnSlot(name: string, value: string): boolean {
-  if (/^(?:env|Env|ENV)(?=[A-Z_])/.test(name) && /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(value)) return true;
-  return /^[A-Z][a-z]*[A-Z][A-Za-z]*$/.test(value) && name.toLowerCase().startsWith(value.toLowerCase());
 }
 
 /** Variable / parameter / field declarations whose IDENTIFIER carries the credential keyword. */
@@ -732,6 +722,17 @@ export interface ScanSecretsPassResult {
   entropyFindings: number;
 }
 
+/** A provider's key in a row, unless it is the one the provider's documentation shows. */
+function providerKey(shape: RegExp, lineText: string): RegExpExecArray | null {
+  const found = shape.exec(lineText);
+  return found && !isDocumentationExample(found[0]) ? found : null;
+}
+
+/** An alphabet, or a text in words that repeats the name of its field. */
+function isWordsNotKey(value: string, lineText: string): boolean {
+  return isAlphabet(value) || isNameInWords(extractEnclosingFieldName(lineText) ?? '', value);
+}
+
 export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
   readonly name = 'scan-secrets';
   readonly category = 'security' as const;
@@ -813,9 +814,8 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
       const lineText = lines[i];
       const lineNum = i + 1;
       for (const pattern of PROVIDER_PATTERNS) {
-        const m = pattern.regex.exec(lineText);
+        const m = providerKey(pattern.regex, lineText);
         if (!m) continue;
-        if (isDocumentationExample(m[0])) continue;
 
         // Padded placeholders (`rk_live_placeholder…`, `sk_test_placeholder…`,
         // `glpat-placeholder…`) are not credentials. Length alone does not
@@ -955,8 +955,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
         if (!this.isCandidate(value)) continue;
         // #125 Gate 4 length floor: short high-entropy literals are too noisy.
         if (value.length < 32) continue;
-        if (!this.passesEntropyGate(value, lineText) || isAlphabet(value)) continue;
-        if (isNameInWords(extractEnclosingFieldName(lineText) ?? '', value)) continue;
+        if (!this.passesEntropyGate(value, lineText) || isWordsNotKey(value, lineText)) continue;
 
         const key = `${lineNum}:hardcoded-credential-entropy`;
         if (seen.has(key)) continue;
