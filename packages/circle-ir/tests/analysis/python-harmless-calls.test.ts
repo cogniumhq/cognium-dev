@@ -135,4 +135,11 @@ describe('Python calls that are harmless as written', () => {
       expect(await sinks(code)).not.toContain(type);
     });
   });
+
+  it('looks a function through once for its names', async () => {
+    const code = 'BASE = "/data"\n\ndef view():\n' + Array.from({ length: 2000 }, (_, i) => `    open(BASE + "/a${i}")\n`).join('');
+    const start = Date.now();
+    expect(await sinks(code)).not.toContain('path_traversal');
+    expect(Date.now() - start).toBeLessThan(8000);
+  });
 });

@@ -6,6 +6,7 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 import { analyze, initAnalyzer } from '../../../src/analyzer.js';
+import { pythonEscapingOff } from '../../../src/analysis/passes/template-escaping-off-pass.js';
 import type { SupportedLanguage } from '../../../src/index.js';
 
 beforeAll(async () => { await initAnalyzer(); });
@@ -97,9 +98,17 @@ describe('Python', () => {
     ['a value escaped in the text', 'from flask import Flask\nfrom jinja2 import Template\nTemplate("<p>{{ name|e }}</p>")\n'],
     ['the option of a query', 'from flask import Flask\nq.filter(User.name.contains("a", autoescape=False)), "x.html"\n'],
     ['an Environment of another library', 'from flask import Flask\nfrom simpy import Environment\nenv = Environment(autoescape=False), "a.html"\n'],
+    ['escaping switched on in the next row', 'from flask import Flask\nfrom jinja2 import Environment\nenv = Environment(loader=x)\nenv.autoescape = True\nenv.get_template("a.html")\n'],
     ['a comment', 'from flask import Flask\n# app.jinja_env.autoescape = False\n'],
   ])('%s is not', async (_n, code) => {
     expect(await lines(code, 'app.py', 'python')).toEqual([]);
+  });
+
+  it('reads calls that are never closed in one go', () => {
+    const code = 'from flask import Flask\nfrom jinja2 import Template\n' + 'x = Template("<p\n'.repeat(3000);
+    const start = Date.now();
+    expect(pythonEscapingOff(code)).toEqual([]);
+    expect(Date.now() - start).toBeLessThan(5000);
   });
 });
 

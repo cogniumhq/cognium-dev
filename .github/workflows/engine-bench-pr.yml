@@ -175,13 +175,11 @@ jobs:
         working-directory: repo
         run: |
           set -uo pipefail
-          # The shell runs with -e: without `||` an exit code of 1 ends the step
-          # here, before the gates can judge the diff.
-          code=0
           bun .claude/skills/autofix-issues/bench-diff.mts diff \
             "$GITHUB_WORKSPACE/base-snapshot/owasp.json" "$GITHUB_WORKSPACE/bench/owasp-head.json" \
             --expected "$GITHUB_WORKSPACE/corpora/.owasp-benchmark-java/expectedresults-1.2.csv" \
-            > "$GITHUB_WORKSPACE/bench/owasp-diff.txt" 2>&1 || code=$?
+            > "$GITHUB_WORKSPACE/bench/owasp-diff.txt" 2>&1
+          code=$?
           if [ "$code" -ne 0 ] && [ "$code" -ne 1 ]; then
             cat "$GITHUB_WORKSPACE/bench/owasp-diff.txt"
             echo "bench-diff diff exited $code" >&2

@@ -57,9 +57,22 @@ const nameOf = (call: SyntaxNode): string => {
 };
 const argumentsOf = (call: SyntaxNode): SyntaxNode[] => kids(call.childForFieldName('arguments'));
 
+/** Does this name stand where it is given a value, or is it a parameter? */
+function isGivenValue(id: SyntaxNode): boolean {
+  const up = id.parent;
+  if (!up) return false;
+  if (/^(?:assignment|augmented_assignment|for_statement|for_in_clause)$/.test(up.type)) return up.childForFieldName('left')?.id === id.id;
+  if (/^(?:named_expression|default_parameter|typed_default_parameter)$/.test(up.type)) return up.childForFieldName('name')?.id === id.id;
+  return /^(?:parameters|typed_parameter|lambda_parameters|pattern_list|tuple_pattern|list_pattern|as_pattern_target|global_statement|nonlocal_statement|list_splat_pattern|dictionary_splat_pattern)$/.test(up.type);
+}
+
 class HarmlessCalls {
   private readonly lines: string[];
   private readonly calls = new Map<number, SyntaxNode[]>();
+  /** The names a function gives a value, by the id of its node. */
+  private readonly given = new Map<number, ReadonlySet<string>>();
+  /** The names that the top of the file reads from outside. */
+  private outside?: ReadonlySet<string>;
 
   constructor(private readonly root: SyntaxNode, code: string, private readonly rebound: readonly string[]) {
     this.lines = code.split('\n');
@@ -234,23 +247,26 @@ class HarmlessCalls {
     }
     let top = node;
     for (let at: SyntaxNode | null = node.parent; at; at = at.parent) {
-      if (/^(?:function_definition|lambda)$/.test(at.type) && this.gives(at, node.text)) return false;
+      if (/^(?:function_definition|lambda)$/.test(at.type) && this.namesGiven(at).has(node.text)) return false;
       top = at;
     }
     // At the top of the file, only what is read from outside is no constant.
-    return !kids(top).some(s => /\b(?:argv|input|stdin|request)\b/.test(s.text.split('\n', 1)[0] ?? '')
-      && new RegExp(`^${node.text}\\s{0,20}(?::[^=]{1,80})?=(?!=)`).test(s.text));
+    this.outside ??= new Set(kids(top)
+      .filter(s => /\b(?:argv|input|stdin|request)\b/.test(s.text.split('\n', 1)[0] ?? ''))
+      .map(s => /^(\w+)\s{0,20}(?::[^=]{1,80})?=(?!=)/.exec(s.text)?.[1] ?? ''));
+    return !this.outside.has(node.text);
   }
 
-  /** Does the function give `name` a value, or take a parameter of that name? */
-  private gives(scope: SyntaxNode, name: string): boolean {
-    return scope.descendantsOfType('identifier').some(id => {
-      if (!id || id.text !== name || !id.parent) return false;
-      const up = id.parent;
-      if (/^(?:assignment|augmented_assignment|for_statement|for_in_clause)$/.test(up.type)) return up.childForFieldName('left')?.id === id.id;
-      if (/^(?:named_expression|default_parameter|typed_default_parameter)$/.test(up.type)) return up.childForFieldName('name')?.id === id.id;
-      return /^(?:parameters|typed_parameter|lambda_parameters|pattern_list|tuple_pattern|list_pattern|as_pattern_target|global_statement|nonlocal_statement|list_splat_pattern|dictionary_splat_pattern)$/.test(up.type);
-    });
+  /** The names that a function gives a value, or takes as parameters. */
+  private namesGiven(scope: SyntaxNode): ReadonlySet<string> {
+    const known = this.given.get(scope.id);
+    if (known) return known;
+    const names = new Set<string>();
+    for (const id of scope.descendantsOfType('identifier')) {
+      if (id && isGivenValue(id)) names.add(id.text);
+    }
+    this.given.set(scope.id, names);
+    return names;
   }
 
   /** The values a name is given in its function; undefined when one of them is not a plain assignment. */

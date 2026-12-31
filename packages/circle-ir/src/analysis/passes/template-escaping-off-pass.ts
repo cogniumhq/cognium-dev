@@ -102,6 +102,12 @@ function assignedName(before: string): string | undefined {
   return target.split(/\W/).pop() || undefined;
 }
 
+/** A written text with a tag and, after it, a value. Two searches, so that a call that is never closed costs no more. */
+function isMarkupText(args: string): boolean {
+  const tag = /^\s*[rR]?["']/.test(args) ? args.search(/<[a-zA-Z]/) : -1;
+  return tag >= 0 && args.lastIndexOf('{{') > tag;
+}
+
 export function pythonEscapingOff(source: string): EscapingOff[] {
   if (!/jinja|autoescape/i.test(source)) return [];
   const code = withoutPythonComments(source);
@@ -121,6 +127,8 @@ export function pythonEscapingOff(source: string): EscapingOff[] {
       // The templates it reads by name say what it makes. Without one, the file does; but next to an
       // environment that escapes, this one may be meant for plain text.
       const name = assignedName(code.slice(Math.max(0, call.index - 120), call.index));
+      // `env.autoescape = True` on a later row.
+      if (name && new RegExp(`(?<!\\w)${name}\\.autoescape\\s*=\\s*(?!=|False\\b|None\\b)\\S`).test(code.slice(call.index))) continue;
       const read = name ? [...code.matchAll(new RegExp(`(?<!\\w)${name}\\s*\\.\\s*get_template\\(\\s*f?["']([^"'\\n]*)["']`, 'g'))].map(m => m[1]!) : [];
       if (read.length > 0 ? !read.some(t => /\.x?html?\b/i.test(t)) : escapes || !page) continue;
       if (switched) add(call.open + 1 + switched.index, 'The Jinja environment is told not to escape');
@@ -156,7 +164,7 @@ export function pythonEscapingOff(source: string): EscapingOff[] {
   if (serves) {
     const templates = pythonNames(code, 'jinja2', ['Template']);
     for (const call of templates.length > 0 ? callsOf(code, templates.join('|')) : []) {
-      if (/^\s*[rR]?("""|'''|["'])[^]*?<[a-zA-Z][^]*?\{\{/.test(call.args) && !/\bautoescape\s*=\s*(?!False\b)/.test(call.args) && printsRaw(call.args)) {
+      if (isMarkupText(call.args) && !/\bautoescape\s*=\s*(?!False\b)/.test(call.args) && printsRaw(call.args)) {
         add(call.index, 'A Jinja `Template` made from a text does not escape');
       }
     }
