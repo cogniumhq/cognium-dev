@@ -209,10 +209,25 @@ function writesError(file: GoFile, call: CallInfo, project: readonly GoFile[] | 
     const last = callee.slice(callee.lastIndexOf('.') + 1);
     const isStandard = new RegExp(`^\\s*(?:import\\s+)?"(?:[a-z0-9]+/)*${callee.split('.')[0]}"`);
     if (callee.split('.').length === 2 && file.lines.some(l => isStandard.test(l))) return true;
-    const makers = (project ?? [file]).flatMap(f => makersOf(f, last));
+    const files = project ?? [file];
+    const makers = files.flatMap(f => makersOf(f, last));
     // A function that is not seen: in the project it is one of a library, whose errors have words of their own.
-    return makers.length === 0 ? project !== undefined : !ownErrors && !makers.some(text => STARTS_WITH_VALUE_RE.test(text));
+    return makers.length === 0 ? project !== undefined : !ownErrors && !makers.some(text => handsOnValue(files, text, new Set([last])));
   });
+}
+
+/** Does a function make an error of a value alone, itself or in a function whose error it hands on? */
+function handsOnValue(files: readonly GoFile[], text: string, seen: Set<string>): boolean {
+  if (STARTS_WITH_VALUE_RE.test(text)) return true;
+  // `return wrap(q)`, `err := s.check(q)`, `if err = check(q); err != nil`
+  const rows = text.split('\n').slice(text.includes('\n') ? 1 : 0).filter(row => /\breturn\b|\berr\w*\s*:?=/i.test(row));
+  for (const [, name] of rows.join('\n').matchAll(/(?<!\w)(\w{1,80})\(/g)) {
+    if (seen.has(name!)) continue;
+    seen.add(name!);
+    const makers = files.flatMap(f => makersOf(f, name!)).filter(maker => /\berror\b/.test(maker.split('\n', 1)[0]!));
+    if (makers.some(maker => handsOnValue(files, maker, seen))) return true;
+  }
+  return false;
 }
 
 /** The bodies of the functions called `name` in a file. */
