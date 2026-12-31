@@ -104,11 +104,18 @@ describe('Python', () => {
     expect(await lines(code, 'app.py', 'python')).toEqual([]);
   });
 
+  it('lets the last row that sets the escaping decide', async () => {
+    const code = 'from flask import Flask\nfrom jinja2 import Environment\nenv = Environment(loader=x)\nenv.autoescape = True\nenv.autoescape = False\nenv.get_template("a.html")\n';
+    expect(await lines(code, 'app.py', 'python')).toEqual([3]);
+  });
+
   it('reads calls that are never closed in one go', () => {
     const code = 'from flask import Flask\nfrom jinja2 import Template\n' + 'x = Template("<p\n'.repeat(3000);
     const start = Date.now();
     expect(pythonEscapingOff(code)).toEqual([]);
     expect(Date.now() - start).toBeLessThan(5000);
+    // A call after them is still read.
+    expect(pythonEscapingOff(`${code}Template("<p>{{ x }}</p>")\n`).map(f => f.line)).toContain(3003);
   });
 });
 

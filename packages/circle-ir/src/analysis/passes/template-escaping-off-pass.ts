@@ -57,12 +57,20 @@ function lineAt(code: string, index: number): number {
   return line;
 }
 
+/** So many calls may run to the end of the file; what comes after them is read this far. */
+const MAX_UNCLOSED = 20;
+const FAR = 4000;
+
 /** The argument text of each call of `callee` (a regex source), with the place the call starts. */
 function callsOf(code: string, callee: string): Array<{ index: number; open: number; args: string }> {
   const found: Array<{ index: number; open: number; args: string }> = [];
+  let unclosed = 0;
   for (const m of code.matchAll(new RegExp(`(?<![\\w$.])(?:${callee})\\s*\\(`, 'g'))) {
     const open = m.index + m[0].length - 1;
-    found.push({ index: m.index, open, args: code.slice(open + 1, balancedEnd(code, open) - 1) });
+    const text = unclosed < MAX_UNCLOSED ? code : code.slice(0, open + FAR);
+    const end = balancedEnd(text, open);
+    if (end === text.length && !/[)\]}]/.test(text[end - 1]!)) unclosed++;
+    found.push({ index: m.index, open, args: text.slice(open + 1, end - 1) });
   }
   return found;
 }
@@ -127,8 +135,9 @@ export function pythonEscapingOff(source: string): EscapingOff[] {
       // The templates it reads by name say what it makes. Without one, the file does; but next to an
       // environment that escapes, this one may be meant for plain text.
       const name = assignedName(code.slice(Math.max(0, call.index - 120), call.index));
-      // `env.autoescape = True` on a later row.
-      if (name && new RegExp(`(?<!\\w)${name}\\.autoescape\\s*=\\s*(?!=|False\\b|None\\b)\\S`).test(code.slice(call.index))) continue;
+      // `env.autoescape = True` on a later row; the last such row decides.
+      const later = name ? [...code.slice(call.index).matchAll(new RegExp(`(?<!\\w)${name}\\.autoescape\\s*=\\s*(\\w+)`, 'g'))].pop()?.[1] : undefined;
+      if (later && later !== 'False' && later !== 'None') continue;
       const read = name ? [...code.matchAll(new RegExp(`(?<!\\w)${name}\\s*\\.\\s*get_template\\(\\s*f?["']([^"'\\n]*)["']`, 'g'))].map(m => m[1]!) : [];
       if (read.length > 0 ? !read.some(t => /\.x?html?\b/i.test(t)) : escapes || !page) continue;
       if (switched) add(call.open + 1 + switched.index, 'The Jinja environment is told not to escape');
