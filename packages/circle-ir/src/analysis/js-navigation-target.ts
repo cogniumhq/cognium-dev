@@ -24,7 +24,7 @@ const OWN_ADDRESS_RE = /\blocation\s*\.\s*href\b/;
 export function jsHrefAssignmentPinsJavascriptScheme(line: string): boolean {
   const m = line.match(/\.href\s*=\s*([^;]+)/);
   if (!m) return false;
-  return /['"`]\s*javascript:/i.test(m[1]);
+  return /^[(\\s]*['"`]\s*javascript:/i.test(m[1]);
 }
 /** What takes a part out of an address or out of a `URL` made from it. */
 const TAKES_PART_RE =
