@@ -13,7 +13,7 @@
  */
 
 import type { Node, NodeCache } from '../parser.js';
-import { getNodesFromCache, getNodeText } from '../parser.js';
+import { getNodesFromCache, getNodeText, parentOf } from '../parser.js';
 
 export interface CParameter {
   name: string;
@@ -225,7 +225,7 @@ export function collectCFunctions(root: Node, cache?: NodeCache): CFunction[] {
  * rebuilt definition, whose body is a top-level sibling of its header.
  */
 export function cEnclosingFunction(node: Node, nameByBodyId: ReadonlyMap<number, string>): string | null {
-  for (let current: Node | null = node.parent; current; current = current.parent) {
+  for (let current: Node | null = parentOf(node); current; current = parentOf(current)) {
     if (current.type === 'compound_statement') {
       const name = nameByBodyId.get(current.id);
       if (name !== undefined) return name;
@@ -239,7 +239,7 @@ export function cEnclosingFunction(node: Node, nameByBodyId: ReadonlyMap<number,
  * there, so a call in one is a misparsed definition header, not a call.
  */
 export function cInFileScopeStatement(node: Node): boolean {
-  for (let current: Node | null = node.parent; current; current = current.parent) {
+  for (let current: Node | null = parentOf(node); current; current = parentOf(current)) {
     if (current.type === 'compound_statement' || current.type === 'function_definition') return false;
     if (current.type === 'expression_statement' && current.parent?.type === 'translation_unit') return true;
   }

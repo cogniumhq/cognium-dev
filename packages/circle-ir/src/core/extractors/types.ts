@@ -4,7 +4,7 @@
 
 import type { Node, Tree } from 'web-tree-sitter';
 import type { TypeInfo, MethodInfo, ParameterInfo, FieldInfo, SupportedLanguage } from '../../types/index.js';
-import { findNodes, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
+import { findNodes, getNodeText, getNodesFromCache, type NodeCache, parentOf } from '../parser.js';
 import { collectCFunctions } from './c-functions.js';
 
 /**
@@ -519,7 +519,7 @@ function enclosingTypePath(node: Node): string[] {
   ]);
   const path: string[] = [];
   // An enum constant's body is declared as a type named after the constant.
-  for (let cur: Node = node, p = node.parent; p; cur = p, p = p.parent) {
+  for (let cur: Node = node, p = parentOf(node); p; cur = p, p = parentOf(p)) {
     if (!DECLS.has(p.type) && !(p.type === 'enum_constant' && p.childForFieldName('body')?.id === cur.id)) continue;
     const n = getIdentifier(p, 'name');
     if (n) path.unshift(n);
@@ -782,7 +782,7 @@ function extractPythonTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
           break;
         }
         if (parent.type === 'module') break;
-        parent = parent.parent;
+        parent = parentOf(parent);
       }
       if (!isInsideClass) {
         topLevelFunctions.push(extractPythonFunctionInfo(func));
@@ -892,7 +892,7 @@ function extractPythonDecorators(node: Node): string[] {
   const decorators: string[] = [];
 
   // Check if this node is wrapped in a decorated_definition
-  const parent = node.parent;
+  const parent = parentOf(node);
   if (parent?.type === 'decorated_definition') {
     for (let i = 0; i < parent.childCount; i++) {
       const child = parent.child(i);
@@ -2171,7 +2171,7 @@ function extractTypeName(node: Node): string {
  * Extract package from ancestor nodes.
  */
 function extractPackageFromAncestors(node: Node): string | null {
-  let current = node.parent;
+  let current = parentOf(node);
   while (current) {
     if (current.type === 'program') {
       const packageDecls = findNodes(current, 'package_declaration');
@@ -2191,7 +2191,7 @@ function extractPackageFromAncestors(node: Node): string | null {
         }
       }
     }
-    current = current.parent;
+    current = parentOf(current);
   }
   return null;
 }

@@ -4,7 +4,7 @@
 
 import type { Node, Tree } from 'web-tree-sitter';
 import type { CallInfo, ArgumentInfo, CallResolution } from '../../types/index.js';
-import { findNodes, findAncestor, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
+import { findNodes, findAncestor, getNodeText, getNodesFromCache, type NodeCache, parentOf } from '../parser.js';
 import { jsxElementRendersAnchor } from './jsx-link-components.js';
 import { jsEnclosingFunction, sameNode } from './js-sync-callbacks.js';
 import { collectCFunctions, cEnclosingFunction, cInFileScopeStatement } from './c-functions.js';
@@ -218,7 +218,7 @@ function withInitializerType(info: CallInfo, node: Node): CallInfo {
  */
 function javaInitializerTypePath(node: Node): string | null {
   const path: string[] = [];
-  for (let cur: Node = node, p = node.parent; p; cur = p, p = p.parent) {
+  for (let cur: Node = node, p = parentOf(node); p; cur = p, p = parentOf(p)) {
     const named = JAVA_TYPE_DECLARATIONS.has(p.type)
       || (p.type === 'enum_constant' && p.childForFieldName('body')?.id === cur.id);
     if (!named) continue;
@@ -391,9 +391,9 @@ function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
   // (fields, members declared outside any method).
   const methodTypeMaps = new Map<number, Map<string, string>>();
   const csharpReceiverTypeAt = (inv: Node, name: string): string | undefined => {
-    let n: Node | null = inv.parent;
+    let n: Node | null = parentOf(inv);
     while (n && n.type !== 'method_declaration' && n.type !== 'constructor_declaration' &&
-      n.type !== 'local_function_statement' && n.type !== 'accessor_declaration') n = n.parent;
+      n.type !== 'local_function_statement' && n.type !== 'accessor_declaration') n = parentOf(n);
     if (!n) return typeMap.get(name);
     let scoped = methodTypeMaps.get(n.id);
     if (!scoped) {
@@ -955,7 +955,7 @@ function isCSharpConstName(at: Node, name: string): boolean {
   const decls = csharpNameDeclarations(member, name);
   if (decls.some((d) => d.kind !== 'const')) return false;
   if (decls.length > 0) return true;
-  for (let t: Node | null = member.parent?.parent ?? null; t; t = t.parent) {
+  for (let t: Node | null = member.parent?.parent ?? null; t; t = parentOf(t)) {
     if (!CSHARP_TYPE_SCOPE_TYPES.has(t.type)) continue;
     const primary = t.childForFieldName('parameters') ??
       t.namedChildren.find((c) => c !== null && c.type === 'parameter_list') ?? null;
@@ -2406,11 +2406,11 @@ function extractExplicitConstructorInvocation(node: Node, context: ResolutionCon
   if (kind !== 'super' && kind !== 'this') return null;
   const ctor = findAncestor(node, 'constructor_declaration');
   let decl: Node | null = ctor?.parent ?? null;
-  while (decl && !JAVA_TYPE_DECLARATIONS.has(decl.type)) decl = decl.parent;
+  while (decl && !JAVA_TYPE_DECLARATIONS.has(decl.type)) decl = parentOf(decl);
   if (!decl) return null;
 
   const path: string[] = [];
-  for (let p: Node | null = decl; p; p = p.parent) {
+  for (let p: Node | null = decl; p; p = parentOf(p)) {
     if (!JAVA_TYPE_DECLARATIONS.has(p.type)) continue;
     const n = p.childForFieldName('name');
     if (n) path.unshift(getNodeText(n));
@@ -2669,7 +2669,7 @@ function lookupInScope(node: Node, name: string): string | null | undefined {
   };
 
   let child = node;
-  for (let scope = node.parent; scope; child = scope, scope = scope.parent) {
+  for (let scope = parentOf(node); scope; child = scope, scope = parentOf(scope)) {
     let found: string | null | undefined;
     switch (scope.type) {
       case 'block':
@@ -2907,7 +2907,7 @@ function findEnclosingMethod(node: Node): string | null {
  * belong to that pseudo-method rather than to no method at all.
  */
 function findEnclosingInitializer(node: Node): string | null {
-  for (let cur = node.parent; cur; cur = cur.parent) {
+  for (let cur = parentOf(node); cur; cur = parentOf(cur)) {
     if (cur.type === 'static_initializer') return '<clinit>';
     if (cur.type === 'block' && (cur.parent?.type === 'class_body' || cur.parent?.type === 'enum_body_declarations')) {
       return '<init>';
@@ -2925,7 +2925,7 @@ function findEnclosingInitializer(node: Node): string | null {
  * C# fields (in a `declaration_list`) keep `null`.
  */
 function findEnclosingFieldInitializer(node: Node): string | null {
-  for (let cur = node, parent = node.parent; parent; cur = parent, parent = parent.parent) {
+  for (let cur = node, parent = parentOf(node); parent; cur = parent, parent = parentOf(parent)) {
     if (parent.type === 'constant_declaration') return '<clinit>';
     if (parent.type === 'enum_constant') {
       return cur.type === 'argument_list' ? '<clinit>' : null;
@@ -3279,13 +3279,13 @@ function extractBashLiteral(node: Node): string | null {
  * Walk up the AST to find the enclosing function_definition, if any.
  */
 function findBashEnclosingFunction(node: Node): string | null {
-  let current = node.parent;
+  let current = parentOf(node);
   while (current) {
     if (current.type === 'function_definition') {
       const nameNode = current.childForFieldName('name');
       return nameNode ? getNodeText(nameNode) : null;
     }
-    current = current.parent;
+    current = parentOf(current);
   }
   return null;
 }
@@ -3530,13 +3530,13 @@ function extractPythonLiteral(node: Node): string | null {
  * Find the enclosing method/function for a Python call.
  */
 function findPythonEnclosingMethod(node: Node): string | null {
-  let current = node.parent;
+  let current = parentOf(node);
   while (current) {
     if (current.type === 'function_definition') {
       const nameNode = current.childForFieldName('name');
       return nameNode ? getNodeText(nameNode) : null;
     }
-    current = current.parent;
+    current = parentOf(current);
   }
   return null;
 }
@@ -4081,7 +4081,7 @@ function extractGoLiteralValue(node: Node): string {
  * Find the enclosing function/method for a Go call expression.
  */
 function findGoEnclosingFunction(node: Node): string | null {
-  let current = node.parent;
+  let current = parentOf(node);
   while (current) {
     if (current.type === 'function_declaration') {
       const nameNode = current.childForFieldName('name');
@@ -4091,7 +4091,7 @@ function findGoEnclosingFunction(node: Node): string | null {
       const nameNode = current.childForFieldName('name');
       return nameNode ? getNodeText(nameNode) : null;
     }
-    current = current.parent;
+    current = parentOf(current);
   }
   return null;
 }
@@ -4114,7 +4114,7 @@ function findGoEnclosingFunction(node: Node): string | null {
  * cognium-dev #240 ship 2.
  */
 function resolveGoLocalReceiverType(operandName: string, callNode: Node): string | null {
-  let cur: Node | null = callNode.parent;
+  let cur: Node | null = parentOf(callNode);
   while (cur) {
     if (cur.type === 'method_declaration') {
       const receiver = cur.childForFieldName('receiver');
@@ -4137,7 +4137,7 @@ function resolveGoLocalReceiverType(operandName: string, callNode: Node): string
       }
       return null;
     }
-    cur = cur.parent;
+    cur = parentOf(cur);
   }
   return null;
 }

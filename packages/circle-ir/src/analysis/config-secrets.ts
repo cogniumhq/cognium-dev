@@ -26,7 +26,7 @@
 
 import type { SastFinding } from '../types/index.js';
 import { hasProviderKeyShape, isTestFile } from './passes/scan-secrets-pass.js';
-import { configFileKind, isDevelopmentConfig, isNoSecret, isToBeReplaced, looksLikeRealSecret } from './config-credential-values.js';
+import { configFileKind, isDevelopmentConfig, isNoSecret, isToBeReplaced, looksLikeRealSecret, namesSecretEntry } from './config-credential-values.js';
 
 /** Resource paths this module scans (the CLI collects the same set). */
 export const CONFIG_RESOURCE_RE =
@@ -35,15 +35,30 @@ export const CONFIG_RESOURCE_RE =
 const SKIP_NAME_RE =
   /(?:example|sample|template|dist|-test|_test|\.test|test\.|-ci\b|openapi|swagger|lock\.ya?ml$|^\.?pnpm|^\.?yarnrc|^\.?travis|^\.?gitlab-ci|^codecov|^mkdocs|^\.?pre-commit|^dependabot|^renovate|^netlify|^vercel|^chart|^values|^crowdin|^\.?prettierrc|^\.?eslintrc|^\.?golangci|^\.?markdownlint|^\.?readthedocs|^\.?condarc|^environment\.ya?ml$|^conda|^codemagic|^pubspec)/i;
 const I18N_NAME_RE = /(?:^|[._-])(?:messages|labels|lang|locale|i18n|strings|translations?|validation)(?:[._-]|$)|_[a-z]{2}(?:_[A-Z]{2})?\.properties$/i;
+const DEPLOYMENT_DIR_RE = /(?:^|[\\/])(?:helm|charts|k8s|kubernetes|manifests)[\\/]/i;
 const CI_DIR_RE = /(?:^|[\\/])(?:\.github|\.circleci|\.gitlab|\.buildkite|helm|charts|k8s|kubernetes|manifests|ansible|openapi|swagger|docs?|i18n|locales?|translations)(?:[\\/])/i;
 
-/** True when `path` is an application config file worth scanning. */
-export function isScannableConfigResource(path: string): boolean {
+/** Folders whose YAML is no config of the app, below a deployment folder too. */
+const OTHER_DIR_RE = /(?:^|[\\/])(?:\.github|\.circleci|\.gitlab|\.buildkite|openapi|swagger|docs?|i18n|locales?|translations|crds?)[\\/]/i;
+
+/**
+ * True when `path` is an application config file worth scanning. With
+ * `deployment`, the files that say how the app is deployed count as well:
+ * Kubernetes manifests and Helm values. `root` is the folder of the project
+ * when `path` is absolute: a project below a folder named `docs` or `k8s` is
+ * read like any other.
+ */
+export function isScannableConfigResource(path: string, deployment = false, root = ''): boolean {
+  if (root !== '' && path.startsWith(root)) path = path.slice(root.length);
   if (!CONFIG_RESOURCE_RE.test(path)) return false;
   if (isTestFile(path)) return false;
-  if (CI_DIR_RE.test(path)) return false;
   const base = path.split(/[\\/]/).pop() ?? path;
   if (I18N_NAME_RE.test(base)) return false;
+  if (deployment && /\.ya?ml$/i.test(base)) {
+    if (/^values/i.test(base)) return !/example|sample/i.test(base);
+    if (DEPLOYMENT_DIR_RE.test(path) && !OTHER_DIR_RE.test(path)) return !SKIP_NAME_RE.test(base);
+  }
+  if (CI_DIR_RE.test(path)) return false;
   if (SKIP_NAME_RE.test(base)) return false;
   return true;
 }
@@ -70,10 +85,13 @@ export function stripTrailingComment(v: string): string {
 function envDefault(v: string): string | null | undefined {
   if (!v.startsWith('${') || !v.endsWith('}')) return undefined;
   const inner = v.slice(2, -1).trim();
-  const name = /^[\w.]*/.exec(inner)?.[0] ?? '';
+  // A shell variable (`API_KEY-default`) ends at the hyphen; a property name
+  // (`server.basic-auth.password:default`) holds hyphens.
+  const name = /^[A-Z_][A-Z0-9_]*(?![\w.])/.exec(inner)?.[0] ?? /^[\w.-]*/.exec(inner)?.[0] ?? '';
   if (name === '') return undefined;
   const rest = inner.slice(name.length);
-  if (rest === '' || rest.startsWith('?') || rest.startsWith(':?')) return null;
+  // `${X:?text}` stops without X, and `${X:+text}` is used only when X is set.
+  if (rest === '' || /^:?[?+]/.test(rest)) return null;
   if (rest.includes('}')) return undefined;
   if (rest.startsWith(':-')) return rest.slice(2);
   if (rest.startsWith(':') || rest.startsWith('-')) return rest.slice(1);
@@ -226,8 +244,8 @@ function finding(file: string, l: ConfigLine, rule_id: string, cwe: string, seve
 }
 
 /** Security findings for one application config file (see module doc). `root`: the folder of the project, when `file` is an absolute path. */
-export function scanConfigResource(file: string, text: string, root = ''): SastFinding[] {
-  if (!isScannableConfigResource(file)) return [];
+export function scanConfigResource(file: string, text: string, root = '', deployment = false): SastFinding[] {
+  if (!isScannableConfigResource(file, deployment, root)) return [];
   if (text.length > 1_000_000) return [];
   const findings: SastFinding[] = [];
   const seen = new Set<string>();
@@ -240,6 +258,7 @@ export function scanConfigResource(file: string, text: string, root = ''): SastF
   const lines = configLines(file, text);
   const kind = configFileKind(text, lines.map(l => stripTrailingComment(l.value)));
   const development = isDevelopmentConfig(file, root);
+  const inDeployment = deployment && !isScannableConfigResource(file, false, root);
   for (const l of lines) {
     const leafLower = l.leaf.toLowerCase();
     const lastSeg = l.path.split('.').pop() ?? leafLower;
@@ -252,6 +271,7 @@ export function scanConfigResource(file: string, text: string, root = ''): SastF
       // A dotted property key (`spring.datasource.password`) or the key's own
       // name is a reference, not a value.
       if (lit !== null && isNoSecret(lit, l.leaf, l.path, kind)) lit = null;
+      if (lit !== null && inDeployment && namesSecretEntry(l.leaf, lit)) lit = null;
       if (lit !== null && lit.toLowerCase() !== lastSeg && !/^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)+$/.test(lit)) {
         const key = CRYPTO_KEY_RE.test(lastSeg) || (/(?:^|\.)(?:jwt|jws|token|signing|encrypt)/.test(l.path) && /secret|key/.test(lastSeg));
         const severity = isToBeReplaced(lit) || (development && !looksLikeRealSecret(lit)) ? 'low' : 'high';
@@ -294,6 +314,12 @@ export function scanConfigResource(file: string, text: string, root = ''): SastF
       }
     }
     // --- Actuator exposure -----------------------------------------------
+    if (l.path === 'management.security.enabled' && /^false$/i.test(value)) {
+      add(finding(file, l, 'actuator-exposed', 'CWE-306', development ? 'low' : 'medium',
+        'The Spring Boot 1.x actuator endpoints answer without a sign-in (`management.security.enabled` is false)',
+        'Remove the setting, or put the management endpoints on a port that only operators reach.'));
+      continue;
+    }
     if (/(?:^|\.)exposure\.include$/.test(l.path) && /^["']?\*["']?$/.test(value)) {
       add(finding(file, l, 'actuator-exposed', 'CWE-200', 'medium',
         'Every Spring Boot actuator endpoint is exposed over HTTP (`include: *`)',

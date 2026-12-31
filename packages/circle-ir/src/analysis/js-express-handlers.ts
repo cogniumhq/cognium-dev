@@ -413,6 +413,14 @@ function handlerBodyForNamedRef(
  * are the same client data as on `req`.
  */
 export function expressHandlerRequestParams(code: string, maskedCode?: string): ExpressHandlerRequestParam[] {
+  // Asked several times for one file, and per line of it.
+  if (lastParams?.code !== code) lastParams = { code, params: readHandlerRequestParams(code, maskedCode) };
+  return lastParams.params;
+}
+
+let lastParams: { code: string; params: ExpressHandlerRequestParam[] } | undefined;
+
+function readHandlerRequestParams(code: string, maskedCode?: string): ExpressHandlerRequestParam[] {
   const masked = maskedCode ?? maskLiterals(code);
   if (!/\.\s*(?:get|post|put|patch|delete|all|head|options|use)\s*\(/.test(code)) return [];
   const starts = lineStarts(code);
@@ -436,8 +444,8 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
     if (name) add(name, fn.startLine, fn.endLine);
   }
 
-  for (const ref of regs.refs) {
-    const local = ref.includes('.') ? ref.slice(ref.lastIndexOf('.') + 1) : ref;
+  // One middleware is often named in every route of a file.
+  for (const local of new Set(regs.refs.map((ref) => ref.slice(ref.lastIndexOf('.') + 1)))) {
     const params = namedHandlerParamList(code, local);
     if (!params) continue;
     const name = aliasedExpressRequestParam(params);

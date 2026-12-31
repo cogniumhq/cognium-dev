@@ -17,7 +17,7 @@
  * the project scan.
  */
 import type { CircleIR, TypeInfo } from '../types/index.js';
-import { javaLocalDeclaration, javaMethodAt } from './java-sink-evidence.js';
+import { javaLocalDeclaration, javaMethodAt } from './java-declared-type.js';
 
 export interface JavaPathCheckHelper {
   className: string;

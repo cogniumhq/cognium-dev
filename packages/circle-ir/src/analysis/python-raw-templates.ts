@@ -9,7 +9,8 @@
  *
  * Read: Jinja and Django templates among the scanned files, with `|safe` at the
  * end of the output and only filters before it that keep markup. The name has to
- * be a plain one that the template itself does not set. Read in the view:
+ * be a plain one that the template itself does not set, or the variable of a
+ * loop over such a one. Read in the view:
  * keyword arguments of `render_template`, and a dictionary written out in the
  * call (`render(request, "list.html", {"query": q})`).
  */
@@ -22,7 +23,7 @@ export interface RawTemplate {
 }
 
 const OUTPUT = /\{\{-?\s*([A-Za-z_]\w*)\s*((?:\|\s*\w+\s*(?:(?:\([^(){}]*\)|:"[^"{}]*")\s*)?)+)-?\}\}/g;
-const KEEPS_MARKUP: ReadonlySet<string> = new Set(['safe', 'trim', 'default', 'd', 'string', 'upper', 'lower', 'title', 'capitalize', 'capfirst']);
+export const KEEPS_MARKUP: ReadonlySet<string> = new Set(['safe', 'trim', 'default', 'd', 'string', 'upper', 'lower', 'title', 'capitalize', 'capfirst']);
 /** `{% for item in … %}`, `{% set name = … %}`, `{% with name = … %}`, `{% macro field(name) %}`. */
 const BOUND = /\{%-?\s*(?:for|set|with|macro)\s([^%]*)/g;
 const COMMENT = /\{#[^]*?#\}|<!--[^]*?-->/g;
@@ -46,7 +47,12 @@ export function rawTemplates(files: ReadonlyArray<{ code: string; filePath: stri
     for (const [, name, chain] of text.matchAll(OUTPUT)) {
       const filters = [...chain!.matchAll(/\|\s*(\w+)/g)].map(m => m[1]!);
       if (filters[filters.length - 1] !== 'safe' || !filters.every(f => KEEPS_MARKUP.has(f))) continue;
-      if (!new RegExp(`(?<!\\w)${name!}(?!\\w)`).test(bound)) names.add(name!);
+      if (!new RegExp(`(?<!\\w)${name!}(?!\\w)`).test(bound)) { names.add(name!); continue; }
+      // `{% for key, value in options.items %}`: the page gets the values of `options`.
+      const set = new RegExp(`\\{%-?\\s*(for|set|with|macro)\\s[^%]*(?<!\\w)${name!}(?!\\w)[^%]*`, 'g');
+      const loops = [...text.matchAll(set)].filter(b => new RegExp(`(?<!\\w)${name!}(?!\\w)`).test(b[0].split(/\sin\s/)[0]!));
+      const over = loops.length === 1 ? /\sin\s+([A-Za-z_]\w*)(?:\.(?:items|values)(?:\(\))?)?\s*-?$/.exec(loops[0]![0].trimEnd())?.[1] : undefined;
+      if (over && !new RegExp(`(?<!\\w)${over}(?!\\w)`).test(bound)) names.add(over);
     }
     found.push({ path, names });
   }

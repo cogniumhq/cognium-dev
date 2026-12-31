@@ -16,6 +16,7 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { goWritesData } from '../go-response-evidence.js';
 import { builtStatementReader } from '../python-sql-builder.js';
 import { djangoCommandReader } from '../python-django-command.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
@@ -53,6 +54,7 @@ import { CSHARP_SANITIZER_RES, CSharpCredit, csharpSanitizersFor } from './cshar
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { LanguageSourcesResult } from './language-sources-pass.js';
 import { JS_TAINTED_PATTERNS } from './language-sources-pass.js';
+import { isInJavaSanitizedMethod } from './taint-propagation-pass.js';
 import { LIBRARY_API_SURFACE_TAG } from '../library-api-surface-downgrade.js';
 import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
@@ -3966,6 +3968,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    *   a sink read (`guardedValues`)? Stages 15d, 19a and 19b ask it.
    * @param pythonReboundNames Python: framework functions that a star import of
    *   another project module replaces in this file (`pythonStarNames`); Stage 20.
+   * @param jsShippedRead JS/TS: does this row read only files that come with
+   *   the program (`jsShippedFileReads`)? Such a read is no source.
    * @param jsAsProgram JS/TS: can the command call at this row and column run
    *   one of the given names as a program (`jsCommandTakesAsProgram`)? Stage
    *   15f1 keeps a value only a pattern checked there and nowhere else.
@@ -3978,6 +3982,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     private readonly guardedValues?: GuardedValues,
     private readonly pythonReboundNames: readonly string[] = [],
     private readonly jsAsProgram?: (row: number, column: number | undefined, method: string, held: ReadonlySet<string>) => boolean,
+    private readonly jsShippedRead?: (row: number) => boolean,
+    /** Python, Go and Java: is every call of `method` on the line one that cannot do what the sink type stands for? */
+    private readonly harmlessCall?: (type: string, method: string, line: number) => boolean,
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -4035,6 +4042,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       ? executableSources
           .filter(s => !isUnwrittenLocalMapKeyRead(ctx.code as string, s))
           .filter(s => !isJsDisguisedCacheDbInputRead(ctx.code as string, s))
+          .filter(s => s.type !== 'file_input' || !/\bread(?:File|FileSync)\b|\bcreateReadStream\b/.test(s.location ?? '') || !this.jsShippedRead?.(s.line - 1))
       : executableSources;
 
     // Build merged sinks, deduplicating JS DOM sinks that may overlap with config sinks.
@@ -4564,6 +4572,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const sourceLines = ctx.code.split('\n');
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xxe') return true;
+        // A parser made safe in the method of the call; here and not only at
+        // the flows, so that no value of another file reaches it either.
+        if (isInJavaSanitizedMethod(ctx.code, ctx.graph.ir.types, sink.line, 'xxe')) return false;
         const sinkLineText = sourceLines[sink.line - 1] ?? '';
         const receiverMatch = sinkLineText.match(/\b(\w+)\s*\.\s*(\w+)\s*\(/);
         const receiver = receiverMatch?.[1];
@@ -5417,7 +5428,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // Stage 15j4 — JS/TS: library and language calls that share a name with a sink.
     if (this.jsLookalike) {
       const isLookalike = this.jsLookalike;
-      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'sql_injection', 'command_injection', 'xss', 'cache_poisoning', 'open_redirect', 'mass_assignment', 'prototype_pollution'].includes(sink.type)
+      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'sql_injection', 'command_injection', 'xss', 'cache_poisoning', 'open_redirect', 'mass_assignment', 'prototype_pollution', 'xpath_injection', 'path_traversal'].includes(sink.type)
         || !isLookalike(sink.type, sink.method ?? '', sink.line - 1, sink.callColumn));
     }
 
@@ -5690,6 +5701,17 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (sink.type !== 'xss' || sink.method !== 'body') return true;
         const bodyCalls = callsByLine.get(sink.line)?.filter(c => c.method_name === 'body') ?? [];
         return bodyCalls.length === 0 || !bodyCalls.every(rustBodyDeclaresNonHtmlType);
+      });
+    }
+
+    // The same for Go: the handler set a literal Content-Type no browser renders
+    // before the write, or the format prints numbers only.
+    if (language === 'go' && filtered.some(sink => sink.type === 'xss')) {
+      const goLines = ctx.code.split('\n');
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'xss') return true;
+        const writes = callsByLine.get(sink.line)?.filter(c => c.method_name === sink.method) ?? [];
+        return writes.length === 0 || !writes.every(c => goWritesData(c, goLines));
       });
     }
 
@@ -6062,6 +6084,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const isOwnAddress = pythonOwnAddressRedirects(ctx.code, this.pythonReboundNames);
       filtered = filtered.filter(sink => sink.type !== 'open_redirect' || !isOwnAddress(sink.method ?? '', sink.line));
     }
+
+    // Stage 21 — calls that are harmless by what is written at them.
+    const harmless = this.harmlessCall;
+    if (harmless) filtered = filtered.filter(sink => !harmless(sink.type, sink.method ?? '', sink.line));
 
     return {
       sources, sinks: filtered, sanitizers: creditedSanitizers,

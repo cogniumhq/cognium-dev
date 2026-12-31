@@ -44,6 +44,8 @@ export interface SourcePattern {
    * `Path<T>` extractor vs Python's `pathlib.Path` constructor).
    */
   languages?: SupportedLanguage[];
+  /** Languages the pattern does not apply to. */
+  exclude_languages?: SupportedLanguage[];
 
   /**
    * Apply the pattern only to files that import one of these modules, as

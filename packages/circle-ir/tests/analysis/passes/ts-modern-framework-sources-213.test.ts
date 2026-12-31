@@ -54,7 +54,7 @@ export class UserComponent {
   constructor(private route: ActivatedRoute) {}
   loadUser() {
     const id = this.route.snapshot.params['id'];
-    fetch('/api/user/' + id);
+    document.body.innerHTML = '<b>' + id + '</b>';
   }
 }`;
     const r = await analyze(code, 'user.component.ts', 'typescript');

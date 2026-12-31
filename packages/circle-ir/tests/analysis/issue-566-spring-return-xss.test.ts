@@ -109,7 +109,8 @@ describe('cognium-dev#566 — Spring return-as-body xss', () => {
 
   it('@RestController String, ResponseEntity.ok and new ResponseEntity report xss; non-HTML returns stay clean', async () => {
     const r = await analyze(restApi, 'Shoutbox.java', 'java');
-    expect(xssFlowLines(r)).toEqual([18, 24, 29]);
+    // 49: `return message;` alone. Spring answers a browser (`Accept: text/html`) with it as a page.
+    expect(xssFlowLines(r)).toEqual([18, 24, 29, 49]);
   });
 
   it('plain @Controller String returns are view names; method-level @ResponseBody is a body', async () => {

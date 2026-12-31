@@ -93,6 +93,7 @@ import {
 import { applyConfidenceFilter } from './analysis/confidence-filter.js';
 import { applyLibraryApiSurfaceDowngrade } from './analysis/library-api-surface-downgrade.js';
 import { coalesceNoteLevelFindings } from './analysis/note-coalescer.js';
+import { storedMarkupFindings } from './analysis/python-stored-markup.js';
 import { rawTemplateFlows, rawTemplateProbe, rawTemplates } from './analysis/python-raw-templates.js';
 import { applyRequireEntryPath } from './analysis/require-entry-path.js';
 import { applyConstantCallerGate, applySingleFileJavaMapConstantCallerGate } from './analysis/constant-caller-gate.js';
@@ -131,7 +132,7 @@ import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
 import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
-import { jsLibraryCalls } from './analysis/js-library-calls.js';
+import { jsLibraryCalls, jsShippedFileReads } from './analysis/js-library-calls.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
@@ -218,7 +219,7 @@ import { PythonReceiverTaintFormatPass } from './analysis/passes/python-receiver
 import { Spring4ShellPass } from './analysis/passes/spring4shell-pass.js';
 import { scanProjectResources, scanProjectLoginRateLimit } from './analysis/project-resources.js';
 import { scanProjectRecordOwner, RECORD_OWNER_PASS } from './analysis/project-record-owner.js';
-import { dropBoundMapperCalls } from './analysis/mybatis-binding.js';
+import { addPastedMapperCalls, dropBoundMapperCalls } from './analysis/mybatis-binding.js';
 import { dropPathsCheckedByProjectHelpers } from './analysis/java-path-check.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion, springVersionVerdict } from './analysis/project-noise-gates.js';
 import { InsecureCookiePass } from './analysis/passes/insecure-cookie-pass.js';
@@ -227,6 +228,7 @@ import { WeakCryptoPass } from './analysis/passes/weak-crypto-pass.js';
 import { WeakRandomPass } from './analysis/passes/weak-random-pass.js';
 import { PredictableSecretPass } from './analysis/passes/predictable-secret-pass.js';
 import { HardcodedCredentialValuePass } from './analysis/passes/hardcoded-credential-value-pass.js';
+import { TemplateEscapingOffPass, escapingOffFinding, templateBlocksEscapingOff } from './analysis/passes/template-escaping-off-pass.js';
 import { DomUnescapedHtmlPass, dropFindingsWithFlow } from './analysis/passes/dom-unescaped-html-pass.js';
 import { WeakPasswordHashPass } from './analysis/passes/weak-password-hash-pass.js';
 import { WeakPasswordEncodingPass } from './analysis/passes/weak-password-encoding-pass.js';
@@ -280,6 +282,9 @@ import {
 import { constTableLookupDefIds } from './analysis/const-table-lookup.js';
 import { honoEnvDefIds } from './analysis/hono-env.js';
 import { guardedValues } from './analysis/guarded-values.js';
+import { javaHarmlessCalls } from './analysis/java-harmless-calls.js';
+import { pythonHarmlessCalls } from './analysis/python-harmless-calls.js';
+import { dropGoHarmlessSinks, goHarmlessCalls } from './analysis/go-harmless-calls.js';
 import { goHostEncoderRows } from './analysis/go-encoded-host.js';
 import { jsHtmlEncoderUncovered } from './analysis/js-html-encoder-context.js';
 import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
@@ -351,6 +356,13 @@ export interface AnalyzerOptions {
    * reports them in `ProjectAnalysis.resource_findings` (cognium-dev#1311).
    */
   resources?: ReadonlyMap<string, string>;
+
+  /**
+   * Read the deployment files among `resources` too: Kubernetes manifests,
+   * Helm values, private key files, JSON key sets, web server configurations
+   * and Dockerfiles (`isDeploymentResourceFile`). Default: false.
+   */
+  deploymentFiles?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1730,6 +1742,9 @@ async function analyzeFile(
       ? guardedValues(tree.rootNode, language, isImplicitlyAnchoredAllowlistRegex) : undefined,
     options.pythonStarNames?.get(filePath),
     jsNames && jsCommandTakesAsProgram(jsNames),
+    jsNames && jsShippedFileReads(jsNames),
+    language === 'python' ? pythonHarmlessCalls(tree.rootNode, code, options.pythonStarNames?.get(filePath)) : language === 'go' ? goHarmlessCalls(tree.rootNode, code, calls)
+      : language === 'java' ? javaHarmlessCalls(tree.rootNode) : undefined,
   ));
   // cognium-dev #139 Tier A: drops sinks whose SinkType label disagrees
   // with the curated <Class>#<method> registry (configs/sink-semantics.json).
@@ -1912,6 +1927,7 @@ async function analyzeFile(
   // After the other CWE-798 layers: it skips a line they already reported.
   if (!disabledPasses.has('hardcoded-credential-value')) pipeline.add(new HardcodedCredentialValuePass());
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
+  if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
@@ -2469,6 +2485,9 @@ async function analyzeMarkupFile(
 
   // Run attribute-level security checks
   const attributeFindings = runHtmlAttributeSecurityChecks(tree.rootNode, filePath);
+  if (language === 'html' && !options.disabledPasses?.includes('template-escaping-off')) {
+    attributeFindings.push(...templateBlocksEscapingOff(code, filePath).map(at => escapingOffFinding(filePath, at)));
+  }
 
   // Vue-only: a `<template>` binding that writes raw HTML (`v-html`,
   // `:innerHTML`, …) is a DOM sink for its expression. Each script block is
@@ -2998,6 +3017,13 @@ async function analyzeProjectKeepingTrees(
     }
   }
 
+  // 1.45 — Django: a column that a template prints raw and a view fills from
+  //     the request.
+  for (const [file, findings] of storedMarkupFindings(files)) {
+    const analysis = fileAnalyses.find(f => f.file === file)?.analysis;
+    if (analysis) analysis.findings = [...(analysis.findings ?? []), ...findings];
+  }
+
   // 1.5 (#637) — a C# call that resolves to a method in another project file
   //     is not an `external_taint_escape`; drop it before the cross-file phase
   //     so the callee-reach check decides what is reported. Java and TypeScript
@@ -3013,6 +3039,11 @@ async function analyzeProjectKeepingTrees(
   //     cross-file phase, so no path is followed to them.
   dropPathsCheckedByProjectHelpers(fileAnalyses, sourceLinesByFile);
   dropBoundMapperCalls(fileAnalyses, options.resources);
+  addPastedMapperCalls(fileAnalyses, options.resources, sourceLinesByFile);
+
+  // 1.515 — Go: the package of a template, the maker of an error and the callers
+  //     of a formatting helper stand in other files.
+  dropGoHarmlessSinks(fileAnalyses, sourceLinesByFile);
 
   // 1.52 — JS/TS, Python: a project whose only database is asked in SQL has no
   //     query objects to inject an operator into.
@@ -3234,7 +3265,7 @@ async function analyzeProjectKeepingTrees(
   // compose files, `.env`) are scanned for hardcoded credentials / keys and
   // insecure session, cookie, actuator and debug settings (config-secrets.ts).
   if (options.resources !== undefined && !disabledPasses.includes('scan-secrets')) {
-    const resourceFindings = scanProjectResources(options.resources);
+    const resourceFindings = scanProjectResources(options.resources, { deploymentFiles: options.deploymentFiles });
     if (resourceFindings.length > 0) projectAnalysis.resource_findings = resourceFindings;
   }
   // RealVuln Phase 2: login / password-reset / OTP endpoints in a project with no

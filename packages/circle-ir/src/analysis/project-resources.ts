@@ -21,6 +21,7 @@
 
 import type { CircleIR, SastFinding } from '../types/index.js';
 import { isScannableConfigResource, scanConfigResource } from './config-secrets.js';
+import { isDeploymentFile, scanDeploymentFile } from './deployment-files.js';
 import { gateProjectFramingFindings, gateSpring4ShellByVersion } from './project-noise-gates.js';
 import { MYBATIS_XML_RE } from './mybatis-binding.js';
 import { scanPlistSecrets } from './passes/scan-secrets-pass.js';
@@ -39,6 +40,16 @@ export const MAX_RESOURCE_BYTES = 1_000_000;
 /** True when `path` is a project resource (config, plist, build manifest, MyBatis mapper XML). */
 export function isProjectResourceFile(path: string): boolean {
   return (RESOURCE_FILE_RE.test(path) && !RESOURCE_SKIP_RE.test(path)) || MYBATIS_XML_RE.test(path);
+}
+
+/**
+ * True when `path` is a file `scanProjectResources` reads only with
+ * `deploymentFiles`: a private key, a JSON key set, a web server
+ * configuration or a Dockerfile. Kubernetes manifests and Helm values are
+ * YAML, so `isProjectResourceFile` accepts them already.
+ */
+export function isDeploymentResourceFile(path: string): boolean {
+  return isDeploymentFile(path);
 }
 
 /** True for a dot-file name that is still a resource (`.env`, `.env.local`, ...). */
@@ -63,13 +74,25 @@ function commonRoot(paths: readonly string[]): string {
   return first.slice(0, n).join('/');
 }
 
+export interface ProjectResourceOptions {
+  /** Read deployment files too: Kubernetes manifests, Helm values, key files, web server configurations, Dockerfiles. Default: false. */
+  deploymentFiles?: boolean;
+  /** The folder of the project, when the paths are absolute. Default: the folder all of them share. */
+  root?: string;
+}
+
 /** The findings `analyzeProject()` reports in `resource_findings` for these resources. */
-export function scanProjectResources(resources: ReadonlyMap<string, string>): SastFinding[] {
+export function scanProjectResources(resources: ReadonlyMap<string, string>, options: ProjectResourceOptions = {}): SastFinding[] {
+  const deployment = options.deploymentFiles === true;
   const out: SastFinding[] = [];
-  const root = commonRoot([...resources.keys()]);
+  const root = options.root ?? commonRoot([...resources.keys()]);
   for (const [path, text] of resources) {
     if (/\.plist$/i.test(path)) out.push(...scanPlistSecrets(path, text));
-    else if (isScannableConfigResource(path)) out.push(...scanConfigResource(path, text, root));
+    else if (isScannableConfigResource(path, deployment, root)) out.push(...scanConfigResource(path, text, root, deployment));
+    if (deployment) {
+      const lines = new Set(out.filter(f => f.file === path).map(f => f.line));
+      out.push(...scanDeploymentFile(path, text, root).filter(f => !lines.has(f.line)));
+    }
   }
   return out;
 }

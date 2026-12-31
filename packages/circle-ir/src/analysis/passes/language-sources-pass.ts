@@ -14,6 +14,9 @@
  * Depends on: taint-matcher, constant-propagation
  */
 
+import { isJavaContainerBuilt } from '../java-declared-type.js';
+import { namesAPlace } from '../credential-shapes.js';
+import { goAnswersData, goFormatPrintsNumbers } from '../go-response-evidence.js';
 import { jsEnvReadOnlyInOptionsArg } from '../js-options-object.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { SHELL_OPTION_ON } from '../js-spawn-argv.js';
@@ -45,6 +48,9 @@ import { jsHelperCleansHtmlAt, jsHelperHtmlEscape, jsTextBeforeCall, type JsHtml
 import { findH3EventHandlerSources } from '../js-h3-sources.js';
 import { findVueRouteSources, vueRouteFieldPatterns } from '../vue-route-sources.js';
 import { pythonTupleLoopTargets } from '../python-loop-targets.js';
+import { echoesRequestValue, isImplicitRequestParam, isSpringHandler, javaHandlerFlows } from '../java-spring-handlers.js';
+import { findUserFormsWithRights } from '../python-django-forms.js';
+import { findBuiltTemplateText } from '../python-template-text.js';
 import { bindsRequestParameter, buildersWithMarkup, formatsMarkup, javaLocationHeaderSinks } from '../java-spring-web.js';
 import { buildExpressHandlerAliasIndex, expressHandlerRequestAliases } from '../js-express-handlers.js';
 import {
@@ -58,6 +64,7 @@ import { findPythonWebParamSources } from '../python-web-params.js';
 import { findSqlTextInQueries } from '../python-sql-text.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { pythonCodeOnly, pythonNameIsOnly } from '../python-imported-name.js';
+import { pythonServerOutputs, pythonServerReads } from '../python-server-requests.js';
 import { PythonRejectGuards } from '../python-reject-guards.js';
 import { jsNavigationTargets } from '../js-navigation-target.js';
 import { jsGuardCoveredLines, jsGuardTaint, type JsGuardedNames, type JsRejectGuard } from '../js-guard-lines.js';
@@ -258,6 +265,9 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\broute\.snapshot\.(?:queryParamMap|fragment)\b/, type: 'http_param' as const },
   { pattern: /\broute\.snapshot\.paramMap\b/, type: 'http_path' as const },
 ];
+
+/** `request.args.get("page", 1, type=int)` as a whole value: a number or the default, never the text that was sent. */
+const PYTHON_NUMBER_READ_RE = /^(?:\w+\.)?request\.\w+\.get(?:list)?\([^()]*\btype ?= ?(?:int|float),?\)\s*(?:#.*)?$/;
 
 const PYTHON_TAINTED_PATTERNS = [
   { pattern: /\brequest\.args\b/,              type: 'http_param'  as SourceType },
@@ -485,6 +495,22 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
           method: c.method_name,
           argPositions: [0],
           ...(c.location.column !== undefined ? { callColumn: c.location.column } : {}),
+        });
+      }
+    }
+
+    // -- Python: pages and redirects of http.server, Tornado, aiohttp, Starlette and Sanic --
+    if (language === 'python') {
+      for (const o of pythonServerOutputs(code, graph.ir.calls)) {
+        if (additionalSinks.some(s => s.line === o.line && s.type === o.type)) continue;
+        additionalSinks.push({
+          type: o.type,
+          cwe: o.type === 'xss' ? 'CWE-79' : 'CWE-601',
+          line: o.line,
+          location: `${o.type === 'xss' ? 'page' : 'redirect'} written by ${o.method} at line ${o.line}`,
+          confidence: 0.9,
+          method: o.method,
+          argPositions: [o.position],
         });
       }
     }
@@ -751,6 +777,8 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
       )) {
         ctx.addFinding(finding);
       }
+      for (const finding of findBuiltTemplateText(code, graph.ir.meta.file)) ctx.addFinding(finding);
+      for (const finding of findUserFormsWithRights(code, graph.ir.meta.file)) ctx.addFinding(finding);
       // Sprint 86 (#189): Python crlf / header injection —
       // `response.headers['X-Custom'] = <tainted>` (Flask/Werkzeug).
       for (const finding of findPythonHeaderCrlfInjectionFindings(
@@ -1006,6 +1034,16 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
           });
         }
       }
+      for (const r of javaHandlerFlows(code, types, graph.ir.calls, ctx.getResult<TaintMatcherResult>('taint-matcher').sources)) {
+        if (r.type !== 'open_redirect') continue;
+        additionalSinks.push({
+          type: 'open_redirect',
+          cwe: 'CWE-601',
+          line: r.sinkLine,
+          location: `Spring handler redirects to a request value at line ${r.sinkLine}`,
+          confidence: 0.9,
+        });
+      }
       additionalSinks.push(...javaLocationHeaderSinks(code, graph.ir.calls, types.flatMap(t => t.methods)));
       credit(findJavaInlineCrlfStripLogSanitizers(code));
       // cognium-dev#293: the same strip, but living in a user-defined helper.
@@ -1115,6 +1153,8 @@ function findGetterSources(
   if (instanceFieldTaint.size === 0) return sources;
 
   for (const type of types) {
+    const ctor = type.methods.find(m => m.name === type.name);
+    if (ctor && isJavaContainerBuilt(type, ctor)) continue;
     for (const method of type.methods) {
       const methodName = method.name;
       let potentialFieldName: string | null = null;
@@ -1232,10 +1272,13 @@ function findOopFieldReadSources(
     }
     if (!ctor) continue;
 
+    // A container builds the class and hands it its services and settings: no
+    // visitor chooses a parameter of that constructor.
+    const injected = isJava && isJavaContainerBuilt(type, ctor);
     // Constructor parameter name set (skip the implicit `self` / `this`).
     const paramNames = new Set<string>();
     for (const p of ctor.parameters) {
-      if (p.name === 'self' || p.name === 'this') continue;
+      if (injected || p.name === 'self' || p.name === 'this') continue;
       paramNames.add(p.name);
     }
 
@@ -3226,7 +3269,7 @@ function findJavaScriptAssignmentSources(
   // cognium-dev#490: a TypeScript declaration may carry a type annotation
   // (`const q: string = req.query.q`); the binding is the name before the colon,
   // not the annotation, so the source's own definition is found on the line.
-  const assignmentRe = /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+)?(\w+)\s*=)\s*/g;
+  const assignmentRe = /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+|(?<!\w))(\w+)\s*=)\s*/g;
   const rhsOwnStmt = /^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[^;}"'`])*/;
   const jsLineAt = (n: number): string | undefined => lines[n - 1];
   const helperAnswers = new Map<string, boolean>();
@@ -3963,15 +4006,40 @@ function findJavaScriptSubscribeCallbackParamSources(sourceCode: string): TaintS
   return sources;
 }
 
+/** `a, b = x.split("?", 1)`, also with `if … else (…)`: each name gets a part of the text. */
+const PYTHON_TEXT_PARTS_RE = /\.(?:split|rsplit|partition|rpartition|splitlines|groups)\s*\([^()]*\)\s*(?:if\s.+\selse\s.+)?$/;
+
+/**
+ * The names of a tuple assignment with the expression each one gets: the one at
+ * its place in `a, b = x, y`, or the text that `a, b = x.split("?")` takes
+ * apart. Empty for any other right side: a call that gives several things
+ * (`user, created = get_or_create(…)`) does not say which one holds what.
+ */
+function pythonTupleAssignment(line: string): Array<{ name: string; from: string }> {
+  const text = stripPythonTrailingComment(line);
+  const eq = text.indexOf('=');
+  if (eq < 0 || text[eq + 1] === '=') return [];
+  const left = text.slice(0, eq).trim();
+  const names = (left.startsWith('(') && left.endsWith(')') ? left.slice(1, -1) : left).split(',').map(n => n.trim());
+  if (names[names.length - 1] === '') names.pop();
+  if (names.length < 2 || !names.every(n => /^[A-Za-z_]\w*$/.test(n))) return [];
+  const right = text.slice(eq + 1).trim();
+  const values = splitTopLevel(right, ',').map(v => v.trim());
+  if (values.length === names.length) return names.map((name, i) => ({ name, from: values[i]! }));
+  return values.length === 1 && PYTHON_TEXT_PARTS_RE.test(right) ? names.map(name => ({ name, from: right })) : [];
+}
+
 function findPythonAssignmentSources(sourceCode: string, language: string): TaintSource[] {
   if (language !== 'python') return [];
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
+  const serverReads = pythonServerReads(sourceCode);
 
   for (let lineNum = 0; lineNum < lines.length; lineNum++) {
     const line = lines[lineNum];
     const lineNumber = lineNum + 1;
     if (line.trimStart().startsWith('#')) continue;
+    const reads = [...PYTHON_TAINTED_PATTERNS, ...serverReads(lineNum)];
 
     // #493 — a `for` target bound from a tainted iterable is a source read,
     // exactly like the assignment form below. `buildPythonTaintedVars` already
@@ -3991,13 +4059,13 @@ function findPythonAssignmentSources(sourceCode: string, language: string): Tain
     // A tuple target (`for k, v in …`) gives a source for each half that
     // `pythonTupleLoopTargets` can tell to be a part of the request.
     for (const { name, from } of pythonTupleLoopTargets(line)) {
-      const type = PYTHON_TAINTED_PATTERNS.find(p => p.pattern.test(from))?.type;
+      const type = reads.find(p => p.pattern.test(from))?.type;
       if (type) sources.push({ type, location: `for ${name} in ${from.trim().substring(0, 50)}`, severity: 'high', line: lineNumber, confidence: 0.95, variable: name });
     }
     const forTargetMatch = line.match(/^\s*for\s+([\p{L}\p{N}_]+)\s+in\s+(.+?)\s*:\s*$/u);
     if (forTargetMatch) {
       const [, iterVar, iterExpr] = forTargetMatch;
-      for (const { pattern, type } of PYTHON_TAINTED_PATTERNS) {
+      for (const { pattern, type } of reads) {
         if (!pattern.test(iterExpr)) continue;
         const alreadyExists = sources.some(s2 => s2.line === lineNumber && s2.type === type);
         if (!alreadyExists) {
@@ -4015,11 +4083,17 @@ function findPythonAssignmentSources(sourceCode: string, language: string): Tain
       continue;
     }
 
+    for (const { name, from } of pythonTupleAssignment(line)) {
+      const type = reads.find(p => p.pattern.test(from))?.type;
+      if (type) sources.push({ type, location: `${name} = ${from.trim().substring(0, 50)}`, severity: 'high', line: lineNumber, confidence: 0.95, variable: name });
+    }
+
     const assignmentMatch = line.match(/^(\s*\w[\w.]*)\s*(?::\s*\w[\w\[\], .]*)?\s*=\s*(.+)/);
     if (!assignmentMatch) continue;
     const rhs = assignmentMatch[2];
+    if (PYTHON_NUMBER_READ_RE.test(rhs)) continue;
 
-    for (const { pattern, type } of PYTHON_TAINTED_PATTERNS) {
+    for (const { pattern, type } of reads) {
       if (pattern.test(rhs)) {
         const varMatch = line.match(/^\s*(\w+)\s*/);
         const varName = varMatch ? varMatch[1] : 'unknown';
@@ -4038,6 +4112,13 @@ function findPythonAssignmentSources(sourceCode: string, language: string): Tain
         break;
       }
     }
+  }
+
+  // A read inside a call, a condition or a tuple: no name holds it yet.
+  for (let row = 0; row < lines.length; row++) {
+    const read = serverReads(row).find(p => p.pattern.test(lines[row]!));
+    if (!read || lines[row]!.trimStart().startsWith('#') || sources.some(s => s.line === row + 1)) continue;
+    sources.push({ type: read.type, location: `request read at line ${row + 1}`, severity: 'high', line: row + 1, confidence: 0.95 });
   }
 
   return sources;
@@ -4433,6 +4514,7 @@ export function buildPythonTaintedVars(
   const tainted = new Map<string, number>(seeds ?? []);
   const containerTainted = new Map<string, number>();
   const lines = sourceCode.split('\n');
+  const serverReads = pythonServerReads(sourceCode);
   const deadBranchLines = computeDeadPythonBranchLines(lines);
   // Per-element taint for lists followed since construction (`x = []` or a
   // literal). Only append / insert / pop / del are modelled; any other
@@ -4452,6 +4534,7 @@ export function buildPythonTaintedVars(
     // A branch whose `if` condition is decidably false cannot assign anything,
     // so its lines must not seed or clobber taint.
     if (deadBranchLines.has(i)) continue;
+    const reads = [...PYTHON_TAINTED_PATTERNS, ...serverReads(i)];
 
     const subscriptAssign = line.match(/^\s*([\p{L}\p{N}_]+)\[(['"])([^'"]+)\2\]\s*=\s*(.+)$/u);
     if (subscriptAssign) {
@@ -4479,7 +4562,7 @@ export function buildPythonTaintedVars(
     if (containerAppendMatch) {
       const [, receiver, method, argExpr] = containerAppendMatch;
       const argIsTainted = [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(argExpr));
-      const argIsDirectSource = PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(argExpr));
+      const argIsDirectSource = reads.some(p => p.pattern.test(argExpr));
       if (argIsTainted || argIsDirectSource) tainted.set(receiver, tainted.get(receiver) ?? (i + 1));
 
       // Per-element tracking for lists we have followed since construction.
@@ -4497,7 +4580,7 @@ export function buildPythonTaintedVars(
             const valueExpr = insertAt[2];
             const valueTainted =
               [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(valueExpr)) ||
-              PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(valueExpr));
+              reads.some(p => p.pattern.test(valueExpr));
             if (idx !== undefined) elems.splice(idx, 0, valueTainted);
             else listElems.delete(receiver);
           } else {
@@ -4539,7 +4622,7 @@ export function buildPythonTaintedVars(
     if (augAssign) {
       const [, augLhs, augRhs] = augAssign;
       const augNames = maskStringLiteralsForTokenScan(stripPythonTrailingComment(augRhs));
-      const rhsTainted = pythonReadsRequest(augRhs) ||
+      const rhsTainted = reads.some(p => p.pattern.test(augRhs)) ||
         [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(augNames));
       if (rhsTainted || tainted.has(augLhs)) tainted.set(augLhs, tainted.get(augLhs) ?? (i + 1));
       continue;
@@ -4548,15 +4631,23 @@ export function buildPythonTaintedVars(
     const forLoopMatch = line.match(/^\s*for\s+([\p{L}\p{N}_]+)\s+in\s+(.+?)(?:\s*:\s*)?$/u);
     if (forLoopMatch) {
       const [, iterVar, iterExpr] = forLoopMatch;
-      const isDirectSource = PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(iterExpr));
+      const isDirectSource = reads.some(p => p.pattern.test(iterExpr));
       const isPropagated = [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(iterExpr));
       if (isDirectSource || isPropagated) tainted.set(iterVar, i + 1);
       continue;
     }
 
     for (const { name, from } of pythonTupleLoopTargets(line)) {
-      if (PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(from))
+      if (reads.some(p => p.pattern.test(from))
         || [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(from))) tainted.set(name, i + 1);
+    }
+
+    const parts = pythonTupleAssignment(line);
+    if (parts.length > 0) {
+      const holds = parts.map(({ from }) => reads.some(p => p.pattern.test(from))
+        || pythonMentions(from, new Set(tainted.keys()), []));
+      parts.forEach(({ name }, n) => { if (holds[n]) tainted.set(name, i + 1); });
+      continue;
     }
 
     const assignMatch = line.match(/^\s*([\p{L}\p{N}_]+)\s*=\s*(.+)$/u);
@@ -4604,7 +4695,7 @@ export function buildPythonTaintedVars(
             const expr = part.trim();
             return (
               [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(expr)) ||
-              PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(expr))
+              reads.some(p => p.pattern.test(expr))
             );
           }),
         );
@@ -4630,7 +4721,7 @@ export function buildPythonTaintedVars(
       }
     }
 
-    const isDirectSource = PYTHON_TAINTED_PATTERNS.some(p => p.pattern.test(rhs));
+    const isDirectSource = !PYTHON_NUMBER_READ_RE.test(rhs) && reads.some(p => p.pattern.test(rhs));
     let propagatedFrom: string | undefined;
 
     const dictAccessMatch = rhs.trim().match(/^([\p{L}\p{N}_]+)\[(['"])([^'"]+)\2\]$/u);
@@ -5395,6 +5486,20 @@ function pythonYieldsPlainData(lines: readonly string[], row: number): boolean {
   return definitions === 1 && answers > 0;
 }
 
+/** Does the function around this row declare text or nothing as its result (`-> str | None`, `-> Optional[str]`)? */
+function pythonMayReturnNone(lines: readonly string[], row: number): boolean {
+  const indent = /^\s*/.exec(lines[row])![0].length;
+  for (let k = row - 1; k >= 0; k--) {
+    const text = lines[k];
+    if (!text.trim() || /^\s*/.exec(text)![0].length >= indent) continue;
+    // The end of a signature that spans several lines, or one on a single line.
+    const result = /\)\s*->([^#:]+):\s*(?:#.*)?$/.exec(text)?.[1].trim().replace(/^(["'])(.*)\1$/, '$2');
+    if (result !== undefined) return /^(?:(?:str|bytes)\s*\|\s*None|None\s*\|\s*(?:str|bytes)|(?:\w+\.)?Optional\[\s*(?:str|bytes)\s*\])$/.test(result);
+    if (/^\s*(?:async\s+)?def\s|^\s*class\s|^\S/.test(text)) return false;
+  }
+  return false;
+}
+
 export function findPythonReturnXSSSinks(
   sourceCode: string,
   taintedVars: Map<string, number>
@@ -5409,13 +5514,18 @@ export function findPythonReturnXSSSinks(
     if (line.trimStart().startsWith('#')) continue;
     const returnMatch = line.match(/^\s*(?:return|yield)\s+(.+)$/);
     if (!returnMatch) continue;
-    const expr = returnMatch[1];
+    // `type(data).__name__` is the name of a class, not text of the caller.
+    const expr = returnMatch[1].replace(/\btype\(\s*[\w.]+\s*\)\.__(?:qual)?name__/g, 'None');
+    // A web framework refuses None as an answer, so `-> str | None` is no view.
+    if (pythonMayReturnNone(lines, i)) continue;
     const hasTaintedVar = taintedKeys.some(v => new RegExp(`\\b${v}\\b`).test(expr));
     if (!hasTaintedVar) continue;
     const looksLikeHTML = expr.includes('<') || /['"]\s*\+/.test(expr) || /\+\s*['"]/.test(expr) || /f['"][^'"]*\{/.test(expr);
     if (!looksLikeHTML) continue;
     // #147 — Jinja2 safe render-context: skip safe literal-template shapes.
     if (isSafeJinjaReturnExpr(expr)) continue;
+    // aiohttp sends a `text=` as `text/plain` unless the call names another type.
+    if (/^(?:aiohttp\.)?web\.Response\s*\(/.test(expr) && !/text\/html|\bheaders\s*=|\*\*/i.test(pythonLogicalLine(lines, i + 1).text)) continue;
     if (/^\s*yield\b/.test(line) ? pythonYieldsPlainData(lines, i) : pythonAnswersPlainData(lines, i) || pythonAnswersNoPage(lines, i)) continue;
     sinks.push({ sinkLine: i + 1 });
   }
@@ -5627,7 +5737,27 @@ export function buildJavaScriptTaintedVars(
   if (introLines && seeds) {
     for (const [name, line] of seeds) introLines.set(name, [line]);
   }
-  const note = (name: string, line: number) => noteJsTaintedIntroduction(tainted, introLines, name, line);
+  // The place of each tainted name in the order they were found, and the names
+  // that are no plain word. Set once the names known beforehand are in.
+  const order = new Map<string, number>();
+  let ordered = false;
+  const unusual: string[] = [];
+  const count = (name: string): void => {
+    if (!ordered || order.has(name)) return;
+    order.set(name, order.size);
+    if (!/^[\w$]+$/.test(name)) unusual.push(name);
+  };
+  const note = (name: string, line: number): void => {
+    noteJsTaintedIntroduction(tainted, introLines, name, line);
+    count(name);
+  };
+  /** The tainted names that `text` uses, in the order they were found: by its words, as a large file has thousands of names. */
+  const taintedIn = (text: string): string[] => {
+    if (tainted.size === 0) return [];
+    const found = [...new Set(text.match(/[\w$]+/g) ?? [])].filter((word) => tainted.has(word));
+    for (const name of unusual) if (mentionsName(text, name)) found.push(name);
+    return found.length < 2 ? found : found.sort((a, b) => order.get(a)! - order.get(b)!);
+  };
   const isRouteHandler =
     /export\s+(?:async\s+)?(?:function\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|loader|action)\b|const\s+(?:GET|POST|PUT|PATCH|DELETE|loader|action)\b)/.test(sourceCode)
     && /\{[^}]*\bparams\b[^}]*\}/.test(sourceCode);
@@ -5663,29 +5793,25 @@ export function buildJavaScriptTaintedVars(
   // cognium-dev#582 / #490: scan every assignment on the line; #1149: skip
   // matches inside string literals so `WHERE name = '…'` in SQL is not a bind.
   const assignmentRe =
-    /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+)?(\w+)\s*(?:\+|\?\?|\|\||&&)?=)\s*/g;
+    /(?:(?:var|let|const)\s+(\w+)\s*:\s*[^=;]+?\s*=(?![>=])|(?:(?:var|let|const)\s+|(?<!\w))(\w+)\s*(?:\+|\?\?|\|\||&&)?=)\s*/g;
 
+  // The places asked for on a line mostly ascend, so each question goes on from the last one.
+  let scanned = { line: '', pos: 0, quote: '', escape: false };
   function isInsideStringLiteral(line: string, index: number): boolean {
-    let inSingle = false;
-    let inDouble = false;
-    let inTemplate = false;
-    let escape = false;
-    for (let pos = 0; pos < index; pos++) {
+    if (scanned.line !== line || scanned.pos > index) scanned = { line, pos: 0, quote: '', escape: false };
+    let { pos, quote, escape } = scanned;
+    for (; pos < index; pos++) {
       const c = line[pos]!;
-      if (escape) {
-        escape = false;
-        continue;
-      }
-      if (c === '\\') {
-        escape = true;
-        continue;
-      }
-      if (!inDouble && !inTemplate && c === "'") inSingle = !inSingle;
-      else if (!inSingle && !inTemplate && c === '"') inDouble = !inDouble;
-      else if (!inSingle && !inDouble && c === '`') inTemplate = !inTemplate;
+      if (escape) escape = false;
+      else if (c === '\\') escape = true;
+      else if (c === quote) quote = '';
+      else if (quote === '' && (c === "'" || c === '"' || c === '`')) quote = c;
     }
-    return inSingle || inDouble || inTemplate;
+    scanned = { line, pos, quote, escape };
+    return quote !== '';
   }
+  ordered = true;
+  for (const name of tainted.keys()) count(name);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -5697,7 +5823,7 @@ export function buildJavaScriptTaintedVars(
     const loop = jsForOfHeaderRe.exec(line);
     if (loop && !isInsideStringLiteral(line, loop.index)) {
       const iterated = line.slice(loop.index + loop[0].length);
-      if (jsFilePatternMatches(filePatterns, iterated, i + 1) || [...tainted.keys()].some((v) => mentionsName(iterated, v))) {
+      if (jsFilePatternMatches(filePatterns, iterated, i + 1) || taintedIn(iterated).length > 0) {
         for (const name of loop[1].match(/[A-Za-z_$][\w$]*/g) ?? []) {
           if (!tainted.has(name)) {
             note(name, i + 1);
@@ -5721,7 +5847,7 @@ export function buildJavaScriptTaintedVars(
         receiver = jsReceiverText(above, above.length).trim() + receiver;
       }
       const value = jsElementValueText(receiver);
-      if (!jsFilePatternMatches(filePatterns, value, i + 1) && ![...tainted.keys()].some((v) => mentionsName(value, v))) continue;
+      if (!jsFilePatternMatches(filePatterns, value, i + 1) && taintedIn(value).length === 0) continue;
       for (const name of jsCallbackElementNames(line.slice(at + m[0].length), m[1]!)) {
         if (!tainted.has(name)) {
           note(name, i + 1);
@@ -5754,7 +5880,7 @@ export function buildJavaScriptTaintedVars(
       if (isConstTableLookup(rhs + later, lookupTables)) continue; // #667
       const reads = (text: string): { direct: boolean; mentioned: string[] } => ({
         direct: jsFilePatternMatches(filePatterns, text, i + 1),
-        mentioned: tainted.size > 0 ? [...tainted.keys()].filter((v) => mentionsName(text, v)) : [],
+        mentioned: taintedIn(text),
       });
       const first = reads(rhs);
       const whole = later ? reads(rhs + later) : first;
@@ -5778,7 +5904,7 @@ export function buildJavaScriptTaintedVars(
       const expressAt = expressHandlerAliases.namesAtLine(i + 1);
       const request = isJsRequestObjectName(d.object, expressAt);
       const whole = !request && (
-        jsFilePatternMatches(filePatterns, d.rhs, i + 1) || [...tainted.keys()].some((v) => mentionsName(d.rhs, v)));
+        jsFilePatternMatches(filePatterns, d.rhs, i + 1) || taintedIn(d.rhs).length > 0);
       for (const b of d.bindings) {
         if (tainted.has(b.name)) continue;
         if (!whole && !(request && jsRequestMemberTypeForObject(d.object, b.key, expressAt))) continue;
@@ -5793,7 +5919,7 @@ export function buildJavaScriptTaintedVars(
       const at = m.index ?? 0;
       if (isInsideStringLiteral(line, at)) continue;
       const args = jsCallArguments(lines, i, at + m[0].length);
-      if (jsFilePatternMatches(filePatterns, args, i + 1) || [...tainted.keys()].some((v) => mentionsName(args, v))) {
+      if (jsFilePatternMatches(filePatterns, args, i + 1) || taintedIn(args).length > 0) {
         if (!tainted.has(m[1])) {
           note(m[1], i + 1);
           viaContainer.add(m[1]);
@@ -9061,6 +9187,7 @@ function findJsWrapperFunctionSanitizers(code: string): TaintSanitizer[] {
 
   for (let i = 0; i < lines.length; i++) {
     for (const [name, kinds] of wrappers) {
+      if (!lines[i]!.includes(name)) continue;
       // Skip the declaration line itself.
       const declSelf = new RegExp(`\\b(?:function|const|let|var)\\s+${name}\\b`);
       if (declSelf.test(lines[i])) continue;
@@ -12663,6 +12790,7 @@ export function findRustHardcodedCredentialFindings(
     if (!nameRe.test(name)) continue;
     if (value.length < 8) continue;
     if (/^(?:xxx|todo|fixme|placeholder|changeme)/i.test(value)) continue;
+    if (namesAPlace(name, value)) continue;
     out.push({
       id: `hardcoded-credential-${file}-${i + 1}`,
       pass: 'language-sources',
@@ -12810,6 +12938,30 @@ export function findRustWeakCryptoEcbFindings(
 }
 
 /**
+ * Is the token of `JWT.decode(token)` verified earlier in the method, by
+ * `verifier.verify(token)` or by `if (!check(token))` that leaves, with a
+ * `check` of this file that calls `verify` on its parameter?
+ */
+function javaTokenVerifiedAbove(lines: readonly string[], at: number): boolean {
+  const token = /\bJWT\s*\.\s*decode\s*\(\s*([A-Za-z_]\w*)\s*\)/.exec(lines[at]!)?.[1];
+  if (!token) return false;
+  const signature = /^\s*(?:public|private|protected|static|final)\s[^=;(]*\(/;
+  for (let i = at - 1; i >= 0 && at - i < 40; i--) {
+    const row = lines[i]!;
+    if (signature.test(row)) return false;
+    if (new RegExp(`\\b${token}\\s*=(?!=)`).test(row)) return false;
+    if (new RegExp(`\\.\\s*verify\\s*\\(\\s*${token}\\s*\\)`).test(row)) return true;
+    const check = new RegExp(`\\bif\\s*\\(\\s*!\\s*(\\w+)\\s*\\(\\s*${token}\\s*\\)\\s*\\)`).exec(row);
+    if (!check || !/\b(?:return|throw)\b/.test(lines.slice(i, i + 4).join('\n'))) continue;
+    const start = lines.findIndex(l => signature.test(l) && new RegExp(`\\b${check[1]}\\s*\\(`).test(l));
+    if (start < 0) continue;
+    const next = lines.findIndex((l, n) => n > start && signature.test(l));
+    if (/\.\s*verify\s*\(\s*\w+\s*\)/.test(lines.slice(start, next < 0 ? undefined : next).join('\n'))) return true;
+  }
+  return false;
+}
+
+/**
  * Java pattern findings — Sprint 78 (#190):
  *   - `jwt-verify-disabled` (CWE-347): bare `JWT.decode(<token>)` on the
  *     auth0 `com.auth0.jwt.JWT` class. `decode` is documented as
@@ -12839,6 +12991,7 @@ export function findJavaPatternFindings(
     if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
     if (!jwtDecodeRe.test(trimmed)) continue;
     if (/\.\s*verify\s*\(/.test(trimmed)) continue;
+    if (javaTokenVerifiedAbove(lines, i)) continue;
     out.push({
       id: `jwt-verify-disabled-${file}-${i + 1}-decode`,
       pass: 'language-sources',
@@ -13062,6 +13215,8 @@ export function findGoXssFindings(
     if (!rwNames.has(m[1])) continue;
     const tail = m[2];
     if (escaperRe.test(tail)) continue;
+    if (/\bFprintf\b/.test(trimmed) && goFormatPrintsNumbers(/^(?:"(?:[^"\\]|\\.)*"|`[^`]*`)/.exec(tail)?.[0])) continue;
+    if (goAnswersData(lines, i + 1, m[1])) continue;
     // Require at least one identifier in tail outside string literals.
     if (!/[A-Za-z_]\w*/.test(tail.replace(/"[^"]*"|`[^`]*`/g, ''))) continue;
     const idents = tail.replace(/"(?:[^"\\]|\\.)*"|`[^`]*`/g, '')
@@ -17063,11 +17218,13 @@ export function findJavaSpringReturnXSSSinks(
 
       // Seeds: request-bound parameters, then in-method sources with a variable.
       const seeds = new Map<string, number>();
+      const textParams = new Set(m.parameters.filter(p => p.type === 'String' && !p.annotations.some(a => /^RequestBody\b/.test(a))).map(p => p.name));
       for (const p of m.parameters) {
         // Spring converts to the declared type first: a number, boolean,
         // UUID or date cannot carry markup.
         if (isJavaNonTextParamType(p.type)) continue;
         const bound = p.annotations.some(a => SPRING_WEB_PARAM_ANN.test(a))
+          || (isSpringHandler(t, m) && isImplicitRequestParam(p))
           || (p.annotations.some(a => /^RequestBody\b/.test(a)) && p.type === 'String');
         if (bound) seeds.set(p.name, p.line ?? m.start_line);
       }
@@ -17122,6 +17279,10 @@ export function findJavaSpringReturnXSSSinks(
         let htmlish = builders.has(name) || javaExprLooksLikeHtml(expr) || formatsMarkup(expr, bodyText);
         if (!htmlish && new RegExp(`^\\s*${esc(name)}\\s*$`).test(expr) && info.assignLine !== info.sourceLine) {
           htmlish = javaExprLooksLikeHtml(lines[info.assignLine - 1] ?? '') || formatsMarkup(lines[info.assignLine - 1] ?? '', bodyText);
+        }
+        // `return name;`: the page is the value of the request parameter.
+        if (!htmlish && body && produces == null && textParams.has(name)) {
+          htmlish = echoesRequestValue(expr, name, lines.slice(m.start_line, m.end_line));
         }
         if (!htmlish) continue;
         // Suppress only when an xss sanitizer's operand is the returned carrier

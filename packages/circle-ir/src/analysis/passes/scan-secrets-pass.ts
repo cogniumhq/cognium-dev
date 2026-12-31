@@ -38,7 +38,12 @@
  * `todo-in-prod-pass`.
  */
 
-import { isAlphabet, isAnnotationKey, isPasswordVariable, isSentenceAboutCredential } from '../credential-shapes.js';
+import { connectionTextPassword } from '../connection-text-credentials.js';
+import {
+  isAlphabet, isAnnotationKey, isCredentialRoute, isDocumentationExample, isNameInWords, isPasswordVariable, isPatternText,
+  isSentenceAboutCredential, namesItsOwnSlot,
+} from '../credential-shapes.js';
+import { djangoSettingsRisks } from '../django-settings-risks.js';
 import { flaskConfigIssues } from '../flask-config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { SastFinding, Severity, SarifLevel } from '../../types/index.js';
@@ -393,7 +398,12 @@ function isLikelyCredentialAssignment(line: string): { name: string; value: stri
   // value is by construction not a JVM string secret.
   if (isCliOptionKeyValue(value)) return null;
 
+  // A constant that names an environment variable or a slot repeats its own
+  // name: `EnvClientSecret = "APP_CLIENT_SECRET"`, `JwtSecretKey = "JwtSecret"`.
+  if (namesItsOwnSlot(name, value)) return null;
+
   if (isAlphabet(value) || isSentenceAboutCredential(value) || isAnnotationKey(value)) return null;
+  if (isCredentialRoute(value) || isDocumentationExample(value)) return null;
 
   return { name, value };
 }
@@ -501,14 +511,23 @@ function matchConnectionStringCredential(
   isShell: boolean,
 ): { scheme: string; match: string } | null {
   const m = CONNECTION_STRING_RE.exec(lineText);
-  if (!m) return null;
-  const password = m[3];
-  if (/^\d+$/.test(password)) return null; // `host:8080@` — a port, not a password
-  if (PLACEHOLDER_PASSWORD_WORDS.has(password.toLowerCase())) return null;
-  if (PLACEHOLDER_RE.test(password)) return null;
-  if (PASSWORD_INTERPOLATION_RE.test(password)) return null;
-  if (isPasswordVariable(password, lineText, m.index, isShell)) return null;
-  return { scheme: m[1], match: m[0].substring(0, 60) };
+  if (m) {
+    if (/^\d+$/.test(m[3])) return null; // `host:8080@` — a port, not a password
+    if (isPatternText(m[2] + ':' + m[3])) return null; // a pattern that reads addresses
+    return isNoLiteralPassword(m[3], lineText, m.index, isShell) ? null : { scheme: m[1], match: m[0].substring(0, 60) };
+  }
+  const text = connectionTextPassword(lineText);
+  if (!text || isNoLiteralPassword(text.password, lineText, text.at, isShell)) return null;
+  return { scheme: text.form, match: lineText.slice(Math.max(0, text.at - 30), text.at + text.password.length).trim() };
+}
+
+/** A placeholder, a mask, a part that is filled in, or a variable. */
+function isNoLiteralPassword(password: string, lineText: string, at: number, isShell: boolean): boolean {
+  return PLACEHOLDER_PASSWORD_WORDS.has(password.toLowerCase())
+    || PLACEHOLDER_RE.test(password)
+    || PASSWORD_INTERPOLATION_RE.test(password)
+    || /^(.)\1*$/.test(password)
+    || isPasswordVariable(password, lineText, at, isShell);
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +722,17 @@ export interface ScanSecretsPassResult {
   entropyFindings: number;
 }
 
+/** A provider's key in a row, unless it is the one the provider's documentation shows. */
+function providerKey(shape: RegExp, lineText: string): RegExpExecArray | null {
+  const found = shape.exec(lineText);
+  return found && !isDocumentationExample(found[0]) ? found : null;
+}
+
+/** An alphabet, or a text in words that repeats the name of its field. */
+function isWordsNotKey(value: string, lineText: string): boolean {
+  return isAlphabet(value) || isNameInWords(extractEnclosingFieldName(lineText) ?? '', value);
+}
+
 export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
   readonly name = 'scan-secrets';
   readonly category = 'security' as const;
@@ -784,13 +814,12 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
       const lineText = lines[i];
       const lineNum = i + 1;
       for (const pattern of PROVIDER_PATTERNS) {
-        const m = pattern.regex.exec(lineText);
+        const m = providerKey(pattern.regex, lineText);
         if (!m) continue;
 
         // Padded placeholders (`rk_live_placeholder…`, `sk_test_placeholder…`,
         // `glpat-placeholder…`) are not credentials. Length alone does not
-        // reject them. Scoped to these patterns so the AWS example key
-        // (`AKIA…EXAMPLE`) is unchanged. (#574, #576, #577)
+        // reject them. (#574, #576, #577)
         if (
           (pattern.name === 'Stripe live restricted key' ||
             pattern.name === 'Stripe test secret key' ||
@@ -926,7 +955,7 @@ export class ScanSecretsPass implements AnalysisPass<ScanSecretsPassResult> {
         if (!this.isCandidate(value)) continue;
         // #125 Gate 4 length floor: short high-entropy literals are too noisy.
         if (value.length < 32) continue;
-        if (!this.passesEntropyGate(value, lineText) || isAlphabet(value)) continue;
+        if (!this.passesEntropyGate(value, lineText) || isWordsNotKey(value, lineText)) continue;
 
         const key = `${lineNum}:hardcoded-credential-entropy`;
         if (seen.has(key)) continue;
@@ -1099,6 +1128,9 @@ export function scanSourceConfigIssues(file: string, code: string): SastFinding[
     fix,
   });
   const isPy = /\.py$/i.test(file);
+  if (isPy && DJANGO_SETTINGS_PATH_RE.test(file)) {
+    for (const risk of djangoSettingsRisks(file, code)) out.push(mk(risk.line, risk.rule, risk.cwe, 'high', risk.message, risk.fix, false));
+  }
   if (isPy && DJANGO_SETTINGS_PATH_RE.test(file) && /\b(?:INSTALLED_APPS|MIDDLEWARE|ROOT_URLCONF|DATABASES)\b/.test(code)) {
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i];

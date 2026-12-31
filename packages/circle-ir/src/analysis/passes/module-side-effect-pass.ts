@@ -336,6 +336,8 @@ export class ModuleSideEffectPass implements AnalysisPass<ModuleSideEffectResult
         JS_NODE_HTTP_MODULE_RE.test(imp.from_package ?? ''),
     );
     if (boundToHttp) return false;
+    // msw's `http.get(url, () => reply)` names an answer for a test.
+    if (ir.imports.some((imp) => (imp.alias ?? imp.imported_name) === name && imp.from_package === 'msw')) return true;
     const defs = ir.dfg.defs.filter(
       (def) => def.variable === name && (def.kind === 'local' || def.kind === 'param'),
     );

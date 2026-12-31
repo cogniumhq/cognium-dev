@@ -173,3 +173,30 @@ it('a large file takes time in proportion to its length', () => {
   run(200);
   expect(run(1000)).toBeLessThan(run(250) * 12 + 50);
 });
+
+describe('values that are no secret in a settings file', () => {
+  const sev = (file: string, text: string) => scanConfigResource(file, text).map(f => f.severity);
+
+  it('reads a property name with a hyphen to its end', () => {
+    expect(sev('app/application.yml', 'password: ${app.basic-auth.password:}\n')).toEqual([]);
+    expect(sev('app/application.yml', 'password: ${app.basic-auth.password:orchardgate}\n')).toEqual(['high']);
+    expect(sev('app/application.yml', 'password: ${DB_PASSWORD-orchardgate}\n')).toEqual(['high']);
+  });
+
+  it('does not take the text of `${X:+text}` for a default', () => {
+    expect(sev('app/application.yml', 'credentials: ${KEY_FILE:+orchardgate}\n')).toEqual([]);
+  });
+
+  it('rates a word with a short number low in a development file only', () => {
+    expect(sev('docker-compose.dev.yml', 'ADMIN_PASSWORD: devstorage123\n')).toEqual(['low']);
+    expect(sev('config/app.yml', 'password: devstorage123\n')).toEqual(['high']);
+  });
+
+  it('is quiet about a name between the marks of a template', () => {
+    expect(sev('define/app.yml', 'password: ^_^password^_^\ntoken: ##token##\n')).toEqual([]);
+  });
+
+  it.each(['!Welcome!', '#Winter#', '**Orchard**', '!password!', '##Winter##'])('reports the password %s', (value) => {
+    expect(sev('config/app.yml', `password: "${value}"\n`)).toEqual(['high']);
+  });
+});
