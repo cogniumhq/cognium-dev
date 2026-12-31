@@ -29,6 +29,7 @@ import { balancedEnd, expressionAt, maskComments, skipLiteral } from './_source-
 import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonBlocks, pythonNameValues } from '../python-name-values.js';
 import { isWholeDirectory, pythonWholeDirectorySinks } from '../python-whole-directory.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
 import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
@@ -4245,7 +4246,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // not a sanitizer here: the flow decides.
         // #1901: an HTML encoder whose output is raw where it lands, on a tainted value.
         const uncovering = holdsUncovering(sink.line) || encoderLeavesTaintRaw(sink);
-        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
+        const hrefPinsJs = jsHrefAssignmentPinsJavascriptScheme(ownRow);
+        if (!uncovering && !hrefPinsJs && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
