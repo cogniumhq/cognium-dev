@@ -2912,6 +2912,11 @@ export function jsInlineReadOutsideSanitizerCalls(
   return [...reads].some(([read, root]) => identifierOutsideSanitizerCalls(root, calls, sanitizers, flow.sink_type, js, jsReadPath(read)));
 }
 
+/** Operand identifier tokens for sanitizer prefilter (#2054: quote-blanking must not shrink this set). */
+function jsSinkOperandIdentifierWords(text: string): ReadonlySet<string> {
+  return new Set(text.match(/[A-Za-z0-9_$]+/g) ?? []);
+}
+
 /**
  * Step 6a (sink-filter): whether any `sourceNames` operand is still raw on a
  * line that already has a covering sanitizer. Uses one word-set read of the
@@ -2927,8 +2932,8 @@ export function jsSourceNamesRawOutsideSanitizerCalls(
   js?: JsLineSinks,
 ): boolean {
   const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
-  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
-  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
   return sourceNames.some(name => {
     if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
     const inOperands = operandWords !== null && operandWords.has(name);
@@ -2952,8 +2957,8 @@ export function jsSourceVarsRawOutsideSanitizerCalls(
   ownRow = '',
 ): boolean {
   const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
-  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
-  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
   for (const variable of sourceVars) {
     if (!/^[A-Za-z_$][\w$]*$/.test(variable)) continue;
     const inOperands = operandWords !== null && operandWords.has(variable);
@@ -2977,8 +2982,8 @@ export function jsInlineRootsRawOutsideSanitizerCalls(
   ownRow = '',
 ): boolean {
   const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
-  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
-  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
   for (const [read, root] of roots) {
     if (!/^[A-Za-z_$][\w$]*$/.test(root)) continue;
     const inOperands = operandWords !== null && operandWords.has(root);
