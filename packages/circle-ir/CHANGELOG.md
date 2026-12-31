@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **JS: sanitizer prefilter no longer drops raw operands beside quotes in sink text.** Step 6a and the sanitizer filter name candidate identifiers with a plain token scan instead of quote-blanking the operand string (#2054), so mixed `escapeHtml` + template-literal XSS shapes are reported again.
 - **Bash: command-word detection after #2041 review.** Braced expansions in the command name (`"${x}"`) are read; `cmd="$1"; shift; "$cmd" "$@"` is reported when the stored name is tainted; `"$@"` as a forwarding command and `"\$1"` literals stay quiet. `exec "$@"` is unchanged.
 - **JS: bare `new FormData()` is not a `dom_input` source.** An empty upload body built with `new FormData()` no longer taints `fetch(…, { body: fd })` or server `res.send(fd)`; `new FormData(form)` and `Object.fromEntries(new FormData(e.target))` are unchanged.
 - **JS: `Object.fromEntries(new FormData(…))` field values are `dom_input`.** Submitted form fields assigned through `FormData` and `Object.fromEntries` reach DOM sinks such as `innerHTML` again.
