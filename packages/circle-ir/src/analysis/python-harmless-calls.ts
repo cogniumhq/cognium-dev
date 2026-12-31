@@ -203,7 +203,7 @@ class HarmlessCalls {
     if (node.type === 'call' && this.isBuilder(node)) return /^[?#]/.test(next);
     const values = node.type === 'identifier' && /^[?#]/.test(next) ? this.valuesOf(node) : undefined;
     if (values) return values.every(v => unwrap(v)?.type === 'call' && this.isBuilder(unwrap(v)!));
-    return CONSTANT_RE.test(node.text) && /^(?:\/(?=[\w.~?#@:-])|[?#])/.test(next);
+    return this.isConstant(node) && /^(?:\/(?=[\w.~?#@:-])|[?#])/.test(next);
   }
 
   /** `reverse("items")` with a written name. Flask can put a value into the host of a route, so its calls count in a file without one. */
@@ -219,6 +219,38 @@ class HarmlessCalls {
   private comesFrom(name: string, targets: readonly string[]): boolean {
     // `from app.util import *` may bring another function of that name.
     return !this.rebound.includes(name) && targets.some(target => pythonNameIsOnly(this.lines, name, target));
+  }
+
+  /**
+   * A name in capitals that nothing around it gives a value: `PATH` in
+   * `PATH = request.args["f"]; open(PATH)` is a local like any other.
+   */
+  private isConstant(node: SyntaxNode): boolean {
+    if (!CONSTANT_RE.test(node.text)) return false;
+    if (node.type !== 'identifier') {
+      // `self.PATH = name` in another method.
+      const set = new RegExp(`(?<![\\w.])${node.text.replace('.', '\\.')}\\s{0,20}(?::[^=]{1,80})?=(?!=)`);
+      return !this.lines.some(l => set.test(l));
+    }
+    let top = node;
+    for (let at: SyntaxNode | null = node.parent; at; at = at.parent) {
+      if (/^(?:function_definition|lambda)$/.test(at.type) && this.gives(at, node.text)) return false;
+      top = at;
+    }
+    // At the top of the file, only what is read from outside is no constant.
+    return !kids(top).some(s => /\b(?:argv|input|stdin|request)\b/.test(s.text.split('\n', 1)[0] ?? '')
+      && new RegExp(`^${node.text}\\s{0,20}(?::[^=]{1,80})?=(?!=)`).test(s.text));
+  }
+
+  /** Does the function give `name` a value, or take a parameter of that name? */
+  private gives(scope: SyntaxNode, name: string): boolean {
+    return scope.descendantsOfType('identifier').some(id => {
+      if (!id || id.text !== name || !id.parent) return false;
+      const up = id.parent;
+      if (/^(?:assignment|augmented_assignment|for_statement|for_in_clause)$/.test(up.type)) return up.childForFieldName('left')?.id === id.id;
+      if (/^(?:named_expression|default_parameter|typed_default_parameter)$/.test(up.type)) return up.childForFieldName('name')?.id === id.id;
+      return /^(?:parameters|typed_parameter|lambda_parameters|pattern_list|tuple_pattern|list_pattern|as_pattern_target|global_statement|nonlocal_statement|list_splat_pattern|dictionary_splat_pattern)$/.test(up.type);
+    });
   }
 
   /** The values a name is given in its function; undefined when one of them is not a plain assignment. */
@@ -319,7 +351,7 @@ class HarmlessCalls {
         return /^[/+]$/.test(operator) && own(node.childForFieldName('left')) && own(node.childForFieldName('right'));
       }
       case 'identifier': {
-        if (CONSTANT_RE.test(node.text)) return true;
+        if (this.isConstant(node)) return true;
         const values = this.valuesOf(node) ?? this.givenByWith(node);
         return !!values && values.every(own);
       }
@@ -333,7 +365,7 @@ class HarmlessCalls {
       }
       case 'attribute': {
         const name = node.childForFieldName('attribute')?.text ?? '';
-        if (CONSTANT_RE.test(node.text)) return true;
+        if (this.isConstant(node)) return true;
         if (name === 'hex' || name === 'int') return this.isRandom(unwrap(node.childForFieldName('object')));
         if (name === 'parent') return own(node.childForFieldName('object'));
         // `Path(name).suffix`, and the name of a temporary file.

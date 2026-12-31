@@ -29,16 +29,16 @@ const rowOf = (code: string, at: number): number => code.slice(0, at).split('\n'
 /** The names an import gives a library, from the text in front of the library's name. */
 function importedNames(before: string): string[] {
   let text = before.trimEnd();
-  const drop = (end: RegExp): boolean => {
+  const cut = (end: RegExp): boolean => {
     const m = end.exec(text);
     if (m) text = text.slice(0, m.index).trimEnd();
     return m !== null;
   };
-  if (drop(/\($/)) {
-    if (!drop(/\b(?:require|import)$/)) return [];
-    drop(/\bawait$/);
-    if (!drop(/=$/)) return [];
-  } else if (!drop(/\bfrom$/)) return [];
+  if (cut(/\($/)) {
+    if (!cut(/\b(?:require|import)$/)) return [];
+    cut(/\bawait$/);
+    if (!cut(/=$/)) return [];
+  } else if (!cut(/\bfrom$/)) return [];
   if (!text.endsWith('}')) return /(?<![\w$])[A-Za-z_$][\w$]*$/.exec(text) ?? [];
   return text.slice(text.lastIndexOf('{') + 1, -1).split(',').map(part => part.split(/\bas\b|:/).pop()!.trim());
 }

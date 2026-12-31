@@ -43,6 +43,7 @@ import {
   isAlphabet, isAnnotationKey, isCredentialRoute, isDocumentationExample, isNameInWords, isPasswordVariable, isPatternText,
   isSentenceAboutCredential,
 } from '../credential-shapes.js';
+import { djangoSettingsRisks } from '../django-settings-risks.js';
 import { flaskConfigIssues } from '../flask-config.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { SastFinding, Severity, SarifLevel } from '../../types/index.js';
@@ -1092,8 +1093,6 @@ export function scanPlistSecrets(file: string, text: string): SastFinding[] {
 // ---------------------------------------------------------------------------
 
 const DJANGO_SETTINGS_PATH_RE = /(?:^|[\\/])(?:settings(?:_\w+)?\.py|settings[\\/][\w-]+\.py|config[\\/]settings\.py)$/i;
-/** Settings of a test run or a pipeline: a fast hasher is right there. */
-const NO_PRODUCTION_SETTINGS_RE = /(?:^|[\\/_.-])(?:tests?|testing|ci|pytest)(?:[\\/_.-])/i;
 const SEED_PATH_RE = /(?:^|[\\/_.-])(?:seeds?|seeder|seeding|fixtures?|bootstrap|init[-_]?db|initdb|init[-_]?data|initial[-_]?data|demo[-_]?data|populate|sample[-_]?data|dev[-_]?data|data[-_]?(?:loader|initiali[sz]er|seeder))(?:[\\/_.-]|$)|(?:DataLoader|DataInitiali[sz]er|DataSeeder|DbSeeder|DatabaseSeeder|SeedData|Bootstrap\w*|InitData\w*)\.(?:java|kt|ts|js|py)$/i;
 /** A password hash / encode call fed a string literal: the plaintext ships in the code. */
 const HASH_LITERAL_RE =
@@ -1130,12 +1129,8 @@ export function scanSourceConfigIssues(file: string, code: string): SastFinding[
     fix,
   });
   const isPy = /\.py$/i.test(file);
-  const hashers = isPy && !NO_PRODUCTION_SETTINGS_RE.test(file)
-    ? /^PASSWORD_HASHERS\s*=\s*[[(]\s*(?:#[^\n]*\n\s*)*["']django\.contrib\.auth\.hashers\.((?:Unsalted)?(?:MD5|SHA1)|Crypt)PasswordHasher["']/m.exec(code) : null;
-  if (hashers && DJANGO_SETTINGS_PATH_RE.test(file)) {
-    out.push(mk(code.slice(0, hashers.index).split('\n').length, 'django-weak-password-hasher', 'CWE-916', 'high',
-      `Django stores new passwords as ${hashers[1]} hashes, which are guessed by the billion once the table leaks`,
-      'Remove PASSWORD_HASHERS, or put `PBKDF2PasswordHasher`, `ScryptPasswordHasher` or `Argon2PasswordHasher` first.', false));
+  if (isPy && DJANGO_SETTINGS_PATH_RE.test(file)) {
+    for (const risk of djangoSettingsRisks(file, code)) out.push(mk(risk.line, risk.rule, risk.cwe, 'high', risk.message, risk.fix, false));
   }
   if (isPy && DJANGO_SETTINGS_PATH_RE.test(file) && /\b(?:INSTALLED_APPS|MIDDLEWARE|ROOT_URLCONF|DATABASES)\b/.test(code)) {
     for (let i = 0; i < lines.length; i++) {
@@ -1159,12 +1154,6 @@ export function scanSourceConfigIssues(file: string, code: string): SastFinding[
       if (/^SESSION_COOKIE_HTTPONLY\s*=\s*False\b/.test(l)) {
         out.push(mk(i + 1, 'cookie-httponly-disabled', 'CWE-1004', 'medium', 'Django session cookie is readable from JavaScript',
           'Leave SESSION_COOKIE_HTTPONLY = True.', false));
-      }
-      if (/^SESSION_SERIALIZER\s*=\s*["'][\w.]*\.PickleSerializer["']/.test(l)
-        && /^SESSION_ENGINE\s*=\s*["'][\w.]*\.signed_cookies["']/m.test(code)) {
-        out.push(mk(i + 1, 'insecure-deserialization-config', 'CWE-502', 'high',
-          'Django reads the session with pickle from a cookie that the browser holds: whoever knows SECRET_KEY can run code on the server',
-          'Leave SESSION_SERIALIZER at its default (JSONSerializer).', false));
       }
       const age = /^SESSION_COOKIE_AGE\s*=([\d\s*]+)$/.exec(l.trim());
       if (age) {

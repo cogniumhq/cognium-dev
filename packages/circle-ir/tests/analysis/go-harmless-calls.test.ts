@@ -83,6 +83,10 @@ describe('Go calls that are harmless as written', () => {
     const maker = (made: string): string => `package web\n\n${IMPORTS}func load(q string) (int, error) {\n\treturn 0, ${made}\n}\n`;
     expect(await inProject(page, maker('fmt.Errorf("no item %q", q)'))).not.toContain('xss');
     expect(await inProject(page, maker('errors.New(q)'))).toContain('xss');
+    // A type of the program whose text is the value alone, and one with words of its own.
+    const type = (text: string): string => `type badName struct{ name string }\n\nfunc (e badName) Error() string {\n\treturn ${text}\n}\n`;
+    expect(await inProject(page, maker('badName{q}') + type('e.name'))).toContain('xss');
+    expect(await inProject(page, maker('badName{q}') + type('"no item " + e.name'))).not.toContain('xss');
   });
 
   it('a formatting helper whose callers write the format out', async () => {

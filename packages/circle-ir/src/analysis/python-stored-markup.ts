@@ -70,8 +70,8 @@ function storedColumns(files: ReadonlyArray<File>, columns: ReadonlySet<string>)
       if (column && columns.has(column[1]!) && !stored.has(column[1]!) && fromRequest(column[2]!)
         && (attribute || row.search(/\S/) > 0)) stored.set(column[1]!, { file: filePath, line: i + 1 });
       if (local) {
-        if (fromRequest(local[2]!)) read.add(local[1]!);
-        else read.delete(local[1]!);
+        const others = [...read].filter(name => name !== local[1]);
+        read = new Set(fromRequest(local[2]!) ? [...others, local[1]!] : others);
       }
     });
   }

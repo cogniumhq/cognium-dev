@@ -202,6 +202,8 @@ function writesError(file: GoFile, call: CallInfo, project: readonly GoFile[] | 
     if (!callee || STARTS_WITH_VALUE_RE.test(value) || /^(?:func|error)$/.test(callee)) return false;
     given.push(callee);
   }
+  // `func (e BadName) Error() string { return e.Name }`: a type of the program whose text is a value.
+  const ownErrors = (project ?? [file]).flatMap(f => makersOf(f, 'Error')).some(text => /\breturn\s+(?!["`]\s*[^%<\s"`]|fmt\.Sprint(?:f|ln)?\(\s*["`]\s*[^%<\s"`])/.test(text));
   return given.length > 0 && given.every(callee => {
     if (/^(?:errors\.New|fmt\.Errorf)$/.test(callee)) return true;
     const last = callee.slice(callee.lastIndexOf('.') + 1);
@@ -209,7 +211,7 @@ function writesError(file: GoFile, call: CallInfo, project: readonly GoFile[] | 
     if (callee.split('.').length === 2 && file.lines.some(l => isStandard.test(l))) return true;
     const makers = (project ?? [file]).flatMap(f => makersOf(f, last));
     // A function that is not seen: in the project it is one of a library, whose errors have words of their own.
-    return makers.length === 0 ? project !== undefined : !makers.some(text => STARTS_WITH_VALUE_RE.test(text));
+    return makers.length === 0 ? project !== undefined : !ownErrors && !makers.some(text => STARTS_WITH_VALUE_RE.test(text));
   });
 }
 
@@ -327,9 +329,10 @@ export function dropGoHarmlessSinks(
       sinks.splice(at, 1);
     }
     if (dropped.size === 0 || !flows) continue;
-    for (const kept of sinks) dropped.delete(`${kept.type}:${kept.line}`);
+    const kept = new Set(sinks.map(s => `${s.type}:${s.line}`));
     for (let at = flows.length - 1; at >= 0; at--) {
-      if (dropped.has(`${flows[at]!.sink_type}:${flows[at]!.sink_line}`)) flows.splice(at, 1);
+      const end = `${flows[at]!.sink_type}:${flows[at]!.sink_line}`;
+      if (dropped.has(end) && !kept.has(end)) flows.splice(at, 1);
     }
   }
 }

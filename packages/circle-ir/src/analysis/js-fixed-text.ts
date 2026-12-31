@@ -61,7 +61,7 @@ class FixedText {
   /** The names being read: `sql = sql + '…'` asks for `sql` again. */
   private readonly open = new Set<JsBinding>();
   /** The functions whose returns are being read. */
-  private readonly openFunctions = new Set<number>();
+  private openFunctions: ReadonlySet<number> = new Set();
 
   private readonly checks: JsTextChecks;
   /** Its own answers when the parts are listed: a name that was read before would add none. */
@@ -349,10 +349,11 @@ class FixedText {
     if (!body) return false;
     // A function that calls itself gives what its other returns give.
     if (this.openFunctions.has(fn.id)) return this.asked !== 'page';
-    this.openFunctions.add(fn.id);
+    const outside = this.openFunctions;
+    this.openFunctions = new Set([...outside, fn.id]);
     const fixed = body.type !== 'statement_block' ? this.fixed(body)
       : returnsOf(fn).every(r => !r.namedChild(0) || this.fixed(r.namedChild(0)));
-    this.openFunctions.delete(fn.id);
+    this.openFunctions = outside;
     return fixed;
   }
 }

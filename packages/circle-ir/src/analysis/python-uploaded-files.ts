@@ -37,23 +37,22 @@ export function uploadedFileFlows(
     if (!upload) continue;
     /** Path the upload was saved to → its handles and texts. */
     let path: string | undefined;
-    const holds = new Set<string>();
+    const holds = new Map<string, boolean>();
     for (let l = upload.line + 1; l < sink.line; l++) {
       const row = lines[l - 1]!;
       const saved = new RegExp(`(?<![\\w.])${upload.variable!}\\.save\\(\\s*(${NAME})\\s*\\)`).exec(row);
       if (saved) { path = saved[1]; continue; }
       if (path === undefined) continue;
       const opened = new RegExp(`\\bopen\\(\\s*${path}\\s*[,)][^\\n]*\\bas\\s+(${NAME})|(${NAME})\\s*=\\s*(?:io\\.)?open\\(\\s*${path}\\s*[,)]`).exec(row);
-      if (opened) { holds.add(opened[1] ?? opened[2]!); continue; }
+      if (opened) { holds.set(opened[1] ?? opened[2]!, true); continue; }
       const set = new RegExp(`^(${NAME})\\s*=(?!=)(.*)$`).exec(row.trim());
       if (!set) continue;
       if (set[1] === path) path = undefined;
       const read = new RegExp(`^(${NAME})(?:\\.read\\(\\s*\\))?\\s*$`).exec(set[2]!.trim());
-      if (read && holds.has(read[1]!)) holds.add(set[1]!);
-      else holds.delete(set[1]!);
+      holds.set(set[1]!, !!read && holds.get(read[1]!) === true);
     }
     const argument = new RegExp(`\\b${sink.method ?? ''}\\(\\s*(${NAME})(?:\\.read\\(\\s*\\))?\\s*[,)]`).exec(lines[sink.line - 1] ?? '')?.[1];
-    if (!argument || !holds.has(argument)) continue;
+    if (!argument || !holds.get(argument)) continue;
     flows.push({
       source_line: upload.line,
       sink_line: sink.line,

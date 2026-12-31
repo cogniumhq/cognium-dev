@@ -107,4 +107,32 @@ describe('Python calls that are harmless as written', () => {
   ])('stays reported: %s', async (_what, body) => {
     expect(await sinks(files + body)).toContain('path_traversal');
   });
+
+  describe('a name in capitals', () => {
+    const head = 'import os, sys\nfrom flask import Flask, redirect, request\nfrom app import settings\n\nDATA = "/data/"\nSITE = "https://a.example"\n\n';
+    const view = (...body: string[]): string => `${head}def view(name):\n${body.map(l => `    ${l}`).join('\n')}\n`;
+
+    it.each([
+      ['a path made of a request value', view('PATH = "/data/" + request.args["f"]', 'return open(PATH).read()'), 'path_traversal'],
+      ['a request value', view('TARGET = request.args["d"]', 'os.remove(TARGET)'), 'path_traversal'],
+      ['one letter', view('F = request.args["d"]', 'os.remove(F)'), 'path_traversal'],
+      ['a path made of a parameter', view('PATH = "/data/" + name', 'return open(PATH).read()'), 'path_traversal'],
+      ['a parameter', `${head}def view(PATH):\n    return open(PATH).read()\n`, 'path_traversal'],
+      ['a loop', view('for F in request.args.getlist("f"):', '    os.remove(F)'), 'path_traversal'],
+      ['a field another method sets', `${head}class A:\n    def set(self, name):\n        self.PATH = name\n    def read(self):\n        return open(self.PATH).read()\n`, 'path_traversal'],
+      ['the start of an address', view('URL = request.args["f"]', 'return redirect(URL + "/a")'), 'open_redirect'],
+      ['an address in a text', view('BASE = request.args["f"]', 'return redirect(f"{BASE}/home")'), 'open_redirect'],
+    ])('that holds %s is no constant', async (_what, code, type) => {
+      expect(await sinks(code)).toContain(type);
+    });
+
+    it.each([
+      ['a constant of the file', view('return open(DATA).read()'), 'path_traversal'],
+      ['a constant of the settings', view('return open(settings.DATA_FILE).read()'), 'path_traversal'],
+      ['a local with a written path', view('PATH = DATA + "a.txt"', 'return open(PATH).read()'), 'path_traversal'],
+      ['the address of the site', view('return redirect(SITE + "/a?b=" + request.args["f"])'), 'open_redirect'],
+    ])('that is %s stays quiet', async (_what, code, type) => {
+      expect(await sinks(code)).not.toContain(type);
+    });
+  });
 });
