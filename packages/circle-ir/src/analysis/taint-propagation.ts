@@ -2939,6 +2939,57 @@ export function jsSourceNamesRawOutsideSanitizerCalls(
 }
 
 /**
+ * `filterSanitizedSinks`: whether any source variable still has a raw operand
+ * on the sink line (#2048 S2). Uses one word-set read of call operands before
+ * `identifierOutsideSanitizerCalls` per name.
+ */
+export function jsSourceVarsRawOutsideSanitizerCalls(
+  sourceVars: Iterable<string>,
+  calls: CallInfo[],
+  sanitizers: TaintSanitizer[],
+  sinkType: string,
+  js?: JsLineSinks,
+  ownRow = '',
+): boolean {
+  const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
+  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
+  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  for (const variable of sourceVars) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(variable)) continue;
+    const inOperands = operandWords !== null && operandWords.has(variable);
+    const onRow = rowWords !== null && rowWords.has(variable);
+    if (!inOperands && !onRow) continue;
+    if (identifierOutsideSanitizerCalls(variable, calls, sanitizers, sinkType, js)) return true;
+  }
+  return false;
+}
+
+/**
+ * Inline request read on the sink line (#2048 S2): same word-set prefilter as
+ * {@link jsSourceVarsRawOutsideSanitizerCalls}.
+ */
+export function jsInlineRootsRawOutsideSanitizerCalls(
+  roots: Iterable<readonly [string, string]>,
+  calls: CallInfo[],
+  sanitizers: TaintSanitizer[],
+  sinkType: string,
+  js?: JsLineSinks,
+  ownRow = '',
+): boolean {
+  const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
+  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
+  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  for (const [read, root] of roots) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(root)) continue;
+    const inOperands = operandWords !== null && operandWords.has(root);
+    const onRow = rowWords !== null && rowWords.has(root);
+    if (!inOperands && !onRow) continue;
+    if (identifierOutsideSanitizerCalls(root, calls, sanitizers, sinkType, js, read)) return true;
+  }
+  return false;
+}
+
+/**
  * True when `variable` appears in `text` once covering sanitizer calls are
  * removed. Returns `null` when no covering sanitizer call is found in `text`
  * (the caller cannot tell a wrapped operand from a raw one).

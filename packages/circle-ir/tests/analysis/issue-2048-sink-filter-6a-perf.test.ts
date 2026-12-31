@@ -45,4 +45,11 @@ describe('#2048 sink-filter step 6a scaling', () => {
     const xss = result.taint.flows.filter(f => f.sink_type === 'xss');
     expect(xss.length).toBe(0);
   });
+
+  it('sanitizer filter still keeps XSS when only one operand is escaped (#641 / S2)', async () => {
+    const code = `import express from 'express';\nconst app = express();\napp.get('/', (req, res) => {\n  const a = req.query.a;\n  const b = req.query.b;\n  res.send('<p>' + escapeHtml(a) + b + '</p>');\n});\n`;
+    const result = await analyze(code, 'xss-mixed.js', 'javascript');
+    const xss = result.taint.flows.filter((f) => f.sink_type === 'xss');
+    expect(xss.length).toBeGreaterThan(0);
+  });
 });
