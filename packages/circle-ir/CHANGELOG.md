@@ -14,9 +14,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Settings files: defaults, template marks and the project's own folder.** `${app.basic-auth.password:}` has an empty default and `${X:+text}` has none; both were reported. `^_^password^_^` and `##token##` are names in a program's own template. A word with a short number (`devstorage123`) is `low` in a development file. A project below a folder named `docs`, `k8s` or `tests` had no settings findings at all.
-- **JS/TS: `.output(Schema)` in the chain of a procedure is no `xss`.** In `procedure.input(A).output(B).mutation(…)` it declares the shape of the answer.
-- **Java: printing to a console and rendering to a text are no `xss`.** `console.println(…)` of a command, `requireNonNull(System.out).println(…)`, and `String s = context.render(text)` outside a handler that returns a page. The write of the rendered text to a response stays the sink, and so does a render whose result is named as a page.
 - **JS: bare `new FormData()` is not a `dom_input` source.** An empty upload body built with `new FormData()` no longer taints `fetch(…, { body: fd })` or server `res.send(fd)`; `new FormData(form)` and `Object.fromEntries(new FormData(e.target))` are unchanged.
 - **JS: `Object.fromEntries(new FormData(…))` field values are `dom_input`.** Submitted form fields assigned through `FormData` and `Object.fromEntries` reach DOM sinks such as `innerHTML` again.
 - **Bash: a tainted value used as the command word is `command_injection`.** `"$1" --version` and `"$x"` when `x` comes from the script's arguments were not reached because interprocedural analysis only followed taint into arguments, not into the command name. `exec "$1"` and a fixed `tool=git` then `"$tool"` are unchanged.
@@ -126,6 +123,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Java: what no browser shows as a page is no `xss`.** This is a write into a file or into memory in a file that answers no request, and an answer with a JSON, plain text, PDF or picture type.
 - **JavaScript: `client.request((api) => ...)` is no `ssrf`.** A function is no address.
 - **Names in words are no hardcoded credentials.** Translation keys, routes, patterns, struck out passwords, and the example token of the JWT tutorials are left out.
+- **Settings files: defaults, template marks and the project's own folder.** `${app.basic-auth.password:}` has an empty default and `${X:+text}` has none; both were reported. `^_^password^_^` and `##token##` are names in a program's own template. A word with a short number (`devstorage123`) is `low` in a development file. A project below a folder named `docs`, `k8s` or `tests` had no settings findings at all.
+- **JS/TS: `.output(Schema)` in the chain of a procedure is no `xss`.** In `procedure.input(A).output(B).mutation(…)` it declares the shape of the answer.
+- **Java: printing to a console and rendering to a text are no `xss`.** `console.println(…)` of a command, `requireNonNull(System.out).println(…)`, and `String s = context.render(text)` outside a handler that returns a page. The write of the rendered text to a response stays the sink, and so does a render whose result is named as a page.
 
 ## [4.35.0] - 2026-12-29
 
