@@ -200,7 +200,9 @@ export const JS_TAINTED_PATTERNS = [
   { pattern: /\b(?:event|e)\.(?:target\.)?value\b/, type: 'dom_input' as const },
   // cognium-dev#2036: fields read from a submitted form via FormData.
   { pattern: /\bObject\.fromEntries\s*\(\s*new\s+FormData\b/, type: 'dom_input' as const },
-  { pattern: /\bnew\s+FormData\s*\(/, type: 'dom_input' as const },
+  // Require a form/root argument — bare `new FormData()` builds an empty upload body,
+  // not submitted field values (cognium-dev#2036 / #2042 review).
+  { pattern: /\bnew\s+FormData\s*\(\s*[^\s)]/, type: 'dom_input' as const },
   // Browser property-based sources (assigned to variables then used in sinks)
   { pattern: /\bdocument\.referrer\b/, type: 'http_header' as const },
   { pattern: /\bdocument\.cookie\b/, type: 'http_cookie' as const },
