@@ -66,16 +66,19 @@ export function isNonExecutableSourceLine(
   // Match anything that begins with a comment marker. Block-comment
   // interiors (`* text` continuation, `*/` closer) are treated as
   // non-executable in Java/JS/TS/Go/Rust/C-family syntaxes.
-  if (
-    trimmed.startsWith('//') ||
-    trimmed.startsWith('/*') ||
-    trimmed.startsWith('*/') ||
-    trimmed.startsWith('*') ||
-    trimmed === '/**'
-  ) {
-    // In Python this would be misparsed (Python has no `//`), but a Python
-    // line starting with `//` is either syntactically invalid or inside a
-    // string — both fine to conservatively suppress.
+  if (trimmed.startsWith('//')) {
+    return true;
+  }
+  if (trimmed.startsWith('/*')) {
+    // cognium-dev#2052 — `/* c */ exec(...)` on one line is executable; only
+    // comment-only lines (no code after a closed `*/`) are non-executable.
+    const close = trimmed.indexOf('*/');
+    if (close !== -1 && trimmed.slice(close + 2).trim() !== '') {
+      return false;
+    }
+    return true;
+  }
+  if (trimmed.startsWith('*/') || trimmed.startsWith('*') || trimmed === '/**') {
     return true;
   }
 
