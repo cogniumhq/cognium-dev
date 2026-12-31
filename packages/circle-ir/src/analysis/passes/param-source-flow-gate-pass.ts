@@ -318,6 +318,25 @@ function isExportedShellIntakeHandler(
   return new RegExp(`\\b${esc}\\b`).test(sinkLine);
 }
 
+/**
+ * cognium-dev#2064 — `cache.set(key, param)` on a module `Map` is in-memory storage,
+ * not HTTP cache poisoning; CVE-intake shapes still build an object or use `cache.fetch`.
+ */
+function isBareParamMapSetCachePoisoning(
+  f: TaintFlowInfo,
+  language: string,
+  lines: string[],
+): boolean {
+  if (f.source_type !== 'interprocedural_param' || f.sink_type !== 'cache_poisoning') return false;
+  if (language !== 'javascript' && language !== 'typescript') return false;
+  const param = f.path[0]?.variable;
+  if (!param) return false;
+  const sinkLine = lines[f.sink_line - 1] ?? '';
+  const match = sinkLine.match(/\.set\s*\(\s*[^,]+,\s*([A-Za-z_$][\w$]*)\s*(?:[,)]|$)/);
+  if (!match) return false;
+  return match[1] === param;
+}
+
 function isRustJsonYamlInteropDeserParam(
   f: TaintFlowInfo,
   lines: string[],
@@ -632,7 +651,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
           // cognium-dev #900: library entry points that write caller-controlled
           // values into a shared cache (CWE-524) are real defects, not speculative
           // prompt/SSRF mirrors — keep the default path without speculativeParamSources.
-          f.sink_type === 'cache_poisoning' ||
+          (f.sink_type === 'cache_poisoning' && !isBareParamMapSetCachePoisoning(f, ctx.language, lines)) ||
           (m !== undefined && isExportedShellIntakeHandler(m, f, ctx.language, lines))
           );
         }
