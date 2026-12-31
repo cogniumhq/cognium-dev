@@ -78,6 +78,7 @@ import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
   jsInlineReadOutsideSanitizerCalls,
+  jsSourceNamesRawOutsideSanitizerCalls,
   jsSkipRouteHandlerInSanitizerWrapCheck,
   jsReadPath,
   jsRequestObjects,
@@ -4251,7 +4252,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
           );
           const js = { sinks: filtered, values: taintMatcher.jsLineValues, sources: namesOfSources };
-          const rawOperand = sourceNames.some(name => identifierOutsideSanitizerCalls(name, callsAtSink, covering, sink.type, js)) || jsInlineReadOutsideSanitizerCalls({ source_line: sink.line, sink_type: sink.type }, sources, callsAtSink, covering, js);
+          const rawOperand = jsSourceNamesRawOutsideSanitizerCalls(sourceNames, ownRow, callsAtSink, covering, sink.type, js) || jsInlineReadOutsideSanitizerCalls({ source_line: sink.line, sink_type: sink.type }, sources, callsAtSink, covering, js);
           if (!rawOperand) return false;
         }
 
