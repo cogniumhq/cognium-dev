@@ -544,15 +544,20 @@ export function jsDomInputHrefFlows(
     const row = rows[sink.line - 1] ?? '';
     const assign = /\.href\s*=(?!=)/.exec(row);
     if (!assign) continue;
-    const rhs = row.slice(assign.index + assign[0].length).replace(/;[\s\S]*$/, '').trim();
+    const rawRhs = row.slice(assign.index + assign[0].length);
+    const semi = rawRhs.indexOf(';');
+    const rhs = (semi >= 0 ? rawRhs.slice(0, semi) : rawRhs).trim();
     const hrefPinsJs = jsHrefAssignmentPinsJavascriptScheme(row);
+    // Only supplement when the RHS pins a javascript: URL (#2044). Other dom_input
+    // → .href cases are handled by jsDomHrefFlows / ordinary taint (#1915).
+    if (!hrefPinsJs) continue;
     const atSink = sanitizers.filter((s) => s.line === sink.line);
 
     for (const source of domSources) {
       if (source.line >= sink.line) continue;
       const name = escaped(source.variable);
-      if (!new RegExp(`(?<![\\w$.])${name}(?:\\s*\\??\\.\\s*\\w+)?\\b`).test(rhs)) continue;
-      if (!hrefPinsJs && expressionFullyWrappedBySanitizer(rhs, atSink, 'xss')) continue;
+      if (!new RegExp(`(?<![\\w$.])${name}(?:\\s{0,9}\\??\\.\\s{0,9}\\w+)?\\b`).test(rhs)) continue;
+      if (expressionFullyWrappedBySanitizer(rhs, atSink, 'xss')) continue;
 
       out.push({
         source_line: source.line,
