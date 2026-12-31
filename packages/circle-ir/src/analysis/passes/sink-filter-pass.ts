@@ -77,6 +77,8 @@ import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
 import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
+  jsInlineRootsRawOutsideSanitizerCalls,
+  jsSourceVarsRawOutsideSanitizerCalls,
   jsInlineReadOutsideSanitizerCalls,
   jsSourceNamesRawOutsideSanitizerCalls,
   jsSkipRouteHandlerInSanitizerWrapCheck,
@@ -6809,11 +6811,9 @@ export function filterSanitizedSinks(
 
     // A raw source operand keeps the sink (#641). The fully wrapped twin,
     // and a sanitizer call with no known source operand, still drops it.
-    for (const variable of sourceVars) {
-      if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type, js)) return true;
-    }
-    for (const [read, root] of inlineRoots.get(sink.line) ?? []) {
-      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type, js, read)) return true;
+    if (jsSourceVarsRawOutsideSanitizerCalls(sourceVars, lineCalls, covering, sink.type, js)) return true;
+    if (jsInlineRootsRawOutsideSanitizerCalls(inlineRoots.get(sink.line) ?? [], lineCalls, covering, sink.type, js)) {
+      return true;
     }
 
     for (const san of covering) {
