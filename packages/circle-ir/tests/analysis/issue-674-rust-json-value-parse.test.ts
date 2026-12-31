@@ -1,8 +1,8 @@
 /**
  * #674 — `serde_json::from_str` / `from_slice` / `from_reader` that parses
- * into `serde_json::Value` is a data-only parse, not CWE-502. A typed target
- * (`let c: Config = serde_json::from_str(..)`) is still reported, and so is
- * every other format (`serde_yaml`, `toml`, ...) regardless of the target type.
+ * into `serde_json::Value` or a type the program names is a data-only parse,
+ * not CWE-502. A target without a type is still reported, and so is every other
+ * format (`serde_yaml`, `toml`, ...) regardless of the target type.
  *
  * The response-body `xss` finding on `HttpResponse::Ok().body(..)` is a
  * separate question and is intentionally unchanged here (keeps firing).
@@ -57,16 +57,22 @@ pub async fn restore_view(payload: String) -> HttpResponse {
       'pub fn load(raw: String) {\n    let doc: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap_or_default();\n}'],
     ['toml into Value',
       'pub fn load(raw: String) {\n    let doc: toml::Value = toml::from_str(&raw).unwrap();\n}'],
-    ['serde_json into a typed struct',
-      'pub fn load(raw: String) {\n    let cfg: Settings = serde_json::from_str(&raw).unwrap();\n}'],
     ['serde_json with no declared type',
       'pub fn load(raw: String) {\n    let cfg = serde_json::from_str(&raw).unwrap();\n}'],
-    ['serde_json into a type whose name merely ends in Value',
-      'pub fn load(raw: String) {\n    let cfg: ConfigValue = serde_json::from_str(&raw).unwrap();\n}'],
-    ['serde_json from_slice typed',
-      'pub fn load(raw: &[u8]) {\n    let cfg: Settings = serde_json::from_slice(raw).unwrap();\n}'],
+    ['serde_json into a trait object',
+      'pub fn load(raw: String) {\n    let cfg: Box<dyn Shape> = serde_json::from_str(&raw).unwrap();\n}'],
+    ['serde_json into a type left open',
+      'pub fn load(raw: &[u8]) {\n    let cfg: Vec<_> = serde_json::from_slice(raw).unwrap();\n}'],
   ])('%s -> still a deserialization sink', async (_label, code) => {
     expect(await deserLines(code)).toEqual([2]);
+  });
+
+  it.each([
+    ['a typed struct', 'let cfg: Settings = serde_json::from_str(&raw).unwrap();'],
+    ['a list of structs', 'let cfg: Vec<Settings> = serde_json::from_slice(raw.as_bytes()).unwrap();'],
+    ['a type on the call', 'let cfg = serde_json::from_str::<Settings>(&raw).unwrap();'],
+  ])('serde_json into %s fills the fields the program names', async (_label, line) => {
+    expect(await deserLines(`pub fn load(raw: String) {\n    ${line}\n}`)).toEqual([]);
   });
 
   it('the issue positive control: serde_yaml::from_str into Value still fires', async () => {
@@ -80,10 +86,10 @@ pub async fn restore_view(payload: String) -> HttpResponse {
     expect(sinks.some((s) => s.type === 'xss')).toBe(true);
   });
 
-  it('a Value parse next to a typed parse only drops the Value one', async () => {
+  it('a Value parse next to an untyped parse only drops the Value one', async () => {
     const lines = await deserLines(`pub fn load(raw: String) {
     let a: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    let b: Settings = serde_json::from_str(&raw).unwrap();
+    let b = serde_json::from_str(&raw).unwrap();
 }`);
     expect(lines).toEqual([3]);
   });

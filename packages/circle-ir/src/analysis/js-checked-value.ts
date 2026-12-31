@@ -606,10 +606,12 @@ class CheckedValues {
     return callee?.text !== 'require' && callee?.text !== 'String' && !TEXT_METHODS.has(propertyOf(callee));
   }
 
-  /** `["a", "b"]`, `new Set(["a"])`, `new Set()`: no lists or objects in it. */
+  /** `["a", "b"]`, `{ a: "x", b: "y" }`, `new Set(["a"])`, `new Set()`: no lists or objects in it. */
   private isFlat(init: SyntaxNode | null): boolean {
     if (init?.type === 'new_expression') return init.childForFieldName('constructor')?.text === 'Set' && callArguments(init).every((a) => this.isFlat(a));
-    return init?.type === 'array' && init.namedChildren.every((e) => /^(?:string|number|template_string|comment)$/.test(e?.type ?? ''));
+    const plain = (e: SyntaxNode | null | undefined): boolean => /^(?:string|number|template_string|comment)$/.test(e?.type ?? '');
+    if (init?.type === 'object') return init.namedChildCount > 0 && init.namedChildren.every((e) => plain(e) || (e?.type === 'pair' && plain(e.childForFieldName('value'))));
+    return init?.type === 'array' && init.namedChildren.every(plain);
   }
 
   /**

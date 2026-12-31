@@ -384,6 +384,22 @@ export function generateFindings(
         continue;
       }
 
+      // JS/TS: the same for a value that is read below the sink, with no path
+      // between them, unless its name is used on the sink's line (a variable
+      // that an earlier call, or another function, has set by then).
+      if (
+        (language === 'javascript' || language === 'typescript') &&
+        flowsKnown &&
+        sourceCode !== undefined &&
+        source.line > sink.line &&
+        !realPath &&
+        !isFlowBacked(sink.type, sink.line) &&
+        source.type !== 'interprocedural_param' &&
+        !(source.variable && (fieldNames.has(source.variable) || lineTextAt(sourceCode, sink.line).includes(source.variable)))
+      ) {
+        continue;
+      }
+
       // #508 — an argument-less sink (`cmd.ExecuteReader()`) can only be
       // reached through its receiver, and the sink row is identical whether
       // that receiver is constant or tainted. Only the taint layer can tell,

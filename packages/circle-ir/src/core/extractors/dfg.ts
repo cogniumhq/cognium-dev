@@ -6,7 +6,7 @@
 
 import type { Node, Tree } from 'web-tree-sitter';
 import type { DFG, DFGDef, DFGUse, DFGChain, SupportedLanguage } from '../../types/index.js';
-import { findNodes, walkTree, getNodeText, findAncestor, getNodesFromCache, type NodeCache } from '../parser.js';
+import { findNodes, walkTree, getNodeText, findAncestor, getNodesFromCache, type NodeCache, parentOf } from '../parser.js';
 import {
   JS_FUNCTION_NODES, jsCapturedInSyncCallback, jsCapturedName, jsDeclares, jsElementParamPositions,
   jsElementSource, jsEnclosingFunction, jsPatternNames, jsSyncCallbackCall, sameNode,
@@ -325,7 +325,7 @@ function javaInitializerBlocks(tree: Tree, cache?: NodeCache): Node[] {
 
 /** Whether `node` sits inside a method, constructor, lambda or initializer block. */
 function insideJavaBody(node: Node): boolean {
-  for (let cur = node.parent; cur; cur = cur.parent) {
+  for (let cur = parentOf(node); cur; cur = parentOf(cur)) {
     switch (cur.type) {
       case 'method_declaration':
       case 'constructor_declaration':
@@ -724,7 +724,7 @@ function processStatement(
             const initUses = extractUses(init, useId, scopeStack, isJavaScript);
             uses.push(...initUses.uses);
             useId = initUses.nextId;
-            if (declaredDefId !== null) recordMultiLineValue(init, declaredDefId, initUses.uses, isJavaScript);
+            if (declaredDefId !== null) recordMultiLineValue(init, declaredDefId, initUses.uses, isJavaScript, decl.startPosition.row + 1);
           }
         }
       }
@@ -1185,7 +1185,7 @@ function processExpression(
       };
       defs.push(def);
       currentScope(scopeStack).set(name, def.id);
-      if (right && assignedValueUses.length > 0) recordMultiLineValue(right, def.id, assignedValueUses, isJavaScript);
+      if (right && assignedValueUses.length > 0) recordMultiLineValue(right, def.id, assignedValueUses, isJavaScript, def.line);
       // A straight-line reassignment replaces any branch defs carried out (#596).
       alternateDefs.get(currentScope(scopeStack))?.delete(name);
     } else if (left && isJavaScript && jsGlobalPropertyName(left) !== null) {
@@ -1201,7 +1201,7 @@ function processExpression(
       };
       defs.push(def);
       currentScope(scopeStack).set(name, def.id);
-      if (right && assignedValueUses.length > 0) recordMultiLineValue(right, def.id, assignedValueUses, isJavaScript);
+      if (right && assignedValueUses.length > 0) recordMultiLineValue(right, def.id, assignedValueUses, isJavaScript, def.line);
       alternateDefs.get(currentScope(scopeStack))?.delete(name);
     } else if (left) {
       // Field access or array access - extract uses
@@ -2091,9 +2091,9 @@ let lastPoppedBlock: Map<string, number> | null = null;
  * the def on purpose (the allowlist idiom).
  */
 function inAlwaysRunBlock(arm: Node): boolean {
-  let n: Node | null = arm.parent;
+  let n: Node | null = parentOf(arm);
   while (n && (n.type === 'if_statement' || n.type === 'for_statement' || n.type === 'enhanced_for_statement' ||
-    n.type === 'while_statement' || n.type === 'do_statement')) n = n.parent;
+    n.type === 'while_statement' || n.type === 'do_statement')) n = parentOf(n);
   return !!n && n.type === 'block' && !!n.parent &&
     (n.parent.type === 'block' || n.parent.type === 'synchronized_statement');
 }
@@ -2107,15 +2107,15 @@ function inAlwaysRunBlock(arm: Node): boolean {
  */
 /** Braceless `if` / `else` arm at statement level (parent has an alternative). */
 function isBracelessIfElseArm(arm: Node): boolean {
-  const parent = arm.parent;
+  const parent = parentOf(arm);
   if (!parent || parent.type !== 'if_statement') return false;
   return parent.childForFieldName('alternative') != null;
 }
 
 function inNestedBlock(arm: Node): boolean {
-  let n: Node | null = arm.parent;
+  let n: Node | null = parentOf(arm);
   while (n && (n.type === 'if_statement' || n.type === 'for_statement' || n.type === 'enhanced_for_statement' ||
-    n.type === 'while_statement' || n.type === 'do_statement')) n = n.parent;
+    n.type === 'while_statement' || n.type === 'do_statement')) n = parentOf(n);
   if (!n || n.type !== 'block' || !n.parent) return false;
   switch (n.parent.type) {
     case 'block':
@@ -2537,10 +2537,10 @@ function buildBashDFG(tree: Tree): DFG {
     bashFnByNodeId.set(fn.id, fnName);
   }
   const enclosingBashFn = (node: Node): string | null => {
-    let cur: Node | null = node.parent;
+    let cur: Node | null = parentOf(node);
     while (cur) {
       if (cur.type === 'function_definition') return bashFnByNodeId.get(cur.id) ?? null;
-      cur = cur.parent;
+      cur = parentOf(cur);
     }
     return null;
   };
@@ -3347,7 +3347,7 @@ function extractGoUses(
       const varName = getNodeText(child);
       if (varName === '_' || GO_KEYWORDS.has(varName)) return;
       // Skip if this is a function name in a call (selector field)
-      const parent = child.parent;
+      const parent = parentOf(child);
       if (parent?.type === 'selector_expression' && parent.childForFieldName('field') === child) {
         return; // This is the method name, not a variable use
       }

@@ -93,7 +93,7 @@ describe('#914 branch-only system property in a command helper', () => {
   });
 
   it('a property copied to another local keeps the path', async () => {
-    const body = `        String osName = System.getProperty("os.name");
+    const body = `        String osName = System.getProperty("app.prefix");
         String prefix = osName;
         if (osName.indexOf("Windows") != -1) {
             return prefix + append;

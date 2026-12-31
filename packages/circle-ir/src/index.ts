@@ -23,6 +23,7 @@ export { jsOrmEvidence, type JsOrmEvidence, type JsOrmModuleFacts } from './anal
 export { pythonProjectOwnedModels } from './analysis/python-flask-authz.js';
 export {
   isProjectResourceFile,
+  isDeploymentResourceFile,
   isDotResourceName,
   scanProjectResources,
   scanProjectLoginRateLimit,
@@ -32,7 +33,9 @@ export {
   INTERNAL_MARKER_TYPES,
   MAX_RESOURCE_BYTES,
   type ProjectNoiseGateOptions,
+  type ProjectResourceOptions,
 } from './analysis/project-resources.js';
+export { isScannableConfigResource } from './analysis/config-secrets.js';
 export {
   findRouteHandlers,
   findAuthConfigLines,

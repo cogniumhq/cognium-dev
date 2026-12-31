@@ -1558,11 +1558,11 @@ export class ConstantPropagator {
 
       case 'ternary_expression':
         this.handleTernary(node);
-        return false;
+        return true; // It visits the children itself; a second visit doubles the work at every level.
 
       case 'expression_statement':
         this.handleExpressionStatement(node);
-        return false;
+        return true; // It visits the children itself; a second visit doubles the work at every level.
 
       case 'for_statement':
       case 'enhanced_for_statement':

@@ -90,11 +90,11 @@ export class LeakedGlobalPass implements AnalysisPass<LeakedGlobalResult> {
         const escapedVar = variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         // Match: let/const/var followed (possibly after { or [ for destructuring) by the name
         const declPattern = new RegExp(`\\b(?:let|const|var)\\b[^=;\\n]*\\b${escapedVar}\\b`);
-        const hasTextDecl = codeLines.slice(start_line - 1, end_line).some(l => declPattern.test(l));
+        const hasTextDecl = codeLines.slice(start_line - 1, end_line).some(l => l.includes(variable) && declPattern.test(l));
         if (hasTextDecl) continue;
         // Also check module-level lines (before the method) for `let varName`
         const moduleDecl = new RegExp(`^(?:export\\s+)?(?:let|const|var)\\b[^=;\\n]*\\b${escapedVar}\\b`);
-        const hasModuleDecl = codeLines.slice(0, start_line - 1).some(l => moduleDecl.test(l));
+        const hasModuleDecl = codeLines.slice(0, start_line - 1).some(l => l.includes(variable) && moduleDecl.test(l));
         if (hasModuleDecl) continue;
       }
 

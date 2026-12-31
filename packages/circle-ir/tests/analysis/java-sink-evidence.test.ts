@@ -84,6 +84,23 @@ describe('Java xss: serialising, validating and printing to another object write
   });
 });
 
+describe('Java xss: a command line and a text that is answered are no page', () => {
+  it.each([
+    ['a console', '  void f(String[] args, Console console) { console.println("Error: " + args[0]); }'],
+    ['the output of the program', '  void f(String[] args) { Objects.requireNonNull(System.out).println(args[0]); }'],
+    ['a rendered text kept in a local', '  void f(String text) { String s = context.render(text); use(s); }'],
+    ['a rendered text that a helper returns', '  String f(String text) { return templates.render(text, values); }'],
+  ])('does not report %s', async (_what, body) => {
+    expect(await sinks(file(body), 'xss')).toEqual([]);
+  });
+  it('reports a render that writes, and a page made of the rendered text', async () => {
+    expect(await sinks(file('  void f(String text) { view.render(text); }'), 'xss')).toEqual(['render']);
+    expect(await flows(file(handler('    String s = view.render(q);\n    response.getWriter().println(s);'), servlet), 'xss')).toEqual(['response.getWriter().println(s);']);
+    const page = file('  @GetMapping("/a")\n  public String a(@RequestParam String q) { return view.render(q); }', 'import org.springframework.web.bind.annotation.*;', '@RestController public class A');
+    expect(await sinks(page, 'xss')).toContain('render');
+  });
+});
+
 describe('Java xxe / code_injection: parsers of neither XML nor code', () => {
   const both = async (code: string): Promise<string[]> => [...await sinks(code, 'xxe'), ...await sinks(code, 'code_injection')];
   it.each([

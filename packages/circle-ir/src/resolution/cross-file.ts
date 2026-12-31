@@ -1698,12 +1698,14 @@ export class CrossFileResolver {
     // A name found so is never one in a file of another language: `$el.data('rows')`
     // in a page script is not the Python method `Store.data`.
     const family = this.languageFamily(fromFile);
+    if (family === 'java' && this.isSharedJavaGetter(call, possibleFqns)) return undefined;
 
     for (const fqn of possibleFqns) {
       const symbol = this.symbolTable.getSymbol(fqn);
       if (only && only !== (symbol?.parentType?.endsWith('<module>') ? 'function' : 'method')) continue;
       if (module !== undefined && symbol?.file.replace(/(?:\/__init__)?\.pyi?$/, '').split('/').pop() !== module) continue;
       if (symbol && symbol.kind === 'method' && this.languageFamily(symbol.file) === family) {
+        if (family === 'java' && !this.javaTakesArguments(symbol, call)) continue;
         return {
           call,
           sourceFile: fromFile,
@@ -1716,6 +1718,38 @@ export class CrossFileResolver {
     }
 
     return undefined;
+  }
+
+  /**
+   * Java: a getter (`getName()`) that several types of the project declare. On
+   * a receiver of unknown type its name says nothing about which one it is, and
+   * the first of them is only the first that was read.
+   */
+  private isSharedJavaGetter(call: CallInfo, fqns: Iterable<string>): boolean {
+    if (call.arguments.length > 0 || call.reference_form || !/^(?:get|is)[A-Z]/.test(call.method_name)) return false;
+    const owners = new Set<string>();
+    for (const fqn of fqns) {
+      const symbol = this.symbolTable.getSymbol(fqn);
+      if (symbol?.kind === 'method' && symbol.parentType && this.languageFamily(symbol.file) === 'java') owners.add(symbol.parentType);
+      if (owners.size > 1) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Java: can a method of that name in the type of `symbol` be called with as
+   * many arguments? A getter `getObject()` is not what `store.getObject(type,
+   * query)` calls. All overloads count, and so does a parameter list that is
+   * open at the end (`String... names`, which the parser gives no type).
+   */
+  private javaTakesArguments(symbol: { file: string; name: string; parentType?: string }, call: CallInfo): boolean {
+    if (call.reference_form) return true;
+    const owner = symbol.parentType?.split('.').pop();
+    const methods = (this.fileIRs.get(symbol.file)?.types ?? [])
+      .filter(t => t.name === owner)
+      .flatMap(t => t.methods.filter(m => m.name === symbol.name));
+    return methods.length === 0 || methods.some(m => m.parameters.length === call.arguments.length
+      || m.parameters.some(p => !p.type || p.type.includes('...')));
   }
 
   private readonly constructedByFile = new WeakMap<CircleIR, ReadonlySet<string>>();
@@ -2091,6 +2125,7 @@ export class CrossFileResolver {
     }
 
     const isJs = ir.meta.language === 'javascript' || ir.meta.language === 'typescript';
+    const isPython = ir.meta.language === 'python';
     for (const sink of ir.taint.sinks) {
       if (sink.line < method.start_line || sink.line > method.end_line) continue;
 
@@ -2104,6 +2139,9 @@ export class CrossFileResolver {
         for (const arg of call.arguments) {
           if (isJs && sink.argPositions && sink.argPositions.length > 0
               && !sink.argPositions.includes(arg.position)) continue;
+          // Python: `cur.execute(q, (title,))` binds the values after the query text.
+          if (isPython && sink.type === 'sql_injection' && call.method_name === sink.method && (sink.argPositions?.length ?? 0) > 0
+              && !sink.argPositions!.includes(arg.position) && !/^\w+\s*=(?!=)/.test(arg.expression ?? '')) continue;
           // Argument that's a direct variable reference.
           const candidates: string[] = [];
           if (arg.variable) candidates.push(arg.variable);

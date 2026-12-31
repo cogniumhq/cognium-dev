@@ -280,6 +280,27 @@ export class JsFileNames {
     return true;
   }
 
+  /**
+   * {@link isFixedByOperator}, where a field of an own module is fixed too:
+   * `config.apiUrl` of `const config = require('../config')` or of an import
+   * from a relative path, when the file never sets a field of it.
+   */
+  isFixedByModules(text: string): boolean {
+    return this.isFixedByOperator(text.replace(/(?<![\w$.])([A-Za-z_$][\w$]*)(?:\.[A-Za-z_$][\w$]*)+(?![\w$]|\s*[(.[?])/g,
+      (whole, name: string) => (this.isOwnModule(name) ? "''" : whole)));
+  }
+
+  private isOwnModule(name: string): boolean {
+    const n = literalName(name);
+    const word = `(?<![\\w$.])${n}(?![\\w$])`;
+    const required = new RegExp(`(?<![\\w$.])const\\s+${n}\\s*=\\s*require\\s*\\(\\s*(['"])\\.[^'"\\n]*\\1\\s*\\)(?:\\s*\\.\\s*default)?\\s*(?:;|\\n)`);
+    const imported = new RegExp(`(?<![\\w$.])import\\s+(?:\\*\\s*as\\s+)?${n}\\s+from\\s*(['"])\\.[^'"\\n]*\\1`);
+    if (required.test(this.plain) ? this.isShadowed(name)
+      : !imported.test(this.plain) || new RegExp(`(?<![\\w$.])(?:function\\s*\\*?|class|const|let|var)\\s+${n}(?![\\w$])|${word}\\s*=>`).test(this.text)
+        || [...this.text.matchAll(new RegExp(word, 'g'))].some(use => this.isBound(use.index))) return false;
+    return !new RegExp(`(?<![\\w$.])${n}(?:\\.[\\w$]+)+\\s*=(?![=>])|\\bassign\\s*\\(\\s*${n}\\b`).test(this.text);
+  }
+
   /** What the only binding of `name` in the file, a `const`, is set to. */
   private initializer(name: string): string | undefined {
     const found = [...this.plain.matchAll(new RegExp(`(?<![\\w$.])(const|let|var)\\s+${literalName(name)}(?![\\w$])\\s*(?::[^=;]*)?(=(?![=>]))?`, 'g'))];
@@ -328,8 +349,8 @@ function continuation(text: string, column: number): { from: number; to: number 
 
 /**
  * Drop an `ssrf` flow whose source is only ever read in the continuation of
- * the request it is said to reach, when the request's URL is made of literals
- * and operator input alone. Any other URL keeps the flow: it may be the only
+ * the request it is said to reach, when the request's URL is made of literals,
+ * operator input and settings of an own module alone. Any other URL keeps the flow: it may be the only
  * report of a target the engine could not trace (`fetch(⏎ req.body.url⏎)`, or a
  * page loop where the response names the next page).
  */
@@ -356,7 +377,7 @@ export function dropOwnResponseFlows(
       const call = calls.find(c => c.location.line === sink.line && c.location.column === sink.callColumn
         && c.method_name === sink.method?.replace(/\(\)$/, '').split('.').pop());
       const url = call?.arguments.find(a => a.position === 0)?.expression;
-      if (url === undefined || !names.isFixedByOperator(url)) return false;
+      if (url === undefined || !names.isFixedByModules(url)) return false;
       const after = continuation(text, sink.callColumn);
       return after !== undefined && reads.every(s => {
         const read = stripInMethodSuffix(s.location ?? '');

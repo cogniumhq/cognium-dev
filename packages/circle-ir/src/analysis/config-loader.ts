@@ -391,15 +391,17 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   { method: 'getAttribute', type: 'io_input', severity: 'high', return_tainted: true },
   { method: 'getValue', type: 'io_input', severity: 'high', return_tainted: true },
 
-  // Map/Collection sources (plugin parameters, config values)
-  { method: 'get', class: 'Map', type: 'plugin_param', severity: 'high', return_tainted: true },
-  { method: 'get', class: 'HashMap', type: 'plugin_param', severity: 'high', return_tainted: true },
-  { method: 'get', class: 'LinkedHashMap', type: 'plugin_param', severity: 'high', return_tainted: true },
-  { method: 'get', class: 'TreeMap', type: 'plugin_param', severity: 'high', return_tainted: true },
-  { method: 'get', class: 'ConcurrentHashMap', type: 'plugin_param', severity: 'high', return_tainted: true },
-  { method: 'get', class: 'Hashtable', type: 'plugin_param', severity: 'high', return_tainted: true },
-  { method: 'get', class: 'Properties', type: 'config_param', severity: 'high', return_tainted: true },
-  { method: 'getProperty', class: 'Properties', type: 'config_param', severity: 'high', return_tainted: true },
+  // Map/Collection sources (plugin parameters, config values). Java's classes: in
+  // JS/TS `config.get('url')` is a function of a module, and a `Map` gives what
+  // the program has put into it, which is followed on its own.
+  { method: 'get', class: 'Map', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
+  { method: 'get', class: 'HashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
+  { method: 'get', class: 'LinkedHashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
+  { method: 'get', class: 'TreeMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
+  { method: 'get', class: 'ConcurrentHashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
+  { method: 'get', class: 'Hashtable', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
+  { method: 'get', class: 'Properties', type: 'config_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
+  { method: 'getProperty', class: 'Properties', type: 'config_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
 
   // Message/Event sources
   { method: 'getText', class: 'Message', type: 'io_input', severity: 'high', return_tainted: true },
@@ -1724,8 +1726,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
 
   // JSP/JSTL (XSS sinks)
   { method: 'setAttribute', class: 'JspContext', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1] },
-  { method: 'setAttribute', class: 'ServletContext', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1] },
-  { method: 'setAttribute', class: 'HttpSession', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [1] },
+  // `HttpSession.setAttribute` and `ServletContext.setAttribute` store a value on
+  // the server and write no page (trust_boundary, below).
   { method: 'getWriter', class: 'JspWriter', type: 'xss', cwe: 'CWE-79', severity: 'high', arg_positions: [] },
   { method: 'include', class: 'RequestDispatcher', type: 'xss', cwe: 'CWE-79', severity: 'medium', arg_positions: [0] },
   { method: 'forward', class: 'RequestDispatcher', type: 'xss', cwe: 'CWE-79', severity: 'medium', arg_positions: [0] },
@@ -1767,6 +1769,8 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'parseExpression', class: 'Ognl', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
   { method: 'compileExpression', class: 'MVEL', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
   { method: 'eval', class: 'MVEL', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0] },
+  // QLExpress scripts can call Java methods. Kept only with the import (`java-sink-evidence.ts`).
+  { method: 'execute', class: 'ExpressRunner', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [0], languages: ['java'] },
   { method: 'createValueExpression', class: 'ExpressionFactory', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [1] },
   { method: 'createMethodExpression', class: 'ExpressionFactory', type: 'code_injection', cwe: 'CWE-94', severity: 'critical', arg_positions: [1] },
   // Apache NiFi Expression Language (CVE-2023-36542, issue #11).
@@ -1994,6 +1998,12 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'parse', class: 'DocumentBuilder', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'parse', class: 'SAXParser', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'parse', class: 'XMLReader', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0], languages: ['java'] },
+  // dom4j, JDOM and Commons Digester build their own parser, which resolves
+  // external entities unless told not to. `java-sink-evidence.ts` keeps these
+  // only for a reader made on the spot, from a file that imports the library.
+  { method: 'read', class: 'SAXReader', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'build', class: 'SAXBuilder', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0], languages: ['java'] },
+  { method: 'parse', class: 'Digester', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'unmarshal', class: 'Unmarshaller', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0] },
   { method: 'newTransformer', class: 'TransformerFactory', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0] },
   { method: 'transform', class: 'Transformer', type: 'xxe', cwe: 'CWE-611', severity: 'high', arg_positions: [0] },
@@ -2007,6 +2017,11 @@ export const DEFAULT_SINKS: SinkPattern[] = [
   { method: 'openStream', class: 'URL', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [] },
   // NOTE: URL/URI constructors removed — constructing a URL object doesn't make a network
   // request in any language. The real SSRF sinks are openConnection/openStream/execute/etc.
+  // Hutool: static one-call requests. Kept only with the import (`java-sink-evidence.ts`).
+  ...['get', 'post', 'createGet', 'createPost', 'downloadString', 'downloadBytes', 'downloadFile'].map((method): SinkPattern => (
+    { method, class: 'HttpUtil', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0], languages: ['java'] })),
+  // A JDBC address picks the host, and with some drivers the classes to load.
+  { method: 'getConnection', class: 'DriverManager', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0], languages: ['java'] },
   { method: 'execute', class: 'HttpClient', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
   { method: 'send', class: 'HttpClient', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },
   { method: 'getForObject', class: 'RestTemplate', type: 'ssrf', cwe: 'CWE-918', severity: 'high', arg_positions: [0] },

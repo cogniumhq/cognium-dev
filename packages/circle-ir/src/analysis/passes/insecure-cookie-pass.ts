@@ -22,6 +22,11 @@
  *       `.setHttpOnly(true)`. A sibling cookie's setters do not count
  *       (cognium-dev#595).
  *
+ * Session set-ups that switch a flag off by name (`session-cookie-switches.ts`)
+ * are reported as `insecure-cookie-config` (CWE-614) and
+ * `cookie-httponly-disabled` (CWE-1004), the ids the same switch has in a
+ * settings file.
+ *
  * Excluded (intentionally not flagged):
  *   - `res.clearCookie(...)` — clears, not sets.
  *   - Cookie session middleware initialisation (`app.use(cookieSession(...))`).
@@ -34,6 +39,8 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
+import { jsSessionCookieSwitches, pythonSessionCookieSwitches } from '../session-cookie-switches.js';
+import { isTestFile } from './scan-secrets-pass.js';
 
 // ---------- JS / TS ----------
 const COOKIE_RESPONSE_RECEIVERS = new Set([
@@ -144,7 +151,34 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
       }
     }
 
+    if (!isTestFile(file)) {
+      const switches = language === 'javascript' || language === 'typescript' ? jsSessionCookieSwitches(code)
+        : language === 'python' ? pythonSessionCookieSwitches(code) : [];
+      for (const { line, flag } of switches) this.emitSwitch(ctx, file, line, flag);
+    }
+
     return { insecureCookies };
+  }
+
+  /** The cookie of a session with a protection switched off by name. */
+  private emitSwitch(ctx: PassContext, file: string, line: number, flag: 'secure' | 'httpOnly'): void {
+    const secure = flag === 'secure';
+    const rule = secure ? 'insecure-cookie-config' : 'cookie-httponly-disabled';
+    ctx.addFinding({
+      id: `${rule}-${file}-${line}`,
+      pass: this.name,
+      category: this.category,
+      rule_id: rule,
+      cwe: secure ? 'CWE-614' : 'CWE-1004',
+      severity: 'medium',
+      level: 'warning',
+      message: secure
+        ? 'The session cookie is set up without the Secure flag: the browser also sends it over plain HTTP.'
+        : 'The session cookie is set up without the HttpOnly flag: a script in the page can read it.',
+      file,
+      line,
+      fix: secure ? 'Set the flag to true for every address that is served over HTTPS.' : 'Remove the setting: the flag is on by default.',
+    });
   }
 
   // ---------------- C# ----------------
@@ -252,6 +286,20 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
     return re.test(varName ? code : line);
   }
 
+  /**
+   * A cookie a test puts into the request it sends: `mockRequest.setCookies(new
+   * Cookie(…))`, a method no response has, or `get("/me").cookie(new Cookie(…))`
+   * in a file that uses the servlet mocks. The browser stores nothing of it.
+   */
+  private isJavaRequestCookie(code: string, call: CallInfo): boolean {
+    const lines = code.split('\n');
+    const at = call.location.line - 1;
+    const upTo = `${lines[at - 1] ?? ''}\n${lines[at] ?? ''}`;
+    if (/\.setCookies\(\s*new\s+(?:[\w.]+\.)?Cookie\b/.test(upTo)) return true;
+    return /\.cookie\(\s*new\s+(?:[\w.]+\.)?Cookie\b/.test(upTo)
+      && /\bimport\s+(?:static\s+)?(?:org\.springframework\.(?:mock|test)\.|io\.restassured\.)/.test(code);
+  }
+
   private detectJavaCookieCtor(
     call: CallInfo,
     code: string,
@@ -273,6 +321,7 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
     if (!looksLikeCtor) return null;
     // Need at least (name, value).
     if (call.arguments.length < 2) return null;
+    if (this.isJavaRequestCookie(code, call)) return null;
 
     const missingSecure   = !this.javaCookieSetterTrue(code, call, 'setSecure');
     const missingHttpOnly = !this.javaCookieSetterTrue(code, call, 'setHttpOnly');

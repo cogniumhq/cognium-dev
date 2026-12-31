@@ -25,15 +25,21 @@
  * `fatal`, `log`. f-string substitutions (`f"{password!r}"`), `%` operands
  * (`"pw=%s" % password`), `"...".format(...)` arguments (positional or
  * keyword), `extra=` values and `str(x)` / `repr(x)` are followed; other
- * keyword arguments (`exc_info=`, `stack_info=`) are not. `print` is not a
- * log call.
+ * keyword arguments (`exc_info=`, `stack_info=`) are not.
  *
  * Go: stdlib `log.Print*` / `Fatal*` / `Panic*`, `slog`, `logrus`
  * (including `WithField` / `WithFields`), zap (`Logger` / `SugaredLogger`
  * methods such as `Infow` / `Errorf`, `zap.S()` / `zap.L()`), `glog`, `klog`.
  * `fmt.Sprint*` arguments, `string(x)`, field helpers such as
  * `zap.String(k, v)` / `slog.Any(k, v)` and `logrus.Fields{...}` values
- * are followed.
+ * are followed. zerolog's `log.Info().Str(k, v)` counts as well.
+ *
+ * Console output is a log once the program runs as a service, so
+ * `System.out` / `System.err`, Python's `print` and `sys.stdout.write`, and
+ * Go's `fmt.Print*`, `fmt.Fprint*(os.Stdout | os.Stderr, …)` and `println`
+ * count too. They do not count in a file of a command line tool (one that
+ * imports an argument parser or asks for a password on the terminal), where
+ * the console is the screen of the person who runs it.
  *
  * A value counts only when the secret reaches the log text unchanged:
  *   - the argument itself is a reference (`password`, `user.password`,
@@ -43,7 +49,10 @@
  *   - an operand of a string `+` concatenation;
  *   - an object-literal value or shorthand (`{ password }`, `{ pw: user.password }`);
  *   - an array element;
- *   - the first argument of `JSON.stringify(...)` or `String(...)`.
+ *   - the first argument of `JSON.stringify(...)` or `String(...)`;
+ *   - a read by a literal name (`request.getParameter("password")`,
+ *     `r.FormValue("passwd")`, `os.getenv("DB_PASSWORD")`,
+ *     `request.form.get("password")`).
  *
  * Precision (abstain rather than guess):
  *   - Any other call around the value (`mask(apiKey)`, `hash(password)`,
@@ -55,6 +64,10 @@
  *     `passwordResetUrl` do not match. A bare `token` does not match either
  *     (lexer and pagination tokens), nor does `credential` (WebAuthn
  *     credentials are public), nor `cookie`.
+ *   - The short words `pass` and `pwd` (`newPass`, `userPwd`) also mean a
+ *     pass of a compiler, a passed test or a directory. They count only in a
+ *     file that names a password in full elsewhere, and not when the name
+ *     counts passes (`firstPass`, `testPass`) or the file reads the current directory.
  *   - Flag-like names (`isSecret`, `hasPassword`, `showPassword`,
  *     `requirePassword`) do not match.
  *   - String literals never match (`console.log('password reset sent')`).
@@ -64,12 +77,12 @@
  * Out of scope: a whole object logged by reference (`logger.info(user)`),
  * secrets reaching a log through an intermediate variable, logger-side
  * redaction configured elsewhere (pino `redact`, a logback mask converter),
- * loggers whose receiver is a call (`LoggerFactory.getLogger(X.class).info`,
- * `logging.getLogger().info`), and languages other than the four above.
+ * and languages other than the four above.
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
+import { isTestFile } from './scan-secrets-pass.js';
 
 const CONSOLE_METHODS: ReadonlySet<string> = new Set(['log', 'info', 'warn', 'error', 'debug', 'trace']);
 
@@ -78,6 +91,22 @@ const LOGGER_METHODS: ReadonlySet<string> = new Set([
 ]);
 
 const LOGGER_RECEIVERS: ReadonlySet<string> = new Set(['log', 'logger', '_log', '_logger']);
+
+const JS_LOGGER_RECEIVERS: ReadonlySet<string> = new Set([...LOGGER_RECEIVERS, 'winston']);
+
+/** `LoggerFactory.getLogger(X.class)`, `logging.getLogger(__name__)`, `structlog.get_logger()`, used without a variable. */
+const LOGGER_CALL_RE = /(?:^|\.)(?:getLogger|get_logger|createLogger)\([^()]*(?:\(\))?\)$/;
+
+/** zerolog: `log.Info().Str("user", u)`. */
+const ZEROLOG_EVENT_RE = /^(?:[\w.]*\.)?(?:log|logger)\.(?:Trace|Debug|Info|Warn|Error|Fatal|Panic|Log)\(\)/i;
+const ZEROLOG_FIELDS: ReadonlySet<string> = new Set(['Str', 'Interface', 'Any', 'Bytes', 'Stringer']);
+
+/** Imports that make a file a command line tool: argument parsers and password prompts. */
+const COMMAND_LINE_RE: Readonly<Record<string, RegExp>> = {
+  python: /^[ \t]*(?:import|from)\s+(?:argparse|optparse|getopt|getpass|click|typer|docopt|fire|django\.core\.management)\b/m,
+  go: /"(?:flag|golang\.org\/x\/term|github\.com\/(?:spf13\/(?:cobra|pflag)|urfave\/cli(?:\/v\d+)?|alecthomas\/kingpin(?:\/v\d+)?))"/,
+  java: /\bimport\s+(?:picocli|org\.apache\.commons\.cli|com\.beust\.jcommander|org\.kohsuke\.args4j)\.|\bSystem\s*\.\s*(?:in|console)\b/,
+};
 
 /** Java: slf4j / log4j / commons-logging plus java.util.logging levels. */
 const JAVA_LOGGER_METHODS: ReadonlySet<string> = new Set([
@@ -123,7 +152,7 @@ const SECRET_NAMES: ReadonlySet<string> = new Set([
 
 /** Suffixes that keep their meaning behind a qualifier (`dbPassword`, `webhookSecret`, `githubAccessToken`). */
 const SECRET_SUFFIXES: readonly string[] = [
-  'password', 'passphrase', 'secret', 'apikey', 'privatekey', 'accesstoken', 'refreshtoken',
+  'password', 'passwd', 'passphrase', 'secret', 'apikey', 'privatekey', 'accesstoken', 'refreshtoken',
 ];
 
 /** Flag-like prefixes: `isSecret`, `hasPassword`, `showPassword`, `HAS_API_KEY`. */
@@ -131,6 +160,15 @@ const FLAG_PREFIXES: readonly string[] = [
   'is', 'has', 'show', 'should', 'need', 'needs', 'require', 'requires', 'allow', 'use',
   'min', 'max', 'num', 'no', 'with', 'without', 'enable', 'enabled', 'disable', 'valid', 'invalid', 'missing',
 ];
+
+/** A password named in full: next to it `newPass` and `userPwd` are passwords as well. */
+const PASSWORD_IN_FULL_RE = /passw(?:or)?d/i;
+const CURRENT_DIRECTORY_RE = /\bgetcwd\b|\bGetwd\b|\bprocess\.cwd\b|\bPath\.cwd\b|\buser\.dir\b|["']PWD["']|\benv\.PWD\b/;
+/** Words before `pass` that count or qualify a run (`firstPass`, `renderPass`, `testPass`). */
+const RUN_WORDS: ReadonlySet<string> = new Set([
+  'first', 'second', 'third', 'last', 'next', 'previous', 'prev', 'final', 'single', 'multi', 'one', 'two', 'per', 'each', 'every', 'nth',
+  'test', 'tests', 'check', 'checks', 'did', 'does', 'can', 'will', 'must', 'total', 'count', 'render', 'shader', 'depth', 'shadow', 'by', 'boarding', 'season', 'to', 'not',
+]);
 
 const MAX_EXPR_LENGTH = 2000;
 const MAX_DEPTH = 6;
@@ -168,6 +206,14 @@ export function isSecretName(name: string): boolean {
   const norm = ws.join('');
   if (SECRET_NAMES.has(norm)) return true;
   return SECRET_SUFFIXES.some((s) => norm.length > s.length && norm.endsWith(s));
+}
+
+/** `newPass`, `db_pwd`, `pwd`: the short forms, for a file that also names a password in full. */
+export function isShortPasswordName(name: string): boolean {
+  const ws = words(name);
+  const last = ws[ws.length - 1];
+  if (last !== 'pass' && last !== 'pwd') return false;
+  return ws.length === 1 || !(FLAG_PREFIXES.includes(ws[0]) || ws.slice(0, -1).some((w) => RUN_WORDS.has(w)));
 }
 
 function isIdentStart(ch: string): boolean {
@@ -399,20 +445,50 @@ function fStringFields(body: string): string[] | null {
   return out;
 }
 
-/** The secret names that reach the log text unchanged through `expr`. */
-export function secretsLogged(expr: string, language = 'typescript', depth = 0): string[] {
+/**
+ * A read by a literal name: a request parameter, a form field, a header, an
+ * environment variable or a setting. `get` alone reads anything (a text by
+ * its key, too), so it needs a receiver that holds a request or settings.
+ */
+const NAMED_READ_ARGS_RE = /^\(\s*(["'])([\w.-]{3,60})\1\s*(?:,[^()]*)?\)$/;
+const NAMED_READERS: ReadonlySet<string> = new Set([
+  'getparameter', 'getheader', 'getenv', 'getproperty', 'formvalue', 'postformvalue', 'postform', 'param', 'queryparam', 'lookupenv',
+]);
+const HOLDS_NAMED_VALUES_RE =
+  /(?:^|\.)_?(?:request|req|args|form|values|params|query|query_params|headers?|cookies|body|json|environ|env|session|config|settings|GET|POST|META|Query\(\)|get_json\(\)|cleaned_data|validated_data)$/i;
+
+function namedRead(e: string): string | null {
+  const open = e.lastIndexOf('(');
+  const name = open < 0 ? undefined : NAMED_READ_ARGS_RE.exec(e.slice(open))?.[2];
+  if (!name) return null;
+  const callee = e.slice(0, open);
+  const method = /(?<![A-Za-z_])[A-Za-z_]+$/.exec(callee)?.[0] ?? '';
+  const receiver = callee.slice(0, callee.length - method.length).replace(/\.$/, '');
+  const reads = NAMED_READERS.has(method.toLowerCase()) || (method.toLowerCase() === 'get' && HOLDS_NAMED_VALUES_RE.test(receiver));
+  return reads ? name.slice(name.lastIndexOf('.') + 1) : null;
+}
+
+/**
+ * The secret names that reach the log text unchanged through `expr`.
+ * `shortNames` also counts `newPass` and `pwd` (see `isShortPasswordName`).
+ */
+export function secretsLogged(expr: string, language = 'typescript', shortNames = false, depth = 0): string[] {
   if (depth > MAX_DEPTH || expr.length > MAX_EXPR_LENGTH) return [];
   const e = stripTransparent(expr);
   if (!e) return [];
-  const recurse = (x: string): string[] => secretsLogged(x, language, depth + 1);
+  const recurse = (x: string): string[] => secretsLogged(x, language, shortNames, depth + 1);
+  const secret = (n: string): boolean => isSecretName(n) || (shortNames && isShortPasswordName(n));
 
   const term = referenceTerminal(e);
-  if (term !== null) return isSecretName(term) ? [term] : [];
+  if (term !== null) return secret(term) ? [term] : [];
+
+  const read = namedRead(e);
+  if (read !== null) return secret(read) ? [read] : [];
 
   if (language === 'java') {
     // A no-argument getter is the field itself: `user.getPassword()`.
     const m = /^(.+)\.get([A-Z][A-Za-z0-9_]*)\(\s*\)$/.exec(e);
-    if (m && referenceTerminal(m[1]) !== null) return isSecretName(m[2]) ? [`get${m[2]}()`] : [];
+    if (m && referenceTerminal(m[1]) !== null) return secret(m[2]) ? [`get${m[2]}()`] : [];
   }
 
   if (language === 'python') {
@@ -474,7 +550,7 @@ export function secretsLogged(expr: string, language = 'typescript', depth = 0):
       if (!entry || entry.startsWith('...') || entry.startsWith('**')) continue;
       const shorthand = referenceTerminal(entry);
       if (shorthand !== null && shorthand === entry) {
-        if (isSecretName(entry)) out.push(entry);
+        if (secret(entry)) out.push(entry);
         continue;
       }
       const colon = topLevelColon(entry);
@@ -556,13 +632,34 @@ function transparentCallArgs(e: string, language: string): string[] | null {
 
 /** The method set and extra receivers a language's log calls use. */
 function loggerShape(language: string): { methods: ReadonlySet<string>; receivers: ReadonlySet<string> } | null {
-  if (isJsLike(language)) return { methods: LOGGER_METHODS, receivers: LOGGER_RECEIVERS };
+  if (isJsLike(language)) return { methods: LOGGER_METHODS, receivers: JS_LOGGER_RECEIVERS };
   if (language === 'java') return { methods: JAVA_LOGGER_METHODS, receivers: LOGGER_RECEIVERS };
   if (language === 'python') {
     return { methods: PYTHON_LOGGER_METHODS, receivers: new Set([...LOGGER_RECEIVERS, ...PYTHON_LOGGER_RECEIVERS]) };
   }
   if (language === 'go') {
     return { methods: GO_LOGGER_METHODS, receivers: new Set([...LOGGER_RECEIVERS, ...GO_LOGGER_RECEIVERS]) };
+  }
+  return null;
+}
+
+/** The console API of Java, Python or Go a call prints to, or null. */
+export function consoleApi(call: CallInfo, language: string): string | null {
+  const method = call.method_name;
+  const receiver = (call.receiver ?? '').trim();
+  if (language === 'java') {
+    return /^System\s*\.\s*(?:out|err)$/.test(receiver) && /^(?:print|println|printf|format)$/.test(method) ? `${receiver}.${method}` : null;
+  }
+  if (language === 'python') {
+    if (!receiver) return method === 'print' ? method : null;
+    return /^sys\.(?:stdout|stderr)$/.test(receiver) && method === 'write' ? `${receiver}.${method}` : null;
+  }
+  if (language === 'go') {
+    if (!receiver) return method === 'println' || method === 'print' ? method : null;
+    if (receiver !== 'fmt') return null;
+    if (/^Print(?:f|ln)?$/.test(method)) return `fmt.${method}`;
+    const out = call.arguments[0]?.expression?.trim();
+    return /^Fprint(?:f|ln)?$/.test(method) && (out === 'os.Stdout' || out === 'os.Stderr') ? `fmt.${method}` : null;
   }
   return null;
 }
@@ -575,8 +672,9 @@ export function logApi(call: CallInfo, language = 'javascript'): string | null {
   if (!shape) return null;
   if (!receiver) return isJsLike(language) && BARE_LOG_FUNCTIONS.has(method) ? method : null;
   if (isJsLike(language) && receiver === 'console') return CONSOLE_METHODS.has(method) ? `console.${method}` : null;
+  if (language === 'go' && ZEROLOG_FIELDS.has(method) && ZEROLOG_EVENT_RE.test(receiver)) return `zerolog.${method}`;
   if (!shape.methods.has(method)) return null;
-  if (shape.receivers.has(receiver)) return `${receiver}.${method}`;
+  if (shape.receivers.has(receiver) || LOGGER_CALL_RE.test(receiver)) return `${receiver}.${method}`;
   const lastDot = receiver.lastIndexOf('.');
   const seg = receiver.slice(lastDot + 1);
   for (const ch of seg) if (!isIdentChar(ch)) return null;
@@ -595,20 +693,22 @@ export class SensitiveDataInLogPass implements AnalysisPass<SensitiveDataInLogRe
   readonly category = 'security' as const;
 
   run(ctx: PassContext): SensitiveDataInLogResult {
-    const { graph, language } = ctx;
+    const { graph, language, code } = ctx;
     const findings: SensitiveDataInLogResult['findings'] = [];
     if (!LANGUAGES.has(language)) return { findings };
     const file = graph.ir.meta.file;
     const seen = new Set<number>();
+    const shortNames = PASSWORD_IN_FULL_RE.test(code) && !CURRENT_DIRECTORY_RE.test(code);
+    const consoleIsLog = !isTestFile(file) && !COMMAND_LINE_RE[language]?.test(code);
 
     for (const call of graph.ir.calls) {
-      const api = logApi(call, language);
+      const api = logApi(call, language) ?? (consoleIsLog ? consoleApi(call, language) : null);
       if (!api) continue;
       const names: string[] = [];
       for (const arg of call.arguments) {
         const expr = arg.expression ?? '';
         if (!expr) continue;
-        for (const n of secretsLogged(expr, language)) if (!names.includes(n)) names.push(n);
+        for (const n of secretsLogged(expr, language, shortNames)) if (!names.includes(n)) names.push(n);
       }
       if (names.length === 0) continue;
       const line = call.location.line;
