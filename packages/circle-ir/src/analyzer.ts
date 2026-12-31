@@ -234,6 +234,7 @@ import { WeakPasswordHashPass } from './analysis/passes/weak-password-hash-pass.
 import { WeakPasswordEncodingPass } from './analysis/passes/weak-password-encoding-pass.js';
 import { InfoDisclosureStacktracePass } from './analysis/passes/info-disclosure-stacktrace-pass.js';
 import { UnrestrictedFileUploadPass } from './analysis/passes/unrestricted-file-upload-pass.js';
+import { UncontrolledResourceConsumptionPass } from './analysis/passes/uncontrolled-resource-consumption-pass.js';
 import { MissingSanitizerGatePass } from './analysis/passes/missing-sanitizer-gate-pass.js';
 import { InsecureDeserializationConfigPass } from './analysis/passes/insecure-deserialization-config-pass.js';
 import { UnsafeFormatterDeserializePass } from './analysis/passes/unsafe-formatter-deserialize-pass.js';
@@ -363,6 +364,14 @@ export interface AnalyzerOptions {
    * and Dockerfiles (`isDeploymentResourceFile`). Default: false.
    */
   deploymentFiles?: boolean;
+
+  /**
+   * Opt into the CWE-400 uncontrolled resource consumption detector
+   * (`uncontrolled-resource-consumption`: missing/disabled upload and body
+   * size limits, and request-sized allocations without an upper-bound guard).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  uncontrolledResourceConsumption?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1936,6 +1945,9 @@ async function analyzeFile(
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
+  if (options.uncontrolledResourceConsumption === true && !disabledPasses.has('uncontrolled-resource-consumption')) {
+    pipeline.add(new UncontrolledResourceConsumptionPass());
+  }
   if (!disabledPasses.has('missing-sanitizer-gate')) pipeline.add(new MissingSanitizerGatePass());
   if (!disabledPasses.has('insecure-deserialization-config')) pipeline.add(new InsecureDeserializationConfigPass());
   if (!disabledPasses.has('unsafe-formatter-deserialize')) pipeline.add(new UnsafeFormatterDeserializePass());
