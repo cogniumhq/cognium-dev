@@ -39,10 +39,9 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
-import { guardKind } from './missing-auth-middleware-pass.js';
+import { guardKind, middlewareName, type MissingAuthMiddlewareResult } from './missing-auth-middleware-pass.js';
 
 const ROUTE_METHODS: ReadonlySet<string> = new Set(['get', 'post', 'put', 'patch', 'delete', 'all']);
-const MUTATING_METHODS: ReadonlySet<string> = new Set(['post', 'put', 'patch', 'delete']);
 
 /** Path segments that name a route meant to be reachable without a session. */
 const PUBLIC_SEGMENTS: ReadonlySet<string> = new Set([
@@ -85,9 +84,6 @@ function resourceOf(path: string): string {
   return '';
 }
 
-function hasParamSegment(path: string): boolean {
-  return path.split('/').some(s => s.startsWith(':') && s.length > 1);
-}
 
 function isPublicPath(path: string): boolean {
   const segs = path.split('/').map(s => s.trim().toLowerCase()).filter(s => s !== '');
@@ -108,6 +104,25 @@ function mayBeAuthMiddleware(expr: string): boolean {
   const e = expr.trim();
   if (e === '' || e.includes('=>') || /^(?:async\s+)?(?:function\b|\()/.test(e)) return false;
   return AUTH_HINT.test(e);
+}
+
+/**
+ * A .use(...) argument that is an authentication guard.
+ * Known guard names count, and so do auth-looking names such as authenticateToken.
+ * Session setup does not: session(...) and passport.session() contain "session"
+ * but do not check the caller, and they appear in most Express entry files.
+ */
+function useArgLooksLikeAuth(expr: string): boolean {
+  const e = expr.trim();
+  if (e.startsWith("'") || e.startsWith('"') || e.startsWith(String.fromCharCode(96))) return false;
+  if (guardKind(e) !== null) return true;
+  const last = middlewareName(e);
+  if (last === null) return false;
+  if (/(?:router|routes|route|controller|limiter|strategy)$/i.test(last)) return false;
+  if (/^csrf/i.test(last)) return false;
+  if (!AUTH_HINT.test(last)) return false;
+  if (/session/i.test(last) && !/auth|token|jwt|login|apikey|api_key|signed/i.test(last)) return false;
+  return true;
 }
 
 function checksCallerItself(text: string): boolean {
@@ -182,23 +197,6 @@ function routeOf(call: CallInfo): Route | null {
   };
 }
 
-/** Lines that `missing-auth-middleware` reports in this file (its own shape, recomputed). */
-function missingAuthLines(routes: Route[], lines: string[]): Set<number> {
-  const out = new Set<number>();
-  if (routes.length < 2) return out;
-  for (const r of routes) {
-    if (r.guard !== null || r.middlewareCount > 0) continue;
-    if (!MUTATING_METHODS.has(r.method) || !hasParamSegment(r.path) || r.resource === '') continue;
-    const sibling = routes.find(s =>
-      s !== r && s.receiver === r.receiver && s.resource === r.resource && s.guard === 'authn');
-    if (!sibling) continue;
-    const handlerText = isIdentifier(r.handler) ? sameFileFunctionText(lines, r.handler) ?? '' : r.handler;
-    if (checksCallerItself(handlerText)) continue;
-    out.add(r.call.location.line);
-  }
-  return out;
-}
-
 export interface ExpressRouteWithoutAuthResult {
   findings: Array<{ line: number; route: string; guardedBy: string }>;
 }
@@ -215,14 +213,26 @@ export class ExpressRouteWithoutAuthPass implements AnalysisPass<ExpressRouteWit
 
     for (const c of calls) {
       if (c.method_name !== 'use') continue;
+      const receiver = (c.receiver ?? '').trim();
+      if (receiver === 'passport' || receiver.includes('interceptors')) continue;
+      // A known guard name counts on any other receiver, including a chained
+      // router.use(...).use(requireAuth) and this.app.use(requireAuth).
       if (c.arguments.some(a => guardKind(a.expression ?? '') !== null)) return { findings };
+      if (!isIdentifier(receiver)) continue;
+      if (c.arguments.some(a => useArgLooksLikeAuth(a.expression ?? ''))) return { findings };
     }
 
     const routes = calls.map(routeOf).filter((r): r is Route => r !== null);
     if (routes.length < 2) return { findings };
     const lines = code.split('\n');
     const file = graph.ir.meta.file;
-    const alreadyReported = missingAuthLines(routes, lines);
+    // Skip a line only when missing-auth-middleware actually ran and reported it.
+    // If that pass is disabled, this pass reports the line itself.
+    const alreadyReported = new Set<number>();
+    if (ctx.hasResult('missing-auth-middleware')) {
+      const prev = ctx.getResult<MissingAuthMiddlewareResult>('missing-auth-middleware');
+      for (const f of prev.findings ?? []) alreadyReported.add(f.line);
+    }
     const seen = new Set<number>();
 
     // A guarded catch-all route can protect the routes written after it.

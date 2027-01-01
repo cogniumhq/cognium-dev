@@ -283,4 +283,104 @@ def show(id):
       expect(hits(r).map((f) => f.line)).toEqual(flagLines(code));
     });
   });
+
+    it('quiet when router.use carries an authentication name the guard list does not know', async () => {
+      const code = [
+        "router.use(authenticateToken);",
+        "router.get('/notes/:id', requireAuth, showNote);",
+        "router.get('/notes', listNotes);",
+        '',
+      ].join('\n');
+      const r = await analyze(code, 'notes.js', 'javascript', on);
+      expect(hits(r)).toHaveLength(0);
+    });
+
+    it('still reports when the file only sets up session middleware', async () => {
+      const code = [
+        "app.use(session({ secret: 'x' }));",
+        "app.use(passport.session());",
+        "app.get('/notes/:id', requireAuth, showNote);",
+        "app.get('/notes', listNotes); // FLAG",
+        '',
+      ].join('\n');
+      const r = await analyze(code, 'notes.js', 'javascript', on);
+      expect(hits(r).map((f) => f.line)).toEqual(flagLines(code));
+    });
+
+    it('reports a line missing-auth-middleware would report when that pass is disabled', async () => {
+      const code = fixture('missing-auth-middleware-express/vulnerable.js');
+      const r = await analyze(code, 'vulnerable.js', 'javascript', {
+        expressRouteWithoutAuth: true,
+        disabledPasses: ['missing-auth-middleware'],
+      });
+      expect(hits(r).map((f) => f.line)).toEqual([12]);
+      expect(missingAuth(r)).toHaveLength(0);
+    });
+
+    it('quiet when a catch-all has an authentication-looking middleware before the handler', async () => {
+      const code = [
+        "app.all('/api/*', authenticateToken, next);",
+        "app.get('/api/notes/:id', requireAuth, showNote);",
+        "app.get('/api/notes', listNotes);",
+        '',
+      ].join('\n');
+      const r = await analyze(code, 'app.js', 'javascript', on);
+      expect(hits(r)).toHaveLength(0);
+    });
+
+    it('quiet for forgotpw and resetpw routes', async () => {
+      const code = [
+        "router.get('/notes/:id', requireAuth, showNote);",
+        "router.get('/forgotpw', forgot);",
+        "router.get('/resetpw', reset);",
+        "router.get('/notes', listNotes); // FLAG",
+        '',
+      ].join('\n');
+      const r = await analyze(code, 'notes.js', 'javascript', on);
+      expect(hits(r).map((f) => f.line)).toEqual(flagLines(code));
+    });
+
+  it('still reports when a mounted auth router or cors options mention authentication', async () => {
+    const code = [
+      "app.use('/api/auth', authRoutes);",
+      "app.use(cors({ allowedHeaders: ['Authorization'] }));",
+      "router.get('/notes/:id', requireAuth, showNote);",
+      "router.get('/notes', listNotes); // FLAG",
+      '',
+    ].join('\n');
+    const r = await analyze(code, 'notes.js', 'javascript', on);
+    expect(hits(r).map((f) => f.line)).toEqual(flagLines(code));
+  });
+
+  it('still reports when a .use argument looks like auth but is not a guard', async () => {
+    const prefixes = [
+      "app.use('/auth', authRoute);",
+      "app.use('/auth', authController);",
+      "app.use('/api/auth', authLimiter);",
+      "app.use(loginLimiter);",
+      "app.use(sessionMiddleware);",
+      "app.use(sessions({}));",
+      "passport.use(jwtStrategy);",
+      "api.interceptors.request.use(addAuthToken);",
+      "app.use(csrfToken);",
+    ];
+    for (const prefix of prefixes) {
+      const code = [prefix, "router.get('/notes/:id', requireAuth, showNote);", "router.get('/notes', listNotes); // FLAG", ''].join('\n');
+      const r = await analyze(code, 'notes.js', 'javascript', on);
+      expect(hits(r).map((f) => f.line), prefix).toEqual(flagLines(code));
+    }
+  });
+
+  it('quiet when a known guard is on a chained or member .use', async () => {
+    const prefixes = [
+      "const r2 = express.Router().use(requireAuth);",
+      "router.use(cors()).use(requireAuth);",
+      "this.app.use(requireAuth);",
+    ];
+    for (const prefix of prefixes) {
+      const code = [prefix, "router.get('/notes/:id', requireAuth, showNote);", "router.get('/notes', listNotes);", ''].join('\n');
+      const r = await analyze(code, 'notes.js', 'javascript', on);
+      expect(hits(r), prefix).toHaveLength(0);
+    }
+  });
 });
