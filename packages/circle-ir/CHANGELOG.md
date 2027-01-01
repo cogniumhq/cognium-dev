@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Opt-in Express CORS allow-list detector (`express-cors-allow-list`, CWE-942).** Off by default behind `AnalyzerOptions.expressCorsAllowList`; default scan output is unchanged. For JavaScript / TypeScript, it reports a call to the cors package that does not restrict origins to an allow-list: `cors()` or `cors({})`, `origin: true`, or `origin: '*'`. It stays quiet for an explicit origin, an array of origins, `origin: false`, a function, and a file that does not load the cors package.
+
 - **Deployment files are read on request (`AnalyzerOptions.deploymentFiles`, off by default).** With it, `resources` may hold Kubernetes manifests, Helm values, private key files, JSON key sets, nginx configurations and Dockerfiles; `isDeploymentResourceFile` names those that `isProjectResourceFile` does not list. Reported are `hardcoded-credential` (CWE-798, and CWE-321 for a private key), `build-secret-in-image` (CWE-538), `weak-tls-version` (CWE-327), `tls-verification-disabled` (CWE-295) and `directory-listing` (CWE-548). A setting that names a secret (`existingSecret`, `userPasswordKey: password`, `secretKey: SMTP_PASSWORD`) is left out.
 - **`isScannableConfigResource` is exported**, so that a caller can say which settings files were passed over.
 
