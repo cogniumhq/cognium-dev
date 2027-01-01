@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Opt-in C# action without authentication detector (`csharp-action-without-auth`, CWE-306).** Off by default behind `AnalyzerOptions.csharpActionWithoutAuth`; default scan output is unchanged. For C#, it reports a public state-changing action with no [Authorize] when another action in the same class has [Authorize].
+
 - **Deployment files are read on request (`AnalyzerOptions.deploymentFiles`, off by default).** With it, `resources` may hold Kubernetes manifests, Helm values, private key files, JSON key sets, nginx configurations and Dockerfiles; `isDeploymentResourceFile` names those that `isProjectResourceFile` does not list. Reported are `hardcoded-credential` (CWE-798, and CWE-321 for a private key), `build-secret-in-image` (CWE-538), `weak-tls-version` (CWE-327), `tls-verification-disabled` (CWE-295) and `directory-listing` (CWE-548). A setting that names a secret (`existingSecret`, `userPasswordKey: password`, `secretKey: SMTP_PASSWORD`) is left out.
 - **`isScannableConfigResource` is exported**, so that a caller can say which settings files were passed over.
 

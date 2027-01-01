@@ -249,6 +249,7 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { CsharpActionWithoutAuthPass } from './analysis/passes/csharp-action-without-auth-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -363,6 +364,13 @@ export interface AnalyzerOptions {
    * and Dockerfiles (`isDeploymentResourceFile`). Default: false.
    */
   deploymentFiles?: boolean;
+
+  /**
+   * Opt into the C# action without authentication detector (csharp-action-without-auth,
+   * CWE-306).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  csharpActionWithoutAuth?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1929,6 +1937,9 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.csharpActionWithoutAuth === true && !disabledPasses.has('csharp-action-without-auth')) {
+    pipeline.add(new CsharpActionWithoutAuthPass());
+  }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
   if (!disabledPasses.has('csrf-samesite-none-session')) pipeline.add(new CsrfSameSiteNoneSessionPass());
