@@ -1,0 +1,102 @@
+import { describe, it, expect, beforeAll } from 'vitest';
+import { initAnalyzer, analyze } from '../../../src/analyzer.js';
+
+beforeAll(async () => { await initAnalyzer(); });
+
+const RULE = 'django-view-without-auth';
+const hits = (r: Awaited<ReturnType<typeof analyze>>) => (r.findings ?? []).filter((f) => f.rule_id === RULE);
+const on = { djangoViewWithoutAuth: true };
+const run = async (code: string, file = 'notes/views.py') => hits(await analyze(code, file, 'python', on));
+
+const HEAD = [
+  'from django.contrib.auth.decorators import login_required',
+  'from django.views.decorators.http import require_POST, require_http_methods',
+  'from .models import Note',
+  '',
+];
+
+const views = [
+  ...HEAD,
+  '@login_required',
+  'def note_detail(request, pk):',
+  '    return render(request, "note.html", {"note": Note.objects.get(pk=pk)})',
+  '',
+  '@require_POST',
+  'def note_delete(request, pk):',
+  '    Note.objects.filter(pk=pk).delete()',
+  '    return redirect("notes")',
+  '',
+].join('\n');
+
+describe('DjangoViewWithoutAuthPass (pass 144, CWE-306, opt-in)', () => {
+  it('emits nothing when the option is omitted', async () => {
+    expect(hits(await analyze(views, 'notes/views.py', 'python'))).toHaveLength(0);
+  });
+
+  it('respects disabledPasses when the option is on', async () => {
+    const r = await analyze(views, 'notes/views.py', 'python', { ...on, disabledPasses: [RULE] });
+    expect(hits(r)).toHaveLength(0);
+  });
+
+  it('reports a @require_POST view beside a @login_required view', async () => {
+    const f = await run(views);
+    expect(f.map((x) => x.line)).toEqual([10]);
+    expect(f[0].cwe).toBe('CWE-306');
+    expect(f[0].evidence).toMatchObject({ view: 'note_delete', guardedSibling: 'note_detail' });
+  });
+
+  it('reads require_http_methods and a request.method branch, and guards of several kinds', async () => {
+    const code = [
+      ...HEAD,
+      '@permission_required("notes.change_note")',
+      'def a(request): ...',
+      '@require_http_methods(["GET", "POST"])',
+      'def b(request): ...',
+      '@require_http_methods(["GET"])',
+      'def c(request): ...',
+      'def d(request, pk):',
+      '    if request.method == "POST":',
+      '        Note.objects.filter(pk=pk).update(done=True)',
+      '    return redirect("notes")',
+      '@user_passes_test(lambda u: u.is_staff)',
+      '@require_POST',
+      'def e(request): ...',
+      '',
+    ].join('\n');
+    expect((await run(code)).map((x) => x.line)).toEqual([8, 11]);
+  });
+
+  it('stays quiet when no view is guarded, or only reads lack a guard', async () => {
+    expect(await run(views.replace('@login_required\n', ''))).toHaveLength(0);
+    const reads = [...HEAD, '@login_required', 'def a(request): ...', 'def b(request): ...', ''].join('\n');
+    expect(await run(reads)).toHaveLength(0);
+  });
+
+  it('stays quiet when the view checks the caller, reads a password, or has an unknown decorator', async () => {
+    for (const check of [
+      '    if not request.user.is_authenticated: return redirect("login")',
+      '    if not request.user.has_perm("notes.delete_note"): raise PermissionDenied',
+      '    return HttpResponseForbidden()',
+      '    pw = request.POST["password"]',
+    ]) {
+      expect(await run(views.replace('    Note.objects.filter(pk=pk).delete()', `${check}\n    Note.objects.filter(pk=pk).delete()`)), check).toHaveLength(0);
+    }
+    expect(await run(views.replace('@require_POST', '@csrf_exempt\n@require_POST'))).toHaveLength(0);
+    expect(await run(views.replace('@require_POST', '@owner_required\n@require_POST'))).toHaveLength(0);
+    expect((await run(views.replace('@require_POST', '@never_cache\n@require_POST'))).length).toBe(1);
+  });
+
+  it('stays quiet for public names, tests and migrations, and non-Django Python', async () => {
+    for (const name of ['signup', 'login_view', 'password_reset', 'stripe_webhook', 'register']) {
+      expect(await run(views.replace('def note_delete(', `def ${name}(`)), name).toHaveLength(0);
+    }
+    expect(await run(views, 'notes/tests/test_views.py')).toHaveLength(0);
+    expect(await run(views, 'notes/migrations/0002_x.py')).toHaveLength(0);
+    expect(await run(views.replace(/django/g, 'other'))).toHaveLength(0);
+  });
+
+  it('ignores methods of classes (only module-level views are read)', async () => {
+    const code = views + 'class NoteView(View):\n    def post(self, request):\n        pass\n';
+    expect((await run(code)).map((x) => x.line)).toEqual([10]);
+  });
+});
