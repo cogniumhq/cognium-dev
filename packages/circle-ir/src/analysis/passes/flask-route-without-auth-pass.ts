@@ -35,9 +35,10 @@
  *   - The handler checks the caller itself: `current_user.is_authenticated`,
  *     the signed-in user in `session` (read or tested with `in`) or `g.user`, `verify_jwt_in_request()`,
  *     `get_jwt_identity()`, the `Authorization` header, `abort(401)` /
- *     `abort(403)` or a `401` / `403` answer.
+ *     `abort(403)` or a `401` / `403` answer; or it reads a `password` field,
+ *     as a sign-up or sign-in does (`POST /users` of an API).
  *   - A path public by name (`/login`, `/register`, `/signup`, `/token`,
- *     `/forgot-password`, `/webhooks/...`, `/health`, …).
+ *     `/forgot-password`, `/setup`, `/webhooks/...`, `/health`, …).
  *   - Test files, and Python files that do not name `flask`.
  *
  * Known limits: a blueprint guarded in another file (a `before_request` there)
@@ -64,7 +65,10 @@ const HARMLESS_DECORATOR_RE =
   /^(limit|cached|memoize|exempt|crossorigin|swagfrom|doc|expect|expects|marshalwith|response|input|output|usekwargs|useargs|validate|arguments|timeit|compress|nocache|jsonify)$/;
 
 const PUBLIC_PATH_RE =
-  /(^|\/)(login|logout|signin|sign-in|sign_in|signup|sign-up|sign_up|register|token|refresh|auth|oauth|oauth2|callback|forgot-password|forgot_password|reset-password|reset_password|password-reset|password_reset|password-recovery|password_recovery|recover-password|recover_password|recovery|verify|verify-email|verify_email|confirm|activate|webhook|webhooks|health|healthz|ready|readyz|public|contact|subscribe|unsubscribe)(\/|$|<)/i;
+  /(^|\/)(login|logout|signin|sign-in|sign_in|signup|sign-up|sign_up|register|token|refresh|auth|oauth|oauth2|callback|forgot-password|forgot_password|reset-password|reset_password|password-reset|password_reset|password-recovery|password_recovery|recover-password|recover_password|recovery|verify|verify-email|verify_email|confirm|activate|webhook|webhooks|health|healthz|ready|readyz|public|contact|subscribe|unsubscribe|setup|install)(\/|$|<)/i;
+
+/** A handler that reads a password from the request is a sign-up or sign-in flow. */
+const READS_PASSWORD_RE = /["'](?:password|passwd|new_password)["']/;
 
 const SELF_CHECK_RE =
   /current_user\.is_(?:authenticated|anonymous)|is_authenticated|["'](?:user|uid|user_id|userid|username|logged_in|account_id)["']\s+(?:not\s+)?in\s+session\b|session(?:\.get\(\s*|\s*\[\s*)["'](?:user|uid|user_id|userid|username|logged_in|account_id)["']|\bg\.user\b|verify_jwt_in_request|get_jwt_identity|request\.headers(?:\.get)?\s*[([]\s*["'](?:authorization|x-api-key)|abort\(\s*40[13]\b|status(?:_code)?\s*=\s*40[13]\b|\breturn\b[^\n]*,\s*40[13]\b/i;
@@ -211,7 +215,7 @@ export class FlaskRouteWithoutAuthPass implements AnalysisPass<FlaskRouteWithout
       if (PUBLIC_PATH_RE.test(r.path)) continue;
       const sibling = routes.find(s => s !== r && s.receiver === r.receiver && s.guarded);
       if (!sibling) continue;
-      if (SELF_CHECK_RE.test(r.body)) continue;
+      if (SELF_CHECK_RE.test(r.body) || READS_PASSWORD_RE.test(r.body)) continue;
       const route = `${changing.join(',')} ${r.path}`;
       const siblingRoute = `${sibling.methods.join(',')} ${sibling.path}`;
       findings.push({ line: r.line, route, guardedBy: siblingRoute });

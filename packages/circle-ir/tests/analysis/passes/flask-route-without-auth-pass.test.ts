@@ -136,6 +136,7 @@ describe('FlaskRouteWithoutAuthPass (pass 143, CWE-306, opt-in)', () => {
       '    token = request.headers.get("Authorization")',
       '    abort(403)',
       '    return {"error": "no"}, 401',
+      '    if "password" not in data: return bad_request("password")',
     ]) {
       const code = notes.replace('    db.delete(nid)', `${check}\n    db.delete(nid)`);
       expect(await run(code), check).toHaveLength(0);
@@ -143,7 +144,7 @@ describe('FlaskRouteWithoutAuthPass (pass 143, CWE-306, opt-in)', () => {
   });
 
   it('stays quiet for public paths by name', async () => {
-    for (const p of ['/login', '/register', '/auth/token', '/signup', '/forgot-password', '/reset-password/<token>', '/webhooks/stripe', '/health', '/verify/<code>']) {
+    for (const p of ['/login', '/register', '/auth/token', '/signup', '/forgot-password', '/reset-password/<token>', '/webhooks/stripe', '/health', '/verify/<code>', '/setup']) {
       const code = notes.replace('@bp.route("/notes/<int:nid>", methods=["DELETE"])', `@bp.route("${p}", methods=["POST"])`);
       expect(await run(code), p).toHaveLength(0);
     }
