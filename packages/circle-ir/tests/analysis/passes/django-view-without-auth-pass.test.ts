@@ -51,16 +51,16 @@ describe('DjangoViewWithoutAuthPass (pass 144, CWE-306, opt-in)', () => {
       '@permission_required("notes.change_note")',
       'def a(request): ...',
       '@require_http_methods(["GET", "POST"])',
-      'def b(request): ...',
+      'def b(request): Note.objects.create(text="x")',
       '@require_http_methods(["GET"])',
-      'def c(request): ...',
+      'def c(request): Note.objects.create(text="x")',
       'def d(request, pk):',
       '    if request.method == "POST":',
       '        Note.objects.filter(pk=pk).update(done=True)',
       '    return redirect("notes")',
       '@user_passes_test(lambda u: u.is_staff)',
       '@require_POST',
-      'def e(request): ...',
+      'def e(request): Note.objects.all().delete()',
       '',
     ].join('\n');
     expect((await run(code)).map((x) => x.line)).toEqual([8, 11]);
@@ -109,6 +109,24 @@ describe('DjangoViewWithoutAuthPass (pass 144, CWE-306, opt-in)', () => {
     const notRequired = views.replace('@require_POST', '@login_not_required\n@require_POST');
     expect(await run(notRequired)).toHaveLength(0);
     expect(await run(`# MIDDLEWARE has LoginRequiredMiddleware\n${views}`)).toHaveLength(0);
+  });
+
+  it('stays quiet for a POST that writes nothing, and for a helper that a view of the file calls', async () => {
+    const preview = views.replace('    Note.objects.filter(pk=pk).delete()\n', '    form = PreviewForm(request.POST)\n');
+    expect(await run(preview)).toHaveLength(0);
+    const helper = [
+      ...HEAD,
+      'def note_form(request, note):',
+      '    if request.method == "POST":',
+      '        note.save()',
+      '    return render(request, "form.html")',
+      '',
+      '@login_required',
+      'def note_add(request):',
+      '    return note_form(request, Note())',
+      '',
+    ].join('\n');
+    expect(await run(helper)).toHaveLength(0);
   });
 
   it('ignores methods of classes (only module-level views are read)', async () => {
