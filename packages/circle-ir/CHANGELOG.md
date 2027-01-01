@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Opt-in Next.js route handler without authentication detector (`nextjs-route-without-auth`, pass 147, CWE-306).** Off by default behind `AnalyzerOptions.nextjsRouteWithoutAuth`; default scan output is unchanged. For Next.js App Router route files, it reports a handler that changes data with no session check when another handler of the same file checks one. Issue #2084.
 - **Opt-in Django view without authentication detector (`django-view-without-auth`, pass 144, CWE-306).** Off by default behind `AnalyzerOptions.djangoViewWithoutAuth`; default scan output is unchanged. For Django function views, it reports a view that changes state with no authentication decorator when another view in the same file has one. Issue #2077.
 - **Opt-in Flask route without authentication detector (`flask-route-without-auth`, pass 143, CWE-306).** Off by default behind `AnalyzerOptions.flaskRouteWithoutAuth`; default scan output is unchanged. For Python Flask, it reports a state-changing route with no authentication decorator when another route on the same app or blueprint has one. Issue #2075.
 - **Opt-in FastAPI route without authentication detector (`fastapi-route-without-auth`, pass 142, CWE-306).** Off by default behind `AnalyzerOptions.fastapiRouteWithoutAuth`; default scan output is unchanged. For Python FastAPI, it reports a state-changing route with no authentication dependency when another route on the same router has one. Issue #2073.
