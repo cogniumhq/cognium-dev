@@ -131,7 +131,7 @@ describe('FastapiRouteWithoutAuthPass (pass 142, CWE-306, opt-in)', () => {
   });
 
   it('does not take a name that ends in a noun of data for a guard, though an authentication word comes first', async () => {
-    for (const dep of ['get_token_count', 'verify_signature_format', 'admin_settings', 'token_usage', 'get_scope_list', 'role_cache']) {
+    for (const dep of ['get_token_count', 'verify_signature_format', 'admin_settings', 'token_usage', 'get_scope_list', 'role_cache', 'getTokenCount']) {
       const code = [
         ...HEAD,
         '@router.get("/a")',
@@ -144,7 +144,8 @@ describe('FastapiRouteWithoutAuthPass (pass 142, CWE-306, opt-in)', () => {
       expect(await run(code), dep).toHaveLength(0);
     }
     // Guards are still guards.
-    for (const dep of ['verify_token', 'get_current_admin', 'require_scope', 'valid_api_key']) {
+    // A noun only at the end of a word is not the last word: `verify_account`, `verify_jwt_blocklist`, `verifyAccount`.
+    for (const dep of ['verify_token', 'get_current_admin', 'require_scope', 'valid_api_key', 'verify_account', 'verifyAccount', 'verify_jwt_blocklist', 'check_token_version']) {
       const code = items.replace('Depends(get_current_user)', `Depends(${dep})`);
       expect((await run(code)).map((x) => x.line), dep).toEqual([10]);
     }
