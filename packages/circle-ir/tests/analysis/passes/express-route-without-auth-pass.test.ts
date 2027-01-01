@@ -383,4 +383,17 @@ def show(id):
       expect(hits(r), prefix).toHaveLength(0);
     }
   });
+
+  it('quiet when an auth-looking middleware is on a chained or member .use', async () => {
+    const prefixes = [
+      "this.app.use(authenticateToken);",
+      "router.use(cors()).use(authenticateToken);",
+      "const r2 = express.Router().use(authenticateToken);",
+    ];
+    for (const prefix of prefixes) {
+      const code = [prefix, "router.get('/notes/:id', requireAuth, showNote);", "router.get('/notes', listNotes);", ''].join('\n');
+      const r = await analyze(code, 'notes.js', 'javascript', on);
+      expect(hits(r), prefix).toHaveLength(0);
+    }
+  });
 });

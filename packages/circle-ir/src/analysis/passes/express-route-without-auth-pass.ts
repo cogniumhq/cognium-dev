@@ -22,15 +22,17 @@
  * `missing-auth-middleware` uses (`guardKind`).
  *
  * Abstains (no finding) when:
- *   - any `.use(...)` in the file carries an authentication or role middleware
- *     (router-level guards and their order are not modelled);
+ *   - any `.use(...)` in the file carries an authentication or role middleware,
+ *     or an authentication-looking middleware name, except session setup,
+ *     mounted routers, limiters, strategies, csrf, and .use on passport or
+ *     an interceptor (router-level guards and their order are not modelled);
  *   - the router of the route has no route with an authentication middleware;
  *   - the handler (inline, or a function declared in the file) checks the
  *     caller itself (`req.user`, `req.session`, 401 / 403, ...);
  *   - the path is public by name (`/`, login, logout, signin, signup,
  *     register, health, healthz, status, ping, metrics, webhook(s), auth,
  *     oauth, password reset / forgot, docs, static, public, assets, favicon);
- *   - `missing-auth-middleware` already reports the same line;
+ *   - `missing-auth-middleware` ran and already reports the same line;
  *   - any catch-all route in the file is guarded, or has an authentication-looking
  *     name (order and router are not checked); a catch-all route is never reported;
  *   - a route's middleware name looks like authentication (auth, token, jwt,
@@ -218,7 +220,6 @@ export class ExpressRouteWithoutAuthPass implements AnalysisPass<ExpressRouteWit
       // A known guard name counts on any other receiver, including a chained
       // router.use(...).use(requireAuth) and this.app.use(requireAuth).
       if (c.arguments.some(a => guardKind(a.expression ?? '') !== null)) return { findings };
-      if (!isIdentifier(receiver)) continue;
       if (c.arguments.some(a => useArgLooksLikeAuth(a.expression ?? ''))) return { findings };
     }
 
