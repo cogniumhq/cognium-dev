@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Opt-in Flask route without authentication detector (`flask-route-without-auth`, pass 143, CWE-306).** Off by default behind `AnalyzerOptions.flaskRouteWithoutAuth`; default scan output is unchanged. For Python Flask, it reports a state-changing route with no authentication decorator when another route on the same app or blueprint has one. Issue #2075.
+- **Opt-in FastAPI route without authentication detector (`fastapi-route-without-auth`, pass 142, CWE-306).** Off by default behind `AnalyzerOptions.fastapiRouteWithoutAuth`; default scan output is unchanged. For Python FastAPI, it reports a state-changing route with no authentication dependency when another route on the same router has one. Issue #2073.
 
 - **Deployment files are read on request (`AnalyzerOptions.deploymentFiles`, off by default).** With it, `resources` may hold Kubernetes manifests, Helm values, private key files, JSON key sets, nginx configurations and Dockerfiles; `isDeploymentResourceFile` names those that `isProjectResourceFile` does not list. Reported are `hardcoded-credential` (CWE-798, and CWE-321 for a private key), `build-secret-in-image` (CWE-538), `weak-tls-version` (CWE-327), `tls-verification-disabled` (CWE-295) and `directory-listing` (CWE-548). A setting that names a secret (`existingSecret`, `userPasswordKey: password`, `secretKey: SMTP_PASSWORD`) is left out.
 - **`isScannableConfigResource` is exported**, so that a caller can say which settings files were passed over.

@@ -249,6 +249,7 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-without-auth-pass.js';
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
@@ -364,6 +365,9 @@ export interface AnalyzerOptions {
    * and Dockerfiles (`isDeploymentResourceFile`). Default: false.
    */
   deploymentFiles?: boolean;
+
+  /** Opt into fastapi-route-without-auth (pass 142, CWE-306). Default: false. */
+  fastapiRouteWithoutAuth?: boolean;
 
   /** Opt into flask-route-without-auth (pass 143, CWE-306). Default: false. */
   flaskRouteWithoutAuth?: boolean;
@@ -1933,6 +1937,9 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.fastapiRouteWithoutAuth === true && !disabledPasses.has('fastapi-route-without-auth')) {
+    pipeline.add(new FastapiRouteWithoutAuthPass());
+  }
   if (options.flaskRouteWithoutAuth === true && !disabledPasses.has('flask-route-without-auth')) {
     pipeline.add(new FlaskRouteWithoutAuthPass());
   }
