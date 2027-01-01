@@ -66,6 +66,28 @@ describe('FastapiRouteWithoutAuthPass (pass 142, CWE-306, opt-in)', () => {
     expect((await run(code)).map((x) => x.line)).toEqual([16]);
   });
 
+  it('reads a security scheme bound in the file and its credentials type', async () => {
+    const code = [
+      'from fastapi import FastAPI, Depends',
+      'from fastapi.security import HTTPBasic, HTTPBasicCredentials, HTTPBearer',
+      'app = FastAPI()',
+      'security = HTTPBasic()',
+      'bearer = HTTPBearer(auto_error=True)',
+      '@app.get("/me")',
+      'def me(credentials: HTTPBasicCredentials = Depends(security)): ...',
+      '@app.post("/a")',
+      'def a(c=Depends(bearer)): ...',
+      '@app.post("/b")',
+      'def b(c=Depends(security)): ...',
+      '@app.delete("/c/{id}")',
+      'def c(id: int): ...',
+      '',
+    ].join('\n');
+    const f = await run(code, 'main.py');
+    expect(f.map((x) => x.line)).toEqual([12]);
+    expect(f[0].evidence).toMatchObject({ guardedSibling: 'GET /me' });
+  });
+
   it('counts a current_user parameter or a Current…User type as a guard (an imported alias)', async () => {
     const code = [
       'from fastapi import APIRouter, Depends',

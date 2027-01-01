@@ -23,6 +23,10 @@
  *
  * A route is guarded by, in its decorator or its signature:
  *   - `Security(...)` of any name;
+ *   - `Depends(<name>)` where `<name>` is bound in the file to one of FastAPI's
+ *     security schemes (`security = HTTPBasic()`, `HTTPBearer()`,
+ *     `OAuth2PasswordBearer(...)`, `APIKeyHeader(...)`, …), or a parameter typed
+ *     `HTTPBasicCredentials` / `HTTPAuthorizationCredentials`;
  *   - `Depends(<name>)` where the last name of `<name>` is an authentication or
  *     role name (`get_current_user`, `verify_token`, `oauth2_scheme`,
  *     `require_admin`, `api_key_auth`, …), in a parameter default, in
@@ -68,6 +72,18 @@ const AUTH_DEP_RE =
   /currentuser|activeuser|superuser|getuser|requireuser|authuser|userfromtoken|auth(?!or)|token|login|jwt|apikey|oauth|bearer|verify|admin|permission|role|scope|principal|credential|identity|signedin|loggedin|guard|protect/;
 /** Dependencies that are not about the caller, although a name above might match. */
 const NOT_AUTH_DEP_RE = /^(getdb|db|getsession|session|getsettings|settings|pagination|paginate)$/;
+
+/** FastAPI's security schemes: a name bound to one in the file is an authentication dependency. */
+const SCHEME_CTOR_RE =
+  /^(\w+)\s*(?::\s*[\w.]+\s*)?=\s*(?:\w+\.)*(?:HTTPBasic|HTTPBearer|HTTPDigest|OAuth2PasswordBearer|OAuth2AuthorizationCodeBearer|OAuth2|OpenIdConnect|APIKeyHeader|APIKeyQuery|APIKeyCookie)\s*\(/gm;
+/** The credentials those schemes hand to a route. */
+const AUTH_CREDENTIALS_TYPE_RE = /:\s*(?:\w+\.)*(?:HTTPBasicCredentials|HTTPAuthorizationCredentials)\b/;
+
+function schemeNames(code: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of code.matchAll(SCHEME_CTOR_RE)) out.add(m[1]);
+  return out;
+}
 
 const CALLER_PARAM_RE = /^(current_user|current_active_user|current_superuser|current_admin)$/;
 const CALLER_TYPE_RE = /^Current\w*User$/;
@@ -124,13 +140,14 @@ function isAuthDep(expr: string): boolean {
 }
 
 /** Whether a decorator's arguments or a signature carries an authentication dependency. */
-function hasAuthDependency(text: string, aliases: ReadonlySet<string>): boolean {
+function hasAuthDependency(text: string, aliases: ReadonlySet<string>, schemes: ReadonlySet<string>): boolean {
   if (/\bSecurity\s*\(/.test(text)) return true;
+  if (AUTH_CREDENTIALS_TYPE_RE.test(text)) return true;
   const depRe = /\bDepends\s*\(/g;
   let m: RegExpExecArray | null;
   while ((m = depRe.exec(text)) !== null) {
-    const arg = balanced(text, m.index + m[0].length - 1).split(',')[0];
-    if (arg.trim() !== '' && isAuthDep(arg)) return true;
+    const arg = balanced(text, m.index + m[0].length - 1).split(',')[0].trim();
+    if (arg !== '' && (isAuthDep(arg) || schemes.has(arg))) return true;
   }
   for (const a of aliases) if (new RegExp(`:\\s*${a}\\b`).test(text)) return true;
   return false;
@@ -148,13 +165,13 @@ function hasCallerParam(signature: string): boolean {
 }
 
 /** `Name = Annotated[..., Depends(auth)]` (or `Security(...)`) declared in the file. */
-function authAliases(code: string): Set<string> {
+function authAliases(code: string, schemes: ReadonlySet<string>): Set<string> {
   const out = new Set<string>();
   const re = /^(\w+)\s*(?::\s*[\w.]+\s*)?=\s*Annotated\s*\[/gm;
   let m: RegExpExecArray | null;
   while ((m = re.exec(code)) !== null) {
     const inner = balanced(code, m.index + m[0].length - 1);
-    if (hasAuthDependency(inner, new Set())) out.add(m[1]);
+    if (hasAuthDependency(inner, new Set(), schemes)) out.add(m[1]);
   }
   return out;
 }
@@ -180,7 +197,7 @@ function fileIsGuarded(code: string): boolean {
 }
 
 /** Each route decorator with the function it decorates. */
-function routesOf(code: string, aliases: ReadonlySet<string>): Route[] {
+function routesOf(code: string, aliases: ReadonlySet<string>, schemes: ReadonlySet<string>): Route[] {
   const lines = code.split('\n');
   const offsets: number[] = [];
   let off = 0;
@@ -228,7 +245,7 @@ function routesOf(code: string, aliases: ReadonlySet<string>): Route[] {
       receiver: dm[2],
       method: dm[3],
       path,
-      guarded: hasAuthDependency(decArgs, aliases) || hasAuthDependency(signature, aliases) || hasCallerParam(signature),
+      guarded: hasAuthDependency(decArgs, aliases, schemes) || hasAuthDependency(signature, aliases, schemes) || hasCallerParam(signature),
       otherDecorators: others,
       body: bodyLines.join('\n'),
     });
@@ -249,7 +266,8 @@ export class FastapiRouteWithoutAuthPass implements AnalysisPass<FastapiRouteWit
     if (!/\bfastapi\b/.test(code)) return { findings };
     if (fileIsGuarded(code)) return { findings };
 
-    const routes = routesOf(code, authAliases(code));
+    const schemes = schemeNames(code);
+    const routes = routesOf(code, authAliases(code, schemes), schemes);
     if (routes.length < 2) return { findings };
 
     for (const r of routes) {
