@@ -251,6 +251,7 @@ import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
 import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-without-auth-pass.js';
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
+import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
@@ -373,6 +374,8 @@ export interface AnalyzerOptions {
   /** Opt into flask-route-without-auth (pass 143, CWE-306). Default: false. */
   flaskRouteWithoutAuth?: boolean;
 
+  /** Opt into django-view-without-auth (pass 144, CWE-306). Default: false. */
+  djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
 
@@ -1946,6 +1949,9 @@ async function analyzeFile(
   }
   if (options.flaskRouteWithoutAuth === true && !disabledPasses.has('flask-route-without-auth')) {
     pipeline.add(new FlaskRouteWithoutAuthPass());
+  }
+  if (options.djangoViewWithoutAuth === true && !disabledPasses.has('django-view-without-auth')) {
+    pipeline.add(new DjangoViewWithoutAuthPass());
   }
   if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
     pipeline.add(new SpringHandlerWithoutAuthPass());
