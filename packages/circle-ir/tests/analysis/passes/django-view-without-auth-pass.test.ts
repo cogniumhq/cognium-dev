@@ -133,4 +133,19 @@ describe('DjangoViewWithoutAuthPass (pass 144, CWE-306, opt-in)', () => {
     const code = views + 'class NoteView(View):\n    def post(self, request):\n        pass\n';
     expect((await run(code)).map((x) => x.line)).toEqual([10]);
   });
+
+  // 900 pairs: the analyzer suppresses a file with more than 1,000 findings (saturated-file).
+  it('stays fast on a file of many views', async () => {
+    const parts = [...HEAD];
+    for (let i = 0; i < 900; i++) {
+      parts.push('@login_required', `def show${i}(request, pk):`, '    return render(request, "n.html")', '');
+      parts.push('@require_POST', `def drop${i}(request, pk):`, '    Note.objects.filter(pk=pk).delete()', '    return redirect("notes")', '');
+    }
+    const code = parts.join('\n');
+    const t0 = Date.now();
+    const f = await run(code);
+    const ms = Date.now() - t0;
+    expect(f).toHaveLength(900);
+    expect(ms).toBeLessThan(30000);
+  });
 });
