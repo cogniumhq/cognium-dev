@@ -434,12 +434,16 @@ export function propagateTaint(
     const indentOf = (l: number): number => /^\s*/.exec(lineText(l) ?? '')![0].length;
     let fixed = false;
     const escRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // A literal write to a computed index (`rows[i] = 'x'`) does not make a later read fixed.
+    const literalWriteCanPinMember = !/\[(?!\s*(?:\d+|'[^']*'|"[^"]*")\s*\])/.test(name);
     const write = new RegExp(`^\\s*${escRegExp(use.variable)}\\.${escRegExp(name)}\\s*=(?![=>])(.*)$`);
     for (let l = def.line + 1; l < line; l++) {
       const written = write.exec(lineText(l) ?? '')?.[1];
       if (written === undefined) continue;
       writes.push(written);
-      fixed = indentOf(l) <= indentOf(def.line) && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(written.trim());
+      fixed = literalWriteCanPinMember
+        && indentOf(l) <= indentOf(def.line)
+        && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(written.trim());
     }
     if (fixed) return false;
     const chains = (graph.chainsByToDef.get(def.id) ?? []).filter(c => allTaintedDefIds.has(c.from_def));
