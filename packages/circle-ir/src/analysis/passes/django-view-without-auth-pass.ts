@@ -20,11 +20,14 @@
  * changes state when it is decorated `@require_POST` or
  * `@require_http_methods([...])` with `POST`, `PUT`, `PATCH` or `DELETE`, or
  * when its body tests `request.method` against one of them. It is guarded by a
- * decorator whose last name is an authentication or role name
+ * decorator whose whole last name is a known authentication or role guard
  * (`login_required`, `permission_required(...)`, `user_passes_test(...)`,
- * `staff_member_required`, `superuser_required`, …).
+ * `staff_member_required`, `superuser_required`, `otp_required`,
+ * `verified_email_required`, `require_login`, …).
  *
  * Precision (abstain rather than guess):
+ *   - The file uses `@login_not_required` or names `LoginRequiredMiddleware`
+ *     (Django 5.1): every view there needs a login unless marked public.
  *   - The view checks the caller itself: `request.user.is_authenticated`,
  *     `request.user.has_perm(...)`, `request.user.is_staff`, `raise
  *     PermissionDenied`, `HttpResponseForbidden`, a `401` / `403` answer, or
@@ -47,8 +50,12 @@ export interface DjangoViewWithoutAuthResult {
   findings: Array<{ line: number; view: string; guardedBy: string }>;
 }
 
+// Whole normalized names only (underscores dropped, lower case), so a decorator
+// that merely shares a word with a guard (`verify_signature_format`,
+// `token_refresh`, `permission_classes([AllowAny])`) is not taken for one: it
+// counts as an unknown decorator, and such a view is left alone.
 const AUTH_DECORATOR_RE =
-  /login|auth(?!or)|permission|passestest|staff|superuser|admin|role|token|jwt|apikey|verify|protect|guard|signedin|loggedin/;
+  /^(?:ajax|api|json)?(?:login|permission|permissions|perm|perms|staffmember|staff|superuser|admin|role|roles|group|groups|auth|authentication|token|jwt|apikey|signin|signedin|loggedin|otp|mfa|twofactor|verifiedemail)required$|^requires?(?:login|auth|authentication|permission|permissions|perm|perms|staff|superuser|admin|role|roles|group|token|jwt|apikey|signin|mfa|otp)$|^userpassestest$|^(?:admin|staff|superuser)only$/;
 const HARMLESS_DECORATOR_RE =
   /^(requirepost|requirehttpmethods|requireget|requiresafe|nevercache|cachepage|cachecontrol|varyonheaders|varyoncookie|gzippage|condition|etag|lastmodified|atomic|xframeoptionsexempt|xframeoptionsdeny|xframeoptionssameorigin|csrfprotect|ensurecsrfcookie|sensitivepostparameters|sensitivevariables|ratelimit|transactionatomic)$/;
 const PUBLIC_NAME_RE =
@@ -160,6 +167,10 @@ export class DjangoViewWithoutAuthPass implements AnalysisPass<DjangoViewWithout
     const file = graph.ir.meta.file;
     if (isTestPath(file) || /(^|\/)migrations\//.test(file)) return { findings };
     if (!/\bdjango\b/.test(code)) return { findings };
+    // Django 5.1's LoginRequiredMiddleware requires a login for every view, and
+    // `@login_not_required` marks the public ones: a view with no decorator is
+    // guarded there, so the file is left alone.
+    if (/\blogin_not_required\b|\bLoginRequiredMiddleware\b/.test(code)) return { findings };
 
     const views = viewsOf(code);
     const sibling = views.find(v => v.guarded);

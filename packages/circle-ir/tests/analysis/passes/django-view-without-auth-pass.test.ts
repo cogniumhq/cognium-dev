@@ -95,6 +95,22 @@ describe('DjangoViewWithoutAuthPass (pass 144, CWE-306, opt-in)', () => {
     expect(await run(views.replace(/django/g, 'other'))).toHaveLength(0);
   });
 
+  it('takes only whole guard names for a guard', async () => {
+    for (const guard of ['@staff_member_required', '@otp_required', '@verified_email_required', '@ajax_login_required', '@require_login', '@superuser_required']) {
+      expect((await run(views.replace('@login_required', guard))).map((x) => x.line), guard).toEqual([10]);
+    }
+    // A name that only shares a word with a guard is an unknown decorator: no guarded sibling, no finding.
+    for (const other of ['@verify_signature_format', '@token_refresh', '@permission_classes([AllowAny])', '@cache_admin_page', '@protect_from_spam']) {
+      expect(await run(views.replace('@login_required', other)), other).toHaveLength(0);
+    }
+  });
+
+  it('stays quiet in a file of a project that requires a login by middleware (Django 5.1)', async () => {
+    const notRequired = views.replace('@require_POST', '@login_not_required\n@require_POST');
+    expect(await run(notRequired)).toHaveLength(0);
+    expect(await run(`# MIDDLEWARE has LoginRequiredMiddleware\n${views}`)).toHaveLength(0);
+  });
+
   it('ignores methods of classes (only module-level views are read)', async () => {
     const code = views + 'class NoteView(View):\n    def post(self, request):\n        pass\n';
     expect((await run(code)).map((x) => x.line)).toEqual([10]);
