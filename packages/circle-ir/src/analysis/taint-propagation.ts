@@ -433,7 +433,8 @@ export function propagateTaint(
     // The indent of the def's row: a fixed text written deeper is one of a branch.
     const indentOf = (l: number): number => /^\s*/.exec(lineText(l) ?? '')![0].length;
     let fixed = false;
-    const write = new RegExp(`^\\s*${use.variable.replace(/\$/g, '\\$')}\\.${name.replace(/\$/g, '\\$')}\\s*=(?![=>])(.*)$`);
+    const escRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const write = new RegExp(`^\\s*${escRegExp(use.variable)}\\.${escRegExp(name)}\\s*=(?![=>])(.*)$`);
     for (let l = def.line + 1; l < line; l++) {
       const written = write.exec(lineText(l) ?? '')?.[1];
       if (written === undefined) continue;
