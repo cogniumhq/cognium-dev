@@ -72,6 +72,13 @@ const AUTH_DEP_RE =
   /currentuser|activeuser|superuser|getuser|requireuser|authuser|userfromtoken|auth(?!or)|token|login|jwt|apikey|oauth|bearer|verify|admin|permission|role|scope|principal|credential|identity|signedin|loggedin|guard|protect/;
 /** Dependencies that are not about the caller, although a name above might match. */
 const NOT_AUTH_DEP_RE = /^(getdb|db|getsession|session|getsettings|settings|pagination|paginate)$/;
+/**
+ * A name that ends in a noun of data or bookkeeping is about that thing, not
+ * about the caller, even when an authentication word comes first
+ * (`get_token_count`, `verify_signature_format`, `admin_settings`,
+ * `token_usage`): not a guard.
+ */
+const NOT_AUTH_TAIL_RE = /(?:count|counts|format|formats|size|limit|limits|length|usage|budget|cache|stats|metrics|config|settings|list|page|pagination|schema|version)$/;
 
 /** FastAPI's security schemes: a name bound to one in the file is an authentication dependency. */
 const SCHEME_CTOR_RE =
@@ -136,7 +143,7 @@ function normName(expr: string): string {
 
 function isAuthDep(expr: string): boolean {
   const n = normName(expr);
-  return n.length > 0 && AUTH_DEP_RE.test(n) && !NOT_AUTH_DEP_RE.test(n);
+  return n.length > 0 && AUTH_DEP_RE.test(n) && !NOT_AUTH_DEP_RE.test(n) && !NOT_AUTH_TAIL_RE.test(n);
 }
 
 /** Whether a decorator's arguments or a signature carries an authentication dependency. */

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`fastapi-route-without-auth` (pass 142, opt-in): a dependency whose name ends in a noun of data is no guard.** `Depends(get_token_count)`, `Depends(verify_signature_format)`, `admin_settings` or `token_usage` counted as authentication because a word of one came first, so such a route became the guarded sibling and its neighbours were reported. Off by default as before (#2073).
 - **JS/TS: `memberOf` property paths with brackets no longer crash analysis.** Escaping metacharacters in the property-write `RegExp` fixes `Unmatched ')'` on paths such as `el.items[el.items.length - 1].name`, and literal writes no longer suppress taint on reads through a dynamic index (`rows[i]`) (#2071).
 - **JS/TS: `Map.set(key, param)` with a bare function parameter is not `cache_poisoning`.** Module-level `cache.set` that only stores another argument is in-memory bookkeeping (#2064); request-driven `cache.set` and `cache.fetch` intake shapes are unchanged.
 - **JS: sanitizer prefilter no longer drops raw operands beside quotes in sink text.** Step 6a and the sanitizer filter name candidate identifiers with a plain token scan instead of quote-blanking the operand string (#2054), so mixed `escapeHtml` + template-literal XSS shapes are reported again.
