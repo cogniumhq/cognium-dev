@@ -44,7 +44,7 @@
  *     `request.user`, the session or the `Authorization` header, or answers
  *     401 / 403.
  *   - A path public by name (`/login`, `/token`, `/signup`, `/register`,
- *     `/forgot-password`, `/webhooks/...`, `/health`, …).
+ *     `/forgot-password`, `/password-recovery/{email}`, `/webhooks/...`, `/health`, …).
  *   - Test files.
  *
  * Known limit: a router guarded where it is mounted, in another file
@@ -73,7 +73,7 @@ const CALLER_PARAM_RE = /^(current_user|current_active_user|current_superuser|cu
 const CALLER_TYPE_RE = /^Current\w*User$/;
 
 const PUBLIC_PATH_RE =
-  /(^|\/)(login|logout|signin|sign-in|sign_in|signup|sign-up|sign_up|register|token|refresh|auth|oauth|oauth2|callback|forgot-password|forgot_password|reset-password|reset_password|password-reset|password_reset|verify-email|verify_email|webhook|webhooks|health|healthz|ready|readyz|docs|openapi\.json|public|contact|subscribe|unsubscribe)(\/|$|\{)/i;
+  /(^|\/)(login|logout|signin|sign-in|sign_in|signup|sign-up|sign_up|register|token|refresh|auth|oauth|oauth2|callback|forgot-password|forgot_password|reset-password|reset_password|password-reset|password_reset|password-recovery|password_recovery|recover-password|recover_password|recovery|verify|verify-email|verify_email|confirm|activate|webhook|webhooks|health|healthz|ready|readyz|docs|openapi\.json|public|contact|subscribe|unsubscribe)(\/|$|\{)/i;
 
 const SELF_CHECK_RE =
   /request\.state\.user|request\.user\b|request\.session|request\.headers(?:\.get)?\s*[([]\s*["'](?:authorization|x-api-key)|status_code\s*=\s*40[13]\b|HTTP_40[13]_|HTTPException\(\s*40[13]\b|is_authenticated/i;

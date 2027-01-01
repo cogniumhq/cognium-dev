@@ -152,7 +152,7 @@ describe('FastapiRouteWithoutAuthPass (pass 142, CWE-306, opt-in)', () => {
   });
 
   it('stays quiet for public paths by name', async () => {
-    for (const p of ['/login', '/token', '/auth/refresh', '/signup', '/users/register', '/forgot-password', '/webhooks/stripe', '/health']) {
+    for (const p of ['/login', '/token', '/auth/refresh', '/signup', '/users/register', '/forgot-password', '/password-recovery/{email}', '/reset-password/', '/webhooks/stripe', '/health']) {
       const code = items.replace('@router.delete("/items/{item_id}")', `@router.post("${p}")`);
       expect(await run(code), p).toHaveLength(0);
     }
