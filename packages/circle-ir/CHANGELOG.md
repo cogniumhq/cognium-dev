@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Opt-in flask-cors allow-list detector (`flask-cors-allow-list`, pass 148, CWE-942).** Off by default behind `AnalyzerOptions.flaskCorsAllowList`; default scan output is unchanged. It reports a `CORS(...)` or `cross_origin(...)` call of flask-cors that allows every origin (no `origins`, or `"*"`), high with `supports_credentials=True`. Issue #2085.
 - **Opt-in Django view without authentication detector (`django-view-without-auth`, pass 144, CWE-306).** Off by default behind `AnalyzerOptions.djangoViewWithoutAuth`; default scan output is unchanged. For Django function views, it reports a view that changes state with no authentication decorator when another view in the same file has one. Issue #2077.
 - **Opt-in Flask route without authentication detector (`flask-route-without-auth`, pass 143, CWE-306).** Off by default behind `AnalyzerOptions.flaskRouteWithoutAuth`; default scan output is unchanged. For Python Flask, it reports a state-changing route with no authentication decorator when another route on the same app or blueprint has one. Issue #2075.
 - **Opt-in FastAPI route without authentication detector (`fastapi-route-without-auth`, pass 142, CWE-306).** Off by default behind `AnalyzerOptions.fastapiRouteWithoutAuth`; default scan output is unchanged. For Python FastAPI, it reports a state-changing route with no authentication dependency when another route on the same router has one. Issue #2073.
