@@ -114,6 +114,10 @@ describe('DjangoViewWithoutAuthPass (pass 144, CWE-306, opt-in)', () => {
   it('stays quiet for a POST that writes nothing, and for a helper that a view of the file calls', async () => {
     const preview = views.replace('    Note.objects.filter(pk=pk).delete()\n', '    form = PreviewForm(request.POST)\n');
     expect(await run(preview)).toHaveLength(0);
+    const context = views.replace('    Note.objects.filter(pk=pk).delete()\n', '    context.update({"form": PreviewForm(request.POST)})\n    context.update(**extra)\n');
+    expect(await run(context)).toHaveLength(0);
+    const queryset = views.replace('    Note.objects.filter(pk=pk).delete()\n', '    Note.objects.filter(pk=pk).update(done=True)\n');
+    expect((await run(queryset)).length).toBe(1);
     const helper = [
       ...HEAD,
       'def note_form(request, note):',

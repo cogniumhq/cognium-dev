@@ -22,8 +22,9 @@
  * is decorated `@require_POST` or `@require_http_methods([...])` with `POST`,
  * `PUT`, `PATCH` or `DELETE`, or its body tests `request.method` against one
  * of them, and its body writes something (`.save(`, `.delete(`, `.create(`,
- * `.update(`, `get_or_create(`, `.add(`, `.remove(`, `send_mail(`, …): a POST
- * that only computes an answer, such as a preview, is left alone. It is guarded by a
+ * `.update(` but not of a `dict` literal, `get_or_create(`, `.add(`, `.remove(`,
+ * `send_mail(`, …): a POST that only computes an answer, such as a preview
+ * that fills `context.update({...})`, is left alone. It is guarded by a
  * decorator whose whole last name is a known authentication or role guard
  * (`login_required`, `permission_required(...)`, `user_passes_test(...)`,
  * `staff_member_required`, `superuser_required`, `otp_required`,
@@ -66,7 +67,7 @@ const PUBLIC_NAME_RE =
   /^(?:login|logout|signin|sign_in|signup|sign_up|register|registration|password_reset|reset_password|forgot_password|password_recovery|activate|verify|verify_email|confirm|confirm_email|webhook|webhooks|health|healthz|ready|callback|oauth|token|refresh_token|contact|subscribe|unsubscribe|setup|install)(?:_\w+)?$|(?:^|_)(?:webhook|callback|login|signup|register|health)$/;
 const CHANGING = /["'](?:POST|PUT|PATCH|DELETE)["']/;
 const WRITES_RE =
-  /\.(?:save|delete|create|update|get_or_create|update_or_create|bulk_create|bulk_update|add|remove|clear|set)\s*\(|\bsend_mail\s*\(|\.send\s*\(/;
+  /\.(?:save|delete|create|get_or_create|update_or_create|bulk_create|bulk_update|add|remove|clear|set)\s*\(|\.update\s*\((?!\s*[{*])|\bsend_mail\s*\(|\.send\s*\(/;
 const SELF_CHECK_RE =
   /request\.user\.(?:is_authenticated|is_anonymous|has_perm|has_perms|is_staff|is_superuser)|raise\s+PermissionDenied|HttpResponseForbidden|status\s*=\s*40[13]\b|["'](?:password|passwd|new_password|password1)["']/;
 
