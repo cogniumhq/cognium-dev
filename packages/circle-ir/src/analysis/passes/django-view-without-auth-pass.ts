@@ -5,7 +5,7 @@
  * (and is skipped by `disabledPasses: ['django-view-without-auth']`), so a
  * default scan does not change. Issue #2077.
  *
- * Pattern pass for Python (Django function views), one file at a time. One
+ * Pattern pass for Python (Django views), one file at a time. One
  * decidable shape: views in a file carry an authentication decorator, and a
  * view that changes state carries none.
  *
@@ -30,7 +30,16 @@
  * `staff_member_required`, `superuser_required`, `otp_required`,
  * `verified_email_required`, `require_login`, …).
  *
+ * A class-based view (`View`, `FormView`, `DeleteView`, …, also through a base
+ * class of the file) changes state when it is a create, update or delete view,
+ * or when its `post`, `put`, `patch`, `delete` or `form_valid` writes. It is
+ * guarded by a mixin (`LoginRequiredMixin`, `PermissionRequiredMixin`,
+ * `UserPassesTestMixin`, …), by `@method_decorator(login_required, …)`, or by
+ * `login_required(X.as_view())` in the file.
+ *
  * Precision (abstain rather than guess):
+ *   - A class view with a base or a decorator that is not known, a `dispatch`
+ *     of its own, or any use of `request.user` or the session.
  *   - The file uses `@login_not_required` or names `LoginRequiredMiddleware`
  *     (Django 5.1): every view there needs a login unless marked public.
  *   - The view checks the caller itself: `request.user.is_authenticated`,
@@ -43,12 +52,13 @@
  *     `webhook`, `health`, …).
  *   - Test files, migrations, and Python files that do not name `django`.
  *
- * Known limits: class-based views (`LoginRequiredMixin`), Django REST
- * framework `permission_classes`, and a project-wide middleware that requires
- * a login are not read.
+ * Known limits: a login asked for in another file (`login_required(X.as_view())`
+ * in `urls.py`, a middleware) is not seen. Views of the Django REST framework
+ * are not judged, since their default permission is in the settings.
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
+import { djangoClassViews } from '../django-class-views.js';
 import { isTestPath } from '../path-classification.js';
 
 export interface DjangoViewWithoutAuthResult {
@@ -64,12 +74,12 @@ const AUTH_DECORATOR_RE =
 const HARMLESS_DECORATOR_RE =
   /^(requirepost|requirehttpmethods|requireget|requiresafe|nevercache|cachepage|cachecontrol|varyonheaders|varyoncookie|gzippage|condition|etag|lastmodified|atomic|xframeoptionsexempt|xframeoptionsdeny|xframeoptionssameorigin|csrfprotect|ensurecsrfcookie|sensitivepostparameters|sensitivevariables|ratelimit|transactionatomic)$/;
 const PUBLIC_NAME_RE =
-  /^(?:login|logout|signin|sign_in|signup|sign_up|register|registration|password_reset|reset_password|forgot_password|password_recovery|activate|verify|verify_email|confirm|confirm_email|webhook|webhooks|health|healthz|ready|callback|oauth|token|refresh_token|contact|subscribe|unsubscribe|setup|install)(?:_\w+)?$|(?:^|_)(?:webhook|callback|login|signup|register|health)$/;
+  /^(?:login|logout|signin|sign_in|signup|sign_up|register|registration|password_reset|reset_password|forgot_password|password_recovery|activate|verify|verify_email|confirm|confirm_email|webhook|webhooks|health|healthz|ready|callback|oauth|token|refresh_token|contact|subscribe|unsubscribe|setup|install|invite_request|request_invite|accept_invite|accept_invitation)(?:_\w+)?$|(?:^|_)(?:webhook|callback|login|signup|register|health)$/;
 const CHANGING = /["'](?:POST|PUT|PATCH|DELETE)["']/;
 const WRITES_RE =
   /\.(?:save|delete|create|get_or_create|update_or_create|bulk_create|bulk_update|add|remove|clear|set)\s*\(|\.update\s*\((?!\s*[{*])|\bsend_mail\s*\(|\.send\s*\(/;
 const SELF_CHECK_RE =
-  /request\.user\.(?:is_authenticated|is_anonymous|has_perm|has_perms|is_staff|is_superuser)|raise\s+PermissionDenied|HttpResponseForbidden|status\s*=\s*40[13]\b|["'](?:password|passwd|new_password|password1)["']/;
+  /\buser\.(?:is_authenticated|is_anonymous|has_perm|has_perms|is_staff|is_superuser)\b|raise\s+PermissionDenied|HttpResponseForbidden|status\s*=\s*40[13]\b|["'](?:password|passwd|new_password|password1)["']/;
 
 interface View {
   line: number;
@@ -167,6 +177,11 @@ function viewsOf(code: string): View[] {
   return views;
 }
 
+/** `PasswordResetView` is `password_reset`. */
+function snakeCase(className: string): string {
+  return className.replace(/View$/, '').replace(/([a-z\d])([A-Z])/g, '$1_$2').toLowerCase();
+}
+
 export class DjangoViewWithoutAuthPass implements AnalysisPass<DjangoViewWithoutAuthResult> {
   readonly name = 'django-view-without-auth';
   readonly category = 'security' as const;
@@ -184,16 +199,16 @@ export class DjangoViewWithoutAuthPass implements AnalysisPass<DjangoViewWithout
     if (/\blogin_not_required\b|\bLoginRequiredMiddleware\b/.test(code)) return { findings };
 
     const views = viewsOf(code);
-    const sibling = views.find(v => v.guarded && !v.helper);
-    if (!sibling) return { findings };
-
-    for (const v of views) {
-      if (!v.changing || v.guarded || v.helper || v.unknownDecorators > 0) continue;
-      if (PUBLIC_NAME_RE.test(v.name)) continue;
-      if (SELF_CHECK_RE.test(v.body)) continue;
-      findings.push({ line: v.line, view: v.name, guardedBy: sibling.name });
+    const classes = djangoClassViews(graph.ir.types, code, WRITES_RE, {
+      isGuard: n => AUTH_DECORATOR_RE.test(n),
+      isHarmless: n => HARMLESS_DECORATOR_RE.test(n),
+    });
+    const guardedBy = [...views.filter(v => v.guarded && !v.helper), ...classes.filter(c => c.guarded)][0]?.name;
+    if (guardedBy === undefined) return { findings };
+    const report = (line: number, view: string): void => {
+      findings.push({ line, view, guardedBy });
       ctx.addFinding({
-        id: `${this.name}-${file}-${v.line}`,
+        id: `${this.name}-${file}-${line}`,
         pass: this.name,
         category: this.category,
         rule_id: this.name,
@@ -201,15 +216,26 @@ export class DjangoViewWithoutAuthPass implements AnalysisPass<DjangoViewWithout
         severity: 'high',
         level: 'error',
         message:
-          `The view \`${v.name}\` changes state with no authentication decorator, while ` +
-          `\`${sibling.name}\` in the same file requires one. Anyone can call this view.`,
+          `The view \`${view}\` changes state with no authentication check, while ` +
+          `\`${guardedBy}\` in the same file requires one. Anyone can call this view.`,
         file,
-        line: v.line,
+        line,
         fix:
-          `Add the same decorator as \`${sibling.name}\` (\`@login_required\` or a permission check) ` +
-          'to this view, or check `request.user` in it.',
-        evidence: { view: v.name, guardedSibling: sibling.name, language },
+          `Protect this view the way \`${guardedBy}\` is (\`@login_required\`, \`LoginRequiredMixin\` or a permission check), ` +
+          'or check `request.user` in it.',
+        evidence: { view, guardedSibling: guardedBy, language },
       });
+    };
+
+    for (const v of views) {
+      if (!v.changing || v.guarded || v.helper || v.unknownDecorators > 0) continue;
+      if (PUBLIC_NAME_RE.test(v.name)) continue;
+      if (SELF_CHECK_RE.test(v.body)) continue;
+      report(v.line, v.name);
+    }
+    for (const c of classes) {
+      if (!c.changing || c.guarded || c.unclear || PUBLIC_NAME_RE.test(snakeCase(c.name))) continue;
+      report(c.line, c.name);
     }
     return { findings };
   }
