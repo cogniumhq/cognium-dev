@@ -87,6 +87,55 @@ describe('NextjsRouteWithoutAuthPass (pass 147, CWE-306, opt-in)', () => {
     expect(await run(notes, 'app/api/auth/[...nextauth]/route.ts')).toHaveLength(0);
   });
 
+  it('is quiet for a handler that checks the caller through a named guard (T2 review on #2087)', async () => {
+    const admin = notes.replace('  await db.note.delete', '  await requireAdmin();\n  await db.note.delete');
+    expect(await run(admin)).toHaveLength(0);
+    const orThrow = notes.replace('  await db.note.delete', '  const s = await getSessionOrThrow();\n  await db.note.delete');
+    expect(await run(orThrow)).toHaveLength(0);
+    const owner = notes.replace('  await db.note.delete', '  await ensureOwner(params.id);\n  await db.note.delete');
+    expect(await run(owner)).toHaveLength(0);
+    // A named guard of another handler does not make it a guarded sibling.
+    const sibling = notes.replace('  const session = await auth();\n  if (!session) return new Response(null, { status: 401 });\n', '  await requireAdmin();\n');
+    expect(await run(sibling)).toHaveLength(0);
+  });
+
+  it('reads a write only on a data receiver, not on cookies, hashes or maps (T2 review on #2087)', async () => {
+    const signOut = notes.replace(
+      "import { db } from '@/lib/db';",
+      "import { db } from '@/lib/db';\nimport { cookies } from 'next/headers';",
+    ).replace('await db.note.delete({ where: { id: params.id } });', "cookies().delete('token');");
+    expect(await run(signOut)).toHaveLength(0);
+    const hashed = notes.replace('export async function DELETE', 'export async function POST').replace(
+      'await db.note.delete({ where: { id: params.id } });',
+      "const digest = createHash('sha256').update(await req.text()).digest('hex');\n  return Response.json({ digest });",
+    );
+    expect(await run(hashed)).toHaveLength(0);
+    const others = notes.replace(
+      'await db.note.delete({ where: { id: params.id } });',
+      "const url = new URL(req.url);\n  url.searchParams.delete('x');\n  seen.delete(params.id);\n  (await cookies()).delete('s');",
+    );
+    expect(await run(others)).toHaveLength(0);
+  });
+
+  it('reads data receivers by name, by import, across lines and through calls', async () => {
+    const supa = notes.replace('await db.note.delete({ where: { id: params.id } });', "await supabase.from('notes').delete().eq('id', params.id);");
+    expect(await run(supa)).toHaveLength(1);
+    const model = notes.replace(
+      "import { db } from '@/lib/db';",
+      "import Note from '@/models/note';",
+    ).replace('await db.note.delete({ where: { id: params.id } });', 'await Note.deleteOne({ _id: params.id });');
+    expect(await run(model)).toHaveLength(1);
+    const drizzle = notes.replace(
+      "import { db } from '@/lib/db';",
+      "import { store } from '@/server/db';\nimport { notes } from '@/server/db/schema';",
+    ).replace('await db.note.delete({ where: { id: params.id } });', 'await store\n    .delete(notes)\n    .where(eq(notes.id, params.id));');
+    expect(await run(drizzle)).toHaveLength(1);
+    const repo = notes.replace('await db.note.delete({ where: { id: params.id } });', 'await noteRepository.remove(params.id);');
+    expect(await run(repo)).toHaveLength(1);
+    const raw = notes.replace('await db.note.delete({ where: { id: params.id } });', 'await sql`delete from notes where id = ${params.id}`;');
+    expect(await run(raw)).toHaveLength(1);
+  });
+
   it('is quiet outside route files and in tests', async () => {
     expect(await run(notes, 'app/notes/page.tsx')).toHaveLength(0);
     expect(await run(notes, 'lib/notes.ts')).toHaveLength(0);
