@@ -154,6 +154,15 @@ export class GoPlugin extends BaseLanguagePlugin {
         confidence: 0.95,
         returnTainted: true,
       },
+      // #2119 — the wildcards of a Go 1.22 route: `GET /items/{id}`.
+      {
+        method: 'PathValue',
+        class: 'Request',
+        type: 'http_path',
+        severity: 'high',
+        confidence: 0.95,
+        returnTainted: true,
+      },
       {
         method: 'Query',
         class: 'URL',
@@ -526,7 +535,7 @@ export class GoPlugin extends BaseLanguagePlugin {
         type: 'ssrf',
         cwe: 'CWE-918',
         severity: 'high',
-        argPositions: [0, 2],
+        argPositions: [0], // the body does not choose where the request goes (#2142)
       },
 
       // fasthttp package-level helpers — registered here (plugin sinks
