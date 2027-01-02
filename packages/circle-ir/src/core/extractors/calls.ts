@@ -289,24 +289,32 @@ function buildCSharpReceiverTypeMap(tree: Tree, cache?: NodeCache, scope?: Node)
       else if (scope) map.set(getNodeText(nameNode), '');
     }
   }
-  // `foreach (IPhase p in phases)`, `x is IHost h`, `out IHost h`, and the
-  // untyped parameter of a lambda.
-  if (scope) {
-    for (const kind of ['foreach_statement', 'declaration_pattern', 'declaration_expression']) {
-      for (const n of nodesOf(kind)) {
-        const nameNode = n.childForFieldName(kind === 'foreach_statement' ? 'left' : 'name');
-        const typeNode = n.childForFieldName('type');
-        if (nameNode?.type !== 'identifier' || !typeNode || map.has(getNodeText(nameNode))) continue;
-        map.set(getNodeText(nameNode), typeNode.type === 'implicit_type' ? '' : simple(getNodeText(typeNode)));
-      }
-    }
-    for (const n of nodesOf('implicit_parameter')) if (!map.has(getNodeText(n))) map.set(getNodeText(n), '');
-    for (const n of nodesOf('parameter')) {
-      const nameNode = n.childForFieldName('name');
-      if (nameNode?.type === 'identifier' && !n.childForFieldName('type') && !map.has(getNodeText(nameNode))) map.set(getNodeText(nameNode), '');
+  if (scope) addCSharpPatternLocals(map, nodesOf, simple);
+  return map;
+}
+
+/**
+ * Locals that are declared in an expression: `foreach (IPhase p in phases)`,
+ * `x is IHost h`, `out IHost h`, and the untyped parameter of a lambda. A name
+ * that `map` has already keeps its type; an untyped one is recorded as ''.
+ */
+function addCSharpPatternLocals(map: Map<string, string>, nodesOf: (type: string) => Node[], simple: (type: string) => string): void {
+  const add = (nameNode: Node | null, type: string): void => {
+    if (nameNode && !map.has(getNodeText(nameNode))) map.set(getNodeText(nameNode), type);
+  };
+  for (const kind of ['foreach_statement', 'declaration_pattern', 'declaration_expression']) {
+    for (const n of nodesOf(kind)) {
+      const nameNode = n.childForFieldName(kind === 'foreach_statement' ? 'left' : 'name');
+      const typeNode = n.childForFieldName('type');
+      if (nameNode?.type !== 'identifier' || !typeNode) continue;
+      add(nameNode, typeNode.type === 'implicit_type' ? '' : simple(getNodeText(typeNode)));
     }
   }
-  return map;
+  for (const n of nodesOf('implicit_parameter')) add(n, '');
+  for (const n of nodesOf('parameter')) {
+    const nameNode = n.childForFieldName('name');
+    if (nameNode?.type === 'identifier' && !n.childForFieldName('type')) add(nameNode, '');
+  }
 }
 
 /** `Ns.Runner<List<int>>?` is a `Runner`. */
