@@ -120,7 +120,8 @@ export class PythonDerivedArguments {
 
   /** `seeds`: the names bound from the request in the function, with the row. */
   holds(from: number, at: number, seeds: ReadonlyMap<string, number>, name: string): boolean {
-    const origin = lastBefore(at, this.originsBefore(from, at, seeds).get(name))?.[1];
+    const names = this.originsBefore(from, at, seeds);
+    const origin = lastBefore(at, names.get(name))?.[1];
     return origin !== undefined && !this.isChecked(origin, from, at);
   }
 
@@ -129,7 +130,8 @@ export class PythonDerivedArguments {
    * when it was given the result of a function that says nothing about it.
    */
   isCleaned(from: number, at: number, seeds: ReadonlyMap<string, number>, name: string): boolean {
-    const last = lastBefore(at, this.originsBefore(from, at, seeds).get(name));
+    const names = this.originsBefore(from, at, seeds);
+    const last = lastBefore(at, names.get(name));
     if (!last) return false;
     if (last[1]) return this.isChecked(last[1], from, at);
     const { text, last: end } = pythonLogicalLine(this.lines, last[0]);
