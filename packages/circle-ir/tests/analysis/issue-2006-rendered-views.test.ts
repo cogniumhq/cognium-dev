@@ -89,6 +89,7 @@ describe('#2006 EJS', () => {
     const view = '<%= out %>';
     expect(await verdict({ 'views/calc.ejs': view, 'views/layout.ejs': '<%- body %>' })).toBe('safe');
     expect(await verdict({ 'views/calc.ejs': view, 'views/layout.ejs': '<title><%- out %></title><%- body %>' })).toBe('raw');
+    expect(await verdict({ 'views/calc.ejs': view, 'views/docs/layout.ejs': "<%- include(page + '/text') %>" })).toBe('safe');
   });
 });
 
@@ -142,6 +143,117 @@ describe('#2006 the other engines', () => {
   });
 });
 
+const ITEMS = "res.render('calc', { items: req.body.items });";
+
+describe('#2006 a name bound in one view and printed in another', () => {
+  it.each<[string, Record<string, string>, string?]>([
+    ['EJS loop', { 'calc.ejs': "<% items.forEach(function(item){ %><%- include('item', {item: item}) %><% }) %>", 'item.ejs': '<li><%- item.html %></li>' }, ITEMS],
+    ['EJS for-of', { 'calc.ejs': "<% for (const it of items) { %><%- include('partials/row', { row: it }) %><% } %>", 'partials/row.ejs': '<%- row %>' }, ITEMS],
+    ['EJS alias', { 'calc.ejs': "<% var msg = out; %><%- include('p', { m: msg }) %>", 'p.ejs': '<%- m %>' }],
+    ['EJS spread', { 'calc.ejs': "<%- include('p', { ...out }) %>", 'p.ejs': '<%- html %>' }],
+    ['EJS two in one tag', { 'calc.ejs': "<%- include('a') + include('b') %>", 'a.ejs': 'x', 'b.ejs': '<%- out %>' }],
+    ['EJS await', { 'calc.ejs': "<%- await include('p') %>", 'p.ejs': '<%- out %>' }],
+    ['EJS partial', { 'calc.ejs': "<%- partial('row') %>", 'row.ejs': '<%- out %>' }],
+    ['EJS partial of a list', { 'calc.ejs': "<%- partial('row', items) %>", 'row.ejs': '<%- row.html %>' }, ITEMS],
+    ['EJS layout call', { 'calc.ejs': "<% layout('boilerplate') %>", 'boilerplate.ejs': '<h1><%- out %></h1><%- body %>' }],
+    ['EJS inside a script', { 'calc.ejs': "<script><%- include('vars') %></script>", 'vars.ejs': "<%- include('q') %>", 'q.ejs': 'var q = "<%= out %>";' }],
+    ['Pug mixin', { 'calc.pug': 'include mixins\n+card(out)', 'mixins.pug': 'mixin card(v)\n  div!= v' }],
+    ['Pug loop', { 'calc.pug': 'each item in items\n  include _item', '_item.pug': 'li!= item.html' }, ITEMS],
+    ['Nunjucks loop', { 'calc.njk': '{% for item in items %}{% include "item.njk" %}{% endfor %}', 'item.njk': '{{ item.html | safe }}' }, ITEMS],
+    ['Nunjucks set', { 'calc.njk': '{% set msg = out %}{% include "p.njk" %}', 'p.njk': '{{ msg | safe }}' }],
+    ['Handlebars each', { 'calc.hbs': '{{#each items}}{{> item}}{{/each}}', 'partials/item.hbs': '<li>{{{html}}}</li>' }, ITEMS],
+    ['Handlebars with', { 'calc.hbs': '{{#with out}}{{> bio}}{{/with}}', 'bio.hbs': '{{{text}}}' }],
+    ['Handlebars this', { 'calc.hbs': '{{#each items}}{{> item this}}{{/each}}', 'item.hbs': '{{{html}}}' }, ITEMS],
+    ['Handlebars partial block', { 'calc.hbs': '{{#> shell t=out}}x{{/shell}}', 'shell.hbs': '{{{t}}}{{> @partial-block}}' }],
+    ['Handlebars else each', { 'calc.hbs': '{{#if a}}x{{else each items}}{{{name}}}{{/if}}' }, ITEMS],
+    ['Mustache section', { 'calc.mustache': '{{#items}}{{> item}}{{/items}}', 'item.mustache': '{{{html}}}' }, ITEMS],
+  ])('%s', async (_n, files, call) => {
+    const views = (edit: (text: string) => string): Record<string, string> => Object.fromEntries(Object.entries(files).map(([p, c]) => [`views/${p}`, edit(c)]));
+    expect(await verdict(views(c => c), call)).toBe('raw');
+  });
+
+  it.each<[string, Record<string, string>, string?]>([
+    ['EJS', { 'calc.ejs': "<% items.forEach(function(item){ %><%- include('item', {item: item}) %><% }) %>", 'item.ejs': '<li><%= item.html %></li>' }, ITEMS],
+    ['Pug', { 'calc.pug': 'each item in items\n  include _item', '_item.pug': 'li= item.html' }, ITEMS],
+    ['Nunjucks', { 'calc.njk': '{% for item in items %}{% include "item.njk" %}{% endfor %}', 'item.njk': '{{ item.html }}' }, ITEMS],
+    ['Handlebars', { 'calc.hbs': '{{#each items}}{{> item}}{{/each}}', 'partials/item.hbs': '<li>{{html}}</li>' }, ITEMS],
+  ])('%s: escaped in the other view', async (_n, files, call) => {
+    expect(await verdict(Object.fromEntries(Object.entries(files).map(([p, c]) => [`views/${p}`, c])), call)).toBe('safe');
+  });
+
+  it('a view beside the one that takes it in goes before another of that name', async () => {
+    const views = { 'views/calc.ejs': "<%- include('p') %>", 'views/p.ejs': '<%= out %>', 'views/admin/p.ejs': '<%- out %>' };
+    expect(await verdict(views)).toBe('safe');
+  });
+
+  it('many views of one name, or in a chain, take little time', async () => {
+    const same: Record<string, string> = {};
+    for (let i = 0; i < 800; i++) same[`d${i}/views/calc.ejs`] = "<%- include('x/calc') %><%= out %>";
+    const chain: Record<string, string> = { 'views/calc.ejs': "<%- include('v0') %>" };
+    for (let i = 0; i < 2000; i++) chain[`views/layouts/v${i}.ejs`] = `<%- include('v${i + 1}') %><%= out %>`;
+    const start = process.cpuUsage().user;
+    await verdict(same);
+    await verdict(chain);
+    expect((process.cpuUsage(undefined).user - start) / 1e6).toBeLessThan(10);
+  });
+});
+
+describe('#2006 raw prints in other words', () => {
+  it.each([
+    ['hbs', '<b>{{{out}~}}</b>'],
+    ['hbs', '<b>{{~{out}}}</b>'],
+    ['hbs', '<script>var d = {{{json this}}};</script>'],
+    ['hbs', '{{{lookup . "out"}}}'],
+    ['ejs', '<p>use <%% to open</p><%- out %>'],
+    ['ejs', '<script>var d = <%- JSON.stringify(locals) %></script>'],
+    ['ejs', "<%- locals['out'] %>"],
+    ['ejs', "<%- [...out].join('') %>"],
+    ['ejs', '<% const all = locals; %><%- all.out %>'],
+    ['ejs', '<% const a = []; a.push(out); %><%- a.join() %>'],
+    ['ejs', '<%- `<b>${out}</b>` %>'],
+    ['pug', 'script\n  | var q = "#{out}";'],
+    ['pug', "a(class='b', href  =  out) x"],
+    ['pug', "a(href='javascript:' + out) x"],
+    ['pug', 'a(\n  href=\n    out\n) x'],
+    ['pug', '#{out} x'],
+    ['jade', "a(href='#{out}') x"],
+    ['njk', '{{ "}}" + out | safe }}'],
+  ])('%s: %s', async (ext, view) => {
+    expect(await verdict({ [`views/calc.${ext}`]: view })).toBe('raw');
+  });
+
+  it('a layout named in the call', async () => {
+    const call = "res.render('calc', { out: req.body.eqn, layout: 'shell' });";
+    expect(await verdict({ 'views/calc.ejs': '<%= out %>', 'views/shell.ejs': '<%- out %><%- body %>' }, call)).toBe('raw');
+    expect(await verdict({ 'views/calc.ejs': '<%= out %>', 'views/shell.ejs': '<%= out %><%- body %>' }, call)).toBe('safe');
+    expect(await verdict({ 'views/calc.ejs': '<%= out %>' }, call)).toBe('unknown');
+  });
+
+  it.each([
+    "nunjucks.configure('views', { 'autoescape': false, express: app });",
+    "nunjucks.configure('views', { autoescape:  false, express: app });",
+    "const autoescape = false; nunjucks.configure('views', { autoescape, express: app });",
+    "const env = nunjucks.configure('views', { express: app }); env.opts.autoescape = false;",
+  ])('escaping switched off by %s', async setup => {
+    expect(await verdict({ 'views/calc.njk': '{{ out }}' }, "res.render('calc.njk', { out: req.body.eqn });", setup)).toBe('raw');
+  });
+
+  it('escaping switched on, or off for Handlebars', async () => {
+    const call = "res.render('calc.njk', { out: req.body.eqn });";
+    expect(await verdict({ 'views/calc.njk': '{{ out }}' }, call, "nunjucks.configure('views', { 'autoescape' : true, express: app });")).toBe('safe');
+    expect(await verdict({ 'views/calc.hbs': '{{out}}' }, CALL, "app.engine('hbs', exphbs({ compilerOptions: { 'noEscape': true } }));")).toBe('raw');
+  });
+
+  it('a file of that name outside the views folder is not the view', async () => {
+    const view = '<%= out %>';
+    expect(await verdict({ 'views/admin/calc.ejs': view })).toBe('unknown');
+    expect(await verdict({ 'node_modules/x/views/calc.ejs': view })).toBe('unknown');
+    expect(await verdict({ 'src/pages/calc.ejs': view })).toBe('unknown');
+    expect(await verdict({ 'src/pages/calc.ejs': view }, CALL, "app.set('views', path.join(__dirname, 'src', 'pages'));")).toBe('safe');
+    expect(await verdict({ 'apps/admin/views/calc.ejs': view }, CALL, "app.set('view engine', 'liquid');")).toBe('raw');
+  });
+});
+
 describe('#2006 the call', () => {
   const views = { 'views/calc.ejs': '<%= out %><%- html %>', 'views/a/b.ejs': '<%- out %>', 'views/a/index.ejs': '<%= out %>' };
   it.each([
@@ -154,7 +266,8 @@ describe('#2006 the call', () => {
     ["res.render('calc', req.body);", 'raw'],
     ["res.render('calc', { ...req.body });", 'raw'],
     ["res.render('calc', { [req.body.k]: req.body.v });", 'raw'],
-    ["res.render(req.app.get('page'), { out: req.body.eqn });", 'unknown'],
+    ["res.render(req.app.get('page'), { out: req.body.eqn });", 'raw'],
+    ["res.render(req.query.page, { out: req.body.eqn });", 'raw'],
     ["res.render('gone', { out: req.body.eqn });", 'unknown'],
   ])('%s is %s', async (call, expected) => {
     expect(await verdict(views, call)).toBe(expected);

@@ -15,7 +15,9 @@
  * Read: EJS, Pug, Handlebars / Mustache, Nunjucks and Swig. Only locals written
  * out in the call are judged; `res.render('page', req.body)` stays as it is.
  * Reading takes reports away, so names are followed generously: an alias, a
- * loop variable or a mixin parameter counts as the value it is made of.
+ * loop variable or a mixin parameter counts as the value it is made of, also
+ * from one view to the next, and a raw print that names no local counts as
+ * printing all of them.
  */
 import type { CallInfo, CircleIR, TaintPath } from '../types/index.js';
 import { HtmlScanner } from './js-html-encoder-context.js';
@@ -34,24 +36,62 @@ const ENGINE_OF: Readonly<Record<string, Engine>> = {
 };
 const VIEW_FILE = /\.(ejs|pug|jade|hbs|handlebars|mustache|njk|nunjucks|swig|html?)$/i;
 
-/** What one view prints raw, and the other views it takes in. */
+/** In a set of names: every local, as in `<%- JSON.stringify(locals) %>`. */
+const EVERYTHING = '*';
+
+/** What one view prints, and the other views it takes in. */
 interface ViewText {
   raw: Set<string>;
-  /** `name` is undefined when it is worked out at run time. */
-  includes: Array<{ name: string | undefined; names: string[] }>;
+  /** Printed escaped: not enough when the view is taken in inside a script. */
+  escaped: Set<string>;
+  /** For each statement, the names it binds to each other. */
+  groups: string[][];
+  includes: Include[];
+}
+
+interface Include {
+  /** Undefined when it is worked out at run time. */
+  name: string | undefined;
+  /** The values handed over. */
+  names: string[];
+  /** It stands where escaping is not enough. */
+  inCode?: boolean;
+}
+
+interface View { path: string; stem: string; engine: Engine; text: string }
+
+/** What a view and all the views it takes in print raw. */
+interface Printed {
+  raw: ReadonlySet<string>;
+  /** A view it takes in was not found, or has tags that are not known. */
+  partly: boolean;
 }
 
 interface Views {
-  /** Path without its extension, with `/` in front, to the files of that name. */
-  files: ReadonlyArray<{ path: string; stem: string; engine: Engine; text: string }>;
+  files: readonly View[];
+  /** The same by the last part of the path, with and without its extension; `a/index` also as `a`. */
+  byName: ReadonlyMap<string, View[]>;
+  /** By path, and by engine and path without the extension. */
+  byPath: ReadonlyMap<string, View>;
+  /** Pages that may stand around every view. */
+  layouts: readonly View[];
+  named: Map<string, readonly View[]>;
   read: Map<string, ViewText | undefined>;
-  /** By path: the names a view and the views it takes in print raw. */
-  complete: Map<string, ReadonlySet<string> | undefined>;
+  printed: Map<string, Printed>;
+  /** What is left to spend on views that take in each other; then the calls stay as they are. */
+  budget: number;
   /** Engines whose escaping the project switches off. */
   escapingOff: ReadonlySet<Engine>;
   /** An engine is set up whose output tags mean something else. */
   otherEngine: boolean;
+  /** The words in `app.set('views', …)`. */
+  roots: ReadonlySet<string>;
 }
+
+const BUDGET = 300_000;
+
+const newView = (): ViewText => ({ raw: new Set(), escaped: new Set(), groups: [], includes: [] });
+const addTo = (set: Set<string>, names: Iterable<string>): void => { for (const n of names) set.add(n); };
 
 const NOT_A_VALUE = new Set([
   'if', 'else', 'for', 'of', 'in', 'let', 'var', 'const', 'function', 'return', 'new', 'typeof', 'while', 'switch', 'case', 'break',
@@ -61,19 +101,26 @@ const NOT_A_VALUE = new Set([
 
 /** The names an expression reads, without what stands in its literals and behind its dots. `locals.q` reads `q`. */
 function namesIn(expression: string): string[] {
-  const masked = maskJsLiterals(expression) ?? expression;
+  const masked = (maskJsLiterals(expression) ?? expression).replaceAll('...', ' ');
   const names: string[] = [];
   for (const m of masked.matchAll(/(?<![\w$.@])[A-Za-z_$][\w$]*/g)) {
     if (!NOT_A_VALUE.has(m[0])) names.push(m[0]);
+    // `locals` itself, or `locals[key]`.
+    else if (m[0] === 'locals' && !/^\??\.\w/.test(masked.slice(m.index + 6, m.index + 9))) names.push(EVERYTHING);
   }
   // `locals.q`, `this.q`, `@root.q`, `../q`: the value itself, one step in.
-  for (const m of masked.matchAll(/(?:\blocals\.|\bthis\.|@root\.|\bit\.|\.\.\/)([A-Za-z_$][\w$]*)/g)) names.push(m[1]!);
+  for (const m of masked.matchAll(/(?:\blocals\??\.|\bthis\.|@root\.|\bit\.|\.\.\/)([A-Za-z_$][\w$]*)/g)) names.push(m[1]!);
   return names;
 }
 
-/** Names bound to each other by a statement of a view: when one is printed raw, all are. */
-function spread(raw: Set<string>, statements: readonly string[]): void {
-  const groups = statements.map(namesIn);
+/** The names a raw print reads. One that reads something else prints everything. */
+function rawNamesIn(expression: string): string[] {
+  const names = namesIn(expression);
+  return names.length === 0 && /[A-Za-z_$]/.test(maskJsLiterals(expression) ?? expression) ? [EVERYTHING] : names;
+}
+
+/** Names bound to each other by a statement: when one is printed raw, all are. */
+function spread(raw: Set<string>, groups: readonly string[][]): void {
   const groupsOf = new Map<string, number[]>();
   groups.forEach((group, i) => {
     for (const n of new Set(group)) {
@@ -113,114 +160,174 @@ function* tagsOf(text: string, closers: Readonly<Record<string, string>>, open: 
   }
 }
 
-/** Does a statement hand a value on: an assignment, a loop, a function with parameters? */
-const BINDS = /(?<![=!<>])=(?!=)|=>|\bfunction\b|\bfor\b/;
+/** Does a statement hand a value on: an assignment, a loop, a function with parameters, a list that is added to? */
+const BINDS = /(?<![=!<>])=(?!=)|=>|\bfunction\b|\bfor\b|\.(?:push|unshift|set|add|append|concat|assign)\b/;
 
 const quotedName = (text: string): string | undefined => /^(['"`])([^'"`$\n]+)\1/.exec(text.trimStart())?.[2];
+
+/** Where the bracket that opens before `from` closes, or the end. */
+function closing(masked: string, from: number, up: string, down: string): number {
+  let depth = 1;
+  for (let i = from; i < masked.length; i++) {
+    if (masked[i] === up) depth++;
+    else if (masked[i] === down && --depth === 0) return i;
+  }
+  return masked.length;
+}
+
+/** Takes the calls that take in a view from the front of `<%- include('a') + include('b') %>`; returns what is left. */
+function takeIncludes(body: string, view: ViewText, inCode: boolean): string {
+  const masked = maskJsLiterals(body) ?? body;
+  let at = 0;
+  for (;;) {
+    const m = /^(?:[\s+;]|await\s)*(include|partial|layout|extend)\s*\(/.exec(masked.slice(at, at + 200));
+    if (!m) break;
+    const from = at + m[0].length;
+    const to = closing(masked, from, '(', ')');
+    const args = body.slice(from, to);
+    const name = quotedName(args.slice(0, 300));
+    const rest = args.slice(name === undefined ? 0 : args.indexOf(name) + name.length + 1).replace(/^\s*,/, '').trim();
+    const names = rest === 'locals' ? [] : namesIn(rest);
+    // `partial('row', rows)` hands over each row as `row`.
+    if (m[1] === 'partial' && name !== undefined) view.groups.push([...names, ...namesIn(name.slice(name.lastIndexOf('/') + 1))]);
+    view.includes.push({ name, names, inCode });
+    at = to + 1;
+  }
+  return body.slice(at);
+}
 
 /** `<%= x %>`, `<%- x %>` and `<% … %>`. */
 function readEjs(text: string): ViewText | undefined {
   // Another delimiter (`<?= x ?>`): its tags are not read.
   if (/<[?$][-=]/.test(text)) return undefined;
-  const view: ViewText = { raw: new Set(), includes: [] };
-  const statements: string[] = [];
+  const view = newView();
   const html = new HtmlScanner();
-  for (const tag of tagsOf(text, { '<%': '%>' }, /<%/g)) {
+  // `<%%` and `%%>` are the marks themselves as text.
+  for (const tag of tagsOf(text.replaceAll('%%>', '%% >'), { '<%': '%>' }, /<%(?!%)/g)) {
     html.feed(tag.before);
-    const kind = /^[-=_#%]/.exec(tag.body)?.[0] ?? '';
+    const kind = /^[-=_#]/.exec(tag.body)?.[0] ?? '';
+    if (kind === '#') continue;
     const body = tag.body.slice(kind.length).replace(/[-_]$/, '').trim();
-    if (kind === '#' || kind === '%') continue;
-    if (kind !== '=' && /^include(?![\w$])/.test(body)) {
-      const rest = body.slice('include'.length).trimStart();
-      if (rest.startsWith('(')) {
-        const end = rest.lastIndexOf(')');
-        const args = rest.slice(1, end);
-        view.includes.push({ name: quotedName(args), names: namesIn(args) });
-        for (const n of namesIn(rest.slice(end + 1))) view.raw.add(n);
-      } else view.includes.push({ name: rest, names: [] });
+    const inCode = html.encodingIsNotEnough();
+    if (kind === '=') {
+      addTo(inCode ? view.raw : view.escaped, inCode ? rawNamesIn(body) : namesIn(body));
+      html.feed('x');
       continue;
     }
-    if (kind === '-' || kind === '=') {
-      if (kind === '-' || html.encodingIsNotEnough()) for (const n of namesIn(body)) view.raw.add(n);
+    if (/^include\s+[^\s(]/.test(body)) { view.includes.push({ name: body.slice('include'.length).trim(), names: [], inCode }); continue; }
+    const rest = takeIncludes(body, view, inCode);
+    if (kind === '-') {
+      addTo(view.raw, rawNamesIn(rest));
       html.feed('x');
-    } else if (BINDS.test(maskJsLiterals(body) ?? body)) statements.push(body);
+    } else {
+      // `__append` is what a tag that prints is turned into.
+      if (/\b__append\b/.test(rest)) addTo(view.raw, rawNamesIn(rest));
+      if (BINDS.test(maskJsLiterals(rest) ?? rest)) view.groups.push(namesIn(rest));
+    }
+    // An `include` further in, as in `<% rows.forEach(r => include('row', { r })) %>`.
+    if (/\b(?:include|partial) ?\(/.test(rest)) view.includes.push({ name: undefined, names: namesIn(rest) });
   }
-  spread(view.raw, statements);
   return view;
 }
 
 /** Filters that leave an escaped output escaped. Any other one may mark its result as safe. */
 const KEEPS_ESCAPING = new Set([
   'escape', 'e', 'trim', 'upper', 'lower', 'title', 'capitalize', 'default', 'd', 'length', 'first', 'last', 'join', 'round', 'int', 'float',
-  'string', 'truncate', 'replace', 'reverse', 'sort', 'date', 'dump', 'json', 'url_encode', 'urlencode', 'striptags', 'abs', 'wordcount',
+  'string', 'truncate', 'replace', 'reverse', 'sort', 'dump', 'url_encode', 'urlencode', 'striptags', 'abs', 'wordcount',
 ]);
 
 /** `{{ x }}`, `{{ x | safe }}` and `{% … %}` of Nunjucks and Swig. */
 function readNunjucks(text: string): ViewText {
-  const view: ViewText = { raw: new Set(), includes: [] };
-  const statements: string[] = [];
+  const view = newView();
   const html = new HtmlScanner();
-  const escapes = !/\bautoescape (?:false|off)\b/.test(text);
+  const escapes = [...text.matchAll(/\bautoescape\b/g)].every(m => /^\s+(?:true|on)\b/.test(text.slice(m.index + 10, m.index + 40)));
   for (const tag of tagsOf(text, { '{{': '}}', '{%': '%}', '{#': '#}' }, /\{[{%#]/g)) {
     html.feed(tag.before);
     const body = tag.body.replace(/^-/, '').replace(/-$/, '').trim();
     if (tag.open === '{{') {
-      const [value = '', ...filters] = (maskJsLiterals(body) ?? body).split('|').map(part => part.trim());
+      const masked = maskJsLiterals(body);
+      const [value = '', ...filters] = (masked ?? body).split('|').map(part => part.trim());
       // What a function returns may be marked as safe.
       const plain = escapes && !value.includes('(') && filters.every(f => KEEPS_ESCAPING.has(/^\w*/.exec(f)![0]));
-      if (!plain || html.encodingIsNotEnough()) for (const n of namesIn(body)) view.raw.add(n);
+      // A string that does not end: the tag goes on behind a `}}` in it.
+      if (masked === undefined) view.raw.add(EVERYTHING);
+      else if (!plain || html.encodingIsNotEnough()) addTo(view.raw, rawNamesIn(body));
+      else addTo(view.escaped, namesIn(body));
       html.feed('x');
     } else if (tag.open === '{%') {
       const word = /^[a-z]*/i.exec(body)![0];
       const rest = body.slice(word.length);
-      if (/^(?:include|extends|import|from)$/.test(word)) view.includes.push({ name: quotedName(rest), names: [] });
-      else if (/^(?:for|set|with|macro|call|filter)$/.test(word)) statements.push(rest);
+      if (/^(?:include|extends|import|from)$/.test(word)) view.includes.push({ name: quotedName(rest), names: [], inCode: html.encodingIsNotEnough() });
+      else if (/^(?:for|set|with|macro|call|filter)$/.test(word)) view.groups.push(namesIn(rest));
     }
   }
-  spread(view.raw, statements);
   return view;
 }
 
-/** How a Handlebars tag ends; a comment that starts with `--` may hold `}}`. */
-const HANDLEBARS_CLOSERS = {
-  '{{!--': '--', '{{~!--': '--', '{{!': '}}', '{{~!': '}}', '{{{': '}}}', '{{~{': '}~}}', '{{': '}}', '{{~': '}}',
-};
+const HANDLEBARS_CLOSERS = { '{{!--': '--}}', '{{!': '}}', '{{{': '}}}', '{{': '}}' };
 
 /** `{{x}}`, `{{{x}}}`, `{{&x}}` and the blocks of Handlebars and Mustache. */
-function readHandlebars(text: string): ViewText {
-  const view: ViewText = { raw: new Set(), includes: [] };
+function readHandlebars(text: string): ViewText | undefined {
+  // `{{=<% %>=}}`: other tags from here on.
+  if (/\{\{=/.test(text)) return undefined;
+  const view = newView();
   const html = new HtmlScanner();
   /** The values the open blocks walk: `{{#each items}}{{{name}}}{{/each}}` prints `items`. */
   const open: Array<{ names: string[]; added: boolean }> = [];
-  const addRaw = (names: readonly string[]): void => {
-    for (const n of names) view.raw.add(n);
+  const addBlocks = (): void => {
     // A block inside an added one was opened later, so the walk ends at the first added one.
     for (let i = open.length - 1; i >= 0 && !open[i]!.added; i--) {
       open[i]!.added = true;
-      for (const n of open[i]!.names) view.raw.add(n);
+      addTo(view.raw, open[i]!.names);
     }
   };
-  for (const tag of tagsOf(text, HANDLEBARS_CLOSERS, /\{\{~?(?:!--|!|\{)?/g)) {
+  const print = (expression: string, raw: boolean): void => {
+    // `this` and `.` are what the open block walks, or else all there is.
+    const names = namesIn(expression);
+    const whole = /(?<![\w./])(?:this|\.|@root|\.\.)(?![\w./])/.test(maskJsLiterals(expression) ?? expression);
+    if (whole && !open.some(b => b.names.length > 0)) names.push(EVERYTHING);
+    addTo(raw ? view.raw : view.escaped, names);
+    if (raw) addBlocks();
+    else if (names.length === 0) for (const b of open.slice(-20)) addTo(view.escaped, b.names);
+  };
+  const include = (body: string): void => {
+    const [head = '', ...rest] = body.split(/\s+/);
+    // What the caller of this view puts between its own tags.
+    if (head === '@partial-block') return;
+    const names = rest.flatMap(part => namesIn(part.slice(part.indexOf('=') + 1)));
+    // The part sees the values of the open blocks: of too many, all.
+    if (open.length > 20) names.push(EVERYTHING);
+    else for (const b of open) names.push(...b.names);
+    view.includes.push({ name: quotedName(body) ?? (head.startsWith('(') ? undefined : head), names, inCode: html.encodingIsNotEnough() });
+  };
+  // `{{~x~}}` only takes away white space.
+  const source = text.replaceAll('{{~', '{{').replaceAll('~}}', '}}');
+  for (const tag of tagsOf(source, HANDLEBARS_CLOSERS, /\{\{(?:!--|!|\{)?/g)) {
     html.feed(tag.before);
     if (tag.open.includes('!')) continue;
-    if (tag.open === '{{{' || tag.open === '{{~{') { addRaw(namesIn(tag.body)); html.feed('x'); continue; }
-    const inner = tag.body.replace(/~$/, '').trim();
+    if (tag.open === '{{{') { print(tag.body, true); html.feed('x'); continue; }
+    const inner = tag.body.trim();
     const kind = /^[#/^>&*]/.exec(inner)?.[0] ?? '';
     const body = inner.slice(kind.length).trim();
     const [head = '', ...rest] = body.split(/\s+/);
     if (kind === '/') open.pop();
-    else if (kind === '#' || (kind === '^' && body !== '')) {
+    else if (kind === '#' && body.startsWith('>')) {
+      include(body.slice(1).trim());
+      open.push({ names: [], added: false });
+    } else if (kind === '#' || (kind === '^' && body !== '')) {
       const builtin = /^(?:if|unless|each|with)$/.test(head);
       const names = namesIn(builtin ? rest.join(' ') : body);
       // A block helper of the project gets its arguments and may print them as they are.
-      if (!builtin && rest.length > 0) addRaw(names);
+      if (!builtin && rest.length > 0) print(body, true);
       open.push({ names: /^(?:if|unless)$/.test(head) ? [] : names, added: false });
-    } else if (kind === '>') {
-      view.includes.push({ name: quotedName(body) ?? (head.startsWith('(') ? undefined : head), names: rest.flatMap(part => namesIn(part.slice(part.indexOf('=') + 1))) });
-    } else if (kind === '&') { addRaw(namesIn(body)); html.feed('x'); }
-    else if (body !== '' && head !== 'else') {
+    } else if (kind === '>') include(body);
+    else if (kind === '&') { print(body, true); html.feed('x'); }
+    else if (head === 'else') {
+      // `{{else each rows}}` walks `rows` from here on.
+      if (/^(?:each|with)$/.test(rest[0] ?? '')) open.splice(-1, 1, { names: namesIn(rest.slice(1).join(' ')), added: false });
+    } else if (body !== '') {
       // `{{helper x}}`: what a helper returns may be marked as safe.
-      if (rest.length > 0 || html.encodingIsNotEnough()) addRaw(namesIn(body));
+      print(body, rest.length > 0 || html.encodingIsNotEnough());
       html.feed('x');
     }
   }
@@ -228,9 +335,10 @@ function readHandlebars(text: string): ViewText {
 }
 
 /** Attributes where an escaped value still runs, or is a whole link. */
-const PUG_ATTRIBUTE = /(?<![\w-])(on[a-z]+|style|srcdoc|href|src|action|formaction|data|poster|srcset|xlink:href)['"]? ?!?=(?!=)/gi;
-/** A value that starts with fixed text: `'/p/' + id`, `` `/p/${id}` ``. */
-const PUG_LINK_START = /^(?:(['"])(?!\1)|`[^`$])/;
+const PUG_ATTRIBUTE = /(?<![\w-])(on[a-z]+|style|srcdoc|href|src|action|formaction|data|poster|srcset|xlink:href)['"]? ?!?=(?!=) ?/gi;
+/** A value that starts with fixed text: `'/p/' + id`, `` `/p/${id}` ``. Jade reads `#{ … }` in a string too. */
+const PUG_LINK_START = /^(?:(['"])(?!\1|[#!]\{)|`[^`$])(?! ?(?:javascript|data|vbscript):)/i;
+const PUG_SCRIPT_LINK = /^['"`] ?(?:javascript|data|vbscript):/i;
 /** Longest row of a Pug view that is read. */
 const MAX_ROW = 2000;
 
@@ -254,10 +362,9 @@ function bracketed(row: string, opener: string): string[] {
 
 /** Pug, a row at a time: only the rows that print or bind a value matter. */
 function readPug(text: string): ViewText {
-  const view: ViewText = { raw: new Set(), includes: [] };
-  const statements: string[] = [];
-  const addRaw = (...code: string[]): void => { for (const c of code) for (const n of namesIn(c)) view.raw.add(n); };
-  /** The indentation of an open `script.` / `style.` or `-` block. */
+  const view = newView();
+  const addRaw = (...code: string[]): void => { for (const c of code) addTo(view.raw, rawNamesIn(c)); };
+  /** The indentation of an open `script` / `style` or `-` block. */
   let block: { indent: number; code: boolean } | undefined;
   for (const row of text.split('\n')) {
     const line = row.trim();
@@ -267,36 +374,43 @@ function readPug(text: string): ViewText {
     // No one writes such a row: every name in it counts as printed raw.
     if (line.length > MAX_ROW) { addRaw(line); continue; }
     if (block) {
-      if (block.code) statements.push(line);
-      else addRaw(...bracketed(line, '#{'), ...bracketed(line, '!{'));
+      if (block.code) view.groups.push(namesIn(line));
+      else addRaw(...bracketed(line, '#{'), ...bracketed(line, '!{'), ...(/^!?=/.test(line) ? [line] : []));
       continue;
     }
     if (line.startsWith('//')) continue;
     if (/^(?:include|extends)\b/.test(line)) {
       // `include:markdown-it a.md` and `include a.css` are taken in as they are.
       const name = line.slice(line.search(/\s|$/)).trim();
-      if (!/\.\w+$/.test(name) || /\.(?:pug|jade)$/.test(name)) view.includes.push({ name, names: [] });
+      if (!/\.\w+$/.test(name) || /\.(?:pug|jade)$/i.test(name)) view.includes.push({ name, names: [] });
       continue;
     }
     addRaw(...bracketed(line, '!{'), ...bracketed(line, '&attributes('));
     // Markup written into the text of a row: its attributes are not read.
-    if (/<[a-z]/i.test(line)) addRaw(...bracketed(line, '#{'));
+    // `#{tag}` at the start is the name of the tag.
+    if (/<[a-z]/i.test(line) || line.startsWith('#{')) addRaw(...bracketed(line, '#{'));
     if (line === '-') { block = { indent, code: true }; continue; }
-    if (/^(?:-|(?:each|for|while|case|when|mixin)\b|\+)/.test(line)) statements.push(line);
+    if (/^(?:-|(?:each|for|while|case|when|mixin)\b|\+)/.test(line)) view.groups.push(namesIn(line));
     if (/^(?:-|(?:each|for|while|case|when|mixin|if|else|unless)\b)/.test(line)) continue;
     const masked = maskJsLiterals(line) ?? line;
     const unescaped = /!=(?!=)/.exec(masked);
     if (unescaped) addRaw(line.slice(unescaped.index + 2));
-    for (const m of line.matchAll(PUG_ATTRIBUTE)) {
-      const value = line.slice(m.index + m[0].length).trimStart();
-      if (/^(?:on|style|srcdoc)/i.test(m[1]!) || !PUG_LINK_START.test(value)) addRaw(value);
+    const narrow = line.replace(/\s+/g, ' ');
+    for (const m of narrow.matchAll(PUG_ATTRIBUTE)) {
+      const value = narrow.slice(m.index + m[0].length);
+      if (!/^(?:on|style|srcdoc)/i.test(m[1]!) && PUG_LINK_START.test(value) && !PUG_SCRIPT_LINK.test(value)) continue;
+      // The value may also stand on the next row.
+      addTo(view.raw, value === '' ? [EVERYTHING] : rawNamesIn(value));
+      addRaw(...bracketed(value, '#{'));
+      // The rest of the row is in it.
+      break;
     }
     if (/^(?:script|style)\b/.test(line)) {
-      if (line.endsWith('.')) block = { indent, code: false };
-      else addRaw(...bracketed(line, '#{'), masked.includes('=') ? line.slice(masked.lastIndexOf('=') + 1) : '');
+      // Text below it, after `script.` or behind a `|`, is in the script.
+      block = { indent, code: false };
+      addRaw(...bracketed(line, '#{'), masked.includes('=') ? line.slice(masked.lastIndexOf('=') + 1) : '');
     }
   }
-  spread(view.raw, statements);
   return view;
 }
 
@@ -304,85 +418,173 @@ const READERS: Readonly<Record<Engine, (text: string) => ViewText | undefined>> 
   ejs: readEjs, pug: readPug, handlebars: readHandlebars, nunjucks: readNunjucks,
 };
 
-const slashed = (path: string): string => `/${path.replace(/\\/g, '/').replace(/^(?:\.?\/)+/, '')}`;
+/** With `/` in front and without `.` and `..`. */
+function slashed(path: string): string {
+  const parts: string[] = [];
+  for (const part of path.replaceAll('\\', '/').split('/')) {
+    if (part === '..') parts.pop();
+    else if (part !== '' && part !== '.') parts.push(part);
+  }
+  return `/${parts.join('/')}`;
+}
+
+/** What stands after each `name` in `text`, white space taken together. */
+const after = (text: string, name: RegExp, length: number): string[] => [...text.matchAll(name)].map(m => text.slice(m.index + m[0].length, m.index + m[0].length + length));
+
+/** A page around every view (`layout.ejs`, `layouts/main.hbs`): it gets the same values. */
+const LAYOUT = /\/(?:layouts?|_layout)$|\/layouts\/[^/]+$/;
 
 function collectViews(files: Iterable<readonly [string, string]>, resources: ReadonlyMap<string, string> | undefined, code: readonly string[]): Views {
-  const setup = code.filter(c => /\bengine\b|autoescape|noEscape|nunjucks|swig/.test(c)).join('\n');
-  const registered = [...setup.matchAll(/\.engine ?\(/g)].map(m => setup.slice(m.index, m.index + 300).split(';')[0]!).join('\n');
+  const setup = code.filter(c => /\bengine\b|['"]views['"]|autoescape|noEscape|nunjucks|swig/i.test(c)).join('\n').replace(/\s+/g, ' ');
+  const registered = after(setup, /\.engine ?\(/g, 300).map(t => t.split(';')[0]!).join('\n');
   // `.html` belongs to the engine registered for it.
   const html: Engine | undefined = /nunjucks|swig/i.test(setup) ? 'nunjucks'
     : /html/.test(registered) ? (/\bejs\b/.test(registered) ? 'ejs' : /handlebars|hbs|mustache|hogan/i.test(registered) ? 'handlebars' : undefined) : undefined;
-  const views: Array<Views['files'][number]> = [];
-  const seen = new Set<string>();
+  const views: View[] = [];
+  const byPath = new Map<string, View>();
+  const byName = new Map<string, View[]>();
+  const index = (path: string, view: View): void => {
+    const name = path.slice(path.lastIndexOf('/') + 1);
+    const known = byName.get(name);
+    if (known) known.push(view);
+    else byName.set(name, [view]);
+  };
   for (const [file, text] of [...files, ...(resources ?? [])]) {
     const ext = VIEW_FILE.exec(file)?.[1]!.toLowerCase();
     if (ext === undefined) continue;
     const engine = ENGINE_OF[ext] ?? html;
     const path = slashed(file);
-    if (engine === undefined || seen.has(path)) continue;
-    seen.add(path);
-    views.push({ path, stem: path.slice(0, -ext.length - 1), engine, text });
+    if (engine === undefined || byPath.has(path) || path.includes('/node_modules/')) continue;
+    const view = { path, stem: path.slice(0, -ext.length - 1), engine, text };
+    byPath.set(path, view);
+    byPath.set(`${engine}:${view.stem}`, view);
+    views.push(view);
+    index(path, view);
+    index(view.stem, view);
+    if (view.stem.endsWith('/index')) index(view.stem.slice(0, -'/index'.length), view);
   }
   const escapingOff = new Set<Engine>();
-  if (/\bautoescape ?: ?(?:false|!1|0)/.test(setup)) escapingOff.add('nunjucks');
-  if (/\bnoEscape ?: ?(?:true|!0|1)/.test(setup)) escapingOff.add('handlebars');
-  return { files: views, read: new Map(), complete: new Map(), escapingOff, otherEngine: /underscore|lodash|twig|\bdot\b|\beta\b|marko|squirrelly/i.test(registered) };
+  // Anything but a plain `autoescape: true` may switch it off.
+  if (after(setup, /autoescape/gi, 20).some(t => !/^['"]? ?: ?(?:true|!0)\b/.test(t)) || /variableStart|varControls/.test(setup)) escapingOff.add('nunjucks');
+  if (after(setup, /noEscape/g, 20).some(t => !/^['"]? ?: ?(?:false|!1)\b/.test(t))) escapingOff.add('handlebars');
+  const defaults = [...setup.matchAll(/['"]view engine['"] ?, ?['"]\.?(\w+)['"]/g)].map(m => m[1]!.toLowerCase());
+  return {
+    files: views, byName, byPath, layouts: views.filter(v => LAYOUT.test(v.stem)),
+    named: new Map(), read: new Map(), printed: new Map(), budget: BUDGET, escapingOff,
+    otherEngine: /underscore|lodash|twig|\bdot\b|\beta\b|marko|squirrelly/i.test(registered)
+      || defaults.some(d => ENGINE_OF[d] === undefined && !(d === 'html' && html !== undefined)),
+    roots: new Set(after(setup, /\bset ?\( ?['"]views['"]/g, 300).flatMap(t => t.split(';')[0]!.split(/[^\w.-]+/))),
+  };
 }
 
 /** The files `name` can mean. An Express view may also be the `index` of a folder. */
-function viewsNamed(views: Views, name: string): Views['files'] {
-  const wanted = slashed(name.replace(/^(?:\.{1,2}\/)+/, ''));
-  const exact = views.files.filter(v => v.path.endsWith(wanted));
-  if (exact.length > 0) return exact;
-  const stems = views.files.filter(v => v.stem.endsWith(wanted));
-  return stems.length > 0 ? stems : views.files.filter(v => v.stem.endsWith(`${wanted}/index`));
+function viewsNamed(views: Views, name: string): readonly View[] {
+  const wanted = slashed(name);
+  let found = views.named.get(wanted);
+  if (!found) {
+    const near = views.byName.get(wanted.slice(wanted.lastIndexOf('/') + 1)) ?? [];
+    for (const end of [(v: View) => v.path, (v: View) => v.stem, (v: View) => v.stem.replace(/\/index$/, '')]) {
+      found = near.filter(v => end(v).endsWith(wanted));
+      if (found.length > 0) break;
+    }
+    views.named.set(wanted, found ?? []);
+  }
+  return found ?? [];
 }
 
-/** What `view` prints raw itself; read once. Undefined when its tags are not known. */
-function readOnce(views: Views, view: Views['files'][number]): ViewText | undefined {
+/** Does the folder a view was found below hold the project's views, so that the name means this file? */
+function isRoot(views: Views, view: View, name: string): boolean {
+  const wanted = slashed(name);
+  const end = [view.path, view.stem, view.stem.replace(/\/index$/, '')].find(p => p.endsWith(wanted)) ?? view.path;
+  const folder = end.slice(0, -wanted.length);
+  const last = folder.slice(folder.lastIndexOf('/') + 1);
+  return last === '' || /^(?:views?|templates?)$/i.test(last) || views.roots.has(last);
+}
+
+/** What `view` prints itself; read once. Undefined when its tags are not known. */
+function readOnce(views: Views, view: View): ViewText | undefined {
   if (!views.read.has(view.path)) views.read.set(view.path, READERS[view.engine](view.text));
   return views.read.get(view.path);
 }
 
-/** The names `view` prints raw, with those of the views it takes in. Undefined when one of them was not read. */
-function rawNames(views: Views, view: Views['files'][number]): ReadonlySet<string> | undefined {
-  if (!views.complete.has(view.path)) views.complete.set(view.path, rawNamesWithParts(views, view));
-  return views.complete.get(view.path);
+/** What `view` prints raw, with the views it takes in. */
+function printedBy(views: Views, view: View): Printed {
+  let printed = views.printed.get(view.path);
+  if (!printed) views.printed.set(view.path, printed = readWithParts(views, view));
+  return printed;
 }
 
-function rawNamesWithParts(views: Views, view: Views['files'][number]): ReadonlySet<string> | undefined {
-  const all = new Set<string>();
-  /** For each view taken in: who takes it in, and with which values. */
-  const takers = new Map<string, Array<{ by: string; names: string[] }>>();
+function readWithParts(views: Views, view: View): Printed {
+  const raw = new Set<string>();
+  const groups: string[][] = [];
+  let partly = false;
+  /** One name that is taken in: the files it can mean, and who takes it in with which values. */
+  const taken = new Map<string, { parts: readonly View[]; by: Array<{ path: string; include: Include }> }>();
+  /** The same by the path of each file. */
+  const takenAs = new Map<string, string[]>();
+  /** What each file takes in. */
+  const takes = new Map<string, Set<string>>();
   const reached = new Map([[view.path, view]]);
   for (const file of reached.values()) {
     const own = readOnce(views, file);
-    if (!own) return undefined;
-    for (const n of own.raw) all.add(n);
+    if (!own) { partly = true; continue; }
+    views.budget -= 1 + own.raw.size + own.groups.length + own.includes.length;
+    if (views.budget < 0) return { raw: new Set([EVERYTHING]), partly };
+    addTo(raw, own.raw);
+    for (const group of own.groups) { groups.push(group); views.budget -= group.length; }
     for (const include of own.includes) {
-      const parts = include.name === undefined ? [] : viewsNamed(views, include.name);
-      if (parts.length === 0) return undefined;
-      for (const part of parts) {
-        reached.set(part.path, part);
-        const known = takers.get(part.path);
-        if (known) known.push({ by: file.path, names: include.names });
-        else takers.set(part.path, [{ by: file.path, names: include.names }]);
+      if (include.name === undefined) { partly = true; continue; }
+      const beside = besides(views, file, include.name);
+      const as = beside?.path ?? include.name;
+      let entry = taken.get(as);
+      if (!entry) {
+        taken.set(as, entry = { parts: beside ? [beside] : viewsNamed(views, include.name).filter(v => v.engine === file.engine), by: [] });
+        for (const part of entry.parts) {
+          reached.set(part.path, part);
+          const known = takenAs.get(part.path);
+          if (known) known.push(as);
+          else takenAs.set(part.path, [as]);
+        }
+        views.budget -= entry.parts.length;
+      }
+      entry.by.push({ path: file.path, include });
+      const known = takes.get(file.path);
+      if (known) known.add(as);
+      else takes.set(file.path, new Set([as]));
+      if (entry.parts.length === 0) partly = true;
+    }
+  }
+  // What a part taken in inside a script prints escaped is in the script too.
+  const inCode = new Set<string>();
+  for (const { parts, by } of taken.values()) if (by.some(b => b.include.inCode)) for (const part of parts) inCode.add(part.path);
+  for (const path of inCode) {
+    addTo(raw, views.read.get(path)?.escaped ?? []);
+    for (const as of takes.get(path) ?? []) for (const part of taken.get(as)!.parts) inCode.add(part.path);
+  }
+  // A part that prints something raw may print the values it is given under another name.
+  const printing = new Set([...reached.keys()].filter(path => inCode.has(path) || (views.read.get(path)?.raw.size ?? 0) > 0));
+  const done = new Set<string>();
+  for (const path of printing) {
+    for (const as of takenAs.get(path) ?? []) {
+      if (done.has(as)) continue;
+      done.add(as);
+      for (const { path: taker, include } of taken.get(as)!.by) {
+        addTo(raw, include.names);
+        printing.add(taker);
       }
     }
   }
-  // A part that prints something raw may print the values it is given under another name.
-  const printing = new Set([...reached.keys()].filter(path => views.read.get(path)!.raw.size > 0));
-  for (const path of printing) {
-    for (const { by, names } of takers.get(path) ?? []) {
-      for (const n of names) all.add(n);
-      printing.add(by);
-    }
-  }
-  return all;
+  spread(raw, groups);
+  return { raw, partly };
 }
 
-/** A page around every view (`layout.ejs`, `layouts/main.hbs`): it gets the same values. */
-const LAYOUT = /\/(?:layouts?|_layout)$|\/layouts\/[^/]+$/;
+/** The file `name` means next to the view that takes it in: EJS and Pug look there first. */
+function besides(views: Views, by: View, name: string): View | undefined {
+  if (by.engine !== 'ejs' && by.engine !== 'pug') return undefined;
+  const at = slashed(`${by.path.slice(0, by.path.lastIndexOf('/'))}/${name}`);
+  const found = views.byPath.get(at);
+  return found?.engine === by.engine ? found : views.byPath.get(`${by.engine}:${at}`);
+}
 
 /** `{ a: x, b }` as its names, without those given a constant. Undefined for anything that is not written out. */
 function localsOf(expression: string): string[] | undefined {
@@ -410,25 +612,38 @@ function localsOf(expression: string): string[] | undefined {
   return names;
 }
 
+/** Does `view` print one of `names` raw? */
+function printsRaw(views: Views, view: View, names: readonly string[]): Verdict {
+  const { raw, partly } = printedBy(views, view);
+  if (raw.has(EVERYTHING) || names.some(n => raw.has(n))) return 'raw';
+  return partly ? 'unknown' : 'safe';
+}
+
 function judge(call: CallInfo, views: Views): Verdict {
   if (views.otherEngine) return 'raw';
   const view = call.arguments.find(a => a.position === 0);
-  const values = call.arguments.find(a => a.position === 1);
-  const names = localsOf(values?.expression ?? '');
-  if (!names) return 'raw';
-  const name = quotedName(view?.expression ?? '') !== undefined ? view?.literal ?? undefined : undefined;
-  const found = name ? viewsNamed(views, name) : [];
-  if (found.length === 0) return 'unknown';
-  let verdict: Verdict = 'safe';
+  const locals = call.arguments.find(a => a.position === 1)?.expression ?? '';
+  const names = localsOf(locals);
+  // A view that is worked out at run time may be the client's choice.
+  if (!names || quotedName(view?.expression ?? '') === undefined || !view?.literal) return 'raw';
+  const name = view.literal;
+  const found = viewsNamed(views, name).filter(v => isRoot(views, v, name));
+  const verdicts: Verdict[] = found.length === 0 ? ['unknown'] : [];
   for (const file of found) {
     if (views.escapingOff.has(file.engine)) return 'raw';
-    const raw = rawNames(views, file);
-    if (!raw) verdict = 'unknown';
-    else if (names.some(n => raw.has(n))) return 'raw';
-    const around = views.files.filter(v => v.engine === file.engine && v.path !== file.path && LAYOUT.test(v.stem));
-    if (around.some(v => { const layout = rawNames(views, v); return layout !== undefined && names.some(n => layout.has(n)); })) return 'raw';
+    verdicts.push(printsRaw(views, file, names));
+    for (const around of views.layouts) {
+      // It is a layout by its name only, so a part of it that was not found says nothing about this view.
+      if (around.engine === file.engine && around.path !== file.path && printsRaw(views, around, names) === 'raw') return 'raw';
+    }
   }
-  return verdict;
+  // `{ layout: 'shell' }`
+  const layout = /\blayout['"]?\s?:\s?(['"`])([\w./-]+)\1/.exec(locals)?.[2];
+  if (layout !== undefined && found.length > 0) {
+    const shells = viewsNamed(views, layout);
+    verdicts.push(...(shells.length === 0 ? ['unknown' as const] : shells.map(v => printsRaw(views, v, names))));
+  }
+  return verdicts.includes('raw') ? 'raw' : verdicts.includes('unknown') ? 'unknown' : 'safe';
 }
 
 type Analysed = { file: string; analysis: CircleIR };
