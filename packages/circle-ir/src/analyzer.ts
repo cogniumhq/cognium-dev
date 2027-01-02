@@ -236,6 +236,7 @@ import { WeakPasswordHashPass } from './analysis/passes/weak-password-hash-pass.
 import { WeakPasswordEncodingPass } from './analysis/passes/weak-password-encoding-pass.js';
 import { InfoDisclosureStacktracePass } from './analysis/passes/info-disclosure-stacktrace-pass.js';
 import { UnrestrictedFileUploadPass } from './analysis/passes/unrestricted-file-upload-pass.js';
+import { IntegerOverflowPass } from './analysis/passes/integer-overflow-pass.js';
 import { MissingSanitizerGatePass } from './analysis/passes/missing-sanitizer-gate-pass.js';
 import { InsecureDeserializationConfigPass } from './analysis/passes/insecure-deserialization-config-pass.js';
 import { UnsafeFormatterDeserializePass } from './analysis/passes/unsafe-formatter-deserialize-pass.js';
@@ -259,6 +260,7 @@ import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-wit
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
+import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
@@ -392,11 +394,21 @@ export interface AnalyzerOptions {
   djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
+  /** Opt into nextjs-route-without-auth (pass 147, CWE-306). Default: false. */
+  nextjsRouteWithoutAuth?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /**
+   * Opt into the CWE-190 integer overflow detector (`integer-overflow`,
+   * Go and Rust: unchecked request-controlled integer arithmetic before an
+   * allocation, and unchecked narrowing integer conversions).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  integerOverflow?: boolean;
 
   /**
    * Opt into the Express route-without-auth detector (`express-route-without-auth`,
@@ -2015,6 +2027,9 @@ async function analyzeFile(
   if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
     pipeline.add(new SpringHandlerWithoutAuthPass());
   }
+  if (options.nextjsRouteWithoutAuth === true && !disabledPasses.has('nextjs-route-without-auth')) {
+    pipeline.add(new NextjsRouteWithoutAuthPass());
+  }
   if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
     pipeline.add(new SpringCrossOriginAllowListPass());
   }
@@ -2028,6 +2043,9 @@ async function analyzeFile(
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
+  if (options.integerOverflow === true && !disabledPasses.has('integer-overflow')) {
+    pipeline.add(new IntegerOverflowPass(tree));
+  }
   if (!disabledPasses.has('missing-sanitizer-gate')) pipeline.add(new MissingSanitizerGatePass());
   if (!disabledPasses.has('insecure-deserialization-config')) pipeline.add(new InsecureDeserializationConfigPass());
   if (!disabledPasses.has('unsafe-formatter-deserialize')) pipeline.add(new UnsafeFormatterDeserializePass());
