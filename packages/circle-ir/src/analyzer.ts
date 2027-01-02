@@ -253,6 +253,7 @@ import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-wit
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
+import { DjangoCorsAllowAllPass } from './analysis/passes/django-cors-allow-all-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -378,6 +379,8 @@ export interface AnalyzerOptions {
   djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
+  /** Opt into django-cors-allow-all (pass 151, CWE-942). Default: false. */
+  djangoCorsAllowAll?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1955,6 +1958,9 @@ async function analyzeFile(
   }
   if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
     pipeline.add(new SpringHandlerWithoutAuthPass());
+  }
+  if (options.djangoCorsAllowAll === true && !disabledPasses.has('django-cors-allow-all')) {
+    pipeline.add(new DjangoCorsAllowAllPass());
   }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());

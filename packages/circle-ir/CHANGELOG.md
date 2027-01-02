@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Opt-in django-cors-headers allow-all detector (`django-cors-allow-all`, pass 151, CWE-942).** Off by default behind `AnalyzerOptions.djangoCorsAllowAll`; default scan output is unchanged. In a settings module, it reports `CORS_ALLOW_ALL_ORIGINS = True` (or `CORS_ORIGIN_ALLOW_ALL`) and an origin regex that matches every origin, high with `CORS_ALLOW_CREDENTIALS = True`. Issue #2091.
 - **Opt-in Spring handler without authentication detector (`spring-handler-without-auth`, pass 145, CWE-306).** Off by default behind `AnalyzerOptions.springHandlerWithoutAuth`; default scan output is unchanged. For Java Spring controllers, it reports a handler that changes state with no security annotation when another handler of the same controller has one. Issue #2079.
 - **Opt-in Django view without authentication detector (`django-view-without-auth`, pass 144, CWE-306).** Off by default behind `AnalyzerOptions.djangoViewWithoutAuth`; default scan output is unchanged. For Django function views, it reports a view that changes state with no authentication decorator when another view in the same file has one. Issue #2077.
 - **Opt-in Flask route without authentication detector (`flask-route-without-auth`, pass 143, CWE-306).** Off by default behind `AnalyzerOptions.flaskRouteWithoutAuth`; default scan output is unchanged. For Python Flask, it reports a state-changing route with no authentication decorator when another route on the same app or blueprint has one. Issue #2075.
