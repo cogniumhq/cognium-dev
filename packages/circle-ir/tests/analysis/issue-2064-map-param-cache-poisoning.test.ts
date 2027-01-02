@@ -44,4 +44,34 @@ app.get('/x', (req, res) => {
     const ir = await analyze(code, 'lib/count.ts', 'typescript');
     expect(flowsOf(ir, 'cache_poisoning')).toEqual([]);
   });
+
+  it('still reports when module Map is declared with let (reassignable)', async () => {
+    const code = `let cache = new Map<string, number>();
+
+export function remember(key: string, value: number): void {
+  cache.set(key, value);
+}`;
+    const ir = await analyze(code, 'lib/remember-let.ts', 'typescript');
+    expect(flowsOf(ir, 'cache_poisoning').length).toBeGreaterThan(0);
+  });
+
+  it('still reports when module Map is declared with var (reassignable)', async () => {
+    const code = `var cache = new Map<string, number>();
+
+export function remember(key: string, value: number): void {
+  cache.set(key, value);
+}`;
+    const ir = await analyze(code, 'lib/remember-var.ts', 'typescript');
+    expect(flowsOf(ir, 'cache_poisoning').length).toBeGreaterThan(0);
+  });
+
+  it('still reports when .set is called on a member property matching a const Map name', async () => {
+    const code = `const cache = new Map<string, number>();
+
+export function remember(store: { cache: Map<string, number> }, key: string, value: number): void {
+  store.cache.set(key, value);
+}`;
+    const ir = await analyze(code, 'lib/remember-member.ts', 'typescript');
+    expect(flowsOf(ir, 'cache_poisoning').length).toBeGreaterThan(0);
+  });
 });
