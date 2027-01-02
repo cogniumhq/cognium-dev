@@ -86,6 +86,8 @@ export class GoHandedReads {
   private readonly functionsNamed = new Map<string, GoFunction[]>();
   private readonly found = new Map<string, HandedRead>();
   private callsByLine: Map<number, CallInfo[]> | undefined;
+  private linesByName: Map<string, number[]> | undefined;
+  private readonly testsByFunction = new Map<number, { line: number; head: string }[]>();
 
   constructor(private readonly ir: CircleIR, code: string, private readonly sources: readonly TaintSource[]) {
     this.lines = code.split('\n');
@@ -139,10 +141,37 @@ export class GoHandedReads {
     if (!caller || !isName(read.variable) || caller.parameters.some(p => p.name === read.variable)) return;
     // Each name that holds the value, with the names it was made of.
     const held = new Map<string, ReadonlySet<string>>([[read.variable, new Set([read.variable])]]);
-    for (let line = read.line + 1; line <= caller.end_line && held.size > 0; line++) {
+    // Only the lines that name one of them can change anything.
+    for (let line = this.nextNaming(held.keys(), read.line); line <= caller.end_line; line = this.nextNaming(held.keys(), line)) {
       for (const call of this.callsAt(line)) this.followNames(call, read, held);
       this.readAssignment(line, held, this.indentOf(line) > this.indentOf(read.line));
     }
+  }
+
+  /** The first line after `line` that has one of `names`, in itself or in a call that starts there. */
+  private nextNaming(names: Iterable<string>, line: number): number {
+    if (!this.linesByName) {
+      const byName = this.linesByName = new Map<string, number[]>();
+      for (let l = 1; l <= this.lines.length; l++) {
+        const tokens = new Set(goTokens(this.lines[l - 1]!));
+        for (const call of this.callsAt(l)) for (const arg of call.arguments) for (const t of argumentTokens(arg.expression)) tokens.add(t);
+        for (const token of tokens) {
+          const all = isName(token) ? byName.get(token) : undefined;
+          if (all) all.push(l); else if (isName(token)) byName.set(token, [l]);
+        }
+      }
+    }
+    let next = Infinity;
+    for (const name of names) {
+      const all = this.linesByName.get(name) ?? [];
+      let low = 0;
+      for (let high = all.length; low < high;) {
+        const middle = (low + high) >> 1;
+        if (all[middle]! > line) high = middle; else low = middle + 1;
+      }
+      next = Math.min(next, all[low] ?? Infinity);
+    }
+    return next;
   }
 
   private followNames(call: CallInfo, read: TaintSource, held: ReadonlyMap<string, ReadonlySet<string>>): void {
@@ -258,9 +287,8 @@ export class GoHandedReads {
   private testedBefore(value: string, line: number): boolean {
     const first = this.functionAt(line)?.method.start_line ?? line;
     const text = value.replace(/\s+/g, '');
-    for (let l = first; l < line; l++) {
-      const test = /(?:^|\W)(?:if|switch)\s(.*)/.exec(this.lines[l - 1] ?? '');
-      const head = test ? test[1]!.replace(/\s+/g, '') : '';
+    for (const { line: l, head } of this.testsFrom(first)) {
+      if (l >= line) break;
       for (let at = head.indexOf(text); at >= 0; at = head.indexOf(text, at + 1)) {
         const before = head.slice(0, at);
         const after = head.slice(at + text.length);
@@ -269,6 +297,21 @@ export class GoHandedReads {
       }
     }
     return false;
+  }
+
+  /** The conditions written from `first`, the start of a function, to its end. */
+  private testsFrom(first: number): readonly { line: number; head: string }[] {
+    let tests = this.testsByFunction.get(first);
+    if (!tests) {
+      tests = [];
+      const last = this.functionAt(first)?.method.end_line ?? first;
+      for (let line = first; line <= last; line++) {
+        const test = /(?:^|\W)(?:if|switch)\s(.*)/.exec(this.lines[line - 1] ?? '');
+        if (test) tests.push({ line, head: test[1]!.replace(/\s+/g, '') });
+      }
+      this.testsByFunction.set(first, tests);
+    }
+    return tests;
   }
 
   private follow(callee: GoFunction, position: number, read: TaintSource, calls: HandedRead['calls']): void {
