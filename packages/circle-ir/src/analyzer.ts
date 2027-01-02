@@ -1979,7 +1979,7 @@ async function analyzeFile(
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
   if (options.integerOverflow === true && !disabledPasses.has('integer-overflow')) {
-    pipeline.add(new IntegerOverflowPass());
+    pipeline.add(new IntegerOverflowPass(tree));
   }
   if (!disabledPasses.has('missing-sanitizer-gate')) pipeline.add(new MissingSanitizerGatePass());
   if (!disabledPasses.has('insecure-deserialization-config')) pipeline.add(new InsecureDeserializationConfigPass());
