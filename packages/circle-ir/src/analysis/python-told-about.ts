@@ -13,7 +13,6 @@
  */
 
 import type { CallInfo, TaintSink, TaintSource } from '../types/index.js';
-import { pythonLogicalLine } from './python-derived-names.js';
 
 /** Calls that give a number, a truth value, a type or a digest, whatever the argument is. */
 const TELLING_CALLS: ReadonlySet<string> = new Set([
@@ -174,12 +173,9 @@ function isValue(code: string, at: number, name: string): boolean {
 /** Reads the arguments of the sinks of one file. */
 export class PythonToldAbout {
   private readonly read = new Map<string, ReadExpression>();
-  private readonly lines: readonly string[];
-  private maps: Set<string> | undefined;
+  private maps: ReadonlySet<string> | undefined;
 
-  constructor(private readonly source: string) {
-    this.lines = source.split('\n');
-  }
+  constructor(private readonly source: string) {}
 
   /** Is the name in the expression, and does no mention of it hold its text? */
   holdsNoText(expression: string, name: string): boolean {
@@ -272,13 +268,11 @@ export class PythonToldAbout {
   isFixedMap(name: string): boolean {
     if (name === '}') return true;
     if (!this.maps) {
-      this.maps = new Set(this.source.match(/(?<![\w.])[A-Z][A-Z\d_]+(?=\s{0,4}(?:\[|\.get\())/g) ?? []);
-      this.lines.forEach((line, i) => {
-        const bound = /^([\p{L}_][\p{L}\p{N}_]*)\s*(?::[^=]*)?=\s*(.*)$/u.exec(line);
-        if (bound && /^(?:[{[(]|dict\()/.test(bound[2]!.trim() || pythonLogicalLine(this.lines, i).text.split('=')[1]?.trim() || '')) this.maps!.add(bound[1]!);
-      });
+      const bound = new Set(this.source.match(/(?<![\w.])[A-Z][A-Z\d_]+(?=\s{0,4}(?:\[|\.get\())/g) ?? []);
+      for (const [, name] of this.source.matchAll(/^([\p{L}_][\p{L}\p{N}_]*)[ \t]*(?::[^=\n]*)?=[ \t]*(?:[{[(]|dict\()/gmu)) bound.add(name!);
       // One that gets other entries later is not fixed.
-      for (const [, changed] of this.source.matchAll(/^\s+([\p{L}_][\p{L}\p{N}_]*)(?:\[[^\]\n]*\]\s*=(?!=)|\.(?:update|append|setdefault|extend|insert)\()/gmu)) this.maps.delete(changed!);
+      const changed = new Set([...this.source.matchAll(/^\s+([\p{L}_][\p{L}\p{N}_]*)(?:\[[^\]\n]*\]\s*=(?!=)|\.(?:update|append|setdefault|extend|insert)\()/gmu)].map(m => m[1]!));
+      this.maps = new Set([...bound].filter(b => !changed.has(b)));
     }
     return this.maps.has(name);
   }

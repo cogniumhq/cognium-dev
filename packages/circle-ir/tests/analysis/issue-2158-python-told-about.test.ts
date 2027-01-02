@@ -108,6 +108,12 @@ describe('#2158: PythonToldAbout', () => {
     expect(reader.holdsNoText(expression, 'n')).toBe(false);
   });
 
+  it('knows the maps that a module fills itself', () => {
+    const maps = new PythonToldAbout('a = {\n  "x": "y",\n}\nb: dict[str, str] = {"x": "y"}\nc = dict(x="y")\nd = load()\ne = {}\n\ndef f(k):\n    g = {}\n    e.update(k)\n');
+    for (const name of ['a', 'b', 'c']) expect(maps.isFixedMap(name), name).toBe(true);
+    for (const name of ['d', 'e', 'g']) expect(maps.isFixedMap(name), name).toBe(false);
+  });
+
   it.each(['f(n=1)', 'user.n', '"n"', 'xn', 'f"n"', ''])('does not read the name: %s', expression => {
     expect(reader.holdsNoText(expression, 'n')).toBe(false);
   });
