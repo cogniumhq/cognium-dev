@@ -537,6 +537,8 @@ interface MethodRecord {
   method: MethodInfo;
   enclosingType: TypeInfo;
   language: string;
+  /** From `partial_types`: it can only keep a flow, see `countEntryPointKeysByLanguage`. */
+  partial: boolean;
 }
 
 interface CallEdge {
@@ -591,7 +593,9 @@ export function buildProjectMethodGraph(
   // Pass 1 — index every method.
   for (const fa of fileAnalyses) {
     const language = (fa.analysis.meta.language ?? '').toLowerCase();
-    for (const type of fa.analysis.types ?? []) {
+    const partialTypes = fa.analysis.partial_types ?? [];
+    for (const type of [...(fa.analysis.types ?? []), ...partialTypes]) {
+      const partial = partialTypes.includes(type);
       for (const method of type.methods ?? []) {
         const key = makeMethodKey(fa.file, type.name, method.name, method.start_line);
         methodsByKey.set(key, {
@@ -601,8 +605,11 @@ export function buildProjectMethodGraph(
           method,
           enclosingType: type,
           language,
+          partial,
         });
-        declared.add(dispatchTarget(type.name, method.name));
+        // Calls of a method of a partial type stay under any receiver, where
+        // they were before the gate knew the method (#2097).
+        if (!partial) declared.add(dispatchTarget(type.name, method.name));
         const bucket = methodsByName.get(method.name);
         if (bucket) bucket.push(key);
         else methodsByName.set(method.name, [key]);
@@ -667,7 +674,7 @@ function resolveCallerKey(
   // `in_method` is the simple method name of the enclosing method.
   // Disambiguate by finding the type whose method range contains
   // `callLine` (handles overloaded methods sharing the same name).
-  for (const type of fa.analysis.types ?? []) {
+  for (const type of [...(fa.analysis.types ?? []), ...(fa.analysis.partial_types ?? [])]) {
     for (const method of type.methods ?? []) {
       if (method.name !== inMethod) continue;
       if (callLine >= method.start_line && callLine <= method.end_line) {
@@ -1114,6 +1121,9 @@ function buildFileContext(
  * record. Used by `classifyFinding` to enforce the per-language safety
  * guard: if a language has zero Tier-1 entry points, keep every
  * finding on that language (preserves recall — see #237 plan).
+ *
+ * The methods of `partial_types` are left out, so that knowing them never
+ * turns the gate on for a scan: they only keep flows (#2097).
  */
 function countEntryPointKeysByLanguage(
   graph: ProjectMethodGraph,
@@ -1122,7 +1132,7 @@ function countEntryPointKeysByLanguage(
   const out = new Map<string, number>();
   for (const key of entryPointKeys) {
     const rec = graph.methodsByKey.get(key);
-    if (!rec) continue;
+    if (!rec || rec.partial) continue;
     out.set(rec.language, (out.get(rec.language) ?? 0) + 1);
   }
   return out;

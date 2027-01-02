@@ -254,6 +254,87 @@ func handler(${sig}) {
   });
 });
 
+describe('require-entry-path: Go handlers the types of their file do not show (#2097)', () => {
+  const RUNNER = `package main
+
+import (
+	"fmt"
+	"os/exec"
+)
+
+func runPing(host string) ([]byte, error) {
+	command := fmt.Sprintf("ping -c 1 %s", host)
+	return exec.Command("sh", "-c", command).CombinedOutput()
+}
+`;
+  const file = (body: string, imports = '"net/http"') => `package main\n\nimport (\n\t${imports}\n)\n\n${body}\n`;
+  const HEALTH = 'func (a *App) health(w http.ResponseWriter, r *http.Request) {\n\tw.WriteHeader(204)\n}';
+  const PING = `func (a *App) ping(w http.ResponseWriter, r *http.Request) {
+	host := r.URL.Query().Get("host")
+	out, _ := runPing(host)
+	w.Write(out)
+}`;
+  const CONTEXT = `func (a *App) ping(ctx context.Context, r *http.Request) any {
+	host := r.URL.Query().Get("host")
+	out, _ := runPing(host)
+	return out
+}`;
+  const paths = async (files: Array<[string, string]>) => {
+    const result = await analyzeProject(files.map(([filePath, code]) => ({ filePath, code, language: 'go' as const })));
+    return {
+      dropped: result.entry_path_dropped ?? 0,
+      paths: result.taint_paths.map(p => `${p.source.file} -> ${p.sink.file}:${p.sink.type}`),
+      files: result.files,
+    };
+  };
+  const FOUND = 'ping.go -> runner.go:command_injection';
+
+  it.each<[string, Array<[string, string]>]>([
+    ['the receiver type is in another file', [['app.go', file(`type App struct{}\n\n${HEALTH}`)], ['ping.go', file(PING)]]],
+    ['the receiver type is in the same file', [['app.go', file(HEALTH)], ['ping.go', file(`type App struct{}\n\n${PING}`)]]],
+    ['the receiver type is a map', [['app.go', file(GO_APP.split('\n\n').at(-1)!)], ['ping.go', file(`type App map[string]string\n\n${PING.replace('*App', 'App')}`)]]],
+    ['the handler takes a context and the request', [
+      ['app.go', file(GO_APP.split('\n\n').at(-1)!)], ['ping.go', file(`type App struct{}\n\n${CONTEXT}`, '"context"\n\t"net/http"')]]],
+    ['both', [['app.go', file(`type App struct{}\n\n${HEALTH}`)], ['ping.go', file(CONTEXT, '"context"\n\t"net/http"')]]],
+  ])('keeps the path: %s', async (_name, files) => {
+    const { paths: found, dropped } = await paths([...files, ['runner.go', RUNNER]]);
+    expect(found).toContain(FOUND);
+    expect(dropped).toBe(0);
+  });
+
+  it.each([
+    ['takes no request', 'func (a *App) ping() {\n\trunPing(os.Getenv("HOST"))\n}', '"os"'],
+    ['takes the request alone', 'func (a *App) ping(r *http.Request) {\n\thost := r.URL.Query().Get("host")\n\trunPing(host)\n}', '"net/http"'],
+    ['takes a context and the request and does not read it', 'func (a *App) ping(ctx context.Context, r *http.Request) {\n\trunPing(os.Getenv("HOST"))\n}', '"context"\n\t"net/http"\n\t"os"'],
+  ])('still drops the path in a method without a caller that %s', async (_name, body, imports) => {
+    const { paths: found, dropped } = await paths([
+      ['app.go', file(`type App struct{}\n\n${HEALTH}`)], ['ping.go', file(body, imports)], ['runner.go', RUNNER],
+    ]);
+    expect(found).toEqual([]);
+    expect(dropped).toBeGreaterThan(0);
+  });
+
+  it('does not switch the gate on for a scan whose only entry points are such methods', async () => {
+    const { dropped } = await paths([
+      ['app.go', 'package main\n\ntype App struct{}\n'],
+      ['health.go', file(HEALTH)],
+      ['tool.go', file('func tool() {\n\trunPing(os.Getenv("HOST"))\n}', '"os"')],
+      ['runner.go', RUNNER],
+    ]);
+    expect(dropped).toBe(0);
+  });
+
+  it('lists the methods in `partial_types` and leaves `types` alone', async () => {
+    const { files } = await paths([['app.go', file(`type App struct{}\n\n${HEALTH}`)], ['ping.go', file(`${PING}\n\nfunc (s *Set[T]) Len() int { return 0 }`)]]);
+    const ir = (name: string) => files.find(f => f.file === name)!.analysis;
+    expect(ir('app.go').partial_types).toBeUndefined();
+    expect(ir('app.go').types.map(t => [t.name, t.methods.map(m => m.name)])).toEqual([['App', ['health']]]);
+    expect(ir('ping.go').types).toEqual([]);
+    expect(ir('ping.go').partial_types?.map(t => [t.name, t.package, t.start_line, t.end_line, t.methods.map(m => m.name)]))
+      .toEqual([['App', 'main', 7, 11, ['ping']], ['Set', 'main', 13, 13, ['Len']]]);
+  });
+});
+
 describe('findRequestReaders', () => {
   it('reads a file with many functions and reads on a row once', () => {
     const rows = Array.from({ length: 10 }, (_, row) => Array.from({ length: 100 }, (_, i) => {
