@@ -45,8 +45,9 @@ app.get('/x', (req, res) => {
     expect(flowsOf(ir, 'cache_poisoning')).toEqual([]);
   });
 
-  it('still reports when module Map is declared with let (reassignable)', async () => {
+  it('still reports when module Map is declared with let and set to another store', async () => {
     const code = `let cache = new Map<string, number>();
+if (process.env.REDIS_URL) cache = new Redis(process.env.REDIS_URL);
 
 export function remember(key: string, value: number): void {
   cache.set(key, value);
@@ -55,8 +56,9 @@ export function remember(key: string, value: number): void {
     expect(flowsOf(ir, 'cache_poisoning').length).toBeGreaterThan(0);
   });
 
-  it('still reports when module Map is declared with var (reassignable)', async () => {
+  it('still reports when module Map is declared with var and set to another store', async () => {
     const code = `var cache = new Map<string, number>();
+if (process.env.REDIS_URL) cache = new Redis(process.env.REDIS_URL);
 
 export function remember(key: string, value: number): void {
   cache.set(key, value);

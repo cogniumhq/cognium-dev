@@ -2577,6 +2577,9 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
   const types: TypeInfo[] = [];
   const root = tree.rootNode;
 
+  const pkg = goPackageName(root);
+  const declared = goMethodsByReceiver(root, cache);
+
   // Extract type declarations (struct and interface)
   const typeDecls = getNodesFromCache(root, 'type_declaration', cache);
   for (const decl of typeDecls) {
@@ -2595,7 +2598,8 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
       if (!isStruct && !isInterface) continue;
 
       const fields: FieldInfo[] = [];
-      const methods: MethodInfo[] = [];
+      // A copy: a type in a function body can repeat the name.
+      const methods = [...(declared.get(name) ?? [])];
 
       if (isStruct) {
         // Extract struct fields from field_declaration_list
@@ -2616,44 +2620,6 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
                 annotations: [],
               });
             }
-          }
-        }
-      }
-
-      // Find methods declared for this type (method_declaration with matching receiver)
-      const methodDecls = getNodesFromCache(root, 'method_declaration', cache);
-      for (const md of methodDecls) {
-        const receiver = md.childForFieldName('receiver');
-        if (!receiver) continue;
-        // The receiver's base type is this type: `(s *Service)`, `(Service)`,
-        // `(s *Set[T])` — not a type whose name merely contains this one.
-        if (goReceiverTypeName(receiver) === name) {
-          const methodNameNode = md.childForFieldName('name');
-          const params = md.childForFieldName('parameters');
-          const result = md.childForFieldName('result');
-          if (methodNameNode) {
-            methods.push({
-              name: getNodeText(methodNameNode),
-              return_type: result ? getNodeText(result) : null,
-              parameters: params ? extractGoParameters(params) : [],
-              annotations: [],
-              modifiers: [],
-              start_line: md.startPosition.row + 1,
-              end_line: md.endPosition.row + 1,
-            });
-          }
-        }
-      }
-
-      // Extract package from package_clause
-      let pkg: string | null = null;
-      const pkgClause = findChildByType(root, 'package_clause');
-      if (pkgClause) {
-        for (let j = 0; j < pkgClause.childCount; j++) {
-          const child = pkgClause.child(j);
-          if (child && child.type === 'package_identifier') {
-            pkg = getNodeText(child);
-            break;
           }
         }
       }
@@ -2711,6 +2677,65 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
   }
 
   return types;
+}
+
+function goPackageName(root: Node): string | null {
+  const clause = findChildByType(root, 'package_clause');
+  const name = clause && findChildByType(clause, 'package_identifier');
+  return name ? getNodeText(name) : null;
+}
+
+/**
+ * The methods of a Go file by the base type of their receiver: `(s *Service)`,
+ * `(Service)` and `(s *Set[T])` name `Service` and `Set`, not a type whose
+ * name merely contains one of them.
+ */
+function goMethodsByReceiver(root: Node, cache?: NodeCache): Map<string, MethodInfo[]> {
+  const byReceiver = new Map<string, MethodInfo[]>();
+  for (const md of getNodesFromCache(root, 'method_declaration', cache)) {
+    const receiver = md.childForFieldName('receiver');
+    const receiverType = receiver ? goReceiverTypeName(receiver) : undefined;
+    const nameNode = md.childForFieldName('name');
+    if (!receiverType || !nameNode) continue;
+    const params = md.childForFieldName('parameters');
+    const result = md.childForFieldName('result');
+    const method: MethodInfo = {
+      name: getNodeText(nameNode),
+      return_type: result ? getNodeText(result) : null,
+      parameters: params ? extractGoParameters(params) : [],
+      annotations: [],
+      modifiers: [],
+      start_line: md.startPosition.row + 1,
+      end_line: md.endPosition.row + 1,
+    };
+    const methods = byReceiver.get(receiverType);
+    if (methods) methods.push(method);
+    else byReceiver.set(receiverType, [method]);
+  }
+  return byReceiver;
+}
+
+/**
+ * The methods of a Go file that are in none of its `types` (cognium-dev#2097):
+ * the receiver's type is declared in another file of the package, the usual
+ * layout of a server, or is neither a struct nor an interface
+ * (`type Routes map[string]string`). One entry per receiver type.
+ */
+export function extractGoPartialTypes(tree: Tree, types: ReadonlyArray<TypeInfo>, cache?: NodeCache): TypeInfo[] {
+  const known = new Set(types.map(t => t.name));
+  const pkg = goPackageName(tree.rootNode);
+  return [...goMethodsByReceiver(tree.rootNode, cache)].filter(([name]) => !known.has(name)).map(([name, methods]) => ({
+    name,
+    kind: 'class',
+    package: pkg,
+    extends: null,
+    implements: [],
+    annotations: [],
+    methods,
+    fields: [],
+    start_line: methods[0]!.start_line,
+    end_line: methods[methods.length - 1]!.end_line,
+  }));
 }
 
 /**

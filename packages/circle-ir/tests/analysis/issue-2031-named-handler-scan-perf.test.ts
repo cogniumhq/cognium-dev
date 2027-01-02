@@ -18,8 +18,8 @@ function namedHandlers(n: number, braces: boolean): string {
   return lines.join('\n') + '\n';
 }
 
-/** Median processor time, which a busy machine disturbs less than wall time. */
-async function medianCpuMs(code: string, runs: number): Promise<number> {
+/** Least processor time of some runs: other work on the machine only adds to it. */
+async function leastCpuMs(code: string, runs: number): Promise<number> {
   const times: number[] = [];
   for (let r = 0; r < runs; r++) {
     const start = process.cpuUsage();
@@ -27,8 +27,7 @@ async function medianCpuMs(code: string, runs: number): Promise<number> {
     const { user, system } = process.cpuUsage(start);
     times.push((user + system) / 1000);
   }
-  times.sort((a, b) => a - b);
-  return times[Math.floor(times.length / 2)]!;
+  return Math.min(...times);
 }
 
 describe('issue #2031 named handler scan scaling', () => {
@@ -39,8 +38,8 @@ describe('issue #2031 named handler scan scaling', () => {
   for (const braces of [false, true]) {
     it(`doubles processor time at most ~2.8x when the file doubles (1000 vs 500 named handlers, ${braces ? 'braced' : 'braceless'})`, async () => {
       await analyze(namedHandlers(100, braces), 'warm.js', 'javascript');
-      const t500 = await medianCpuMs(namedHandlers(500, braces), 3);
-      const t1000 = await medianCpuMs(namedHandlers(1000, braces), 3);
+      const t500 = await leastCpuMs(namedHandlers(500, braces), 3);
+      const t1000 = await leastCpuMs(namedHandlers(1000, braces), 3);
       expect(t1000 / t500).toBeLessThan(2.8);
     }, 180_000);
   }
