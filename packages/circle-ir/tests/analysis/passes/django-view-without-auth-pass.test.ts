@@ -153,3 +153,103 @@ describe('DjangoViewWithoutAuthPass (pass 144, CWE-306, opt-in)', () => {
     expect(ms).toBeLessThan(30000);
   });
 });
+
+describe('DjangoViewWithoutAuthPass: class-based views (#2077)', () => {
+  const CLASS_HEAD = [
+    'from django.contrib.auth.mixins import LoginRequiredMixin',
+    'from django.views.generic import DeleteView, DetailView, FormView, View',
+    '',
+    'class NoteDetail(LoginRequiredMixin, DetailView):',
+    '    model = Note',
+    '',
+  ];
+  const beside = async (...rows: string[]) => (await run([...CLASS_HEAD, ...rows, ''].join('\n'))).map((f) => f.evidence?.view);
+  const POST = ['    def post(self, request, pk):', '        Note.objects.filter(pk=pk).delete()', '        return redirect("notes")'];
+
+  it('reports a delete view beside one with LoginRequiredMixin, at the class', async () => {
+    const f = await run([...CLASS_HEAD, 'class NoteDelete(DeleteView):', '    model = Note', ''].join('\n'));
+    expect(f.map((x) => x.line)).toEqual([7]);
+    expect(f[0].evidence).toMatchObject({ view: 'NoteDelete', guardedSibling: 'NoteDetail' });
+  });
+
+  it.each([
+    ['a post that writes', ['class NoteDelete(View):', ...POST]],
+    ['a view by its module', ['class NoteDelete(generic.DeleteView):', '    model = Note']],
+    ['a form that saves', ['class NoteDelete(FormView):', '    def form_valid(self, form):', '        form.save()', '        return super().form_valid(form)']],
+    ['a harmless mixin and decorator', ['@method_decorator(never_cache, name="dispatch")', 'class NoteDelete(SuccessMessageMixin, DeleteView):', '    model = Note']],
+    ['a route without a login', ['class NoteDelete(DeleteView):', '    model = Note', 'urlpatterns = [path("x", NoteDelete.as_view())]']],
+  ])('reports %s', async (_, rows) => {
+    expect(await beside(...rows)).toEqual(['NoteDelete']);
+  });
+
+  it('a base class of the file is followed, and not reported itself', async () => {
+    expect(await beside('class Base(View):', ...POST, 'class NoteDelete(Base):', '    pass')).toEqual(['NoteDelete']);
+    expect(await beside('class Base(LoginRequiredMixin, View):', '    pass', 'class NoteDelete(Base):', ...POST)).toEqual([]);
+  });
+
+  it('a function view beside a guarded class, and a class beside a guarded function', async () => {
+    expect(await beside('@require_POST', 'def note_delete(request, pk):', '    Note.objects.filter(pk=pk).delete()')).toEqual(['note_delete']);
+    const f = await run([...HEAD, '@login_required', 'def note_detail(request, pk): ...', '', 'class NoteDelete(DeleteView):', '    model = Note', ''].join('\n'));
+    expect(f.map((x) => x.evidence?.guardedSibling)).toEqual(['note_detail']);
+  });
+
+  it.each([
+    ['another guard mixin', ['class NoteDelete(StaffRequiredMixin, DeleteView):', '    model = Note']],
+    ['a guard mixin of another name', ['class NoteDelete(StaffOnlyMixin, DeleteView):', '    model = Note']],
+    ['a decorator on the class', ['@method_decorator(login_required, name="dispatch")', 'class NoteDelete(DeleteView):', '    model = Note']],
+    ['a list of decorators', ['@method_decorator([never_cache, permission_required("notes.delete")], name="dispatch")', 'class NoteDelete(DeleteView):', '    model = Note']],
+    ['a decorator on the method', ['class NoteDelete(View):', '    @method_decorator(login_required)', ...POST]],
+    ['a login around it in the routes', ['class NoteDelete(DeleteView):', '    model = Note', 'urlpatterns = [path("x", login_required(NoteDelete.as_view()))]']],
+    ['a permission around it in the routes', ['class NoteDelete(DeleteView):', '    model = Note', 'urlpatterns = [path("x", permission_required("notes.delete")(NoteDelete.as_view()))]']],
+    ['a wrapper that is not known', ['class NoteDelete(DeleteView):', '    model = Note', 'urlpatterns = [path("x", guarded(NoteDelete.as_view()))]']],
+    ['a mixin of another file', ['class NoteDelete(OwnedByTeamMixin, DeleteView):', '    model = Note']],
+    ['a base of another file', ['class NoteDelete(ProjectDeleteView):', '    model = Note']],
+    ['a decorator that is not known', ['@method_decorator(tenant_only, name="dispatch")', 'class NoteDelete(DeleteView):', '    model = Note']],
+    ['a dispatch of its own', ['class NoteDelete(DeleteView):', '    def dispatch(self, request, *args, **kwargs):', '        return guard(request) or super().dispatch(request)']],
+    ['the caller in the query', ['class NoteDelete(DeleteView):', '    def get_queryset(self):', '        return Note.objects.filter(owner=self.request.user)']],
+    ['a view that only reads', ['class NoteList(View):', '    def get(self, request):', '        return render(request, "n.html")']],
+    ['a post that only computes', ['class NotePreview(View):', '    def post(self, request):', '        return JsonResponse({"n": len(request.POST)})']],
+    ['a public name', ['class SignUpView(FormView):', '    def form_valid(self, form):', '        form.save()']],
+    ['a request for an invitation', ['class InviteRequest(View):', '    def post(self, request):', '        form.save(request)']],
+    ['a class that is no view', ['class NoteStore:', '    def delete(self, pk):', '        Note.objects.filter(pk=pk).delete()']],
+    ['a view of the REST framework', ['class NoteViewSet(viewsets.ModelViewSet):', '    queryset = Note.objects.all()']],
+  ])('quiet: %s', async (_, rows) => {
+    expect(await beside(...rows)).toEqual([]);
+  });
+
+  it('a REST framework view that asks for a login says nothing of its siblings: the default is in the settings', async () => {
+    const code = [
+      'from django.shortcuts import redirect',
+      'from rest_framework import viewsets, permissions',
+      'class A(viewsets.ModelViewSet):',
+      '    permission_classes = [permissions.IsAuthenticated]',
+      'class B(viewsets.ModelViewSet):',
+      '    queryset = Note.objects.all()',
+      '',
+    ].join('\n');
+    expect(await run(code)).toHaveLength(0);
+  });
+
+  it('a file without a guarded view, and the option off', async () => {
+    const open = ['from django.views.generic import DeleteView', 'class NoteDelete(DeleteView):', '    model = Note', ''].join('\n');
+    expect(await run(open)).toHaveLength(0);
+    const code = [...CLASS_HEAD, 'class NoteDelete(DeleteView):', '    model = Note', ''].join('\n');
+    expect(hits(await analyze(code, 'notes/views.py', 'python'))).toHaveLength(0);
+  });
+
+  it('a check over two lines in a function view', async () => {
+    expect(await beside('def note_delete(request, pk):', '    user = request.user', '    if request.method == "POST" and user.has_perm("notes.delete"):', '        Note.objects.get(pk=pk).delete()')).toEqual([]);
+  });
+
+  it('stays linear on a file of many classes', async () => {
+    const file = (n: number) => [...CLASS_HEAD, ...Array.from({ length: n }, (_, i) => `class N${i}(DeleteView):\n    model = Note\n`)].join('\n');
+    const time = async (n: number) => {
+      const t = process.cpuUsage().user;
+      expect(await run(file(n))).toHaveLength(n);
+      return process.cpuUsage().user - t;
+    };
+    await time(100);
+    const few = await time(100);
+    expect(await time(400)).toBeLessThan(few * 12 + 200_000);
+  });
+});
