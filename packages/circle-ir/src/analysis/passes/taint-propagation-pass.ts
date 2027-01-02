@@ -4366,6 +4366,23 @@ function redosColocatedInPatternArg(
 }
 
 /**
+ * #2130: the C# source on the line of `new StreamReader(path)` is the read of
+ * that same reader (`new StreamReader(path).ReadToEnd()`), which comes after it
+ * was opened. A read inside the constructor's argument
+ * (`new StreamReader(Console.ReadLine())`) does reach the path.
+ */
+function readsOwnStreamReader(
+  source: CircleIR['taint']['sources'][number],
+  sink: CircleIR['taint']['sinks'][number],
+  calls: CircleIR['calls'],
+): boolean {
+  if (source.type !== 'io_input' || sink.type !== 'path_traversal' || sink.method !== 'StreamReader') return false;
+  const opened = calls.filter(c => c.location.line === sink.line && c.method_name === 'StreamReader');
+  return opened.length > 0 &&
+    !opened.some(c => c.arguments.some(a => /\bRead\w*\s*\(/.test(a.expression ?? '')));
+}
+
+/**
  * #1893: for a JS/TS source and a query with an array of bound values on the
  * same line (`db.query(sql, [req.query.id])`): the source is read outside the
  * query text, as a bound value or in another statement of the line. A source
@@ -5977,6 +5994,8 @@ function detectExpressionScanFlows(
       ) {
         continue;
       }
+      // C#: what a reader reads is not the path it was opened with.
+      if (language === 'csharp' && readsOwnStreamReader(source, sink, calls)) continue;
       // Python: the source call is chained on the sink call's own result
       // (`db.session.execute(query).fetchall()` read as a database result).
       // The sink runs first, so that result never reaches its arguments.
