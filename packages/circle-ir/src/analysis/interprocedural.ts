@@ -909,7 +909,7 @@ export function analyzeInterprocedural(
             ? {
                 type: 'command_injection',
                 cwe: 'CWE-78',
-                location: `Tainted data (${taintedArgVars.join(', ')}) passed unquoted to shell utility ${call.method_name}`,
+                location: `Tainted data (${taintedArgVars.join(', ')}) passed ${taintedArgPositions.every(p => /^".*"$/s.test(call.arguments[p]?.expression.trim() ?? '')) ? '' : 'unquoted '}to shell utility ${call.method_name}`,
                 line: call.location.line,
                 confidence: 0.6,
                 method: call.method_name,

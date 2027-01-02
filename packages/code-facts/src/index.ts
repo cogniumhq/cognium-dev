@@ -21,6 +21,7 @@
  */
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   analyzeProject,
   initAnalyzer,
@@ -78,8 +79,9 @@ export interface RemedyClassParams extends CodeFactsParams {
   /** `closed` (default) or `all` (also sinks of paths still open after the change). */
   scope?: 'closed' | 'all';
   /**
-   * A `path-set-diff` result for the same pair and parameters, to avoid
-   * comparing twice. A result computed from other files is refused.
+   * A `path-set-diff` result for the same pair and parameters, to check that
+   * this answer belongs to it. It is compared with what the pair gives, and
+   * refused when it was computed from other files or changed afterwards.
    */
   pathSet?: RunResult;
   /** Observe the output context at writer sinks and hold context rows only there (off by default). */
@@ -217,9 +219,10 @@ export async function runRemedyClass(root: PinPair, views: { table: Uint8Array |
   const loaded = loadSafeConstructTable(views.table);
   const before = await analysePin(root.before, params);
   const after = await analysePin(root.after, params);
-  const diff = params.pathSet ? diffFromResult(params.pathSet) : diffOf(before, after, params);
-  const pathDigests = new Map(pathSetResult(diff, before, after).anchors.map(a => [a.anchor, a.inputDigest]));
-  if (params.pathSet) refuseForeignPathSet(params.pathSet, pathDigests);
+  const diff = diffOf(before, after, params);
+  const paths = pathSetResult(diff, before, after);
+  const pathDigests = new Map(paths.anchors.map(a => [a.anchor, a.inputDigest]));
+  if (params.pathSet) refuseOtherPathSet(params.pathSet, paths, loaded.ok ? `CWE-${loaded.table.cwe}` : diff.cwe);
   const result = remedyClassOf(diff, before.project, after.project, loaded, {
     stableIds: { before: before.stableIds, after: after.stableIds },
     branches: { after: after.branches },
@@ -245,31 +248,51 @@ export async function runRemedyClass(root: PinPair, views: { table: Uint8Array |
   return { driver: DRIVER, schemaVersion: SCHEMA_VERSION, capability: 'remedy-class', anchors, environmentDigest: environmentDigest() };
 }
 
-/** Rebuild the diff a `path-set-diff` result carries. */
-function diffFromResult(r: RunResult): PathSetDiff {
-  if (r.capability !== 'path-set-diff' || r.schemaVersion !== SCHEMA_VERSION) {
-    throw new Error(`code-facts: pathSet must be a path-set-diff result of schema ${SCHEMA_VERSION}`);
-  }
-  const site = r.anchors.find(a => a.anchor === 'site');
-  if (!site) throw new Error('code-facts: pathSet has no site anchor');
-  const s = site.observation as Pick<PathSetDiff, 'scheme' | 'cwe' | 'counts' | 'pins'>;
-  return { ...s, entries: r.anchors.filter(a => a.anchor !== 'site').map(a => a.observation as PathDiffEntry) };
-}
+/** `value` as it reads after a trip through JSON, which is how a caller keeps a result. */
+const asJson = (value: unknown): unknown => JSON.parse(JSON.stringify(value) ?? 'null');
 
 /**
- * Throw when a caller's `path-set-diff` result was computed from other files
- * than the pair at hand. Its paths would join to nothing in these trees, and
- * the answer would read as "no sink closed". The `site` digest covers every
- * file read at both versions, so another tree, another change to one or
- * swapped versions all differ there.
+ * Throw when a caller's `path-set-diff` result is not the one this pair gives.
+ * A result computed from other files would join to nothing here, and one with
+ * an entry dropped, doubled or rewritten would count other sinks; both answers
+ * would read as facts. The `site` digest covers every file read at both
+ * versions, so it is compared first: it tells the two cases apart. The order of
+ * anchors and keys does not count.
  */
-function refuseForeignPathSet(r: RunResult, expected: Map<string, string>): void {
-  const other = r.anchors.find(a => a.anchor === 'site' && a.inputDigest !== expected.get('site'))
-    ?? r.anchors.find(a => a.inputDigest !== expected.get(a.anchor));
-  if (!other) return;
+function refuseOtherPathSet(given: RunResult, expected: RunResult, tableCwe: string): void {
+  if (given.capability !== 'path-set-diff' || given.schemaVersion !== SCHEMA_VERSION) {
+    throw new Error(`code-facts: pathSet must be a path-set-diff result of schema ${SCHEMA_VERSION}`);
+  }
+  const anchors: unknown = given.anchors;
+  if (!Array.isArray(anchors) || !anchors.every((a: unknown) => typeof a === 'object' && a !== null)) {
+    throw new Error('code-facts: pathSet does not match this pair: it has no list of anchors');
+  }
+  const own = new Map(expected.anchors.map(a => [a.anchor, a]));
+  const all = anchors as AnchorObservation[];
+  if (!all.some(a => a.anchor === 'site')) throw new Error('code-facts: pathSet has no site anchor');
+
+  const other = all.find(a => a.anchor === 'site' && a.inputDigest !== own.get('site')!.inputDigest)
+    ?? all.find(a => a.inputDigest !== own.get(a.anchor)?.inputDigest);
+  if (other) {
+    throw new Error(
+      `code-facts: pathSet does not match this pair: its ${other.anchor} digest is ${other.inputDigest}, `
+      + `the trees give ${own.get(other.anchor)?.inputDigest ?? 'none'}. It was computed from different files or excludedDirs; run path-set-diff on this pair again`,
+    );
+  }
+
+  const cwe = (all.find(a => a.anchor === 'site')!.observation as { cwe?: unknown } | null | undefined)?.cwe;
+  if (typeof cwe === 'string' && cwe !== tableCwe) {
+    throw new Error(`code-facts: pathSet does not match the table: table is ${tableCwe}, path set is ${cwe}`);
+  }
+
+  const seen = new Set<string>();
+  const changed = all.find(a => seen.size === seen.add(a.anchor).size)?.anchor
+    ?? [...own.keys()].find(anchor => !seen.has(anchor))
+    ?? all.find(a => !isDeepStrictEqual(asJson(a.observation), asJson(own.get(a.anchor)!.observation)))?.anchor;
+  if (changed === undefined) return;
   throw new Error(
-    `code-facts: pathSet does not match this pair: its ${other.anchor} digest is ${other.inputDigest}, `
-    + `the trees give ${expected.get(other.anchor) ?? 'none'}. It was computed from different files or excludedDirs; run path-set-diff on this pair again`,
+    `code-facts: pathSet does not match this pair: its ${changed} anchor is missing, doubled or holds another observation than the trees give. `
+    + 'It was changed after it was computed, or computed with another version of the engine; run path-set-diff on this pair again',
   );
 }
 

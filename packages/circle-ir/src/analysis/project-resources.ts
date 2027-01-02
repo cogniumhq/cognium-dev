@@ -29,7 +29,7 @@ import { scanProjectLoginRateLimit } from './project-login-rate-limit.js';
 
 export { scanProjectLoginRateLimit, projectHasLoginDefence, LOGIN_RATE_LIMIT_RULE_ID } from './project-login-rate-limit.js';
 
-const RESOURCE_FILE_RE = /(?:\.(?:properties|plist|ya?ml)|(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|[^\\/]+\.env|pom\.xml|build\.gradle(?:\.kts)?|package\.json|(?:openapi|swagger)[\w.-]*\.json|requirements[\w.-]*\.txt|pyproject\.toml|Pipfile))$/i;
+const RESOURCE_FILE_RE = /(?:\.(?:properties|plist|ya?ml)|(?:^|[\\/])(?:\.env(?:\.[\w.-]+)?|[^\\/]+\.env|pom\.xml|build\.gradle(?:\.kts)?|package\.json|(?:openapi|swagger)[\w.-]*\.json|requirements[\w.-]*\.txt|pyproject\.toml|Pipfile)|\.(?:ejs|pug|jade|hbs|handlebars|mustache|njk|nunjucks|swig))$/i;
 /** Lockfiles and other generated YAML: large, and never application config. */
 const RESOURCE_SKIP_RE = /(?:^|[\\/])(?:pnpm-lock\.ya?ml|yarn\.lock|[^\\/]*-lock\.ya?ml)$/i;
 const DOT_RESOURCE_RE = /^\.env(?:\.[\w.-]+)?$/i;
@@ -37,7 +37,7 @@ const DOT_RESOURCE_RE = /^\.env(?:\.[\w.-]+)?$/i;
 /** Largest resource file worth reading (bytes); the CLI uses the same cap. */
 export const MAX_RESOURCE_BYTES = 1_000_000;
 
-/** True when `path` is a project resource (config, plist, build manifest, MyBatis mapper XML). */
+/** True when `path` is a project resource (config, plist, build manifest, MyBatis mapper XML, view of a JS template engine). */
 export function isProjectResourceFile(path: string): boolean {
   return (RESOURCE_FILE_RE.test(path) && !RESOURCE_SKIP_RE.test(path)) || MYBATIS_XML_RE.test(path);
 }

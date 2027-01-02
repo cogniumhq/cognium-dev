@@ -26,7 +26,7 @@ const REMOTE_VARIABLE = new RegExp(`^(?:${[
   'GITHUB_(?:HEAD_REF|BASE_REF|REF|REF_NAME|ACTOR|TRIGGERING_ACTOR|EVENT\\w*)', 'INPUT_\\w+',
   'CI_(?:COMMIT|MERGE_REQUEST|EXTERNAL_PULL_REQUEST)_(?!SHA$|SHORT_SHA$|BEFORE_SHA$)\\w+', 'CHANGE_\\w+', 'ghprb\\w+',
   'PR_\\w+', 'ISSUE_\\w+',
-  '\\w*(?:BRANCH|TITLE|COMMENT|MESSAGE|BODY|PULL_REQUEST|PAYLOAD|WEBHOOK|AUTHOR|COMMITTER|SUBJECT|USER_?NAME|TAG_NAME)\\w*',
+  '\\w*(?:BRANCH|TITLE|COMMENT|MESSAGE|MSG|DESCRIPTION|BODY|PULL_REQUEST|PAYLOAD|WEBHOOK|AUTHOR|COMMITTER|SUBJECT|USER_?NAME|TAG_NAME)\\w*',
   '\\w*_(?:TAG|REF)', 'GIT_PUSH_OPTION\\w*', 'HEAD',
 ].join('|')})$`, 'i');
 
@@ -192,6 +192,17 @@ export function maskCode(text: string, language: string): string {
     }
     return i;
   };
+  /** Index after the literal that starts at `start` (a quote or a JS backtick); escapes, and in a template its `${…}`, skipped. */
+  const skipLiteral = (start: number, quote: string): number => {
+    for (let i = start + 1; i < text.length; i++) {
+      const c = text[i]!;
+      if (c === '\\' && !(quote === '`' && language === 'go')) { i++; continue; }
+      if (c === quote) return i + 1;
+      if (c === '\n' && quote !== '`' && language !== 'rust') return i;
+      if (quote === '`' && js && c === '$' && text[i + 1] === '{') { i = closing(i + 1) - 1; continue; }
+    }
+    return text.length;
+  };
   /** Index after the brace that closes the one at `open`, strings skipped. */
   const closing = (open: number): number => {
     let depth = 0;
@@ -200,6 +211,19 @@ export function maskCode(text: string, language: string): string {
       if (c === '{') depth++;
       else if (c === '}' && --depth === 0) return i + 1;
       else if (c === '"' && language === 'rust') return i;
+      else if (js && c === '/' && text[i + 1] === '/') {
+        const end = text.indexOf('\n', i);
+        if (end < 0) return text.length;
+        i = end;
+      } else if (js && c === '/' && text[i + 1] === '*') {
+        const end = text.indexOf('*/', i + 2);
+        if (end < 0) return text.length;
+        i = end + 1;
+      } else if (js && c === '/' && startsPattern(text.slice(Math.max(0, i - 40), i))) {
+        const m = /^\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/[a-z]*/.exec(text.slice(i, i + 2000));
+        if (m) i += m[0].length - 1;
+      } else if (js && c === '`') i = skipLiteral(i, '`') - 1;
+      else if (js && (c === '"' || c === "'")) i = skipLiteral(i, c) - 1;
       else if (c === '"' || c === "'") {
         const end = text.indexOf(c, i + 1);
         if (end < 0) return text.length;

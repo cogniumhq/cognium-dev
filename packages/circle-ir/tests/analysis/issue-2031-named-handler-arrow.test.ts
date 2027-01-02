@@ -136,6 +136,28 @@ app.get('/', h);
     expect(await commandInjectionLines(code)).toEqual([]);
   });
 
+  it('reports when /* appears inside a string before the named handler', async () => {
+    const code = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+const g = 'a;/*';
+const h = (q, r) => { exec('ls ' + q.query.d); };
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(code)).toEqual([5]);
+  });
+
+  it('reports when /* appears inside a template literal before the named handler', async () => {
+    const code = `const express = require('express');
+const { exec } = require('child_process');
+const app = express();
+const t = \`/* /index.html 200\`;
+const h = (q, r) => { exec('ls ' + q.query.d); };
+app.get('/', h);
+`;
+    expect(await commandInjectionLines(code)).toEqual([5]);
+  });
+
   it('stays fast when many comment lines precede named handlers', async () => {
     const comments = Array.from({ length: 2000 }, () => '// license').join('\n');
     const handlers = Array.from({ length: 20 }, (_, i) => {

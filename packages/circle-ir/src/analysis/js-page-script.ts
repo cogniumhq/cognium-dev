@@ -106,3 +106,42 @@ export function followsOwnLink(line: string, source: string): boolean {
   const read = /\.getAttribute\((?:"href"|'href')\)$/.exec(value);
   return read !== null && /^[\w$.?]+$/.test(value.slice(0, read.index)) && !WRITES_LINK_RE.test(source);
 }
+
+/** The script itself says what a video, a picture or a sound shows, or makes elements out of a text. */
+const WRITES_MEDIA_RE =
+  /\.\s{0,3}src\s{0,3}(?:[+|&?]{0,2}=)(?!=)|\[\s{0,3}["']src["']\s{0,3}\]\s{0,3}=(?!=)|[{,]\s{0,9}["']?src["']?\s{0,3}[:,}]|\.\s{0,3}setAttribute(?:NS)?\s{0,3}\(\s{0,3}(?!["'`](?!src\b))|\.\s{0,3}(?:attr|prop)\s{0,3}\(\s{0,3}(?:["']src["']\s{0,3},|\{|[A-Za-z_$])|\b(?:parseFromString|createContextualFragment|innerHTML|outerHTML|insertAdjacentHTML|write|writeln)\b/;
+/** Elements whose `src` is a file to show. A page in an `iframe` is not one. */
+const MEDIA_RE = /^(?:video|audio|source|img|track)(?![\w-])/;
+
+/** Does every element the selector finds show a file: `video`, `.player > video source`? */
+const findsMedia = (selector: string): boolean => selector.split(',').every(one => MEDIA_RE.test(one.trim().split(/[\s>+~]+/).pop() ?? ''));
+
+/**
+ * `link.href = video.querySelector("source")?.getAttribute("src") || ""`: the
+ * link leads to a file the page already shows (#2103). Any other attribute, an
+ * element found in another way, and a script that sets a `src` stay. Returns
+ * the test for a line of `source`.
+ */
+export function linksToOwnMedia(source: string): (line: string) => boolean {
+  /** Names set once, each to an element that shows a file. Read when first asked for. */
+  let media: Set<string> | undefined;
+  const mediaNames = (): Set<string> => {
+    const given = new Map<string, boolean>();
+    for (const m of source.matchAll(/(?<![\w$.])([\w$]{1,80})\s{0,3}=(?![=>])\s{0,3}/g)) {
+      const from = m.index + m[0].length;
+      const found = /^[\w$]{1,80}\.querySelector\((?:"([^"]{1,200})"|'([^']{1,200})')\)\s{0,9}(?:;|\n|$)/.exec(source.slice(from, from + 400));
+      given.set(m[1]!, !given.has(m[1]!) && found !== null && findsMedia((found[1] ?? found[2])!));
+    }
+    return new Set([...given].filter(([, is]) => is).map(([name]) => name));
+  };
+  let writes: boolean | undefined;
+  return line => {
+    const all = [...line.matchAll(/[\w$]\.href\s{0,3}=(?!=)\s{0,3}/g)];
+    if (all.length !== 1 || /\blocation\s{0,3}\.\s{0,3}href\b/.test(line)) return false;
+    const value = line.slice(all[0]!.index + all[0]![0].length).split(';')[0]!.trim().replace(/\s{0,9}(?:\|\||\?\?)\s{0,9}(?:""|''|"#"|'#'|null)$/, '');
+    const read = /^([\w$]{1,80})(?:(?:\?\.|\.)querySelector\((?:"([^"]{1,200})"|'([^']{1,200})')\))?(?:\?\.|\.)getAttribute\((?:"src"|'src')\)$/.exec(value);
+    if (!read || (writes ??= WRITES_MEDIA_RE.test(source))) return false;
+    const selector = read[2] ?? read[3];
+    return selector !== undefined ? findsMedia(selector) : (media ??= mediaNames()).has(read[1]!);
+  };
+}
