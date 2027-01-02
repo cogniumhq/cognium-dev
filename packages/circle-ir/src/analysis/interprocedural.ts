@@ -941,18 +941,7 @@ export function analyzeInterprocedural(
         continue;
       }
 
-      // #2129: a text the JDK makes of the value, `run(String.format("ls %s", n))`,
-      // handed to a method of this file.
-      if (isJava) {
-        for (const arg of call.arguments) {
-          if (taintedArgPositions.includes(arg.position)) continue;
-          const text = javaTextArgumentCode(arg.expression ?? '');
-          const carried = text === null ? undefined : carriedIn(call.location.line, text);
-          if (!carried) continue;
-          taintedArgPositions.push(arg.position);
-          taintedArgVars.push(carried.variable);
-        }
-      }
+      if (isJava) addTextArguments(call, taintedArgPositions, code => carriedIn(call.location.line, code) !== undefined);
 
       if (taintedArgPositions.length > 0) {
         for (const targetMethod of targets) {
@@ -1021,6 +1010,18 @@ export function analyzeInterprocedural(
     taintedReturns,
     propagatedSinks,
   };
+}
+
+/**
+ * Java (#2129): adds the arguments in which the JDK makes a text of a tainted
+ * value, `run(String.format("ls %s", n))`, for a call of a method of this file.
+ */
+function addTextArguments(call: CallInfo, positions: number[], isTainted: (code: string) => boolean): void {
+  for (const arg of call.arguments) {
+    if (positions.includes(arg.position)) continue;
+    const text = javaTextArgumentCode(arg.expression ?? '');
+    if (text !== null && isTainted(text)) positions.push(arg.position);
+  }
 }
 
 /** The defs the sources start at. */
