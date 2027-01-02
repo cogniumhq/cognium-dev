@@ -771,8 +771,8 @@ function readNames(text: string): Set<string> {
   return names;
 }
 
-/** Locations of sources that name exactly one parameter binding (#586, #587). */
-const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request|Express handler request parameter) /;
+/** Locations of sources that name exactly one parameter binding (#586, #587, #2118). */
+const PARAM_SCOPED_SOURCE_RE = /^(?:GraphQL \w+\.\w+ resolver args|Express handler destructured request|Express handler request parameter|Go parameter) /;
 
 /** A source of `jsLoopValues`: `id of req.query.ids`. */
 export const isJsLoopSource = (source: TaintSource): boolean =>
@@ -1468,7 +1468,10 @@ function findInitialTaint(
     // the callback's parameters: `const started = Date.now();` takes nothing
     // from the request.
     const openedParams = jsLike && !source.variable ? callbackOpenedParams(source.code) : undefined;
+    // #2118: the header of a Go function below a one-line handler is no continuation.
+    const nextGoHeader = /^func[ (]/.test(lineText?.(source.line + 1) ?? '');
     for (const def of defsNextLine) {
+      if (nextGoHeader && def.kind === 'param') continue;
       if (nextCatchNames?.has(def.variable)) continue;
       if (jsLike && isInlineCatchBinding(def, lineText?.(def.line))) continue;
       if (jsLike && lineText && boundParams.size > 0 && updateReadsOnly(def, lineText, boundParams)) continue;
