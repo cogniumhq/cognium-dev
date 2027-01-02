@@ -78,8 +78,17 @@ export interface SiteIndex {
   files: string[];
 }
 
-const TAG_RE = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!(doctype)[^>]*>|<\/([a-zA-Z][-\w:]*)\s*>|<([a-zA-Z][-\w:]*)((?:\s+[^\s/>"'=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*)\s*(\/?)>/gi;
-const ATTR_RE = /([^\s/>"'=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+// An attribute follows white space, a `/`, or the quote that closed the value before it. HTML calls a
+// `/` or a missing space there a parse error and still reads the attribute. It also keeps a stray
+// quote: in the name, or inside an unquoted value. A name and an unquoted value are taken whole (a
+// lookahead and its back-reference), so the lookbehind cannot split either one at a quote, and each
+// tag has one way to match.
+const ATTR_PART = String.raw`(?:[\s/]+|(?<=["']))(?=(?<name>[^\s/>=]+))\k<name>(?:\s*=\s*(?:"[^"]*"|'[^']*'|(?=(?<bare>[^\s"'>][^\s>]*))\k<bare>))?`;
+const TAG_RE = new RegExp(
+  String.raw`<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!(?<doctype>doctype)[^>]*>|<\/(?<close>[a-zA-Z][-\w:]*)\s*>|<(?<open>[a-zA-Z][-\w:]*)(?<attrs>(?:${ATTR_PART})*)(?<tail>[\s/]*)>`,
+  'gi',
+);
+const ATTR_RE = /([^\s/>=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
 
 function parseAttrs(s: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -114,9 +123,12 @@ export function parseHtml(raw: string, path: string): PageIndex {
     return lo + 1;
   };
 
+  // Every token ends with `>`, so nothing after the last one can match. Searching it anyway costs the
+  // square of its length: each `<` there reads to the end of the file before it fails.
+  const searched = raw.slice(0, raw.lastIndexOf('>') + 1);
   TAG_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = TAG_RE.exec(raw))) {
+  while ((m = TAG_RE.exec(searched))) {
     const whole = m[0];
     // text between the previous tag and this one belongs to the currently open element
     if (m.index > lastIndex) {
@@ -129,10 +141,11 @@ export function parseHtml(raw: string, path: string): PageIndex {
     lastIndex = m.index + whole.length;
 
     if (whole.startsWith('<!--') || whole.startsWith('<![CDATA[')) continue;
-    if (m[1]) { doctype = whole; continue; }
+    const g = m.groups!;
+    if (g.doctype) { doctype = whole; continue; }
 
-    if (m[2]) {
-      const close = m[2].toLowerCase();
+    if (g.close) {
+      const close = g.close.toLowerCase();
       // unwind to the nearest matching open element; anything skipped was left unclosed
       let depth = -1;
       for (let i = stack.length - 1; i > 0; i--) if (stack[i].tag === close) { depth = i; break; }
@@ -145,12 +158,12 @@ export function parseHtml(raw: string, path: string): PageIndex {
       continue;
     }
 
-    const tag = (m[3] ?? '').toLowerCase();
+    const tag = (g.open ?? '').toLowerCase();
     if (!tag) continue;
     const parent = stack[stack.length - 1];
     const node: HNode = {
       tag,
-      attrs: parseAttrs(m[4] ?? ''),
+      attrs: parseAttrs(g.attrs ?? ''),
       children: [],
       parent: parent === root ? null : parent,
       line: lineAt(m.index),
@@ -160,7 +173,7 @@ export function parseHtml(raw: string, path: string): PageIndex {
     parent.children.push(node);
     nodes.push(node);
 
-    const selfClosed = m[5] === '/' || VOID_ELEMENTS.has(tag);
+    const selfClosed = g.tail.endsWith('/') || VOID_ELEMENTS.has(tag);
     if (selfClosed) continue;
 
     if (RAW_TEXT.has(tag)) {
