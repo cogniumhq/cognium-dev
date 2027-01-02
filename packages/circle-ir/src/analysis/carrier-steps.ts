@@ -19,6 +19,7 @@
  * (`python-derived-names.ts`). Browser-safe, no dependencies.
  */
 
+import { groupByLine } from './group-by-line.js';
 import type { CircleIR, DFGDef, DFGUse, FindingStep, TaintFlowInfo, TaintPath, TaintSink } from '../types/index.js';
 import {
   pythonDerivedNames,
@@ -326,9 +327,10 @@ function pythonCarriers(ir: CarrierIR, lines: readonly string[], source: Carrier
 export function addFlowCarrierSteps(ir: CarrierIR, lines: readonly string[]): void {
   if (!tracesCarriers(ir.meta.language) || !ir.taint.flows || ir.taint.flows.length === 0) return;
   const indexes = fileIndexes(ir);
+  const ends: FlowEnds = { sources: groupByLine(ir.taint.sources), sinks: groupByLine(ir.taint.sinks) };
   for (const f of ir.taint.flows) {
     if (f.source_file !== undefined && f.source_file !== ir.meta.file) continue;
-    const steps = flowCarrierSteps(ir, lines, f, indexes);
+    const steps = flowCarrierSteps(ir, lines, f, indexes, ends);
     if (steps.length === 0) continue;
     const have = new Set((f.steps ?? []).map(s => `${s.file}:${s.line}`));
     const added = steps
@@ -339,11 +341,18 @@ export function addFlowCarrierSteps(ir: CarrierIR, lines: readonly string[]): vo
   }
 }
 
-function flowCarrierSteps(ir: CarrierIR, lines: readonly string[], f: TaintFlowInfo, indexes: FileIndexes): CarrierStep[] {
-  const variable = ir.taint.sources.find(s => s.line === f.source_line && s.type === f.source_type && s.variable)?.variable
-    ?? ir.taint.sources.find(s => s.line === f.source_line && s.variable)?.variable
+/** The sources and sinks of a file by line: a file has as many flows as it has of them. */
+interface FlowEnds {
+  sources: ReadonlyMap<number, CarrierIR['taint']['sources']>;
+  sinks: ReadonlyMap<number, CarrierIR['taint']['sinks']>;
+}
+
+function flowCarrierSteps(ir: CarrierIR, lines: readonly string[], f: TaintFlowInfo, indexes: FileIndexes, ends: FlowEnds): CarrierStep[] {
+  const sources = ends.sources.get(f.source_line) ?? [];
+  const variable = sources.find(s => s.type === f.source_type && s.variable)?.variable
+    ?? sources.find(s => s.variable)?.variable
     ?? undefined;
-  const sink = ir.taint.sinks.find(s => s.line === f.sink_line && s.type === f.sink_type);
+  const sink = ends.sinks.get(f.sink_line)?.find(s => s.type === f.sink_type);
   const args = sink ? callArgTexts(ir, f.sink_line, sink, indexes.calls) : undefined;
   return carrierSteps(ir, lines, { line: f.source_line, ...(variable ? { variable } : {}) }, {
     line: f.sink_line,
