@@ -134,6 +134,7 @@ import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
 import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
 import { jsLibraryCalls, jsShippedFileReads } from './analysis/js-library-calls.js';
+import { jsInMemoryMapWrites } from './analysis/js-in-memory-map.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
@@ -1884,7 +1885,11 @@ async function analyzeFile(
   // handlers are exempt (see the pass header). Runs post-InterproceduralPass
   // so it filters the authoritative flow list; sources are left intact.
   if (!disabledPasses.has('param-source-flow-gate'))
-    pipeline.add(new ParamSourceFlowGatePass(options.speculativeParamSources === true, jsNames && jsFixedArguments(jsNames)));
+    pipeline.add(new ParamSourceFlowGatePass(
+      options.speculativeParamSources === true,
+      jsNames && jsFixedArguments(jsNames),
+      jsNames && jsInMemoryMapWrites(tree.rootNode, jsNames),
+    ));
   // Python log_injection: drop flows that reach the log call only as len(x),
   // json.dumps(x) or the keys of a **kwargs dict (value shape, not content).
   if (!disabledPasses.has('value-shape-flow-gate'))
