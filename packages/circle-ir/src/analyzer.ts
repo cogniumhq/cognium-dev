@@ -129,6 +129,7 @@ import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { lazyJsBindings } from './analysis/js-bindings.js';
 import { jsOtherVariable } from './analysis/js-other-variable.js';
 import { jsParamReach } from './analysis/js-param-reach.js';
+import { goParameterReach } from './analysis/go-parameter-reach.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
@@ -1918,6 +1919,7 @@ async function analyzeFile(
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),
     jsParamReach: jsNames && jsParamReach(jsNames),
+    goParameterReach: goParameterReach(tree.rootNode, language),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
