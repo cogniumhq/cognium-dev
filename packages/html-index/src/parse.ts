@@ -78,7 +78,10 @@ export interface SiteIndex {
   files: string[];
 }
 
-const TAG_RE = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!(doctype)[^>]*>|<\/([a-zA-Z][-\w:]*)\s*>|<([a-zA-Z][-\w:]*)((?:\s+[^\s/>"'=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*)\s*(\/?)>/gi;
+// An attribute follows white space, or the quote that closed the value before it: HTML calls the
+// missing space a parse error and still reads the attribute. Neither a name nor an unquoted value
+// holds a quote, so the lookbehind matches only after a quoted value and adds no second way to split.
+const TAG_RE = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<!(doctype)[^>]*>|<\/([a-zA-Z][-\w:]*)\s*>|<([a-zA-Z][-\w:]*)((?:(?:\s+|(?<=["']))[^\s/>"'=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?)*)\s*(\/?)>/gi;
 const ATTR_RE = /([^\s/>"'=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
 
 function parseAttrs(s: string): Record<string, string> {

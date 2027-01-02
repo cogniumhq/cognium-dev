@@ -129,6 +129,7 @@ import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { lazyJsBindings } from './analysis/js-bindings.js';
 import { jsOtherVariable } from './analysis/js-other-variable.js';
 import { jsParamReach } from './analysis/js-param-reach.js';
+import { goParameterReach } from './analysis/go-parameter-reach.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
@@ -265,8 +266,10 @@ import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-w
 import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { FastapiCorsAllowListPass } from './analysis/passes/fastapi-cors-allow-list-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
+import { AspnetMinimalApiWithoutAuthPass } from './analysis/passes/aspnet-minimal-api-without-auth-pass.js';
 import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
+import { NextjsCorsAllowListPass } from './analysis/passes/nextjs-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -406,11 +409,16 @@ export interface AnalyzerOptions {
 
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
+  /** Opt into aspnet-minimal-api-without-auth (pass 155, CWE-306). Default: false. */
+  aspnetMinimalApiWithoutAuth?: boolean;
   /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
   hardcodedCredentialCsharpGo?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /** Opt into nextjs-cors-allow-list (pass 153, CWE-942). Default: false. */
+  nextjsCorsAllowList?: boolean;
 
   /**
    * Opt into the C# action without authentication detector (csharp-action-without-auth,
@@ -1924,6 +1932,7 @@ async function analyzeFile(
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),
     jsParamReach: jsNames && jsParamReach(jsNames),
+    goParameterReach: goParameterReach(tree.rootNode, language),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
@@ -2064,11 +2073,17 @@ async function analyzeFile(
   if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
     pipeline.add(new SpringCrossOriginAllowListPass());
   }
+  if (options.aspnetMinimalApiWithoutAuth === true && !disabledPasses.has('aspnet-minimal-api-without-auth')) {
+    pipeline.add(new AspnetMinimalApiWithoutAuthPass());
+  }
   if (options.hardcodedCredentialCsharpGo === true && !disabledPasses.has('hardcoded-credential-csharp-go')) {
     pipeline.add(new HardcodedCredentialCsharpGoPass());
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
+  }
+  if (options.nextjsCorsAllowList === true && !disabledPasses.has('nextjs-cors-allow-list')) {
+    pipeline.add(new NextjsCorsAllowListPass());
   }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
