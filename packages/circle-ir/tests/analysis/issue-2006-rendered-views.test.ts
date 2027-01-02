@@ -296,6 +296,12 @@ describe('#2006 the call', () => {
     expect(await verdict(views, call)).toBe(expected);
   });
 
+  it.each([
+    ['hbs', 'case', '{{{case}}}'], ['hbs', 'set', '{{{set}}}'], ['njk', 'loop', '{{ loop | safe }}'], ['ejs', 'each', '<%- each %>'], ['pug', 'loop', 'p!= loop'],
+  ])('%s: a value named %s', async (ext, name, view) => {
+    expect(await verdict({ [`views/calc.${ext}`]: view }, `res.render('calc', { '${name}': req.body.eqn });`)).toBe('raw');
+  });
+
   it('every file the name can mean counts', async () => {
     expect(await verdict({ 'a/views/calc.ejs': '<%= out %>', 'b/views/calc.ejs': '<%- out %>' })).toBe('raw');
   });

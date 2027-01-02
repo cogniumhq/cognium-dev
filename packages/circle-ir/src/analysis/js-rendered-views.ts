@@ -640,7 +640,8 @@ function judge(call: CallInfo, views: Views): Verdict {
   const locals = call.arguments.find(a => a.position === 1)?.expression ?? '';
   const names = localsOf(locals);
   // A view that is worked out at run time may be the client's choice.
-  if (!names || quotedName(view?.expression ?? '') === undefined || !view?.literal) return 'raw';
+  // A value named like a word of the template (`set`, `loop`) is not followed.
+  if (!names || names.some(n => NOT_A_VALUE.has(n)) || quotedName(view?.expression ?? '') === undefined || !view?.literal) return 'raw';
   const name = view.literal;
   const named = viewsNamed(views, name).map(file => ({ file, place: placeOf(views, file, name) }));
   const found = named.filter(n => n.place === 'root').map(n => n.file);
