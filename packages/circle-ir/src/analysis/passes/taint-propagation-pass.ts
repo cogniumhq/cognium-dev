@@ -43,6 +43,7 @@ import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { jsJoinedNames } from '../js-joined-names.js';
 import { isPythonWebParamSource } from '../python-web-params.js';
 import { isPythonNumberInRoute, PythonParameterValues } from '../python-parameter-values.js';
+import { PythonToldAbout, toldAboutAtSink, toldAboutInline } from '../python-told-about.js';
 import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPythonTrailingComment } from '../branch-arms.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
@@ -3213,6 +3214,7 @@ function detectParameterSinkFlows(
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
   const parametersIn = typeof code === 'string' ? parameterNames(language, code, sanitizers) : undefined;
+  const toldAbout = language === 'python' && typeof code === 'string' ? new PythonToldAbout(code) : undefined;
 
   const paramSourcesByMethod = new Map<string, Map<string, CircleIR['taint']['sources'][0]>>();
   // Python: methods of two classes often share a name (`get`, `post`), and the
@@ -3299,6 +3301,7 @@ function detectParameterSinkFlows(
             ? compoundArgParamNames(arg.expression, methodParamSources.keys())
             : []);
         for (const varName of parametersIn?.(varNames, arg, sink, enclosing, methodParamSources) ?? varNames) {
+          if (toldAbout && toldAboutAtSink(toldAbout, varName, arg, call, callsAtSink, sink)) continue;
           const paramSource = webParamSources.get(`${methodName}:${varName}`) ?? methodParamSources.get(varName);
           if (paramSource) {
             if (
@@ -4580,6 +4583,7 @@ function detectExpressionScanFlows(
   const goFnRanges = methodRanges(['go']);
   const goFnStart = outermostStart(goFnRanges);
   const pyFnRanges = methodRanges(['python']);
+  const toldAbout = language === 'python' && typeof code === 'string' ? new PythonToldAbout(code) : undefined;
   const pyFnStart = outermostStart(pyFnRanges);
 
   // cognium-dev#530 — the same gate for C#, used by the builder seeding below.
@@ -5860,7 +5864,7 @@ function detectExpressionScanFlows(
           // (`q.length`, `q.split(',').map(Number)`). Checked before the line scan below, which is
           // the slow part when many sources share the name.
           const dropped = jsCallbackMayStore(expr) ? undefined : jsOperandDropped?.(expr, source.variable, sink.line);
-          if (dropped === 'all' || dropped?.has(sink.type)) continue;
+          if (dropped === 'all' || dropped?.has(sink.type) || (toldAbout && toldAboutAtSink(toldAbout, source.variable, arg, call, callsAtSink, sink))) continue;
 
           // Sprint 9 #58.3 / #56: between the alias derivation (or source)
           // line and sink.line, if the tainted variable is reassigned to a
@@ -6105,6 +6109,8 @@ function detectExpressionScanFlows(
       ) {
         continue;
       }
+      // #2158: `open(PATHS[request.args["n"]])` gets none of the text.
+      if (toldAbout && toldAboutInline(toldAbout, source, sink, callsByLine.get(sink.line) ?? [])) continue;
       // C#: what a reader reads is not the path it was opened with.
       if (language === 'csharp' && readsOwnStreamReader(source, sink, calls)) continue;
       // Python: the source call is chained on the sink call's own result
