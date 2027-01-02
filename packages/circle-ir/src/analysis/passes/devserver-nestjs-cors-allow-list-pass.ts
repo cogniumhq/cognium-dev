@@ -88,6 +88,85 @@ export interface DevserverNestjsCorsAllowListResult {
   findings: Array<{ line: number; framework: string; shape: string }>;
 }
 
+function matchBrackets(t: Token[]): number[] {
+  const match = new Array<number>(t.length).fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < t.length; i++) {
+    if (t[i]!.kind !== 'punct') continue;
+    const s = t[i]!.text;
+    if (s === '(' || s === '[' || s === '{') stack.push(i);
+    else if (s === ')' || s === ']' || s === '}') {
+      const open = stack.pop();
+      if (open !== undefined) {
+        match[open] = i;
+        match[i] = open;
+      }
+    }
+  }
+  return match;
+}
+
+function collectConstants(t: Token[], match: number[]): Map<string, number> {
+  const p = (i: number, s: string): boolean => t[i]?.kind === 'punct' && t[i]?.text === s;
+  const constants = new Map<string, number>();
+  for (let i = 0; i + 3 < t.length; i++) {
+    if (t[i]!.kind === 'id' && t[i]!.text === 'const' && t[i + 1]!.kind === 'id') {
+      let k = i + 2;
+      if (p(k, ':')) {
+        k++;
+        const limit = Math.min(t.length, k + 20);
+        while (k < limit && !p(k, '=') && !p(k, ';')) {
+          if ((p(k, '{') || p(k, '(') || p(k, '[')) && match[k]! > k) k = match[k]! + 1;
+          else k++;
+        }
+      }
+      if (p(k, '=') && p(k + 1, '{')) {
+        const end = match[k + 1]!;
+        const next = t[end + 1];
+        if (end > k && (!next || next.text === ';' || next.text === 'as' || next.text === 'satisfies' || next.line > t[end]!.line ||
+            next.text === 'const' || next.text === 'export')) {
+          const name = t[i + 1]!.text;
+          constants.set(name, constants.has(name) ? -1 : k + 1);
+        }
+      }
+    }
+  }
+  return constants;
+}
+
+function objectReader(t: Token[], match: number[]): (open: number) => Map<string, Prop> | null {
+  const p = (i: number, s: string): boolean => t[i]?.kind === 'punct' && t[i]?.text === s;
+  const objects = new Map<number, Map<string, Prop> | null>();
+  const propsOf = (open: number): Map<string, Prop> | null => {
+    if (objects.has(open)) return objects.get(open) ?? null;
+    if (!p(open, '{') || match[open]! <= open) return null;
+    const props = new Map<string, Prop>();
+    const close = match[open]!;
+    let k = open + 1;
+    let unknown = false;
+    while (k < close) {
+      if (p(k, ',')) { k++; continue; }
+      const start = k;
+      if (p(k, '.') && p(k + 1, '.') && p(k + 2, '.')) unknown = true;
+      if (p(k, '[')) unknown = true;
+      do {
+        if ((p(k, '(') || p(k, '[') || p(k, '{')) && match[k]! > k) k = match[k]! + 1;
+        else k++;
+      } while (k < close && !p(k, ','));
+      const key = t[start]!;
+      if (key.kind === 'id' || key.kind === 'str') {
+        if (p(start + 1, ':')) props.set(key.text, { key: key.text, start: start + 2, end: k, line: key.line });
+
+        else props.set(key.text, { key: key.text, start, end: k, line: key.line });
+      }
+    }
+    const result = unknown ? null : props;
+    objects.set(open, result);
+    return result;
+  };
+  return propsOf;
+}
+
 /** Opt-in detector for broad CORS settings in frontend development servers and NestJS. */
 export class DevserverNestjsCorsAllowListPass implements AnalysisPass<DevserverNestjsCorsAllowListResult> {
   readonly name = 'devserver-nestjs-cors-allow-list';
@@ -116,74 +195,12 @@ export class DevserverNestjsCorsAllowListPass implements AnalysisPass<DevserverN
       hasModule('@nestjs/platform-fastify') || hasModule('@nestjs/platform-socket.io') || hasModule('@nestjs/websockets');
     if (!vite && !webpack && !nest) return { findings };
 
-    const match = new Array<number>(t.length).fill(-1);
-    const stack: number[] = [];
-    for (let i = 0; i < t.length; i++) {
-      if (t[i]!.kind !== 'punct') continue;
-      const s = t[i]!.text;
-      if (s === '(' || s === '[' || s === '{') stack.push(i);
-      else if (s === ')' || s === ']' || s === '}') {
-        const open = stack.pop();
-        if (open !== undefined) {
-          match[open] = i;
-          match[i] = open;
-        }
-      }
-    }
+    const match = matchBrackets(t);
 
-    const objects = new Map<number, Map<string, Prop> | null>();
-    const propsOf = (open: number): Map<string, Prop> | null => {
-      if (objects.has(open)) return objects.get(open) ?? null;
-      if (!p(open, '{') || match[open]! <= open) return null;
-      const props = new Map<string, Prop>();
-      const close = match[open]!;
-      let k = open + 1;
-      let unknown = false;
-      while (k < close) {
-        if (p(k, ',')) { k++; continue; }
-        const start = k;
-        if (p(k, '.') && p(k + 1, '.') && p(k + 2, '.')) unknown = true;
-        if (p(k, '[')) unknown = true;
-        do {
-          if ((p(k, '(') || p(k, '[') || p(k, '{')) && match[k]! > k) k = match[k]! + 1;
-          else k++;
-        } while (k < close && !p(k, ','));
-        const key = t[start]!;
-        if (key.kind === 'id' || key.kind === 'str') {
-          if (p(start + 1, ':')) props.set(key.text, { key: key.text, start: start + 2, end: k, line: key.line });
-
-          else props.set(key.text, { key: key.text, start, end: k, line: key.line });
-        }
-      }
-      const result = unknown ? null : props;
-      objects.set(open, result);
-      return result;
-    };
+    const propsOf = objectReader(t, match);
 
     // Follow a single const binding to an object literal.
-    const constants = new Map<string, number>();
-    for (let i = 0; i + 3 < t.length; i++) {
-      if (t[i]!.kind === 'id' && t[i]!.text === 'const' && t[i + 1]!.kind === 'id') {
-        let k = i + 2;
-        if (p(k, ':')) {
-          k++;
-          const limit = Math.min(t.length, k + 20);
-          while (k < limit && !p(k, '=') && !p(k, ';')) {
-            if ((p(k, '{') || p(k, '(') || p(k, '[')) && match[k]! > k) k = match[k]! + 1;
-            else k++;
-          }
-        }
-        if (p(k, '=') && p(k + 1, '{')) {
-          const end = match[k + 1]!;
-          const next = t[end + 1];
-          if (end > k && (!next || next.text === ';' || next.text === 'as' || next.text === 'satisfies' || next.line > t[end]!.line ||
-              next.text === 'const' || next.text === 'export')) {
-            const name = t[i + 1]!.text;
-            constants.set(name, constants.has(name) ? -1 : k + 1);
-          }
-        }
-      }
-    }
+    const constants = collectConstants(t, match);
 
     const objectAt = (start: number, end: number): Map<string, Prop> | null => {
       if (p(start, '{') && match[start]! > start && match[start]! + 1 === end) return propsOf(start);
