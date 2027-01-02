@@ -74,22 +74,23 @@ describe('#2048 sink-filter step 6a scaling', () => {
 });
 
 describe('#2048 S3 near-linear scaling (both dom reads)', () => {
-  const maxDoubleRatio = 5;
+  /** #2054: 3× when doubling 640→1280 catches true quadratic regressions. */
+  const maxDoubleRatio = 3;
 
   it('URLSearchParams encoded writes: doubling functions is sub-quadratic', async () => {
-    const base = 320;
+    const base = 640;
     const tBase = await analyzeMs(scaledUrlSearchParams(base), 'usp-base.js');
     const tDouble = await analyzeMs(scaledUrlSearchParams(base * 2), 'usp-double.js');
     expect(tDouble).toBeLessThan(tBase * maxDoubleRatio);
-  }, 45_000);
+  }, 90_000);
 
   it('FormData encoded writes: doubling functions is sub-quadratic', async () => {
     const read = 'new FormData(form)';
-    const base = 320;
+    const base = 640;
     const tBase = await analyzeMs(scaledEncodedWrites(base, read), 'fd-base.js');
     const tDouble = await analyzeMs(scaledEncodedWrites(base * 2, read), 'fd-double.js');
     expect(tDouble).toBeLessThan(tBase * maxDoubleRatio);
-  }, 45_000);
+  }, 90_000);
 
   it('raw redirect finding count scales with sink count, not filter work', async () => {
     const read = 'new URLSearchParams(location.search)';

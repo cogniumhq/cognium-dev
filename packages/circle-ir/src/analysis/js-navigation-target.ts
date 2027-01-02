@@ -16,6 +16,16 @@ type Kind = 'part' | 'own' | null;
 const ADDRESS_PART_RE =
   /\blocation\s*\.\s*(?:search|hash|pathname)\b|\bURLSearchParams\b|\bdocument\s*\.\s*(?:referrer|URL)\b|\bwindow\s*\.\s*name\b/;
 const OWN_ADDRESS_RE = /\blocation\s*\.\s*href\b/;
+
+/**
+ * RHS of a `.href = …` assignment builds a `javascript:` URL from a literal
+ * prefix (#2044). URL-encoding the dynamic part does not make that safe.
+ */
+export function jsHrefAssignmentPinsJavascriptScheme(line: string): boolean {
+  const m = line.match(/\.href\s*=\s*([^;]+)/);
+  if (!m) return false;
+  return /^[(\\s]*['"`]\s*javascript:/i.test(m[1]);
+}
 /** What takes a part out of an address or out of a `URL` made from it. */
 const TAKES_PART_RE =
   /\.\s*(?:searchParams|search|hash|pathname|split|slice|substring|substr|match|matchAll|replace|replaceAll|exec|get|getAll|pop|at)\b|\[/;

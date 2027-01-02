@@ -34,7 +34,8 @@ import { attachSourceLineCode } from '../taint-matcher.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { reportUncheckedValues } from '../guarded-values.js';
-import { identifierOutsideSanitizerCalls, jsInlineReadOutsideSanitizerCalls, jsRequestObjects, jsSourceNames } from '../taint-propagation.js';
+import { identifierOutsideSanitizerCalls, isValuePreservingSanitizer, jsInlineReadOutsideSanitizerCalls, jsRequestObjects, jsSourceNames } from '../taint-propagation.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
 import type { JsParamReach } from '../js-param-reach.js';
 
@@ -478,6 +479,10 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
           sinks, values: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues, sources: jsSourceNames(sources),
           uncovered: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsHtmlEncoderUncovered, requestObjects: jsRequestObjects(sources),
         } : undefined;
+      const hrefJsSchemeLines =
+        (ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string'
+          ? ctx.code.split('\n')
+          : undefined;
       filteredAdditionalFlows = additionalFlows.filter(f => {
         // Two-tier filter (mirrors TaintPropagationPass):
         //   - external_taint_escape: any sanitizer covering sink_type on
@@ -501,10 +506,15 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
         }
         const sansAtSink = sanitizersByLine.get(f.sink_line);
         if (!sansAtSink || sansAtSink.length === 0) return true;
+        const hrefPinsJs =
+          f.sink_type === 'xss' &&
+          hrefJsSchemeLines !== undefined &&
+          jsHrefAssignmentPinsJavascriptScheme(hrefJsSchemeLines[f.sink_line - 1] ?? '');
         const callsAtSink = graph.callsByLine.get(f.sink_line) ?? [];
         const sinkVar = f.path.length > 0 ? f.path[f.path.length - 1]?.variable : undefined;
         for (const san of sansAtSink) {
           if (!sanitizerCoversSink(san, f.sink_type)) continue;
+          if (hrefPinsJs && isValuePreservingSanitizer(san)) continue;
           // A sanitizer on the sink line covers its own operand. A raw
           // operand beside it still flows (#641).
           if (

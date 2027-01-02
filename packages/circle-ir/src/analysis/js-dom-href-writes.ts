@@ -19,7 +19,9 @@
  * the parts of an address (`a.href = u; return a.hostname`).
  */
 
-import type { SourceType, TaintFlowInfo, TaintSink } from '../types/index.js';
+import type { SourceType, TaintFlowInfo, TaintSanitizer, TaintSink, TaintSource } from '../types/index.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from './js-navigation-target.js';
+import { expressionFullyWrappedBySanitizer } from './taint-propagation.js';
 import { windowMessageHandlers, readsMessageData, type WindowMessageHandler } from './js-message-events.js';
 import { isJavascriptSchemeBlocklist } from './jsx-url-attribute-gate.js';
 import { balancedEnd, expressionAt, maskComments, skipLiteral } from './passes/_source-text.js';
@@ -510,6 +512,63 @@ export function jsDomHrefFlows(code: string, sinks: readonly TaintSink[]): Taint
           { variable: last, line, type: 'sink' },
         ],
         confidence: 0.8,
+        sanitized: false,
+      });
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * `dom_input` (e.g. FormData fields) written to `.href` (#2036 / #2044). The
+ * page-address follower above does not cover these; member-assignment sinks are
+ * also outside the call-argument expression scanner.
+ */
+export function jsDomInputHrefFlows(
+  code: string,
+  sources: readonly TaintSource[],
+  sinks: readonly TaintSink[],
+  sanitizers: readonly TaintSanitizer[],
+): TaintFlowInfo[] {
+  const domSources = sources.filter(
+    (s): s is TaintSource & { variable: string } => s.type === 'dom_input' && typeof s.variable === 'string' && s.variable.length > 0,
+  );
+  const hrefSinks = sinks.filter((s) => s.type === 'xss' && s.method === 'href');
+  if (domSources.length === 0 || hrefSinks.length === 0 || code.length > MAX_CODE_LENGTH) return [];
+
+  const rows = code.split('\n');
+  const out: TaintFlowInfo[] = [];
+
+  for (const sink of hrefSinks) {
+    const row = rows[sink.line - 1] ?? '';
+    const assign = /\.href\s*=(?!=)/.exec(row);
+    if (!assign) continue;
+    const rawRhs = row.slice(assign.index + assign[0].length);
+    const semi = rawRhs.indexOf(';');
+    const rhs = (semi >= 0 ? rawRhs.slice(0, semi) : rawRhs).trim();
+    const hrefPinsJs = jsHrefAssignmentPinsJavascriptScheme(row);
+    // Only supplement when the RHS pins a javascript: URL (#2044). Other dom_input
+    // → .href cases are handled by jsDomHrefFlows / ordinary taint (#1915).
+    if (!hrefPinsJs) continue;
+    const atSink = sanitizers.filter((s) => s.line === sink.line);
+
+    for (const source of domSources) {
+      if (source.line >= sink.line) continue;
+      const name = escaped(source.variable);
+      if (!new RegExp(`(?<![\\w$.])${name}(?:\\s{0,9}\\??\\.\\s{0,9}\\w+)?\\b`).test(rhs)) continue;
+      if (expressionFullyWrappedBySanitizer(rhs, atSink, 'xss')) continue;
+
+      out.push({
+        source_line: source.line,
+        sink_line: sink.line,
+        source_type: source.type,
+        sink_type: 'xss',
+        path: [
+          { variable: source.variable, line: source.line, type: 'source' },
+          { variable: source.variable, line: sink.line, type: 'sink' },
+        ],
+        confidence: 0.85,
         sanitized: false,
       });
       break;
