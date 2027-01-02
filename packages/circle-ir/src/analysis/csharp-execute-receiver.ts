@@ -7,8 +7,9 @@
  * and compiler phases have methods of the same name.
  *
  * So the sink is dropped only on evidence: the receiver has a declared type,
- * its name says nothing of a database, and the method that makes the call holds
- * no SQL. A receiver of unknown type keeps the sink.
+ * its name says nothing of a database, its declaration in the file does not call
+ * the parameter SQL, and the method that makes the call holds no SQL. A receiver
+ * of unknown type keeps the sink.
  */
 import type { CallInfo, SupportedLanguage, TypeInfo } from '../types/index.js';
 import type { SinkPattern } from '../types/config.js';
@@ -57,6 +58,8 @@ export function isCSharpNonDatabaseExecute(
   // A class of this file that runs its text as SQL.
   const own = (types ?? []).filter(t => t.name === type);
   if (own.some(t => ownMethodRunsSql(t, call.method_name))) return false;
+  // A type of this file that names its parameter as SQL: `int Execute(string sql)`.
+  if (own.some(t => t.methods.some(m => m.name === call.method_name && SQL_NAME_RE.test(m.parameters[0]?.name ?? '')))) return false;
 
   const line = call.location.line;
   const around = (types ?? []).flatMap(t => t.methods).filter(m => m.start_line <= line && line <= m.end_line);

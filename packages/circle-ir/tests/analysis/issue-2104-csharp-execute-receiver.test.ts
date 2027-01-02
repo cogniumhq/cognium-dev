@@ -48,6 +48,8 @@ class C {
     return Execute("#r " + n);
   }
 }`],
+    ['a type of the file that names its parameter otherwise', `interface IGateway { int Execute(string command); }
+${go('IGateway gw;', 'gw.Execute(n);')}`],
     ['another class of the file with a connection of that name', `
 class A {
   IHost db;
@@ -76,6 +78,8 @@ class D { IDbConnection db; public void Go(string n) { db.Execute(${DELETE}); } 
     ['SQL text over several lines', go('IRunner r;', 'var text = @"\n select *\n from t\n where n = \'" + n + "\'"; r.Execute(text);')],
     ['a value named sql', 'class C { IRunner r; public void Go(string sql) { r.Execute(sql); } }'],
     ['a property of unknown type', go('IHost h;', 'h.Connection.Execute(n);')],
+    ['a type of the file that names its parameter sql', `interface IGateway { int Execute(string sql); }
+${go('IGateway gw;', 'gw.Execute(n);')}`],
     ['a class of the file that runs its text as SQL', `
 class Runner {
   IDbConnection db;
