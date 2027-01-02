@@ -23,6 +23,8 @@
  *   - An origin or a list of origins that is not `*`, or a value it cannot
  *     read (a variable, `os.environ[...]`, a call, `**kwargs`).
  *   - `resources` with no readable `origins` in it.
+ *   - `CORS()` with no app (an extension object configured later by
+ *     `init_app(app, ...)` or by the app's configuration, often in another file).
  *   - A file that names `CORS_ORIGINS` / `CORS_RESOURCES` or loads its
  *     configuration (`config.from_object`, `from_pyfile`, `from_envvar`,
  *     `from_mapping`, `from_file`, `from_prefixed_env`), which may set them.
@@ -95,7 +97,14 @@ export class FlaskCorsAllowListPass implements AnalysisPass<FlaskCorsAllowListRe
       } else if (resources !== undefined) {
         const values = resourceOrigins(resources);
         if (values !== null && values.some(isStar)) reason = 'a resources entry with origins "*"';
-      } else if (target === 'flask_cors.cross_origin' ? positional === 0 : positional <= 1) {
+      } else if (
+        target === 'flask_cors.cross_origin'
+          ? positional === 0
+          : positional === 1 || (positional === 0 && named.has('app'))
+      ) {
+        // `CORS()` with no app is an extension object: `init_app(app, ...)` or the app's
+        // configuration, often in another file, may still give it origins.
+        // Only a call that binds an app here is read as allowing every origin.
         reason = 'no origins (flask-cors then allows every origin)';
       }
       if (reason === null) continue;

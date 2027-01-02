@@ -54,6 +54,13 @@ describe('FlaskCorsAllowListPass (pass 148, CWE-942, opt-in)', () => {
     expect(await run(src('CORS(app, origins=os.environ["ORIGINS"].split(","))'))).toHaveLength(0);
     expect(await run(src('CORS(app, **cors_options)'))).toHaveLength(0);
     expect(await run(src('CORS(app, resources=r"/api/*")'))).toHaveLength(0);
+  });
+
+  it('is quiet for CORS() with no app (an extension configured later), and reads app=', async () => {
+    // app factory: extensions.py makes the object, create_app() calls init_app with the config
+    expect(await run(src('cors = CORS()'), 'app/extensions.py')).toHaveLength(0);
+    expect(await run(src('cors = CORS(supports_credentials=True)'), 'app/extensions.py')).toHaveLength(0);
+    expect(await run(src('CORS(app=app)'))).toHaveLength(1);
     expect(await run(src('@app.route("/d")', '@cross_origin(origins=["https://a.example.com"])', 'def d():', '    return "x"'))).toHaveLength(0);
   });
 
