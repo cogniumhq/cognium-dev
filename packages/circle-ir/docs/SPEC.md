@@ -226,6 +226,7 @@ interface ArgumentInfo {
   expression: string;        // Full expression text
   variable: string | null;   // Variable name if simple reference
   literal: string | null;    // Literal value if constant
+  name?: string;             // C# only: the parameter a named argument names (`cmd` in `Run(cmd: q)`)
 }
 ```
 
