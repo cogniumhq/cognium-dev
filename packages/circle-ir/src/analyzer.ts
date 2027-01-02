@@ -251,6 +251,7 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { GoRouteWithoutAuthPass } from './analysis/passes/go-route-without-auth-pass.js';
 import { ExpressRouteWithoutAuthPass } from './analysis/passes/express-route-without-auth-pass.js';
 import { CsharpUnrestrictedFileUploadPass } from './analysis/passes/csharp-unrestricted-file-upload-pass.js';
 import { ExpressCorsAllowListPass } from './analysis/passes/express-cors-allow-list-pass.js';
@@ -379,6 +380,8 @@ export interface AnalyzerOptions {
    */
   deploymentFiles?: boolean;
 
+  /** Opt into go-route-without-auth (CWE-306). Default: false. */
+  goRouteWithoutAuth?: boolean;
   /** Opt into fastapi-route-without-auth (pass 142, CWE-306). Default: false. */
   fastapiRouteWithoutAuth?: boolean;
 
@@ -1988,6 +1991,9 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.goRouteWithoutAuth === true && !disabledPasses.has('go-route-without-auth')) {
+    pipeline.add(new GoRouteWithoutAuthPass());
+  }
   if (options.expressRouteWithoutAuth === true && !disabledPasses.has('express-route-without-auth')) {
     pipeline.add(new ExpressRouteWithoutAuthPass());
   }
