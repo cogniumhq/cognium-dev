@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`infinite-loop` (CWE-835) reports only loops that nothing ends (#2099).** Loops that end by their own condition were reported in every language, unless code followed them or the limit was a plain word or `.length`. Now the condition has to be left out or always true (`while (true)`, `for (;;)`, `loop`, Go `for {`), and nothing in the body may leave the loop. A `break` in a `switch` or an inner loop, a `return` in a callback and a word in a comment no longer count as an exit; a `yield`, Rust `?`, `goto` and a call that ends the program do. **Consumer impact:** far fewer findings; a `while (true)` with code behind it is new.
 - **JS/TS: a request value below a template literal keeps its severity.** When the `${…}` of a template literal held a quote, in a nested template, a string, a pattern (`${v.replace(/'/g, '')}`) or a comment, the assignments below it were not read, and a command injection from a request there was rated `medium` as if it came from the command line. It is `critical` again, as in 4.34.0.
 - **`COMMIT_MSG` and `PULL_DESCRIPTION` are not operator input.** A shell command built from either was rated `medium`; it keeps its severity, as `COMMIT_MESSAGE` did.
 - **JS/TS: `module-side-effect` sees a spread.** A module-level `fetch(process.env.B + '/v1', { headers: { ...h } })`, `{ ...h() }` or `...h` is reported again when the spread may send a value.

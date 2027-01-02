@@ -92,7 +92,7 @@ export const GENERATED_PASS_REGISTRY: readonly PassRegistryEntry[] = [
   {"number":"20","rule_id":"null-deref","category":"reliability","cwe":["CWE-476"],"level":"error","status":"shipped","description":"Nullable source reaches dereference with no null guard on all CFG paths"},
   {"number":"21","rule_id":"resource-leak","category":"reliability","cwe":["CWE-772"],"level":"error","status":"shipped","description":"Resource opened, not closed on at least one exception exit path"},
   {"number":"22","rule_id":"dead-code","category":"reliability","cwe":["CWE-561"],"level":"warning","status":"shipped","description":"CFG block unreachable from any entry point"},
-  {"number":"23","rule_id":"infinite-loop","category":"reliability","cwe":["CWE-835"],"level":"warning","status":"shipped","description":"CFG loop with no reachable exit edge (back-edge analysis + keyword fallback)"},
+  {"number":"23","rule_id":"infinite-loop","category":"reliability","cwe":["CWE-835"],"level":"warning","status":"shipped","description":"Loop with no condition or one that is always true, and nothing in its body that leaves it"},
   {"number":"24","rule_id":"missing-await","category":"reliability","cwe":["CWE-252"],"level":"warning","status":"shipped","description":"Async function called without await; Promise result discarded"},
   {"number":"25","rule_id":"double-close","category":"reliability","cwe":["CWE-675"],"level":"warning","status":"shipped","description":"Resource closed twice within the same method — may throw"},
   {"number":"26","rule_id":"use-after-close","category":"reliability","cwe":["CWE-672"],"level":"error","status":"shipped","description":"Method call on a resource after it has been closed"},
