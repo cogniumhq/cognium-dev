@@ -26,7 +26,7 @@
  *  19. UnusedVariablePass      — local variable declared but value never read (CWE-561)
  *  20. DependencyFanOutPass    — module imports 20+ other modules (architecture smell)
  *  21. StaleDocRefPass         — doc comment references unknown symbol (CWE: none)
- *  22. InfiniteLoopPass        — loops with no reachable exit edge (CWE-835)
+ *  22. InfiniteLoopPass        — loops that nothing ends (CWE-835)
  *  23. DeepInheritancePass     — class inheritance depth > 5 (CWE-1086)
  *  24. RedundantLoopPass       — loop-invariant .length/.size()/Math.* (CWE-1050)
  *  25. UnboundedCollectionPass — collection grows in loop with no size limit (CWE-770)
@@ -134,6 +134,7 @@ import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
 import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
 import { jsLibraryCalls, jsShippedFileReads } from './analysis/js-library-calls.js';
+import { jsInMemoryMapWrites } from './analysis/js-in-memory-map.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
@@ -257,6 +258,7 @@ import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-wit
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
+import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
@@ -293,6 +295,7 @@ import { honoEnvDefIds } from './analysis/hono-env.js';
 import { guardedValues } from './analysis/guarded-values.js';
 import { javaHarmlessCalls } from './analysis/java-harmless-calls.js';
 import { pythonHarmlessCalls } from './analysis/python-harmless-calls.js';
+import { judgeRenderedViews, lowerPathsToUnreadViews } from './analysis/js-rendered-views.js';
 import { dropGoHarmlessSinks, goHarmlessCalls } from './analysis/go-harmless-calls.js';
 import { goHostEncoderRows } from './analysis/go-encoded-host.js';
 import { jsHtmlEncoderUncovered } from './analysis/js-html-encoder-context.js';
@@ -363,6 +366,9 @@ export interface AnalyzerOptions {
    *
    * `analyzeProject` scans each `*.plist` entry for hardcoded credentials and
    * reports them in `ProjectAnalysis.resource_findings` (cognium-dev#1311).
+   *
+   * A view of a JavaScript template engine (`*.ejs`, `*.pug`, `*.hbs`, …)
+   * decides whether a `res.render` into it is `xss` (cognium-dev#2006).
    */
   resources?: ReadonlyMap<string, string>;
 
@@ -383,6 +389,9 @@ export interface AnalyzerOptions {
   djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
+  /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
+  springCrossOriginAllowList?: boolean;
+
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
 
@@ -1438,7 +1447,10 @@ export async function analyze(
   language: SupportedLanguage,
   options: AnalyzerOptions = {}
 ): Promise<CircleIR> {
-  return analyzeKeepingTree(code, filePath, language, options);
+  const ir = await analyzeKeepingTree(code, filePath, language, options);
+  // Only a view the caller handed over is judged: one file alone never has it.
+  if (options.resources !== undefined) judgeRenderedViews([{ file: filePath, analysis: ir }], [{ filePath, code }], options.resources, false);
+  return ir;
 }
 
 /**
@@ -1748,7 +1760,7 @@ async function analyzeFile(
   // an unquoted attribute or a decoder does not clean for xss.
   const jsHtmlEncoderCalls = jsNames && jsHtmlEncoderUncovered(tree.rootNode, code);
   pipeline.add(new TaintMatcherPass(
-    jsNames && jsSanitizerWrappers(tree.rootNode, jsNames),
+    jsNames && jsSanitizerWrappers(jsNames),
     language === 'go' ? goHostEncoderRows(tree.rootNode, code) : undefined,
     jsNames && jsLineValues(tree.rootNode),
     rawQueryText(tree.rootNode, language),
@@ -1871,7 +1883,7 @@ async function analyzeFile(
   pipeline.add(new InterproceduralPass({
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),
-    jsParamReach: jsNames && jsParamReach(tree.rootNode, jsNames),
+    jsParamReach: jsNames && jsParamReach(jsNames),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
@@ -1880,7 +1892,11 @@ async function analyzeFile(
   // handlers are exempt (see the pass header). Runs post-InterproceduralPass
   // so it filters the authoritative flow list; sources are left intact.
   if (!disabledPasses.has('param-source-flow-gate'))
-    pipeline.add(new ParamSourceFlowGatePass(options.speculativeParamSources === true, jsNames && jsFixedArguments(jsNames)));
+    pipeline.add(new ParamSourceFlowGatePass(
+      options.speculativeParamSources === true,
+      jsNames && jsFixedArguments(jsNames),
+      jsNames && jsInMemoryMapWrites(tree.rootNode, jsNames),
+    ));
   // Python log_injection: drop flows that reach the log call only as len(x),
   // json.dumps(x) or the keys of a **kwargs dict (value shape, not content).
   if (!disabledPasses.has('value-shape-flow-gate'))
@@ -1927,7 +1943,7 @@ async function analyzeFile(
   if (!disabledPasses.has('unused-variable'))       pipeline.add(new UnusedVariablePass());
   if (!disabledPasses.has('dependency-fan-out'))    pipeline.add(new DependencyFanOutPass(passOpts.dependencyFanOut));
   if (!disabledPasses.has('stale-doc-ref'))         pipeline.add(new StaleDocRefPass());
-  if (!disabledPasses.has('infinite-loop'))         pipeline.add(new InfiniteLoopPass());
+  if (!disabledPasses.has('infinite-loop'))         pipeline.add(new InfiniteLoopPass(tree.rootNode));
   if (!disabledPasses.has('deep-inheritance'))      pipeline.add(new DeepInheritancePass());
   if (!disabledPasses.has('redundant-loop-computation')) pipeline.add(new RedundantLoopPass());
   if (!disabledPasses.has('unbounded-collection'))  pipeline.add(new UnboundedCollectionPass(passOpts.unboundedCollection));
@@ -1992,6 +2008,9 @@ async function analyzeFile(
   }
   if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
     pipeline.add(new SpringHandlerWithoutAuthPass());
+  }
+  if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
+    pipeline.add(new SpringCrossOriginAllowListPass());
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
@@ -2666,7 +2685,7 @@ export async function analyzeForAPI(
   const taint: Taint = language === 'c'
     ? { sources: [], sinks: [], sanitizers: [] }
     : analyzeTaint(calls, types, config, undefined, language, code, undefined,
-      language === 'javascript' || language === 'typescript' ? jsSanitizerWrappers(tree.rootNode, lazyJsBindings(tree.rootNode)) : undefined,
+      language === 'javascript' || language === 'typescript' ? jsSanitizerWrappers(lazyJsBindings(tree.rootNode)) : undefined,
       rawQueryText(tree.rootNode, language));
 
   // Filter sinks in dead code
@@ -3113,6 +3132,10 @@ async function analyzeProjectKeepingTrees(
   //     of a formatting helper stand in other files.
   dropGoHarmlessSinks(fileAnalyses, sourceLinesByFile);
 
+  // 1.516 — JS/TS: a value `res.render` hands to a view that escapes it is no
+  //     xss; one whose view is not among the files counts for less (#2006).
+  const unreadViews = judgeRenderedViews(fileAnalyses, files, options.resources, true);
+
   // 1.52 — JS/TS, Python: a project whose only database is asked in SQL has no
   //     query objects to inject an operator into.
   if (fileAnalyses.some(f => f.analysis.taint.sinks.some(k => k.type === 'nosql_injection'))) {
@@ -3189,6 +3212,7 @@ async function analyzeProjectKeepingTrees(
     crossFileResult.taintPaths, fileAnalyses, sourceLinesByFile, await jsRemoteResponseCallLines(fileAnalyses, sourceLinesByFile),
   );
 
+  lowerPathsToUnreadViews(crossFileResult.taintPaths, unreadViews);
   promoteCrossFilePathsToSinkFlows(fileAnalyses, crossFileResult.taintPaths);
   markCrossFileToolArgumentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
 

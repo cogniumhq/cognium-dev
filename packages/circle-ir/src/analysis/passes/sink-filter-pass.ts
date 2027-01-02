@@ -30,7 +30,7 @@ import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonBlocks, pythonNameValues } from '../python-name-values.js';
 import { isWholeDirectory, pythonWholeDirectorySinks } from '../python-whole-directory.js';
 import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
-import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
+import { followsOwnLink, isPageScript, isReadyHandler, linksToOwnMedia } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
 import { setsDeclaredAttribute } from '../python-setattr-keys.js';
@@ -5408,9 +5408,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       if (filtered.some(sink => sink.type === 'ssrf') && isPageScript(ctx.code)) {
         filtered = filtered.filter(sink => sink.type !== 'ssrf');
       }
+      const toOwnMedia = linksToOwnMedia(ctx.code);
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
-        if (sink.method === 'href') return !followsOwnLink(lines[sink.line - 1] ?? '', ctx.code);
+        if (sink.method === 'href') {
+          const line = lines[sink.line - 1] ?? '';
+          return !followsOwnLink(line, ctx.code) && !toOwnMedia(line);
+        }
         if (sink.method !== '$' && sink.method !== 'jQuery') return true;
         return sink.callColumn === undefined || !isReadyHandler(ctx.code, starts[sink.line - 1]! + sink.callColumn);
       });
