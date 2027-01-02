@@ -42,30 +42,9 @@ export interface IntegerOverflowResult {
   findings: IntegerOverflowFinding[];
 }
 
-const FUNCTION_TYPES: ReadonlySet<string> = new Set(['function_declaration', 'method_declaration', 'function_item']);
-const CONSTANT_TYPES: ReadonlySet<string> = new Set(['const_declaration', 'const_item']);
-
-/** The nodes of these types outside functions, and every function. */
-function declarations(root: Node): { constants: Node[]; structs: Node[]; functions: Node[] } {
-  const out = { constants: [] as Node[], structs: [] as Node[], functions: [] as Node[] };
-  const open: Array<{ node: Node; inside: boolean }> = [{ node: root, inside: false }];
-  while (open.length > 0) {
-    const { node, inside } = open.pop()!;
-    const isFunction = FUNCTION_TYPES.has(node.type);
-    if (isFunction) out.functions.push(node);
-    else if (node.type === 'struct_item') out.structs.push(node);
-    else if (!inside && CONSTANT_TYPES.has(node.type)) out.constants.push(node);
-    for (const child of node.namedChildren) if (child) open.push({ node: child, inside: inside || isFunction });
-  }
-  return out;
-}
-
 function readFile(root: Node, language: string): RangeHit[] {
-  const { constants, structs, functions } = declarations(root);
   const walker = language === 'go' ? new GoRangeWalker() : new RustRangeWalker();
-  if (walker instanceof RustRangeWalker) for (const s of structs) walker.struct(s);
-  for (const c of constants) walker.visit(c);
-  for (const f of functions) walker.readFunction(f);
+  walker.readFile(root);
   return [...walker.hits.values()].sort((a, b) => a.line - b.line);
 }
 
