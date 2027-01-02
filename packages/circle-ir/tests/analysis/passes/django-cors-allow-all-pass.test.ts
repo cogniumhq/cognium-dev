@@ -37,6 +37,36 @@ describe('DjangoCorsAllowAllPass (pass 151, CWE-942, opt-in)', () => {
     expect(await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r"^https://\\w+\\.example\\.com$"]'))).toHaveLength(0);
   });
 
+  it('reads a regex list over several lines, brackets inside a pattern included', async () => {
+    const h = await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [', '    r"^https://[a-z]+\\.example\\.com$",  # staff [sites]', '    r"^.*$",', ']', 'CORS_ALLOW_CREDENTIALS = True'));
+    expect(h).toHaveLength(1);
+    expect(h[0].line).toBe(3);
+    expect(h[0].severity).toBe('high');
+    expect(await run(settings('CORS_ORIGIN_REGEX_WHITELIST = (', "    r'^https://[a-z0-9-]+\\.example\\.com$',", "    r'^https://example\\.com$',", ')'))).toHaveLength(0);
+  });
+
+  it('reports a scheme alone, since django-cors-headers matches a regex at the start only', async () => {
+    expect(await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r"^https://"]'))).toHaveLength(1);
+    expect(await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r"^https?://"]'))).toHaveLength(1);
+    expect(await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r"^https://(.*)$"]'))).toHaveLength(1);
+  });
+
+  it('reports a host wildcard left open as a look-alike, and not one under the own domain', async () => {
+    const h = await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r"^https://.*example\\.com$"]'));
+    expect(h).toHaveLength(1);
+    expect(h[0].evidence).toMatchObject({ reason: 'look-alike' });
+    expect(h[0].message).toContain('ends in the allowed name');
+    expect(await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r"^https://.*--site\\.netlify\\.app$"]'))).toHaveLength(1);
+    expect(await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r"^https://.*\\.example\\.com$"]'))).toHaveLength(0);
+    expect(await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r"^https://.*-preview\\.example\\.com$"]'))).toHaveLength(0);
+    const all = await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [r".*"]'));
+    expect(all[0].evidence).toMatchObject({ reason: 'every-origin' });
+  });
+
+  it('abstains on a list that never closes', async () => {
+    expect(await run(settings('CORS_ALLOWED_ORIGIN_REGEXES = [', '    r".*",'))).toHaveLength(0);
+  });
+
   it('reads split settings folders and files that name corsheaders', async () => {
     expect(await run('CORS_ALLOW_ALL_ORIGINS = True\n', 'config/settings/production.py')).toHaveLength(1);
     expect(await run('MIDDLEWARE = ["corsheaders.middleware.CorsMiddleware"]\nCORS_ALLOW_ALL_ORIGINS = True\n', 'config/base.py')).toHaveLength(1);
