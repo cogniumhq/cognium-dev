@@ -11,6 +11,7 @@
  * Depends on: sink-filter, constant-propagation
  */
 
+import { groupByLine } from '../group-by-line.js';
 import { GoHandedReads } from '../go-handed-reads.js';
 import { bashDropOwnOutputFlows } from '../bash-command-words.js';
 import { bashOperatorValues } from '../bash-operator-value.js';
@@ -1969,13 +1970,17 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // source call of the flow's source type, the sink runs first and the
     // source's result never reaches it. Applied to the flows of every emitter;
     // JavaScript and TypeScript only for now.
-    if (ctx.language === 'javascript' || ctx.language === 'typescript') finalFlows = finalFlows.filter(f => {
-      if (f.source_line !== f.sink_line) return true;
-      const lineSinks = sinks.filter(k => k.line === f.sink_line && k.type === f.sink_type);
-      const lineSources = sources.filter(x => x.line === f.source_line && x.type === f.source_type);
-      if (lineSinks.length === 0 || lineSources.length === 0) return true;
-      return !lineSinks.every(k => lineSources.some(x => sinkNestedInSourceCall(x, k)));
-    });
+    if (ctx.language === 'javascript' || ctx.language === 'typescript') {
+      const sinksAt = groupByLine(sinks);
+      const sourcesAt = groupByLine(sources);
+      finalFlows = finalFlows.filter(f => {
+        if (f.source_line !== f.sink_line) return true;
+        const lineSinks = (sinksAt.get(f.sink_line) ?? []).filter(k => k.type === f.sink_type);
+        const lineSources = (sourcesAt.get(f.source_line) ?? []).filter(x => x.type === f.source_type);
+        if (lineSinks.length === 0 || lineSources.length === 0) return true;
+        return !lineSinks.every(k => lineSources.some(x => sinkNestedInSourceCall(x, k)));
+      });
+    }
 
     // cognium-devE2/E6 — spawn / spawnSync / execFile / execFileSync.
     // Taint that reaches only the options object (`env: { ...process.env, X: v }`,
