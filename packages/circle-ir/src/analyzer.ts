@@ -1739,7 +1739,7 @@ async function analyzeFile(
   // an unquoted attribute or a decoder does not clean for xss.
   const jsHtmlEncoderCalls = jsNames && jsHtmlEncoderUncovered(tree.rootNode, code);
   pipeline.add(new TaintMatcherPass(
-    jsNames && jsSanitizerWrappers(tree.rootNode, jsNames),
+    jsNames && jsSanitizerWrappers(jsNames),
     language === 'go' ? goHostEncoderRows(tree.rootNode, code) : undefined,
     jsNames && jsLineValues(tree.rootNode),
     rawQueryText(tree.rootNode, language),
@@ -1862,7 +1862,7 @@ async function analyzeFile(
   pipeline.add(new InterproceduralPass({
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),
-    jsParamReach: jsNames && jsParamReach(tree.rootNode, jsNames),
+    jsParamReach: jsNames && jsParamReach(jsNames),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
@@ -2653,7 +2653,7 @@ export async function analyzeForAPI(
   const taint: Taint = language === 'c'
     ? { sources: [], sinks: [], sanitizers: [] }
     : analyzeTaint(calls, types, config, undefined, language, code, undefined,
-      language === 'javascript' || language === 'typescript' ? jsSanitizerWrappers(tree.rootNode, lazyJsBindings(tree.rootNode)) : undefined,
+      language === 'javascript' || language === 'typescript' ? jsSanitizerWrappers(lazyJsBindings(tree.rootNode)) : undefined,
       rawQueryText(tree.rootNode, language));
 
   // Filter sinks in dead code
