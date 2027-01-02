@@ -129,6 +129,7 @@ import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { lazyJsBindings } from './analysis/js-bindings.js';
 import { jsOtherVariable } from './analysis/js-other-variable.js';
 import { jsParamReach } from './analysis/js-param-reach.js';
+import { goParameterReach } from './analysis/go-parameter-reach.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
@@ -267,6 +268,7 @@ import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-o
 import { AspnetMinimalApiWithoutAuthPass } from './analysis/passes/aspnet-minimal-api-without-auth-pass.js';
 import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
+import { NextjsCorsAllowListPass } from './analysis/passes/nextjs-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -410,6 +412,9 @@ export interface AnalyzerOptions {
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /** Opt into nextjs-cors-allow-list (pass 153, CWE-942). Default: false. */
+  nextjsCorsAllowList?: boolean;
 
   /**
    * Opt into the C# action without authentication detector (csharp-action-without-auth,
@@ -1923,6 +1928,7 @@ async function analyzeFile(
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),
     jsParamReach: jsNames && jsParamReach(jsNames),
+    goParameterReach: goParameterReach(tree.rootNode, language),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
@@ -2068,6 +2074,9 @@ async function analyzeFile(
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
+  }
+  if (options.nextjsCorsAllowList === true && !disabledPasses.has('nextjs-cors-allow-list')) {
+    pipeline.add(new NextjsCorsAllowListPass());
   }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());

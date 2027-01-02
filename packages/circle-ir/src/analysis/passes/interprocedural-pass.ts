@@ -26,8 +26,9 @@ import {
   analyzeInterprocedural,
   findTaintBridges,
   shouldSuppressGatedLoggerLogInjection,
-  type InterproceduralResult,
   type CallEdge,
+  type InterproceduralResult,
+  type MethodNode,
 } from '../interprocedural.js';
 import { boundQueryText, mentionsName, onlyBindsParameters } from '../bound-query.js';
 import type { JsFixedArgument } from '../js-fixed-text.js';
@@ -39,6 +40,7 @@ import { identifierOutsideSanitizerCalls, isValuePreservingSanitizer, jsInlineRe
 import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
 import type { JsParamReach } from '../js-param-reach.js';
+import type { GoParameterReach } from '../go-parameter-reach.js';
 
 export interface InterproceduralPassResult {
   /** Additional sinks surfaced by inter-procedural analysis. */
@@ -77,6 +79,17 @@ export interface InterproceduralOptions {
    * Unset: every sink in the function is credited.
    */
   jsParamReach?: JsParamReach;
+  /** Go: the same (#2154). */
+  goParameterReach?: GoParameterReach;
+}
+
+/** Java, Go: can what the call of `edge` hands to `method` be what the sink receives? */
+function isReachedByParameter(
+  java: ReturnType<typeof makeJavaParamReach> | null, go: GoParameterReach | undefined,
+  method: MethodNode, edge: CallEdge, sink: TaintSink,
+): boolean {
+  if (java) return java(method, edge.callLine, sink);
+  return !go || edge.taintedArgs.length === 0 || go(method, edge.taintedArgs, sink);
 }
 
 export class InterproceduralPass implements AnalysisPass<InterproceduralPassResult> {
@@ -86,11 +99,13 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
   private readonly enableEntryPointGate: boolean;
   private readonly jsFixedArgument: JsFixedArgument | undefined;
   private readonly jsParamReach: JsParamReach | undefined;
+  private readonly goParameterReach: GoParameterReach | undefined;
 
   constructor(options?: InterproceduralOptions) {
     this.enableEntryPointGate = options?.enableEntryPointGate ?? true;
     this.jsFixedArgument = options?.jsFixedArgument;
     this.jsParamReach = options?.jsParamReach;
+    this.goParameterReach = options?.goParameterReach;
   }
 
   run(ctx: PassContext): InterproceduralPassResult {
@@ -206,8 +221,8 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
                 !csharpCallReachesSink(ctx.code, graph.ir.calls, edge.callLine, method, sink, csCredit)) {
               continue;
             }
-            // Java: nor does a sink whose arguments read nothing the parameter gave.
-            if (javaParamReach && !javaParamReach(method, edge.callLine, sink)) continue;
+            // Java, Go: nor does a sink whose arguments read nothing the parameter gave.
+            if (!isReachedByParameter(javaParamReach, this.goParameterReach, method, edge, sink)) continue;
             // A callee sink whose arguments are built from literals alone
             // (`console.error(bold('═══'))`, `console.error(colors.red('Error: …'))`)
             // receives nothing from the tainted parameter (dogfood 2026-11-02).

@@ -719,6 +719,7 @@ export function analyzeInterprocedural(
   // helper moved within the file) is analysed as if declared below it. Other
   // languages keep the single visit in source order.
   const maxCallPasses = isJava ? 10 : 1;
+  const goEdges = keepsTaintedArguments(graph.ir.meta.language, callEdges);
   let emit = !isJava;
   for (let pass = 0; ; pass++) {
     let grew = false;
@@ -947,6 +948,7 @@ export function analyzeInterprocedural(
       addCSharpTextArguments(graph.ir.meta.language, call, targets, taintedArgPositions, isTaintedText, sources);
 
       if (taintedArgPositions.length > 0) {
+        goEdges?.(call, taintedArgPositions, isTaintedText);
         for (const targetMethod of targets) {
           // Mark corresponding parameters as tainted
           for (const pos of taintedArgPositions) {
@@ -1025,6 +1027,29 @@ function addTextArguments(isJava: boolean, call: CallInfo, positions: number[], 
     const text = javaTextArgumentCode(arg.expression ?? '');
     if (text !== null && isTainted(text)) positions.push(arg.position);
   }
+}
+
+/**
+ * Go (#2154): writes the positions of the tainted arguments of a call to its
+ * edges, those of a longer text that names a tainted value (`"ls " + n`) too.
+ */
+function keepsTaintedArguments(
+  language: string, edges: readonly CallEdge[],
+): ((call: CallInfo, positions: readonly number[], isTainted: (code: string) => boolean) => void) | undefined {
+  if (language !== 'go') return undefined;
+  const byLine = new Map<number, CallEdge[]>();
+  for (const edge of edges) {
+    const row = byLine.get(edge.callLine);
+    if (row) row.push(edge);
+    else byLine.set(edge.callLine, [edge]);
+  }
+  return (call, positions, isTainted) => {
+    const all = call.arguments.filter(a => positions.includes(a.position) || isTainted(a.expression ?? '')).map(a => a.position);
+    for (const edge of byLine.get(call.location.line) ?? []) {
+      if (!edge.calleeMethod.endsWith(call.method_name)) continue;
+      edge.taintedArgs = [...new Set([...edge.taintedArgs, ...all])];
+    }
+  };
 }
 
 /**
