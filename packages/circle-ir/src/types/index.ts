@@ -215,6 +215,8 @@ export interface ArgumentInfo {
   variable?: string | null;  // Variable name if simple reference
   literal?: string | null;  // Literal value if constant
   value?: string | null;  // Argument value (for simple values)
+  /** C# only: the parameter that the argument names, `cmd` in `Run(cmd: q)`. Left out when it names none. */
+  name?: string;
   /**
    * The argument's static type as the source spells it (`String`, `long`,
    * `Money`, `List<Foo>`), or `null` where it cannot be read off the syntax
