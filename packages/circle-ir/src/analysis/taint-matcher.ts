@@ -40,6 +40,7 @@ import {
   resolveCallReturnType,
   isBoundedClassType,
 } from './arg-type-resolver.js';
+import { PythonToldAbout } from './python-told-about.js';
 
 /**
  * Python tainted access patterns (regex-based).
@@ -799,6 +800,8 @@ function findSources(
   const noParamHelper = new Map<string, boolean>();
   const argumentReadKey = (line: number, type: SourceType, location: string): string => `${line}\0${type}\0${location}`;
   const known = new Set(sources.map(s => argumentReadKey(s.line, s.type, s.location)));
+  // #2158: `len(request.args["n"])` is a read, and no argument that holds its text.
+  const told = language === 'python' && sourceLines ? new PythonToldAbout(sourceLines.join('\n')) : undefined;
   for (const call of calls) {
     // #992: a request value passed to a same-file helper that returns none of
     // its parameters (`pick(req.query.x)` → `return ['safe', x][0]`) is not a
@@ -812,7 +815,7 @@ function findSources(
     for (const arg of call.arguments) {
       if (arg.expression) {
         const taintCheck = isJavaScriptTaintedArgument(
-          arg.expression,
+          told ? told.withoutTold(arg.expression) : arg.expression,
           hasPropertyPatterns ? patterns : undefined,
           aliasPatterns,
         );
@@ -847,8 +850,9 @@ function findSources(
   for (const call of calls) {
     for (const arg of call.arguments) {
       if (!arg.expression) continue;
+      const read = told ? told.withoutTold(arg.expression) : arg.expression;
       for (const { pattern, sourceType } of PYTHON_TAINTED_PATTERNS) {
-        if (pattern.test(arg.expression)) {
+        if (pattern.test(read)) {
           if (jsCode !== undefined && isFunctionWithoutRequest(arg.expression)) break;
           const alreadyExists = sources.some(
             s => s.line === call.location.line && s.type === sourceType

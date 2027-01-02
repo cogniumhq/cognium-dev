@@ -191,7 +191,7 @@ import subprocess
 def export_report():
     note = request.args.get("note")
     fmt = request.form.get("fmt")
-    cmdline = f"{label != fmt}"
+    cmdline = f"{label != fmt or fmt}"
     subprocess.check_output(cmdline, shell=True)
 `;
     expect(await flowsOf(code)).toEqual([[6, 8, 'command_injection']]);
@@ -204,7 +204,7 @@ import subprocess
 def export_report():
     note = request.args.get("note")
     fmt = request.form.get("fmt")
-    cmdline = f"{other!=fmt}"
+    cmdline = f"{other!=fmt or fmt}"
     subprocess.check_output(cmdline, shell=True)
 `;
     expect(await flowsOf(code)).toEqual([[6, 8, 'command_injection']]);
@@ -217,7 +217,7 @@ import subprocess
 def export_report():
     note = request.args.get("note")
     fmt = request.form.get("fmt")
-    subprocess.check_output(f"{label != fmt}", shell=True)
+    subprocess.check_output(f"{label != fmt or fmt}", shell=True)
 `;
     expect(await flowsOf(code)).toEqual([[6, 7, 'command_injection']]);
   });

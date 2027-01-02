@@ -66,6 +66,7 @@ import { findSqlTextInQueries } from '../python-sql-text.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { pythonCodeOnly, pythonNameIsOnly } from '../python-imported-name.js';
 import { pythonServerOutputs, pythonServerReads } from '../python-server-requests.js';
+import { PythonToldAbout } from '../python-told-about.js';
 import { PythonRejectGuards } from '../python-reject-guards.js';
 import { jsNavigationTargets } from '../js-navigation-target.js';
 import { jsGuardCoveredLines, jsGuardTaint, type JsGuardedNames, type JsRejectGuard } from '../js-guard-lines.js';
@@ -4135,6 +4136,7 @@ function findPythonAssignmentSources(sourceCode: string, language: string): Tain
   const sources: TaintSource[] = [];
   const lines = sourceCode.split('\n');
   const serverReads = pythonServerReads(sourceCode);
+  const told = new PythonToldAbout(sourceCode);
 
   for (let lineNum = 0; lineNum < lines.length; lineNum++) {
     const line = lines[lineNum];
@@ -4193,9 +4195,10 @@ function findPythonAssignmentSources(sourceCode: string, language: string): Tain
     if (!assignmentMatch) continue;
     const rhs = assignmentMatch[2];
     if (PYTHON_NUMBER_READ_RE.test(rhs)) continue;
+    const kept = told.withoutTold(rhs);
 
     for (const { pattern, type } of reads) {
-      if (pattern.test(rhs)) {
+      if (pattern.test(kept)) {
         const varMatch = line.match(/^\s*(\w+)\s*/);
         const varName = varMatch ? varMatch[1] : 'unknown';
         const alreadyExists = sources.some(s => s.line === lineNumber && s.type === type);
@@ -4616,6 +4619,7 @@ export function buildPythonTaintedVars(
   const containerTainted = new Map<string, number>();
   const lines = sourceCode.split('\n');
   const serverReads = pythonServerReads(sourceCode);
+  const told = new PythonToldAbout(sourceCode);
   const deadBranchLines = computeDeadPythonBranchLines(lines);
   // Per-element taint for lists followed since construction (`x = []` or a
   // literal). Only append / insert / pop / del are modelled; any other
@@ -4722,8 +4726,9 @@ export function buildPythonTaintedVars(
     const augAssign = line.match(/^\s*([\p{L}\p{N}_]+)\s*\+=\s*(.+)$/u);
     if (augAssign) {
       const [, augLhs, augRhs] = augAssign;
-      const augNames = maskStringLiteralsForTokenScan(stripPythonTrailingComment(augRhs));
-      const rhsTainted = reads.some(p => p.pattern.test(augRhs)) ||
+      const added = told.withoutTold(augRhs);
+      const augNames = maskStringLiteralsForTokenScan(stripPythonTrailingComment(added));
+      const rhsTainted = reads.some(p => p.pattern.test(added)) ||
         [...tainted.keys()].some(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(augNames));
       if (rhsTainted || tainted.has(augLhs)) tainted.set(augLhs, tainted.get(augLhs) ?? (i + 1));
       continue;
@@ -4822,7 +4827,9 @@ export function buildPythonTaintedVars(
       }
     }
 
-    const isDirectSource = !PYTHON_NUMBER_READ_RE.test(rhs) && reads.some(p => p.pattern.test(rhs));
+    // #2158: `mode = "a" if name == "x" else "b"` holds none of `name`.
+    const kept = told.withoutTold(rhs);
+    const isDirectSource = !PYTHON_NUMBER_READ_RE.test(rhs) && reads.some(p => p.pattern.test(kept));
     let propagatedFrom: string | undefined;
 
     const dictAccessMatch = rhs.trim().match(/^([\p{L}\p{N}_]+)\[(['"])([^'"]+)\2\]$/u);
@@ -4843,7 +4850,7 @@ export function buildPythonTaintedVars(
       const isSafeEnvRead = /\bos\.environ\.get\s*\(/.test(rhs) || /\bos\.getenv\s*\(/.test(rhs);
       if (!isSafeEnvRead) {
         // `"WHERE id = ?"` names `id` only as text (#353).
-        const names = maskStringLiteralsForTokenScan(stripPythonTrailingComment(rhs));
+        const names = maskStringLiteralsForTokenScan(stripPythonTrailingComment(kept));
         propagatedFrom = [...tainted.keys()].find(v => new RegExp(`(?<![\\p{L}\\p{N}_])${v}(?![\\p{L}\\p{N}_])`, 'u').test(names));
       }
     }
@@ -5609,6 +5616,7 @@ export function findPythonReturnXSSSinks(
   const sinks: Array<{ sinkLine: number }> = [];
   const lines = sourceCode.split('\n');
   const taintedKeys = [...taintedVars.keys()];
+  const told = new PythonToldAbout(sourceCode);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -5619,7 +5627,8 @@ export function findPythonReturnXSSSinks(
     const expr = returnMatch[1].replace(/\btype\(\s*[\w.]+\s*\)\.__(?:qual)?name__/g, 'None');
     // A web framework refuses None as an answer, so `-> str | None` is no view.
     if (pythonMayReturnNone(lines, i)) continue;
-    const hasTaintedVar = taintedKeys.some(v => new RegExp(`\\b${v}\\b`).test(expr));
+    const kept = told.withoutTold(expr);
+    const hasTaintedVar = taintedKeys.some(v => new RegExp(`\\b${v}\\b`).test(kept));
     if (!hasTaintedVar) continue;
     const looksLikeHTML = expr.includes('<') || /['"]\s*\+/.test(expr) || /\+\s*['"]/.test(expr) || /f['"][^'"]*\{/.test(expr);
     if (!looksLikeHTML) continue;

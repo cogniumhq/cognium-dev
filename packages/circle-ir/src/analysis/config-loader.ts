@@ -394,12 +394,12 @@ export const DEFAULT_SOURCES: SourcePattern[] = [
   // Map/Collection sources (plugin parameters, config values). Java's classes: in
   // JS/TS `config.get('url')` is a function of a module, and a `Map` gives what
   // the program has put into it, which is followed on its own.
-  { method: 'get', class: 'Map', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
-  { method: 'get', class: 'HashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
-  { method: 'get', class: 'LinkedHashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
-  { method: 'get', class: 'TreeMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
-  { method: 'get', class: 'ConcurrentHashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
-  { method: 'get', class: 'Hashtable', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
+  { method: 'get', class: 'Map', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript', 'python'] },
+  { method: 'get', class: 'HashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript', 'python'] },
+  { method: 'get', class: 'LinkedHashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript', 'python'] },
+  { method: 'get', class: 'TreeMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript', 'python'] },
+  { method: 'get', class: 'ConcurrentHashMap', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript', 'python'] },
+  { method: 'get', class: 'Hashtable', type: 'plugin_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript', 'python'] },
   { method: 'get', class: 'Properties', type: 'config_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
   { method: 'getProperty', class: 'Properties', type: 'config_param', severity: 'high', return_tainted: true, exclude_languages: ['javascript', 'typescript'] },
 
