@@ -17,6 +17,7 @@ import type { TaintSanitizer } from '../types/index.js';
 import { callArguments, calledName, unwrapJs, type JsBinding, type JsBindings } from './js-bindings.js';
 
 const MEMBERSHIP: ReadonlySet<string> = new Set(['has', 'includes', 'indexOf']);
+const MEMBERSHIP_NAME = /has|includes|indexOf/;
 const CHANGES_LIST: ReadonlySet<string> = new Set(['add', 'push', 'unshift', 'splice', 'fill', 'copyWithin']);
 /** An imported name is taken for a list when it says so. */
 const NAMED_ALLOWLIST = /allow|white_?list|permitted|approved|accepted|trusted/i;
@@ -40,9 +41,9 @@ const LEAVES = /^(?:return|throw|continue|break)_statement$/;
 export function jsHostAllowlistSanitizers(root: SyntaxNode, code: string, bindings: () => JsBindings): TaintSanitizer[] {
   if (!/\.\s*(?:has|includes|indexOf)\s*\(/.test(code)) return [];
   const rows = new Set<number>();
-  for (const node of root.descendantsOfType('if_statement')) {
-    if (node) new Guard(node, bindings(), root).creditInto(rows);
-  }
+  const names = bindings();
+  const tests = names.nodes().filter(({ type, node }) => type === 'if_statement' && MEMBERSHIP_NAME.test(node.childForFieldName('condition')?.text ?? ''));
+  for (const { node } of tests.sort((a, b) => a.node.startIndex - b.node.startIndex)) new Guard(node, names, root).creditInto(rows);
   return [...rows].map(row => ({ type: 'js_ssrf_allowlist_guard', method: 'if', line: row + 1, sanitizes: ['ssrf', 'external_taint_escape'] }));
 }
 
