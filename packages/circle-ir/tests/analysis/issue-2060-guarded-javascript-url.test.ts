@@ -53,4 +53,13 @@ describe('issue #2060 — guarded javascript: href false positives', () => {
 `;
     expect(await xssSinkLines(code)).toEqual([]);
   });
+
+  it('reports xss when javascript: follows a parenthesized space', async () => {
+    const code = `function gammaFormEntry(e) {
+  var v = Object.fromEntries(new FormData(e.target));
+  location.href = ( "javascript:go(" + v.s + ")" );
+}
+`;
+    expect(await xssSinkLines(code)).toEqual([3]);
+  });
 });
