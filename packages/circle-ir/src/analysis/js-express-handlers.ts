@@ -483,7 +483,7 @@ function readHandlerRequestParams(code: string, maskedCode?: string): ExpressHan
 
   // One middleware is often named in every route of a file.
   const locals = new Set(regs.refs.map((ref) => ref.slice(ref.lastIndexOf('.') + 1)));
-  const decls = locals.size > 0 ? namedHandlerIndex(code) : undefined;
+  const decls = locals.size > 0 ? namedHandlerIndex(masked) : undefined;
   let namedBodies: ReturnType<typeof namedHandlerBodies> | undefined;
   for (const local of locals) {
     const params = namedHandlerParamList(decls!, local);
@@ -497,7 +497,7 @@ function readHandlerRequestParams(code: string, maskedCode?: string): ExpressHan
       add(name, fn.startLine, fn.endLine);
       continue;
     }
-    const expr = expressionArrowNamedHandler(code, decls!, starts, local, params);
+    const expr = expressionArrowNamedHandler(masked, decls!, starts, local, params);
     if (expr) add(name, expr.startLine, expr.endLine);
   }
 

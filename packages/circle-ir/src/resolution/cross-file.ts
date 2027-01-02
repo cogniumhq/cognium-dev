@@ -31,6 +31,7 @@ import { jsCodeLines } from '../analysis/js-guard-lines.js';
 import {
   goDeclarationsOf, goInterfaceMethods, goMethodReceiver, goNamedType, goPackageVars, goResultType,
   type GoBinding,
+  goTokens,
 } from './go-receivers.js';
 import { blankCalls, pythonDerivedNames, pythonMentions, pythonSanitizerNamesFor } from '../analysis/python-derived-names.js';
 
@@ -549,6 +550,16 @@ function moduleSpecifierNames(spec: string, fromFile: string, file: string): boo
   return last !== '' && (target === last || target.endsWith(`/${last}`));
 }
 
+/**
+ * Go: `ir` with the methods whose type is declared in another file among its
+ * `types` (#2111). Everything else is read from `ir` itself, also when it is
+ * set later.
+ */
+function withPartialTypes(ir: CircleIR): CircleIR {
+  if (!ir.partial_types?.length) return ir;
+  return Object.create(ir, { types: { value: [...ir.types, ...ir.partial_types], enumerable: true } }) as CircleIR;
+}
+
 export class CrossFileResolver {
   // -- pre-3.89.0 pre-index cache (see FileIndex above) --
   private readonly fileIndexes: WeakMap<CircleIR, FileIndex> = new WeakMap();
@@ -615,7 +626,7 @@ export class CrossFileResolver {
   private goFilesByDir?: Map<string, Array<{ file: string; ir: CircleIR }>>;
 
   /** Go: every struct type of a project Go file outside tests, built on first use. */
-  private goStructs?: Array<{ file: string; type: TypeInfo }>;
+  private goStructs?: Map<string, Array<{ file: string; type: TypeInfo }>>;
 
   /** Call sites `resolveCall` found no target for (same keys as `resolvedCalls`). */
   private unresolvedCalls: Set<string> = new Set();
@@ -668,7 +679,8 @@ export class CrossFileResolver {
     }
   }
 
-  addFile(filePath: string, ir: CircleIR): void {
+  addFile(filePath: string, given: CircleIR): void {
+    const ir = withPartialTypes(given);
     this.projectTypeIndex = undefined;
     this.fieldNamesByType = undefined;
     this.pythonFilesByModuleName = undefined;
@@ -678,8 +690,9 @@ export class CrossFileResolver {
     // Which calls resolve into another file depends on every file.
     this.clearReachabilityCaches();
     this.fileIRs.set(filePath, ir);
-    this.symbolTable.addFromIR(ir, filePath);
-    this.typeHierarchy.addFromIR(ir, filePath);
+    // These record where a type is declared, which a partial one does not say.
+    this.symbolTable.addFromIR(given, filePath);
+    this.typeHierarchy.addFromIR(given, filePath);
 
     // Analyze methods for taint propagation characteristics
     this.analyzeMethodTaint(ir, filePath);
@@ -2311,7 +2324,7 @@ export class CrossFileResolver {
           // call through an injected receiver, the methods at the end of a pure
           // forwarder chain (cognium-dev#637; a controller → service → repository).
           const startIR = this.fileIRs.get(resolved.targetFile);
-          const startPositions = carriedPositions ?? call.arguments.map((_, i) => i);
+          const startPositions = carriedPositions ?? (ir.meta.language === 'go' ? this.goArgsHoldingRead(call, source) : call.arguments.map((_, i) => i));
           const terminals: Array<{ file: string; method: string; positions: number[] }> =
             startIR?.meta.language === 'csharp' || resolved.injected || resolved.constructed
               ? this.forwarderChainTerminals(resolved.targetFile, resolved.targetMethod, startPositions, 0, new Set())
@@ -2376,6 +2389,9 @@ export class CrossFileResolver {
             // else (a constant, a field) is not credited with the caller's value.
             if (resolved.injected && targetIR.meta.language === 'java'
                 && !this.jsParamReachesSinkArgs(targetIR, targetMethod, term.positions, sink, term.file)) continue;
+            // Go: not when the sink plainly reads other parameters (#2111).
+            if (targetIR.meta.language === 'go'
+                && this.goSinkReadsOthersOnly(targetIR, targetMethod, term.positions, sink, term.file)) continue;
             // Python: a parameter, or a local the callee derives from one, must
             // reach the sink's arguments; on the caller side the source value
             // must reach the call without a sanitizer for this sink type.
@@ -3353,17 +3369,23 @@ export class CrossFileResolver {
     const listed = goInterfaceMethods(lines, iface.type.start_line, iface.type.end_line).methods;
     const required = new Set([...listed, call.method_name]);
     if (!this.goStructs) {
-      this.goStructs = [];
+      this.goStructs = new Map();
       for (const [file, ir] of this.fileIRs) {
         if (ir.meta.language !== 'go' || /_test\.go$/.test(file)) continue;
-        for (const t of ir.types) if (t.kind === 'class' && t.name !== '<module>') this.goStructs.push({ file, type: t });
+        for (const t of ir.types) {
+          if (t.kind !== 'class' || t.name === '<module>') continue;
+          const key = `${dirOf(file)}\u0000${t.name}`;
+          const parts = this.goStructs.get(key);
+          if (parts) parts.push({ file, type: t }); else this.goStructs.set(key, [{ file, type: t }]);
+        }
       }
     }
-    const impls = this.goStructs.filter(({ type: t }) => {
-      const names = new Set(t.methods.map(m => m.name));
+    const impls = [...this.goStructs.values()].filter(parts => {
+      const names = new Set(parts.flatMap(({ type: t }) => t.methods.map(m => m.name)));
       return [...required].every(n => names.has(n));
     });
-    return impls.length === 1 ? this.goResolved(call, fromFile, impls[0]!, 'polymorphic') : null;
+    const owner = impls.length === 1 ? impls[0]!.find(({ type: t }) => t.methods.some(m => m.name === call.method_name)) : undefined;
+    return owner ? this.goResolved(call, fromFile, owner, 'polymorphic') : null;
   }
 
   /**
@@ -3380,6 +3402,81 @@ export class CrossFileResolver {
       : ir.types.find(t => t.name === owner && t.methods.some(m => m.name === name));
     if (typed || ir.meta.language === 'go') return typed?.methods.find(m => m.name === name);
     return ir.types.flatMap(t => t.methods).find(m => m.name === name);
+  }
+
+  /**
+   * Go: does `call` resolve only because methods are found outside the file of
+   * their type (#2111), to a method that cleans nothing? What it returns is
+   * then taken for made of its arguments, as it was before such calls resolved.
+   */
+  private goSplitMethodKeepsValue(ir: CircleIR, call: CallInfo, resolved: ResolvedCall): boolean {
+    if (ir.meta.language !== 'go') return false;
+    const target = this.fileIRs.get(resolved.targetFile);
+    const method = target && this.methodByFqn(target, resolved.targetMethod);
+    if (!method) return false;
+    const line = call.location.line;
+    const split = target.partial_types?.some(t => t.methods.includes(method))
+      || ir.partial_types?.some(t => t.methods.some(m => line >= m.start_line && line <= m.end_line));
+    return split === true && !this.isSanitizerMethod(method.name)
+      && !(target.taint.sanitizers ?? []).some(k => k.line >= method.start_line && k.line <= method.end_line);
+  }
+
+  /**
+   * Go: the argument positions of `call` that hold the read `source` stands for
+   * (`r.URL.Query() in Run`): `s.start(r.URL.Query().Get("c"), "ls")` hands it
+   * over in the first. All of them when none shows it.
+   */
+  private goArgsHoldingRead(call: CallInfo, source: TaintSource): number[] {
+    const all = call.arguments.map((_, i) => i);
+    const end = source.location.indexOf('() in ');
+    if (end < 0) return all;
+    const read = source.location.slice(source.location.lastIndexOf('.', end) + 1, end);
+    const held = all.filter(i => {
+      const tokens = goTokens(call.arguments[i]!.expression ?? '');
+      return tokens.some((t, k) => t === read && tokens[k + 1] === '(');
+    });
+    return held.length > 0 ? held : all;
+  }
+
+  /**
+   * Go: do the dangerous arguments of `sink` hold nothing but literals, the
+   * receiver and parameters other than those at `positions`, none of them
+   * written in `method`? `setType(w, v, kind)` with a value in `v` is then no
+   * way into `w.Header().Set("Content-Type", kind)`. False when in doubt: a
+   * local, a function, or a call that is not found.
+   */
+  private goSinkReadsOthersOnly(ir: CircleIR, method: MethodInfo, positions: readonly number[], sink: TaintSink, file: string): boolean {
+    const lines = this.sourceLines?.get(file);
+    const calls = ir.calls.filter(c => c.location.line === sink.line && this.callMatchesSink(sink, c));
+    if (!lines || calls.length === 0) return false;
+    const params = method.parameters;
+    const declaration = lines[method.start_line - 1] ?? '';
+    const head = goTokens(declaration);
+    // `args ...any` is not among the parameters of the IR.
+    const rest = head[head.indexOf('...') - 1];
+    if (rest === undefined && positions.some(i => i >= params.length)) return false;
+    const carried = new Set(positions.map(i => params[i]?.name ?? rest ?? ''));
+    const others = new Set(params.map(p => p.name).filter(n => !carried.has(n)));
+    const receiver = goMethodReceiver(declaration);
+    if (receiver) others.add(receiver.name);
+    const read = new Set<string>();
+    for (const call of calls) {
+      const args = this.dangerousSinkArguments(sink, call);
+      if (args.length === 0) return false;
+      for (const arg of args) {
+        const tokens = goTokens(arg.expression ?? '');
+        if (tokens.length === 0) return false;
+        tokens.forEach((t, i) => { if (/^[A-Za-z_]/.test(t) && tokens[i - 1] !== '.') read.add(t); });
+      }
+    }
+    if (![...read].every(n => others.has(n))) return false;
+    // `kind = v`, `s.kind = v`, `fill(&kind)`, `kind := …` in an inner block.
+    for (let l = method.start_line + 1; l <= Math.min(sink.line, method.end_line); l++) {
+      const tokens = goTokens(lines[l - 1] ?? '');
+      const assigns = tokens.findIndex(t => t === '=' || t === ':=');
+      if (tokens.some((t, i) => read.has(t) && tokens[i - 1] !== '.' && (i < assigns || tokens[i - 1] === '&'))) return false;
+    }
+    return true;
   }
 
   /**
@@ -4706,7 +4803,7 @@ export class CrossFileResolver {
       crossFileCallLines = new Set<number>();
       for (const call of ir.calls) {
         const resolved = this.resolveCall(call, filePath);
-        if (resolved && resolved.targetFile !== filePath) {
+        if (resolved && resolved.targetFile !== filePath && !this.goSplitMethodKeepsValue(ir, call, resolved)) {
           crossFileCallLines.add(call.location.line);
         }
       }
