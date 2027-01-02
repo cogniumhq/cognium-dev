@@ -264,6 +264,7 @@ import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
 import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
+import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
 import { NextjsCorsAllowListPass } from './analysis/passes/nextjs-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
@@ -304,6 +305,7 @@ import { pythonHarmlessCalls } from './analysis/python-harmless-calls.js';
 import { judgeRenderedViews, lowerPathsToUnreadViews } from './analysis/js-rendered-views.js';
 import { dropGoHarmlessSinks, goHarmlessCalls } from './analysis/go-harmless-calls.js';
 import { goHostEncoderRows } from './analysis/go-encoded-host.js';
+import { goFixedRequestRows } from './analysis/go-request-address.js';
 import { jsHtmlEncoderUncovered } from './analysis/js-html-encoder-context.js';
 import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
@@ -401,6 +403,8 @@ export interface AnalyzerOptions {
   nextjsRouteWithoutAuth?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
+  /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
+  hardcodedCredentialCsharpGo?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
@@ -1800,6 +1804,7 @@ async function analyzeFile(
     jsNames && jsLineValues(tree.rootNode),
     rawQueryText(tree.rootNode, language),
     jsHtmlEncoderCalls,
+    goFixedRequestRows(tree.rootNode, code, language),
   ));
   pipeline.add(new ConstantPropagationPass(tree));
   pipeline.add(new LanguageSourcesPass(storedContent, jsNames && jsHostAllowlistSanitizers(tree.rootNode, code, jsNames)));
@@ -2055,6 +2060,9 @@ async function analyzeFile(
   }
   if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
     pipeline.add(new SpringCrossOriginAllowListPass());
+  }
+  if (options.hardcodedCredentialCsharpGo === true && !disabledPasses.has('hardcoded-credential-csharp-go')) {
+    pipeline.add(new HardcodedCredentialCsharpGoPass());
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());

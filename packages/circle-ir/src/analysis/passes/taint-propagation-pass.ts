@@ -11,6 +11,7 @@
  * Depends on: sink-filter, constant-propagation
  */
 
+import { groupByLine } from '../group-by-line.js';
 import { GoHandedReads } from '../go-handed-reads.js';
 import { bashDropOwnOutputFlows } from '../bash-command-words.js';
 import { bashOperatorValues } from '../bash-operator-value.js';
@@ -1969,13 +1970,17 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // source call of the flow's source type, the sink runs first and the
     // source's result never reaches it. Applied to the flows of every emitter;
     // JavaScript and TypeScript only for now.
-    if (ctx.language === 'javascript' || ctx.language === 'typescript') finalFlows = finalFlows.filter(f => {
-      if (f.source_line !== f.sink_line) return true;
-      const lineSinks = sinks.filter(k => k.line === f.sink_line && k.type === f.sink_type);
-      const lineSources = sources.filter(x => x.line === f.source_line && x.type === f.source_type);
-      if (lineSinks.length === 0 || lineSources.length === 0) return true;
-      return !lineSinks.every(k => lineSources.some(x => sinkNestedInSourceCall(x, k)));
-    });
+    if (ctx.language === 'javascript' || ctx.language === 'typescript') {
+      const sinksAt = groupByLine(sinks);
+      const sourcesAt = groupByLine(sources);
+      finalFlows = finalFlows.filter(f => {
+        if (f.source_line !== f.sink_line) return true;
+        const lineSinks = (sinksAt.get(f.sink_line) ?? []).filter(k => k.type === f.sink_type);
+        const lineSources = (sourcesAt.get(f.source_line) ?? []).filter(x => x.type === f.source_type);
+        if (lineSinks.length === 0 || lineSources.length === 0) return true;
+        return !lineSinks.every(k => lineSources.some(x => sinkNestedInSourceCall(x, k)));
+      });
+    }
 
     // cognium-devE2/E6 — spawn / spawnSync / execFile / execFileSync.
     // Taint that reaches only the options object (`env: { ...process.env, X: v }`,
@@ -4374,6 +4379,23 @@ function redosColocatedInPatternArg(
 }
 
 /**
+ * #2130: the C# source on the line of `new StreamReader(path)` is the read of
+ * that same reader (`new StreamReader(path).ReadToEnd()`), which comes after it
+ * was opened. A read inside the constructor's argument
+ * (`new StreamReader(Console.ReadLine())`) does reach the path.
+ */
+function readsOwnStreamReader(
+  source: CircleIR['taint']['sources'][number],
+  sink: CircleIR['taint']['sinks'][number],
+  calls: CircleIR['calls'],
+): boolean {
+  if (source.type !== 'io_input' || sink.type !== 'path_traversal' || sink.method !== 'StreamReader') return false;
+  const opened = calls.filter(c => c.location.line === sink.line && c.method_name === 'StreamReader');
+  return opened.length > 0 &&
+    !opened.some(c => c.arguments.some(a => /\bRead\w*\s*\(/.test(a.expression ?? '')));
+}
+
+/**
  * #1893: for a JS/TS source and a query with an array of bound values on the
  * same line (`db.query(sql, [req.query.id])`): the source is read outside the
  * query text, as a bound value or in another statement of the line. A source
@@ -5985,6 +6007,8 @@ function detectExpressionScanFlows(
       ) {
         continue;
       }
+      // C#: what a reader reads is not the path it was opened with.
+      if (language === 'csharp' && readsOwnStreamReader(source, sink, calls)) continue;
       // Python: the source call is chained on the sink call's own result
       // (`db.session.execute(query).fetchall()` read as a database result).
       // The sink runs first, so that result never reaches its arguments.
