@@ -271,7 +271,7 @@ export class PythonToldAbout {
       const bound = new Set(this.source.match(/(?<![\w.])[A-Z][A-Z\d_]+(?=\s{0,4}(?:\[|\.get\())/g) ?? []);
       for (const [, name] of this.source.matchAll(/^([\p{L}_][\p{L}\p{N}_]*)[ \t]*(?::[^=\n]*)?=[ \t]*(?:[{[(]|dict\()/gmu)) bound.add(name!);
       // One that gets other entries later is not fixed.
-      const changed = new Set([...this.source.matchAll(/^\s+([\p{L}_][\p{L}\p{N}_]*)(?:\[[^\]\n]*\]\s*=(?!=)|\.(?:update|append|setdefault|extend|insert)\()/gmu)].map(m => m[1]!));
+      const changed = new Set([...this.source.matchAll(/^[ \t]+([\p{L}_][\p{L}\p{N}_]*)(?:\[[^\]\n]*\]\s*=(?!=)|\.(?:update|append|setdefault|extend|insert)\()/gmu)].map(m => m[1]!));
       this.maps = new Set([...bound].filter(b => !changed.has(b)));
     }
     return this.maps.has(name);
