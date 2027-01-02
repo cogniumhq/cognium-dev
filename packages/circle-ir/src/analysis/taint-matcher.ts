@@ -10,7 +10,8 @@ import type { RawQueryText } from './raw-query-text.js';
 import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
-import { isDisprovedJavaSink } from './java-sink-evidence.js';
+import { isDisprovedJavaSink, javaFormatPosition } from './java-sink-evidence.js';
+import type { JavaFileFacts } from './java-declared-type.js';
 import { isJavaContainerBuilt } from './java-declared-type.js';
 import { isDisprovedJavaSource } from './java-source-evidence.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
@@ -1176,10 +1177,13 @@ function isFixedText(arg: ArgumentInfo | undefined): boolean {
 
 /**
  * The dangerous arguments of a sink call. For a JS/TS query beside an array of
- * bound values, the query text only (#1893).
+ * bound values, the query text only (#1893). For a Java format, the argument
+ * after a `Locale` (#2131); not that of a `PrintWriter`, where `xss` names every
+ * argument and knows the HTML encoders.
  */
-function dangerousPositions(call: CallInfo, pattern: SinkPattern, language: string | undefined): number[] {
+function dangerousPositions(call: CallInfo, pattern: SinkPattern, language: string | undefined, facts: JavaFileFacts): number[] {
   const positions = pattern.arg_positions;
+  if (language === 'java' && pattern.type === 'format_string' && pattern.class !== 'PrintWriter') return [javaFormatPosition(call, facts)];
   if (pattern.type !== 'sql_injection' || !isJsLanguage(language) || !bindsArray(call)) return positions;
   const query = positions?.length ? Math.min(...positions) : 0;
   // The array is itself the argument that the sink names.
@@ -3842,7 +3846,7 @@ function findSinks(
             callColumn: call.location.column,
             confidence,
             method: call.method_name,
-            argPositions: dangerousPositions(call, pattern, language),
+            argPositions: dangerousPositions(call, pattern, language, { sourceLines, types }),
             class: simpleClass,
           });
         }
