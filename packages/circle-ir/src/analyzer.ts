@@ -134,6 +134,7 @@ import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
 import { jsFixedArguments, type JsFixedArgument } from './analysis/js-fixed-text.js';
 import { jsLibraryCalls, jsShippedFileReads } from './analysis/js-library-calls.js';
+import { jsInMemoryMapWrites } from './analysis/js-in-memory-map.js';
 import { jsLookalikeCalls } from './analysis/js-lookalike-calls.js';
 import { findJsResponseDataFlows, jsResponseDataSinkLines } from './analysis/js-response-data-flows.js';
 import { dropJsShadowedNameFlows } from './analysis/js-shadowed-name-flows.js';
@@ -258,6 +259,7 @@ import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-wit
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
+import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
@@ -384,6 +386,9 @@ export interface AnalyzerOptions {
   djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
+  /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
+  springCrossOriginAllowList?: boolean;
+
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
 
@@ -1889,7 +1894,11 @@ async function analyzeFile(
   // handlers are exempt (see the pass header). Runs post-InterproceduralPass
   // so it filters the authoritative flow list; sources are left intact.
   if (!disabledPasses.has('param-source-flow-gate'))
-    pipeline.add(new ParamSourceFlowGatePass(options.speculativeParamSources === true, jsNames && jsFixedArguments(jsNames)));
+    pipeline.add(new ParamSourceFlowGatePass(
+      options.speculativeParamSources === true,
+      jsNames && jsFixedArguments(jsNames),
+      jsNames && jsInMemoryMapWrites(tree.rootNode, jsNames),
+    ));
   // Python log_injection: drop flows that reach the log call only as len(x),
   // json.dumps(x) or the keys of a **kwargs dict (value shape, not content).
   if (!disabledPasses.has('value-shape-flow-gate'))
@@ -2001,6 +2010,9 @@ async function analyzeFile(
   }
   if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
     pipeline.add(new SpringHandlerWithoutAuthPass());
+  }
+  if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
+    pipeline.add(new SpringCrossOriginAllowListPass());
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
