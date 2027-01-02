@@ -29,7 +29,8 @@
  * or ORM client by name (`db`, `prisma`, `supabase`, `knex`, `tx`, …, or a name
  * ending in `Repository`, `Model`, `Collection`, …) or is imported from a data
  * module (`@/lib/db`, `@prisma/client`, `drizzle-orm`, `models/…`, …), or a
- * `sql` template. `cookies().delete(…)`, `createHash(…).update(…)`,
+ * `sql` template; a client made in the file from one (`const client = new
+ * PrismaClient()`) counts too. `cookies().delete(…)`, `createHash(…).update(…)`,
  * `searchParams.delete(…)` or a `Map` are not writes.
  *
  * A session check: `auth()`, `getServerSession(`, `getSession(`, `getToken(`,
@@ -70,7 +71,7 @@ const SESSION_RE =
   /\bauth\s*\(\s*\)|\bgetServerSession\s*\(|\bgetSession\s*\(|\bgetToken\s*\(|\bcurrentUser\s*\(|\bgetAuth\s*\(|\bauth\.getUser\s*\(|\bvalidateRequest\s*\(|\bverifySession\s*\(|\brequire(?:User|Auth|Session)\s*\(|\bgetCurrentUser\s*\(|\bheaders(?:\(\))?\.get\s*\(\s*['"`]authorization['"`]/i;
 
 const WRITE_CALL_RE =
-  /\.\s*(?:create|createMany|update|updateMany|upsert|delete|deleteMany|insert|insertOne|insertMany|updateOne|deleteOne|destroy|remove|save)\s*\(/g;
+  /\.\s*(?:create|createMany|update|updateMany|upsert|delete|deleteMany|insert|insertOne|insertMany|updateOne|deleteOne|replaceOne|bulkWrite|destroy|remove|save|findByIdAndDelete|findByIdAndUpdate|findByIdAndRemove|findOneAndDelete|findOneAndUpdate|findOneAndReplace)\s*\(/g;
 
 const SQL_WRITE_RE = /\bsql\s*`\s*(?:insert|update|delete)\b/i;
 
@@ -86,6 +87,12 @@ const DATA_ROOT_SUFFIX_RE = /(?:Db|DB|Repository|Repo|Model|Collection|Table|Pri
 /** Modules a data client is imported from. */
 const DATA_MODULE_RE =
   /(?:^|[/@-])(?:db|database|prisma|drizzle(?:-orm)?|supabase|mongo|mongodb|mongoose|models?|schema|knex|kysely|sequelize|typeorm|firebase|firebase-admin|firestore|postgres|neondatabase|pg|mysql|mysql2|redis|ioredis|kv|orm|repositor(?:y|ies))(?:$|[/.-])/i;
+
+/** Constructors and factories of database clients, whatever they are imported from. */
+const DATA_CLIENT_FACTORIES: ReadonlySet<string> = new Set([
+  'PrismaClient', 'drizzle', 'createClient', 'createServerClient', 'createPool', 'Pool', 'Kysely', 'Sequelize',
+  'knex', 'postgres', 'neon', 'MongoClient', 'createConnection', 'getDb', 'getDatabase',
+]);
 
 const CALL_NAME_RE = /\b([A-Za-z_$][\w$]*)\s*\(/g;
 const CALLER_CHECK_PREFIX_RE = /^(?:require|ensure|assert|check|must)[A-Z_]/;
@@ -144,6 +151,10 @@ function dataImports(code: string): Set<string> {
     if (head.endsWith('from')) add(head.slice(0, -4), m[2]);
   }
   for (const m of code.matchAll(/\b(?:const|let|var)\b([^=;]*)=\s*require\s*\(\s*['"]([^'"]*)['"]/g)) add(m[1], m[2]);
+  // A client made in the file from one of those (`const client = new PrismaClient()`, `const sb = createClient(…)`).
+  for (const m of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:new\s+)?([A-Za-z_$][\w$]*)\s*\(/g)) {
+    if (out.has(m[2]) || DATA_CLIENT_FACTORIES.has(m[2])) out.add(m[1]);
+  }
   return out;
 }
 

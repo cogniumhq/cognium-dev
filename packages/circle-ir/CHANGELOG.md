@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deployment files are read on request (`AnalyzerOptions.deploymentFiles`, off by default).** With it, `resources` may hold Kubernetes manifests, Helm values, private key files, JSON key sets, nginx configurations and Dockerfiles; `isDeploymentResourceFile` names those that `isProjectResourceFile` does not list. Reported are `hardcoded-credential` (CWE-798, and CWE-321 for a private key), `build-secret-in-image` (CWE-538), `weak-tls-version` (CWE-327), `tls-verification-disabled` (CWE-295) and `directory-listing` (CWE-548). A setting that names a secret (`existingSecret`, `userPasswordKey: password`, `secretKey: SMTP_PASSWORD`) is left out.
 - **`isScannableConfigResource` is exported**, so that a caller can say which settings files were passed over.
 
+### Changed
+
+- **`nextjs-route-without-auth` (pass 147, opt-in) reads a data client made in the file** (`new PrismaClient()`, `await createClient()` from a data import or a known client factory) as a data receiver, and the find-and-modify calls (`findByIdAndDelete`, `findOneAndUpdate`, …), `replaceOne` and `bulkWrite` as writes; `new Map()` still is not one. Off by default, as before; the default scan does not change. T2's noted misses on #2087.
+
 ### Fixed
 
 - **Java: a request value inside a JDK text call is followed into a helper (#2129).** `run(String.format("ls %s", n))` is read like `run("ls " + n)`, and so are `String.valueOf`, `String.join`, `concat`, `formatted`, `MessageFormat.format`, `Objects.requireNonNull` and a `StringBuilder` built in place. A value inside any other call is left as it was, and a format that prints numbers only (`%d`) hands no text on.
