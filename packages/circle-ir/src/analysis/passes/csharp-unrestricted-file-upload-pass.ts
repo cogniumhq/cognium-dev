@@ -28,33 +28,55 @@ export interface CsharpUnrestrictedFileUploadResult {
 const UPLOAD_SOURCE_RE = /\b(?:IFormFile|HttpPostedFile|HttpPostedFileBase|Request\.Files|Request\.Form\.Files)\b/;
 const FILE_NAME_RE = /\.FileName\b/;
 const SAVE_RE = /\.(?:CopyToAsync|CopyTo|SaveAs)\s*\(|\bnew\s+FileStream\s*\(|\bFile\.(?:Create|WriteAllBytesAsync|WriteAllBytes|OpenWrite)\s*\(/;
-function hasTypeCheck(body: string): boolean {
+
+function isMeaningfulValue(other: string): boolean {
+  const v = other.trim();
+  return v !== '' && v !== 'null' && v !== '""' && v !== 'string.Empty' && v !== 'String.Empty';
+}
+
+function hasTypeCheck(rawBody: string): boolean {
+  // Unwrap Path.GetFileName(x) -> x so nested Path.GetExtension(Path.GetFileName(f.FileName)) matches.
+  const body = rawBody.replace(/\bPath\.GetFileName\s*\(([^()]+)\)/g, '$1');
+
+  // Direct extension check on FileName, e.g. file.FileName.EndsWith(".png")
+  if (/\.FileName\s*\.\s*EndsWith\s*\(/.test(body)) return true;
+
   // A mention is not a check. The extension or content type must be compared
   // with something other than null, tested with Equals/StartsWith/EndsWith,
-  // passed to Contains, or used as a switch / is subject.
+  // passed to Contains/IndexOf, or used as a switch / is subject.
   if (!/(?:Path\.GetExtension\s*\(|\.ContentType\b)/.test(body)) {
     return /\b(?:AllowedExtensions?|ALLOWED_EXT\w*|allowedExtensions|allowedContentTypes)\s*\.(?:Contains|ContainsKey|Any)\s*\(/.test(body);
   }
-  if (/\.(?:Contains|ContainsKey|Any)\s*\([^)]*(?:Path\.GetExtension\s*\(|\.ContentType\b)/.test(body)) return true;
-  if (/(?:Path\.GetExtension\s*\([^)]*\)(?:\s*\.\s*\w+\s*\(\s*\))?|\.ContentType)\s*\.\s*(?:Equals|StartsWith|EndsWith)\s*\(/.test(body)) return true;
-  const extVars = [...body.matchAll(/\b(?:var|string)\s+(\w+)\s*=\s*Path\.GetExtension\s*\(/g)].map((x) => x[1]);
-  for (const v of extVars) {
+  if (/\bswitch\s*\([^)]*\.ContentType\b/.test(body)) return true;
+  if (/\bswitch\s*\([^)]*Path\.GetExtension\s*\(/.test(body)) return true;
+  if (/\.(?:Contains|ContainsKey|Any|IndexOf)\s*\([^)]*(?:Path\.GetExtension\s*\(|\.ContentType\b)/.test(body)) return true;
+  if (/\b(?:string|String)\.Equals\s*\([^)]*(?:Path\.GetExtension\s*\(|\.ContentType\b)/.test(body)) return true;
+  if (/(?:Path\.GetExtension\s*\([^)]*\)(?:\.\w+\(\))?|\.ContentType)\s*\.\s*(?:Equals|StartsWith|EndsWith)\s*\(/.test(body)) return true;
+
+  const vars = new Set<string>();
+  const assignRe = /\b(\w+)\s*=\s*(?:Path\.GetExtension\s*\(|[\w.]+\.ContentType\b)/g;
+  let am: RegExpExecArray | null;
+  while ((am = assignRe.exec(body)) !== null) {
+    if (am[1] !== 'return') vars.add(am[1]);
+  }
+
+  for (const v of vars) {
     if (new RegExp('\\b' + v + '\\s*\\.\\s*(?:Equals|StartsWith|EndsWith)\\s*\\(').test(body)) return true;
-    if (new RegExp('\\.(?:Contains|ContainsKey|Any)\\s*\\(\\s*' + v + '\\b').test(body)) return true;
+    if (new RegExp('\\.(?:Contains|ContainsKey|Any|IndexOf)\\s*\\([^)]*\\b' + v + '\\b').test(body)) return true;
+    if (new RegExp('\\b(?:string|String)\\.Equals\\s*\\([^)]*\\b' + v + '\\b').test(body)) return true;
     if (new RegExp('\\bswitch\\s*\\(\\s*' + v + '\\s*\\)').test(body)) return true;
     if (new RegExp('\\b' + v + '\\s+is\\s+(?!null\\b|not\\s+null\\b)').test(body)) return true;
     const vc = new RegExp('\\b' + v + '\\s*(?:==|!=)\\s*([^\\s;)]+)|([^\\s;(]+)\\s*(?:==|!=)\\s*' + v + '\\b', 'g');
     let vm: RegExpExecArray | null;
     while ((vm = vc.exec(body)) !== null) {
-      const other = (vm[1] ?? vm[2] ?? '').trim();
-      if (other && other !== 'null' && other !== '""' && other !== 'string.Empty' && other !== 'String.Empty') return true;
+      if (isMeaningfulValue(vm[1] ?? vm[2] ?? '')) return true;
     }
   }
-  const cmp = /(?:Path\.GetExtension\s*\([^)]*\)(?:\s*\.\s*\w+\s*\(\s*\))?|\.ContentType\b)\s*(?:==|!=)\s*([^\s;)]+)|([^\s;(]+)\s*(?:==|!=)\s*(?:Path\.GetExtension\s*\(|[\w.]*ContentType\b)/g;
+
+  const cmp = /(?:Path\.GetExtension\s*\([^)]*\)(?:\.\w+\(\))?|\.ContentType)\s*(?:==|!=)\s*([^\s;)]+)|(?:^|[\s(])([^\s;(]+)\s*(?:==|!=)\s*(?:Path\.GetExtension\s*\(|[\w.]+\.ContentType\b)/g;
   let m: RegExpExecArray | null;
   while ((m = cmp.exec(body)) !== null) {
-    const other = (m[1] ?? m[2] ?? '').trim();
-    if (other && other !== 'null' && other !== '""' && other !== 'string.Empty' && other !== 'String.Empty') return true;
+    if (isMeaningfulValue(m[1] ?? m[2] ?? '')) return true;
   }
   return false;
 }
@@ -66,7 +88,7 @@ function clientNameReachesSave(body: string): boolean {
   const stmtEndSemi = body.indexOf(';', save.index);
   const stmt = body.slice(stmtStart + 1, stmtEndSemi < 0 ? body.length : stmtEndSemi);
   if (/\.FileName\b/.test(stmt)) return true;
-  const assign = /\b(?:var|string)\s+(\w+)\s*=\s*([^;]*\.FileName[^;]*);/g;
+  const assign = /\b(?:var|string)\s+(\w+)\s*=([^;]*\.FileName[^;]*);/g;
   let m: RegExpExecArray | null;
   const named: string[] = [];
   while ((m = assign.exec(body)) !== null) named.push(m[1]);
@@ -85,12 +107,22 @@ function lineOf(code: string, index: number): number {
   return n;
 }
 
+const MODIFIER_WORDS = new Set([
+  'public', 'private', 'protected', 'internal',
+  'static', 'async', 'override', 'virtual', 'sealed', 'partial',
+]);
+
 /** Split masked C# into method-sized windows by brace depth of method bodies. */
 function methodWindows(code: string): Array<{ start: number; end: number }> {
   const windows: Array<{ start: number; end: number }> = [];
-  const re = /\b(?:public|private|protected|internal|static|async|override|virtual|sealed|partial|\s)+[\w.<>,\[\]?]+\s+\w+\s*\([^;{}]*\)\s*\{/g;
+  const re = /\b(\w+)\s*\([^;{}]*\)\s*\{/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(code)) !== null) {
+    const lineStart = code.lastIndexOf('\n', m.index) + 1;
+    const prefix = code.slice(lineStart, m.index).trim();
+    if (!prefix) continue;
+    const tokens = prefix.split(/\s+/);
+    if (!tokens.some((tok) => MODIFIER_WORDS.has(tok))) continue;
     const open = m.index + m[0].length - 1;
     let depth = 0;
     let end = code.length;
@@ -102,7 +134,7 @@ function methodWindows(code: string): Array<{ start: number; end: number }> {
         if (depth === 0) { end = i + 1; break; }
       }
     }
-    windows.push({ start: m.index, end });
+    windows.push({ start: lineStart, end });
   }
   return windows;
 }
@@ -128,7 +160,7 @@ export class CsharpUnrestrictedFileUploadPass implements AnalysisPass<CsharpUnre
       const line = lineOf(code, w.start + save.index);
       if (seen.has(line)) continue;
       seen.add(line);
-      const api = save[0].replace(/\s*\($/, '').trim();
+      const api = save[0].slice(0, -1).trim();
       findings.push({ line, api });
       ctx.addFinding({
         id: this.name + '-' + file + '-' + line,
@@ -148,3 +180,4 @@ export class CsharpUnrestrictedFileUploadPass implements AnalysisPass<CsharpUnre
     return { findings };
   }
 }
+

@@ -249,4 +249,22 @@ describe('CsharpUnrestrictedFileUploadPass (CWE-434, opt-in)', () => {
       expect(hits(r), check).toHaveLength(1);
     }
   });
+
+  it('stays quiet for EndsWith, nested GetFileName, string.Equals, Array.IndexOf, split ext assignment, and ContentType switch/var checks', async () => {
+    const cases = [
+      `public class U { public void A(IFormFile file) { if (!file.FileName.EndsWith(".png")) return; using var s = new FileStream(Path.Combine("/up", file.FileName), FileMode.Create); file.CopyTo(s); } }`,
+      `public class U { public void B(IFormFile file, string[] allowed) { if (!allowed.Any(x => file.FileName.EndsWith(x))) return; using var s = new FileStream(Path.Combine("/up", file.FileName), FileMode.Create); file.CopyTo(s); } }`,
+      `public class U { public void C(IFormFile file) { if (Path.GetExtension(Path.GetFileName(file.FileName)) != ".png") return; using var s = new FileStream(Path.Combine("/up", file.FileName), FileMode.Create); file.CopyTo(s); } }`,
+      `public class U { public void D(IFormFile file) { var ext = Path.GetExtension(file.FileName); if (!string.Equals(ext, ".png", StringComparison.OrdinalIgnoreCase)) return; using var s = new FileStream(Path.Combine("/up", file.FileName), FileMode.Create); file.CopyTo(s); } }`,
+      `public class U { public void E(IFormFile file, string[] allowed) { var ext = Path.GetExtension(file.FileName); if (Array.IndexOf(allowed, ext) < 0) return; using var s = new FileStream(Path.Combine("/up", file.FileName), FileMode.Create); file.CopyTo(s); } }`,
+      `public class U { public void F(IFormFile file) { string ext; ext = Path.GetExtension(file.FileName); if (ext != ".png") return; using var s = new FileStream(Path.Combine("/up", file.FileName), FileMode.Create); file.CopyTo(s); } }`,
+      `public class U { public void G(IFormFile file) { switch (file.ContentType) { case "image/png": break; default: return; } using var s = new FileStream(Path.Combine("/up", file.FileName), FileMode.Create); file.CopyTo(s); } }`,
+      `public class U { public void H(IFormFile file) { var type = file.ContentType; if (type != "image/png") return; using var s = new FileStream(Path.Combine("/up", file.FileName), FileMode.Create); file.CopyTo(s); } }`,
+    ];
+    for (const code of cases) {
+      const res = await analyze(code, 'Upload.cs', 'csharp', { csharpUnrestrictedFileUpload: true });
+      const hits = res.findings.filter((f) => f.rule_id === 'csharp-unrestricted-file-upload');
+      expect(hits).toEqual([]);
+    }
+  });
 });
