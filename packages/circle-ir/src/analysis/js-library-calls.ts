@@ -129,7 +129,7 @@ class LibraryCalls {
         if (method === 'push' || method === 'replace') return this.isVueRouter(owner) || this.staysOnSite(args[0]);
         return /^(?:header|setHeader|append)$/i.test(method) && this.isOtherHeader(args[0]);
       case 'sql_injection':
-        return !!owner && (isFunction(args[0] ?? null) && args.length === 1 || this.isBoundTemplate(args[0]) || this.isOwnQuery(args));
+        return !!owner && this.isOwnQuery(args);
       case 'nosql_injection':
         return this.searchesInMemory(method, callee, owner, args) || (/^find/.test(method) && this.isOrmOptions(args[0]));
       case 'ssrf':
@@ -153,8 +153,13 @@ class LibraryCalls {
     }
   }
 
-  /** `'… ORDER BY ' + (n === 'a' ? 'x' : 'y')`, with bound values, options or a callback at most: the query is written in this file. */
+  /**
+   * No query text at all, a tag that binds its values, or a query written in
+   * this file: `'… ORDER BY ' + (n === 'a' ? 'x' : 'y')`, with bound values,
+   * options or a callback at most.
+   */
   private isOwnQuery(args: readonly SyntaxNode[]): boolean {
+    if ((isFunction(args[0] ?? null) && args.length === 1) || this.isBoundTemplate(args[0])) return true;
     return args.length > 0 && isOwnJsText(this.names, args[0], 'command')
       && args.slice(1).every((a) => isFunction(unwrap(a)) || /^(?:array|object)$/.test(unwrap(a)?.type ?? ''));
   }
