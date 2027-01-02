@@ -5,6 +5,10 @@
  * does not follow it. Here the parameter that takes the value becomes a source
  * of its own while flows are searched, and the flows found from it are then
  * written as starting at the read.
+ *
+ * The same goes for a value that has a name in the calling function and is
+ * handed on by that name, inside a longer text (`run("ls " + n)`), or through
+ * a second function (#2141).
  */
 import type { CallInfo, CircleIR, MethodInfo, TaintFlowInfo, TaintSource, TypeInfo } from '../types/index.js';
 import { goDeclarationsOf, goMethodReceiver, goNamedType, goTokens } from '../resolution/go-receivers.js';
@@ -27,6 +31,12 @@ const NO_TEXT = /^(?:u?int\d*|uintptr|float\d+|complex\d+|bool|byte|rune|error|t
 
 /** What a value may pass through on its way into an argument and stay itself. */
 const KEEPS_TEXT = /^(?:string|append|strings\.(?:Trim\w*|To(?:Lower|Upper|Title|ValidUTF8)|Title|Replace(?:All)?|Repeat|Join|Split\w*|Fields\w*|NewReader|Clone)|bytes\.New(?:Reader|Buffer|BufferString)|fmt\.Sprint(?:f|ln)?|path\.Join|filepath\.Join|url\.(?:Query|Path)Unescape|html\.UnescapeString|io\.(?:ReadAll|NopCloser|LimitReader))$/;
+
+/** What a name was made of that no longer holds the value. */
+const NOTHING: ReadonlySet<string> = new Set();
+
+/** The tokens of an argument, also of one that is written over several lines. */
+const argumentTokens = (expression: string | null | undefined): string[] => goTokens((expression ?? '').replace(/\n/g, ' '));
 
 const isName = (token: string | undefined): token is string => token !== undefined && /^[A-Za-z_]\w*$/.test(token);
 
@@ -64,6 +74,10 @@ function readName(source: TaintSource): string | undefined {
   return end < 0 ? undefined : source.location.slice(source.location.lastIndexOf('.', end) + 1, end);
 }
 
+/** Is the token at `i` the value named `name`, and not a field, a call or a key of that name? */
+const readsName = (tokens: readonly string[], i: number, name: string): boolean =>
+  tokens[i] === name && tokens[i - 1] !== '.' && tokens[i + 1] !== '(' && tokens[i + 1] !== ':';
+
 interface GoFunction { method: MethodInfo; type: TypeInfo }
 
 /** The parameters of a file's functions that are given one of its `sources` in the call itself. */
@@ -74,6 +88,9 @@ export class GoHandedReads {
   private readonly functions: GoFunction[];
   private readonly functionsNamed = new Map<string, GoFunction[]>();
   private readonly found = new Map<string, HandedRead>();
+  private callsByLine: Map<number, CallInfo[]> | undefined;
+  private linesByName: Map<string, number[]> | undefined;
+  private readonly testsByFunction = new Map<number, { line: number; head: string }[]>();
 
   constructor(private readonly ir: CircleIR, code: string, private readonly sources: readonly TaintSource[]) {
     this.lines = code.split('\n');
@@ -117,7 +134,99 @@ export class GoHandedReads {
     }
     // A parameter keeps the first value found for it: one of the request, if any.
     this.followReads(byName, s => s.type.startsWith('http_'));
+    for (const source of this.sources) if (source.type.startsWith('http_')) this.followLocal(source);
     this.followReads(byName, s => !s.type.startsWith('http_'));
+  }
+
+  /** Follow a value of the request that is kept in a local, and the texts made of it, into the calls below. */
+  private followLocal(read: TaintSource): void {
+    const caller = this.functionAt(read.line)?.method;
+    if (!caller || !isName(read.variable) || caller.parameters.some(p => p.name === read.variable)) return;
+    // Each name that holds the value, with the names it was made of; none when it was given another value.
+    const held = new Map<string, ReadonlySet<string>>([[read.variable, new Set([read.variable])]]);
+    // Only the lines that name one of them can change anything.
+    for (let line = this.nextNaming(held.keys(), read.line); line <= caller.end_line; line = this.nextNaming(held.keys(), line)) {
+      for (const call of this.callsAt(line)) this.followNames(call, read, held);
+      this.readAssignment(line, held, this.indentOf(line) > this.indentOf(read.line));
+    }
+  }
+
+  /** The first line after `line` that has one of `names`, in itself or in a call that starts there. */
+  private nextNaming(names: Iterable<string>, line: number): number {
+    if (!this.linesByName) {
+      const byName = this.linesByName = new Map<string, number[]>();
+      for (let l = 1; l <= this.lines.length; l++) {
+        const tokens = new Set(goTokens(this.lines[l - 1]!));
+        for (const call of this.callsAt(l)) for (const arg of call.arguments) for (const t of argumentTokens(arg.expression)) tokens.add(t);
+        for (const token of tokens) {
+          const all = isName(token) ? byName.get(token) : undefined;
+          if (all) all.push(l); else if (isName(token)) byName.set(token, [l]);
+        }
+      }
+    }
+    let next = Infinity;
+    for (const name of names) {
+      const all = this.linesByName.get(name) ?? [];
+      let low = 0;
+      for (let high = all.length; low < high;) {
+        const middle = (low + high) >> 1;
+        if (all[middle]! > line) high = middle; else low = middle + 1;
+      }
+      next = Math.min(next, all[low] ?? Infinity);
+    }
+    return next;
+  }
+
+  private followNames(call: CallInfo, read: TaintSource, held: ReadonlyMap<string, ReadonlySet<string>>): void {
+    const callee = this.calleeOf(call);
+    if (!callee) return;
+    const line = call.location.line;
+    call.arguments.forEach((arg, position) => {
+      const tokens = argumentTokens(arg.expression);
+      for (const [name, origins] of held) {
+        if (origins.size === 0 || !handsOn(tokens, i => readsName(tokens, i, name)) || [...origins].some(o => this.testedBefore(o, line))) continue;
+        this.follow(callee, position, read, [{ name: callee.method.name, line }]);
+        return;
+      }
+    });
+  }
+
+  private indentOf(line: number): number {
+    return /^\s*/.exec(this.lines[line - 1] ?? '')![0].length;
+  }
+
+  /**
+   * What the assignment on `line`, if there is one, changes about the names
+   * that hold the value. `mayBeSkipped`: it stands further in than the read,
+   * as in `if n == "" { n = "x" }`, so a name that held the value still may.
+   */
+  private readAssignment(line: number, held: Map<string, ReadonlySet<string>>, mayBeSkipped: boolean): void {
+    const tokens = goTokens((this.lines[line - 1] ?? '').replace(/\+=/, ' = + '));
+    const at = tokens.findIndex(t => t === '=' || t === ':=');
+    const target = tokens[at - 1];
+    if (at < 1 || !isName(target) || tokens[at - 2] === '.') {
+      // `fill(&n)`, `n, err = other()`.
+      for (const name of [...held.keys()]) if (tokens.some((t, i) => t === name && (tokens[i - 1] === '&' || (i < at && tokens[i - 1] !== '.')))) held.set(name, NOTHING);
+      return;
+    }
+    const value = tokens.slice(at + 1);
+    const origins = new Set<string>();
+    for (const [name, from] of held) if (handsOn(value, i => readsName(value, i, name))) for (const o of from) origins.add(o);
+    const isOne = tokens[at - 2] !== ',';
+    if (!mayBeSkipped) for (const name of tokens.slice(0, isOne ? at - 1 : at)) held.set(name, NOTHING);
+    if (origins.size > 0 && isOne) held.set(target, origins.add(target));
+    else if (!mayBeSkipped && value[0] !== '+') held.set(target, NOTHING);
+  }
+
+  private callsAt(line: number): readonly CallInfo[] {
+    if (!this.callsByLine) {
+      this.callsByLine = new Map();
+      for (const call of this.ir.calls) {
+        const row = this.callsByLine.get(call.location.line);
+        if (row) row.push(call); else this.callsByLine.set(call.location.line, [call]);
+      }
+    }
+    return this.callsByLine.get(line) ?? [];
   }
 
   private followReads(byName: ReadonlyMap<string, TaintSource[]>, wanted: (s: TaintSource) => boolean): void {
@@ -126,7 +235,7 @@ export class GoHandedReads {
       const callee = this.calleeOf(call);
       if (!callee) continue;
       call.arguments.forEach((arg, position) => {
-        const tokens = goTokens((arg.expression ?? '').replace(/\n/g, ' '));
+        const tokens = argumentTokens(arg.expression);
         for (const [name, reads] of byName) {
           const read = tokens.includes(name) ? this.readIn(call, reads.filter(wanted)) : undefined;
           if (!read || !handsOn(tokens, i => tokens[i] === name && tokens[i + 1] === '(')) continue;
@@ -181,9 +290,8 @@ export class GoHandedReads {
   private testedBefore(value: string, line: number): boolean {
     const first = this.functionAt(line)?.method.start_line ?? line;
     const text = value.replace(/\s+/g, '');
-    for (let l = first; l < line; l++) {
-      const test = /(?:^|\W)(?:if|switch)\s(.*)/.exec(this.lines[l - 1] ?? '');
-      const head = test ? test[1]!.replace(/\s+/g, '') : '';
+    for (const { line: l, head } of this.testsFrom(first)) {
+      if (l >= line) break;
       for (let at = head.indexOf(text); at >= 0; at = head.indexOf(text, at + 1)) {
         const before = head.slice(0, at);
         const after = head.slice(at + text.length);
@@ -192,6 +300,21 @@ export class GoHandedReads {
       }
     }
     return false;
+  }
+
+  /** The conditions written from `first`, the start of a function, to its end. */
+  private testsFrom(first: number): readonly { line: number; head: string }[] {
+    let tests = this.testsByFunction.get(first);
+    if (!tests) {
+      tests = [];
+      const last = this.functionAt(first)?.method.end_line ?? first;
+      for (let line = first; line <= last; line++) {
+        const test = /(?:^|\W)(?:if|switch)\s(.*)/.exec(this.lines[line - 1] ?? '');
+        if (test) tests.push({ line, head: test[1]!.replace(/\s+/g, '') });
+      }
+      this.testsByFunction.set(first, tests);
+    }
+    return tests;
   }
 
   private follow(callee: GoFunction, position: number, read: TaintSource, calls: HandedRead['calls']): void {
@@ -213,8 +336,8 @@ export class GoHandedReads {
       const next = this.calleeOf(call);
       if (!next || this.writtenBefore(callee.method, param.name, call.location.line)) continue;
       call.arguments.forEach((arg, i) => {
-        const tokens = goTokens((arg.expression ?? '').replace(/\n/g, ' '));
-        if (!handsOn(tokens, k => tokens[k] === param.name && tokens[k - 1] !== '.' && tokens[k + 1] !== '(' && tokens[k + 1] !== ':')) return;
+        const tokens = argumentTokens(arg.expression);
+        if (!handsOn(tokens, k => readsName(tokens, k, param.name))) return;
         if (this.testedBefore(param.name, call.location.line)) return;
         this.follow(next, i, read, [...calls, { name: next.method.name, line: call.location.line }]);
       });
