@@ -2761,6 +2761,7 @@ function buildRustDFG(tree: Tree, cache?: NodeCache): DFG {
     // Process function body
     const body = func.childForFieldName('body');
     if (body) {
+      flow.seen.clear();
       processRustBlock(body, flow);
     }
 
@@ -2780,7 +2781,7 @@ interface RustDataFlow {
   defs: DFGDef[];
   uses: DFGUse[];
   scopeStack: Map<string, number>[];
-  /** Where the uses found so far start: an argument in the value of a `let` is visited twice. */
+  /** Where the uses found in this turn start: an argument in the value of a `let` is visited twice. */
   seen: Set<number>;
 }
 
@@ -2800,19 +2801,20 @@ function defineRustName(name: string, kind: DFGDef['kind'], at: Node, expression
 /**
  * Process a Rust block and extract definitions and uses. A `let`, a `=` and a
  * call are handled when what stands in them is done: in `let name = name.trim()`
- * the second `name` is the one from before.
+ * the second `name` is the one from before. A function in the block is read here
+ * with the names around it, and once more in its own turn with its parameters.
  */
 function processRustBlock(block: Node, flow: RustDataFlow): void {
   const stack: Array<{ node: Node; isDone: boolean }> = [{ node: block, isDone: false }];
   while (stack.length > 0) {
     const { node, isDone } = stack.pop()!;
     if (isDone) {
-      finishRustNode(node, flow);
+      if (node.type === 'function_item') flow.scopeStack.pop();
+      else finishRustNode(node, flow);
       continue;
     }
-    // A function in a function has parameters of its own, and its own turn.
-    if (node.type === 'function_item') continue;
-    if (/^(?:let_declaration|assignment_expression|call_expression)$/.test(node.type)) stack.push({ node, isDone: true });
+    if (node.type === 'function_item') flow.scopeStack.push(new Map());
+    if (/^(?:let_declaration|assignment_expression|call_expression|function_item)$/.test(node.type)) stack.push({ node, isDone: true });
     for (let i = node.childCount - 1; i >= 0; i--) {
       const child = node.child(i);
       if (child) stack.push({ node: child, isDone: false });

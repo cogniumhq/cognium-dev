@@ -59,10 +59,16 @@ impl S { fn three(&self, h: &str) { let i = move |j: u8| { let k = h; call(k, j)
     expect(readAt(dfg, 'b', 6)).toEqual([2]);
   });
 
-  it('keep a function in a function apart', async () => {
+  it('read a function in a function with its own parameters, and with the names around it', async () => {
     const dfg = await graphOf('fn one(a: &str) {\n    fn two(a: u8) {\n        run(a);\n    }\n    run(a);\n}\n');
-    expect(readAt(dfg, 'a', 3)).toEqual([2]);
+    expect(readAt(dfg, 'a', 3).sort()).toEqual([1, 2]);
     expect(readAt(dfg, 'a', 5)).toEqual([1]);
+  });
+
+  it('keep the locals of a function in a function inside it', async () => {
+    const dfg = await graphOf('fn one(a: &str) {\n    fn two() {\n        let a = 1;\n        run(a);\n    }\n    run(a);\n}\n');
+    expect(new Set(readAt(dfg, 'a', 4))).toEqual(new Set([3]));
+    expect(readAt(dfg, 'a', 6)).toEqual([1]);
   });
 });
 
