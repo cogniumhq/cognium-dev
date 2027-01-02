@@ -252,6 +252,7 @@ import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middle
 import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-without-auth-pass.js';
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
+import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
 import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
@@ -376,6 +377,8 @@ export interface AnalyzerOptions {
 
   /** Opt into django-view-without-auth (pass 144, CWE-306). Default: false. */
   djangoViewWithoutAuth?: boolean;
+  /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
+  springHandlerWithoutAuth?: boolean;
   /** Opt into nextjs-route-without-auth (pass 147, CWE-306). Default: false. */
   nextjsRouteWithoutAuth?: boolean;
 
@@ -1952,6 +1955,9 @@ async function analyzeFile(
   }
   if (options.djangoViewWithoutAuth === true && !disabledPasses.has('django-view-without-auth')) {
     pipeline.add(new DjangoViewWithoutAuthPass());
+  }
+  if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
+    pipeline.add(new SpringHandlerWithoutAuthPass());
   }
   if (options.nextjsRouteWithoutAuth === true && !disabledPasses.has('nextjs-route-without-auth')) {
     pipeline.add(new NextjsRouteWithoutAuthPass());
