@@ -26,8 +26,9 @@ import {
   analyzeInterprocedural,
   findTaintBridges,
   shouldSuppressGatedLoggerLogInjection,
-  type InterproceduralResult,
   type CallEdge,
+  type InterproceduralResult,
+  type MethodNode,
 } from '../interprocedural.js';
 import { boundQueryText, mentionsName, onlyBindsParameters } from '../bound-query.js';
 import type { JsFixedArgument } from '../js-fixed-text.js';
@@ -39,6 +40,7 @@ import { identifierOutsideSanitizerCalls, isValuePreservingSanitizer, jsInlineRe
 import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
 import type { JsParamReach } from '../js-param-reach.js';
+import type { GoParameterReach } from '../go-parameter-reach.js';
 
 export interface InterproceduralPassResult {
   /** Additional sinks surfaced by inter-procedural analysis. */
@@ -77,6 +79,17 @@ export interface InterproceduralOptions {
    * Unset: every sink in the function is credited.
    */
   jsParamReach?: JsParamReach;
+  /** Go: the same (#2154). */
+  goParameterReach?: GoParameterReach;
+}
+
+/** Java, Go: can what the call of `edge` hands to `method` be what the sink receives? */
+function isReachedByParameter(
+  java: ReturnType<typeof makeJavaParamReach> | null, go: GoParameterReach | undefined,
+  method: MethodNode, edge: CallEdge, sink: TaintSink,
+): boolean {
+  if (java) return java(method, edge.callLine, sink);
+  return !go || edge.taintedArgs.length === 0 || go(method, edge.taintedArgs, sink);
 }
 
 export class InterproceduralPass implements AnalysisPass<InterproceduralPassResult> {
@@ -86,11 +99,13 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
   private readonly enableEntryPointGate: boolean;
   private readonly jsFixedArgument: JsFixedArgument | undefined;
   private readonly jsParamReach: JsParamReach | undefined;
+  private readonly goParameterReach: GoParameterReach | undefined;
 
   constructor(options?: InterproceduralOptions) {
     this.enableEntryPointGate = options?.enableEntryPointGate ?? true;
     this.jsFixedArgument = options?.jsFixedArgument;
     this.jsParamReach = options?.jsParamReach;
+    this.goParameterReach = options?.goParameterReach;
   }
 
   run(ctx: PassContext): InterproceduralPassResult {
@@ -206,8 +221,8 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
                 !csharpCallReachesSink(ctx.code, graph.ir.calls, edge.callLine, method, sink, csCredit)) {
               continue;
             }
-            // Java: nor does a sink whose arguments read nothing the parameter gave.
-            if (javaParamReach && !javaParamReach(method, edge.callLine, sink)) continue;
+            // Java, Go: nor does a sink whose arguments read nothing the parameter gave.
+            if (!isReachedByParameter(javaParamReach, this.goParameterReach, method, edge, sink)) continue;
             // A callee sink whose arguments are built from literals alone
             // (`console.error(bold('═══'))`, `console.error(colors.red('Error: …'))`)
             // receives nothing from the tainted parameter (dogfood 2026-11-02).
@@ -1475,7 +1490,7 @@ function csharpCallReachesSink(
   calls: CircleIR['calls'],
   callLine: number,
   method: { name: string; parameters: Array<{ name: string; position: number }>; startLine: number; endLine: number },
-  sink: { line: number; type: string },
+  sink: { line: number; type: string; method?: string; argPositions?: number[] },
   credit: CSharpCredit | null,
 ): boolean {
   // `Two(cmd: q, label: "a")`: each argument at the place of the parameter it names.
@@ -1484,15 +1499,33 @@ function csharpCallReachesSink(
     arguments: c.arguments.map(a => (a.name === undefined ? a : { ...a, position: method.parameters.find(p => p.name === a.name)?.position ?? a.position })),
   }));
   const handed = javaParametersHandedAValue(here, callLine, method);
-  return handed !== null && csharpParamReachesSink(code, method, handed, sink, credit);
+  return handed !== null && csharpParamReachesSink(code, method, handed, sink, credit, calls);
+}
+
+/**
+ * What the sink call is given in the arguments that the sink names, with what
+ * it is called on (#2150): `string.Format(Strings.Hello, name)` gets `name` in
+ * no argument that matters. Null when the call cannot be told from others, or
+ * gets values in another way (`new ProcessStartInfo("sh") { Arguments = x }`).
+ */
+function csharpSinkArguments(
+  statement: string, calls: CircleIR['calls'], sink: { line: number; method?: string; argPositions?: number[] },
+): string | null {
+  const positions = sink.argPositions ?? [];
+  if (!sink.method || positions.length === 0 || /\{/.test(statement.replace(/\$@?"(?:[^"\\]|\\.)*"/g, '')) || /;.*;/.test(statement)) return null;
+  const at = calls.filter(c => c.location.line === sink.line && c.method_name === sink.method);
+  if (at.length !== 1 || at[0]!.arguments.length === 0 || at[0]!.arguments.some(a => a.name !== undefined)) return null;
+  const given = at[0]!.arguments.filter(a => positions.includes(a.position)).map(a => a.expression ?? '');
+  return given.length === 0 ? null : [at[0]!.receiver ?? '', ...given].join(' , ');
 }
 
 export function csharpParamReachesSink(
   code: string,
   method: { parameters: Array<{ name: string; position: number }>; startLine: number },
   taintedArgs: number[],
-  sink: { line: number; type: string },
+  sink: { line: number; type: string; method?: string; argPositions?: number[] },
   credit: CSharpCredit | null,
+  calls: CircleIR['calls'] = [],
 ): boolean {
   // CRLF files leave `\r` on every line, which `.` and `$` will not cross.
   const lines = code.split(/\r?\n/);
@@ -1534,7 +1567,7 @@ export function csharpParamReachesSink(
   for (let i = sink.line; i < lines.length && i < sink.line + 6 && !/[;{}]\s*$/.test(statement.trimEnd()); i++) {
     statement += ' ' + (lines[i] ?? '').trim();
   }
-  const reaching = mentionsDerived(statement);
+  const reaching = mentionsDerived((sink.line === method.startLine ? null : csharpSinkArguments(statement, calls, sink)) ?? statement);
   if (reaching.length === 0) return false;
   if (!credit) return true;
   const safe = new Set([...credit.sanitizedVarsAt(sink.type, sink.line), ...credit.guardedVarsAt(sink.type, sink.line)]);

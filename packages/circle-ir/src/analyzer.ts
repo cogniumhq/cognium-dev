@@ -129,6 +129,7 @@ import { gateVueRoutePathFlows } from './analysis/vue-route-sources.js';
 import { lazyJsBindings } from './analysis/js-bindings.js';
 import { jsOtherVariable } from './analysis/js-other-variable.js';
 import { jsParamReach } from './analysis/js-param-reach.js';
+import { goParameterReach } from './analysis/go-parameter-reach.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
@@ -304,6 +305,7 @@ import { pythonHarmlessCalls } from './analysis/python-harmless-calls.js';
 import { judgeRenderedViews, lowerPathsToUnreadViews } from './analysis/js-rendered-views.js';
 import { dropGoHarmlessSinks, goHarmlessCalls } from './analysis/go-harmless-calls.js';
 import { goHostEncoderRows } from './analysis/go-encoded-host.js';
+import { goFixedRequestRows } from './analysis/go-request-address.js';
 import { jsHtmlEncoderUncovered } from './analysis/js-html-encoder-context.js';
 import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
@@ -1799,6 +1801,7 @@ async function analyzeFile(
     jsNames && jsLineValues(tree.rootNode),
     rawQueryText(tree.rootNode, language),
     jsHtmlEncoderCalls,
+    goFixedRequestRows(tree.rootNode, code, language),
   ));
   pipeline.add(new ConstantPropagationPass(tree));
   pipeline.add(new LanguageSourcesPass(storedContent, jsNames && jsHostAllowlistSanitizers(tree.rootNode, code, jsNames)));
@@ -1918,6 +1921,7 @@ async function analyzeFile(
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),
     jsParamReach: jsNames && jsParamReach(jsNames),
+    goParameterReach: goParameterReach(tree.rootNode, language),
   }));
   // cognium-dev #292: drop flows whose only source is a bare function
   // parameter (`interprocedural_param`) unless `speculativeParamSources` is
