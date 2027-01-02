@@ -249,11 +249,14 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { CsharpUnrestrictedFileUploadPass } from './analysis/passes/csharp-unrestricted-file-upload-pass.js';
+import { ExpressCorsAllowListPass } from './analysis/passes/express-cors-allow-list-pass.js';
 import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-without-auth-pass.js';
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
+import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -381,6 +384,23 @@ export interface AnalyzerOptions {
   springHandlerWithoutAuth?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
+
+  /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
+  flaskCorsAllowList?: boolean;
+
+  /**
+   * Opt into the C# unrestricted file upload detector (csharp-unrestricted-file-upload,
+   * CWE-434): an uploaded file saved under the client-supplied file name with no
+   * extension or content-type check.
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  csharpUnrestrictedFileUpload?: boolean;
+  /**
+   * Opt into the Express CORS allow-list detector (express-cors-allow-list,
+   * CWE-942): a cors() call with no origin allow-list, origin: true, or origin: '*'.
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  expressCorsAllowList?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1947,6 +1967,12 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.csharpUnrestrictedFileUpload === true && !disabledPasses.has('csharp-unrestricted-file-upload')) {
+    pipeline.add(new CsharpUnrestrictedFileUploadPass());
+  }
+  if (options.expressCorsAllowList === true && !disabledPasses.has('express-cors-allow-list')) {
+    pipeline.add(new ExpressCorsAllowListPass());
+  }
   if (options.fastapiRouteWithoutAuth === true && !disabledPasses.has('fastapi-route-without-auth')) {
     pipeline.add(new FastapiRouteWithoutAuthPass());
   }
@@ -1961,6 +1987,9 @@ async function analyzeFile(
   }
   if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
     pipeline.add(new SpringCrossOriginAllowListPass());
+  }
+  if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
+    pipeline.add(new FlaskCorsAllowListPass());
   }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
