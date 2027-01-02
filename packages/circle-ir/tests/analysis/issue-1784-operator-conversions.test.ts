@@ -67,7 +67,6 @@ describe('#1784: what stays reported', () => {
     ['a comparison that is only the test', `${NAME}\n  const v = name > 1 ? name : 5;\n${SQL}`],
     ['a fallback', `${NAME}\n  const v = name || 0;\n${SQL}`],
     ['a comparison beside the raw value', `${NAME}\n  const v = name > 1 && name;\n${SQL}`],
-    ['a conversion over a concatenation', `${NAME}\n  const v = 'a' + name | 0;\n${SQL}`],
     ['a converted and a raw read', `  const v = +req.query.a + req.query.b;\n${SQL}`],
     ['a raw second declarator', "  const v = req.query.a | 0, w = req.query.b;\n  db.query('SELECT * FROM t LIMIT ' + w);"],
     ['a conversion on one branch only', `  let v = req.query.limit;\n  if (req.query.n) {\n    v = +v;\n  }\n${SQL}`],
@@ -78,6 +77,11 @@ describe('#1784: what stays reported', () => {
       expect(await reports(body)).toBe(true);
     });
   }
+
+  // `+` binds tighter than `|`: the whole concatenation is turned into a number (#2159).
+  it('but not a conversion over a whole concatenation', async () => {
+    expect(await reports(`${NAME}\n  const v = 'a' + name | 0;\n${SQL}`)).toBe(false);
+  });
 });
 
 describe('#1784 review: a + or - that is not provably a prefix stays concatenation', () => {
