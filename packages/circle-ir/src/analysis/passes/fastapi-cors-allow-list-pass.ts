@@ -19,8 +19,9 @@
  * followed); a local class of that name never counts.
  *
  * Reported: `allow_origins` of `"*"` or a list or tuple literal holding `"*"`,
- * or an `allow_origin_regex` literal that matches every origin (`.*`, `.+`,
- * `https?://.*`, with or without `^` / `$`), or whose host wildcard is not
+ * or an `allow_origin_regex` literal that matches every origin, or every
+ * origin of a scheme (`.*`, `.+`, `https?://.*`, `https://.*`, with or without
+ * `^` / `$`), or whose host wildcard is not
  * closed by an escaped dot (`.*example\.com`, `.*.(a.com|b.com)`: an attacker
  * registers `evilexample.com`). `allow_credentials=True` beside it
  * makes the finding high: Starlette then answers a request that carries
@@ -54,7 +55,8 @@ const STAR_ELEMENT_RE = /[[(,]\s*[rbu]?(['"])\*\1\s*(?=[,\])])/i;
 const SEQUENCE_RE = /^[[(][\s\S]*[\])]$/;
 /** A string literal, its prefix and quotes taken off; null for anything else. */
 const STRING_RE = /^[rbu]{0,2}(['"])([^'"]*)\1$/i;
-const ALL_ORIGINS_REGEX: ReadonlySet<string> = new Set(['.*', '.+', 'https?://.*', 'https?://.+', '(https?://)?.*', '.*?']);
+/** What is left of a pattern after its scheme when it matches every host. */
+const ANY_HOST: ReadonlySet<string> = new Set(['.*', '.+', '.*?', '.+?']);
 
 function kwargs(call: CallInfo): { named: Map<string, string>; positional: string[]; splat: boolean } {
   const named = new Map<string, string>();
@@ -83,13 +85,26 @@ function regexBody(regex: string | undefined): string | null {
   return m ? m[2].replace(/^\^/, '').replace(/\$$/, '') : null;
 }
 
+/** The pattern with a leading scheme taken off: `https://`, `http://`, `https?://` or `(https?://)?`. */
+function afterScheme(body: string): string {
+  return body.replace(/^(?:\(https\?:\/\/\)\?|https\?:\/\/|https?:\/\/)/, '');
+}
+
+/**
+ * Every origin, or every origin of a scheme: `.*`, `.+`, `https?://.*`,
+ * `https://.*`, `(https?://)?.+`. Nothing but a wildcard after the scheme.
+ */
+function regexAnyHost(body: string): boolean {
+  return ANY_HOST.has(afterScheme(body));
+}
+
 /**
  * A host wildcard not closed by an escaped dot: `.*example\.com`,
  * `.*.(a.com|b.com)`, `https://.*example.com`. Starlette matches the whole
  * origin, so `https://evilexample.com` passes; `https://.*\.example\.com` does not.
  */
 function regexOpenSuffix(body: string): boolean {
-  const rest = body.replace(/^(?:\(https\?:\/\/\)\?|https\?:\/\/|https?:\/\/)/, '');
+  const rest = afterScheme(body);
   const m = /^\.[*+]\??/.exec(rest);
   if (!m) return false;
   const next = rest.slice(m[0].length);
@@ -133,7 +148,7 @@ export class FastapiCorsAllowListPass implements AnalysisPass<FastapiCorsAllowLi
       if (allowsEveryOrigin(origins)) reason = 'allow_origins holds "*"';
       else {
         const body = regexBody(regex);
-        if (body !== null && ALL_ORIGINS_REGEX.has(body)) reason = 'allow_origin_regex matches every origin';
+        if (body !== null && regexAnyHost(body)) reason = 'allow_origin_regex matches every origin';
         else if (body !== null && regexOpenSuffix(body)) {
           suffix = true;
           reason = 'allow_origin_regex lets any host that ends in the allowed name through: its `.*` is not followed by `\\.`';

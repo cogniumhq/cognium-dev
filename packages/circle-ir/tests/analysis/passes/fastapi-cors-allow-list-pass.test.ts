@@ -47,6 +47,18 @@ describe('FastapiCorsAllowListPass (pass 149, CWE-942, opt-in)', () => {
     expect(await run(mw('allow_origin_regex=r"https://.*\\.example\\.com"'))).toHaveLength(0);
   });
 
+  it('reports a scheme followed by nothing but a wildcard (every https origin)', async () => {
+    const h = await run(mw('allow_origin_regex="https://.*", allow_credentials=True'));
+    expect(h).toHaveLength(1);
+    expect(h[0].severity).toBe('high');
+    expect(String(h[0].evidence?.reason)).toContain('matches every origin');
+    expect(await run(mw('allow_origin_regex=r"^http://.+$"'))).toHaveLength(1);
+    expect(await run(mw('allow_origin_regex="(https?://)?.+"'))).toHaveLength(1);
+    // a scheme with a real host after it stays quiet
+    expect(await run(mw('allow_origin_regex="https://app.example.com"'))).toHaveLength(0);
+    expect(await run(mw('allow_origin_regex=r"https://[a-z]+\\.example\\.com"'))).toHaveLength(0);
+  });
+
   it('reports a host wildcard not closed by an escaped dot (evilexample.com passes)', async () => {
     const h = await run(mw('allow_origin_regex=".*.(restaurant.com|deliveryservice.com)", allow_credentials=True'));
     expect(h).toHaveLength(1);
