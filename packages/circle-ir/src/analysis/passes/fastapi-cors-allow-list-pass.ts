@@ -22,8 +22,12 @@
  * or an `allow_origin_regex` literal that matches every origin, or every
  * origin of a scheme (`.*`, `.+`, `https?://.*`, `https://.*`, with or without
  * `^` / `$`), or whose host wildcard is not
- * closed by an escaped dot (`.*example\.com`, `.*.(a.com|b.com)`: an attacker
- * registers `evilexample.com`). `allow_credentials=True` beside it
+ * closed by an escaped dot where the rest is a name anyone can register under
+ * (`.*example\.com`, `.*.(a.com|b.com)`: an attacker registers
+ * `evilexample.com`; `.*--site\.netlify\.app` on a shared host). A wildcard
+ * in front of a label under the owner's own domain
+ * (`.*-preview\.example\.com`) stays quiet: every host it admits is a
+ * subdomain of `example.com`. `allow_credentials=True` beside it
  * makes the finding high: Starlette then answers a request that carries
  * cookies with the caller's own `Origin`.
  *
@@ -32,6 +36,10 @@
  *   - Explicit origins, or a value it cannot read (a variable, `settings.X`,
  *     a comprehension, a call, `*args` / `**kwargs`).
  *   - Test files.
+ *
+ * `CORSMiddleware` written out from its module counts too:
+ * `import fastapi.middleware.cors` then `fastapi.middleware.cors.CORSMiddleware`,
+ * or `from fastapi.middleware import cors` then `cors.CORSMiddleware`.
  *
  * Known limit: a list bound to a variable (`origins = ["*"]`, then
  * `allow_origins=origins`) is not followed.
@@ -57,6 +65,15 @@ const SEQUENCE_RE = /^[[(][\s\S]*[\])]$/;
 const STRING_RE = /^[rbu]{0,2}(['"])([^'"]*)\1$/i;
 /** What is left of a pattern after its scheme when it matches every host. */
 const ANY_HOST: ReadonlySet<string> = new Set(['.*', '.+', '.*?', '.+?']);
+/** Shared hosts where anyone can get a name: `evil--site.netlify.app` is not the site's. */
+const SHARED_HOSTS: ReadonlySet<string> = new Set([
+  'netlify.app', 'vercel.app', 'herokuapp.com', 'github.io', 'gitlab.io', 'pages.dev', 'workers.dev',
+  'web.app', 'firebaseapp.com', 'appspot.com', 'azurewebsites.net', 'azurestaticapps.net', 'cloudfront.net',
+  'onrender.com', 'fly.dev', 'glitch.me', 'ngrok.io', 'ngrok.app', 'ngrok-free.app', 'surge.sh',
+  'amplifyapp.com', 'up.railway.app',
+]);
+/** Second-level labels under a two-letter country code where names are registered: `co.uk`, `com.au`. */
+const COUNTRY_SECOND_LEVEL: ReadonlySet<string> = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'ne', 'or', 'go']);
 
 function kwargs(call: CallInfo): { named: Map<string, string>; positional: string[]; splat: boolean } {
   const named = new Map<string, string>();
@@ -95,7 +112,58 @@ function afterScheme(body: string): string {
  * `https://.*`, `(https?://)?.+`. Nothing but a wildcard after the scheme.
  */
 function regexAnyHost(body: string): boolean {
-  return ANY_HOST.has(afterScheme(body));
+  // `(.*)`: a group around nothing but the wildcard.
+  return ANY_HOST.has(afterScheme(body).replace(/^\((\.[*+]\??)\)$/, '$1'));
+}
+
+/** A suffix anyone can register a name under: a top-level domain, a country's second level (`co.uk`), a shared host. */
+function publicSuffix(suffix: string): boolean {
+  const labels = suffix.toLowerCase().split('.');
+  if (labels.length === 1) return true;
+  if (SHARED_HOSTS.has(labels.join('.'))) return true;
+  return labels.length === 2 && labels[1].length === 2 && COUNTRY_SECOND_LEVEL.has(labels[0]);
+}
+
+/**
+ * The end of a host right after a wildcard: true when an attacker can register
+ * a name that ends in it. The wildcard runs into the first label; each
+ * unescaped dot after it can stand for a letter, so the attacker's own name
+ * reaches every label up to the first escaped dot. A look-alike exists when
+ * that reach covers the label right under a public suffix:
+ * `.*example\.com` (`evilexample.com`), `.*-preview.example.com`
+ * (`evil-previewxexample.com`), `.*--site\.netlify\.app`; not
+ * `.*-preview\.example\.com`, whose every host is under `example.com`.
+ */
+function lookAlikeTail(tail: string): boolean {
+  if (tail.startsWith('\\')) return false;
+  const labels: string[] = [''];
+  const escapedDot: boolean[] = []; // escapedDot[i]: the dot before labels[i + 1]
+  for (let i = 0; i < tail.length; i++) {
+    const c = tail[i];
+    if (c === '\\' && tail[i + 1] === '.') {
+      escapedDot.push(true);
+      labels.push('');
+      i++;
+    } else if (c === '.') {
+      escapedDot.push(false);
+      labels.push('');
+    } else if (/[A-Za-z0-9-]/.test(c)) labels[labels.length - 1] += c;
+    else if (c === '[') {
+      // A class of label characters with its count (`[0-9]+`, `[a-z]{2,8}`) stays in the label.
+      const cls = /^\[([A-Za-z0-9-]+)\](?:[*+?]|\{\d+(?:,\d*)?\})?/.exec(tail.slice(i));
+      if (!cls) break;
+      labels[labels.length - 1] += 'x';
+      i += cls[0].length - 1;
+    } else break;
+  }
+  const n = labels.length - 1;
+  // No label boundary it can read (`.*:8080`, `.*example(…)`): reported as before.
+  if (n === 0 || labels.some((l) => l.length === 0)) return true;
+  for (let p = 1; p <= n; p++) {
+    if (!publicSuffix(labels.slice(n - p + 1).join('.'))) continue;
+    if (escapedDot.slice(0, n - p).every((e) => !e)) return true;
+  }
+  return false;
 }
 
 /**
@@ -107,8 +175,13 @@ function regexOpenSuffix(body: string): boolean {
   const rest = afterScheme(body);
   const m = /^\.[*+]\??/.exec(rest);
   if (!m) return false;
-  const next = rest.slice(m[0].length);
-  return next.length > 0 && !next.startsWith('\\');
+  // `[.]` is an escaped dot; more unescaped dots after the wildcard are more wildcard (`.*.` is `.+`).
+  const tail = rest.slice(m[0].length).replace(/\[\.\]/g, '\\.').replace(/^(?:\.(?:[*+?]\??)?)+/, '');
+  if (tail.length === 0) return false;
+  // One group of alternatives right after the wildcard: `.*.(a.com|b.com)`.
+  const alt = /^\((?:\?:)?([^()]*)\)(.*)$/.exec(tail);
+  if (alt && alt[1].includes('|')) return alt[1].split('|').some((a) => lookAlikeTail(a + alt[2]));
+  return lookAlikeTail(tail);
 }
 
 export class FastapiCorsAllowListPass implements AnalysisPass<FastapiCorsAllowListResult> {
@@ -128,6 +201,14 @@ export class FastapiCorsAllowListPass implements AnalysisPass<FastapiCorsAllowLi
       if (imp.imported_name === 'CORSMiddleware' && imp.from_package !== null && CORS_MODULES.has(imp.from_package)) {
         corsNames.add(imp.alias ?? imp.imported_name);
       }
+    }
+    // `import fastapi.middleware.cors` / `from fastapi.middleware import cors [as m]`:
+    // CORSMiddleware written out from its module.
+    for (const imp of graph.ir.imports) {
+      const module = imp.from_package !== null ? `${imp.from_package}.${imp.imported_name}` : imp.imported_name;
+      if (!CORS_MODULES.has(module)) continue;
+      corsNames.add(`${imp.alias ?? imp.imported_name}.CORSMiddleware`);
+      if (imp.alias === null) corsNames.add(`${module}.CORSMiddleware`);
     }
     if (corsNames.size === 0) return { findings };
 

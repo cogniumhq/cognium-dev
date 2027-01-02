@@ -75,6 +75,46 @@ describe('FastapiCorsAllowListPass (pass 149, CWE-942, opt-in)', () => {
     expect(await run(mw('allow_origin_regex=ORIGIN_RE'))).toHaveLength(0);
   });
 
+  it('tells a look-alike name from a label under the owner\'s own domain (T2, #2125)', async () => {
+    // every host it admits is a subdomain of example.com: quiet
+    expect(await run(mw('allow_origin_regex=r"https://.*-preview\\.example\\.com"'))).toHaveLength(0);
+    expect(await run(mw('allow_origin_regex=r"^https://.+-pr-[0-9]+\\.example\\.co\\.uk$"'))).toHaveLength(0);
+    expect(await run(mw('allow_origin_regex=r"https://.*[.]example[.]com"'))).toHaveLength(0);
+    // a shared host or a country second level: anyone registers there
+    const shared = await run(mw('allow_origin_regex=r"https://.*--site\\.netlify\\.app", allow_credentials=True'));
+    expect(shared).toHaveLength(1);
+    expect(shared[0].severity).toBe('high');
+    expect(await run(mw('allow_origin_regex=r"https://.*example\\.co\\.uk"'))).toHaveLength(1);
+    // unescaped dots can stand for a letter: evil-previewxexample.com
+    expect(await run(mw('allow_origin_regex="https://.*-preview.example.com"'))).toHaveLength(1);
+  });
+
+  it('reads CORSMiddleware written out from its module, and a wildcard in a group', async () => {
+    const dotted = [
+      'import fastapi.middleware.cors',
+      'from fastapi import FastAPI',
+      'app = FastAPI()',
+      'app.add_middleware(fastapi.middleware.cors.CORSMiddleware, allow_origins=["*"])',
+      '',
+    ].join('\n');
+    expect(await run(dotted)).toHaveLength(1);
+    const module = [
+      'from fastapi.middleware import cors',
+      'app.add_middleware(cors.CORSMiddleware, allow_origins=["*"])',
+      '',
+    ].join('\n');
+    expect(await run(module)).toHaveLength(1);
+    const aliased = [
+      'import starlette.middleware.cors as sc',
+      'app.add_middleware(sc.CORSMiddleware, allow_origins=["*"])',
+      '',
+    ].join('\n');
+    expect(await run(aliased)).toHaveLength(1);
+    // a module of another name is still not read
+    expect(await run(['import mylib.cors as cors', 'app.add_middleware(cors.CORSMiddleware, allow_origins=["*"])', ''].join('\n'))).toHaveLength(0);
+    expect(await run(mw('allow_origin_regex=r"https://(.*)"'))).toHaveLength(1);
+  });
+
   it('reads Starlette Middleware(...), CORSMiddleware(app, ...), starlette imports and aliases', async () => {
     const starlette = [
       'from starlette.applications import Starlette',
