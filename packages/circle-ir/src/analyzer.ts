@@ -252,6 +252,7 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { CsharpActionWithoutAuthPass } from './analysis/passes/csharp-action-without-auth-pass.js';
 import { GoRouteWithoutAuthPass } from './analysis/passes/go-route-without-auth-pass.js';
 import { ExpressRouteWithoutAuthPass } from './analysis/passes/express-route-without-auth-pass.js';
 import { CsharpUnrestrictedFileUploadPass } from './analysis/passes/csharp-unrestricted-file-upload-pass.js';
@@ -402,6 +403,12 @@ export interface AnalyzerOptions {
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
 
+  /**
+   * Opt into the C# action without authentication detector (csharp-action-without-auth,
+   * CWE-306).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  csharpActionWithoutAuth?: boolean;
   /**
    * Opt into the CWE-190 integer overflow detector (`integer-overflow`,
    * Go and Rust: unchecked request-controlled integer arithmetic before an
@@ -2003,6 +2010,9 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.csharpActionWithoutAuth === true && !disabledPasses.has('csharp-action-without-auth')) {
+    pipeline.add(new CsharpActionWithoutAuthPass());
+  }
   if (options.goRouteWithoutAuth === true && !disabledPasses.has('go-route-without-auth')) {
     pipeline.add(new GoRouteWithoutAuthPass());
   }
