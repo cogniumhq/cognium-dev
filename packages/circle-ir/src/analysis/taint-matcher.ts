@@ -9,7 +9,7 @@ import type { RawQueryText } from './raw-query-text.js';
 import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
-import { isDisprovedJavaSink } from './java-sink-evidence.js';
+import { isDisprovedJavaSink, javaFormatPosition } from './java-sink-evidence.js';
 import { isJavaContainerBuilt } from './java-declared-type.js';
 import { isDisprovedJavaSource } from './java-source-evidence.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
@@ -3874,7 +3874,9 @@ function findSinks(
             callColumn: call.location.column,
             confidence,
             method: call.method_name,
-            argPositions: dangerousPositions(call, pattern, language),
+            argPositions: language === 'java' && pattern.type === 'format_string'
+              ? [javaFormatPosition(call, { sourceLines, types })]
+              : dangerousPositions(call, pattern, language),
             class: simpleClass,
           });
         }
