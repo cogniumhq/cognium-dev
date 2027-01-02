@@ -27,7 +27,7 @@ Every result is `{ driver, schemaVersion: '0.1', capability, anchors: [{ anchor,
 - `environmentDigest` hashes the Node runtime, this package's version and circle-ir's version.
 - A consumer pins `SCHEMA_VERSION` and refuses any other.
 - If the reader refuses the table, `runRemedyClass` throws circle-ir's `TableRefused`, so no observation exists for a refused table.
-- `runRemedyClass` compares the digests of a `pathSet` it is given with the files of the pair. A result computed from other files, also when other `excludedDirs` are the reason, is refused with an error, so no observation exists for it.
+- `runRemedyClass` compares a `pathSet` it is given with the one the pair gives. A result computed from other files, also when other `excludedDirs` are the reason, is refused with an error, so no observation exists for it. So is one with an entry dropped, doubled or rewritten, or one computed with a circle-ir version that answers differently. The order of anchors and keys does not count.
 
 The output is deterministic: no network and no model, so the same trees, table and versions give byte-identical output.
 

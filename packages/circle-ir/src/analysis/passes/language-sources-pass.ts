@@ -14,6 +14,7 @@
  * Depends on: taint-matcher, constant-propagation
  */
 
+import { findGoValueGuardSanitizers, GoListContents } from '../go-value-guards.js';
 import { isJavaContainerBuilt } from '../java-declared-type.js';
 import { namesAPlace } from '../credential-shapes.js';
 import { goAnswersData, goFormatPrintsNumbers } from '../go-response-evidence.js';
@@ -140,10 +141,100 @@ type JsFileTaintPattern = {
   scopeEnd?: number;
 };
 
+/**
+ * Scoped Express alias patterns of one pattern list, by alias and member (#2031).
+ * Testing every alias pattern on every line is quadratic in the number of
+ * named handlers, and so is scanning every handler that uses the same alias
+ * name. Reading the `name.member` accesses of the text once, and keeping only
+ * the patterns whose scope holds the line, is not.
+ */
+interface ExpressAliasPatternIndex {
+  /** Patterns without a scope, in list order. */
+  plain: JsFileTaintPattern[];
+  /** Scoped alias patterns: alias/member key -> line -> entries whose scope holds that line. */
+  scoped: Map<string, Map<number, JsFileTaintPattern[]>>;
+  /** Scoped alias patterns whose scopes are too wide to list by line, tested by scanning. */
+  wide: Map<string, JsFileTaintPattern[]>;
+  /** Scoped patterns that are not `\\bname\\.member\\b`, tested as before. */
+  other: JsFileTaintPattern[];
+  /** Position of each pattern in the list, so hits keep list order. */
+  order: Map<JsFileTaintPattern, number>;
+}
+
+/** Key of one scoped alias pattern. Alias and member names are word characters, so "|" cannot occur in either. */
+const aliasMemberKey = (alias: string, member: string): string => `${alias}|${member}`;
+
+const aliasIndexCache = new WeakMap<readonly JsFileTaintPattern[], ExpressAliasPatternIndex>();
+const ALIAS_PATTERN = /^\\b([A-Za-z_0-9][\w]*)\\.([A-Za-z_0-9][\w]*)\\b$/;
+const MEMBER_ACCESS = /(\w+)\.(?=(\w+))/g;
+
+function aliasPatternIndex(patterns: readonly JsFileTaintPattern[]): ExpressAliasPatternIndex {
+  const cached = aliasIndexCache.get(patterns);
+  if (cached) return cached;
+  const out: ExpressAliasPatternIndex = { plain: [], scoped: new Map(), wide: new Map(), other: [], order: new Map() };
+  const pending: Array<{ key: string; entry: JsFileTaintPattern }> = [];
+  let span = 0;
+  patterns.forEach((p, i) => {
+    out.order.set(p, i);
+    if (p.scopeStart === undefined) {
+      out.plain.push(p);
+      return;
+    }
+    const m = ALIAS_PATTERN.exec(p.pattern.source);
+    if (!m || p.pattern.flags !== '') {
+      out.other.push(p);
+      return;
+    }
+    const key = aliasMemberKey(m[1]!, m[2]!);
+    pending.push({ key, entry: p });
+    span += Math.max(0, (p.scopeEnd ?? p.scopeStart!) - p.scopeStart!) + 1;
+  });
+  // Listing a pattern under every line of its scope costs the sum of the scopes.
+  // When that sum is far above the file, keep those patterns in a list instead.
+  const byLine = span <= 64 * patterns.length + 4096;
+  for (const { key, entry } of pending) {
+    if (!byLine) {
+      const list = out.wide.get(key);
+      if (list) list.push(entry);
+      else out.wide.set(key, [entry]);
+      continue;
+    }
+    let atLines = out.scoped.get(key);
+    if (!atLines) out.scoped.set(key, atLines = new Map());
+    for (let line = entry.scopeStart!; line <= (entry.scopeEnd ?? entry.scopeStart!); line++) {
+      const at = atLines.get(line);
+      if (at) at.push(entry);
+      else atLines.set(line, [entry]);
+    }
+  }
+  aliasIndexCache.set(patterns, out);
+  return out;
+}
+
+/** The scoped alias patterns of `index` whose `name.member` occurs in `text` and whose scope holds `line`. */
+function scopedAliasHits(index: ExpressAliasPatternIndex, text: string, line: number): JsFileTaintPattern[] {
+  const hits: JsFileTaintPattern[] = [];
+  if ((index.scoped.size === 0 && index.wide.size === 0) || !text.includes('.')) return hits;
+  MEMBER_ACCESS.lastIndex = 0;
+  for (let m = MEMBER_ACCESS.exec(text); m; m = MEMBER_ACCESS.exec(text)) {
+    const key = aliasMemberKey(m[1]!, m[2]!);
+    for (const entry of index.scoped.get(key)?.get(line) ?? []) {
+      if (!hits.includes(entry)) hits.push(entry);
+    }
+    for (const entry of index.wide.get(key) ?? []) {
+      if (line < entry.scopeStart! || line > entry.scopeEnd!) continue;
+      if (!hits.includes(entry)) hits.push(entry);
+    }
+  }
+  return hits;
+}
+
 function jsFilePatternMatches(patterns: readonly JsFileTaintPattern[], text: string, line: number): boolean {
-  return patterns.some(
-    (p) => p.pattern.test(text) && (p.scopeStart === undefined || (line >= p.scopeStart && line <= p.scopeEnd!)),
-  );
+  const index = aliasPatternIndex(patterns);
+  if (index.plain.some((p) => p.pattern.test(text))) return true;
+  if (index.other.some((p) => p.pattern.test(text) && line >= p.scopeStart! && line <= p.scopeEnd!)) return true;
+  // The index only narrows the candidates; the pattern itself still decides.
+  return scopedAliasHits(index, text, line).some((p) => p.pattern.test(text));
 }
 
 /** Handler-scoped taint patterns for Express request param aliases (#2022, #2026). */
@@ -641,7 +732,12 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 
     // -- Go: safe-handler sanitizer detectors (cognium-dev #102 Sprint 24) --
     if (language === 'go') {
-      credit(findGoMapAllowlistGuardSanitizers(code));
+      // #2121: a value checked against fixed values or a strict pattern.
+      const requestLines = new Set(ctx.getResult<TaintMatcherResult>('taint-matcher').sources
+        .filter(s => s.type.startsWith('http_') || s.type === 'env_var').map(s => s.line));
+      const lists = new GoListContents(code, requestLines);
+      credit(findGoMapAllowlistGuardSanitizers(code, name => lists.takesInput(name)));
+      credit(findGoValueGuardSanitizers(code, requestLines));
       credit(findGoHtmlTemplateImportSanitizers(code));
       credit(findGoPathContainmentGuardSanitizers(code));
       // #348 / #293: strings.NewReplacer CR/LF strip and < > entity escape.
@@ -3311,7 +3407,12 @@ function findJavaScriptAssignmentSources(
       const wholeValue = jsAssignedValueText(at, jsLineAt);
       if (wholeValue !== undefined && jsValueIsConverted(wholeValue)) continue;
 
-      for (const { pattern, type, scopeStart, scopeEnd } of patterns) {
+      const aliasIndex = aliasPatternIndex(patterns);
+      const orderedPatterns = aliasIndex.scoped.size === 0 && aliasIndex.wide.size === 0 && aliasIndex.other.length === 0
+        ? patterns
+        : [...aliasIndex.plain, ...aliasIndex.other, ...scopedAliasHits(aliasIndex, rhs, lineNumber)]
+          .sort((a, b) => aliasIndex.order.get(a)! - aliasIndex.order.get(b)!);
+      for (const { pattern, type, scopeStart, scopeEnd } of orderedPatterns) {
         if (scopeStart !== undefined && (lineNumber < scopeStart || lineNumber > scopeEnd!)) continue;
         if (pattern.test(rhs)) {
           // #1637: `x = openStore({ pin: process.env.PIN })` — the env value
@@ -7541,8 +7642,11 @@ function findBashVerifiedPackageDownloadSanitizers(code: string): TaintSanitizer
  * When matched we emit per-line sanitizers for every line downstream of
  * the guard close brace so that any ssrf/path/sql/open_redirect sink in
  * the safe branch is suppressed. (cognium-dev #102 FP-20)
+ *
+ * A map that a value of the request is written into (`takesInput`) is no
+ * allow-list.
  */
-function findGoMapAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
+function findGoMapAllowlistGuardSanitizers(code: string, takesInput: (mapName: string) => boolean): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
   const lines = code.split('\n');
 
@@ -7559,7 +7663,7 @@ function findGoMapAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
     const m = guardOpen.exec(lines[i]);
     if (!m) continue;
     const mapName = m[1];
-    if (!allowlistName.test(mapName)) continue;
+    if (!allowlistName.test(mapName) || takesInput(mapName)) continue;
 
     // Search for terminator within 25 lines or until matching `}`.
     let depth = 1;

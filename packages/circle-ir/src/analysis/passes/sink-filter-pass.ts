@@ -30,7 +30,7 @@ import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonBlocks, pythonNameValues } from '../python-name-values.js';
 import { isWholeDirectory, pythonWholeDirectorySinks } from '../python-whole-directory.js';
 import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
-import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
+import { followsOwnLink, isPageScript, isReadyHandler, linksToOwnMedia } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
 import { setsDeclaredAttribute } from '../python-setattr-keys.js';
@@ -1543,18 +1543,37 @@ const JS_MIME_LOOKUP_REST_RE =
   /^\s*(?:[A-Za-z_$][\w$.]*\s*)?(?:(?:\|\||\?\?)\s*(['"`])([^'"`$]*)\1\s*)?$/;
 const JS_FILE_READ_METHODS = 'readFileSync|readFile|createReadStream';
 
-/** Lines of the innermost function passed as an argument that holds `line`. */
-function jsEnclosingCallbackRange(calls: readonly CallInfo[], line: number): [number, number] | null {
-  let best: [number, number] | null = null;
+/** The test whether a line has one of `names` as a word of its own. */
+function lineNamesOneOf(names: readonly string[]): (line: string) => boolean {
+  const words = new Set(names.filter(n => /^\w+$/.test(n)));
+  let others: RegExp[] | undefined;
+  return line => {
+    for (const word of line.match(/\w+/g) ?? []) if (words.has(word)) return true;
+    others ??= names.filter(n => !words.has(n)).map(n => new RegExp(`\\b${n}\\b`));
+    return others.some(re => re.test(line));
+  };
+}
+
+/** Lines of each function passed as an argument. */
+function jsCallbackRanges(calls: readonly CallInfo[]): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
   for (const call of calls) {
     for (const arg of call.arguments) {
       const expr = arg.expression;
       if (!/^\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(expr)) continue;
       const start = call.location.line;
-      const end = start + (expr.match(/\n/g)?.length ?? 0);
-      if (line < start || line > end) continue;
-      if (!best || end - start < best[1] - best[0]) best = [start, end];
+      ranges.push([start, start + (expr.match(/\n/g)?.length ?? 0)]);
     }
+  }
+  return ranges;
+}
+
+/** Lines of the innermost of `ranges` that holds `line`. */
+function jsEnclosingCallbackRange(ranges: ReadonlyArray<[number, number]>, line: number): [number, number] | null {
+  let best: [number, number] | null = null;
+  for (const range of ranges) {
+    if (line < range[0] || line > range[1]) continue;
+    if (!best || range[1] - range[0] < best[1] - best[0]) best = range;
   }
   return best;
 }
@@ -1742,6 +1761,34 @@ function jsReceiverEscapes(code: string, names: readonly string[], to: number): 
     .map(m => m.index!);
 }
 
+/** What the response writes of one file share, each worked out once: a handler may hold a thousand of them. */
+class JsResponseFile {
+  private readonly aliases = new Map<string, ReadonlySet<string>>();
+  private ranges: Array<[number, number]> | undefined;
+  private starts: number[] | undefined;
+  private pageType: boolean | undefined;
+
+  constructor(readonly code: string, readonly calls: readonly CallInfo[]) {}
+
+  get callbackRanges(): ReadonlyArray<[number, number]> { return this.ranges ??= jsCallbackRanges(this.calls); }
+
+  get lineStarts(): readonly number[] {
+    if (!this.starts) {
+      this.starts = [0];
+      for (let i = this.code.indexOf('\n'); i >= 0; i = this.code.indexOf('\n', i + 1)) this.starts.push(i + 1);
+    }
+    return this.starts;
+  }
+
+  get maySetPageType(): boolean { return this.pageType ??= jsMaySetPageType(this.code); }
+
+  aliasesOf(receiver: string): ReadonlySet<string> {
+    let found = this.aliases.get(receiver);
+    if (!found) this.aliases.set(receiver, found = jsReceiverAliases(this.code, receiver));
+    return found;
+  }
+}
+
 /** Offset in `code` of a call's start (1-based line, 0-based column). */
 function jsCallOffset(lineStarts: readonly number[], call: CallInfo): number {
   return (lineStarts[call.location.line - 1] ?? 0) + call.location.column;
@@ -1826,21 +1873,20 @@ function jsTypeIsServedFileMime(code: string, expr: string, setterAt: number, si
  * With no type set, no page type set anywhere in the file, and none of those
  * calls, an object or a list literal is sent as JSON.
  */
-function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[], sinkCall: CallInfo): boolean {
+function jsResponseTypeIsNotRenderable(file: JsResponseFile, sinkCall: CallInfo): boolean {
+  const { code, calls, lineStarts } = file;
   const receiver = sinkCall.receiver;
   if (!receiver) return false;
   const line = sinkCall.location.line;
-  const range = jsEnclosingCallbackRange(calls, line);
+  const range = jsEnclosingCallbackRange(file.callbackRanges, line);
   const inScope = (c: CallInfo): boolean => range
     ? c.location.line >= range[0] && c.location.line <= range[1]
     : (c.in_method ?? null) === (sinkCall.in_method ?? null);
 
-  const lineStarts = [0];
-  for (let i = 0; i < code.length; i++) if (code[i] === '\n') lineStarts.push(i + 1);
   const sinkAt = jsCallOffset(lineStarts, sinkCall);
 
   // A helper called inside the write may set the type: `res.end(render(res))`.
-  const aliases = jsReceiverAliases(code, receiver);
+  const aliases = file.aliasesOf(receiver);
   if (sinkCall.arguments.some(a => [receiver, ...aliases].some(n => jsArgumentPassesReceiver(a.expression, n)))) {
     return false;
   }
@@ -1908,7 +1954,7 @@ function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[],
   }
   // Express and Fastify send an object or a list as JSON when no type is set:
   // not in the chain of the call, and not by a hook that runs for every answer.
-  if (lastSetAt < 0 && lastChangeAt < 0 && /^[\w$]+(?:\s*\.\s*(?:status|code)\s*\([^()]*\))*$/.test(receiver) && !jsMaySetPageType(code) && sinkCall.method_name === 'send' && sinkCall.arguments.length === 1) {
+  if (lastSetAt < 0 && lastChangeAt < 0 && /^[\w$]+(?:\s*\.\s*(?:status|code)\s*\([^()]*\))*$/.test(receiver) && !file.maySetPageType && sinkCall.method_name === 'send' && sinkCall.arguments.length === 1) {
     return isObjectOrListLiteral(sinkCall.arguments[0]!.expression);
   }
   return lastSetAt >= 0 && lastChangeAt < lastSetAt;
@@ -4221,6 +4267,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       // #1765: names tainted only through an array write or a loop variable
       // keep more sinks; alone they do not start dropping them.
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
+      const namesTaintedVar = lineNamesOneOf([...jsTaintedVars.keys()]);
       const sourceLines = ctx.code.split('\n');
       const namesOfSources = jsSourceNames(sources);
       const sourceNames = [...new Set(sources.flatMap(s => (s.variable ? [s.variable] : [])))];
@@ -4323,7 +4370,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
         // 6d. If known tainted vars exist, require one on this line to keep the sink
         if (dropsUntainted) {
-          if ([...jsTaintedVars.keys()].some(v => new RegExp(`\\b${v}\\b`).test(sinkLineText))) return true;
+          if (namesTaintedVar(sinkLineText)) return true;
           if (JS_TAINTED_PATTERNS.some(p => p.pattern.test(sinkLineText))) return true;
           return false;
         }
@@ -4356,10 +4403,11 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
       // Stage 7c — JS/TS xss: response written with a non-HTML Content-Type
       //. See JS_RESPONSE_WRITE_METHODS above.
+      const responses = new JsResponseFile(ctx.code, calls);
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss' || !JS_RESPONSE_WRITE_METHODS.has(sink.method ?? '')) return true;
         const sinkCall = (callsByLine.get(sink.line) ?? []).find(c => c.method_name === sink.method);
-        return !sinkCall || !jsResponseTypeIsNotRenderable(ctx.code, calls, sinkCall);
+        return !sinkCall || !jsResponseTypeIsNotRenderable(responses, sinkCall);
       });
     }
 
@@ -5408,9 +5456,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       if (filtered.some(sink => sink.type === 'ssrf') && isPageScript(ctx.code)) {
         filtered = filtered.filter(sink => sink.type !== 'ssrf');
       }
+      const toOwnMedia = linksToOwnMedia(ctx.code);
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
-        if (sink.method === 'href') return !followsOwnLink(lines[sink.line - 1] ?? '', ctx.code);
+        if (sink.method === 'href') {
+          const line = lines[sink.line - 1] ?? '';
+          return !followsOwnLink(line, ctx.code) && !toOwnMedia(line);
+        }
         if (sink.method !== '$' && sink.method !== 'jQuery') return true;
         return sink.callColumn === undefined || !isReadyHandler(ctx.code, starts[sink.line - 1]! + sink.callColumn);
       });
