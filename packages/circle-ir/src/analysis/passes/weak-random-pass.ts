@@ -28,6 +28,14 @@
  *     - `math/rand` package calls — `rand.Int()`, `Intn()`, `Float64()`, etc.
  *       (Note: we check the bare receiver `rand`; the `crypto/rand` package
  *       is typically aliased on import to disambiguate.)
+ *   C#, opt-in (`AnalyzerOptions.csharpWeakRandom`, off by default; #2160):
+ *     - `new Random()` / `new System.Random(seed)`
+ *     - `Next`, `NextDouble`, `NextBytes`, `NextInt64`, `NextSingle`, `Shuffle`,
+ *       `GetItems` on a `Random`, on `Random.Shared` or on `new Random()`
+ *     One finding a line. Quiet for `RandomNumberGenerator`, a `Random`-typed
+ *     method parameter (unknown, as #612 decided for Java), a file that declares
+ *     its own `Random` type, and test files. `predictable-secret` does not read
+ *     this shape: the shared detector it calls has no C#.
  *
  * Aligned with: gosec G404, Bandit B311, OWASP Benchmark `weakrand` category.
  */
@@ -35,6 +43,7 @@
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
 import { maskComments } from './_source-text.js';
+import { isTestPath } from '../path-classification.js';
 
 // Java
 const JAVA_RANDOM_METHODS = new Set([
@@ -58,6 +67,25 @@ const GO_RAND_FUNCS = new Set([
   'Seed', 'New', 'NewSource',
 ]);
 
+// C# System.Random generator methods (opt-in shape, #2160)
+const CS_RANDOM_METHODS = new Set([
+  'Next', 'NextDouble', 'NextBytes', 'NextInt64', 'NextSingle', 'Shuffle', 'GetItems',
+]);
+
+const CS_RANDOM_NAME_RE = /^(?:global::)?(?:System\.)?Random$/;
+const CS_RANDOM_SHARED_RE = /^(?:global::)?(?:System\.)?Random\.Shared$/;
+const CS_NEW_RANDOM_RE = /^new\s{0,4}(?:global::)?(?:System\.)?Random\s{0,4}\(/;
+
+const CS_FIX =
+  'Use `System.Security.Cryptography.RandomNumberGenerator` ' +
+  '(`RandomNumberGenerator.GetInt32(n)`, `RandomNumberGenerator.GetBytes(n)`, ' +
+  '`RandomNumberGenerator.Fill(span)`).';
+
+export interface WeakRandomOptions {
+  /** The C# shape (`System.Random`). Off by default: `AnalyzerOptions.csharpWeakRandom` (#2160). */
+  csharp?: boolean;
+}
+
 export interface WeakRandomResult {
   findings: Array<{
     line: number;
@@ -70,10 +98,15 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
   readonly name = 'weak-random';
   readonly category = 'security' as const;
 
+  constructor(private readonly options: WeakRandomOptions = {}) {}
+
   run(ctx: PassContext): WeakRandomResult {
     const { graph, language } = ctx;
     const file = graph.ir.meta.file;
     const findings: WeakRandomResult['findings'] = [];
+    const csharp = language === 'csharp' && this.options.csharp === true && !isTestPath(file) &&
+      !(graph.ir.types ?? []).some((t) => t.name === 'Random');
+    const csharpLines = new Set<number>();
     // `predictable-secret` runs first and reports the uses that make a secret.
     const reported = new Set<number>();
     for (const f of ctx.getFindings?.() ?? []) {
@@ -81,11 +114,15 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     }
 
     for (const call of graph.ir.calls) {
-      const api = this.detect(call, language, ctx);
+      const api = this.detect(call, language, ctx) ?? (csharp ? this.detectCsharp(call, ctx) : null);
       if (!api) continue;
 
       const line = call.location.line;
       if (reported.has(line)) continue;
+      if (language === 'csharp') {
+        if (csharpLines.has(line)) continue;
+        csharpLines.add(line);
+      }
       findings.push({ line, language, api });
 
       ctx.addFinding({
@@ -102,8 +139,7 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
           'values (tokens, session IDs, keys, salts, password reset codes, OTPs).',
         file,
         line,
-        fix:
-          this.fixFor(language),
+        fix: language === 'csharp' ? CS_FIX : this.fixFor(language),
         evidence: { api, language },
       });
     }
@@ -211,6 +247,21 @@ export class WeakRandomPass implements AnalysisPass<WeakRandomResult> {
     }
 
     return null;
+  }
+
+  /** The C# `System.Random` use a call makes, or null (opt-in shape, #2160). */
+  private detectCsharp(call: CallInfo, ctx: PassContext): string | null {
+    const method = call.method_name;
+    if (call.is_constructor) return CS_RANDOM_NAME_RE.test(method) ? 'new Random' : null;
+    if (!CS_RANDOM_METHODS.has(method)) return null;
+    const receiver = (call.receiver ?? '').trim();
+    if (CS_RANDOM_SHARED_RE.test(receiver)) return `Random.Shared.${method}`;
+    if (CS_NEW_RANDOM_RE.test(receiver)) return `new Random.${method}`;
+    const rt = (call.receiver_type ?? '').trim().replace(/\?$/, '');
+    if (!CS_RANDOM_NAME_RE.test(rt)) return null;
+    // A `Random`-typed parameter is whatever the caller passes: unknown, not weak (#612).
+    if (this.receiverIsRandomParameter(call, ctx)) return null;
+    return `Random.${method}`;
   }
 
   /**

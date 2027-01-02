@@ -404,6 +404,12 @@ export interface AnalyzerOptions {
   springCrossOriginAllowList?: boolean;
   /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
   hardcodedCredentialCsharpGo?: boolean;
+  /**
+   * Opt into the C# shape of weak-random (pass 16, CWE-330): `System.Random`
+   * constructed or its generator methods called. Default: false (off by default;
+   * default scan output is unchanged). Issue #2160.
+   */
+  csharpWeakRandom?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
@@ -2005,7 +2011,7 @@ async function analyzeFile(
   if (!disabledPasses.has('weak-crypto'))           pipeline.add(new WeakCryptoPass());
   // Before `weak-random`, which skips the lines reported here.
   if (!disabledPasses.has('predictable-secret'))    pipeline.add(new PredictableSecretPass());
-  if (!disabledPasses.has('weak-random'))           pipeline.add(new WeakRandomPass());
+  if (!disabledPasses.has('weak-random'))           pipeline.add(new WeakRandomPass({ csharp: options.csharpWeakRandom === true }));
   if (!disabledPasses.has('weak-password-hash'))    pipeline.add(new WeakPasswordHashPass());
   if (!disabledPasses.has('weak-password-encoding')) pipeline.add(new WeakPasswordEncodingPass());
   if (!disabledPasses.has('plaintext-password-storage')) pipeline.add(new PlaintextPasswordStoragePass());
