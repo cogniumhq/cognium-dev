@@ -51,7 +51,7 @@
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
-import type { TaintSink } from '../../types/index.js';
+import type { TaintSink, TypeInfo } from '../../types/index.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
 import type { DependencyContext } from '../../analyzer.js';
 import {
@@ -104,6 +104,20 @@ const PYYAML_CLASSES = new Set(['yaml']);
 
 // js-yaml gate (Gate E).
 const JSYAML_METHODS = new Set(['load', 'loadAll']);
+
+/**
+ * SnakeYAML: is this `load` called on a `new Yaml()` made in its own method?
+ * A safe constructor elsewhere in the file says nothing about that object.
+ */
+function loadsWithPlainYaml(rows: readonly string[], types: readonly TypeInfo[], line: number): boolean {
+  const row = rows[line - 1] ?? '';
+  if (/\bnew\s+Yaml\s*\(\s*\)\s*\.\s*load\w*\s*\(/.test(row)) return true;
+  const receiver = /\b(\w+)\s*\.\s*load(?:As|All)?\s*\(/.exec(row)?.[1];
+  const start = types.flatMap(t => t.methods).find(m => m.start_line <= line && line <= m.end_line)?.start_line;
+  if (!receiver || start === undefined) return false;
+  const made = rows.slice(start - 1, line).filter(r => new RegExp(`\\b${receiver}\\s*=(?!=)`).test(r));
+  return made.length === 1 && /=\s*new\s+(?:org\.yaml\.snakeyaml\.)?Yaml\s*\(\s*\)\s*;/.test(made[0]!);
+}
 
 export class DeserializationSafetyGatePass
   implements AnalysisPass<DeserializationSafetyGateResult>
@@ -212,7 +226,8 @@ export class DeserializationSafetyGatePass
         snakeYamlSafe &&
         SNAKEYAML_METHODS.has(sink.method) &&
         sink.class !== undefined &&
-        SNAKEYAML_CLASSES.has(sink.class)
+        SNAKEYAML_CLASSES.has(sink.class) &&
+        !loadsWithPlainYaml(getSourceLines(), graph.ir.types, sink.line)
       ) {
         droppedSnakeYaml++;
         return false;

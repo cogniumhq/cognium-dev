@@ -20,13 +20,14 @@ import { analyze, initAnalyzer } from '../../src/index.js';
  *     and `interprocedural_param`, so the inline-colocation flow detector
  *     no longer drops `http_* → trust_boundary` at emit time.
  *
- * Both flow shapes (inline and intermediate) must now emit BOTH the
- * `xss` and `trust_boundary` flows.
+ * Both flow shapes (inline and intermediate) must emit the `trust_boundary`
+ * flow. They emit no `xss`: the value is stored on the server, and the page
+ * that prints it is where markup matters.
  */
 describe('#117 CWE-501 trust boundary — inline vs intermediate shape', () => {
   beforeAll(async () => { await initAnalyzer(); });
 
-  it('inline shape emits both xss and trust_boundary flows', async () => {
+  it('inline shape emits trust_boundary and no xss', async () => {
     const code = `
 import jakarta.servlet.http.*;
 public class A {
@@ -38,10 +39,10 @@ public class A {
     const flows = ir.taint?.flows ?? [];
     const sinkTypes = new Set(flows.map(f => f.sink_type));
     expect(sinkTypes.has('trust_boundary'), 'inline shape must emit trust_boundary').toBe(true);
-    expect(sinkTypes.has('xss'), 'inline shape must still emit xss').toBe(true);
+    expect(sinkTypes.has('xss'), 'inline shape writes no page').toBe(false);
   });
 
-  it('intermediate shape emits both xss and trust_boundary flows', async () => {
+  it('intermediate shape emits trust_boundary and no xss', async () => {
     const code = `
 import jakarta.servlet.http.*;
 public class A {
@@ -55,7 +56,7 @@ public class A {
     const flows = ir.taint?.flows ?? [];
     const sinkTypes = new Set(flows.map(f => f.sink_type));
     expect(sinkTypes.has('trust_boundary'), 'intermediate shape must emit trust_boundary').toBe(true);
-    expect(sinkTypes.has('xss'), 'intermediate shape must still emit xss').toBe(true);
+    expect(sinkTypes.has('xss'), 'intermediate shape writes no page').toBe(false);
   });
 
   it('servlet context inline shape emits trust_boundary', async () => {

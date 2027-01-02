@@ -47,7 +47,7 @@ const CONTAINER_FLAGS: ReadonlySet<string> = new Set(['--rm', '--no-deps', '--de
 const NO_COMMAND_OPTIONS: ReadonlySet<string> = new Set([
   'cd', 'pushd', 'popd', 'mkdir', 'rmdir', 'touch', 'ls', 'cat', 'tac', 'head', 'tail', 'wc', 'cut', 'tr', 'cp', 'mv', 'rm', 'ln', 'chmod', 'chown',
   'chgrp', 'basename', 'dirname', 'realpath', 'readlink', 'stat', 'file', 'du', 'df', 'sleep', 'kill', 'pkill', 'pgrep', 'seq', 'date', 'expr',
-  'cmp', 'comm', 'paste', 'join', 'fold', 'fmt', 'nl', 'rev', 'tee', 'uniq', 'shuf', 'truncate', 'dd', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum',
+  'cmp', 'comm', 'paste', 'join', 'fold', 'grep', 'egrep', 'fgrep', 'fmt', 'nl', 'rev', 'tee', 'uniq', 'shuf', 'truncate', 'dd', 'md5sum', 'sha1sum', 'sha256sum', 'sha512sum',
   'b2sum', 'cksum', 'shasum', 'base64', 'base32', 'xxd', 'od', 'id', 'getent', 'hostname', 'ping', 'ping6', 'dig', 'host', 'nslookup', 'whois',
   'curl', 'jq', 'logger', 'gzip', 'gunzip', 'bzip2', 'xz', 'zstd', 'useradd', 'groupadd', 'usermod', 'userdel', 'groupdel', 'exit', 'return',
 ]);
@@ -64,7 +64,8 @@ const OPTIONS_RUN_PROGRAMS: ReadonlySet<string> = new Set([
   'tar', 'bsdtar', 'gtar', 'rsync', 'scp', 'sftp', 'zip', 'sort', 'split', 'man', 'vim', 'vi', 'ex', 'ed', 'less', 'more', 'nmap', 'tcpdump', 'make',
   'gmake', 'ninja', 'nc', 'ncat', 'sed', 'gsed', 'git', 'hg', 'svn', 'wget', 'ip', 'cpio', 'install', 'pg_dump', 'dmsetup', 'openvpn', 'gcc', 'go', 'cargo', 'mvn', 'gradle',
 ]);
-const GREPS: ReadonlySet<string> = new Set(['grep', 'egrep', 'fgrep', 'zgrep', 'rg', 'ag', 'ack']);
+/** They have such an option (`rg --pre`, `ag --pager`), or hand their words to another command. `grep` itself has none. */
+const GREPS: ReadonlySet<string> = new Set(['zgrep', 'rg', 'ag', 'ack']);
 
 /** The word after such an option is code or a command, for a program that is not known otherwise: `vagrant ssh -c "…"`. */
 const CODE_OPTION_RE = /^--?(?:c|e|a|x|eval|execute|exec|expr|expression|command|cmd|commands|run|shell|script|parameters|args|cli-input-json)$/i;
@@ -79,13 +80,19 @@ const NAMED_AS_RUNNER_RE = /(?:^|[._:-])(?:run|exec|execute|eval|cmd|command|sh|
 const ALL_ARGUMENTS_RE = /^"\$(?:@|\{@(?::[^}"]*)?\})"$/;
 const isLiteral = (word: string): boolean => !/[$`]/.test(word);
 
+/** The simple-command name forwards the script's own arguments (`"$@"`, `$@`). */
+export function bashCommandWordForwardsAllArguments(word: string): boolean {
+  return ALL_ARGUMENTS_RE.test(word.trim());
+}
+
 /** Positional or named expansions in a simple-command name (`"$1"`, `$tool`). */
 export function bashVariablesInCommandWord(word: string): string[] {
   const trimmed = word.trim();
   if (trimmed.startsWith("'") && trimmed.endsWith("'")) return [];
   const inner = trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1) : trimmed;
+  const withoutEscapedDollars = inner.replace(/\\\$/g, '');
   const vars: string[] = [];
-  for (const m of inner.matchAll(/\$\{?(\d+|@|\*)\}?|\$([A-Za-z_]\w*)/g)) {
+  for (const m of withoutEscapedDollars.matchAll(/\$\{([A-Za-z_]\w*|\d+|@|\*)\}|\$(\d+|@|\*|[A-Za-z_]\w*)/g)) {
     const v = m[1] ?? m[2];
     if (v !== undefined) vars.push(v);
   }
@@ -157,6 +164,14 @@ function followsScript(name: string, before: readonly string[]): boolean {
   return false;
 }
 
+/** Is the word after `before` the program of `sed`: the one after `-e`, or the first that is no option? */
+function isSedProgram(before: readonly string[]): boolean {
+  const previous = before[before.length - 1] ?? '';
+  if (/^(?:-\w*e|--expression)$/.test(previous)) return true;
+  // `-i ''`: no suffix for the copy.
+  return before.every((w, i) => isOption(w) ? !/^(?:-[a-zA-Z]*[ef]|--(?:expression|file)(?:=.*)?)$/.test(w) : /^(?:''|"")$/.test(w) && before[i - 1] === '-i');
+}
+
 /** Can the word at `at` of `call`, which holds a tainted value, start no other command? */
 export function bashWordStartsNothing(call: CallInfo, at: number, values: () => BashOperatorValues): boolean {
   const words = call.arguments.map(a => a.expression.trim());
@@ -184,6 +199,8 @@ export function bashWordStartsNothing(call: CallInfo, at: number, values: () => 
     // The program of `sed` or `awk` can start commands. A file named after it is no part of the program.
     const program = before.findIndex((w, i) => /^'/.test(w) && !/^-(?:v|F|f|i)$/.test(before[i - 1] ?? ''));
     if (program >= 0 && !before.some(w => /^-\w*f/.test(w)) && !/^-(?:e|v|f)$/.test(previous ?? '')) return !mayBeOption || !name.endsWith('sed') || theirs();
+    // The whole program is the argument: whoever passes it writes the commands.
+    if (name.endsWith('sed') && isSedProgram(before) && values().isWholeArgument(word, fn)) return false;
     return name.endsWith('sed') && theirs();
   }
   if (name === 'find') return before.length === 0 && !several;

@@ -10,12 +10,15 @@ import { pythonNameIsOnly } from './python-imported-name.js';
 import { isJsKvClientRead } from './js-kv-client-binding.js';
 import { runsArgvAsCommand } from './arg-executing-programs.js';
 import { isDisprovedJavaSink } from './java-sink-evidence.js';
+import { isJavaContainerBuilt } from './java-declared-type.js';
+import { isDisprovedJavaSource } from './java-source-evidence.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
 import { SHELL_OPTION_ON } from './js-spawn-argv.js';
 import { jsHelperReturnsNoParam, jsHelperReturnsNumber } from './js-helper-return.js';
 import type { ArgumentInfo, CallInfo, MethodInfo, TypeInfo, ImportInfo, TaintSource, TaintSink, TaintSanitizer, Taint, SourceType, SinkType, SupportedLanguage } from '../types/index.js';
 import { javaWikiTagInheritedContextReceiver, JS_REQUEST_MEMBERS } from './passes/language-sources-pass.js';
 import { expressHandlerRequestAliases } from './js-express-handlers.js';
+import { isImplicitRequestParam, isSpringHandler } from './java-spring-handlers.js';
 import { isJavaNonTextParamType } from './java-param-types.js';
 import { DOM_ASSIGNMENT_SINK_METHODS, isProvablyLiteralExpression } from './literal-expression.js';
 import type { TaintConfig, SourcePattern, SinkPattern, SanitizerPattern } from '../types/config.js';
@@ -522,7 +525,7 @@ function findSources(
     language === undefined
       ? patterns
       : patterns.filter(
-          (p) => !p.languages || p.languages.length === 0 || p.languages.includes(language),
+          (p) => (!p.languages || p.languages.length === 0 || p.languages.includes(language)) && !p.exclude_languages?.includes(language),
         )
   ).filter((p) => importsOneOf(p.requires_import, imports));
 
@@ -541,6 +544,8 @@ function findSources(
     for (const pattern of patternsForLanguage) {
       if (inMemoryMapGet && pattern.type === 'db_input') continue;
       if (matchesSourcePattern(call, pattern, language, types, imports)) {
+        if (language === 'java' && isDisprovedJavaSource(call, pattern, { sourceLines, types })) continue;
+        if (language === 'python' && readsPythonNumber(call)) continue;
         sources.push({
           type: pattern.type,
           location: formatCallLocation(call),
@@ -601,6 +606,26 @@ function findSources(
               });
             }
           }
+        }
+      }
+    }
+  }
+
+  // Spring: a `String` parameter without an annotation is a request parameter too.
+  if (language === 'java') {
+    for (const type of types) {
+      for (const method of type.methods) {
+        if (!isSpringHandler(type, method)) continue;
+        for (const param of method.parameters.filter(isImplicitRequestParam)) {
+          sources.push({
+            type: 'http_param',
+            location: `${param.type} ${param.name} in ${method.name}`,
+            severity: 'high',
+            line: param.line ?? method.start_line,
+            confidence: 1.0,
+            in_method: method.name,
+            variable: param.name,
+          });
         }
       }
     }
@@ -699,6 +724,8 @@ function findSources(
       // Skip standard methods that are unlikely to receive tainted data
       const skipMethods = ['toString', 'hashCode', 'equals', 'compareTo'];
       if (skipMethods.includes(method.name)) continue;
+      // A dependency-injection container calls this constructor, no visitor.
+      if (language === 'java' && method.name === type.name && isJavaContainerBuilt(type, method)) continue;
 
       for (const param of method.parameters) {
         // Check if parameter type could carry tainted data
@@ -783,6 +810,10 @@ function findSources(
           call.location.line,
         );
         if (taintCheck.isTainted && taintCheck.sourceType) {
+          // `it('…', () => { … location.search … })`: a function is no value read
+          // from the request, although a call in its body reads one. A handler
+          // that is given the request itself (`(req, res) => {`) still counts.
+          if (jsCode !== undefined && isFunctionWithoutRequest(arg.expression)) continue;
           const location = `${arg.expression} in ${call.in_method || 'anonymous'}`;
           // cognium-dev #900 S2 — multiple `req.query.*` / `req.params.*` on one
           // line must each register (dedup was line+type only, dropping the 2nd arg).
@@ -812,6 +843,7 @@ function findSources(
       if (!arg.expression) continue;
       for (const { pattern, sourceType } of PYTHON_TAINTED_PATTERNS) {
         if (pattern.test(arg.expression)) {
+          if (jsCode !== undefined && isFunctionWithoutRequest(arg.expression)) break;
           const alreadyExists = sources.some(
             s => s.line === call.location.line && s.type === sourceType
           );
@@ -1595,19 +1627,21 @@ function processStartInfoExe(
 }
 
 // ---------------------------------------------------------------------------
-// Rust `serde_json` parse into `serde_json::Value` (cognium-dev#674).
+// Rust `serde_json` parse with a declared target (cognium-dev#674).
 //
-// `serde_json` is a data-only parser: parsing into the dynamic `Value` tree
-// cannot instantiate an attacker-chosen type, so it is not CWE-502. A typed
-// target (`let c: Config = serde_json::from_str(..)`), an undeclared target
-// and every other format crate (`serde_yaml`, `toml`, ...) keep their sink.
-// Positive evidence only: the statement must carry an explicit `Value`
-// annotation on the binding it assigns to.
+// `serde_json` is a data-only parser: it fills the fields of the type the
+// program names, or the dynamic `Value` tree, and JSON has no way to name
+// another type, so a declared target is not CWE-502. An undeclared target and
+// every other format crate (`serde_yaml`, `toml`, ...) keep their sink.
+// Positive evidence only: the statement must carry the type, as an annotation
+// on the binding (`let c: Config = serde_json::from_str(..)`) or on the call
+// (`serde_json::from_str::<Config>(..)`). A trait object (`Box<dyn Shape>`)
+// lets the text choose the type and stays.
 // ---------------------------------------------------------------------------
-const RUST_VALUE_LET_RE =
-  /\blet\s+(?:mut\s+)?[A-Za-z_]\w*\s*:\s*(?:[A-Za-z_]\w*::)*Value\s*=\s*[^;]*\bfrom_(?:str|slice|reader)\b/;
+const RUST_TYPED_LET_RE = /\blet\s+(?:mut\s+)?[A-Za-z_]\w*\s*:([^=;]+)=/;
+const RUST_TYPED_CALL_RE = /\bfrom_(?:str|slice|reader)\s*::\s*<([^;()]+)>\s*\(/;
 
-function isRustSerdeJsonValueParse(
+function isRustSerdeJsonTypedParse(
   call: CallInfo,
   pattern: SinkPattern,
   language: SupportedLanguage | undefined,
@@ -1624,7 +1658,19 @@ function isRustSerdeJsonValueParse(
   // Two parse calls in one statement text: cannot attribute the annotation to this call.
   const parseSegments = stmt.split(';').filter((seg) => /\bfrom_(?:str|slice|reader)\b/.test(seg));
   if (parseSegments.length !== 1) return false;
-  return RUST_VALUE_LET_RE.test(parseSegments[0]!);
+  const beforeCall = parseSegments[0]!.slice(0, parseSegments[0]!.search(/\bfrom_(?:str|slice|reader)\b/));
+  const declared = (RUST_TYPED_CALL_RE.exec(parseSegments[0]!) ?? RUST_TYPED_LET_RE.exec(beforeCall))?.[1].trim();
+  return declared !== undefined && /[A-Za-z]/.test(declared) && !/\bdyn\b|\bimpl\b|(?<!\w)_(?!\w)/.test(declared.replace(/^Result\s*<([\s\S]*),\s*_\s*>$/, '$1'));
+}
+
+/**
+ * Rust: `.body(x)` on a request the program sends (`Request::builder()`,
+ * `client.post(url)`) writes no page. `Response::builder()` and an unknown
+ * builder keep the sink.
+ */
+function isRustRequestBody(call: CallInfo, pattern: SinkPattern, language: SupportedLanguage | undefined): boolean {
+  if (language !== 'rust' || pattern.type !== 'xss' || call.method_name !== 'body') return false;
+  return /^(?:[a-z_]\w*\s*::\s*)*Request\s*::\s*builder\s*\(\s*\)/.test((call.receiver ?? '').trim());
 }
 
 function isSafeCSharpProcessStartCall(
@@ -2257,6 +2303,12 @@ function argIsClassLiteral(
     if (isBoundedClassType(t)) return true;
   }
   return false;
+}
+
+/** `mapper.readValue(json, Object.class)`: with default typing on, the JSON picks the class. */
+function namesNoType(call: CallInfo, pattern: SinkPattern): boolean {
+  return pattern.class === 'ObjectMapper' && pattern.method === 'readValue'
+    && /^(?:java\.lang\.)?Object\.class$/.test((call.arguments.find(a => a.position === 1)?.expression ?? '').trim());
 }
 
 /** Escape regex metacharacters in a bare identifier for safe pattern building. */
@@ -2927,6 +2979,10 @@ function classifyGoRhs(rhs: string): GoLocalDeclResult {
   // `make(...)` allocates an untyped-container value. Even when the
   // type arg is `map[string]interface{}`, the destination is the
   // dangerous untyped shape — treat as ambiguous.
+  // (`make(map[string]map[string]string)` and `new(dto)` name a type, too, and
+  // the classifier tells `interface{}` in it.)
+  const made = /^(?:make|new)\s*\(\s*((?:map\[[\w.]+\]|\[\]|\*)*[A-Za-z_][\w.]*(?:\s*\{\s*\})?)\s*(?:,[^()]*)?\)\s*$/.exec(body);
+  if (made) return { kind: 'typed-decl', text: made[1] };
   if (/^make\s*\(/.test(body)) {
     return { kind: 'untyped' };
   }
@@ -3032,6 +3088,12 @@ function isGoFprintToNonResponseWriter(
   return true;
 }
 
+/** Python: `request.args.get("page", type=int)` answers a number or the default, never the text that was sent. */
+export function readsPythonNumber(call: CallInfo): boolean {
+  return (call.method_name === 'get' || call.method_name === 'getlist')
+    && call.arguments.some(a => /^type\s*=\s*(?:int|float)$/.test((a.expression ?? '').trim()));
+}
+
 /**
  * JDK types whose `getOutputStream()` is an outbound channel (a remote server,
  * a peer socket, a child process) rather than the servlet response.
@@ -3080,7 +3142,7 @@ function isJavaOutboundOutputStreamWrite(
 }
 
 /**
- * Gate for Go `json.Unmarshal(data, &dst)` / `json.NewDecoder(r).Decode(&dst)`
+ * Gate for Go `json.Unmarshal(data, &dst)` / `yaml.Unmarshal(data, &dst)` / `json.NewDecoder(r).Decode(&dst)`
  * deserialization (CWE-502) sinks. Returns `true` when the destination is a
  * provably typed value (concrete struct, typed slice/map, pointer to named
  * type) — Go's encoding/json package can only populate the declared fields
@@ -3112,7 +3174,7 @@ function isSafeGoJsonUnmarshalCall(
   if (!sourceLines) return false;
   const method = call.method_name;
   let destPos: number;
-  if (method === 'Unmarshal' && pattern.class === 'json') {
+  if (method === 'Unmarshal' && (pattern.class === 'json' || pattern.class === 'yaml')) {
     destPos = 1;
   } else if (method === 'Decode' && pattern.class === 'Decoder') {
     destPos = 0;
@@ -3146,10 +3208,25 @@ function isSafeGoJsonUnmarshalCall(
   const idMatch = /^([A-Za-z_]\w*)$/.exec(expr);
   if (idMatch) {
     const decl = findGoLocalDeclaredType(idMatch[1], call.location.line, sourceLines);
-    return classifyGoDestinationType(decl) === 'safe';
+    if (classifyGoDestinationType(decl) === 'safe') return true;
+    // `func decode(r io.Reader, out any) error { … json.Unmarshal(b, out) }`:
+    // the package fills what the caller points at, and makes no type of its own.
+    return method === 'Unmarshal' && decl === null && isGoParameter(idMatch[1], call.location.line, sourceLines);
   }
 
   return false;
+}
+
+/** Is `name` a parameter of the function around `line` (`any`, `interface{}`, `*Config`), never set in it? */
+function isGoParameter(name: string, line: number, sourceLines: string[]): boolean {
+  let at = line - 1;
+  while (at >= 0 && !/^func\b/.test(sourceLines[at] ?? '')) at--;
+  if (at < 0) return false;
+  let head = at;
+  while (head < line - 1 && !/\{\s*$/.test(sourceLines[head] ?? '')) head++;
+  const signature = sourceLines.slice(at, head + 1).join(' ');
+  if (!new RegExp(`[(,]\\s*${name}(?:\\s*,\\s*\\w+)*\\s+(?:any\\b|interface\\s*\\{\\s*\\}|\\*[A-Za-z_])`).test(signature)) return false;
+  return !sourceLines.slice(head + 1, line).some(l => new RegExp(`(?<![\\w.])${name}(?:\\s*,\\s*\\w+)*\\s*:?=(?!=)`).test(l));
 }
 
 /**
@@ -3355,6 +3432,10 @@ function findSinks(
           pattern.method === 'set' &&
           JS_MAP_WRITES.has(call.method_name) &&
           isJsMapTypedReceiver(call.receiver, sourceLines));
+      // Python: `await request.post()` and `await request.body()` read the request.
+      // Without an argument they send to no address and write no page.
+      if (patternMatches && language === 'python' && call.arguments.length === 0
+        && /(?:^|\.)request$/.test(call.receiver ?? '') && (pattern.type === 'ssrf' || pattern.type === 'xss')) continue;
       if (patternMatches) {
         // Shared-cache writes only — drop function-local Maps that never escape (#900 S1).
         if (
@@ -3459,9 +3540,17 @@ function findSinks(
           continue;
         }
 
-        // Skip `serde_json::from_*` parses whose declared target is
-        // `serde_json::Value` — a data-only parse, not CWE-502. #674.
-        if (isRustSerdeJsonValueParse(call, pattern, language, sourceLines)) {
+        // Skip `serde_json::from_*` parses with a declared target — a data-only
+        // parse, not CWE-502. #674.
+        if (isRustSerdeJsonTypedParse(call, pattern, language, sourceLines)) {
+          continue;
+        }
+        if (isRustRequestBody(call, pattern, language)) {
+          continue;
+        }
+
+        // Python: `extract()` without an argument unpacks no archive member.
+        if (language === 'python' && pattern.type === 'path_traversal' && call.method_name === 'extract' && call.arguments.length === 0) {
           continue;
         }
 
@@ -3501,7 +3590,8 @@ function findSinks(
         // 1-arg form or a dynamic-class second arg (`Class.forName(x)`).
         if (
           pattern.safe_if_class_literal_at !== undefined &&
-          argIsClassLiteral(call, pattern.safe_if_class_literal_at, types)
+          argIsClassLiteral(call, pattern.safe_if_class_literal_at, types) &&
+          !namesNoType(call, pattern)
         ) {
           continue;
         }
@@ -4018,6 +4108,29 @@ function expressHandlerArgumentContainedPatterns(jsCode: string): ExpressScopedC
     }
   }
   return out;
+}
+
+/** Does a line open a function with a body: `async (req, res) => {`, `function (req) {`? */
+function opensFunction(line: string): boolean {
+  const comment = line.lastIndexOf('//');
+  const text = [line, comment > 0 ? line.slice(0, comment) : ''].map((t) => t.trimEnd()).find((t) => t.endsWith('{'));
+  if (!text) return false;
+  const start = text.replace(/^async\s+/, '');
+  if (/^function\b/.test(start)) return true;
+  const arrow = start.slice(0, -1).trimEnd();
+  return arrow.endsWith('=>') && (start.startsWith('(') || /^[\w$]+$/.test(arrow.slice(0, -2).trimEnd()));
+}
+
+/** A parameter that may be the request or an event, or hold a part of it. */
+let requestParameterRe: RegExp | undefined;
+const requestParameter = (): RegExp => requestParameterRe ??= new RegExp(`\\b(?:${[...JS_REQUEST_MEMBERS.keys()].map((n) => n.replace(/[$]/g, '\\$&')).join('|')}|req\\w*|request|ctx|context|event|evt|ev|e|c|args|params|query|body|headers|cookies|route|url|msg|message|data)\\b`, 'i');
+
+/** Is an argument a function with a body of several lines, and with no parameter that may be a request? */
+function isFunctionWithoutRequest(expression: string): boolean {
+  const end = expression.indexOf('\n');
+  if (end < 0 || !expression.endsWith('}') || expression.slice(expression.lastIndexOf('\n')).trim() !== '}') return false;
+  const first = expression.slice(0, end);
+  return opensFunction(first) && !requestParameter().test(first);
 }
 
 function isJavaScriptTaintedArgument(
@@ -5304,6 +5417,13 @@ function findSanitizers(
 
   // #589: delegate to an encoder-only wrapper in one hop (wrapEncode → encodeForPage → escapeHtml).
   let transitiveWrapperAdded = true;
+  // The bodies read below are three lines at most.
+  const callsOnLine = new Map<number, CallInfo[]>();
+  for (const call of calls) {
+    const row = callsOnLine.get(call.location.line);
+    if (row) row.push(call);
+    else callsOnLine.set(call.location.line, [call]);
+  }
   while (transitiveWrapperAdded) {
     transitiveWrapperAdded = false;
     for (const type of types) {
@@ -5315,10 +5435,12 @@ function findSanitizers(
         if (paramNames.size === 0) continue;
 
         const inside: CallInfo[] = [];
-        for (const c of calls) {
-          if (c.location.line < method.start_line || c.location.line > method.end_line) continue;
-          if (c.method_name === method.name) continue;
-          inside.push(c);
+        for (let line = method.start_line; line <= method.end_line && inside.length < 2; line++) {
+          for (const call of callsOnLine.get(line) ?? []) {
+            if (call.method_name === method.name) continue;
+            inside.push(call);
+            if (inside.length > 1) break;
+          }
         }
         if (inside.length !== 1) continue;
         const innerCall = inside[0]!;
@@ -5488,11 +5610,13 @@ function findSanitizers(
   };
 
   // Check method calls for sanitizer methods
-  for (const call of calls) sanitizers.push(...creditOf(call));
+  const credited = calls.flatMap(creditOf);
+  sanitizers.push(...credited);
 
   // #1842: a call of a function of this file that only returns what sanitizers
-  // return cleans what each of them cleans.
-  if (jsWrappers) {
+  // return cleans what each of them cleans. With no sanitizer there is nothing
+  // to hand on, and the functions of the file need not be read.
+  if (jsWrappers && credited.length > 0) {
     const at = (p: JsCallPlace): string => `${p.line}:${p.column}:${p.method}`;
     const placeOf = (c: CallInfo): JsCallPlace => ({ method: c.method_name, line: c.location.line, column: c.location.column });
     const byPlace = new Map<string, CallInfo>();

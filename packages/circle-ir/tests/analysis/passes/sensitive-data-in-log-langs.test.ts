@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { analyze, initAnalyzer } from '../../../src/analyzer.js';
-import { logApi, secretsLogged } from '../../../src/analysis/passes/sensitive-data-in-log-pass.js';
+import { consoleApi, isShortPasswordName, logApi, secretsLogged } from '../../../src/analysis/passes/sensitive-data-in-log-pass.js';
 import type { CallInfo } from '../../../src/types/index.js';
 
 const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '../../fixtures');
@@ -51,16 +51,6 @@ describe('sensitive-data-in-log: Java / Python / Go fixtures (#1712)', () => {
       expect(f).toEqual([]);
     });
   }
-
-  it('python: print() is not a log call', async () => {
-    const code = 'def f(password):\n    print("pw", password)\n';
-    expect(logFindings(await analyze(code, 'a.py', 'python'))).toEqual([]);
-  });
-
-  it('go: fmt.Println is not a log call', async () => {
-    const code = 'package main\n\nimport "fmt"\n\nfunc f(password string) {\n\tfmt.Println("pw", password)\n}\n';
-    expect(logFindings(await analyze(code, 'a.go', 'go'))).toEqual([]);
-  });
 
   it('other languages stay out of scope', async () => {
     const code = 'fn f(password: &str) { log::info!("{}", password); }\n';
@@ -134,4 +124,77 @@ describe('sensitive-data-in-log: per-language expression shapes', () => {
   ])('%s: %s.%s is not a log call', (lang, r, m) => {
     expect(logApi(call(r, m), lang)).toBeNull();
   });
+});
+
+describe('sensitive-data-in-log: console, short names, named reads and loggers without a variable', () => {
+  beforeAll(async () => { await initAnalyzer(); });
+  const lines = async (code: string, file: string, lang: 'java' | 'python' | 'go' | 'javascript') =>
+    logFindings(await analyze(code, file, lang)).map(f => f.line).sort((a, b) => a - b);
+
+  it('java: System.out and System.err are the console of a service', async () => {
+    const body = (rows: string) => `class A {\n void f(String password, String user) {\n${rows}\n }\n}\n`;
+    const rows = 'System.out.println("pw " + password);\nSystem.err.printf("%s", password);\nout.println(password);\nSystem.out.println("password sent to " + user);';
+    expect(await lines(body(rows), 'A.java', 'java')).toEqual([3, 4]);
+    expect(await lines(`import picocli.CommandLine;\n${body(rows)}`, 'A.java', 'java')).toEqual([]);
+    expect(await lines(body(rows), 'src/test/java/ATest.java', 'java')).toEqual([]);
+  });
+
+  it('python: print and sys.stdout.write, not in a command line tool', async () => {
+    const code = 'import sys\ndef f(password, user):\n    print("pw", password)\n    sys.stdout.write(password)\n    print("password of", user)\n    print(len(password), mask(password))\n';
+    expect(await lines(code, 'a.py', 'python')).toEqual([3, 4]);
+    expect(await lines(`import argparse\n${code}`, 'a.py', 'python')).toEqual([]);
+    // A logger is a log in a command line tool too.
+    expect(await lines('import argparse, logging\ndef f(password):\n    logging.info("pw %s", password)\n', 'a.py', 'python')).toEqual([3]);
+  });
+
+  it('go: fmt.Print* and fmt.Fprint* to the standard streams', async () => {
+    const code = (imports: string) => `package main\n\nimport (${imports})\n\nfunc f(w io.Writer, password string, r *http.Request) {\n\tfmt.Println("pw", password)\n\tfmt.Fprintf(os.Stderr, "%s", password)\n\tfmt.Fprintf(w, "%s", password)\n\tfmt.Println("passwd", r.Form["passwd"], r.FormValue("name"))\n\tfmt.Println(password != "")\n}\n`;
+    expect(await lines(code('"fmt"; "os"; "net/http"'), 'a.go', 'go')).toEqual([6, 7, 9]);
+    expect(await lines(code('"flag"; "fmt"; "os"; "net/http"'), 'a.go', 'go')).toEqual([]);
+  });
+
+  it('go: zerolog fields', async () => {
+    const code = 'package main\n\nimport "github.com/rs/zerolog/log"\n\nfunc f(password, user string) {\n\tlog.Info().Str("user", user).Str("pw", password).Msg("in")\n\tb.Str("pw", password)\n}\n';
+    expect(await lines(code, 'a.go', 'go')).toEqual([6]);
+  });
+
+  it('short names count next to a password named in full', async () => {
+    const code = (rows: string) => `class A {\n void f(HttpServletRequest request, String newPass, String firstPass) {\n${rows}\n }\n}\n`;
+    const log = 'log.debug("new " + newPass);\nlog.debug("first " + firstPass);';
+    expect(await lines(code(`${log}\nString p = request.getParameter("password");`), 'A.java', 'java')).toEqual([3]);
+    expect(await lines(code(log), 'A.java', 'java')).toEqual([]);
+    const js = 'const pwd = process.cwd();\nconsole.log(pwd);\nconst password = read();\n';
+    expect(await lines(js, 'a.js', 'javascript')).toEqual([]);
+    expect(await lines(js.replace('process.cwd()', 'req.body.pwd'), 'a.js', 'javascript')).toEqual([2]);
+  });
+
+  it.each([['newPass', true], ['db_pwd', true], ['pass', true], ['firstPass', false], ['testPass', false], ['bypass', false], ['hasPass', false], ['passCount', false]])(
+    'short name %s: %s', (name, is) => { expect(isShortPasswordName(name)).toBe(is); });
+
+  it.each([
+    ['java', 'request.getParameter("password")', ['password']],
+    ['java', 'System.getenv("DB_PASSWORD")', ['DB_PASSWORD']],
+    ['python', 'request.form.get("password", "")', ['password']],
+    ['python', 'os.environ.get("API_KEY")', ['API_KEY']],
+    ['go', 'r.FormValue("passwd")', ['passwd']],
+    ['go', 'r.Header.Get("Authorization")', ['Authorization']],
+    ['typescript', 'req.get("authorization")', ['authorization']],
+    ['typescript', 'i18n.get("password")', []],
+    ['python', 'messages.get("password")', []],
+    ['java', 'request.getParameter("passwordHint")', []],
+    ['java', 'mask(request.getParameter("password"))', []],
+    ['java', 'request.getParameter("password").length()', []],
+  ])('%s: named read %s logs %j', (lang, expr, names) => {
+    expect(secretsLogged(expr, lang)).toEqual(names);
+  });
+
+  it.each([
+    ['java', 'LoggerFactory.getLogger(A.class)', 'info', true], ['python', 'logging.getLogger(__name__)', 'info', true],
+    ['python', 'structlog.get_logger()', 'info', true], ['javascript', 'winston', 'info', true], ['java', 'getLogger(A.class).atInfo()', 'info', false],
+  ])('%s: %s.%s is a log call: %s', (lang, r, m, is) => {
+    expect(logApi(call(r, m), lang) !== null).toBe(is);
+  });
+
+  it.each([['java', 'System.out', 'flush'], ['java', 'response.out', 'println'], ['python', 'sys.stdin', 'write'], ['python', 'doc', 'print'], ['go', 'fmt', 'Sprintln'], ['rust', 'fmt', 'Println']])(
+    '%s: %s.%s is not console output', (lang, r, m) => { expect(consoleApi(call(r, m), lang)).toBeNull(); });
 });

@@ -25,7 +25,7 @@
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 
 /** Matches:  const/let/var? varName = await  or  bare  await  */
-const AWAIT_ASSIGN_RE = /(?:const|let|var)?\s*(\w+)\s*=\s*await\s/;
+const AWAIT_ASSIGN_RE = /(?:const|let|var)?\s*(?<!\w)(\w+)\s*=\s*await\s/;
 const AWAIT_RE = /\bawait\s/;
 
 export interface SerialAwaitResult {

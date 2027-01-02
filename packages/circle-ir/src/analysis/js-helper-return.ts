@@ -2,6 +2,49 @@
  * JS/TS helper-return judgement shared by source detection (#992).
  */
 
+let declaredIn: { code: string; functions: Map<string, number[]>; consts: Map<string, number[]> } | undefined;
+
+/**
+ * Where a file has `function <name>` and `const <name> =`, by name. Kept for
+ * the file asked about last: bundled code is asked for thousands of names.
+ */
+function declarationsIn(code: string): NonNullable<typeof declaredIn> {
+  // An equal string takes the place of the kept one: the same object compares at once next time.
+  if (declaredIn?.code === code) declaredIn.code = code;
+  else {
+    const places = (re: RegExp): Map<string, number[]> => {
+      const byName = new Map<string, number[]>();
+      for (const m of code.matchAll(re)) {
+        const at = byName.get(m[1]!);
+        if (at) at.push(m.index);
+        else byName.set(m[1]!, [m.index]);
+      }
+      return byName;
+    };
+    declaredIn = {
+      code,
+      functions: places(/\bfunction(?=\s+([A-Za-z_$][\w$]*))/g),
+      consts: places(/\bconst(?=\s+([A-Za-z_$][\w$]*)\s*=)/g),
+    };
+  }
+  return declaredIn;
+}
+
+/** What `code.matchAll(re)` gives for a sticky `re` that can only match at one of `places` (in order). */
+function matchesAt(code: string, re: RegExp, places: readonly number[]): RegExpExecArray[] {
+  const out: RegExpExecArray[] = [];
+  let end = 0;
+  for (const at of places) {
+    if (at < end) continue;
+    re.lastIndex = at;
+    const m = re.exec(code);
+    if (!m) continue;
+    out.push(m);
+    end = at + m[0].length;
+  }
+  return out;
+}
+
 /**
  * #992 — does the same-file JS function `name` provably return none of its
  * parameters? Only two return shapes count: a literal (`return 'k'`), or a
@@ -13,8 +56,10 @@ export function jsHelperReturnsNoParam(sourceCode: string, rawName: string): boo
   // Call names come from the extractor and can be arbitrary text in minified
   // code; only a plain identifier is a helper we can look up.
   if (!/^[A-Za-z_$][\w$]*$/.test(rawName)) return false;
+  const places = declarationsIn(sourceCode).functions.get(rawName);
+  if (!places) return false;
   const name = rawName.replace(/\$/g, '\\$');
-  const decls = [...sourceCode.matchAll(new RegExp(`\\bfunction\\s+${name}\\s*\\(([^)]*)\\)\\s*\\{`, 'g'))];
+  const decls = matchesAt(sourceCode, new RegExp(`\\bfunction\\s+${name}\\s*\\(([^)]*)\\)\\s*\\{`, 'y'), places);
   if (decls.length !== 1) return false;
   const open = (decls[0].index ?? 0) + decls[0][0].length - 1;
   let depth = 0;
@@ -158,13 +203,16 @@ function localIsNumeric(name: string, body: string, params: ReadonlySet<string>,
  */
 export function jsHelperReturnsNumber(sourceCode: string, rawName: string): boolean {
   if (!/^[A-Za-z_$][\w$]*$/.test(rawName)) return false;
+  const { functions, consts } = declarationsIn(sourceCode);
+  const places = [...(functions.get(rawName) ?? []), ...(consts.get(rawName) ?? [])].sort((a, b) => a - b);
+  if (places.length === 0) return false;
   const name = rawName.replace(/\$/g, '\\$');
   const decl = new RegExp(
     `\\bfunction\\s+${name}\\s*(?:<[^>]*>)?\\s*\\(([^)]*)\\)[^{]*\\{` +
     `|\\bconst\\s+${name}\\s*=\\s*(?:async\\s+)?(?:function\\s*)?\\(([^)]*)\\)[^{=]*(?:=>\\s*)?\\{`,
-    'g',
+    'y',
   );
-  const decls = [...sourceCode.matchAll(decl)];
+  const decls = matchesAt(sourceCode, decl, places);
   if (decls.length !== 1) return false;
   const open = decls[0]!.index! + decls[0]![0].length - 1;
   const close = closeAt(sourceCode, open);

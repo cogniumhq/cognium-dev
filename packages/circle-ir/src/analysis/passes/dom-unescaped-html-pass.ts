@@ -295,8 +295,8 @@ function codeParts(expr: string): string {
   return out;
 }
 
-/** Leave out this pass's findings on lines where a taint flow reports the same `xss`. */
+/** Leave out the findings of this pass and of `template-escaping-off` on lines where a taint flow reports the same `xss`. */
 export function dropFindingsWithFlow(findings: SastFinding[], flows: readonly TaintFlowInfo[]): SastFinding[] {
   const lines = new Set(flows.filter((f) => f.sink_type === 'xss').map((f) => f.sink_line));
-  return lines.size === 0 ? findings : findings.filter((f) => f.rule_id !== 'dom-unescaped-html' || !lines.has(f.line));
+  return lines.size === 0 ? findings : findings.filter((f) => (f.rule_id !== 'dom-unescaped-html' && f.rule_id !== 'template-escaping-off') || !lines.has(f.line));
 }

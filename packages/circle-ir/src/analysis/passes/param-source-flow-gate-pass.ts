@@ -46,11 +46,12 @@
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { InterproceduralPassResult } from './interprocedural-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
-import type { MethodInfo, TaintFlowInfo, TaintSource } from '../../types/index.js';
+import type { MethodInfo, TaintFlowInfo, TaintSource, TypeInfo } from '../../types/index.js';
 import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-params.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
 import { onlyBindsParameters } from '../bound-query.js';
 import type { JsFixedArgument } from '../js-fixed-text.js';
+import type { JsInMemoryMapWrite } from '../js-in-memory-map.js';
 import { PythonDerivedArguments } from '../python-derived-arguments.js';
 import { isRustChannelEntry } from '../rust-channel-entry.js';
 
@@ -123,9 +124,19 @@ function isModuleLevelFunction(method: MethodInfo, lines: string[]): boolean {
   return !/^\s/.test(first);
 }
 
+const exportBindingCache = new WeakMap<string[], { text: string; exported: Map<string, boolean> }>();
+
+/** Does the module export `exportName`? Answered once per file and name: each flow asks. */
 function jsTsExportBinding(exportName: string, lines: string[]): boolean {
+  let known = exportBindingCache.get(lines);
+  if (!known) exportBindingCache.set(lines, known = { text: lines.join('\n'), exported: new Map() });
+  let answer = known.exported.get(exportName);
+  if (answer === undefined) known.exported.set(exportName, answer = hasJsTsExportBinding(exportName, lines, known.text));
+  return answer;
+}
+
+function hasJsTsExportBinding(exportName: string, lines: string[], text: string): boolean {
   const esc = exportName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const text = lines.join('\n');
   const first = lines.find(l => /^\s*(?:export|function|const|async)/.test(l)) ?? '';
   if (/^export\s+(?:default\s+)?(?:async\s+)?(?:function\b|(?:const|let|var)\s+)/.test(first.trimStart()) &&
       new RegExp(`\\b${esc}\\b`).test(first)) {
@@ -465,7 +476,12 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
   readonly name = 'param-source-flow-gate';
   readonly category = 'security' as const;
 
-  constructor(private readonly keepParamSourcedFlows: boolean, private readonly jsFixedArgument?: JsFixedArgument) {}
+  constructor(
+    private readonly keepParamSourcedFlows: boolean,
+    private readonly jsFixedArgument?: JsFixedArgument,
+    /** JS/TS: is a `set` on this row (from 0) one of a Map in memory (#2064, #2095)? */
+    private readonly jsInMemoryMapWrite?: JsInMemoryMapWrite,
+  ) {}
 
   run(ctx: PassContext): ParamSourceFlowGateResult {
     const result: ParamSourceFlowGateResult = { applied: false, dropped: 0, droppedBySinkType: {} };
@@ -508,8 +524,21 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
     // line; those handlers are judged below by which parameters they bind.
     const realSourceLines = new Set<number>();
     const sources = ctx.hasResult('sink-filter') ? ctx.getResult<SinkFilterResult>('sink-filter').sources : [];
+    // JS/TS: `const read = rel => fs.readFileSync(join(ROOT, rel))` has both on one
+    // line, but what the call reads is not the path it was opened with.
+    const jsLike = ctx.language === 'javascript' || ctx.language === 'typescript';
+    const pathSinks = !jsLike || !ctx.hasResult('sink-filter') ? []
+      : ctx.getResult<SinkFilterResult>('sink-filter').sinks.filter(k => k.type === 'path_traversal' && k.method);
+    const readBySink = (s: TaintSource): boolean => {
+      const onLine = s.type === 'file_input' ? pathSinks.filter(k => k.line === s.line) : [];
+      // `for (const p of key.split(',')) read(p)`: the line itself makes the path, and no flow by lines shows from what.
+      return onLine.length === 1 && (s.location ?? '').includes(`${onLine[0]!.method}()`)
+        && !/\bfor\s{0,9}(?:await\s{0,9})?\(\s{0,9}(?:const|let|var)\s/.test(lines[s.line - 1] ?? '');
+    };
+    const readLines = new Set<number>();
     for (const s of sources) {
-      if (s.type !== 'interprocedural_param' && !isPythonWebParamSource(s)) realSourceLines.add(s.line);
+      if (s.type === 'interprocedural_param' || isPythonWebParamSource(s)) continue;
+      if (readBySink(s)) readLines.add(s.line); else realSourceLines.add(s.line);
     }
 
     // Python FastAPI route handlers and webargs views: the request-bound
@@ -529,6 +558,19 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
 
     // Computed on first need: most files have no parameter-only flow.
     let fed: RealFedParams | undefined;
+    const owners = new Map<MethodInfo, TypeInfo | null>();
+    const paramSources = new Map<number, TaintSource[]>();
+    for (const s of sources) {
+      if (s.type !== 'interprocedural_param') continue;
+      const row = paramSources.get(s.line);
+      if (row) row.push(s);
+      else paramSources.set(s.line, [s]);
+    }
+    const enclosing = new Map<number, MethodInfo | undefined>();
+    const methodAt = (line: number): MethodInfo | undefined => {
+      if (!enclosing.has(line)) enclosing.set(line, enclosingMethod(methods, line));
+      return enclosing.get(line);
+    };
     const fedByRealSource = (f: TaintFlowInfo, m: MethodInfo): boolean => {
       // The CWE-668 escape fallback names no concrete sink; a fed parameter
       // does not make it more than a hint, so it stays gated.
@@ -536,7 +578,8 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       if (f.sink_type === 'sql_injection' && this.onlyGivenFixed(ctx, f, m)) return false;
       fed ??= realFedParams(ctx, sources);
       if (fed.params.size === 0) return false;
-      const owner = ctx.graph.ir.types.find(t => t.methods.includes(m));
+      let owner = owners.get(m);
+      if (owner === undefined) owners.set(m, owner = ctx.graph.ir.types.find(t => t.methods.includes(m)) ?? null);
       // A constructor is invoked through its class name (`new C(…)`, `C(…)`).
       const isCtor = (m.name === 'constructor' || m.name === '__init__') && !!owner;
       const callee = isCtor && owner ? owner.name : m.name;
@@ -554,8 +597,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       const head = f.path[0]?.variable;
       const named = m.parameters.findIndex(p => p.name === head);
       if (named >= 0) return feeds(named);
-      for (const s of sources) {
-        if (s.line !== f.source_line || s.type !== 'interprocedural_param') continue;
+      for (const s of paramSources.get(f.source_line) ?? []) {
         if (FIELD_CARRIED_SOURCE.test(s.location ?? '')) {
           if (owner && fed.classes.has(owner.name)) return true;
           continue;
@@ -575,9 +617,11 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
     // `taint.flows` after the pipeline.
     let w = 0;
     for (const f of flows) {
-      let keep = true;
-      if (f.source_type === 'interprocedural_param' && !realSourceLines.has(f.source_line)) {
-        const m = enclosingMethod(methods, f.source_line);
+      let keep = !(f.source_type === 'file_input' && f.sink_type === 'path_traversal' && f.source_line === f.sink_line
+        && readLines.has(f.source_line) && !realSourceLines.has(f.source_line));
+      if (f.source_type === 'interprocedural_param' && !realSourceLines.has(f.source_line)
+        && (f.sink_type === 'path_traversal' || !readLines.has(f.source_line))) {
+        const m = methodAt(f.source_line);
         const bound = m !== undefined ? pyWebHandlerParams(m) : undefined;
         if (bound) {
           const head = f.path[0]?.variable;
@@ -594,7 +638,9 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
           // cognium-dev #900: library entry points that write caller-controlled
           // values into a shared cache (CWE-524) are real defects, not speculative
           // prompt/SSRF mirrors — keep the default path without speculativeParamSources.
-          f.sink_type === 'cache_poisoning' ||
+          // A Map in memory that a parameter is written to is ordinary bookkeeping
+          // (#2064, #2095); request data written to one is kept above and as a real source.
+          (f.sink_type === 'cache_poisoning' && !this.jsInMemoryMapWrite?.(f.sink_line - 1)) ||
           (m !== undefined && isExportedShellIntakeHandler(m, f, ctx.language, lines))
           );
         }

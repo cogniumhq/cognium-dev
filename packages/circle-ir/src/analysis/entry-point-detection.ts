@@ -301,6 +301,12 @@ const TIER_1_BY_SUPERTYPE: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['ChannelInboundHandlerAdapter', new Set(['channelRead', 'channelReadComplete'])],
   ['ChannelDuplexHandler', new Set(['channelRead', 'channelReadComplete'])],
   ['NettyRequestProcessor', new Set(['process'])],
+  // Web socket messages: `MessageHandler.Whole<T>` / `.Partial<T>` of the
+  // Jakarta API, and Spring's handlers.
+  ['Whole', new Set(['onMessage'])],
+  ['TextWebSocketHandler', new Set(['handleTextMessage', 'handleMessage'])],
+  ['BinaryWebSocketHandler', new Set(['handleBinaryMessage', 'handleMessage'])],
+  ['AbstractWebSocketHandler', new Set(['handleTextMessage', 'handleBinaryMessage', 'handleMessage'])],
   // XStream deserialization converters (#224 — CVE-2020-26217,
   // CVE-2021-21345). The xstream deserializer invokes `unmarshal`
   // with attacker-controlled `HierarchicalStreamReader` state whenever

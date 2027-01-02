@@ -19,6 +19,9 @@ import type { CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
+import { uploadedFileFlows } from '../python-uploaded-files.js';
+import { queryObjectFieldFlows } from '../js-query-object-fields.js';
+import { javaHandlerFlows } from '../java-spring-handlers.js';
 import { findJavaSpringReturnXSSSinks, JS_TAINTED_PATTERNS } from './language-sources-pass.js';
 import { findJsNestReturnSinks } from '../js-nest-return-sinks.js';
 import { jsInlineReadOutsideSanitizerCalls, jsRequestObjects, jsSinkCallParts, jsSourceNames, expressionFullyWrappedBySanitizer, identifierOutsideSanitizerCalls, identifierOutsideSanitizerCallsInText, isJsLoopSource, isJsNumericConversion, isValuePreservingSanitizer, jsOperandDroppedFinder, jsRawReachFinder, propagateTaint, rawValueReachesThroughCompound, updateSanitizers, withValueSpanSanitizers } from '../taint-propagation.js';
@@ -41,9 +44,11 @@ import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
 import { jsMapCallbackHtmlEscapesCollection } from '../js-html-escape-helper.js';
 import { jsPointFreeSanitizers } from '../taint-matcher.js';
+import { pythonServerReads } from '../python-server-requests.js';
 import { boundQueryCalls, callsDecidingSink } from '../bound-query.js';
 import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
-import { jsDomHrefFlows } from '../js-dom-href-writes.js';
+import { jsDomHrefFlows, jsDomInputHrefFlows } from '../js-dom-href-writes.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import type { JsOtherVariable } from '../js-other-variable.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
@@ -263,13 +268,18 @@ function pythonAliasCoverage(
   const covered = new Map<string, Set<string>>();
   if (sanitizers.length === 0 || aliases.size === 0) return covered;
   const sanitizersByLine = new Map<number, TaintSanitizer[]>();
-  for (const s of sanitizers) sanitizersByLine.set(s.line, [...(sanitizersByLine.get(s.line) ?? []), s]);
+  for (const s of sanitizers) {
+    const sameLine = sanitizersByLine.get(s.line);
+    if (sameLine) sameLine.push(s);
+    else sanitizersByLine.set(s.line, [s]);
+  }
 
   /** Tainted names so far with what they are sanitised for; `null` is not tainted. */
   const state = new Map<string, Set<string> | null>();
   const indentOf = new Map<string, number>();
   const NONE: ReadonlySet<string> = new Set();
   const settled = new Set<string>();
+  const serverReads = pythonServerReads(codeLines.join('\n'));
 
   for (let line = startLine; line <= Math.min(endLine, codeLines.length); line++) {
     const text = codeLines[line - 1]!;
@@ -288,7 +298,7 @@ function pythonAliasCoverage(
 
     /** Coverage of what `expr` reads; `null` when it reads nothing tainted. */
     const read = (expr: string): ReadonlySet<string> | null => {
-      if (pythonReadsRequest(expr)) return NONE;
+      if (pythonReadsRequest(expr) || serverReads(line - 1).some(r => r.pattern.test(expr))) return NONE;
       let all: Set<string> | null = null;
       for (const n of new Set(maskStringLiteralsForTokenScan(expr).match(/[\p{L}\p{N}_]+/gu) ?? [])) {
         if (n === name && !state.has(n)) continue;
@@ -1009,6 +1019,45 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       }
     }
 
+    // Supplement: a redirect named in the returned view, and an address opened
+    // through `URL.openStream()`: neither is an argument of a call.
+    if (ctx.language === 'java' && typeof ctx.code === 'string') {
+      for (const rx of javaHandlerFlows(ctx.code, types, graph.ir.calls, sources)) {
+        if (constProp.unreachableLines.has(rx.sinkLine)) continue;
+        const sink = sinks.find(sk => sk.line === rx.sinkLine && sk.type === rx.type);
+        const src = sources.filter(sc => sc.line === rx.sourceLine && sc.type !== 'interprocedural_param')
+          .sort((a, b) => Number(b.variable === rx.variable) - Number(a.variable === rx.variable))[0];
+        if (!sink || !src) continue;
+        pushIfNew({
+          source_line: src.line,
+          sink_line: rx.sinkLine,
+          source_type: src.type,
+          sink_type: rx.type,
+          path: [
+            { variable: rx.variable, line: src.line, type: 'source' as const },
+            { variable: rx.variable, line: rx.sinkLine, type: 'sink' as const },
+          ],
+          confidence: (src.confidence ?? 1) * (sink.confidence ?? 1),
+          sanitized: false,
+        });
+      }
+    }
+
+    // Supplement: an uploaded file that is saved, opened again and parsed.
+    if (ctx.language === 'python' && typeof ctx.code === 'string') {
+      for (const f of uploadedFileFlows(ctx.code, types, sources, sinks)) {
+        if (!constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
+      }
+    }
+
+    // Supplement: a request value set as a field of the object that a document
+    // database is asked with.
+    if ((ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string') {
+      for (const f of queryObjectFieldFlows(ctx.code, sources, sinks)) {
+        if (!constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
+      }
+    }
+
     // Supplement: NestJS handler return-as-body XSS and `@Redirect()` url
     // flows. As for Spring above, the sink LanguageSourcesPass synthesises at
     // the `return` has no call to match arguments against.
@@ -1297,6 +1346,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         const known = flows.some(g => g.sink_type === 'xss' && g.sink_line === f.sink_line && !g.sanitized);
         if (!known && !constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
       }
+      for (const f of jsDomInputHrefFlows(ctx.code, sources, sinks, sanitizers)) {
+        if (!constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
+      }
     }
 
     // Supplement: Go package-scope var flows (cognium-dev #243).
@@ -1348,7 +1400,21 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // (`session.setAttribute`), so that flow from the variable stays.
     const sanitizedNames = constProp.sanitizedVars;
     const sanitizedUncovered = constProp.sanitizedVarUncovered;
+    const hrefJsSchemeLines =
+      (ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string'
+        ? ctx.code.split('\n')
+        : undefined;
     let finalFlows = sanitizedNames.size === 0 ? flows : flows.filter(f => {
+      // #2036 / #2044: `encodeURIComponent` on a `javascript:` href does not
+      // neutralize script execution; const-prop still marks the form field var
+      // sanitized for xss when the encoder wraps only part of the RHS.
+      if (
+        f.sink_type === 'xss' &&
+        hrefJsSchemeLines &&
+        jsHrefAssignmentPinsJavascriptScheme(hrefJsSchemeLines[f.sink_line - 1] ?? '')
+      ) {
+        return true;
+      }
       if (f.path.length === 0) return true;
       const sourceVar = f.path[0].variable;
       if (!sourceVar) return true;
@@ -1422,14 +1488,29 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       let walkSans: typeof sanitizersByLine | undefined;
       const walkSanitizers = (): typeof sanitizersByLine =>
         (walkSans ??= jsCodeLines ? withValueSpanSanitizers(graph, line => jsCodeLines[line - 1], sanitizersByLine) : sanitizersByLine);
+      // The defs of one backward walk by line; the walk of a def is shared by all its flows.
+      const visitedByLine = new WeakMap<ReadonlySet<number>, Map<number, DFGDef[]>>();
+      const visitedDefsAt = (visited: ReadonlySet<number>, line: number): readonly DFGDef[] => {
+        let byLine = visitedByLine.get(visited);
+        if (!byLine) {
+          visitedByLine.set(visited, byLine = new Map());
+          for (const id of visited) {
+            const def = graph.defById.get(id);
+            if (!def) continue;
+            const row = byLine.get(def.line);
+            if (row) row.push(def);
+            else byLine.set(def.line, [def]);
+          }
+        }
+        return byLine.get(line) ?? [];
+      };
       // True unless every def at `line` among `visited` is provably off this
       // flow: not a variable on its path, and a complete backward walk from it
       // never reaches `sourceLine`.
       const sanitizedDefOnFlow = (visited: ReadonlySet<number>, line: number, f: TaintFlowInfo): boolean => {
         let sawDef = false;
-        for (const id of visited) {
-          const def = graph.defById.get(id);
-          if (!def || def.line !== line) continue;
+        for (const def of visitedDefsAt(visited, line)) {
+          const id = def.id;
           sawDef = true;
           if (f.path.some(step => step.variable === def.variable)) return true;
           const back = walkBackwardDefs(id, graph.chainsByToDef, graph.defById, { maxHops: 32 });
@@ -1502,8 +1583,13 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
           return false;
         }
         if (sansAtSink && sansAtSink.length > 0) {
+          const hrefPinsJs =
+            f.sink_type === 'xss' &&
+            codeLines !== undefined &&
+            jsHrefAssignmentPinsJavascriptScheme(codeLines[f.sink_line - 1] ?? '');
           for (const san of sansAtSink) {
             if (!sanitizerCoversSink(san, f.sink_type)) continue;
+            if (hrefPinsJs && isValuePreservingSanitizer(san)) continue;
             // A sanitizer on the sink line covers its own operand. A raw
             // source operand beside it still flows (#641).
             const sinkVar = f.path.length > 0 ? f.path[f.path.length - 1].variable : undefined;
@@ -1616,6 +1702,16 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
               // #1778: so is a value-preserving sanitizer (`x.replace(/[^a-z]/g, '')`)
               // when another operand of the value carries the raw taint past it.
               if ((isJsNumericConversion(san) || isValuePreservingSanitizer(san)) && rawReachesPastConversion()) continue;
+              // #2036 / #2044: encoder on an earlier line must not clear a
+              // `javascript:` href assignment at the sink.
+              if (
+                (isJsNumericConversion(san) || isValuePreservingSanitizer(san)) &&
+                f.sink_type === 'xss' &&
+                codeLines &&
+                jsHrefAssignmentPinsJavascriptScheme(codeLines[f.sink_line - 1] ?? '')
+              ) {
+                continue;
+              }
               return false;
             }
           }
@@ -3709,6 +3805,89 @@ function csharpAssignInConditionalBlock(lines: string[], idx: number): boolean {
   return false;
 }
 
+// String-literal sub-pattern: double-quoted, single-quoted, or backtick.
+const STRING_LITERAL =
+  `(?:"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|'[^'\\\\]*(?:\\\\.[^'\\\\]*)*'|\`[^\`\\\\]*(?:\\\\.[^\`\\\\]*)*\`)`;
+
+/** A line that gives a variable a string literal; `guarded` when it does so below an `if` on the line. */
+interface LiteralReassignment { at: number; guarded: boolean }
+
+interface LiteralAssignmentIndex {
+  code: string;
+  /** Lines with a statement `x = "literal"`, by name. */
+  naked: Map<string, Set<number>>;
+  /** Statements that start with `case` or `default`, and `if` lines, that assign some string. */
+  cases: Array<{ at: number; text: string }>;
+  ifs: number[];
+  byVariable: Map<string, LiteralReassignment[]>;
+}
+
+let literalAssignmentIndex: LiteralAssignmentIndex | undefined;
+
+/**
+ * Every line of the file that gives `variable` a string literal, in order. The
+ * file is read once and each name once: a large file asks for every pair of a
+ * source and a sink.
+ */
+function literalReassignments(code: string, variable: string): LiteralReassignment[] {
+  const lines = splitLinesCached(code);
+  if (literalAssignmentIndex?.code !== code) {
+    const index: LiteralAssignmentIndex = { code, naked: new Map(), cases: [], ifs: [], byVariable: new Map() };
+    // (1) Naked literal reassignment, anchored at start of line.
+    //     Accepts `=` and `:=` (Go).
+    const reNaked = new RegExp(`^\\s*([A-Za-z_]\\w*)\\s*(?::?=)\\s*${STRING_LITERAL}\\s*(?:;\\s*)?$`);
+    lines.forEach((line, at) => {
+      if (!/=\s*["'`]/.test(line)) return;
+      if (/^\s*if\b/.test(line)) index.ifs.push(at);
+      // cognium-dev#475: `var v = input; v = "const";` on one line — only the
+      // trailing statement is a literal kill, not the whole physical line.
+      for (const text of [line, ...line.split(';').map(part => part.trim())]) {
+        if (!/=\s*["'`]/.test(text)) continue;
+        const name = reNaked.exec(text)?.[1];
+        if (name) {
+          const found = index.naked.get(name);
+          if (found) found.add(at);
+          else index.naked.set(name, new Set([at]));
+        }
+        if (/^\s*(?:case\b|default\s*:)/.test(text)) index.cases.push({ at, text });
+      }
+    });
+    literalAssignmentIndex = index;
+  }
+  const { naked, cases, ifs, byVariable } = literalAssignmentIndex;
+  const known = byVariable.get(variable);
+  if (known) return known;
+  const found = new Map<number, LiteralReassignment>();
+  for (const at of naked.get(variable) ?? []) found.set(at, { at, guarded: false });
+  // (2) Switch-case / default literal reassignment (Java/JS/TS/Go).
+  //     Matches single-line forms like:
+  //       `case "daily":  cmd = "/usr/bin/report-daily";  break;`
+  //       `default:       cmd = "/usr/bin/report-default"; break;`
+  //     The fall-through `break;` is optional. Used by cognium-dev #101
+  //     to suppress the switch→constant FP corpus.
+  const reSwitchCase = new RegExp(
+    `^\\s*(?:case\\b.*?|default\\s*):\\s*${variable}\\s*=\\s*${STRING_LITERAL}\\s*;?\\s*(?:break\\s*;?)?\\s*$`,
+  );
+  for (const { at, text } of cases) {
+    if (!found.has(at) && text.includes(variable) && reSwitchCase.test(text)) found.set(at, { at, guarded: false });
+  }
+  // (3) Single-line allowlist guard with literal fallback. We accept any
+  //     line that begins with an `if` and ends with `var = "literal"` on
+  //     the same line. This matches Java's
+  //     `if (!COLUMNS.contains(col)) col = "name";` and equivalents,
+  //     including Python's `if col not in COLUMNS: col = "name"`. Greedy
+  //     `.*` (not `.*?`) tolerates nested parentheses in the guard
+  //     condition without needing a full expression parser.
+  const reGuarded = new RegExp(`^\\s*if\\b.*\\b${variable}\\s*=\\s*${STRING_LITERAL}\\s*;?\\s*$`);
+  for (const at of ifs) {
+    const line = lines[at]!;
+    if (line.includes(variable) && reGuarded.test(line)) found.set(at, { at, guarded: true });
+  }
+  const all = [...found.values()].sort((a, b) => a.at - b.at);
+  byVariable.set(variable, all);
+  return all;
+}
+
 function isReassignedToLiteralBetween(
   code: string,
   variable: string,
@@ -3724,49 +3903,9 @@ function isReassignedToLiteralBetween(
   const lines = splitLinesCached(code);
   const lo = Math.max(0, srcLine); // line numbers are 1-based; lines[] 0-based.
   const hi = Math.min(lines.length, sinkLine - 1);
-  // String-literal sub-pattern: double-quoted, single-quoted, or backtick.
-  const strLit =
-    `(?:"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"|'[^'\\\\]*(?:\\\\.[^'\\\\]*)*'|\`[^\`\\\\]*(?:\\\\.[^\`\\\\]*)*\`)`;
-  // (1) Naked literal reassignment, anchored at start of line.
-  //     Accepts `=` and `:=` (Go).
-  const reNaked = new RegExp(
-    `^\\s*${variable}\\s*(?::?=)\\s*${strLit}\\s*;?\\s*$`,
-  );
-  // (2) Single-line allowlist guard with literal fallback. We accept any
-  //     line that begins with an `if` and ends with `var = "literal"` on
-  //     the same line. This matches Java's
-  //     `if (!COLUMNS.contains(col)) col = "name";` and equivalents,
-  //     including Python's `if col not in COLUMNS: col = "name"`. Greedy
-  //     `.*` (not `.*?`) tolerates nested parentheses in the guard
-  //     condition without needing a full expression parser.
-  const reGuarded = new RegExp(
-    `^\\s*if\\b.*\\b${variable}\\s*=\\s*${strLit}\\s*;?\\s*$`,
-  );
-  // (3) Switch-case / default literal reassignment (Java/JS/TS/Go).
-  //     Matches single-line forms like:
-  //       `case "daily":  cmd = "/usr/bin/report-daily";  break;`
-  //       `default:       cmd = "/usr/bin/report-default"; break;`
-  //     The fall-through `break;` is optional. Used by cognium-dev #101
-  //     to suppress the switch→constant FP corpus.
-  const reSwitchCase = new RegExp(
-    `^\\s*(?:case\\b.*?|default\\s*):\\s*${variable}\\s*=\\s*${strLit}\\s*;?\\s*(?:break\\s*;?)?\\s*$`,
-  );
-  const lineHasNakedLiteralReassign = (line: string) => {
-    if (reNaked.test(line) || reSwitchCase.test(line)) return true;
-    // cognium-dev#475: `var v = input; v = "const";` on one line — only the
-    // trailing statement is a literal kill, not the whole physical line.
-    for (const seg of line.split(';')) {
-      const t = seg.trim();
-      if (!t) continue;
-      if (reNaked.test(t) || reSwitchCase.test(t)) return true;
-    }
-    return false;
-  };
-  for (let i = lo; i < hi; i++) {
-    const line = lines[i];
-    if (!line) continue;
-    const guarded = reGuarded.test(line);
-    if (!guarded && !lineHasNakedLiteralReassign(line)) continue;
+  const strLit = STRING_LITERAL;
+  for (const { at: i, guarded } of literalReassignments(code, variable)) {
+    if (i < lo || i >= hi) continue;
     // `if not v: v = "/home"` only replaces an empty value; the tainted one
     // passes the `if` unchanged (Python, Go).
     if (defaultValueBranchKeepsTaint(lines, i, variable, srcLine, sinkLine, language)) continue;
@@ -4060,6 +4199,28 @@ function matchingCloseParen(lineText: string, openParenIndex: number): number {
 }
 
 /**
+ * The start line of the outermost of `ranges` around a line, -1 for none. Asked
+ * for each source and sink pair of a file, so each line is looked up once.
+ */
+function outermostStart(ranges: ReadonlyArray<readonly [number, number]>): (line: number) => number {
+  const starts = new Map<number, number>();
+  return (line) => {
+    const known = starts.get(line);
+    if (known !== undefined) return known;
+    let best = -1;
+    let bestSpan = -1;
+    for (const [start, end] of ranges) {
+      if (line >= start && line <= end && end - start > bestSpan) {
+        best = start;
+        bestSpan = end - start;
+      }
+    }
+    starts.set(line, best);
+    return best;
+  };
+}
+
+/**
  * #1660 — a JS/TS flow whose source and sink sit in two disjoint functions
  * is kept only when a class field carries the value. Locals of the same
  * name in sibling functions are different bindings.
@@ -4089,17 +4250,7 @@ function dropJsCrossFunctionLocalFlows(
     }
   }
 
-  const enclosingStart = (line: number): number => {
-    let best = -1;
-    let bestSpan = -1;
-    for (const [start, end] of ranges) {
-      if (line >= start && line <= end && end - start > bestSpan) {
-        best = start;
-        bestSpan = end - start;
-      }
-    }
-    return best;
-  };
+  const enclosingStart = outermostStart(ranges);
 
   return flows.filter((f) => {
     const srcFn = enclosingStart(f.source_line);
@@ -4298,32 +4449,17 @@ function detectExpressionScanFlows(
     language && langs.includes(language) && types
       ? types.flatMap((t) => t.methods.map((m): [number, number] => [m.start_line, m.end_line]))
       : [];
-  const enclosingStart = (ranges: Array<[number, number]>, line: number): number => {
-    let best = -1;
-    let bestSpan = -1;
-    for (const [start, end] of ranges) {
-      if (line >= start && line <= end && end - start > bestSpan) { best = start; bestSpan = end - start; }
-    }
-    return best;
-  };
-
   const goFnRanges = methodRanges(['go']);
-  const goFnStart = (line: number): number => enclosingStart(goFnRanges, line);
+  const goFnStart = outermostStart(goFnRanges);
   const pyFnRanges = methodRanges(['python']);
-  // Asked for each source and sink pair of the file, so each line is looked up once.
-  const pyFnStarts = new Map<number, number>();
-  const pyFnStart = (line: number): number => {
-    let start = pyFnStarts.get(line);
-    if (start === undefined) pyFnStarts.set(line, (start = enclosingStart(pyFnRanges, line)));
-    return start;
-  };
+  const pyFnStart = outermostStart(pyFnRanges);
 
   // cognium-dev#530 — the same gate for C#, used by the builder seeding below.
   // Available only since #539 made C# method ranges actually populate; before
   // that `types[].methods` was empty for any file with a `#if` directive, which
   // is every Juliet C# file.
   const csFnRanges = methodRanges(['csharp']);
-  const csFnStart = (line: number): number => enclosingStart(csFnRanges, line);
+  const csFnStart = outermostStart(csFnRanges);
 
   let jsFnRanges = methodRanges(['javascript', 'typescript']);
   if (
@@ -4333,7 +4469,7 @@ function detectExpressionScanFlows(
   ) {
     jsFnRanges = buildJsTsFunctionRangesFromSource(code);
   }
-  const jsFnStart = (line: number): number => enclosingStart(jsFnRanges, line);
+  const jsFnStart = outermostStart(jsFnRanges);
   const jsFieldNames = new Set<string>();
   const jsModuleVars = new Set<string>();
   if (language === 'javascript' || language === 'typescript') {

@@ -242,28 +242,64 @@ function handlerDeclStarts(code: string, allowBrace: boolean): number[] {
   return out;
 }
 
-function namedHandlerParamList(code: string, localName: string): string | undefined {
-  const id = localName.replace(/[$]/g, '\\$&');
-  const fnPat = new RegExp(
-    String.raw`^${EXPORT_PREFIX}(?:async\s+)?function\s+${id}\s*\(([^)]*)\)`,
-  );
-  const funExprPat = new RegExp(
-    String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?function\s*\*?\s*\(([^)]*)\)`,
-  );
-  const arrowPat = new RegExp(
-    String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
-  );
-  const captureAt = (declStart: number, re: RegExp): string | undefined => re.exec(code.slice(declStart))?.[1];
+interface NamedHandlerDecl {
+  /** Offset of the declaration start. */
+  at: number;
+  params: string;
+}
 
+/**
+ * Named handler declarations of one file, read once (#2031): looking each
+ * referenced name up here replaces a scan of every declaration start per name.
+ * Each list keeps the declarations in source order, so the first match is the
+ * one the earlier per-name scans returned.
+ */
+interface NamedHandlerIndex {
+  /** `function h(…)` declarations, also after `{`. */
+  fn: Map<string, NamedHandlerDecl[]>;
+  /** `const h = function (…)` and `const h = (…) =>` declarations. */
+  expr: Map<string, Array<NamedHandlerDecl & { arrow: boolean }>>;
+}
+
+const FN_DECL = new RegExp(
+  String.raw`^${EXPORT_PREFIX}(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)`,
+);
+const FUN_EXPR_DECL = new RegExp(
+  String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function(?:\s*\*)?\s*\(([^)]*)\)`,
+);
+const ARROW_DECL = new RegExp(
+  String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
+);
+
+function namedHandlerIndex(code: string): NamedHandlerIndex {
+  const fn = new Map<string, NamedHandlerDecl[]>();
+  const expr = new Map<string, Array<NamedHandlerDecl & { arrow: boolean }>>();
+  const push = <T>(map: Map<string, T[]>, name: string, value: T): void => {
+    const list = map.get(name);
+    if (list) list.push(value);
+    else map.set(name, [value]);
+  };
   for (const start of handlerDeclStarts(code, true)) {
-    const params = captureAt(start, fnPat);
-    if (params) return params;
+    const m = FN_DECL.exec(code.slice(start));
+    if (m) push(fn, m[1]!, { at: start, params: m[2]! });
   }
   for (const start of handlerDeclStarts(code, false)) {
-    const params = captureAt(start, funExprPat) ?? captureAt(start, arrowPat);
-    if (params) return params;
+    const text = code.slice(start);
+    const f = FUN_EXPR_DECL.exec(text);
+    if (f) {
+      push(expr, f[1]!, { at: start, params: f[2]!, arrow: false });
+      continue;
+    }
+    const a = ARROW_DECL.exec(text);
+    if (a) push(expr, a[1]!, { at: start, params: a[2]!, arrow: true });
   }
-  return undefined;
+  return { fn, expr };
+}
+
+function namedHandlerParamList(index: NamedHandlerIndex, localName: string): string | undefined {
+  const fn = index.fn.get(localName)?.find(d => d.params);
+  if (fn) return fn.params;
+  return index.expr.get(localName)?.find(d => d.params)?.params;
 }
 
 export interface ExpressHandlerRequestParam {
@@ -358,23 +394,15 @@ function expressionArrowBodyEnd(code: string, from: number): number {
 /** `const h = (q, r) => expr` — no `{` body for {@link functionBodies}. */
 function expressionArrowNamedHandler(
   code: string,
+  index: NamedHandlerIndex,
+  starts: readonly number[],
   localName: string,
   params: string,
 ): { startLine: number; endLine: number } | undefined {
   const norm = normalizeParamList(params);
-  const id = localName.replace(/[$]/g, '\\$&');
-  const re = new RegExp(
-    String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>`,
-  );
-  let matchIndex: number | undefined;
-  for (const declStart of handlerDeclStarts(code, false)) {
-    const m = re.exec(code.slice(declStart));
-    if (!m?.[1] || normalizeParamList(m[1]) !== norm) continue;
-    matchIndex = declStart + m.index!;
-    break;
-  }
-  if (matchIndex === undefined) return undefined;
-  const starts = lineStarts(code);
+  const decl = index.expr.get(localName)?.find(d => d.arrow && d.params && normalizeParamList(d.params) === norm);
+  if (!decl) return undefined;
+  const matchIndex = decl.at;
   const startLine = lineOf(starts, matchIndex);
   const afterArrow = code.indexOf('=>', matchIndex) + 2;
   const endPos = expressionArrowBodyEnd(code, afterArrow);
@@ -382,29 +410,38 @@ function expressionArrowNamedHandler(
   return { startLine, endLine: Math.max(startLine, endLine) };
 }
 
-function handlerBodyForNamedRef(
+const FN_DECL_BEFORE = new RegExp(String.raw`^${EXPORT_PREFIX}(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(`);
+const ARROW_DECL_BEFORE = new RegExp(
+  String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?(?:function(?:\s*\*)?\s*\(|\([^)]*\)\s*=>|\w+\s*=>)`,
+);
+
+/**
+ * Function bodies by the name declared just before them (#2031), read once per
+ * file: the text before each body is read one time instead of once per name.
+ */
+function namedHandlerBodies(
   masked: string,
   bodies: ReturnType<typeof functionBodies>,
-  localName: string,
-  params: string,
-): ReturnType<typeof functionBodies>[number] | undefined {
-  const norm = normalizeParamList(params);
-  const id = localName.replace(/[$]/g, '\\$&');
-  const fnDecl = new RegExp(String.raw`^${EXPORT_PREFIX}(?:async\s+)?function\s+${id}\s*\(`);
-  const arrowDecl = new RegExp(
-    String.raw`^${EXPORT_PREFIX}(?:const|let|var)\s+${id}\s*=\s*(?:async\s+)?(?:function\s*\*?\s*\(|\([^)]*\)\s*=>|\w+\s*=>)`,
-  );
+): Map<string, Array<ReturnType<typeof functionBodies>[number]>> {
+  const out = new Map<string, Array<ReturnType<typeof functionBodies>[number]>>();
   for (const b of bodies) {
-    if (normalizeParamList(b.params) !== norm) continue;
     const before = masked.slice(Math.max(0, b.open - 400), b.open);
-    if (
-      handlerDeclStarts(before, true).some((start) => fnDecl.test(before.slice(start))) ||
-      handlerDeclStarts(before, false).some((start) => arrowDecl.test(before.slice(start)))
-    ) {
-      return b;
+    const names = new Set<string>();
+    for (const start of handlerDeclStarts(before, true)) {
+      const m = FN_DECL_BEFORE.exec(before.slice(start));
+      if (m) names.add(m[1]!);
+    }
+    for (const start of handlerDeclStarts(before, false)) {
+      const m = ARROW_DECL_BEFORE.exec(before.slice(start));
+      if (m) names.add(m[1]!);
+    }
+    for (const n of names) {
+      const list = out.get(n);
+      if (list) list.push(b);
+      else out.set(n, [b]);
     }
   }
-  return undefined;
+  return out;
 }
 
 /**
@@ -413,6 +450,14 @@ function handlerBodyForNamedRef(
  * are the same client data as on `req`.
  */
 export function expressHandlerRequestParams(code: string, maskedCode?: string): ExpressHandlerRequestParam[] {
+  // Asked several times for one file, and per line of it.
+  if (lastParams?.code !== code) lastParams = { code, params: readHandlerRequestParams(code, maskedCode) };
+  return lastParams.params;
+}
+
+let lastParams: { code: string; params: ExpressHandlerRequestParam[] } | undefined;
+
+function readHandlerRequestParams(code: string, maskedCode?: string): ExpressHandlerRequestParam[] {
   const masked = maskedCode ?? maskLiterals(code);
   if (!/\.\s*(?:get|post|put|patch|delete|all|head|options|use)\s*\(/.test(code)) return [];
   const starts = lineStarts(code);
@@ -436,18 +481,23 @@ export function expressHandlerRequestParams(code: string, maskedCode?: string): 
     if (name) add(name, fn.startLine, fn.endLine);
   }
 
-  for (const ref of regs.refs) {
-    const local = ref.includes('.') ? ref.slice(ref.lastIndexOf('.') + 1) : ref;
-    const params = namedHandlerParamList(masked, local);
+  // One middleware is often named in every route of a file.
+  const locals = new Set(regs.refs.map((ref) => ref.slice(ref.lastIndexOf('.') + 1)));
+  const decls = locals.size > 0 ? namedHandlerIndex(masked) : undefined;
+  let namedBodies: ReturnType<typeof namedHandlerBodies> | undefined;
+  for (const local of locals) {
+    const params = namedHandlerParamList(decls!, local);
     if (!params) continue;
     const name = aliasedExpressRequestParam(params);
     if (!name) continue;
-    const fn = handlerBodyForNamedRef(masked, bodies, local, params);
+    namedBodies ??= namedHandlerBodies(masked, bodies);
+    const norm = normalizeParamList(params);
+    const fn = namedBodies.get(local)?.find(b => normalizeParamList(b.params) === norm);
     if (fn) {
       add(name, fn.startLine, fn.endLine);
       continue;
     }
-    const expr = expressionArrowNamedHandler(masked, local, params);
+    const expr = expressionArrowNamedHandler(masked, decls!, starts, local, params);
     if (expr) add(name, expr.startLine, expr.endLine);
   }
 

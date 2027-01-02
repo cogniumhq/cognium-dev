@@ -4,7 +4,7 @@
 
 import type { Node, Tree } from 'web-tree-sitter';
 import type { TypeInfo, MethodInfo, ParameterInfo, FieldInfo, SupportedLanguage } from '../../types/index.js';
-import { findNodes, getNodeText, getNodesFromCache, type NodeCache } from '../parser.js';
+import { findNodes, getNodeText, getNodesFromCache, type NodeCache, parentOf } from '../parser.js';
 import { collectCFunctions } from './c-functions.js';
 
 /**
@@ -519,7 +519,7 @@ function enclosingTypePath(node: Node): string[] {
   ]);
   const path: string[] = [];
   // An enum constant's body is declared as a type named after the constant.
-  for (let cur: Node = node, p = node.parent; p; cur = p, p = p.parent) {
+  for (let cur: Node = node, p = parentOf(node); p; cur = p, p = parentOf(p)) {
     if (!DECLS.has(p.type) && !(p.type === 'enum_constant' && p.childForFieldName('body')?.id === cur.id)) continue;
     const n = getIdentifier(p, 'name');
     if (n) path.unshift(n);
@@ -782,7 +782,7 @@ function extractPythonTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
           break;
         }
         if (parent.type === 'module') break;
-        parent = parent.parent;
+        parent = parentOf(parent);
       }
       if (!isInsideClass) {
         topLevelFunctions.push(extractPythonFunctionInfo(func));
@@ -892,7 +892,7 @@ function extractPythonDecorators(node: Node): string[] {
   const decorators: string[] = [];
 
   // Check if this node is wrapped in a decorated_definition
-  const parent = node.parent;
+  const parent = parentOf(node);
   if (parent?.type === 'decorated_definition') {
     for (let i = 0; i < parent.childCount; i++) {
       const child = parent.child(i);
@@ -2171,7 +2171,7 @@ function extractTypeName(node: Node): string {
  * Extract package from ancestor nodes.
  */
 function extractPackageFromAncestors(node: Node): string | null {
-  let current = node.parent;
+  let current = parentOf(node);
   while (current) {
     if (current.type === 'program') {
       const packageDecls = findNodes(current, 'package_declaration');
@@ -2191,7 +2191,7 @@ function extractPackageFromAncestors(node: Node): string | null {
         }
       }
     }
-    current = current.parent;
+    current = parentOf(current);
   }
   return null;
 }
@@ -2577,6 +2577,9 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
   const types: TypeInfo[] = [];
   const root = tree.rootNode;
 
+  const pkg = goPackageName(root);
+  const declared = goMethodsByReceiver(root, cache);
+
   // Extract type declarations (struct and interface)
   const typeDecls = getNodesFromCache(root, 'type_declaration', cache);
   for (const decl of typeDecls) {
@@ -2595,7 +2598,8 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
       if (!isStruct && !isInterface) continue;
 
       const fields: FieldInfo[] = [];
-      const methods: MethodInfo[] = [];
+      // A copy: a type in a function body can repeat the name.
+      const methods = [...(declared.get(name) ?? [])];
 
       if (isStruct) {
         // Extract struct fields from field_declaration_list
@@ -2616,44 +2620,6 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
                 annotations: [],
               });
             }
-          }
-        }
-      }
-
-      // Find methods declared for this type (method_declaration with matching receiver)
-      const methodDecls = getNodesFromCache(root, 'method_declaration', cache);
-      for (const md of methodDecls) {
-        const receiver = md.childForFieldName('receiver');
-        if (!receiver) continue;
-        // The receiver's base type is this type: `(s *Service)`, `(Service)`,
-        // `(s *Set[T])` — not a type whose name merely contains this one.
-        if (goReceiverTypeName(receiver) === name) {
-          const methodNameNode = md.childForFieldName('name');
-          const params = md.childForFieldName('parameters');
-          const result = md.childForFieldName('result');
-          if (methodNameNode) {
-            methods.push({
-              name: getNodeText(methodNameNode),
-              return_type: result ? getNodeText(result) : null,
-              parameters: params ? extractGoParameters(params) : [],
-              annotations: [],
-              modifiers: [],
-              start_line: md.startPosition.row + 1,
-              end_line: md.endPosition.row + 1,
-            });
-          }
-        }
-      }
-
-      // Extract package from package_clause
-      let pkg: string | null = null;
-      const pkgClause = findChildByType(root, 'package_clause');
-      if (pkgClause) {
-        for (let j = 0; j < pkgClause.childCount; j++) {
-          const child = pkgClause.child(j);
-          if (child && child.type === 'package_identifier') {
-            pkg = getNodeText(child);
-            break;
           }
         }
       }
@@ -2711,6 +2677,65 @@ function extractGoTypes(tree: Tree, cache?: NodeCache): TypeInfo[] {
   }
 
   return types;
+}
+
+function goPackageName(root: Node): string | null {
+  const clause = findChildByType(root, 'package_clause');
+  const name = clause && findChildByType(clause, 'package_identifier');
+  return name ? getNodeText(name) : null;
+}
+
+/**
+ * The methods of a Go file by the base type of their receiver: `(s *Service)`,
+ * `(Service)` and `(s *Set[T])` name `Service` and `Set`, not a type whose
+ * name merely contains one of them.
+ */
+function goMethodsByReceiver(root: Node, cache?: NodeCache): Map<string, MethodInfo[]> {
+  const byReceiver = new Map<string, MethodInfo[]>();
+  for (const md of getNodesFromCache(root, 'method_declaration', cache)) {
+    const receiver = md.childForFieldName('receiver');
+    const receiverType = receiver ? goReceiverTypeName(receiver) : undefined;
+    const nameNode = md.childForFieldName('name');
+    if (!receiverType || !nameNode) continue;
+    const params = md.childForFieldName('parameters');
+    const result = md.childForFieldName('result');
+    const method: MethodInfo = {
+      name: getNodeText(nameNode),
+      return_type: result ? getNodeText(result) : null,
+      parameters: params ? extractGoParameters(params) : [],
+      annotations: [],
+      modifiers: [],
+      start_line: md.startPosition.row + 1,
+      end_line: md.endPosition.row + 1,
+    };
+    const methods = byReceiver.get(receiverType);
+    if (methods) methods.push(method);
+    else byReceiver.set(receiverType, [method]);
+  }
+  return byReceiver;
+}
+
+/**
+ * The methods of a Go file that are in none of its `types` (cognium-dev#2097):
+ * the receiver's type is declared in another file of the package, the usual
+ * layout of a server, or is neither a struct nor an interface
+ * (`type Routes map[string]string`). One entry per receiver type.
+ */
+export function extractGoPartialTypes(tree: Tree, types: ReadonlyArray<TypeInfo>, cache?: NodeCache): TypeInfo[] {
+  const known = new Set(types.map(t => t.name));
+  const pkg = goPackageName(tree.rootNode);
+  return [...goMethodsByReceiver(tree.rootNode, cache)].filter(([name]) => !known.has(name)).map(([name, methods]) => ({
+    name,
+    kind: 'class',
+    package: pkg,
+    extends: null,
+    implements: [],
+    annotations: [],
+    methods,
+    fields: [],
+    start_line: methods[0]!.start_line,
+    end_line: methods[methods.length - 1]!.end_line,
+  }));
 }
 
 /**

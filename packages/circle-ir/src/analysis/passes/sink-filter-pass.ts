@@ -16,6 +16,7 @@
  * Depends on: taint-matcher, constant-propagation, language-sources
  */
 
+import { goWritesData } from '../go-response-evidence.js';
 import { builtStatementReader } from '../python-sql-builder.js';
 import { djangoCommandReader } from '../python-django-command.js';
 import { jqueryTakesNodes } from '../js-jquery-nodes.js';
@@ -28,7 +29,8 @@ import { balancedEnd, expressionAt, maskComments, skipLiteral } from './_source-
 import { pythonCodeOnly } from '../python-imported-name.js';
 import { pythonBlocks, pythonNameValues } from '../python-name-values.js';
 import { isWholeDirectory, pythonWholeDirectorySinks } from '../python-whole-directory.js';
-import { followsOwnLink, isPageScript, isReadyHandler } from '../js-page-script.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
+import { followsOwnLink, isPageScript, isReadyHandler, linksToOwnMedia } from '../js-page-script.js';
 import { runsArgvAsCommand } from '../arg-executing-programs.js';
 import { isJsKvClientBinding } from '../js-kv-client-binding.js';
 import { setsDeclaredAttribute } from '../python-setattr-keys.js';
@@ -53,6 +55,7 @@ import { CSHARP_SANITIZER_RES, CSharpCredit, csharpSanitizersFor } from './cshar
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
 import type { LanguageSourcesResult } from './language-sources-pass.js';
 import { JS_TAINTED_PATTERNS } from './language-sources-pass.js';
+import { isInJavaSanitizedMethod } from './taint-propagation-pass.js';
 import { LIBRARY_API_SURFACE_TAG } from '../library-api-surface-downgrade.js';
 import { SHELL_OPTION_ON, SHELL_PROGRAM } from '../js-spawn-argv.js';
 import { isNonExecutableSourceLine } from '../non-executable-lines.js';
@@ -75,7 +78,10 @@ import { isJavascriptSchemeBlocklist } from '../jsx-url-attribute-gate.js';
 import {
   identifierOutsideSanitizerCalls,
   identifierOutsideSanitizerCallsInConcatOperand,
+  jsInlineRootsRawOutsideSanitizerCalls,
+  jsSourceVarsRawOutsideSanitizerCalls,
   jsInlineReadOutsideSanitizerCalls,
+  jsSourceNamesRawOutsideSanitizerCalls,
   jsSkipRouteHandlerInSanitizerWrapCheck,
   jsReadPath,
   jsRequestObjects,
@@ -1537,18 +1543,37 @@ const JS_MIME_LOOKUP_REST_RE =
   /^\s*(?:[A-Za-z_$][\w$.]*\s*)?(?:(?:\|\||\?\?)\s*(['"`])([^'"`$]*)\1\s*)?$/;
 const JS_FILE_READ_METHODS = 'readFileSync|readFile|createReadStream';
 
-/** Lines of the innermost function passed as an argument that holds `line`. */
-function jsEnclosingCallbackRange(calls: readonly CallInfo[], line: number): [number, number] | null {
-  let best: [number, number] | null = null;
+/** The test whether a line has one of `names` as a word of its own. */
+function lineNamesOneOf(names: readonly string[]): (line: string) => boolean {
+  const words = new Set(names.filter(n => /^\w+$/.test(n)));
+  let others: RegExp[] | undefined;
+  return line => {
+    for (const word of line.match(/\w+/g) ?? []) if (words.has(word)) return true;
+    others ??= names.filter(n => !words.has(n)).map(n => new RegExp(`\\b${n}\\b`));
+    return others.some(re => re.test(line));
+  };
+}
+
+/** Lines of each function passed as an argument. */
+function jsCallbackRanges(calls: readonly CallInfo[]): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
   for (const call of calls) {
     for (const arg of call.arguments) {
       const expr = arg.expression;
       if (!/^\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(expr)) continue;
       const start = call.location.line;
-      const end = start + (expr.match(/\n/g)?.length ?? 0);
-      if (line < start || line > end) continue;
-      if (!best || end - start < best[1] - best[0]) best = [start, end];
+      ranges.push([start, start + (expr.match(/\n/g)?.length ?? 0)]);
     }
+  }
+  return ranges;
+}
+
+/** Lines of the innermost of `ranges` that holds `line`. */
+function jsEnclosingCallbackRange(ranges: ReadonlyArray<[number, number]>, line: number): [number, number] | null {
+  let best: [number, number] | null = null;
+  for (const range of ranges) {
+    if (line < range[0] || line > range[1]) continue;
+    if (!best || range[1] - range[0] < best[1] - best[0]) best = range;
   }
   return best;
 }
@@ -1736,6 +1761,34 @@ function jsReceiverEscapes(code: string, names: readonly string[], to: number): 
     .map(m => m.index!);
 }
 
+/** What the response writes of one file share, each worked out once: a handler may hold a thousand of them. */
+class JsResponseFile {
+  private readonly aliases = new Map<string, ReadonlySet<string>>();
+  private ranges: Array<[number, number]> | undefined;
+  private starts: number[] | undefined;
+  private pageType: boolean | undefined;
+
+  constructor(readonly code: string, readonly calls: readonly CallInfo[]) {}
+
+  get callbackRanges(): ReadonlyArray<[number, number]> { return this.ranges ??= jsCallbackRanges(this.calls); }
+
+  get lineStarts(): readonly number[] {
+    if (!this.starts) {
+      this.starts = [0];
+      for (let i = this.code.indexOf('\n'); i >= 0; i = this.code.indexOf('\n', i + 1)) this.starts.push(i + 1);
+    }
+    return this.starts;
+  }
+
+  get maySetPageType(): boolean { return this.pageType ??= jsMaySetPageType(this.code); }
+
+  aliasesOf(receiver: string): ReadonlySet<string> {
+    let found = this.aliases.get(receiver);
+    if (!found) this.aliases.set(receiver, found = jsReceiverAliases(this.code, receiver));
+    return found;
+  }
+}
+
 /** Offset in `code` of a call's start (1-based line, 0-based column). */
 function jsCallOffset(lineStarts: readonly number[], call: CallInfo): number {
   return (lineStarts[call.location.line - 1] ?? 0) + call.location.column;
@@ -1820,21 +1873,20 @@ function jsTypeIsServedFileMime(code: string, expr: string, setterAt: number, si
  * With no type set, no page type set anywhere in the file, and none of those
  * calls, an object or a list literal is sent as JSON.
  */
-function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[], sinkCall: CallInfo): boolean {
+function jsResponseTypeIsNotRenderable(file: JsResponseFile, sinkCall: CallInfo): boolean {
+  const { code, calls, lineStarts } = file;
   const receiver = sinkCall.receiver;
   if (!receiver) return false;
   const line = sinkCall.location.line;
-  const range = jsEnclosingCallbackRange(calls, line);
+  const range = jsEnclosingCallbackRange(file.callbackRanges, line);
   const inScope = (c: CallInfo): boolean => range
     ? c.location.line >= range[0] && c.location.line <= range[1]
     : (c.in_method ?? null) === (sinkCall.in_method ?? null);
 
-  const lineStarts = [0];
-  for (let i = 0; i < code.length; i++) if (code[i] === '\n') lineStarts.push(i + 1);
   const sinkAt = jsCallOffset(lineStarts, sinkCall);
 
   // A helper called inside the write may set the type: `res.end(render(res))`.
-  const aliases = jsReceiverAliases(code, receiver);
+  const aliases = file.aliasesOf(receiver);
   if (sinkCall.arguments.some(a => [receiver, ...aliases].some(n => jsArgumentPassesReceiver(a.expression, n)))) {
     return false;
   }
@@ -1902,7 +1954,7 @@ function jsResponseTypeIsNotRenderable(code: string, calls: readonly CallInfo[],
   }
   // Express and Fastify send an object or a list as JSON when no type is set:
   // not in the chain of the call, and not by a hook that runs for every answer.
-  if (lastSetAt < 0 && lastChangeAt < 0 && /^[\w$]+(?:\s*\.\s*(?:status|code)\s*\([^()]*\))*$/.test(receiver) && !jsMaySetPageType(code) && sinkCall.method_name === 'send' && sinkCall.arguments.length === 1) {
+  if (lastSetAt < 0 && lastChangeAt < 0 && /^[\w$]+(?:\s*\.\s*(?:status|code)\s*\([^()]*\))*$/.test(receiver) && !file.maySetPageType && sinkCall.method_name === 'send' && sinkCall.arguments.length === 1) {
     return isObjectOrListLiteral(sinkCall.arguments[0]!.expression);
   }
   return lastSetAt >= 0 && lastChangeAt < lastSetAt;
@@ -3966,6 +4018,8 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
    *   a sink read (`guardedValues`)? Stages 15d, 19a and 19b ask it.
    * @param pythonReboundNames Python: framework functions that a star import of
    *   another project module replaces in this file (`pythonStarNames`); Stage 20.
+   * @param jsShippedRead JS/TS: does this row read only files that come with
+   *   the program (`jsShippedFileReads`)? Such a read is no source.
    * @param jsAsProgram JS/TS: can the command call at this row and column run
    *   one of the given names as a program (`jsCommandTakesAsProgram`)? Stage
    *   15f1 keeps a value only a pattern checked there and nowhere else.
@@ -3978,6 +4032,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     private readonly guardedValues?: GuardedValues,
     private readonly pythonReboundNames: readonly string[] = [],
     private readonly jsAsProgram?: (row: number, column: number | undefined, method: string, held: ReadonlySet<string>) => boolean,
+    private readonly jsShippedRead?: (row: number) => boolean,
+    /** Python, Go and Java: is every call of `method` on the line one that cannot do what the sink type stands for? */
+    private readonly harmlessCall?: (type: string, method: string, line: number) => boolean,
   ) {}
 
   run(ctx: PassContext): SinkFilterResult {
@@ -4035,6 +4092,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       ? executableSources
           .filter(s => !isUnwrittenLocalMapKeyRead(ctx.code as string, s))
           .filter(s => !isJsDisguisedCacheDbInputRead(ctx.code as string, s))
+          .filter(s => s.type !== 'file_input' || !/\bread(?:File|FileSync)\b|\bcreateReadStream\b/.test(s.location ?? '') || !this.jsShippedRead?.(s.line - 1))
       : executableSources;
 
     // Build merged sinks, deduplicating JS DOM sinks that may overlap with config sinks.
@@ -4209,6 +4267,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       // #1765: names tainted only through an array write or a loop variable
       // keep more sinks; alone they do not start dropping them.
       const dropsUntainted = [...jsTaintedVars.keys()].some(v => !jsContainerTaintedVars?.has(v));
+      const namesTaintedVar = lineNamesOneOf([...jsTaintedVars.keys()]);
       const sourceLines = ctx.code.split('\n');
       const namesOfSources = jsSourceNames(sources);
       const sourceNames = [...new Set(sources.flatMap(s => (s.variable ? [s.variable] : [])))];
@@ -4237,13 +4296,14 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         // not a sanitizer here: the flow decides.
         // #1901: an HTML encoder whose output is raw where it lands, on a tainted value.
         const uncovering = holdsUncovering(sink.line) || encoderLeavesTaintRaw(sink);
-        if (!uncovering && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
+        const hrefPinsJs = jsHrefAssignmentPinsJavascriptScheme(ownRow);
+        if (!uncovering && !hrefPinsJs && JS_XSS_SANITIZERS.some(p => p.test(ownRow))) {
           const callsAtSink = callsByLine.get(sink.line) ?? [];
           const covering = sanitizers.filter(
             s => s.line === sink.line && sanitizerCoversSink(s, sink.type),
           );
           const js = { sinks: filtered, values: taintMatcher.jsLineValues, sources: namesOfSources };
-          const rawOperand = sourceNames.some(name => identifierOutsideSanitizerCalls(name, callsAtSink, covering, sink.type, js)) || jsInlineReadOutsideSanitizerCalls({ source_line: sink.line, sink_type: sink.type }, sources, callsAtSink, covering, js);
+          const rawOperand = jsSourceNamesRawOutsideSanitizerCalls(sourceNames, ownRow, callsAtSink, covering, sink.type, js) || jsInlineReadOutsideSanitizerCalls({ source_line: sink.line, sink_type: sink.type }, sources, callsAtSink, covering, js);
           if (!rawOperand) return false;
         }
 
@@ -4310,7 +4370,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
         // 6d. If known tainted vars exist, require one on this line to keep the sink
         if (dropsUntainted) {
-          if ([...jsTaintedVars.keys()].some(v => new RegExp(`\\b${v}\\b`).test(sinkLineText))) return true;
+          if (namesTaintedVar(sinkLineText)) return true;
           if (JS_TAINTED_PATTERNS.some(p => p.pattern.test(sinkLineText))) return true;
           return false;
         }
@@ -4343,10 +4403,11 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
 
       // Stage 7c — JS/TS xss: response written with a non-HTML Content-Type
       //. See JS_RESPONSE_WRITE_METHODS above.
+      const responses = new JsResponseFile(ctx.code, calls);
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss' || !JS_RESPONSE_WRITE_METHODS.has(sink.method ?? '')) return true;
         const sinkCall = (callsByLine.get(sink.line) ?? []).find(c => c.method_name === sink.method);
-        return !sinkCall || !jsResponseTypeIsNotRenderable(ctx.code, calls, sinkCall);
+        return !sinkCall || !jsResponseTypeIsNotRenderable(responses, sinkCall);
       });
     }
 
@@ -4564,6 +4625,9 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const sourceLines = ctx.code.split('\n');
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xxe') return true;
+        // A parser made safe in the method of the call; here and not only at
+        // the flows, so that no value of another file reaches it either.
+        if (isInJavaSanitizedMethod(ctx.code, ctx.graph.ir.types, sink.line, 'xxe')) return false;
         const sinkLineText = sourceLines[sink.line - 1] ?? '';
         const receiverMatch = sinkLineText.match(/\b(\w+)\s*\.\s*(\w+)\s*\(/);
         const receiver = receiverMatch?.[1];
@@ -5392,9 +5456,13 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       if (filtered.some(sink => sink.type === 'ssrf') && isPageScript(ctx.code)) {
         filtered = filtered.filter(sink => sink.type !== 'ssrf');
       }
+      const toOwnMedia = linksToOwnMedia(ctx.code);
       filtered = filtered.filter(sink => {
         if (sink.type !== 'xss') return true;
-        if (sink.method === 'href') return !followsOwnLink(lines[sink.line - 1] ?? '', ctx.code);
+        if (sink.method === 'href') {
+          const line = lines[sink.line - 1] ?? '';
+          return !followsOwnLink(line, ctx.code) && !toOwnMedia(line);
+        }
         if (sink.method !== '$' && sink.method !== 'jQuery') return true;
         return sink.callColumn === undefined || !isReadyHandler(ctx.code, starts[sink.line - 1]! + sink.callColumn);
       });
@@ -5417,7 +5485,7 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
     // Stage 15j4 — JS/TS: library and language calls that share a name with a sink.
     if (this.jsLookalike) {
       const isLookalike = this.jsLookalike;
-      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'sql_injection', 'command_injection', 'xss', 'cache_poisoning', 'open_redirect', 'mass_assignment', 'prototype_pollution'].includes(sink.type)
+      filtered = filtered.filter(sink => !['ssrf', 'nosql_injection', 'sql_injection', 'command_injection', 'xss', 'cache_poisoning', 'open_redirect', 'mass_assignment', 'prototype_pollution', 'xpath_injection', 'path_traversal'].includes(sink.type)
         || !isLookalike(sink.type, sink.method ?? '', sink.line - 1, sink.callColumn));
     }
 
@@ -5690,6 +5758,17 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
         if (sink.type !== 'xss' || sink.method !== 'body') return true;
         const bodyCalls = callsByLine.get(sink.line)?.filter(c => c.method_name === 'body') ?? [];
         return bodyCalls.length === 0 || !bodyCalls.every(rustBodyDeclaresNonHtmlType);
+      });
+    }
+
+    // The same for Go: the handler set a literal Content-Type no browser renders
+    // before the write, or the format prints numbers only.
+    if (language === 'go' && filtered.some(sink => sink.type === 'xss')) {
+      const goLines = ctx.code.split('\n');
+      filtered = filtered.filter(sink => {
+        if (sink.type !== 'xss') return true;
+        const writes = callsByLine.get(sink.line)?.filter(c => c.method_name === sink.method) ?? [];
+        return writes.length === 0 || !writes.every(c => goWritesData(c, goLines));
       });
     }
 
@@ -6062,6 +6141,10 @@ export class SinkFilterPass implements AnalysisPass<SinkFilterResult> {
       const isOwnAddress = pythonOwnAddressRedirects(ctx.code, this.pythonReboundNames);
       filtered = filtered.filter(sink => sink.type !== 'open_redirect' || !isOwnAddress(sink.method ?? '', sink.line));
     }
+
+    // Stage 21 — calls that are harmless by what is written at them.
+    const harmless = this.harmlessCall;
+    if (harmless) filtered = filtered.filter(sink => !harmless(sink.type, sink.method ?? '', sink.line));
 
     return {
       sources, sinks: filtered, sanitizers: creditedSanitizers,
@@ -6782,11 +6865,10 @@ export function filterSanitizedSinks(
 
     // A raw source operand keeps the sink (#641). The fully wrapped twin,
     // and a sanitizer call with no known source operand, still drops it.
-    for (const variable of sourceVars) {
-      if (identifierOutsideSanitizerCalls(variable, lineCalls, covering, sink.type, js)) return true;
-    }
-    for (const [read, root] of inlineRoots.get(sink.line) ?? []) {
-      if (identifierOutsideSanitizerCalls(root, lineCalls, covering, sink.type, js, read)) return true;
+    const ownRow = sink.code ?? '';
+    if (jsSourceVarsRawOutsideSanitizerCalls(sourceVars, lineCalls, covering, sink.type, js, ownRow)) return true;
+    if (jsInlineRootsRawOutsideSanitizerCalls(inlineRoots.get(sink.line) ?? [], lineCalls, covering, sink.type, js, ownRow)) {
+      return true;
     }
 
     for (const san of covering) {

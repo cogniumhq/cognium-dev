@@ -89,7 +89,7 @@ function onlyLiterals(text: string): boolean {
   const masked = maskJsLiterals(/^[/?].*`/s.test(text) ? '`' + text : text === '`' ? '' : text);
   // `a ? token : b`: the name before the colon is a value.
   return masked !== undefined && !masked.includes('?') && !UNREAD_NAME.test(masked)
-    && !/(?<![\w$.])(?!(?:true|false|null|undefined)\b)[A-Za-z_$][\w$]*(?!\s*:|[\w$])/.test(masked);
+    && !/(?<![\w$]|(?<!\.\.)\.)(?!(?:true|false|null|undefined)\b)[A-Za-z_$][\w$]*(?!\s*:|[\w$])/.test(masked);
 }
 
 // package.json install-script regexes. Benign install commands that we
@@ -336,6 +336,8 @@ export class ModuleSideEffectPass implements AnalysisPass<ModuleSideEffectResult
         JS_NODE_HTTP_MODULE_RE.test(imp.from_package ?? ''),
     );
     if (boundToHttp) return false;
+    // msw's `http.get(url, () => reply)` names an answer for a test.
+    if (ir.imports.some((imp) => (imp.alias ?? imp.imported_name) === name && imp.from_package === 'msw')) return true;
     const defs = ir.dfg.defs.filter(
       (def) => def.variable === name && (def.kind === 'local' || def.kind === 'param'),
     );

@@ -23,7 +23,7 @@ import type {
 import { CodeGraph } from '../graph/index.js';
 import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 import { bashOperatorValues } from './bash-operator-value.js';
-import { bashVariablesInCommandWord, bashWordStartsNothing } from './bash-command-words.js';
+import { bashCommandWordForwardsAllArguments, bashVariablesInCommandWord, bashWordStartsNothing } from './bash-command-words.js';
 
 
 /** cognium-dev#626 — in-place Java argv container passed as a call argument. */
@@ -591,6 +591,16 @@ export function analyzeInterprocedural(
 
   // Analyze each call to propagate taint
   const propagatedSinks: TaintSink[] = [];
+  // The lines of `propagatedSinks`, and their lines and types (an escape: with its call).
+  const sinkLines = new Set<number>();
+  const sinkKeys = new Set<string>();
+  const sinkKey = (s: TaintSink): string => s.type === 'external_taint_escape'
+    ? `${s.line}|${s.type}|${s.method}|${s.callColumn}` : `${s.line}|${s.type}`;
+  const addSink = (s: TaintSink): void => {
+    propagatedSinks.push(s);
+    sinkLines.add(s.line);
+    sinkKeys.add(sinkKey(s));
+  };
   let goLines: string[] | undefined;
   const goSourceLines = (): string[] | undefined => {
     if (goLines === undefined && typeof options.sourceCode === 'string') goLines = options.sourceCode.split('\n');
@@ -823,7 +833,8 @@ export function analyzeInterprocedural(
           if (isBash && bashScriptFunctions.has(call.method_name)) {
             continue;
           }
-          if (isBash && commandNameTaintedVars.length > 0 && taintedArgPositions.length === 0) {
+          if (isBash && commandNameTaintedVars.length > 0 &&
+              !bashCommandWordForwardsAllArguments(call.method_name)) {
             propagatedSinks.push({
               type: 'command_injection',
               cwe: 'CWE-78',
@@ -833,7 +844,9 @@ export function analyzeInterprocedural(
               method: call.method_name,
               argPositions: [],
             });
-            continue;
+            if (taintedArgPositions.length === 0) {
+              continue;
+            }
           }
 
           // Bash argv-terminator gate (#216 FP #4): when `--` appears as an
@@ -896,7 +909,7 @@ export function analyzeInterprocedural(
             ? {
                 type: 'command_injection',
                 cwe: 'CWE-78',
-                location: `Tainted data (${taintedArgVars.join(', ')}) passed unquoted to shell utility ${call.method_name}`,
+                location: `Tainted data (${taintedArgVars.join(', ')}) passed ${taintedArgPositions.every(p => /^".*"$/s.test(call.arguments[p]?.expression.trim() ?? '')) ? '' : 'unquoted '}to shell utility ${call.method_name}`,
                 line: call.location.line,
                 confidence: 0.6,
                 method: call.method_name,
@@ -918,9 +931,8 @@ export function analyzeInterprocedural(
           // Only add if not already present. An escape is one per call: two
           // calls on one line (`helper(v); metrics.Count(v)`) are two escapes,
           // and a project scan may explain one and not the other.
-          if (!propagatedSinks.some(s => s.line === sink.line && s.type === sink.type
-              && (sink.type !== 'external_taint_escape' || (s.method === sink.method && s.callColumn === sink.callColumn)))) {
-            propagatedSinks.push(sink);
+          if (!sinkKeys.has(sinkKey(sink))) {
+            addSink(sink);
           }
         }
         continue;
@@ -937,10 +949,9 @@ export function analyzeInterprocedural(
               targetMethod.parameters[pos].isTainted = true;
               grew = true;
               const paramName = targetMethod.parameters[pos].name;
-              for (const def of graph.ir.dfg.defs) {
+              for (const def of graph.defsByVar.get(paramName) ?? []) {
                 if (
                   def.kind === 'param' &&
-                  def.variable === paramName &&
                   def.line >= targetMethod.startLine &&
                   def.line <= targetMethod.endLine
                 ) {
@@ -960,8 +971,8 @@ export function analyzeInterprocedural(
           // These sinks are now reachable via inter-procedural flow
           for (const sink of methodSinks) {
             // Check if not already in the list
-            if (!propagatedSinks.some(s => s.line === sink.line)) {
-              propagatedSinks.push({
+            if (!sinkLines.has(sink.line)) {
+              addSink({
                 ...sink,
                 confidence: sink.confidence * 0.85, // Slightly lower confidence for inter-proc
               });
@@ -1472,6 +1483,7 @@ function makeBuiltinCollectionReceiverTest(
   sourceCode: string,
 ): (receiver: string | null | undefined) => boolean {
   const memo = new Map<string, boolean>();
+  let near: ReadonlySet<string> | undefined;
   return (receiver) => {
     const raw = (receiver ?? '').trim();
     const m = /^(?:this\.)?([A-Za-z_$][\w$]*)$/.exec(raw);
@@ -1479,6 +1491,8 @@ function makeBuiltinCollectionReceiverTest(
     const name = m[1];
     const hit = memo.get(name);
     if (hit !== undefined) return hit;
+    // Three reads of the whole file, for a name that stands near a collection only.
+    if (!(near ??= namesNearCollections(sourceCode)).has(name)) return false;
     const n = name.replace(/[$]/g, '\\$&');
     const coll = '(?:Readonly)?(?:Weak)?(?:Map|Set)';
     const ctor = new RegExp(`(?<![\\w$.])${n}\\s*(?::[^=;]*)?=\\s*new\\s+(?:Weak)?(?:Map|Set)\\s*(?:<[^;]*>)?\\s*\\(`);
@@ -1488,6 +1502,31 @@ function makeBuiltinCollectionReceiverTest(
     memo.set(name, result);
     return result;
   };
+}
+
+/**
+ * The words that a declaration as a built-in collection could be about: those
+ * between a `= new Map(` and the `=` or `;` before it, and those right before a
+ * `: Map<`.
+ */
+function namesNearCollections(code: string): Set<string> {
+  const names = new Set<string>();
+  const addWords = (text: string): void => {
+    for (const word of text.match(/[\w$]+/g) ?? []) names.add(word);
+  };
+  for (const m of code.matchAll(/=\s*new\s+(?:Weak)?(?:Map|Set)\b/g)) {
+    let from = m.index;
+    while (from > 0 && code[from - 1] !== '=' && code[from - 1] !== ';') from--;
+    addWords(code.slice(from, m.index));
+  }
+  for (const m of code.matchAll(/:\s*(?:Readonly)?(?:Weak)?(?:Map|Set)\s*</g)) {
+    let end = m.index;
+    while (end > 0 && /[\s?!]/.test(code[end - 1]!)) end--;
+    let from = end;
+    while (from > 0 && /[\w$]/.test(code[from - 1]!)) from--;
+    addWords(code.slice(from, end));
+  }
+  return names;
 }
 
 /**

@@ -13,6 +13,7 @@
  * Depends on: sink-filter, constant-propagation, taint-propagation
  */
 
+import { makeJavaParamReach } from '../java-param-reach.js';
 import type { TaintSink, TaintFlowInfo, InterproceduralInfo, TypeInfo, MethodInfo, CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import { CSharpCredit } from './csharp-sanitizer-credit.js';
@@ -33,7 +34,8 @@ import { attachSourceLineCode } from '../taint-matcher.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { sanitizerCoversSink } from '../sanitizer-index.js';
 import { reportUncheckedValues } from '../guarded-values.js';
-import { identifierOutsideSanitizerCalls, jsInlineReadOutsideSanitizerCalls, jsRequestObjects, jsSourceNames } from '../taint-propagation.js';
+import { identifierOutsideSanitizerCalls, isValuePreservingSanitizer, jsInlineReadOutsideSanitizerCalls, jsRequestObjects, jsSourceNames } from '../taint-propagation.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
 import { buildJavaTaintedVars, computeDeadJavaBranchLines } from './language-sources-pass.js';
 import type { JsParamReach } from '../js-param-reach.js';
 
@@ -172,8 +174,12 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
         const sourceReachesCaller = isJs
           ? makeSourceReachesCaller(graph.ir, interProc.callEdges)
           : () => true;
-        const javaReturnedSourceReaches = language === 'java' && typeof ctx.code === 'string'
-          ? makeJavaReturnedSourceReaches(graph.ir, ctx.code)
+        const javaSourceReaches = language === 'java' && typeof ctx.code === 'string'
+          ? makeJavaSourceReaches(graph.ir, ctx.code)
+          : null;
+
+        const javaParamReach = language === 'java' && typeof ctx.code === 'string'
+          ? makeJavaParamReach(ctx.code, graph.ir.types, graph.ir.calls)
           : null;
 
         // #1958: a sink that an escape on its row hides, where the parameter
@@ -199,6 +205,8 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
                 !csharpParamReachesSink(ctx.code, method, edge.taintedArgs, sink, csCredit)) {
               continue;
             }
+            // Java: nor does a sink whose arguments read nothing the parameter gave.
+            if (javaParamReach && !javaParamReach(method, edge.taintedArgs, sink)) continue;
             // A callee sink whose arguments are built from literals alone
             // (`console.error(bold('═══'))`, `console.error(colors.red('Error: …'))`)
             // receives nothing from the tainted parameter (dogfood 2026-11-02).
@@ -225,17 +233,14 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
                   !(callerRange !== null && (source.line < callerRange[0] || source.line > callerRange[1]))) continue;
               if (source.type === 'interprocedural_param' && source.confidence < 0.6) continue;
               // cognium-dev#1700: a Java source in another method reaches this call
-              // through the call graph (C5 F4), but a source that is the method's
-              // `return` value leaves its method only through a call to it. Unless
-              // the calling method, or a method above it in the call chain, calls
-              // that method, nothing carries the value here (the yamlbeans
-              // `get(alias) { return anchors.get(alias); }` accessor credited to
-              // `findTagClass(tag)`).
+              // through the call graph (C5 F4) or through a field, and not
+              // otherwise (the yamlbeans `get(alias) { return anchors.get(alias); }`
+              // accessor credited to `findTagClass(tag)`).
               if (
-                javaReturnedSourceReaches !== null &&
+                javaSourceReaches !== null &&
                 callerRange !== null &&
                 (source.line < callerRange[0] || source.line > callerRange[1]) &&
-                !javaReturnedSourceReaches(source.line, edge.callerMethod)
+                !javaSourceReaches(source.line, edge.callerMethod)
               ) {
                 continue;
               }
@@ -293,7 +298,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
                   continue;
                 }
               }
-              if (additionalFlows.some(f => f.source_line === source.line && f.sink_line === sink.line)) continue;
+              if (hasFlowBetween(additionalFlows, source.line, sink.line)) continue;
 
               additionalFlows.push({
                 source_line: source.line,
@@ -363,6 +368,13 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
           s.type !== 'interprocedural_param',
       );
       if (fallbackSources.length === 0) {
+        return { additionalSinks, additionalFlows, interprocedural };
+      }
+      // Go: a handler whose only sink is an answer declared as data
+      // (go-response-evidence.ts) is a known use of its input, not a file
+      // without sinks.
+      if (ctx.language === 'go' && ctx.hasResult('taint-matcher')
+        && ctx.getResult<TaintMatcherResult>('taint-matcher').sinks.some(s => s.type === 'xss')) {
         return { additionalSinks, additionalFlows, interprocedural };
       }
       const interProc = analyzeInterprocedural(graph, fallbackSources, [], sanitizers, {
@@ -467,6 +479,10 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
           sinks, values: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsLineValues, sources: jsSourceNames(sources),
           uncovered: ctx.getResult<TaintMatcherResult>('taint-matcher')?.jsHtmlEncoderUncovered, requestObjects: jsRequestObjects(sources),
         } : undefined;
+      const hrefJsSchemeLines =
+        (ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string'
+          ? ctx.code.split('\n')
+          : undefined;
       filteredAdditionalFlows = additionalFlows.filter(f => {
         // Two-tier filter (mirrors TaintPropagationPass):
         //   - external_taint_escape: any sanitizer covering sink_type on
@@ -490,10 +506,15 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
         }
         const sansAtSink = sanitizersByLine.get(f.sink_line);
         if (!sansAtSink || sansAtSink.length === 0) return true;
+        const hrefPinsJs =
+          f.sink_type === 'xss' &&
+          hrefJsSchemeLines !== undefined &&
+          jsHrefAssignmentPinsJavascriptScheme(hrefJsSchemeLines[f.sink_line - 1] ?? '');
         const callsAtSink = graph.callsByLine.get(f.sink_line) ?? [];
         const sinkVar = f.path.length > 0 ? f.path[f.path.length - 1]?.variable : undefined;
         for (const san of sansAtSink) {
           if (!sanitizerCoversSink(san, f.sink_type)) continue;
+          if (hrefPinsJs && isValuePreservingSanitizer(san)) continue;
           // A sanitizer on the sink line covers its own operand. A raw
           // operand beside it still flows (#641).
           if (
@@ -675,7 +696,24 @@ function calleeSourceReachesReturn(
   endLine: number,
   sourceLine: number,
 ): boolean {
-  const lines = code.split('\n');
+  // Asked for each call of the callee.
+  let known = reachesReturnCache.get(graph);
+  if (!known || known.code !== code) reachesReturnCache.set(graph, known = { code, lines: code.split('\n'), answers: new Map() });
+  const key = `${startLine}|${endLine}|${sourceLine}`;
+  let answer = known.answers.get(key);
+  if (answer === undefined) known.answers.set(key, answer = sourceReachesReturn(graph, known.lines, startLine, endLine, sourceLine));
+  return answer;
+}
+
+const reachesReturnCache = new WeakMap<PassContext['graph'], { code: string; lines: string[]; answers: Map<string, boolean> }>();
+
+function sourceReachesReturn(
+  graph: PassContext['graph'],
+  lines: readonly string[],
+  startLine: number,
+  endLine: number,
+  sourceLine: number,
+): boolean {
   const returnLines = new Set<number>();
   for (let l = startLine; l <= endLine; l++) {
     if (/^\s*return\b/.test(lines[l - 1] ?? '')) returnLines.add(l);
@@ -702,8 +740,8 @@ function calleeSourceReachesReturn(
       if (u.def_id === null || !reached.has(u.def_id) || !inRange(u.line)) continue;
       const stmt = statementStart(u.line);
       if (returnLines.has(u.line) || returnLines.has(stmt)) return true;
-      for (const d of graph.ir.dfg.defs) {
-        if ((d.line === u.line || d.line === stmt) && d.kind === 'local' && !reached.has(d.id)) {
+      for (const d of [...(graph.defsByLine.get(u.line) ?? []), ...(graph.defsByLine.get(stmt) ?? [])]) {
+        if (d.kind === 'local' && !reached.has(d.id)) {
           reached.add(d.id);
           changed = true;
         }
@@ -715,8 +753,8 @@ function calleeSourceReachesReturn(
       // overwrite cases above depend on them ending the chain.
       const base = storeBase(lines[stmt - 1] ?? '');
       if (base && base !== u.variable) {
-        for (const b of graph.ir.dfg.uses) {
-          if ((b.line === u.line || b.line === stmt) && b.variable === base &&
+        for (const b of [...(graph.usesByLine.get(u.line) ?? []), ...(graph.usesByLine.get(stmt) ?? [])]) {
+          if (b.variable === base &&
               b.def_id !== null && !reached.has(b.def_id)) {
             reached.add(b.def_id);
             changed = true;
@@ -757,6 +795,7 @@ function appendCalleeSourceCallerSinkFlows(
     if (own) own.push(sink);
     else sinksOfMethod.set(method, [sink]);
   }
+  const derivedOf = new Map<string, Set<string>>();
   for (const edge of interProc.callEdges) {
     const callee = interProc.methodNodes.get(edge.calleeMethod);
     if (!callee) continue;
@@ -775,9 +814,7 @@ function appendCalleeSourceCallerSinkFlows(
     );
     if (calleeSources.length === 0) continue;
 
-    const assignee = graph.ir.dfg.defs.find(
-      d => d.line === edge.callLine && d.kind === 'local',
-    );
+    const assignee = graph.defsByLine.get(edge.callLine)?.find(d => d.kind === 'local');
     if (!assignee?.variable) continue;
     // A source inside the callee taints the caller only through the value the
     // callee returns. Constant propagation evaluates that return with the
@@ -798,16 +835,14 @@ function appendCalleeSourceCallerSinkFlows(
       continue;
     }
 
-    const derivedLocals = localsDerivedFromAssignee(
-      graph,
-      assignee.variable,
-      assignee.line,
-    );
+    const seed = `${assignee.line}|${assignee.variable}`;
+    let derivedLocals = derivedOf.get(seed);
+    if (!derivedLocals) derivedOf.set(seed, derivedLocals = localsDerivedFromAssignee(graph, assignee.variable, assignee.line));
 
     for (const sink of sinksAfter) {
       const sinkVar = sinkVariableConsumingDerived(graph, sink, derivedLocals);
       if (!sinkVar) continue;
-      if (additionalFlows.some(f => f.source_line === calleeSources[0].line && f.sink_line === sink.line)) {
+      if (hasFlowBetween(additionalFlows, calleeSources[0].line, sink.line)) {
         continue;
       }
 
@@ -1173,6 +1208,19 @@ function mustReachingAssignment(
   return null;
 }
 
+const flowPairsCache = new WeakMap<TaintFlowInfo[], { read: number; pairs: Set<string> }>();
+
+/** Does `flows`, a list that only grows, hold a flow from `sourceLine` to `sinkLine`? */
+function hasFlowBetween(flows: TaintFlowInfo[], sourceLine: number, sinkLine: number): boolean {
+  let known = flowPairsCache.get(flows);
+  if (!known) flowPairsCache.set(flows, known = { read: 0, pairs: new Set() });
+  for (; known.read < flows.length; known.read++) {
+    const f = flows[known.read]!;
+    known.pairs.add(`${f.source_line}|${f.sink_line}`);
+  }
+  return known.pairs.has(`${sourceLine}|${sinkLine}`);
+}
+
 /** DFG-forward names reachable from a helper-return assignment LHS (same file). */
 function localsDerivedFromAssignee(
   graph: PassContext['graph'],
@@ -1180,19 +1228,16 @@ function localsDerivedFromAssignee(
   seedLine: number,
 ): Set<string> {
   const defs = graph.ir.dfg.defs;
-  const chains = graph.ir.dfg.chains ?? [];
-  const seedDefs = defs.filter(
-    d => d.variable === seedVar && d.line === seedLine && d.kind === 'local',
-  );
+  const seedDefs = (graph.defsByLine.get(seedLine) ?? []).filter(d => d.variable === seedVar && d.kind === 'local');
   if (seedDefs.length === 0) return new Set([seedVar]);
 
   const defIds = new Set<number>(seedDefs.map(d => d.id));
   const frontier = seedDefs.map(d => d.id);
   const visited = new Set<number>(frontier);
   while (frontier.length > 0) {
-    const cur = frontier.shift()!;
-    for (const ch of chains) {
-      if (ch.from_def !== cur || visited.has(ch.to_def)) continue;
+    const cur = frontier.pop()!;
+    for (const ch of graph.chainsByFromDef.get(cur) ?? []) {
+      if (visited.has(ch.to_def)) continue;
       visited.add(ch.to_def);
       defIds.add(ch.to_def);
       frontier.push(ch.to_def);
@@ -1329,19 +1374,36 @@ export function jsSinkArgsAreConstant(
   method: { parameters: Array<{ name: string }>; startLine: number; endLine: number },
   sink: { line: number; method?: string; callColumn?: number },
 ): boolean {
-  const atLine = ir.calls.filter(c =>
-    c.location.line === sink.line &&
+  let byLine = callsByLineCache.get(ir.calls);
+  if (!byLine) {
+    callsByLineCache.set(ir.calls, byLine = new Map());
+    for (const c of ir.calls) {
+      const row = byLine.get(c.location.line);
+      if (row) row.push(c);
+      else byLine.set(c.location.line, [c]);
+    }
+  }
+  const atLine = (byLine.get(sink.line) ?? []).filter(c =>
     (!sink.method || c.method_name === sink.method) &&
     (sink.callColumn === undefined || c.location.column === sink.callColumn));
   if (atLine.length !== 1) return false;
   const args = atLine[0].arguments;
   if (args.length === 0) return false;
-  const values = new Set(method.parameters.map(p => p.name));
-  for (const def of ir.dfg?.defs ?? []) {
-    if (def.line >= method.startLine && def.line <= method.endLine) values.add(def.variable);
+  // The names of the method; asked for each of its sinks and each call of it.
+  let known = methodValuesCache.get(method);
+  if (!known || known.dfg !== ir.dfg) {
+    const names = new Set(method.parameters.map(p => p.name));
+    for (const def of ir.dfg?.defs ?? []) {
+      if (def.line >= method.startLine && def.line <= method.endLine) names.add(def.variable);
+    }
+    methodValuesCache.set(method, known = { dfg: ir.dfg, names });
   }
+  const values = known.names;
   return args.every(a => jsExpressionIsConstant(a.expression ?? '', values));
 }
+
+const callsByLineCache = new WeakMap<CircleIR['calls'], Map<number, CircleIR['calls']>>();
+const methodValuesCache = new WeakMap<object, { dfg: CircleIR['dfg']; names: Set<string> }>();
 
 const JS_KEYWORD_CONSTANTS = new Set(['true', 'false', 'null', 'undefined', 'NaN', 'Infinity']);
 
@@ -1457,45 +1519,42 @@ function isSubscribeCallbackForwardingToCallee(
 }
 
 /**
- * cognium-dev#1700 — Java: may a source on a `return` line in another method reach
- * a call made in `callerMethod`? Its value leaves that method only through a call
- * to it, so it can reach the call only when `callerMethod`, or a method that calls
- * it directly or further up, calls the source's method. Sources on any other kind
- * of line (a field write in `doPost` read later in `doGet`) are not judged here.
+ * Java: may a source in another method reach a call made in `callerMethod`?
+ * It can when that method calls `callerMethod`, directly or through others, and
+ * hands the value down; when it is called from there, and hands the value back
+ * (cognium-dev#1700); or when it, or a method or constructor it calls, stores
+ * something in a field, which any method can read later. Two methods without such a tie have no value in common, even
+ * when both name a local the same.
  * A call counts as a call to a method of this file when it has no receiver, or the
- * receiver is `this`, `super` or a type declared in the file; `anchors.get(k)` on a
- * `Map` field is not a call to the file's own `get`.
+ * receiver is `this`, `super`, a type declared in the file or an object of one;
+ * `anchors.get(k)` on a `Map` field is not a call to the file's own `get`.
  */
-function makeJavaReturnedSourceReaches(
+function makeJavaSourceReaches(
   ir: CircleIR,
   code: string,
 ): (sourceLine: number, callerMethod: string) => boolean {
   const lines = code.split('\n');
   const typeNames = new Set((ir.types ?? []).map(t => t.name));
+  const fieldNames = new Set((ir.types ?? []).flatMap(t => (t.fields ?? []).map(f => f.name)));
   const callees = new Map<string, Set<string>>();
   const callersOf = new Map<string, Set<string>>();
+  const link = (from: Map<string, Set<string>>, key: string, value: string): void => {
+    const set = from.get(key);
+    if (set) set.add(value); else from.set(key, new Set([value]));
+  };
   for (const c of ir.calls ?? []) {
     if (!c.in_method) continue;
     const r = c.receiver;
-    if (r !== null && r !== 'this' && r !== 'super' && !typeNames.has(r)) continue;
-    let out = callees.get(c.in_method);
-    if (!out) { out = new Set(); callees.set(c.in_method, out); }
-    out.add(c.method_name);
-    let inn = callersOf.get(c.method_name);
-    if (!inn) { inn = new Set(); callersOf.set(c.method_name, inn); }
-    inn.add(c.in_method);
+    if (r !== null && r !== 'this' && r !== 'super' && !typeNames.has(r) && !typeNames.has(c.receiver_type ?? '')) continue;
+    link(callees, c.in_method, c.method_name);
+    link(callersOf, c.method_name, c.in_method);
   }
-  const ancestorsOf = (fn: string): Set<string> => {
-    const seen = new Set<string>([fn]);
-    const queue = [fn];
-    while (queue.length > 0) {
-      for (const c of callersOf.get(queue.shift()!) ?? []) {
-        if (!seen.has(c)) { seen.add(c); queue.push(c); }
-      }
-    }
+  const closure = (from: Iterable<string>, edges: ReadonlyMap<string, ReadonlySet<string>>): Set<string> => {
+    const seen = new Set<string>(from);
+    for (const fn of seen) for (const next of edges.get(fn) ?? []) seen.add(next);
     return seen;
   };
-  const methodOfLine = (line: number): string | null => {
+  const methodOfLine = (line: number): MethodInfo | null => {
     let best: MethodInfo | null = null;
     for (const t of ir.types ?? []) {
       for (const m of t.methods ?? []) {
@@ -1503,16 +1562,38 @@ function makeJavaReturnedSourceReaches(
         if (!best || m.end_line - m.start_line < best.end_line - best.start_line) best = m;
       }
     }
-    return best?.name ?? null;
+    return best;
   };
+  const fieldWriters = new Map<number, boolean>();
+  const writesField = (m: MethodInfo): boolean => {
+    let writes = fieldWriters.get(m.start_line);
+    if (writes === undefined) {
+      writes = lines.slice(m.start_line - 1, m.end_line).some(l => {
+        for (const w of l.matchAll(/(?<![\w.])(?:this\.)?(\w+)\s*(?:\[[^\]]*\]\s*)?(?:[-+|&]?=(?!=)|\.\s*(?:put|add|set|append|offer|push|insert|write|accept)\w*\s*\()/g)) {
+          if (fieldNames.has(w[1])) return true;
+        }
+        return false;
+      });
+      fieldWriters.set(m.start_line, writes);
+    }
+    return writes;
+  };
+  const reachable = new Map<string, Set<string>>();
   return (sourceLine, callerMethod) => {
-    if (!/^\s*return\b/.test(lines[sourceLine - 1] ?? '')) return true;
     const fn = methodOfLine(sourceLine);
     if (fn === null) return true;
-    for (const a of ancestorsOf(callerMethod.split('.').pop() ?? callerMethod)) {
-      if (callees.get(a)?.has(fn)) return true;
+    const caller = callerMethod.split('.').pop() ?? callerMethod;
+    let around = reachable.get(caller);
+    if (!around) {
+      around = closure(closure([caller], callersOf), callees);
+      reachable.set(caller, around);
     }
-    return false;
+    if (around.has(fn.name)) return true;
+    // A setter or a constructor it calls may keep the value; a record or a generated constructor has no body to read.
+    const handedOn = closure(callees.get(fn.name) ?? [], callees);
+    for (const name of handedOn) if (typeNames.has(name)) return true;
+    if ((ir.types ?? []).some(t => t.methods.some(m => handedOn.has(m.name) && writesField(m)))) return true;
+    return !/^\s*return\b/.test(lines[sourceLine - 1] ?? '') && writesField(fn);
   };
 }
 

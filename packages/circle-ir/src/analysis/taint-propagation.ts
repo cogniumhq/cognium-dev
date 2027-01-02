@@ -35,6 +35,7 @@ import type { JsLineValues } from './js-line-values.js';
 import { jsEncoderLeavesRaw, type JsUncoveredEncoder } from './js-html-encoder-context.js';
 import { laterArgumentRows } from './argument-rows.js';
 import { readsMessageData, windowMessageHandlers } from './js-message-events.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from './js-navigation-target.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -351,7 +352,15 @@ export function propagateTaint(
   ].map(tv => withJsonTransforms(tv, jsonTransformsAt(sanitizersByLine.get(tv.line))))
     .map(tv => isCleanedSeed(tv, graph.chainsByToDef, defById, sanitizersByLine, lineText) ? { ...tv, cleanedSeed: true } : tv)
     .flatMap(tv => operandDropped ? jsMappedSeed(tv, defById, lineText, operandDropped) : [tv]);
-  taintedVars.push(...initialTaint);
+  for (const tv of initialTaint) taintedVars.push(tv); // too many for one call in a large file
+
+  // The value of a definition, read once: thousands of chains can lead to it.
+  const values = new Map<string, string | undefined>();
+  const valueOf = (def: DFGDef, added: boolean, keepTest: boolean): string | undefined => {
+    const key = `${def.id}|${added}|${keepTest}`;
+    if (!values.has(key)) values.set(key, jsAssignedValueText(def, lineText, { added, keepTest }));
+    return values.get(key);
+  };
 
   // Step 2: Propagate taint through def-use chains
   const propagatedTaint = propagateThroughChains(
@@ -371,7 +380,7 @@ export function propagateTaint(
           return operandDropped(def.expression, via, jsExpressionLine(def.expression, def.line, lineText), true);
         }
         const added = via !== def.variable;
-        const value = jsAssignedValueText(def, lineText, { added });
+        const value = valueOf(def, added, false);
         // #1768: a parameter of a callback inside the value (`v` in
         // `safe = items.map((v) => escapeHtml(v))`) feeds it only through
         // what the callback returns, which the receiver's own link judges.
@@ -379,7 +388,7 @@ export function propagateTaint(
         if (value === undefined || jsCallbackMayStore(value)) return undefined;
         // #1893: `value` leaves out the test of a `test ? a : b`, which may be all that reads `via`.
         return operandDropped(value, via, def.line) ??
-          operandDropped(jsAssignedValueText(def, lineText, { added, keepTest: true }), via, def.line);
+          operandDropped(valueOf(def, added, true), via, def.line);
       }
       : undefined,
     jsLike || goLike,
@@ -390,7 +399,7 @@ export function propagateTaint(
   // the encoder does not clean (`trust_boundary`).
   // #1778: so do values that went through a value-preserving sanitizer: they
   // are clean for the sink types it covers, which the sink check credits.
-  taintedVars.push(...propagatedTaint.filter(tv => !tv.survivesOnlyFor && !passedSanitizer(tv)));
+  for (const tv of propagatedTaint) if (!tv.survivesOnlyFor && !passedSanitizer(tv)) taintedVars.push(tv);
 
   // Combine all tainted definitions
   const allTaintedDefIds = new Set<number>();
@@ -424,12 +433,17 @@ export function propagateTaint(
     // The indent of the def's row: a fixed text written deeper is one of a branch.
     const indentOf = (l: number): number => /^\s*/.exec(lineText(l) ?? '')![0].length;
     let fixed = false;
-    const write = new RegExp(`^\\s*${use.variable.replace(/\$/g, '\\$')}\\.${name.replace(/\$/g, '\\$')}\\s*=(?![=>])(.*)$`);
+    const escRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // A literal write to a computed index (`rows[i] = 'x'`) does not make a later read fixed.
+    const literalWriteCanPinMember = !/\[(?!\s*(?:\d+|'[^']*'|"[^"]*")\s*\])/.test(name);
+    const write = new RegExp(`^\\s*${escRegExp(use.variable)}\\.${escRegExp(name)}\\s*=(?![=>])(.*)$`);
     for (let l = def.line + 1; l < line; l++) {
       const written = write.exec(lineText(l) ?? '')?.[1];
       if (written === undefined) continue;
       writes.push(written);
-      fixed = indentOf(l) <= indentOf(def.line) && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(written.trim());
+      fixed = literalWriteCanPinMember
+        && indentOf(l) <= indentOf(def.line)
+        && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(written.trim());
     }
     if (fixed) return false;
     const chains = (graph.chainsByToDef.get(def.id) ?? []).filter(c => allTaintedDefIds.has(c.from_def));
@@ -470,6 +484,12 @@ export function propagateTaint(
     const callsAtSink = callsDecidingSink(sink, callsOnLine, graph.ir.meta.language);
     const bindsValues = callsAtSink !== callsOnLine;
     const sinkCalls = jsLike ? jsSinkCallParts(callsAtSink, sink, lineText(sink.line)) : callsAtSink;
+    const hrefPinsJs = jsLike && sink.type === 'xss'
+      && jsHrefAssignmentPinsJavascriptScheme(lineText(sink.line) ?? '');
+    const stripHrefJsEncoderCredit = (sans: TaintSanitizer[]): TaintSanitizer[] =>
+      hrefPinsJs
+        ? sans.filter(s => !isValuePreservingSanitizer(s) || !sanitizerCoversSink(s, sink.type))
+        : sans;
 
     // #1895: beside a sanitizer call, a raw value can get to the sink through
     // another statement of the line (`const v = clean(a), w = a; sink(v + w)`).
@@ -561,7 +581,17 @@ export function propagateTaint(
                   // every operand (#641). `escape(a) + b` still reaches the
                   // sink through `b`. An earlier `b = escape(b)` still credits.
                   let sanMap = sanitizersWithSpans();
-                  const sanitizersOfArg = [sink.line, ...rows].flatMap(r => sanitizersByLine.get(r) ?? []);
+                  if (hrefPinsJs) {
+                    const at = sanMap.get(sink.line);
+                    if (at) {
+                      const kept = stripHrefJsEncoderCredit(at);
+                      if (kept.length) sanMap.set(sink.line, kept);
+                      else sanMap.delete(sink.line);
+                    }
+                  }
+                  const sanitizersOfArg = stripHrefJsEncoderCredit(
+                    [sink.line, ...rows].flatMap(r => sanitizersByLine.get(r) ?? []),
+                  );
                   if (rows.length > 0 && sanitizersOfArg.length > 0) {
                     sanMap = new Map(sanMap).set(sink.line, sanitizersOfArg);
                   }
@@ -1234,13 +1264,25 @@ function callbackOpenedParams(code: string | undefined): string[] | undefined {
  * the program's own value, not a continuation of an expression on that line.
  */
 function isInlineCatchBinding(def: DFGDef, raw: string | undefined): boolean {
-  if (def.column === undefined || !raw || !raw.includes('catch')) return false;
-  const re = /\bcatch\s*\([^)]*\)/g;
-  for (let m = re.exec(raw); m; m = re.exec(raw)) {
-    if (def.column >= m.index && def.column < m.index + m[0].length) return true;
+  const column = def.column;
+  if (column === undefined || !raw || !raw.includes('catch')) return false;
+  // A minified row is asked once for each of its thousands of definitions.
+  if (lastCatches?.raw === raw) lastCatches.raw = raw;
+  else {
+    lastCatches = { raw, at: [...raw.matchAll(/\bcatch\s*\([^)]*\)/g)].map(m => [m.index, m.index + m[0].length]) };
   }
-  return false;
+  // The last one that starts at or before the column; they are in order and apart.
+  let low = 0;
+  let high = lastCatches.at.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (lastCatches.at[middle]![0] <= column) low = middle + 1;
+    else high = middle;
+  }
+  return low > 0 && column < lastCatches.at[low - 1]![1];
 }
+
+let lastCatches: { raw: string; at: Array<[from: number, to: number]> } | undefined;
 
 function catchBindingNames(code: string | undefined): Set<string> {
   const m = code ? /^(?:\}\s*)?catch\s*\(([^)]*)\)/.exec(code) : null;
@@ -1583,56 +1625,79 @@ export function jsRawReachFinder(
     }
     return v === null ? undefined : { text: v, endLine: endLines.get(def.id) ?? def.line };
   };
-  const memo = new Map<string, boolean>();
+  /**
+   * What the walk needs to know of a definition for a sink type, whatever the
+   * source line: the predecessors to follow and whether the raw value starts
+   * here when the source is on its line. Null when the walk ends here unsure.
+   */
+  interface Step { kept: DFGDef[]; startsRaw: boolean }
+  const steps = new Map<string, Map<number, Step | null>>();
+  const stepOf = (def: DFGDef, sinkType: string): Step | null => {
+    let known = steps.get(sinkType);
+    if (!known) steps.set(sinkType, known = new Map());
+    let step = known.get(def.id);
+    if (step === undefined) known.set(def.id, step = readStep(def, sinkType));
+    return step;
+  };
+  const readStep = (def: DFGDef, sinkType: string): Step | null => {
+    const value = valueOf(def);
+    const compound = isCompoundDef(def, lineText(def.line));
+    let sans: TaintSanitizer[] = [];
+    for (let l = def.line; l <= (value?.endLine ?? def.line); l++) {
+      for (const san of sanitizersByLine.get(l) ?? []) {
+        if (isJsNumericConversion(san) || sanitizerCoversSink(san, sinkType)) sans.push(san);
+      }
+    }
+    if (value) sans = sans.filter(san => sanitizerCalledIn(san, value.text));
+    // #1778: a sanitizer called in a callback written in the value
+    // (`.map((c) => escapeHtml(c))`) may clean every element; unsure.
+    const inCallback = !!value && sans.some(san => !isJsNumericConversion(san)) && /=>|\bfunction\b/.test(value.text);
+    if (inCallback || (!value && sans.length > 0)) return null;
+    const masked = sans.length > 0 && value ? maskSanitizerCalls(value.text, callRefsOf(sans)) : undefined;
+    let outside: string | undefined;
+    const kept: DFGDef[] = [];
+    for (const chain of graph.chainsByToDef.get(def.id) ?? []) {
+      const pred = graph.defById.get(chain.from_def);
+      if (!pred || replaced(pred, def.line, def.column)) continue;
+      if (value && pred.kind === 'param' && pred.line >= def.line && pred.line <= value.endLine && paramOfCallbackIn(value.text, pred.variable)) continue;
+      const keepsOld = compound && pred.variable === def.variable;
+      if (!keepsOld && value && operandDropped) {
+        const dropped = operandDropped(value.text, pred.variable, def.line);
+        if (dropped === 'all' || dropped?.has(sinkType)) continue;
+      }
+      if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(outside ??= maskJsLiterals(masked) ?? blankStringLiterals(masked), pred.variable)) continue;
+      kept.push(pred);
+    }
+    return { kept, startsRaw: sans.length === 0 || kept.some(p => p.kind === 'param') };
+  };
+
+  const memo = new Map<string, Map<number, boolean>>();
   /** A definition whose predecessors are being walked: the next one to try is `kept[next]`. */
-  interface Frame { defId: number; key: string; kept: DFGDef[]; next: number }
+  interface Frame { defId: number; kept: DFGDef[]; next: number }
   // #1908: the walk keeps its own stack, so a chain of any length cannot overflow the call stack.
   const raw = (startId: number, sourceLine: number, sinkType: string, budget: { n: number; out: boolean }, onPath: Set<number>): boolean => {
     const stack: Frame[] = [];
-    const finish = (defId: number, key: string, result: boolean): boolean => {
+    const question = `${sourceLine}|${sinkType}`;
+    let answers = memo.get(question);
+    if (!answers) memo.set(question, answers = new Map());
+    const finish = (defId: number, result: boolean): boolean => {
       onPath.delete(defId);
-      if (budget.n >= 0) memo.set(key, result);
+      if (budget.n >= 0) answers.set(defId, result);
       return result;
     };
     /** The answer for `defId` when it needs no walk of its predecessors; otherwise its frame is pushed. */
     const enter = (defId: number): boolean | undefined => {
-      const key = `${defId}|${sourceLine}|${sinkType}`;
-      const known = memo.get(key);
+      const known = answers.get(defId);
       if (known !== undefined) return known;
       if (onPath.has(defId)) return false;
       if (--budget.n < 0) { budget.out = true; return false; }
       const def = graph.defById.get(defId);
       if (!def || def.line < sourceLine) return false;
       onPath.add(defId);
-      const value = valueOf(def);
-      const compound = isCompoundDef(def, lineText(def.line));
-      let sans: TaintSanitizer[] = [];
-      for (let l = def.line; l <= (value?.endLine ?? def.line); l++) {
-        for (const san of sanitizersByLine.get(l) ?? []) {
-          if (isJsNumericConversion(san) || sanitizerCoversSink(san, sinkType)) sans.push(san);
-        }
-      }
-      if (value) sans = sans.filter(san => sanitizerCalledIn(san, value.text));
-      // #1778: a sanitizer called in a callback written in the value
-      // (`.map((c) => escapeHtml(c))`) may clean every element; unsure.
-      const inCallback = !!value && sans.some(san => !isJsNumericConversion(san)) && /=>|\bfunction\b/.test(value.text);
-      if (inCallback || (!value && sans.length > 0)) return finish(defId, key, false);
-      const masked = sans.length > 0 && value ? maskSanitizerCalls(value.text, callRefsOf(sans)) : undefined;
-      const kept: DFGDef[] = [];
-      for (const chain of graph.chainsByToDef.get(defId) ?? []) {
-        const pred = graph.defById.get(chain.from_def);
-        if (!pred || replaced(pred, def.line, def.column)) continue;
-        if (value && pred.kind === 'param' && pred.line >= def.line && pred.line <= value.endLine && paramOfCallbackIn(value.text, pred.variable)) continue;
-        const keepsOld = compound && pred.variable === def.variable;
-        if (!keepsOld && value && operandDropped) {
-          const dropped = operandDropped(value.text, pred.variable, def.line);
-          if (dropped === 'all' || dropped?.has(sinkType)) continue;
-        }
-        if (!keepsOld && masked !== undefined && /^[A-Za-z_$][\w$]*$/.test(pred.variable) && !readsName(maskJsLiterals(masked) ?? blankStringLiterals(masked), pred.variable)) continue;
-        kept.push(pred);
-      }
-      if (def.line === sourceLine) return finish(defId, key, sans.length === 0 || kept.some(p => p.kind === 'param'));
-      stack.push({ defId, key, kept, next: 0 });
+      const step = stepOf(def, sinkType);
+      if (step === null) return finish(defId, false);
+      if (def.line === sourceLine) return finish(defId, step.startsRaw);
+      stack.push({ defId, kept: step.kept, next: 0 });
       return undefined;
     };
     // `answer` is what the last definition entered gave, or undefined right after a frame is pushed.
@@ -1644,7 +1709,7 @@ export function jsRawReachFinder(
         continue;
       }
       stack.pop();
-      answer = finish(top.defId, top.key, answer === true);
+      answer = finish(top.defId, answer === true);
     }
     return answer === true;
   };
@@ -2466,8 +2531,10 @@ function maskSanitizerCalls(expr: string, refs: SanitizerCallRef[]): string {
     ...refs.map(ref => ref.methodName),
   ]);
   for (const needle of needles) {
-    const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`);
-    // Each round takes one call out of the text.
+    const re = new RegExp(`\\b${needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\(`, 'g');
+    // Each round takes one call out of the text. Nothing before the call is a
+    // match, so the next round starts there, or at the name that now stands
+    // right before the gap.
     for (;;) {
       const m = re.exec(out);
       if (!m) break;
@@ -2480,6 +2547,8 @@ function maskSanitizerCalls(expr: string, refs: SanitizerCallRef[]): string {
         while (start > 0 && /[\w$]/.test(out[start - 1]!)) start--;
       }
       out = out.slice(0, start) + ' ' + out.slice(open + arg.length + 2);
+      while (start > 0 && /\s/.test(out[start - 1]!)) start--;
+      re.lastIndex = Math.max(0, start - needle.length);
     }
   }
   return out;
@@ -2865,6 +2934,88 @@ export function jsInlineReadOutsideSanitizerCalls(
   return [...reads].some(([read, root]) => identifierOutsideSanitizerCalls(root, calls, sanitizers, flow.sink_type, js, jsReadPath(read)));
 }
 
+/** Operand identifier tokens for sanitizer prefilter (#2054: quote-blanking must not shrink this set). */
+function jsSinkOperandIdentifierWords(text: string): ReadonlySet<string> {
+  return new Set(text.match(/[A-Za-z0-9_$]+/g) ?? []);
+}
+
+/**
+ * Step 6a (sink-filter): whether any `sourceNames` operand is still raw on a
+ * line that already has a covering sanitizer. Uses one word-set read of the
+ * sink call operands; the old check runs only for source names the set names
+ * (#2048 S1).
+ */
+export function jsSourceNamesRawOutsideSanitizerCalls(
+  sourceNames: readonly string[],
+  ownRow: string,
+  calls: CallInfo[],
+  sanitizers: TaintSanitizer[],
+  sinkType: string,
+  js?: JsLineSinks,
+): boolean {
+  const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
+  return sourceNames.some(name => {
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
+    const inOperands = operandWords !== null && operandWords.has(name);
+    const onRow = rowWords !== null && rowWords.has(name);
+    if (!inOperands && !onRow) return false;
+    return identifierOutsideSanitizerCalls(name, calls, sanitizers, sinkType, js);
+  });
+}
+
+/**
+ * `filterSanitizedSinks`: whether any source variable still has a raw operand
+ * on the sink line (#2048 S2). Uses one word-set read of call operands before
+ * `identifierOutsideSanitizerCalls` per name.
+ */
+export function jsSourceVarsRawOutsideSanitizerCalls(
+  sourceVars: Iterable<string>,
+  calls: CallInfo[],
+  sanitizers: TaintSanitizer[],
+  sinkType: string,
+  js?: JsLineSinks,
+  ownRow = '',
+): boolean {
+  const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
+  for (const variable of sourceVars) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(variable)) continue;
+    const inOperands = operandWords !== null && operandWords.has(variable);
+    const onRow = rowWords !== null && rowWords.has(variable);
+    if (!inOperands && !onRow) continue;
+    if (identifierOutsideSanitizerCalls(variable, calls, sanitizers, sinkType, js)) return true;
+  }
+  return false;
+}
+
+/**
+ * Inline request read on the sink line (#2048 S2): same word-set prefilter as
+ * {@link jsSourceVarsRawOutsideSanitizerCalls}.
+ */
+export function jsInlineRootsRawOutsideSanitizerCalls(
+  roots: Iterable<readonly [string, string]>,
+  calls: CallInfo[],
+  sanitizers: TaintSanitizer[],
+  sinkType: string,
+  js?: JsLineSinks,
+  ownRow = '',
+): boolean {
+  const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
+  for (const [read, root] of roots) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(root)) continue;
+    const inOperands = operandWords !== null && operandWords.has(root);
+    const onRow = rowWords !== null && rowWords.has(root);
+    if (!inOperands && !onRow) continue;
+    if (identifierOutsideSanitizerCalls(root, calls, sanitizers, sinkType, js, read)) return true;
+  }
+  return false;
+}
+
 /**
  * True when `variable` appears in `text` once covering sanitizer calls are
  * removed. Returns `null` when no covering sanitizer call is found in `text`
@@ -2896,15 +3047,30 @@ export function identifierOutsideSanitizerCallsInText(
   sanitizers: TaintSanitizer[],
   sinkType: string,
 ): boolean | null {
+  return isOutside(variable, wordsOutsideSanitizerCalls(text, sanitizers, sinkType));
+}
+
+/** The answer of `identifierOutsideSanitizerCallsInText` from the words of the text. */
+function isOutside(variable: string, words: ReadonlySet<string> | null): boolean | null {
+  if (words === null) return null;
+  return !/^[A-Za-z_$][\w$]*$/.test(variable) || words.has(variable);
+}
+
+/**
+ * Every word (a run of letters, digits, `_` and `$`) that `text` holds outside
+ * its strings and outside the covering sanitizer calls, or null when it has no
+ * such call. One read of the text answers for all names.
+ */
+function wordsOutsideSanitizerCalls(
+  text: string,
+  sanitizers: TaintSanitizer[],
+  sinkType: string,
+): ReadonlySet<string> | null {
   const refs = sanitizerCallRefsForTextMask(sanitizers, sinkType);
   if (refs.length === 0) return null;
   const masked = maskSanitizerCalls(text, refs);
   if (masked === text) return null;
-  if (!/^[A-Za-z_$][\w$]*$/.test(variable)) return true;
-  const re = new RegExp(
-    `(?:^|[^A-Za-z0-9_$])${variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[^A-Za-z0-9_$]|$)`,
-  );
-  return re.test(blankStringLiterals(masked));
+  return new Set(blankStringLiterals(masked).match(/[A-Za-z0-9_$]+/g) ?? []);
 }
 
 /**
@@ -2951,46 +3117,122 @@ export function rawValueReachesThroughCompound(
   lineText: (line: number) => string | undefined,
   sanitizersByLine: ReadonlyMap<number, TaintSanitizer[]>,
 ): boolean {
-  const seen = new Set<string>();
-  const stack: Array<{ id: number; compound: boolean }> = [{ id: startDefId, compound: false }];
-  while (stack.length > 0 && seen.size < 256) {
-    const { id, compound: before } = stack.pop()!;
-    const key = `${id}|${before}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const def = defById.get(id);
-    if (!def) continue;
-    const text = lineText(def.line);
-    const isCompound = isCompoundDef(def, text);
-    const compound = before || isCompound;
-    // An in-place update is cleaned only by the sanitizers it calls (#1754).
-    const span = isCompound ? inPlaceUpdateSpan(def, lineText) : undefined;
-    let sans = (span ? updateSanitizers(sanitizersByLine, def.line, span) : sanitizersByLine.get(def.line) ?? [])
-      .filter(s => sanitizerCoversSink(s, sinkType));
-    // Nor is another def on the walk cleaned by a sanitizer that only another
-    // statement on its line calls: in `for (const p of …) { const s = escape(p);
-    // parts.push(p); }` the call cleans `s`, not the loop variable `p`.
-    const own = !span && sans.length > 0 ? defValueSpan(def, lineText) : undefined;
-    if (own) sans = sans.filter(san => sanitizerCalledIn(san, own.text));
-    else if (!span && sans.length > 0 && text !== undefined) {
-      const rest = textOutsideUpdates(text, def, defsOnLineOf(defById, def.line), lineText);
-      if (rest !== text) sans = sans.filter(san => sanitizerCalledIn(san, rest));
+  return compoundWalks(chainsByToDef, defById, lineText, sanitizersByLine)(startDefId, sinkType).has(sourceLine);
+}
+
+/** What `rawValueReachesThroughCompound` needs to know of one definition; it depends on no flow. */
+interface CompoundStep {
+  line: number;
+  /** The definition keeps what the variable held before (`x += …`). */
+  isCompound: boolean;
+  /** No covering sanitizer applies, or a parameter is read outside them. */
+  startsRaw: boolean;
+  /** The definitions whose raw value this one takes. */
+  from: number[];
+}
+
+/** The source lines whose raw value reaches a definition through a chain with a compound assignment. */
+type CompoundWalks = (startDefId: number, sinkType: string) => ReadonlySet<number>;
+
+const compoundWalksCache = new WeakMap<ReadonlyMap<number, TaintSanitizer[]>, {
+  chainsByToDef: ReadonlyMap<number, DFGChain[]>;
+  defById: ReadonlyMap<number, DFGDef>;
+  walks: CompoundWalks;
+}>();
+
+/**
+ * The walks of one file: one for each definition and sink type, whatever the
+ * number of sources, and each definition on them read once. Thousands of flows
+ * share them, and on a dense line reading a definition reads the whole line.
+ */
+function compoundWalks(
+  chainsByToDef: ReadonlyMap<number, DFGChain[]>,
+  defById: ReadonlyMap<number, DFGDef>,
+  lineText: (line: number) => string | undefined,
+  sanitizersByLine: ReadonlyMap<number, TaintSanitizer[]>,
+): CompoundWalks {
+  const known = compoundWalksCache.get(sanitizersByLine);
+  if (known && known.chainsByToDef === chainsByToDef && known.defById === defById) return known.walks;
+  const bySink = new Map<string, { steps: Map<number, CompoundStep | null>; lines: Map<number, Set<number>> }>();
+  const walks: CompoundWalks = (startDefId, sinkType) => {
+    let memo = bySink.get(sinkType);
+    if (!memo) bySink.set(sinkType, memo = { steps: new Map(), lines: new Map() });
+    const { steps } = memo;
+    const done = memo.lines.get(startDefId);
+    if (done) return done;
+    const lines = new Set<number>();
+    // Two marks for a definition: reached with a compound assignment on the way, and without.
+    const seen = { plain: new Set<number>(), compound: new Set<number>() };
+    const stack: Array<{ id: number; compound: boolean }> = [{ id: startDefId, compound: false }];
+    while (stack.length > 0 && seen.plain.size + seen.compound.size < 256) {
+      const { id, compound: before } = stack.pop()!;
+      const marks = before ? seen.compound : seen.plain;
+      if (marks.has(id)) continue;
+      marks.add(id);
+      let step = steps.get(id);
+      if (step === undefined) {
+        step = compoundStep(id, sinkType, chainsByToDef, defById, lineText, sanitizersByLine) ?? null;
+        steps.set(id, step);
+      }
+      if (step === null) continue;
+      const compound = before || step.isCompound;
+      if (compound && step.startsRaw) lines.add(step.line);
+      const next = compound ? seen.compound : seen.plain;
+      for (const from of step.from) if (!next.has(from)) stack.push({ id: from, compound });
     }
-    let from = (chainsByToDef.get(id) ?? []).map(chain => defById.get(chain.from_def)).filter(d => d !== undefined);
-    if (sans.length > 0) {
-      const rhs = (span ?? own)?.text ?? (text === undefined ? undefined : text.slice(text.indexOf('=') + 1));
-      from = from.filter(d => d.variable === def.variable
-        ? isCompound
-        : rhs !== undefined && identifierOutsideSanitizerCallsInText(d.variable, rhs, sans, sinkType) === true);
-      // `h = escape(h); h += "x";` on one line: the old value is the one the
-      // line itself wrote. Other values the line adds are still followed.
-      const sameLine = from.filter(d => d.id < id && d.line === def.line && d.variable === def.variable);
-      if (sameLine.length > 0) from = [...sameLine, ...from.filter(d => d.variable !== def.variable)];
-    }
-    if (def.line === sourceLine && compound && (sans.length === 0 || from.some(d => d.kind === 'param'))) return true;
-    for (const d of from) stack.push({ id: d.id, compound });
+    memo.lines.set(startDefId, lines);
+    return lines;
+  };
+  compoundWalksCache.set(sanitizersByLine, { chainsByToDef, defById, walks });
+  return walks;
+}
+
+function compoundStep(
+  id: number,
+  sinkType: string,
+  chainsByToDef: ReadonlyMap<number, DFGChain[]>,
+  defById: ReadonlyMap<number, DFGDef>,
+  lineText: (line: number) => string | undefined,
+  sanitizersByLine: ReadonlyMap<number, TaintSanitizer[]>,
+): CompoundStep | undefined {
+  const def = defById.get(id);
+  if (!def) return undefined;
+  const text = lineText(def.line);
+  const isCompound = isCompoundDef(def, text);
+  // An in-place update is cleaned only by the sanitizers it calls (#1754).
+  const span = isCompound ? inPlaceUpdateSpan(def, lineText) : undefined;
+  let sans = (span ? updateSanitizers(sanitizersByLine, def.line, span) : sanitizersByLine.get(def.line) ?? [])
+    .filter(s => sanitizerCoversSink(s, sinkType));
+  // Nor is another def on the walk cleaned by a sanitizer that only another
+  // statement on its line calls: in `for (const p of …) { const s = escape(p);
+  // parts.push(p); }` the call cleans `s`, not the loop variable `p`.
+  const own = !span && sans.length > 0 ? defValueSpan(def, lineText) : undefined;
+  if (own) sans = sans.filter(san => sanitizerCalledIn(san, own.text));
+  else if (!span && sans.length > 0 && text !== undefined) {
+    const rest = textOutsideUpdates(text, def, defsOnLineOf(defById, def.line), lineText);
+    if (rest !== text) sans = sans.filter(san => sanitizerCalledIn(san, rest));
   }
-  return false;
+  let from = (chainsByToDef.get(id) ?? []).map(chain => defById.get(chain.from_def)).filter(d => d !== undefined);
+  if (sans.length > 0) {
+    const rhs = (span ?? own)?.text ?? (text === undefined ? undefined : text.slice(text.indexOf('=') + 1));
+    let words: ReadonlySet<string> | null | undefined;
+    from = from.filter(d => {
+      if (d.variable === def.variable) return isCompound;
+      if (rhs === undefined) return false;
+      if (words === undefined) words = wordsOutsideSanitizerCalls(rhs, sans, sinkType);
+      return isOutside(d.variable, words) === true;
+    });
+    // `h = escape(h); h += "x";` on one line: the old value is the one the
+    // line itself wrote. Other values the line adds are still followed.
+    const sameLine = from.filter(d => d.id < id && d.line === def.line && d.variable === def.variable);
+    if (sameLine.length > 0) from = [...sameLine, ...from.filter(d => d.variable !== def.variable)];
+  }
+  return {
+    line: def.line,
+    isCompound,
+    startsRaw: sans.length === 0 || from.some(d => d.kind === 'param'),
+    from: from.map(d => d.id),
+  };
 }
 
 const defsByLineCache = new WeakMap<ReadonlyMap<number, DFGDef>, Map<number, DFGDef[]>>();
@@ -3057,10 +3299,15 @@ function sanitizerMethodTail(san: TaintSanitizer): string {
   return m.replace(/\(\)$/, '').split('.').pop() ?? '';
 }
 
+const htmlEncoderCache = new WeakMap<TaintSanitizer, boolean>();
+
 /** #589: a method-call sanitizer that is a context-specific HTML / markup encoder. */
 function isHtmlContextEncoder(san: TaintSanitizer): boolean {
   if (san.type === 'derived_html_encoder') return true; // same-file wrapper of an HTML encoder (#589)
-  return san.type === 'method_call' && HTML_CONTEXT_ENCODER_METHODS.has(sanitizerMethodTail(san));
+  if (san.type !== 'method_call') return false;
+  let known = htmlEncoderCache.get(san);
+  if (known === undefined) htmlEncoderCache.set(san, known = HTML_CONTEXT_ENCODER_METHODS.has(sanitizerMethodTail(san)));
+  return known;
 }
 
 function sanitizersAreHtmlContextEncoders(sans: TaintSanitizer[] | undefined): boolean {

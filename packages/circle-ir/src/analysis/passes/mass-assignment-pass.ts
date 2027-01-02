@@ -31,7 +31,7 @@ import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 // request bags. We intentionally allow trailing dots / call-syntax
 // (`request.get_json()`).
 const PY_KWARGS_SPLAT_RE =
-  /\*\*\s*(?:request|self\.request|flask\.request|ctx|self)\s*\.\s*(?:form|args|values|json|get_json\s*\(\s*\)|files|data)/;
+  /\*\*\s*(?:request|self\.request|flask\.request|ctx|self)\s*\.\s*(?:(?:form|args|values|json|files|data)\b|get_json\s*\(\s*\))/;
 
 // JS object-spread of an HTTP source. We match `{...<source>}` where the
 // source begins with `req|request|ctx|context` and continues into `body`,

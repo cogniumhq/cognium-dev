@@ -205,7 +205,7 @@ use serde::Deserialize;
 struct UserData { name: String }
 
 async fn parse_user_json(body: String) -> HttpResponse {
-    let user: UserData = serde_json::from_str(&body).unwrap();
+    let user: UserData = serde_yaml::from_str(&body).unwrap();
     HttpResponse::Ok().json(user.name)
 }
 `,
