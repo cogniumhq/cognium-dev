@@ -2,7 +2,7 @@
 
 import type { Node } from 'web-tree-sitter';
 import { TEXT, TEXTS, binary, constant, fullRange, joinValues, type IntType, type Value } from './values.js';
-import { RangeWalker, operatorOf, parts, type Branches } from './walker.js';
+import { RangeWalker, declarations, operatorOf, parts, type Branches } from './walker.js';
 
 const INT_TYPES: Readonly<Record<string, IntType>> = {
   int: { width: 64, signed: true }, int8: { width: 8, signed: true }, int16: { width: 16, signed: true },
@@ -20,7 +20,7 @@ const PARAM_HANDLES: Readonly<Record<string, string>> = {
   'http.Request': 'request', 'gin.Context': 'context', 'echo.Context': 'context', 'fiber.Ctx': 'context',
 };
 const FIELDS: Readonly<Record<string, Value>> = {
-  'request.URL': { kind: 'handle', name: 'url' }, 'request.Form': TEXTS, 'request.PostForm': TEXTS, 'request.Header': TEXTS,
+  'request.URL': { kind: 'handle', name: 'url' }, 'request.Form': TEXTS, 'request.PostForm': TEXTS, 'request.Header': TEXTS, 'request.Body': { kind: 'handle', name: 'body' },
   'url.RawQuery': TEXT, 'url.Path': TEXT, 'context.Request': { kind: 'handle', name: 'request' },
 };
 const TEXT_METHODS: ReadonlySet<string> = new Set([
@@ -37,6 +37,7 @@ const MATH: Readonly<Record<string, number>> = {
   MaxUint8: 255, MaxUint16: 65535, MaxUint32: 4294967295, MaxUint64: 2 ** 64, MaxUint: 2 ** 64,
   MinInt8: -128, MinInt16: -32768, MinInt32: -2147483648, MinInt64: -(2 ** 63), MinInt: -(2 ** 63),
 };
+const CONSTANTS: ReadonlySet<string> = new Set(['const_declaration']);
 /** Calls that do not come back. */
 const ENDS: ReadonlySet<string> = new Set(['panic', 'os.Exit', 'log.Fatal', 'log.Fatalf', 'log.Fatalln', 'log.Panic', 'log.Panicf', 'log.Panicln', 'runtime.Goexit']);
 
@@ -76,6 +77,12 @@ export class GoRangeWalker extends RangeWalker {
     continue_statement: (n) => this.leave(n),
     break_statement: () => { this.leaveLoop(); return undefined; },
   };
+
+  readFile(root: Node): void {
+    const { functions, others } = declarations(root, CONSTANTS);
+    others.forEach((c) => this.visit(c));
+    functions.forEach((f) => this.readFunction(f));
+  }
 
   protected function(node: Node): void {
     this.parameters(node);
@@ -162,7 +169,7 @@ export class GoRangeWalker extends RangeWalker {
     return TEXT_METHODS.has(`${owner}.${method}`) ? TEXT : METHODS[`${owner}.${method}`];
   }
 
-  private namedCall(node: Node, name: string, args: Node[], values: Array<Value | undefined>): Value | undefined {
+  protected namedCall(node: Node, name: string, args: Node[], values: Array<Value | undefined>): Value | undefined {
     if (name === 'make') return this.make(node, args, values);
     const type = args.length === 1 ? INT_TYPES[name] : undefined;
     if (type) {
