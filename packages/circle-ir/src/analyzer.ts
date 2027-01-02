@@ -130,6 +130,7 @@ import { lazyJsBindings } from './analysis/js-bindings.js';
 import { jsOtherVariable } from './analysis/js-other-variable.js';
 import { jsParamReach } from './analysis/js-param-reach.js';
 import { goParameterReach } from './analysis/go-parameter-reach.js';
+import { rustFlows } from './analysis/rust-held-values.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
@@ -1916,7 +1917,7 @@ async function analyzeFile(
   if (!disabledPasses.has('library-profile-source-gate'))
     pipeline.add(new LibraryProfileSourceGatePass());
 
-  pipeline.add(new TaintPropagationPass(jsNames && jsOtherVariable(jsNames)));
+  pipeline.add(new TaintPropagationPass(jsNames && jsOtherVariable(jsNames), rustFlows(tree.rootNode, language)));
   pipeline.add(new InterproceduralPass({
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),

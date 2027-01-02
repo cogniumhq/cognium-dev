@@ -76,11 +76,11 @@ const ROUTE_ANNOTATION =
   /(?:^|[.\s@])(?:route|api_route|get|post|put|patch|delete|head|options|websocket|api_view|view_config|RequestMapping|GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|All)\s*(?:\(|$)/i;
 
 /** Rust route attributes (Rocket / actix-web / poem macros). */
-const RUST_ROUTE_ATTR =
+export const RUST_ROUTE_ATTR =
   /^\s*#\[\s*(?:[A-Za-z_][\w]*::)*(?:get|post|put|patch|delete|head|options|route|handler)\s*[(\]]/;
 
 /** Rust return types that only a web handler produces. */
-const RUST_HANDLER_RETURN =
+export const RUST_HANDLER_RETURN =
   /\b(?:HttpResponse|Responder|Reply|IntoResponse|Response(?:<[^>]*>)?)\b/;
 
 function enclosingMethod(methods: MethodInfo[], line: number): MethodInfo | undefined {
