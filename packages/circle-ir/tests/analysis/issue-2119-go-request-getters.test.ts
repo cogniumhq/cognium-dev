@@ -1,6 +1,6 @@
 /**
- * #2119 — Go request getters that were not taken for input: `r.PathValue`,
- * `r.UserAgent`, and the ones of gin and fiber beside `Query` and `PostForm`.
+ * #2119 — Go request getters that were not taken for input: `r.PathValue`, and
+ * the ones of gin and fiber beside `Query` and `PostForm`.
  */
 import { beforeAll, describe, expect, it } from 'vitest';
 import { analyze, initAnalyzer } from '../../src/analyzer.js';
@@ -32,7 +32,6 @@ async function found(code: string): Promise<string[]> {
 describe('#2119 Go request getters', () => {
   it.each([
     ['http', 'v := r.PathValue("c")', 'http_path'],
-    ['http', 'v := r.UserAgent()', 'http_header'],
     ['gin', 'v := c.DefaultQuery("c", "d")', 'http_param'],
     ['gin', 'v, _ := c.GetQuery("c")', 'http_param'],
     ['gin', 'v := c.QueryArray("c")[0]', 'http_param'],

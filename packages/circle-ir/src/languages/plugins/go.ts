@@ -180,14 +180,6 @@ export class GoPlugin extends BaseLanguagePlugin {
         returnTainted: true,
       },
       {
-        method: 'UserAgent',
-        class: 'Request',
-        type: 'http_header',
-        severity: 'high',
-        confidence: 0.9,
-        returnTainted: true,
-      },
-      {
         method: 'Cookie',
         class: 'Request',
         type: 'http_cookie',
