@@ -439,8 +439,7 @@ function csharpCreatedSimpleType(creation: Node): string | null {
 }
 
 /** Looks up the declared type of a receiver, as seen from the call. */
-function csharpReceiverTypes(tree: Tree, cache?: NodeCache): (inv: Node, name: string) => string | undefined {
-  const typeMap = buildCSharpReceiverTypeMap(tree, cache);
+function csharpReceiverTypes(tree: Tree, typeMap: ReadonlyMap<string, string>, cache?: NodeCache): (inv: Node, name: string) => string | undefined {
   // The file-wide map keeps one type per name, so `ProcessStartInfo proc` in one
   // method hides `Process proc` in another. For a receiver check, look at the
   // declarations of the method that holds the call first, then the file-wide map
@@ -479,7 +478,8 @@ function csharpReceiverTypes(tree: Tree, cache?: NodeCache): (inv: Node, name: s
 
 function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
   const calls: CallInfo[] = [];
-  const csharpReceiverTypeAt = csharpReceiverTypes(tree, cache);
+  const typeMap = buildCSharpReceiverTypeMap(tree, cache);
+  const csharpReceiverTypeAt = csharpReceiverTypes(tree, typeMap, cache);
 
   const invocations = getNodesFromCache(tree.rootNode, 'invocation_expression', cache);
   for (const inv of invocations) {
