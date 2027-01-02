@@ -267,6 +267,7 @@ import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-witho
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
 import { AspnetMinimalApiWithoutAuthPass } from './analysis/passes/aspnet-minimal-api-without-auth-pass.js';
 import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
+import { FrontendRouteWithoutAuthPass } from './analysis/passes/frontend-route-without-auth-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
 import { NextjsCorsAllowListPass } from './analysis/passes/nextjs-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
@@ -409,6 +410,8 @@ export interface AnalyzerOptions {
   aspnetMinimalApiWithoutAuth?: boolean;
   /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
   hardcodedCredentialCsharpGo?: boolean;
+  /** Opt into frontend-route-without-auth (pass 156, CWE-306). Default: false. */
+  frontendRouteWithoutAuth?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
@@ -2071,6 +2074,9 @@ async function analyzeFile(
   }
   if (options.hardcodedCredentialCsharpGo === true && !disabledPasses.has('hardcoded-credential-csharp-go')) {
     pipeline.add(new HardcodedCredentialCsharpGoPass());
+  }
+  if (options.frontendRouteWithoutAuth === true && !disabledPasses.has('frontend-route-without-auth')) {
+    pipeline.add(new FrontendRouteWithoutAuthPass());
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
