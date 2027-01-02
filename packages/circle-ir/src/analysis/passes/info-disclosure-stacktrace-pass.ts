@@ -42,6 +42,12 @@
  *     inside an `if (… IsDevelopment())` block or an argument that tests
  *     `IsDevelopment()`, files that are not ASP.NET Core, and tests.
  *
+ *   Go, opt-in: `AnalyzerOptions.goStackTraceExposure` (off by default;
+ *   issue #2147): `debug.Stack()` from `runtime/debug` handed to a response
+ *   writer or a framework responder: `w.Write(debug.Stack())`,
+ *   `io.WriteString(w, …)`, gin / echo `c.String(500, string(debug.Stack()))`,
+ *   `c.JSON(500, gin.H{"stack": …})`, fiber `c.SendString(…)`.
+ *
  * Negative guard: if the consumer is a logger (`console.error`,
  * `logger.error`, `log.Error`), do NOT fire — logging stack traces
  * server-side is not a leak.
@@ -55,6 +61,45 @@ import { balancedEnd, maskComments } from './_source-text.js';
 export interface InfoDisclosureStacktraceOptions {
   /** The C# (ASP.NET Core) shape. Off by default: `AnalyzerOptions.csharpStackTraceExposure` (#2145). */
   csharp?: boolean;
+  /** The Go `debug.Stack()` responder shape. Off by default: `AnalyzerOptions.goStackTraceExposure` (#2147). */
+  go?: boolean;
+}
+
+/** Go response writers and framework responders (net/http, gin, echo, fiber) whose arguments reach the client. */
+const GO_RESPOND_METHODS: ReadonlySet<string> = new Set([
+  'Write', 'WriteString', 'String', 'JSON', 'IndentedJSON', 'PureJSON', 'AsciiJSON', 'JSONP', 'Data',
+  'AbortWithStatusJSON', 'SendString', 'Send', 'Blob', 'HTML', 'XML', 'YAML',
+]);
+/** What a Go handler calls its response: `w`, gin / echo / fiber `c`, or the type the call list resolved. */
+const GO_RESPONSE_RE = /^(?:w|rw|wr|writer|resp|response|res|c|ctx|ResponseWriter|Context|Ctx)$/;
+/** The local name of the file's `runtime/debug` import (`debug`, or its alias), or null. */
+function goDebugName(code: string): string | null {
+  for (const line of code.split('\n')) {
+    const at = line.indexOf('"runtime/debug"');
+    if (at < 0 || line.trimStart().startsWith('//')) continue;
+    const words = line.slice(0, at).trim().split(/[ \t]+/).filter((w) => w !== '' && w !== 'import');
+    const name = words.length === 0 ? 'debug' : words[words.length - 1];
+    return /^[A-Za-z_]\w*$/.test(name) && name !== '_' ? name : null;
+  }
+  return null;
+}
+
+/** Go: `debug.Stack()` in what a handler writes to the client. */
+function detectGoStackWrite(call: CallInfo, debugName: string): string | null {
+  const method = call.method_name ?? '';
+  const rec = call.receiver ?? '';
+  const stack = new RegExp(`\\b${debugName}\\.Stack\\(\\s*\\)`);
+  let args = call.arguments;
+  if (rec === 'io' && method === 'WriteString') {
+    const w = call.arguments.find((a) => a.position === 0);
+    if (!w || !GO_RESPONSE_RE.test((w.expression ?? '').trim())) return null;
+    args = call.arguments.filter((a) => a.position !== 0);
+  } else {
+    if (!GO_RESPOND_METHODS.has(method)) return null;
+    const head = rec.split('.')[0] ?? rec;
+    if (!GO_RESPONSE_RE.test(head) && !GO_RESPONSE_RE.test(rec.split('.').pop() ?? rec)) return null;
+  }
+  return args.some((a) => stack.test(a.expression ?? '')) ? `${rec}.${method}(${debugName}.Stack())` : null;
 }
 
 export interface InfoDisclosureStacktraceResult {
@@ -548,6 +593,12 @@ export class InfoDisclosureStacktracePass implements AnalysisPass<InfoDisclosure
       }
     }
 
+    // The local name of `runtime/debug` when the Go shape is on.
+    let goDebug: string | null = null;
+    if (language === 'go' && this.options.go === true && !isTestPath(file)) {
+      goDebug = goDebugName(ctx.code);
+    }
+
     for (const call of graph.ir.calls) {
       let api: string | null = null;
 
@@ -575,6 +626,7 @@ export class InfoDisclosureStacktracePass implements AnalysisPass<InfoDisclosure
         } else {
           api = detectResponseLeakCall(call, language, sourceLines);
         }
+        if (!api && goDebug !== null) api = detectGoStackWrite(call, goDebug);
       } else if (language === 'python') {
         // Handle response leak shape too: e.g. `return jsonify(stack=...)`
         api = detectResponseLeakCall(call, language, sourceLines);

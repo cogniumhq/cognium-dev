@@ -405,6 +405,12 @@ export interface AnalyzerOptions {
    * unchanged). Issue #2145.
    */
   csharpStackTraceExposure?: boolean;
+  /**
+   * Opt into the Go shape of info-disclosure-stacktrace (CWE-209): `debug.Stack()`
+   * handed to a response writer or a gin / echo / fiber responder. Default: false
+   * (off by default; default scan output is unchanged). Issue #2147.
+   */
+  goStackTraceExposure?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
 
@@ -2067,7 +2073,7 @@ async function analyzeFile(
   if (!disabledPasses.has('csrf-samesite-none-session')) pipeline.add(new CsrfSameSiteNoneSessionPass());
   if (!disabledPasses.has('xml-entity-expansion'))  pipeline.add(new XmlEntityExpansionPass(tree, options.pythonFixedImports?.get(filePath)));
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
-  if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass({ csharp: options.csharpStackTraceExposure === true }));
+  if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass({ csharp: options.csharpStackTraceExposure === true, go: options.goStackTraceExposure === true }));
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
   if (options.uncontrolledResourceConsumption === true && !disabledPasses.has('uncontrolled-resource-consumption')) {
     pipeline.add(new UncontrolledResourceConsumptionPass(tree));
