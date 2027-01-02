@@ -13,7 +13,7 @@
  * call (`if host not in KNOWN: abort(404)`).
  */
 
-import { pythonLogicalLine, pythonMentions } from './python-derived-names.js';
+import { pythonLogicalLine, pythonMentionedNames, pythonMentions } from './python-derived-names.js';
 import { PythonRejectGuards, type GuardedLines } from './python-reject-guards.js';
 
 /** Calls whose result holds the text of an argument. */
@@ -30,10 +30,14 @@ const COMPARES = /[=!<>]=|[<>]|(?<![\w.])(?:not|in|is)(?!\w)/;
 /** A test whose failure means that the text is not one of the expected ones. */
 const TESTS_TEXT = /\bnot\s+in\b|\bis(?:alnum|alpha|decimal|digit|identifier|numeric)\s*\(|\b(?:full)?match\s*\(|(?:valid|allow|safe|check|verify)\w{0,40}\(/i;
 
+/** `int(x)`, `len(x)`, `UUID(x)`. */
+const IS_NUMBER = /^\s*(?:int|float|bool|len|(?:uuid\s*\.\s*)?UUID)\s*\(/;
 /** `'a'`, `None`. */
 const FIXED_TEXT = /^\s*(?:'[^']*'|"[^"]*"|None)\s*(?:#.*)?$/;
 /** `data['host']`, `data.get('host'`: name, quote, key. */
 const FIELD_READ = /(?<![\p{L}\p{N}_])([\p{L}_][\p{L}\p{N}_]*)(?:\[|\.get\()\s{0,8}(['"])([^'"]{0,200})\2/gu;
+/** `.name` and `name=` in a call. */
+const FIELD_OR_KEYWORD = /(?<=[\p{L}\p{N}_)\]}'"])\s*\.\s*[\p{L}_][\p{L}\p{N}_]*(?!\s*\()|(?<=[(,]\s{0,40})[\p{L}_][\p{L}\p{N}_]*\s*=(?!=)/gu;
 /** `'host' in data`: about the keys, unless a field follows (`'x' in data['host']`). */
 const KEY_TEST = /(['"])[^'"]{0,200}\1\s{1,8}(?:not\s{1,8})?in\s{1,8}[\p{L}_][\p{L}\p{N}_]*(?![\p{L}\p{N}_.[(])/gu;
 
@@ -85,7 +89,8 @@ function holdsText(expression: string, names: ReadonlySet<string>, sanitizers: r
   const code = expression.replace(/([rRbBuUfF]{0,2})("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g, (all: string, prefix: string, body: string) =>
     /f/i.test(prefix) ? all : `''${' '.repeat(Math.max(0, prefix.length + body.length - 2))}`);
   if (/^\s*[fF]?["']/.test(code) ? false : COMPARES.test(code)) return false;
-  return pythonMentions(valueParts(code), names, sanitizers);
+  // `user.name` and `f(name=x)` do not read a `name`.
+  return pythonMentions(valueParts(code).replace(FIELD_OR_KEYWORD, ' '), names, sanitizers);
 }
 
 /** The conditions an `or` / `and` joins in a row; quoted text and a comment do not count. */
@@ -95,6 +100,13 @@ function joined(word: 'or' | 'and', row: string): string[] {
 
 /** A row, and what the name holds from there on. */
 type Held = readonly [row: number, origin: ReadonlySet<string> | undefined];
+
+/** The last change of a name above the row `at`. */
+function lastBefore(at: number, changes: readonly Held[] | undefined): Held | undefined {
+  let last: Held | undefined;
+  for (const change of changes ?? []) if (change[0] < at) last = change;
+  return last;
+}
 
 /** Tells for a function (first and last row) whether a name holds request text at a row. */
 export class PythonDerivedArguments {
@@ -109,18 +121,34 @@ export class PythonDerivedArguments {
   /** `seeds`: the names bound from the request in the function, with the row. */
   holds(from: number, at: number, seeds: ReadonlyMap<string, number>, name: string): boolean {
     const names = this.originsBefore(from, at, seeds);
-    let origin: ReadonlySet<string> | undefined;
-    for (const [row, made] of names.get(name) ?? []) if (row < at) origin = made;
+    const origin = lastBefore(at, names.get(name))?.[1];
     return origin !== undefined && !this.isChecked(origin, from, at);
   }
 
-  /** The same for an expression: `f"ls {host}"`, `"ls " + host.strip()`. */
+  /**
+   * Is the name, which held request text, known not to hold it any more? Not
+   * when it was given the result of a function that says nothing about it.
+   */
+  isCleaned(from: number, at: number, seeds: ReadonlyMap<string, number>, name: string): boolean {
+    const names = this.originsBefore(from, at, seeds);
+    const last = lastBefore(at, names.get(name));
+    if (!last) return false;
+    if (last[1]) return this.isChecked(last[1], from, at);
+    const { text, last: end } = pythonLogicalLine(this.lines, last[0]);
+    const value = text.match(ASSIGNS)?.[3] ?? '';
+    const sanitizers: string[] = [];
+    for (let l = last[0]; l <= end; l++) sanitizers.push(...this.sanitizersAt(l));
+    return IS_NUMBER.test(value) || (pythonMentions(value, new Set([name]), []) && !pythonMentions(value, new Set([name]), sanitizers));
+  }
+
+  /** As `holds`, for an expression: `f"ls {host}"`, `"ls " + host.strip()`. */
   holdsIn(from: number, at: number, seeds: ReadonlyMap<string, number>, expression: string): boolean {
     const held = new Set<string>();
-    for (const [name, changes] of this.originsBefore(from, at, seeds)) {
+    const names = this.originsBefore(from, at, seeds);
+    for (const name of pythonMentionedNames(expression, new Set(names.keys()), [])) {
       let origin: ReadonlySet<string> | undefined;
-      for (const [row, made] of changes) if (row < at) origin = made;
-      if (origin && pythonMentions(expression, new Set([name]), []) && !this.isChecked(origin, from, at)) held.add(name);
+      for (const [row, made] of names.get(name) ?? []) if (row < at) origin = made;
+      if (origin && !this.isChecked(origin, from, at)) held.add(name);
     }
     return held.size > 0 && holdsText(expression, held, this.sanitizersAt(at));
   }
@@ -163,7 +191,7 @@ export class PythonDerivedArguments {
         }
         if (holdsText(assign![3]!, new Set(held.keys()), sanitizers)) {
           const origin = new Set([target]);
-          for (const [n, made] of held) if (pythonMentions(assign![3]!, new Set([n]), [])) for (const o of made) origin.add(o);
+          for (const n of pythonMentionedNames(assign![3]!, new Set(held.keys()), [])) for (const o of held.get(n)!) origin.add(o);
           set(target, line, origin);
         } else if (assign![2] === '=' && !this.isInBranch(line, from)) set(target, line, undefined);
       }
@@ -198,10 +226,37 @@ export class PythonDerivedArguments {
     return pythonMentions(others, names, []);
   }
 
+  /**
+   * Can the call at row `at` be reached past the guard without its test? So in
+   * `if STRICT and host not in KNOWN: abort(404)`, and for a guard that stands
+   * in an `if` of its own. `if host:` around it, or `host and …`, skips it for
+   * no value only.
+   */
+  private maySkip(guard: GuardedLines, names: ReadonlySet<string>, from: number, at: number): boolean {
+    const isThere = (condition: string): boolean => {
+      const name = /^(?:if\s+)?([\p{L}_][\p{L}\p{N}_]*)(?:\s+is\s+not\s+None)?$/u.exec(condition.trim().replace(/:$/, '').trimEnd())?.[1];
+      return name !== undefined && names.has(name);
+    };
+    if (joined('and', guard.name).some(condition => !TESTS_TEXT.test(condition) && !isThere(condition))) return true;
+    const indent = (row: string): number => row.length - row.trimStart().length;
+    let own = indent(guard.name);
+    for (let l = this.lines.lastIndexOf(guard.name, guard.lines[0]! - 2); l > from; l--) {
+      const head = this.lines[l - 1]!;
+      if (head.trim() === '' || indent(head) >= own) continue;
+      own = indent(head);
+      if (/^\s*(?:with|for|try|async)\b/.test(head) || isThere(head)) continue;
+      // The call stands in the same block: then what is further out holds for both.
+      if (this.lines.slice(l, at).every(row => row.trim() === '' || indent(row) > own)) return false;
+      if (/^\s*(?:if|elif|else|while|except|case)\b/.test(head)) return true;
+    }
+    return false;
+  }
+
   private isChecked(names: ReadonlySet<string>, from: number, at: number): boolean {
     this.guards ??= new PythonRejectGuards(this.code).linesBelow(
       text => /^\s*if\b/.test(text) && TESTS_TEXT.test(text) ? text : undefined, false);
-    if (this.guards.some(g => g.lines[0]! > from && g.lines.includes(at) && this.tests(g.name, names, from, at))) return true;
+    if (this.guards.some(g => g.lines[0]! > from && g.lines.includes(at) && this.tests(g.name, names, from, at)
+      && !this.maySkip(g, names, from, at))) return true;
     for (let l = from + 1; l < at; l++) {
       const row = this.lines[l - 1]!;
       // `assert host in KNOWN`.

@@ -46,6 +46,7 @@
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { InterproceduralPassResult } from './interprocedural-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
+import { parameterFlowKey, type TaintPropagationPassResult } from './taint-propagation-pass.js';
 import type { CallInfo, MethodInfo, TaintFlowInfo, TaintSource, TypeInfo } from '../../types/index.js';
 import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-params.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
@@ -455,6 +456,10 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
     return variable ? derived.holds(method.start_line, line, seeds, variable)
       : derived.holdsIn(method.start_line, line, seeds, expr);
   };
+  // Python: `if uuid not in KNOWN: abort(404)` before the call. The name is bound
+  // from the request all the same.
+  const isRejected = (variable: string, method: MethodInfo | undefined, line: number): boolean =>
+    !!derived && !!method && !isDerived(variable, variable, method, line);
   const classNames = new Set(graph.ir.types.map(t => t.name));
   const functionNames = new Set(graph.ir.types.flatMap(t => t.methods.map(m => m.name)));
   const feedFrom = (calls: readonly CallInfo[]): void => { for (const call of calls) {
@@ -466,7 +471,7 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
     const isFed = (expr: string, variable: string | null | undefined): boolean =>
       // An argument passed through a sanitizer is not the raw request value.
       !sanitizersHere.some(n => expr.includes(`${n}(`)) && (
-      (!!variable && !!boundVars.get(variable)?.has(callMethod)) ||
+      (!!variable && !!boundVars.get(variable)?.has(callMethod) && !isRejected(variable, callMethod, line)) ||
       reads.some(r => expr.includes(r)) ||
       (!!callMethod && isDerived(expr, variable, callMethod, line)) ||
       // The argument's own identifiers, not those of a sibling argument.
@@ -627,6 +632,16 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       if (!enclosing.has(line)) enclosing.set(line, enclosingMethod(methods, line));
       return enclosing.get(line);
     };
+    // `"SELECT * FROM " + table + " WHERE a = " + value`: the flow names one of
+    // the two. When only the other one is fed, the flow is about that one.
+    const otherParameters = ctx.hasResult('taint-propagation')
+      ? ctx.getResult<TaintPropagationPassResult>('taint-propagation').otherParameters : undefined;
+    const namesFedParameter = (f: TaintFlowInfo, m: MethodInfo, feeds: (pos: number) => boolean): boolean => {
+      const other = otherParameters?.get(parameterFlowKey(f))?.find(name => feeds(m.parameters.findIndex(p => p.name === name)));
+      if (other === undefined) return false;
+      f.path = f.path.map(step => (step.variable === f.path[0]!.variable ? { ...step, variable: other } : step));
+      return true;
+    };
     const fedByRealSource = (f: TaintFlowInfo, m: MethodInfo): boolean => {
       // The CWE-668 escape fallback names no concrete sink; a fed parameter
       // does not make it more than a hint, so it stays gated.
@@ -642,7 +657,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       // called as `f(req.query.a, 'x')` does not feed `b`.
       const head = f.path[0]?.variable;
       const named = m.parameters.findIndex(p => p.name === head);
-      if (named >= 0) return feeds(named);
+      if (named >= 0) return feeds(named) || namesFedParameter(f, m, feeds);
       for (const s of paramSources.get(f.source_line) ?? []) {
         if (FIELD_CARRIED_SOURCE.test(s.location ?? '')) {
           if (owner && fed.classes.has(owner.name)) return true;

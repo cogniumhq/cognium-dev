@@ -40,7 +40,9 @@ import { dropOwnResponseFlows } from '../js-request-target.js';
 import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.js';
 import { javaCanonicalStartsWithAllBare } from '../java-canonical-prefix.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
+import { jsJoinedNames } from '../js-joined-names.js';
 import { isPythonWebParamSource } from '../python-web-params.js';
+import { isPythonNumberInRoute, PythonParameterValues } from '../python-parameter-values.js';
 import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPythonTrailingComment } from '../branch-arms.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
@@ -62,6 +64,16 @@ export { maskStringLiteralsForTokenScan };
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
+  /**
+   * Flows are listed once per source line, sink line and sink type, and all
+   * parameters of a function share its first line. By `parameterFlowKey`: the
+   * parameters that reach the sink as well, next to the one the flow names.
+   */
+  otherParameters?: ReadonlyMap<string, readonly string[]>;
+}
+
+export function parameterFlowKey(f: { source_line: number; sink_line: number; sink_type: string }): string {
+  return `${f.source_line}|${f.sink_line}|${f.sink_type}`;
 }
 
 /**
@@ -1309,10 +1321,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       ctx.code,
       ctx.language,
       graph.ir.meta.file,
+      sanitizers,
     ) ?? [];
-    for (const f of paramFlows) {
-      pushIfNew(f);
-    }
+    const ofOtherParameters = addParameterFlows(flows, paramFlows, pushIfNew, ctx.language);
 
     // Supplement: expression-scan flows for assignment-style sources (#18).
     //
@@ -1881,6 +1892,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     if (finalFlows.length > 1) {
       const bestByKey = new Map<string, TaintFlowInfo>();
       for (const f of finalFlows) {
+        if (ofOtherParameters.has(f)) continue;
         const key = `${f.source_line}|${f.sink_line}|${f.sink_type}`;
         const cur = bestByKey.get(key);
         if (!cur || f.confidence > cur.confidence) {
@@ -1898,7 +1910,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       }
       finalFlows = finalFlows.filter(f => {
         const key = `${f.source_line}|${f.sink_line}|${f.sink_type}`;
-        return bestByKey.get(key) === f;
+        return bestByKey.get(key) === f || isForOtherParameter(f, bestByKey.get(key), ctx.language, ofOtherParameters);
       });
     }
 
@@ -2061,7 +2073,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
 
     if (handedReads?.parameters.length) finalFlows = handedReads.startAtReads(finalFlows);
 
-    return { flows: finalFlows };
+    return listsEachParameter(ctx.language) ? oncePerLine(finalFlows, ofOtherParameters) : { flows: finalFlows };
   }
 }
 
@@ -3095,6 +3107,89 @@ function shouldGateCSharpPatPermsLibraryParamFlow(
   );
 }
 
+type ParameterNames = (
+  named: readonly string[],
+  arg: CircleIR['calls'][0]['arguments'][0],
+  sink: CircleIR['taint']['sinks'][0],
+  method: MethodInfo | undefined,
+  parameters: ReadonlyMap<string, unknown>,
+) => readonly string[];
+
+/**
+ * The names to look up for an argument, next to those it is listed with.
+ *
+ * Python (#2152): also the parameters whose text it holds through locals and
+ * f-strings, and not those that are checked, cleaned or a number.
+ * JS/TS (#2155): all parameters that it joins, not only one.
+ */
+function parameterNames(language: string | undefined, code: string, sanitizers: readonly TaintSanitizer[]): ParameterNames | undefined {
+  if (language === 'javascript' || language === 'typescript') {
+    return (named, arg, _sink, _method, parameters) =>
+      [...named, ...jsJoinedNames(arg.expression ?? '').filter(name => parameters.has(name) && !named.includes(name))];
+  }
+  if (language !== 'python') return undefined;
+  const values = new PythonParameterValues(code, sanitizers);
+  return (named, arg, sink, method, parameters) => {
+    if (!method) return named;
+    const others = [...parameters.keys()].filter(name => !named.includes(name));
+    const held = values.heldIn(arg.expression ?? arg.variable ?? '', sink.line, sink.type, method, others);
+    return [...named, ...held].filter(name => !isPythonNumberInRoute(method, name) && !values.isCleaned(name, sink.line, sink.type, method));
+  };
+}
+
+/** Languages whose parameter flows are kept apart until the filters are through: the gate behind asks which parameter gets input. */
+function listsEachParameter(language: string): boolean {
+  return language === 'python' || language === 'javascript' || language === 'typescript';
+}
+
+/**
+ * Adds the flows that start at parameters to `flows`. Where one is listed for
+ * the line already, one for each other parameter goes through the filters, too;
+ * those are returned, and `oncePerLine` takes them out again.
+ */
+function addParameterFlows(
+  flows: TaintFlowInfo[], added: readonly TaintFlowInfo[], pushIfNew: (f: TaintFlowInfo) => boolean, language: string,
+): Set<TaintFlowInfo> {
+  const ofOthers = new Set<TaintFlowInfo>();
+  const startOf = (f: TaintFlowInfo): string => `${parameterFlowKey(f)}|${f.path[0]?.variable}`;
+  const starts = new Set(flows.map(startOf));
+  for (const f of added) {
+    if (pushIfNew(f) || !listsEachParameter(language) || starts.has(startOf(f))) continue;
+    flows.push(f);
+    ofOthers.add(f);
+  }
+  return ofOthers;
+}
+
+/** Does `f` start at another parameter than the flow that is kept for its line? Then it is noted in `ofOthers`. */
+function isForOtherParameter(
+  f: TaintFlowInfo, kept: TaintFlowInfo | undefined, language: string, ofOthers: Set<TaintFlowInfo>,
+): boolean {
+  if (ofOthers.has(f)) return true;
+  if (!listsEachParameter(language) || f.source_type !== 'interprocedural_param' || kept?.source_type !== 'interprocedural_param'
+    || f.path[0]?.variable === kept.path[0]?.variable) return false;
+  ofOthers.add(f);
+  return true;
+}
+
+/** Lists parameter flows once per source line, sink line and sink type again, with the names of the other parameters. */
+function oncePerLine(flows: readonly TaintFlowInfo[], ofOthers: ReadonlySet<TaintFlowInfo>): TaintPropagationPassResult {
+  const listed = new Map<string, TaintFlowInfo>();
+  for (const flow of [...flows.filter(f => !ofOthers.has(f)), ...flows]) {
+    const key = parameterFlowKey(flow);
+    if (!listed.has(key)) listed.set(key, flow);
+  }
+  const otherParameters = new Map<string, string[]>();
+  const once = flows.filter(flow => {
+    const key = parameterFlowKey(flow);
+    const name = flow.path[0]?.variable;
+    if (!ofOthers.has(flow) || listed.get(key) === flow) return true;
+    if (name !== undefined) otherParameters.set(key, [...(otherParameters.get(key) ?? []), name]);
+    return false;
+  });
+  return { flows: once, otherParameters };
+}
+
 /** Parameter names referenced as identifiers inside a compound sink argument (#685). */
 function compoundArgParamNames(expression: string, paramNames: Iterable<string>): string[] {
   const stripped = expression.replace(/(['"`])(?:\\.|(?!\1)[^\\\n\r\u2028\u2029])*\1/g, (m) => ' '.repeat(m.length));
@@ -3120,8 +3215,10 @@ function detectParameterSinkFlows(
   code?: string,
   language?: string,
   filePath?: string,
+  sanitizers: readonly TaintSanitizer[] = [],
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
+  const parametersIn = typeof code === 'string' ? parameterNames(language, code, sanitizers) : undefined;
 
   const paramSourcesByMethod = new Map<string, Map<string, CircleIR['taint']['sources'][0]>>();
   // Python: methods of two classes often share a name (`get`, `post`), and the
@@ -3207,7 +3304,7 @@ function detectParameterSinkFlows(
           : (arg.expression
             ? compoundArgParamNames(arg.expression, methodParamSources.keys())
             : []);
-        for (const varName of varNames) {
+        for (const varName of parametersIn?.(varNames, arg, sink, enclosing, methodParamSources) ?? varNames) {
           const paramSource = webParamSources.get(`${methodName}:${varName}`) ?? methodParamSources.get(varName);
           if (paramSource) {
             if (
@@ -3234,7 +3331,8 @@ function detectParameterSinkFlows(
             // Sprint 82 (#189) — sink-type-aware dedup so a sink registered
             // under multiple types at the same call site (e.g. `redirect` as
             // both `open_redirect` and `crlf`) emits a flow for each type.
-            const exists = flows.some(f => f.source_line === paramSource.line && f.sink_line === sink.line && f.sink_type === sink.type);
+            const exists = flows.some(f => f.source_line === paramSource.line && f.sink_line === sink.line && f.sink_type === sink.type
+              && (!listsEachParameter(language ?? '') || f.path[0]?.variable === varName));
             if (!exists) {
               if (
                 typeof code === 'string' &&
