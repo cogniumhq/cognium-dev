@@ -205,3 +205,66 @@ describe('Bash: a command and its own output', () => {
     expect((await flows(row)).map(f => f.sink_type)).toContain(type);
   });
 });
+
+describe('Bash: a quoted argument of a command with no rule of its own (#2103)', () => {
+  it.each([
+    ['ref="$1"\ngit show "$ref"'],
+    ['git checkout "$1"'],
+    ['grep "$1" data.txt'],
+    ['grep -rn "$1" src'],
+    ['egrep "$1" data.txt'],
+    ['jq "$1" data.json'],
+    ['docker inspect "$1"'],
+    ['gh api "$1"'],
+    ['gh api "repos/$1/pulls"'],
+    ['sed -n "s/a/b/p" "$1"'],
+    ["sed -i '' 's/a/b/' \"$1\""],
+    ['sed -i "s/8000/$1/" app.conf'],
+    ['sed -n "$1p" app.conf'],
+    ['sed -e "s/a/b/" "$1"'],
+    ['sed -f clean.sed "$1"'],
+    ['put() {\n  sed -i "$1" "$2"\n}\nput "s/UTC/$1/" app.conf'],
+  ])('none: %s', async row => {
+    expect(await ran(row)).toEqual([]);
+  });
+
+  it.each([
+    ['ssh host "$1"'],
+    ['python3 -c "$1"'],
+    ['node -e "$1"'],
+    ['perl -e "$1"'],
+    ['awk "$1" f'],
+    ['sed "$1" f'],
+    ['sed -n "$1" f'],
+    ['sed -E -i.bak "${1}" f'],
+    ["sed -i '' \"$1\" f"],
+    ['sed -ne "$1" f'],
+    ['sed -e "s/a/b/" -e "$1" f'],
+    ['program="$1"\nsed "$program" f'],
+    ['edit() {\n  sed -i "$1" f\n}\nedit "$1"'],
+    ['sudo sh -c "$1"'],
+    ['xargs sh -c "$1"'],
+    ['find . -exec "$1" {} +'],
+    ['env "$1"'],
+    ['git -c "$1" status'],
+    ['git show $1'],
+    ['grep $1 data.txt'],
+    ['rg "$1" src'],
+  ])('kept: %s', async row => {
+    expect(await ran(row)).not.toEqual([]);
+  });
+
+  it('a request in the program of sed or in a word of grep', async () => {
+    expect(await ran(REQUEST, 'sed "s/a/$x/" f')).not.toEqual([]);
+    expect(await ran(REQUEST, 'grep "$x" f')).toEqual([]);
+  });
+
+  it('the message says "unquoted" only of a word without quotes', async () => {
+    const said = async (row: string) => {
+      const r = await analyze(`#!/bin/bash\n${row}\n`, 'job.sh', 'bash');
+      return r.taint.sinks.filter(s => s.type === 'command_injection').map(s => s.location);
+    };
+    expect(await said('ssh host "$1"')).toEqual([expect.stringContaining('passed to shell utility ssh')]);
+    expect(await said('git show $1')).toEqual([expect.stringContaining('passed unquoted to shell utility git')]);
+  });
+});

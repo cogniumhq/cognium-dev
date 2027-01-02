@@ -88,7 +88,7 @@ type State =
  * a style ends at the first `</script` or `</style`, whatever quotes or
  * comments of its own language it holds, as in an HTML parser.
  */
-class HtmlScanner {
+export class HtmlScanner {
   private st: State = { k: 'text' };
 
   /** A scanner at the same place, for one arm of a choice (`n ? a : b`). */

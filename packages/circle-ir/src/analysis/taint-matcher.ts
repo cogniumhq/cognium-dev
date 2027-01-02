@@ -5610,11 +5610,13 @@ function findSanitizers(
   };
 
   // Check method calls for sanitizer methods
-  for (const call of calls) sanitizers.push(...creditOf(call));
+  const credited = calls.flatMap(creditOf);
+  sanitizers.push(...credited);
 
   // #1842: a call of a function of this file that only returns what sanitizers
-  // return cleans what each of them cleans.
-  if (jsWrappers) {
+  // return cleans what each of them cleans. With no sanitizer there is nothing
+  // to hand on, and the functions of the file need not be read.
+  if (jsWrappers && credited.length > 0) {
     const at = (p: JsCallPlace): string => `${p.line}:${p.column}:${p.method}`;
     const placeOf = (c: CallInfo): JsCallPlace => ({ method: c.method_name, line: c.location.line, column: c.location.column });
     const byPlace = new Map<string, CallInfo>();

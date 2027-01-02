@@ -51,6 +51,7 @@ import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-pa
 import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
 import { onlyBindsParameters } from '../bound-query.js';
 import type { JsFixedArgument } from '../js-fixed-text.js';
+import type { JsInMemoryMapWrite } from '../js-in-memory-map.js';
 import { PythonDerivedArguments } from '../python-derived-arguments.js';
 import { isRustChannelEntry } from '../rust-channel-entry.js';
 
@@ -318,87 +319,6 @@ function isExportedShellIntakeHandler(
   return new RegExp(`\\b${esc}\\b`).test(sinkLine);
 }
 
-/** Module-scope bindings initialized with `new Map(…)` (#2064). */
-function moduleLevelMapReceiverNames(lines: string[]): Set<string> {
-  const names = new Set<string>();
-  for (const line of lines) {
-    if (/^\s/.test(line)) continue;
-    const m = line.match(/^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Map\b/);
-    if (m) names.add(m[1]!);
-  }
-  return names;
-}
-
-/** Identifier receiver immediately before `.set(` on this sink line (linear scan). */
-function mapSetCallReceiver(sinkLine: string): string | undefined {
-  const setAt = sinkLine.indexOf('.set');
-  if (setAt < 0) return undefined;
-  let end = setAt;
-  while (end > 0 && /\s/.test(sinkLine[end - 1]!)) end--;
-  let start = end;
-  while (start > 0 && /[\w$]/.test(sinkLine[start - 1]!)) start--;
-  let prev = start;
-  while (prev > 0 && /\s/.test(sinkLine[prev - 1]!)) prev--;
-  if (prev > 0 && sinkLine[prev - 1] === '.') return undefined;
-  const recv = sinkLine.slice(start, end);
-  return /^[A-Za-z_$][\w$]*$/.test(recv) ? recv : undefined;
-}
-
-/** Second `.set(` argument when it is a lone identifier (linear paren scan). */
-function mapSetSecondArgumentIdentifier(sinkLine: string): string | undefined {
-  const setAt = sinkLine.indexOf('.set');
-  if (setAt < 0) return undefined;
-  const open = sinkLine.indexOf('(', setAt);
-  if (open < 0) return undefined;
-  let depth = 0;
-  let close = -1;
-  for (let i = open; i < sinkLine.length; i++) {
-    const ch = sinkLine[i]!;
-    if (ch === '(') depth++;
-    else if (ch === ')') {
-      depth--;
-      if (depth === 0) {
-        close = i;
-        break;
-      }
-    }
-  }
-  if (close < 0) return undefined;
-  const inner = sinkLine.slice(open + 1, close);
-  const comma = inner.indexOf(',');
-  if (comma < 0) return undefined;
-  let rest = inner.slice(comma + 1);
-  let i = 0;
-  while (i < rest.length && /\s/.test(rest[i]!)) i++;
-  rest = rest.slice(i);
-  const head = rest.match(/^([A-Za-z_$][\w$]*)/);
-  if (!head) return undefined;
-  const after = rest.slice(head[0].length);
-  if (after.length > 0 && /^[\w$]/.test(after[0]!)) return undefined;
-  return head[1];
-}
-
-/**
- * cognium-dev#2064 — `cache.set(key, param)` on a module `Map` is in-memory storage,
- * not HTTP cache poisoning; CVE-intake shapes still build an object or use `cache.fetch`.
- */
-function isBareParamMapSetCachePoisoning(
-  f: TaintFlowInfo,
-  method: MethodInfo,
-  language: string,
-  lines: string[],
-): boolean {
-  if (f.source_type !== 'interprocedural_param' || f.sink_type !== 'cache_poisoning') return false;
-  if (language !== 'javascript' && language !== 'typescript') return false;
-  const formals = new Set(method.parameters.map((p) => p.name));
-  const sinkLine = lines[f.sink_line - 1] ?? '';
-  const recv = mapSetCallReceiver(sinkLine);
-  if (!recv || !moduleLevelMapReceiverNames(lines).has(recv)) return false;
-  const second = mapSetSecondArgumentIdentifier(sinkLine);
-  if (!second || !formals.has(second)) return false;
-  return f.path.some((step) => step.variable === second);
-}
-
 function isRustJsonYamlInteropDeserParam(
   f: TaintFlowInfo,
   lines: string[],
@@ -556,7 +476,12 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
   readonly name = 'param-source-flow-gate';
   readonly category = 'security' as const;
 
-  constructor(private readonly keepParamSourcedFlows: boolean, private readonly jsFixedArgument?: JsFixedArgument) {}
+  constructor(
+    private readonly keepParamSourcedFlows: boolean,
+    private readonly jsFixedArgument?: JsFixedArgument,
+    /** JS/TS: is a `set` on this row (from 0) one of a Map in memory (#2064, #2095)? */
+    private readonly jsInMemoryMapWrite?: JsInMemoryMapWrite,
+  ) {}
 
   run(ctx: PassContext): ParamSourceFlowGateResult {
     const result: ParamSourceFlowGateResult = { applied: false, dropped: 0, droppedBySinkType: {} };
@@ -713,7 +638,9 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
           // cognium-dev #900: library entry points that write caller-controlled
           // values into a shared cache (CWE-524) are real defects, not speculative
           // prompt/SSRF mirrors — keep the default path without speculativeParamSources.
-          (f.sink_type === 'cache_poisoning' && !isBareParamMapSetCachePoisoning(f, m, ctx.language, lines)) ||
+          // A Map in memory that a parameter is written to is ordinary bookkeeping
+          // (#2064, #2095); request data written to one is kept above and as a real source.
+          (f.sink_type === 'cache_poisoning' && !this.jsInMemoryMapWrite?.(f.sink_line - 1)) ||
           (m !== undefined && isExportedShellIntakeHandler(m, f, ctx.language, lines))
           );
         }

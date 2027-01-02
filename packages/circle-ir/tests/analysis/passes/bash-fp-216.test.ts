@@ -125,14 +125,14 @@ describe('#216 Sprint 66 — bash argv-terminator gate', () => {
     expect(ci.length).toBe(0);
   });
 
-  it('TP-control — grep "$1" WITHOUT -- still fires (quoting alone is insufficient)', async () => {
+  it('TP-control — rg "$1" WITHOUT -- still fires (`--pre` of rg starts a program, #2103: grep has no such option)', async () => {
     const code = [
       '#!/bin/bash',
-      'grep "$1" /var/log/app.log',
+      'rg "$1" /var/log/app.log',
     ].join('\n');
     const r = await analyze(code, 'no-term.sh', 'bash');
     const ci = (r.taint?.sinks ?? []).filter(
-      (s) => s.method === 'grep' && s.type === 'command_injection'
+      (s) => s.method === 'rg' && s.type === 'command_injection'
     );
     expect(ci.length).toBeGreaterThanOrEqual(1);
   });
