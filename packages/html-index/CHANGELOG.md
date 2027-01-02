@@ -4,7 +4,10 @@ All notable changes to `@cognium/html-index` are documented here. The format fol
 
 ## [0.3.2] - 2026-12-27
 
-No observation changes: the same input gives the same result, and `schemaVersion` and every digest are unchanged.
+One observation change: a tag with no white space between two attributes is now read. Every other input gives the same result, and `schemaVersion` is unchanged.
+
+### Fixed
+- **A tag with no space between two attributes is read (cogniumhq/conformis#4770).** `<img src="a.png"class="b">` was dropped with all its attributes, so no rule saw the element, and its end tag could be reported as `stray-end-tag`. A browser reads it, and so does the parser now: the element and every attribute. Only the digests of a page that holds such a tag change.
 
 ### Performance
 - **A page with many style rules is read much faster (#1976).** `labelInName` and `elements[].css` tested every rule of the page against each element they read, and read its selector and declarations again each time. Each rule is now read once and filed by the id, class, type or attribute its subject must carry, and an element is tested against the rules filed under what it carries. With 4,000 rules that match nothing, a page of 800 elements takes the same time as one whose rules set nothing these fields report. A rule whose subject is on the page is still tested against each such element.

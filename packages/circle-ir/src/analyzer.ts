@@ -266,8 +266,10 @@ import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-w
 import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
 import { DevserverNestjsCorsAllowListPass } from './analysis/passes/devserver-nestjs-cors-allow-list-pass.js';
+import { AspnetMinimalApiWithoutAuthPass } from './analysis/passes/aspnet-minimal-api-without-auth-pass.js';
 import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
+import { NextjsCorsAllowListPass } from './analysis/passes/nextjs-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -406,11 +408,16 @@ export interface AnalyzerOptions {
   springCrossOriginAllowList?: boolean;
   /** Opt into devserver-nestjs-cors-allow-list (pass 157, CWE-942). Default: false. */
   devserverNestjsCorsAllowList?: boolean;
+  /** Opt into aspnet-minimal-api-without-auth (pass 155, CWE-306). Default: false. */
+  aspnetMinimalApiWithoutAuth?: boolean;
   /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
   hardcodedCredentialCsharpGo?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /** Opt into nextjs-cors-allow-list (pass 153, CWE-942). Default: false. */
+  nextjsCorsAllowList?: boolean;
 
   /**
    * Opt into the C# action without authentication detector (csharp-action-without-auth,
@@ -2065,11 +2072,17 @@ async function analyzeFile(
   if (options.devserverNestjsCorsAllowList === true && !disabledPasses.has('devserver-nestjs-cors-allow-list')) {
     pipeline.add(new DevserverNestjsCorsAllowListPass());
   }
+  if (options.aspnetMinimalApiWithoutAuth === true && !disabledPasses.has('aspnet-minimal-api-without-auth')) {
+    pipeline.add(new AspnetMinimalApiWithoutAuthPass());
+  }
   if (options.hardcodedCredentialCsharpGo === true && !disabledPasses.has('hardcoded-credential-csharp-go')) {
     pipeline.add(new HardcodedCredentialCsharpGoPass());
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
+  }
+  if (options.nextjsCorsAllowList === true && !disabledPasses.has('nextjs-cors-allow-list')) {
+    pipeline.add(new NextjsCorsAllowListPass());
   }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
