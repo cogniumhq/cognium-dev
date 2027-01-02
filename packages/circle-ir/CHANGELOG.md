@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Deployment files are read on request (`AnalyzerOptions.deploymentFiles`, off by default).** With it, `resources` may hold Kubernetes manifests, Helm values, private key files, JSON key sets, nginx configurations and Dockerfiles; `isDeploymentResourceFile` names those that `isProjectResourceFile` does not list. Reported are `hardcoded-credential` (CWE-798, and CWE-321 for a private key), `build-secret-in-image` (CWE-538), `weak-tls-version` (CWE-327), `tls-verification-disabled` (CWE-295) and `directory-listing` (CWE-548). A setting that names a secret (`existingSecret`, `userPasswordKey: password`, `secretKey: SMTP_PASSWORD`) is left out.
 - **`isScannableConfigResource` is exported**, so that a caller can say which settings files were passed over.
 
+### Changed
+
+- **`nextjs-route-without-auth` (pass 147, opt-in) reads a data client made in the file** (`new PrismaClient()`, `await createClient()` from a data import or a known client factory) as a data receiver, and the find-and-modify calls (`findByIdAndDelete`, `findOneAndUpdate`, …), `replaceOne` and `bulkWrite` as writes; `new Map()` still is not one. Off by default, as before; the default scan does not change. T2's noted misses on #2087.
+
 ### Fixed
 
 - **Java: a request value passed to a helper declared above its caller is followed (#2126).** `run(n)` in `doGet` was reported when `private void run(String cmd) { … exec(cmd); }` stood below `doGet`, and not when it stood above: an escape noted on the sink's line stood in for the sink. The order of the methods makes no difference now. And a parameter that only gets a written out argument carries nothing: with `run("date", n)` a sink that runs the first parameter is not reported, wherever `run` is declared.
