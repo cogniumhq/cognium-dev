@@ -24,125 +24,158 @@ interface Token {
 const isStart = (c: string | undefined): boolean => c !== undefined && (/[A-Za-z_]/.test(c) || c.charCodeAt(0) > 127);
 const isPart = (c: string | undefined): boolean => isStart(c) || (c !== undefined && c >= '0' && c <= '9');
 const MULTI = ['??=', '===', '!==', ':=', '==', '!=', '??', '=>', '<=', '>=', '+=', '-=', '&&', '||'];
+const WHITESPACE = new Set([' ', String.fromCharCode(9), String.fromCharCode(13), String.fromCharCode(10)]);
+
+/** Cursor over C# or Go source text. */
+class SourceCursor {
+  i = 0;
+  line = 1;
+  constructor(readonly code: string) {}
+
+  advance(): void {
+    if (this.code[this.i] === '\n') this.line++;
+    this.i++;
+  }
+}
+
+function skipBlockComment(cur: SourceCursor): void {
+  const code = cur.code;
+  cur.advance(); cur.advance();
+  let depth = 1;
+  while (cur.i < code.length && depth > 0) {
+    if (code[cur.i] === '/' && code[cur.i + 1] === '*') { cur.advance(); cur.advance(); depth++; }
+    else if (code[cur.i] === '*' && code[cur.i + 1] === '/') { cur.advance(); cur.advance(); depth--; }
+    else cur.advance();
+  }
+}
+
+function readString(cur: SourceCursor, go: boolean, c: string, out: Token[]): boolean {
+  const code = cur.code;
+  const start = cur.i;
+  const at = cur.line;
+  // C# string prefixes: @"...", $"...", $@"...", @$"...".
+  let prefixEnd = cur.i;
+  let verbatim = false;
+  let interpolated = false;
+  if (!go && (c === '@' || c === '$')) {
+    while (code[prefixEnd] === '@' || code[prefixEnd] === '$') {
+      if (code[prefixEnd] === '@') verbatim = true; else interpolated = true;
+      prefixEnd++;
+    }
+  }
+  const quoteAt = prefixEnd;
+  const q = code[quoteAt];
+  if (q === '"' || (q === '\x60' && go && quoteAt === cur.i)) {
+    cur.i = quoteAt;
+    let rawCount = 0;
+    if (!go && !verbatim && code.startsWith('"""', cur.i)) {
+      rawCount = 3;
+      while (code[cur.i + rawCount] === '"') rawCount++;
+    }
+    if (rawCount > 0) { for (let k = 0; k < rawCount; k++) cur.advance(); }
+    else cur.advance();
+    const bodyStart = cur.i;
+    let bodyEnd = -1;
+    while (cur.i < code.length) {
+      if (rawCount > 0) {
+        if (code[cur.i] === '"') {
+          let count = 0;
+          while (code[cur.i + count] === '"') count++;
+          if (count >= rawCount) {
+            bodyEnd = cur.i;
+            for (let k = 0; k < count; k++) cur.advance();
+            break;
+          }
+          for (let k = 0; k < count; k++) cur.advance();
+          continue;
+        }
+      } else if (code[cur.i] === q) {
+        if (verbatim && code[cur.i + 1] === '"') { cur.advance(); cur.advance(); continue; }
+        bodyEnd = cur.i;
+        cur.advance();
+        break;
+      } else if (code[cur.i] === '\\' && !verbatim && q !== '\x60') {
+        cur.advance();
+        if (cur.i >= code.length) break;
+      } else if (code[cur.i] === '\n' && !verbatim && q !== '\x60') {
+        break;
+      }
+      cur.advance();
+    }
+    let value = bodyEnd >= 0 ? code.slice(bodyStart, bodyEnd) : '';
+    if (verbatim) value = value.split('""').join('"');
+    out.push({ kind: bodyEnd >= 0 && !interpolated ? 'str' : 'other', text: value, line: at, start });
+    return true;
+  }
+
+  return false;
+}
+
+function readCharacter(cur: SourceCursor, out: Token[]): void {
+  const code = cur.code;
+  const start = cur.i;
+  const at = cur.line;
+  cur.advance();
+  while (cur.i < code.length && code[cur.i] !== '\n') {
+    if (code[cur.i] === '\\') { cur.advance(); if (cur.i < code.length && code[cur.i] !== '\n') cur.advance(); continue; }
+    if (code[cur.i] === "'") { cur.advance(); break; }
+    cur.advance();
+  }
+  out.push({ kind: 'other', text: '', line: at, start });
+  return;
+}
+
 function tokenize(code: string, go: boolean): Token[] {
   const out: Token[] = [];
-  let i = 0;
-  let line = 1;
-  const advance = (): void => {
-    if (code[i] === '\n') line++;
-    i++;
-  };
-  while (i < code.length) {
-    const c = code[i]!;
-    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { advance(); continue; }
-    const start = i;
-    const at = line;
-    if (c === '/' && code[i + 1] === '/') {
-      while (i < code.length && code[i] !== '\n') advance();
-      continue;
-    }
-    if (c === '/' && code[i + 1] === '*') {
-      advance(); advance();
-      let depth = 1;
-      while (i < code.length && depth > 0) {
-        if (code[i] === '/' && code[i + 1] === '*') { advance(); advance(); depth++; }
-        else if (code[i] === '*' && code[i + 1] === '/') { advance(); advance(); depth--; }
-        else advance();
-      }
-      continue;
-    }
-
-    // C# string prefixes: @"...", $"...", $@"...", @$"...".
-    let prefixEnd = i;
-    let verbatim = false;
-    let interpolated = false;
-    if (!go && (c === '@' || c === '$')) {
-      while (code[prefixEnd] === '@' || code[prefixEnd] === '$') {
-        if (code[prefixEnd] === '@') verbatim = true; else interpolated = true;
-        prefixEnd++;
-      }
-    }
-    const quoteAt = prefixEnd;
-    const q = code[quoteAt];
-    if (q === '"' || (q === '\x60' && go && quoteAt === i)) {
-      i = quoteAt;
-      let rawCount = 0;
-      if (!go && !verbatim && code.startsWith('"""', i)) {
-        rawCount = 3;
-        while (code[i + rawCount] === '"') rawCount++;
-      }
-      if (rawCount > 0) { for (let k = 0; k < rawCount; k++) advance(); }
-      else advance();
-      const bodyStart = i;
-      let bodyEnd = -1;
-      while (i < code.length) {
-        if (rawCount > 0) {
-          if (code[i] === '"') {
-            let count = 0;
-            while (code[i + count] === '"') count++;
-            if (count >= rawCount) {
-              bodyEnd = i;
-              for (let k = 0; k < count; k++) advance();
-              break;
-            }
-            for (let k = 0; k < count; k++) advance();
-            continue;
-          }
-        } else if (code[i] === q) {
-          if (verbatim && code[i + 1] === '"') { advance(); advance(); continue; }
-          bodyEnd = i;
-          advance();
-          break;
-        } else if (code[i] === '\\' && !verbatim && q !== '\x60') {
-          advance();
-          if (i >= code.length) break;
-        } else if (code[i] === '\n' && !verbatim && q !== '\x60') {
-          break;
-        }
-        advance();
-      }
-      let value = bodyEnd >= 0 ? code.slice(bodyStart, bodyEnd) : '';
-      if (verbatim) value = value.split('""').join('"');
-      out.push({ kind: bodyEnd >= 0 && !interpolated ? 'str' : 'other', text: value, line: at, start });
-      continue;
-    }
-
-    if (c === "'") {
+  const cur = new SourceCursor(code);
+  const advance = (): void => cur.advance();
+  while (cur.i < code.length) {
+    const c = code[cur.i]!;
+    if (WHITESPACE.has(c)) {
       advance();
-      while (i < code.length && code[i] !== '\n') {
-        if (code[i] === '\\') { advance(); if (i < code.length && code[i] !== '\n') advance(); continue; }
-        if (code[i] === "'") { advance(); break; }
-        advance();
-      }
-      out.push({ kind: 'other', text: '', line: at, start });
+      continue;
+    }
+    const start = cur.i;
+    const at = cur.line;
+    if (c === '/' && code[cur.i + 1] === '/') {
+      while (cur.i < code.length && code[cur.i] !== '\n') advance();
+      continue;
+    }
+    if (c === '/' && code[cur.i + 1] === '*') {
+      skipBlockComment(cur);
+      continue;
+    }
+    if (readString(cur, go, c, out)) continue;
+    if (c === "'") {
+      readCharacter(cur, out);
       continue;
     }
     if (isStart(c)) {
-      advance();
-      while (i < code.length && isPart(code[i])) advance();
-      out.push({ kind: 'id', text: code.slice(start, i), line: at, start });
+      cur.advance();
+      while (cur.i < code.length && isPart(code[cur.i])) cur.advance();
+      out.push({ kind: 'id', text: code.slice(start, cur.i), line: at, start });
       continue;
     }
     if (c >= '0' && c <= '9') {
-      advance();
-      while (i < code.length && isPart(code[i])) advance();
-      out.push({ kind: 'other', text: code.slice(start, i), line: at, start });
+      cur.advance();
+      while (cur.i < code.length && isPart(code[cur.i])) cur.advance();
+      out.push({ kind: 'other', text: code.slice(start, cur.i), line: at, start });
       continue;
     }
-    const multi = MULTI.find((m) => code.startsWith(m, i));
+    const multi = MULTI.find((m) => code.startsWith(m, cur.i));
     const text = multi ?? c;
-    i += text.length;
+    cur.i += text.length;
     out.push({ kind: 'punct', text, line: at, start });
   }
   return out;
 }
-
 
 interface MethodCall {
   name: string;
   argsStart: number;
   close: number;
 }
+interface Receiver { known: boolean; guarded: boolean; parent?: string; path: string }
 interface Chain {
   start: number;
   end: number;
@@ -162,6 +195,148 @@ export interface AspnetMinimalApiWithoutAuthResult {
   findings: Array<{ line: number; method: string; path: string }>;
 }
 
+function collectChains(t: Token[]) {
+  const match = new Array<number>(t.length).fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < t.length; i++) {
+    const x = t[i]!;
+    if (x.kind !== 'punct') continue;
+    if (x.text === '(' || x.text === '[' || x.text === '{') stack.push(i);
+    else if (x.text === ')' || x.text === ']' || x.text === '}') {
+      const open = stack.pop();
+      if (open !== undefined) { match[open] = i; match[i] = open; }
+    }
+  }
+
+  const readCall = (nameAt: number): MethodCall | null => {
+    const name = t[nameAt]?.text;
+    if (!name || t[nameAt]?.kind !== 'id') return null;
+    let open = nameAt + 1;
+    if (t[open]?.text === '<' && t[open]?.kind === 'punct') {
+      let k = open + 1;
+      for (; k < t.length && k <= open + 20; k++) {
+        if (t[k]?.text === '>' || t[k]?.text === ';' || t[k]?.text === '(') break;
+      }
+      if (t[k]?.text === '>') open = k + 1;
+    }
+    if (t[open]?.text !== '(' || t[open]?.kind !== 'punct' || match[open]! < 0) return null;
+    return { name, argsStart: open + 1, close: match[open]! };
+  };
+
+  const chains: Chain[] = [];
+  for (let i = 0; i < t.length; i++) {
+    const x = t[i]!;
+    if (x.kind !== 'id') continue;
+    const prev = t[i - 1];
+    if (prev?.kind === 'punct' && prev.text === '.') continue;
+    if (t[i + 1]?.kind !== 'punct' || t[i + 1]?.text !== '.') continue;
+    const calls: MethodCall[] = [];
+    let k = i + 1;
+    while (t[k]?.kind === 'punct' && t[k]?.text === '.') {
+      const call = readCall(k + 1);
+      if (!call) break;
+      calls.push(call);
+      k = call.close + 1;
+    }
+    if (calls.length === 0) continue;
+    const chain: Chain = { start: i, end: k, root: x.text, calls };
+    chains.push(chain);
+    i = k - 1;
+  }
+  return { chains };
+}
+
+function buildReceivers(t: Token[], chains: Chain[]) {
+  const hasGuardCall = (calls: MethodCall[]): boolean => calls.some((c) =>
+    c.name === 'RequireAuthorization' || c.name === 'AllowAnonymous' || FILTERS.has(c.name) ||
+    (c.name === 'WithMetadata' && t.slice(c.argsStart, c.close).some((x) =>
+      x.kind === 'id' && (x.text === 'AuthorizeAttribute' || x.text === 'AllowAnonymousAttribute' || x.text === 'Authorize'))));
+
+  const requires = (calls: MethodCall[]): boolean => calls.some((c) => c.name === 'RequireAuthorization');
+  const assignedTo = (ch: Chain): string | null => {
+    const eq = t[ch.start - 1];
+    const lhs = t[ch.start - 2];
+    return eq?.kind === 'punct' && eq.text === '=' && lhs?.kind === 'id' ? lhs.text : null;
+  };
+
+
+  const receivers = new Map<string, Receiver>();
+
+  // Roots created or typed as WebApplication can be mapped directly.
+  for (let i = 0; i < t.length; i++) {
+    const x = t[i]!;
+    if (x.kind !== 'id') continue;
+    if (x.text === 'WebApplication' && t[i + 1]?.kind === 'id') {
+      receivers.set(t[i + 1]!.text, { known: true, guarded: false, path: '' });
+    }
+    if (x.text === 'Build' && t[i - 1]?.text === '.' && t[i + 1]?.text === '(' && t[i + 2]?.text === ')') {
+      // Walk back over the builder expression within a small bound.
+      for (let k = i - 1; k >= 0 && k >= i - 40; k--) {
+        const y = t[k]!;
+        if (y.kind === 'punct' && (y.text === ';' || y.text === '{' || y.text === '}')) break;
+        if (y.kind === 'punct' && y.text === '=' && t[k - 1]?.kind === 'id') {
+          receivers.set(t[k - 1]!.text, { known: true, guarded: false, path: '' });
+          break;
+        }
+      }
+    }
+    // RouteGroupBuilder parameters are inherited from callers we cannot see.
+    if (x.text === 'RouteGroupBuilder' && t[i + 1]?.kind === 'id') {
+      receivers.set(t[i + 1]!.text, { known: false, guarded: false, path: '' });
+    }
+  }
+
+  const pathOf = (c: MethodCall): string | null => {
+    const first = t[c.argsStart];
+    if (first?.kind !== 'str') return null;
+
+    return first.text;
+  };
+
+  // Variables holding a stored endpoint builder.
+  for (const ch of chains) {
+    const v = assignedTo(ch);
+    for (let idx = 0; idx < ch.calls.length; idx++) {
+      const c = ch.calls[idx]!;
+      if (c.name === 'MapGroup' && v) {
+        const nextIsNested = ch.calls.slice(idx + 1).some((n) => n.name === 'MapGroup');
+        if (!nextIsNested) {
+          const parentPath = receivers.get(ch.root)?.path ?? '';
+          let path = parentPath;
+          for (const n of ch.calls) if (n.name === 'MapGroup') path += '/' + (pathOf(n) ?? '');
+          receivers.set(v, { known: false, guarded: hasGuardCall(ch.calls.slice(idx + 1)), parent: ch.root, path });
+        }
+      }
+    }
+  }
+
+  // Later conventions applied to a stored group or endpoint.
+  const laterGuards = new Set<string>();
+  for (const ch of chains) {
+    const direct = ch.calls[0];
+    if (direct && !MAPS.has(direct.name) && direct.name !== 'MapGroup') {
+      if (hasGuardCall(ch.calls)) laterGuards.add(ch.root);
+    }
+  }
+
+  const resolve = (name: string): Receiver | undefined => {
+    const seen = new Set<string>();
+    let cur: string | undefined = name;
+    let guarded = false;
+          const initial = receivers.get(name);
+    while (cur !== undefined && !seen.has(cur)) {
+      seen.add(cur);
+      const r = receivers.get(cur);
+      if (!r) return undefined;
+      guarded = guarded || r.guarded || laterGuards.has(cur);
+      if (r.parent === undefined) return { ...r, guarded, path: initial?.path ?? r.path };
+      cur = r.parent;
+    }
+    return undefined;
+  };
+  return { hasGuardCall, requires, assignedTo, receivers, pathOf, laterGuards, resolve };
+}
+
 export class AspnetMinimalApiWithoutAuthPass implements AnalysisPass<AspnetMinimalApiWithoutAuthResult> {
   readonly name = 'aspnet-minimal-api-without-auth';
   readonly category = 'security' as const;
@@ -179,141 +354,9 @@ export class AspnetMinimalApiWithoutAuthPass implements AnalysisPass<AspnetMinim
     if (['FallbackPolicy', 'AuthorizeFilter', 'RequireAuthenticatedUser'].some((x) => ids.has(x))) return { findings };
 
     // Matching brackets in linear time.
-    const match = new Array<number>(t.length).fill(-1);
-    const stack: number[] = [];
-    for (let i = 0; i < t.length; i++) {
-      const x = t[i]!;
-      if (x.kind !== 'punct') continue;
-      if (x.text === '(' || x.text === '[' || x.text === '{') stack.push(i);
-      else if (x.text === ')' || x.text === ']' || x.text === '}') {
-        const open = stack.pop();
-        if (open !== undefined) { match[open] = i; match[i] = open; }
-      }
-    }
+    const { chains } = collectChains(t);
 
-    const readCall = (nameAt: number): MethodCall | null => {
-      const name = t[nameAt]?.text;
-      if (!name || t[nameAt]?.kind !== 'id') return null;
-      let open = nameAt + 1;
-      if (t[open]?.text === '<' && t[open]?.kind === 'punct') {
-        let k = open + 1;
-        for (; k < t.length && k <= open + 20; k++) {
-          if (t[k]?.text === '>' || t[k]?.text === ';' || t[k]?.text === '(') break;
-        }
-        if (t[k]?.text === '>') open = k + 1;
-      }
-      if (t[open]?.text !== '(' || t[open]?.kind !== 'punct' || match[open]! < 0) return null;
-      return { name, argsStart: open + 1, close: match[open]! };
-    };
-
-    const chains: Chain[] = [];
-    for (let i = 0; i < t.length; i++) {
-      const x = t[i]!;
-      if (x.kind !== 'id') continue;
-      const prev = t[i - 1];
-      if (prev?.kind === 'punct' && prev.text === '.') continue;
-      if (t[i + 1]?.kind !== 'punct' || t[i + 1]?.text !== '.') continue;
-      const calls: MethodCall[] = [];
-      let k = i + 1;
-      while (t[k]?.kind === 'punct' && t[k]?.text === '.') {
-        const call = readCall(k + 1);
-        if (!call) break;
-        calls.push(call);
-        k = call.close + 1;
-      }
-      if (calls.length === 0) continue;
-      const chain: Chain = { start: i, end: k, root: x.text, calls };
-      chains.push(chain);
-      i = k - 1;
-    }
-
-    const hasGuardCall = (calls: MethodCall[]): boolean => calls.some((c) =>
-      c.name === 'RequireAuthorization' || c.name === 'AllowAnonymous' || FILTERS.has(c.name) ||
-      (c.name === 'WithMetadata' && t.slice(c.argsStart, c.close).some((x) =>
-        x.kind === 'id' && (x.text === 'AuthorizeAttribute' || x.text === 'AllowAnonymousAttribute' || x.text === 'Authorize'))));
-
-    const requires = (calls: MethodCall[]): boolean => calls.some((c) => c.name === 'RequireAuthorization');
-    const assignedTo = (ch: Chain): string | null => {
-      const eq = t[ch.start - 1];
-      const lhs = t[ch.start - 2];
-      return eq?.kind === 'punct' && eq.text === '=' && lhs?.kind === 'id' ? lhs.text : null;
-    };
-
-    interface Receiver { known: boolean; guarded: boolean; parent?: string; path: string }
-    const receivers = new Map<string, Receiver>();
-
-    // Roots created or typed as WebApplication can be mapped directly.
-    for (let i = 0; i < t.length; i++) {
-      const x = t[i]!;
-      if (x.kind !== 'id') continue;
-      if (x.text === 'WebApplication' && t[i + 1]?.kind === 'id') {
-        receivers.set(t[i + 1]!.text, { known: true, guarded: false, path: '' });
-      }
-      if (x.text === 'Build' && t[i - 1]?.text === '.' && t[i + 1]?.text === '(' && t[i + 2]?.text === ')') {
-        // Walk back over the builder expression within a small bound.
-        for (let k = i - 1; k >= 0 && k >= i - 40; k--) {
-          const y = t[k]!;
-          if (y.kind === 'punct' && (y.text === ';' || y.text === '{' || y.text === '}')) break;
-          if (y.kind === 'punct' && y.text === '=' && t[k - 1]?.kind === 'id') {
-            receivers.set(t[k - 1]!.text, { known: true, guarded: false, path: '' });
-            break;
-          }
-        }
-      }
-      // RouteGroupBuilder parameters are inherited from callers we cannot see.
-      if (x.text === 'RouteGroupBuilder' && t[i + 1]?.kind === 'id') {
-        receivers.set(t[i + 1]!.text, { known: false, guarded: false, path: '' });
-      }
-    }
-
-    const pathOf = (c: MethodCall): string | null => {
-      const first = t[c.argsStart];
-      if (first?.kind !== 'str') return null;
-
-      return first.text;
-    };
-
-    // Variables holding a stored endpoint builder.
-    for (const ch of chains) {
-      const v = assignedTo(ch);
-      for (let idx = 0; idx < ch.calls.length; idx++) {
-        const c = ch.calls[idx]!;
-        if (c.name === 'MapGroup' && v) {
-          const nextIsNested = ch.calls.slice(idx + 1).some((n) => n.name === 'MapGroup');
-          if (!nextIsNested) {
-            const parentPath = receivers.get(ch.root)?.path ?? '';
-            let path = parentPath;
-            for (const n of ch.calls) if (n.name === 'MapGroup') path += '/' + (pathOf(n) ?? '');
-            receivers.set(v, { known: false, guarded: hasGuardCall(ch.calls.slice(idx + 1)), parent: ch.root, path });
-          }
-        }
-      }
-    }
-
-    // Later conventions applied to a stored group or endpoint.
-    const laterGuards = new Set<string>();
-    for (const ch of chains) {
-      const direct = ch.calls[0];
-      if (direct && !MAPS.has(direct.name) && direct.name !== 'MapGroup') {
-        if (hasGuardCall(ch.calls)) laterGuards.add(ch.root);
-      }
-    }
-
-    const resolve = (name: string): Receiver | undefined => {
-      const seen = new Set<string>();
-      let cur: string | undefined = name;
-      let guarded = false;
-            const initial = receivers.get(name);
-      while (cur !== undefined && !seen.has(cur)) {
-        seen.add(cur);
-        const r = receivers.get(cur);
-        if (!r) return undefined;
-        guarded = guarded || r.guarded || laterGuards.has(cur);
-        if (r.parent === undefined) return { ...r, guarded, path: initial?.path ?? r.path };
-        cur = r.parent;
-      }
-      return undefined;
-    };
+    const { hasGuardCall, requires, assignedTo, receivers, pathOf, laterGuards, resolve } = buildReceivers(t, chains);
 
     const storedEndpoints = new Set<string>();
     for (const ch of chains) {
