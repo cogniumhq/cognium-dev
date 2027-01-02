@@ -289,6 +289,7 @@ import { honoEnvDefIds } from './analysis/hono-env.js';
 import { guardedValues } from './analysis/guarded-values.js';
 import { javaHarmlessCalls } from './analysis/java-harmless-calls.js';
 import { pythonHarmlessCalls } from './analysis/python-harmless-calls.js';
+import { judgeRenderedViews, lowerPathsToUnreadViews } from './analysis/js-rendered-views.js';
 import { dropGoHarmlessSinks, goHarmlessCalls } from './analysis/go-harmless-calls.js';
 import { goHostEncoderRows } from './analysis/go-encoded-host.js';
 import { jsHtmlEncoderUncovered } from './analysis/js-html-encoder-context.js';
@@ -359,6 +360,9 @@ export interface AnalyzerOptions {
    *
    * `analyzeProject` scans each `*.plist` entry for hardcoded credentials and
    * reports them in `ProjectAnalysis.resource_findings` (cognium-dev#1311).
+   *
+   * A view of a JavaScript template engine (`*.ejs`, `*.pug`, `*.hbs`, …)
+   * decides whether a `res.render` into it is `xss` (cognium-dev#2006).
    */
   resources?: ReadonlyMap<string, string>;
 
@@ -1414,7 +1418,10 @@ export async function analyze(
   language: SupportedLanguage,
   options: AnalyzerOptions = {}
 ): Promise<CircleIR> {
-  return analyzeKeepingTree(code, filePath, language, options);
+  const ir = await analyzeKeepingTree(code, filePath, language, options);
+  // Only a view the caller handed over is judged: one file alone never has it.
+  if (options.resources !== undefined) judgeRenderedViews([{ file: filePath, analysis: ir }], [{ filePath, code }], options.resources, false);
+  return ir;
 }
 
 /**
@@ -3078,6 +3085,10 @@ async function analyzeProjectKeepingTrees(
   //     of a formatting helper stand in other files.
   dropGoHarmlessSinks(fileAnalyses, sourceLinesByFile);
 
+  // 1.516 — JS/TS: a value `res.render` hands to a view that escapes it is no
+  //     xss; one whose view is not among the files counts for less (#2006).
+  const unreadViews = judgeRenderedViews(fileAnalyses, files, options.resources, true);
+
   // 1.52 — JS/TS, Python: a project whose only database is asked in SQL has no
   //     query objects to inject an operator into.
   if (fileAnalyses.some(f => f.analysis.taint.sinks.some(k => k.type === 'nosql_injection'))) {
@@ -3154,6 +3165,7 @@ async function analyzeProjectKeepingTrees(
     crossFileResult.taintPaths, fileAnalyses, sourceLinesByFile, await jsRemoteResponseCallLines(fileAnalyses, sourceLinesByFile),
   );
 
+  lowerPathsToUnreadViews(crossFileResult.taintPaths, unreadViews);
   promoteCrossFilePathsToSinkFlows(fileAnalyses, crossFileResult.taintPaths);
   markCrossFileToolArgumentPaths(fileAnalyses, crossFileResult.taintPaths, sourceLinesByFile);
 
