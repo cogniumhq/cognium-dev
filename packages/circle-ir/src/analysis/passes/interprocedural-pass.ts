@@ -1475,7 +1475,7 @@ function csharpCallReachesSink(
   calls: CircleIR['calls'],
   callLine: number,
   method: { name: string; parameters: Array<{ name: string; position: number }>; startLine: number; endLine: number },
-  sink: { line: number; type: string },
+  sink: { line: number; type: string; method?: string; argPositions?: number[] },
   credit: CSharpCredit | null,
 ): boolean {
   // `Two(cmd: q, label: "a")`: each argument at the place of the parameter it names.
@@ -1484,15 +1484,33 @@ function csharpCallReachesSink(
     arguments: c.arguments.map(a => (a.name === undefined ? a : { ...a, position: method.parameters.find(p => p.name === a.name)?.position ?? a.position })),
   }));
   const handed = javaParametersHandedAValue(here, callLine, method);
-  return handed !== null && csharpParamReachesSink(code, method, handed, sink, credit);
+  return handed !== null && csharpParamReachesSink(code, method, handed, sink, credit, calls);
+}
+
+/**
+ * What the sink call is given in the arguments that the sink names, with what
+ * it is called on (#2150): `string.Format(Strings.Hello, name)` gets `name` in
+ * no argument that matters. Null when the call cannot be told from others, or
+ * gets values in another way (`new ProcessStartInfo("sh") { Arguments = x }`).
+ */
+function csharpSinkArguments(
+  statement: string, calls: CircleIR['calls'], sink: { line: number; method?: string; argPositions?: number[] },
+): string | null {
+  const positions = sink.argPositions ?? [];
+  if (!sink.method || positions.length === 0 || /\{/.test(statement.replace(/\$@?"(?:[^"\\]|\\.)*"/g, '')) || /;.*;/.test(statement)) return null;
+  const at = calls.filter(c => c.location.line === sink.line && c.method_name === sink.method);
+  if (at.length !== 1 || at[0]!.arguments.length === 0 || at[0]!.arguments.some(a => a.name !== undefined)) return null;
+  const given = at[0]!.arguments.filter(a => positions.includes(a.position)).map(a => a.expression ?? '');
+  return given.length === 0 ? null : [at[0]!.receiver ?? '', ...given].join(' , ');
 }
 
 export function csharpParamReachesSink(
   code: string,
   method: { parameters: Array<{ name: string; position: number }>; startLine: number },
   taintedArgs: number[],
-  sink: { line: number; type: string },
+  sink: { line: number; type: string; method?: string; argPositions?: number[] },
   credit: CSharpCredit | null,
+  calls: CircleIR['calls'] = [],
 ): boolean {
   // CRLF files leave `\r` on every line, which `.` and `$` will not cross.
   const lines = code.split(/\r?\n/);
@@ -1534,7 +1552,7 @@ export function csharpParamReachesSink(
   for (let i = sink.line; i < lines.length && i < sink.line + 6 && !/[;{}]\s*$/.test(statement.trimEnd()); i++) {
     statement += ' ' + (lines[i] ?? '').trim();
   }
-  const reaching = mentionsDerived(statement);
+  const reaching = mentionsDerived((sink.line === method.startLine ? null : csharpSinkArguments(statement, calls, sink)) ?? statement);
   if (reaching.length === 0) return false;
   if (!credit) return true;
   const safe = new Set([...credit.sanitizedVarsAt(sink.type, sink.line), ...credit.guardedVarsAt(sink.type, sink.line)]);
