@@ -22,7 +22,7 @@ describe('attributes with no space between them (missing-whitespace-between-attr
   });
 
   it('a long run of them that never closes is given up on, not searched', () => {
-    const { elements } = read(`<div ${'a="1"'.repeat(50_000)}"`);
+    const { elements } = read(`<div ${'a="1"'.repeat(50_000)}="`);
     expect(elements).toEqual([]);
   });
 });
