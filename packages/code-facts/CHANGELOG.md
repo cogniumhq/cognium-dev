@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- `runRemedyClass` refuses a `pathSet` whose entries were changed after it was computed: one dropped, doubled or rewritten with its digest kept. Such a set gave `sinks: 0` or counted a sink twice. The paths are now always taken from the pair itself, and a `pathSet` has to equal them (#2008).
 - `runRemedyClass` refuses a `pathSet` that was computed from other files than the pair it is given. Such a result joined to nothing and the answer was `sinks: 0`, which reads as "no sink closed". The error names both digests; run `path-set-diff` on the pair again (#1804).
 
 ## [0.1.1] - 2026-12-07
