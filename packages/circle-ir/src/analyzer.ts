@@ -250,6 +250,7 @@ import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pas
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
 import { GoRouteWithoutAuthPass } from './analysis/passes/go-route-without-auth-pass.js';
+import { ExpressCorsAllowListPass } from './analysis/passes/express-cors-allow-list-pass.js';
 import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-without-auth-pass.js';
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
@@ -384,6 +385,13 @@ export interface AnalyzerOptions {
   springHandlerWithoutAuth?: boolean;
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /**
+   * Opt into the Express CORS allow-list detector (express-cors-allow-list,
+   * CWE-942): a cors() call with no origin allow-list, origin: true, or origin: '*'.
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  expressCorsAllowList?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1952,6 +1960,9 @@ async function analyzeFile(
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
   if (options.goRouteWithoutAuth === true && !disabledPasses.has('go-route-without-auth')) {
     pipeline.add(new GoRouteWithoutAuthPass());
+  }
+  if (options.expressCorsAllowList === true && !disabledPasses.has('express-cors-allow-list')) {
+    pipeline.add(new ExpressCorsAllowListPass());
   }
   if (options.fastapiRouteWithoutAuth === true && !disabledPasses.has('fastapi-route-without-auth')) {
     pipeline.add(new FastapiRouteWithoutAuthPass());
