@@ -43,6 +43,7 @@ describe('#2006 EJS', () => {
     ['a quoted attribute', '<input value="<%= out %>">'],
     ['behind the start of a link', '<a href="/p/<%= out %>">x</a>'],
     ['another value raw', '<b><%= out %></b><%- banner %>'],
+    ['a raw print that reads no local', '<%= out %><%- new Date().getFullYear() %>'],
     ['a test only', '<% if (out) { %>yes<% } %>'],
     ['a name in a string or behind a dot', "<%- t('out') %><%- page.out %>"],
     ['a comment', '<%# <%- out %><p>x</p>'],
@@ -186,6 +187,17 @@ describe('#2006 a name bound in one view and printed in another', () => {
     expect(await verdict(views)).toBe('safe');
   });
 
+  it('a name that starts with a slash is looked up from the views folder', async () => {
+    const views = { 'views/admin/calc.ejs': "<%- include('/partials/head') %>", 'views/partials/head.ejs': '<%- out %>', 'views/admin/partials/head.ejs': '<b>x</b>' };
+    expect(await verdict(views, "res.render('admin/calc', { out: req.body.eqn });")).toBe('raw');
+  });
+
+  it('many nested blocks take little time', async () => {
+    const start = process.cpuUsage().user;
+    expect(await verdict({ 'views/calc.hbs': '{{#if a}}'.repeat(11000) + '{{.}}'.repeat(20000) })).toBe('safe');
+    expect((process.cpuUsage().user - start) / 1e6).toBeLessThan(5);
+  });
+
   it('many views of one name, or in a chain, take little time', async () => {
     const same: Record<string, string> = {};
     for (let i = 0; i < 800; i++) same[`d${i}/views/calc.ejs`] = "<%- include('x/calc') %><%= out %>";
@@ -216,6 +228,8 @@ describe('#2006 raw prints in other words', () => {
     ['pug', "a(href='javascript:' + out) x"],
     ['pug', 'a(\n  href=\n    out\n) x'],
     ['pug', '#{out} x'],
+    ['pug', 'case 1\n  when 1: p!= out'],
+    ['pug', 'p!= JSON.stringify(this)'],
     ['jade', "a(href='#{out}') x"],
     ['njk', '{{ "}}" + out | safe }}'],
   ])('%s: %s', async (ext, view) => {
@@ -250,6 +264,15 @@ describe('#2006 raw prints in other words', () => {
     expect(await verdict({ 'node_modules/x/views/calc.ejs': view })).toBe('unknown');
     expect(await verdict({ 'src/pages/calc.ejs': view })).toBe('unknown');
     expect(await verdict({ 'src/pages/calc.ejs': view }, CALL, "app.set('views', path.join(__dirname, 'src', 'pages'));")).toBe('safe');
+    // It cannot show that the call is safe, but it may still be the view that prints the value raw.
+    const configured = "app.set('views', config.viewDir);";
+    expect(await verdict({ 'src/pages/calc.ejs': '<%- out %>' }, CALL, configured)).toBe('raw');
+    expect(await verdict({ 'src/pages/calc.ejs': '<%- out %>', 'mail/templates/calc.ejs': view }, CALL, configured)).toBe('raw');
+    expect(await verdict({ 'views/calc.ejs': view, 'views/admin/calc.ejs': '<%- out %>' })).toBe('safe');
+    const nunjucks = "nunjucks.configure('tpl', { autoescape: true, express: app });";
+    const call = "res.render('calc.njk', { out: req.body.eqn });";
+    expect(await verdict({ 'tpl/calc.njk': '{{ out | safe }}' }, call, nunjucks)).toBe('raw');
+    expect(await verdict({ 'tpl/calc.njk': '{{ out }}' }, call, nunjucks)).toBe('safe');
     expect(await verdict({ 'apps/admin/views/calc.ejs': view }, CALL, "app.set('view engine', 'liquid');")).toBe('raw');
   });
 });
