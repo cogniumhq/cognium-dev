@@ -21,6 +21,7 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
+import { javaTextArgumentCode } from './java-text-arguments.js';
 import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 import { bashOperatorValues } from './bash-operator-value.js';
 import { bashCommandWordForwardsAllArguments, bashVariablesInCommandWord, bashWordStartsNothing } from './bash-command-words.js';
@@ -707,6 +708,11 @@ export function analyzeInterprocedural(
     }
   }
 
+  /** A tainted variable of the line that `code` names. */
+  const carriedIn = (line: number, code: string): DFGUse | undefined => graph.usesAtLine(line).find(u =>
+    u.def_id !== null && taintedDefIds.has(u.def_id) &&
+    new RegExp(`(?<![\\p{L}\\p{N}_.])${u.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'u').test(code));
+
   // Java: the calls are visited until no parameter gains taint, and only the
   // last visit reports sinks, so a callee declared above its caller (or a
   // helper moved within the file) is analysed as if declared below it. Other
@@ -739,10 +745,7 @@ export function analyzeInterprocedural(
         // every tainted variable named inside it. For a call expression `variable`
         // is the callee name, so the check above never sees `step`.
         if (graph.ir.meta.language === 'java' && ARGV_CONTAINER_ARG_RE.test(arg.expression ?? '')) {
-          const inCode = (arg.expression ?? '').replace(/"(?:[^"\\]|\\.)*"/g, ' ');
-          const carried = graph.usesAtLine(call.location.line).find(u =>
-            u.def_id !== null && taintedDefIds.has(u.def_id) &&
-            new RegExp(`(?<![\\p{L}\\p{N}_.])${u.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'u').test(inCode));
+          const carried = carriedIn(call.location.line, (arg.expression ?? '').replace(/"(?:[^"\\]|\\.)*"/g, ' '));
           if (carried) {
             taintedArgPositions.push(arg.position);
             taintedArgVars.push(carried.variable);
@@ -936,6 +939,19 @@ export function analyzeInterprocedural(
           }
         }
         continue;
+      }
+
+      // #2129: a text the JDK makes of the value, `run(String.format("ls %s", n))`,
+      // handed to a method of this file.
+      if (isJava) {
+        for (const arg of call.arguments) {
+          if (taintedArgPositions.includes(arg.position)) continue;
+          const text = javaTextArgumentCode(arg.expression ?? '');
+          const carried = text === null ? undefined : carriedIn(call.location.line, text);
+          if (!carried) continue;
+          taintedArgPositions.push(arg.position);
+          taintedArgVars.push(carried.variable);
+        }
       }
 
       if (taintedArgPositions.length > 0) {
