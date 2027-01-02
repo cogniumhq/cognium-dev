@@ -264,6 +264,7 @@ import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
 import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
+import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
@@ -401,6 +402,8 @@ export interface AnalyzerOptions {
   nextjsRouteWithoutAuth?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
+  /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
+  hardcodedCredentialCsharpGo?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
@@ -2053,6 +2056,9 @@ async function analyzeFile(
   }
   if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
     pipeline.add(new SpringCrossOriginAllowListPass());
+  }
+  if (options.hardcodedCredentialCsharpGo === true && !disabledPasses.has('hardcoded-credential-csharp-go')) {
+    pipeline.add(new HardcodedCredentialCsharpGoPass());
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());

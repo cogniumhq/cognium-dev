@@ -22,6 +22,7 @@ import type {
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
 import { javaTextArgumentCode } from './java-text-arguments.js';
+import { csharpReadsRequest, csharpTextArgumentCode } from './csharp-text-arguments.js';
 import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 import { bashOperatorValues } from './bash-operator-value.js';
 import { bashCommandWordForwardsAllArguments, bashVariablesInCommandWord, bashWordStartsNothing } from './bash-command-words.js';
@@ -941,7 +942,9 @@ export function analyzeInterprocedural(
         continue;
       }
 
-      addTextArguments(isJava, call, taintedArgPositions, code => carriedIn(call.location.line, code) !== undefined);
+      const isTaintedText = (code: string): boolean => carriedIn(call.location.line, code) !== undefined;
+      addTextArguments(isJava, call, taintedArgPositions, isTaintedText);
+      addCSharpTextArguments(graph.ir.meta.language, call, targets, taintedArgPositions, isTaintedText, sources);
 
       if (taintedArgPositions.length > 0) {
         for (const targetMethod of targets) {
@@ -1021,6 +1024,26 @@ function addTextArguments(isJava: boolean, call: CallInfo, positions: number[], 
     if (positions.includes(arg.position)) continue;
     const text = javaTextArgumentCode(arg.expression ?? '');
     if (text !== null && isTainted(text)) positions.push(arg.position);
+  }
+}
+
+/**
+ * C# (#2148): adds the parameters that get a text made of a tainted value,
+ * `Run($"-c {q}")`, `Run(Request.Query["q"])` or `Run(cmd: q)`, for a call of a
+ * method of this file. A parameter that takes a number gets no text.
+ */
+function addCSharpTextArguments(
+  language: string, call: CallInfo, targets: readonly MethodNode[], positions: number[],
+  isTainted: (code: string) => boolean, sources: readonly TaintSource[],
+): void {
+  const parameters = language === 'csharp' ? targets[0]?.parameters ?? [] : [];
+  if (parameters.length === 0) return;
+  const readsHere = sources.some(s => s.line === call.location.line && s.variable === '<inline>');
+  for (const arg of call.arguments) {
+    const position = arg.name === undefined ? arg.position : parameters.findIndex(p => p.name === arg.name);
+    if (position < 0 || position >= parameters.length || positions.includes(position)) continue;
+    const text = csharpTextArgumentCode(arg.expression ?? '');
+    if (text !== null && (isTainted(text) || (readsHere && csharpReadsRequest(text)))) positions.push(position);
   }
 }
 

@@ -31,8 +31,7 @@ export function goFixedRequestRows(root: SyntaxNode, code: string, language: str
     const request = requestName(argumentsOf(call)[0]);
     (request !== undefined && scope.hasFixedAddress(request) ? fixed : open).add(row);
   }
-  for (const row of open) fixed.delete(row);
-  return fixed;
+  return new Set([...fixed].filter(row => !open.has(row)));
 }
 
 function functionAround(node: SyntaxNode): SyntaxNode {
@@ -113,13 +112,13 @@ class GoScope {
       if (node.type === 'unary_expression') {
         if (node.childForFieldName('operator')?.text === '&') give(node.childForFieldName('operand'), undefined);
       } else if (node.type.endsWith('parameter_declaration')) {
-        for (const name of node.childrenForFieldName('name')) give(name, undefined);
+        for (const parameter of node.childrenForFieldName('name')) give(parameter, undefined);
       } else {
         const names = node.type === 'var_spec' ? node.childrenForFieldName('name') : node.childForFieldName('left')?.namedChildren ?? [];
         const values = node.childForFieldName(node.type === 'var_spec' ? 'value' : 'right')?.namedChildren ?? [];
         // `var u string` gives nothing yet.
         if (node.type === 'var_spec' && values.length === 0) continue;
-        names.forEach((name, i) => give(name, node.type === 'range_clause' ? undefined : (values.length === 1 ? values[0] : values[i]) ?? undefined, values.length === 1 ? i : 0));
+        names.forEach((target, i) => give(target, node.type === 'range_clause' ? undefined : (values.length === 1 ? values[0] : values[i]) ?? undefined, values.length === 1 ? i : 0));
       }
     }
   }
