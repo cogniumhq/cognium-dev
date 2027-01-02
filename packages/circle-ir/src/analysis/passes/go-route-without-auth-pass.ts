@@ -30,8 +30,8 @@ export interface GoRouteWithoutAuthResult {
 
 // Case-insensitive. "authentication" only as a whole word or with Middleware, so a
 // handler such as h.HandleAuthentication is not read as auth middleware.
-const AUTH_RE = /\b(?:\w*(?:authrequired|authmiddleware|authenticationmiddleware|basicauth|jwtauth|jwtmiddleware|requireauth|authfunc|ensureloggedin|requirelogin)\w*|authentication|jwt|\w*authenticator)\b/i;
-const PUBLIC_PATH_RE = /(?:^|\/)(?:login|logout|register|signup|health|healthz|status|webhook|oauth|static|assets|public|ping)(?:\/|$)/i;
+const AUTH_RE = /\b(?:\w*(?:authrequired|authmiddleware|authenticationmiddleware|basicauth|jwtauth|jwtmiddleware|requireauth|authfunc|ensureloggedin|requirelogin)\w*|auth|authenticate|authorize|authentication|jwt|\w*authenticator|(?:with|check|verify|require|ensure|must|is)(?:auth|token|login|admin|user|role|session|jwt|perm|permission|bearer|apikey)\w*)\b/i;
+const PUBLIC_PATH_RE = /(?:^|\/)(?:login|logout|signin|sign-in|register|signup|sign-up|forgot-password|reset-password|health|healthz|status|webhooks?|oauth|static|assets|public(?:-[^/]*)?|ping)(?:\/|$)|(?:^|\/)auth\/(?:token|refresh)(?:\/|$)/i;
 const STATE_METHOD_RE = /^(?:POST|PUT|PATCH|DELETE|Post|Put|Patch|Delete)$/;
 
 interface Route {
@@ -84,7 +84,7 @@ function routeArgsGuarded(args: string): boolean {
 function handlerArgs(args: string): string {
   // Drop inline handler bodies so StatusUnauthorized inside a handler is not auth middleware.
   const i = args.search(/\bfunc\s*\(/);
-  return i < 0 ? args : args.slice(0, i);
+  return i < 0 ? args : args.slice(0, i) + 'func';
 }
 
 function withoutStrings(s: string): string {
@@ -147,7 +147,7 @@ function balancedArgs(code: string, open: number): string {
 function guardedGroups(code: string): Set<string> {
   const groups = new Set<string>();
   const parent = new Map<string, string>();
-  const decl = /\b(\w+)\s*:?=\s*(\w+)\.Group\s*\(/g;
+  const decl = /\b(\w+)\s*:?=\s*([\w.]+)\.Group\s*\(/g;
   let m: RegExpExecArray | null;
   while ((m = decl.exec(code)) !== null) {
     parent.set(m[1], m[2]);
@@ -160,7 +160,7 @@ function guardedGroups(code: string): Set<string> {
     if (parent.has(m[1]) && AUTH_RE.test(withoutStrings(balancedArgs(code, open)))) groups.add(m[1]);
   }
   // Chained form: api := r.Group("/api").Use(AuthRequired())
-  const chained = /\b(\w+)\s*:?=\s*\w+\.Group\s*\(/g;
+  const chained = /\b(\w+)\s*:?=\s*[\w.]+\.Group\s*\(/g;
   while ((m = chained.exec(code)) !== null) {
     const open = m.index + m[0].length - 1;
     if (callArgs(code, open) === null) continue;

@@ -260,4 +260,41 @@ describe('GoRouteWithoutAuthPass (CWE-306, opt-in)', () => {
     expect(await lines(rows)).toEqual([4]);
     expect(await lines(rows, 'main_test.go')).toEqual([]);
   });
+
+  it('recognizes broader auth middleware names, inline func handlers, and member-chain groups', async () => {
+    const code = [
+      'package main',
+      'func register(r *gin.Engine, s *Server) {',
+      '  r.POST("/a", middleware.Auth(), handleA)',
+      '  r.POST("/b", Authenticate(), handleB)',
+      '  r.POST("/c", VerifyToken(), handleC)',
+      '  r.POST("/d", CheckAuth(), handleD)',
+      '  r.POST("/e", RequireAdmin(), handleE)',
+      '  r.POST("/f", WithAuth(handleF))',
+      '  r.POST("/items", authMiddleware, func(c *gin.Context) { c.Status(200) })',
+      '  api := s.router.Group("/api", AuthRequired())',
+      '  api.POST("/orders", createOrder)',
+      '}',
+    ].join('\n');
+    const res = await analyze(code, 'routes.go', 'go', { goRouteWithoutAuth: true });
+    expect(hits(res)).toEqual([]);
+  });
+
+  it('stays quiet for public auth, webhook, and public-prefixed paths', async () => {
+    const code = [
+      'package main',
+      'func register(r *gin.Engine) {',
+      '  r.POST("/orders", AuthRequired(), createOrder)',
+      '  r.POST("/signin", handleSignin)',
+      '  r.POST("/sign-up", handleSignUp)',
+      '  r.POST("/forgot-password", handleForgot)',
+      '  r.POST("/auth/token", handleToken)',
+      '  r.POST("/auth/refresh", handleRefresh)',
+      '  r.POST("/webhooks/stripe", handleStripe)',
+      '  r.POST("/public-feedback", handleFeedback)',
+      '}',
+    ].join('\n');
+    const res = await analyze(code, 'public.go', 'go', { goRouteWithoutAuth: true });
+    expect(hits(res)).toEqual([]);
+  });
 });
