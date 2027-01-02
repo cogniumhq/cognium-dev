@@ -206,7 +206,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
               continue;
             }
             // Java: nor does a sink whose arguments read nothing the parameter gave.
-            if (javaParamReach && !javaParamReach(method, edge.taintedArgs, sink)) continue;
+            if (javaParamReach && !javaParamReach(method, edge.callLine, sink)) continue;
             // A callee sink whose arguments are built from literals alone
             // (`console.error(bold('═══'))`, `console.error(colors.red('Error: …'))`)
             // receives nothing from the tainted parameter (dogfood 2026-11-02).

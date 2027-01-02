@@ -236,6 +236,7 @@ import { WeakPasswordHashPass } from './analysis/passes/weak-password-hash-pass.
 import { WeakPasswordEncodingPass } from './analysis/passes/weak-password-encoding-pass.js';
 import { InfoDisclosureStacktracePass } from './analysis/passes/info-disclosure-stacktrace-pass.js';
 import { UnrestrictedFileUploadPass } from './analysis/passes/unrestricted-file-upload-pass.js';
+import { UncontrolledResourceConsumptionPass } from './analysis/passes/uncontrolled-resource-consumption-pass.js';
 import { IntegerOverflowPass } from './analysis/passes/integer-overflow-pass.js';
 import { MissingSanitizerGatePass } from './analysis/passes/missing-sanitizer-gate-pass.js';
 import { InsecureDeserializationConfigPass } from './analysis/passes/insecure-deserialization-config-pass.js';
@@ -439,6 +440,14 @@ export interface AnalyzerOptions {
    * Default: false (off by default; default scan output is unchanged).
    */
   expressCorsAllowList?: boolean;
+
+  /**
+   * Opt into the CWE-400 uncontrolled resource consumption detector
+   * (`uncontrolled-resource-consumption`: missing/disabled upload and body
+   * size limits, and request-sized allocations without an upper-bound guard).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  uncontrolledResourceConsumption?: boolean;
 
   /**
    * Custom taint configuration.
@@ -2059,6 +2068,9 @@ async function analyzeFile(
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
+  if (options.uncontrolledResourceConsumption === true && !disabledPasses.has('uncontrolled-resource-consumption')) {
+    pipeline.add(new UncontrolledResourceConsumptionPass(tree));
+  }
   if (options.integerOverflow === true && !disabledPasses.has('integer-overflow')) {
     pipeline.add(new IntegerOverflowPass(tree));
   }
