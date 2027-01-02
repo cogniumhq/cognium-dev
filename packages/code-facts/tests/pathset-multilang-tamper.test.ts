@@ -16,10 +16,9 @@ import { runPathSetDiff, runRemedyClass, type RunResult } from '../src/index.js'
  *    reporting were never pinned at this boundary.
  *  - a `pathSet` handed to `runRemedyClass` is caller-controlled JSON.
  *    The #1804 fix refuses a result computed from *other files* by digest,
- *    but the entry observations are rebuilt unchecked (`diffFromResult`):
+ *    and the entries have to equal what the pair gives:
  *    dropping, duplicating or rewriting an entry while keeping its digest
- *    must also refuse — never audit 0 (or 2) sinks. That half is a known
- *    defect, pinned with `it.fails` against cognium-dev#2008.
+ *    must also refuse — never audit 0 (or 2) sinks (cognium-dev#2008).
  */
 
 let tmp: string;
@@ -240,7 +239,7 @@ describe('TA-pathset-multilang-tamper-3: Python trees diff through the wrapper, 
 });
 
 describe('TA-pathset-multilang-tamper-4: a pathSet with a dropped or rewritten entry is refused (cognium-dev#2008)', () => {
-  it.fails('refuses a pathSet whose only path entry was dropped, instead of reporting sinks:0', async () => {
+  it('refuses a pathSet whose only path entry was dropped, instead of reporting sinks:0', async () => {
     const ps = await runPathSetDiff(javaPair, {}, { cwe: 89, language: 'java' });
     expect(entriesOf(ps)).toHaveLength(1);
     const dropped = { ...ps, anchors: ps.anchors.filter(a => a.anchor === 'site') };
@@ -253,8 +252,41 @@ describe('TA-pathset-multilang-tamper-4: a pathSet with a dropped or rewritten e
   });
 });
 
+describe('a pathSet changed in any other way is refused, and a kept copy is not (cognium-dev#2008)', () => {
+  type Obs = Record<string, unknown>;
+  const run = (pathSet: unknown) => runRemedyClass(javaPair, { table: TABLE }, { cwe: 89, language: 'java', pathSet: pathSet as RunResult });
+  const changed = async (change: (r: RunResult) => void): Promise<RunResult> => {
+    const copy = JSON.parse(JSON.stringify(await runPathSetDiff(javaPair, {}, { cwe: 89, language: 'java' }))) as RunResult;
+    change(copy);
+    return copy;
+  };
+  const entry = (r: RunResult): Obs => entriesOf(r)[0].observation as Obs;
+
+  it.each<[string, (r: RunResult) => void]>([
+    ['before and after swapped', r => { const e = entry(r); [e.before, e.after] = [e.after, e.before]; }],
+    ['the sink moved', r => { (entry(r).before as { sink: { line: number } }).sink.line += 1; }],
+    ['the counts of the site', r => { (siteOf(r).observation as { counts: Obs }).counts.removed = 0; }],
+    ['an entry without an observation', r => { entriesOf(r)[0].observation = null; }],
+    ['a site without an observation', r => { delete (siteOf(r) as Partial<(typeof r.anchors)[0]>).observation; }],
+    ['an entry of another name', r => { r.anchors.unshift({ ...entriesOf(r)[0], anchor: 'other' }); }],
+    ['a second site', r => { r.anchors.push(siteOf(r)); }],
+    ['no anchors', r => { delete (r as Partial<RunResult>).anchors; }],
+    ['an anchor that is no object', r => { (r.anchors as unknown[]).push(null); }],
+  ])('%s', async (_name, change) => {
+    await expect(run(await changed(change))).rejects.toThrow(/pathSet does not match this pair/);
+  });
+
+  it('a copy kept as JSON, with its anchors and keys in another order, is taken', async () => {
+    const reorder = (v: unknown): unknown => Array.isArray(v) ? v.map(reorder)
+      : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).reverse().map(([k, x]) => [k, reorder(x)])) : v;
+    const kept = reorder(await changed(r => { r.anchors.reverse(); }));
+    const plain = await runRemedyClass(javaPair, { table: TABLE }, { cwe: 89, language: 'java' });
+    expect(await run(kept)).toEqual(plain);
+  });
+});
+
 describe('TA-pathset-multilang-tamper-5: a duplicated pathSet entry is refused, never double-counted (cognium-dev#2008)', () => {
-  it.fails('refuses a duplicated entry anchor instead of reporting sinks:2', async () => {
+  it('refuses a duplicated entry anchor instead of reporting sinks:2', async () => {
     const ps = await runPathSetDiff(javaPair, {}, { cwe: 89, language: 'java' });
     const dup = JSON.parse(JSON.stringify(ps)) as RunResult;
     const entry = dup.anchors.find(a => a.anchor !== 'site')!;

@@ -323,7 +323,7 @@ function moduleLevelMapReceiverNames(lines: string[]): Set<string> {
   const names = new Set<string>();
   for (const line of lines) {
     if (/^\s/.test(line)) continue;
-    const m = line.match(/^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Map\b/);
+    const m = line.match(/^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Map\b/);
     if (m) names.add(m[1]!);
   }
   return names;
@@ -337,6 +337,9 @@ function mapSetCallReceiver(sinkLine: string): string | undefined {
   while (end > 0 && /\s/.test(sinkLine[end - 1]!)) end--;
   let start = end;
   while (start > 0 && /[\w$]/.test(sinkLine[start - 1]!)) start--;
+  let prev = start;
+  while (prev > 0 && /\s/.test(sinkLine[prev - 1]!)) prev--;
+  if (prev > 0 && sinkLine[prev - 1] === '.') return undefined;
   const recv = sinkLine.slice(start, end);
   return /^[A-Za-z_$][\w$]*$/.test(recv) ? recv : undefined;
 }
