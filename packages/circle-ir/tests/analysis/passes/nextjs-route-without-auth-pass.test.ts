@@ -136,6 +136,26 @@ describe('NextjsRouteWithoutAuthPass (pass 147, CWE-306, opt-in)', () => {
     expect(await run(raw)).toHaveLength(1);
   });
 
+  it('reads clients made in the file and the find-and-modify writes (T2 note on #2087)', async () => {
+    const made = notes.replace(
+      "import { db } from '@/lib/db';",
+      "import { PrismaClient } from '@prisma/client';\nconst client = new PrismaClient();",
+    ).replace('await db.note.delete', 'await client.note.delete');
+    expect(await run(made)).toHaveLength(1);
+    const supa = notes.replace(
+      "import { db } from '@/lib/db';",
+      "import { createClient } from '@/utils/server';\n",
+    ).replace('await db.note.delete({ where: { id: params.id } });', 'const sb = await createClient();\n  await sb.from("notes").delete().eq("id", params.id);');
+    expect(await run(supa)).toHaveLength(1);
+    const mongo = notes.replace("import { db } from '@/lib/db';", "import Note from '@/models/Note';")
+      .replace('await db.note.delete({ where: { id: params.id } });', 'await Note.findByIdAndDelete(params.id);');
+    expect(await run(mongo)).toHaveLength(1);
+    // A local made from something else is still not a data client.
+    const other = notes.replace("import { db } from '@/lib/db';", "const seen = new Map();")
+      .replace('await db.note.delete({ where: { id: params.id } });', 'seen.delete(params.id);');
+    expect(await run(other)).toHaveLength(0);
+  });
+
   it('is quiet outside route files and in tests', async () => {
     expect(await run(notes, 'app/notes/page.tsx')).toHaveLength(0);
     expect(await run(notes, 'lib/notes.ts')).toHaveLength(0);
