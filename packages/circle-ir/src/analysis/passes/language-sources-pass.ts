@@ -14,7 +14,7 @@
  * Depends on: taint-matcher, constant-propagation
  */
 
-import { findGoValueGuardSanitizers } from '../go-value-guards.js';
+import { findGoValueGuardSanitizers, GoListContents } from '../go-value-guards.js';
 import { isJavaContainerBuilt } from '../java-declared-type.js';
 import { namesAPlace } from '../credential-shapes.js';
 import { goAnswersData, goFormatPrintsNumbers } from '../go-response-evidence.js';
@@ -732,11 +732,12 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
 
     // -- Go: safe-handler sanitizer detectors (cognium-dev #102 Sprint 24) --
     if (language === 'go') {
-      credit(findGoMapAllowlistGuardSanitizers(code));
       // #2121: a value checked against fixed values or a strict pattern.
-      const requestLines = ctx.getResult<TaintMatcherResult>('taint-matcher').sources
-        .filter(s => s.type.startsWith('http_') || s.type === 'env_var').map(s => s.line);
-      credit(findGoValueGuardSanitizers(code, new Set(requestLines)));
+      const requestLines = new Set(ctx.getResult<TaintMatcherResult>('taint-matcher').sources
+        .filter(s => s.type.startsWith('http_') || s.type === 'env_var').map(s => s.line));
+      const lists = new GoListContents(code, requestLines);
+      credit(findGoMapAllowlistGuardSanitizers(code, name => lists.takesInput(name)));
+      credit(findGoValueGuardSanitizers(code, requestLines));
       credit(findGoHtmlTemplateImportSanitizers(code));
       credit(findGoPathContainmentGuardSanitizers(code));
       // #348 / #293: strings.NewReplacer CR/LF strip and < > entity escape.
@@ -7641,8 +7642,11 @@ function findBashVerifiedPackageDownloadSanitizers(code: string): TaintSanitizer
  * When matched we emit per-line sanitizers for every line downstream of
  * the guard close brace so that any ssrf/path/sql/open_redirect sink in
  * the safe branch is suppressed. (cognium-dev #102 FP-20)
+ *
+ * A map that a value of the request is written into (`takesInput`) is no
+ * allow-list.
  */
-function findGoMapAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
+function findGoMapAllowlistGuardSanitizers(code: string, takesInput: (mapName: string) => boolean): TaintSanitizer[] {
   const sanitizers: TaintSanitizer[] = [];
   const lines = code.split('\n');
 
@@ -7659,7 +7663,7 @@ function findGoMapAllowlistGuardSanitizers(code: string): TaintSanitizer[] {
     const m = guardOpen.exec(lines[i]);
     if (!m) continue;
     const mapName = m[1];
-    if (!allowlistName.test(mapName)) continue;
+    if (!allowlistName.test(mapName) || takesInput(mapName)) continue;
 
     // Search for terminator within 25 lines or until matching `}`.
     let depth = 1;

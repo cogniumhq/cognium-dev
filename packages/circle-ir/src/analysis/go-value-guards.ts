@@ -179,19 +179,134 @@ const PARSES_TO_FIXED = /^(?:strconv\.(?:Atoi|Parse(?:Int|Uint|Float|Bool))|uuid
 /** Names that say a map or list holds what is allowed, as for the older map check. */
 const LIST_NAME = /allow|accept|whitelist|permit|valid|approv|support|known/i;
 
+/** Calls that read a list and keep no hold of it. */
+const READS_LIST = /(?:^|[^\w.])(?:len|(?:slices|maps)\.(?!Insert|Copy|Collect|Concat|Clone|Grow|Clip)\w+)\s*$/;
+
+/** Tells which maps and lists of a file are filled, in part, by the sender. */
+export class GoListContents {
+  private readonly masked: string;
+  private senders: Set<string> | undefined;
+  private places: Map<string, number[]> | undefined;
+  private starts: Set<number> | undefined;
+  private readonly answers = new Map<string, boolean>();
+
+  constructor(private readonly code: string, private readonly inputLines: ReadonlySet<number>, masked?: string) {
+    this.masked = masked ?? maskGo(code);
+  }
+
+  /** Is `name` written with a value read from the request: `allowed[u] = true`, `known = append(known, u)`? */
+  takesInput(name: string): boolean {
+    let answer = this.answers.get(name);
+    if (answer === undefined) {
+      answer = false;
+      for (const at of this.placesOf(name)) {
+        const end = this.afterIndex(at + name.length);
+        if (!/^[ \t]*(?:\+\+|[-+|&]?:?=(?!=))/.test(this.masked.slice(end, end + 40))) continue;
+        if (this.mentionsSender(at)) { answer = true; break; }
+      }
+      this.answers.set(name, answer);
+    }
+    return answer;
+  }
+
+  /**
+   * Can all that is in `name`, which is declared with its contents written out,
+   * be read there? Not when it is given another key, or handed to something
+   * that may add one.
+   */
+  isWrittenOut(name: string): boolean {
+    let declared = false;
+    for (const at of this.placesOf(name)) {
+      const from = at + name.length;
+      const end = this.afterIndex(from);
+      const after = this.masked.slice(end, end + 40);
+      const before = this.masked.slice(Math.max(0, at - 60), at);
+      if (end > from) {
+        if (/^[ \t]*(?:\+\+|[-+|&]?=(?!=))/.test(after) && !new RegExp(`^\\[\\s*(?:${TEXT})\\s*\\]$`).test(this.code.slice(from, end))) return false;
+      } else if (!declared && /^(?:[ \t]+[\w.*[\]{}]+)?[ \t]*:?=(?!=)/.test(after)) declared = true;
+      else if (!/\brange\s+$/.test(before) && !/^\s*:(?!=)/.test(after) && !(/\(\s*$/.test(before) && READS_LIST.test(before.replace(/\(\s*$/, '')))) return false;
+    }
+    return true;
+  }
+
+  /** Where `name` stands, other than as a field or method. */
+  placesOf(name: string): readonly number[] {
+    if (!this.places) {
+      this.places = new Map();
+      for (const m of this.masked.matchAll(/(?<![\w.])[A-Za-z_]\w*/g)) {
+        const list = this.places.get(m[0]);
+        if (list) list.push(m.index); else this.places.set(m[0], [m.index]);
+      }
+    }
+    return this.places.get(name) ?? [];
+  }
+
+  /** The indexes at which the lines that read the request start. */
+  private inputStarts(): ReadonlySet<number> {
+    if (!this.starts) {
+      this.starts = new Set();
+      for (let line = 1, at = 0; at >= 0; line++) {
+        const start = line === 1 ? 0 : at + 1;
+        if (this.inputLines.has(line)) this.starts.add(start);
+        at = this.masked.indexOf('\n', start);
+      }
+    }
+    return this.starts;
+  }
+
+  /** Behind the `[…]` that follows, if one does. */
+  private afterIndex(at: number): number {
+    if (this.masked[at] !== '[') return at;
+    const close = closing(this.masked, at);
+    return close < 0 ? at : close + 1;
+  }
+
+  /** Does the line at `index` read the request, or name a value that came from it? */
+  private mentionsSender(index: number): boolean {
+    const start = this.masked.lastIndexOf('\n', index) + 1;
+    const end = this.masked.indexOf('\n', index);
+    if (this.inputStarts().has(start)) return true;
+    const names = this.fromSender();
+    return [...this.masked.slice(start, end < 0 ? undefined : end).matchAll(/(?<![\w.])[A-Za-z_]\w*/g)].some(m => names.has(m[0]));
+  }
+
+  /** The names of the file that hold a value of the request, or one made of it. */
+  private fromSender(): ReadonlySet<string> {
+    if (this.senders) return this.senders;
+    const names = this.senders = new Set<string>();
+    const rows = this.masked.split('\n').map(row => {
+      const at = row.search(/(?<![=!<>]):?=(?!=)/);
+      const words = (text: string): string[] => [...text.matchAll(/(?<![\w.])[A-Za-z_]\w*/g)].map(m => m[0]);
+      const left = at < 0 ? '' : row.slice(0, at);
+      return { target: /[[(.]/.test(left) ? [] : words(left).filter(n => !LANGUAGE_WORDS.has(n) && n !== '_' && n !== 'err' && n !== 'ok'), read: at < 0 ? [] : words(row.slice(at)), row };
+    });
+    for (const line of this.inputLines) {
+      const at = rows[line - 1];
+      if (!at) continue;
+      for (const n of at.target) names.add(n);
+      for (const m of at.row.matchAll(/&([A-Za-z_]\w*)/g)) names.add(m[1]!);
+    }
+    for (let before = -1, round = 0; names.size > before && round < 5; round++) {
+      before = names.size;
+      for (const r of rows) if (r.target.length > 0 && r.read.some(n => names.has(n))) for (const n of r.target) names.add(n);
+    }
+    return names;
+  }
+}
+
 class ValueGuards {
   private readonly masked: string;
+  private readonly lists: GoListContents;
   /** The places where a checked value is read, and what the check says of it. */
   private readonly credits = new Map<number, Fact & { from: number }>();
   private readonly declarations = new Map<string, string | null>();
   /** For each index the `{` of the block it stands in, or -1; for each `{` its `}`. */
   private readonly blockAt: Int32Array;
   private readonly closeOf = new Map<number, number>();
-  /** Where each name stands, other than as a field or method. */
-  private readonly places = new Map<string, number[]>();
 
   constructor(private readonly code: string, private readonly inputLines: ReadonlySet<number>) {
     this.masked = maskGo(code);
+    this.lists = new GoListContents(code, inputLines, this.masked);
     this.blockAt = new Int32Array(this.masked.length + 1).fill(-1);
   }
 
@@ -203,10 +318,6 @@ class ValueGuards {
       this.blockAt[i] = open[open.length - 1] ?? -1;
       if (this.masked[i] === '{') open.push(i);
     }
-    for (const m of this.masked.matchAll(/(?<![\w.])[A-Za-z_]\w*/g)) {
-      const list = this.places.get(m[0]);
-      if (list) list.push(m.index); else this.places.set(m[0], [m.index]);
-    }
     for (const m of this.masked.matchAll(/\bif\b/g)) this.readIf(m.index);
     for (const m of this.masked.matchAll(/\bswitch\b/g)) this.readSwitch(m.index);
     return this.credits.size > 0 ? this.sanitizers() : [];
@@ -217,10 +328,15 @@ class ValueGuards {
   /** The literal that `name` is declared with in this file, when it is declared once. */
   private declared(name: string): string | null {
     if (!this.declarations.has(name)) {
-      const starts = [...this.masked.matchAll(new RegExp(`(?<![\\w.])${name}\\b(?:[ \\t]+[\\w.*[\\]{}]+)?[ \\t]*(?::=|=(?!=))[ \\t]*`, 'g'))];
+      // Where the value starts, for each place that gives the name one.
+      const starts: number[] = [];
+      for (const at of this.lists.placesOf(name)) {
+        const gives = /^(?:[ \t]+[\w.*[\]{}]+)?[ \t]*(?::=|=(?!=))[ \t]*/.exec(this.masked.slice(at + name.length, at + name.length + 400));
+        if (gives) starts.push(at + name.length + gives[0].length);
+      }
       let value: string | null = null;
       if (starts.length === 1) {
-        const from = starts[0]!.index + starts[0]![0].length;
+        const from = starts[0]!;
         let to = from;
         for (let depth = 0; to < this.masked.length && (depth > 0 || this.masked[to] !== '\n'); to++) {
           if (/[([{]/.test(this.masked[to]!)) depth++;
@@ -246,7 +362,8 @@ class ValueGuards {
   private isOwnList(list: string): boolean {
     if (new RegExp(`^${NAME}$`).test(list)) {
       const value = this.declared(list);
-      return value === null || !/[{]/.test(value) ? LIST_NAME.test(list) : this.isOwnList(value);
+      if (value === null || !/[{]/.test(value)) return LIST_NAME.test(list) && !this.lists.takesInput(list);
+      return this.isOwnList(value) && this.lists.isWrittenOut(list);
     }
     const literal = /^(?:map\[string\][^{]*|\[(?:\d+|\.\.\.)?\]string\s*)(\{[^]*\})$/.exec(list)?.[1];
     if (!literal) return false;
@@ -365,7 +482,7 @@ class ValueGuards {
     // Not the line that the check itself stands on.
     const line = this.masked.indexOf('\n', from);
     if (line < 0) return;
-    const places = this.places.get(fact.name) ?? [];
+    const places = this.lists.placesOf(fact.name);
     let low = 0;
     for (let high = places.length; low < high;) {
       const middle = (low + high) >> 1;

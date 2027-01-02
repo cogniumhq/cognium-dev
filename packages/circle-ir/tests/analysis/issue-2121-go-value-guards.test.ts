@@ -205,3 +205,41 @@ describe('#2121 Go checks that are not enough', () => {
     expect(await types(`${check}\n\thttp.Get("http://" + v)`)).toEqual(['ssrf']);
   });
 });
+
+describe('#2121 a list that the request fills is no list of allowed values', () => {
+  const inFile = async (declarations: string, body: string): Promise<string[]> => {
+    const code = file(body).replace('func Run(', () => `${declarations}\nfunc Run(`);
+    const flows = (await analyze(code, 'main.go', 'go')).taint.flows ?? [];
+    return [...new Set(flows.map(f => f.sink_type))].filter(t => t !== 'external_taint_escape').sort();
+  };
+
+  it.each([
+    ['m := map[string]bool{}\n\tm[u] = true', 'if !m[v] {\n\t\treturn\n\t}'],
+    ['m := map[string]bool{}\n\tm[u] = true', 'if _, ok := m[v]; !ok {\n\t\treturn\n\t}'],
+    ['m := map[string]bool{"a": true}\n\tm[strings.TrimSpace(u)] = true', 'if !m[v] {\n\t\treturn\n\t}'],
+    ['m := map[string]int{"a": 1}\n\tm[u]++', 'if _, ok := m[v]; !ok {\n\t\treturn\n\t}'],
+    ['m := map[string]bool{"a": true}\n\tfill(m, u)', 'if !m[v] {\n\t\treturn\n\t}'],
+    ['m := map[string]bool{"a": true}\n\tn := m\n\tn[u] = true', 'if !m[v] {\n\t\treturn\n\t}'],
+    ['known := []string{"a"}\n\tknown = append(known, u)', 'if !slices.Contains(known, v) {\n\t\treturn\n\t}'],
+    ['allowed[u] = true', 'if !allowed[v] {\n\t\treturn\n\t}'],
+    ['allowed[r.FormValue("x")] = true', 'if !allowed[v] {\n\t\treturn\n\t}'],
+    ['name := strings.ToLower(u)\n\tallowed[name] = true', 'if _, ok := allowed[v]; !ok {\n\t\treturn\n\t}'],
+  ])('%s', async (fill, check) => {
+    expect(await types(`${fill}\n\t${check}\n\t${SHELL}`)).toEqual(['command_injection']);
+  });
+
+  it('also when another function fills it', async () => {
+    const add = 'func Add(w http.ResponseWriter, r *http.Request) {\n\tname := r.FormValue("n")\n\tvalidNames[name] = true\n}';
+    const list = 'var validNames = make(map[string]bool)';
+    const check = `if !validNames[v] ${STOP}\n\t${SHELL}`;
+    expect(await inFile(`${list}\n${add}`, check)).toEqual(['command_injection']);
+    expect(await inFile(list, check)).toEqual([]);
+  });
+
+  it('keeps the credit for a list the program fills', async () => {
+    expect(await types(`m := map[string]bool{}\n\tm["a"] = true\n\tif !m[v] ${STOP}\n\t${SHELL}`)).toEqual([]);
+    expect(await types(`m := map[string]bool{"a": true}\n\tlog.Println(len(m))\n\tif !m[v] ${STOP}\n\t${SHELL}`)).toEqual([]);
+    const init = 'var allowedTools = map[string]bool{}\nfunc init() {\n\tfor _, t := range names {\n\t\tallowedTools[t] = true\n\t}\n}';
+    expect(await inFile(init, `if !allowedTools[v] ${STOP}\n\t${SHELL}`)).toEqual([]);
+  });
+});
