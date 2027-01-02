@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Opt-in ASP.NET Core CORS allow-list detector (`aspnet-cors-allow-list`, pass 152, CWE-942).** Off by default behind `AnalyzerOptions.aspnetCorsAllowList`; default scan output is unchanged. For C#, it reports a CORS policy that allows every origin: `AllowAnyOrigin()`, `WithOrigins("*")`, or `SetIsOriginAllowed` with a predicate that is always true (high with `AllowCredentials()`). Quiet for development-only policies, files that do not configure CORS, and tests. Issue #2102.
 - **Opt-in ASP.NET Core minimal API authentication detector (`aspnet-minimal-api-without-auth`, pass 155, CWE-306).** Off by default behind `AnalyzerOptions.aspnetMinimalApiWithoutAuth`; default scan output is unchanged. Reports minimal API write endpoints and admin reads without authorization beside endpoints that require it.
 - **Opt-in Next.js CORS allow-list detector (`nextjs-cors-allow-list`, pass 153, CWE-942).** Off by default behind `AnalyzerOptions.nextjsCorsAllowList`; default scan output is unchanged. It reports `Access-Control-Allow-Origin: *` in a `next.config.js` `headers()` entry or in a response header object in a Next.js route handler, middleware or API file, the two shapes `cors-wildcard-origin` does not read. Issue #2105.
 - **Opt-in C# and Go hardcoded credential detector (`hardcoded-credential-csharp-go`, pass 154, CWE-798).** Off by default behind `AnalyzerOptions.hardcodedCredentialCsharpGo`; default scan output is unchanged. Reports plain literal credentials in C# and Go assignments, entries, comparisons and C# fallback defaults, without including the credential value in findings.
@@ -32,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Deployment files are read on request (`AnalyzerOptions.deploymentFiles`, off by default).** With it, `resources` may hold Kubernetes manifests, Helm values, private key files, JSON key sets, nginx configurations and Dockerfiles; `isDeploymentResourceFile` names those that `isProjectResourceFile` does not list. Reported are `hardcoded-credential` (CWE-798, and CWE-321 for a private key), `build-secret-in-image` (CWE-538), `weak-tls-version` (CWE-327), `tls-verification-disabled` (CWE-295) and `directory-listing` (CWE-548). A setting that names a secret (`existingSecret`, `userPasswordKey: password`, `secretKey: SMTP_PASSWORD`) is left out.
 - **`isScannableConfigResource` is exported**, so that a caller can say which settings files were passed over.
+
+### Changed
+
+- **`nextjs-route-without-auth` (pass 147, opt-in) reads a data client made in the file** (`new PrismaClient()`, `await createClient()` from a data import or a known client factory) as a data receiver, and the find-and-modify calls (`findByIdAndDelete`, `findOneAndUpdate`, …), `replaceOne` and `bulkWrite` as writes; `new Map()` still is not one. Off by default, as before; the default scan does not change. T2's noted misses on #2087.
 
 ### Fixed
 
@@ -101,6 +106,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Python: the length, a check or a looked-up entry of a request value is not the value (#2158).** `"ls " + str(len(name))`, `"-l" if name == "a" else "-a"`, `MODES[name]`, `MODES.get(name, "-l")`, `name.isdigit()` and `hashlib.sha256(name.encode()).hexdigest()` are no longer reported, in the sink, through a local or through a helper, nor when the request is read right there. `MODES` is a constant, a map the module fills once, or one written in place; `MODES.get(name, name)`, a map that gets other entries later and an unknown function stay reported. `.get` on a Python name such as `map` is no longer taken for the Java source `Map.get`.
 - **Java: LDAP searches of the UnboundID SDK and of Spring's `LdapTemplate` are `ldap_injection` sinks.** A filter made with `Filter.createEqualityFilter` or a value encoded with `Filter.encodeValue` is quiet.
 - **Java Spring: the body of an `HttpEntity` or `RequestEntity` parameter is user input.**
+- **JS: a query written in the file is no `sql_injection` when it holds a check, a position or a chosen word of a request value (#2159).** `'… ORDER BY ' + (n === 'a' ? 'x' : 'y')`, `n.indexOf('a')`, `typeof n` and `/a/.test(n)` were reported, although the same in a command, a path or a page was not. `n` itself, `n.length` (`?n[length]=…`) and a local that may hold `n` stay reported.
+- **Rust: a request value is followed through the names of a pattern and the texts it is added to (#2165).** `if let Some(a) = n.strip_prefix("x")`, `match`, `let … else`, a tuple, a `for` loop or a closure, and `push_str`, `+=`, `write!` or `vec.push` before a shell, a query, a path, an address, a page or a log are reported now. No longer reported: `format!("ls {{n}}")`, a word like the name in a written text, `n.len()`, a comparison, `n.parse::<i64>()`, and a `match` that picks one of a few words.
 - **JS/TS: named Express handler aliases after #2037 S3.** `async function`, `export async function`, handlers with a leading comment, and nested `function` declarations match again; semicolon-less expression bodies no longer extend the alias into a later `function` on the next line.
 
 - **JS/TS: more named Express handler shapes keep the request alias through registration.** `export const h = (q, r) => …` and an arrow whose expression continues on the following line keep the handler-scoped request alias through the rest of the expression, so flows such as `q.query` inside them report again.

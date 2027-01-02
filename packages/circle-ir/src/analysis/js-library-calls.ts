@@ -22,6 +22,7 @@
  *   NextResponse.redirect(new URL('/login', req.url))  // the path is written, the host is the site's
  *   res.send(denied(file))                 // a function of the file with a few written answers
  *   procedure.input(A).output(B).query(f)  // tRPC, oRPC: the shape of the answer, no output
+ *   db.query('… = ' + n.indexOf('a'))      // a query of the file's own words and numbers
  *   res.send({ ok: true, name })           // Express sends an object as JSON
  *
  * Read from the syntax tree. A call counts as such only in the forms listed
@@ -128,7 +129,7 @@ class LibraryCalls {
         if (method === 'push' || method === 'replace') return this.isVueRouter(owner) || this.staysOnSite(args[0]);
         return /^(?:header|setHeader|append)$/i.test(method) && this.isOtherHeader(args[0]);
       case 'sql_injection':
-        return !!owner && (isFunction(args[0] ?? null) && args.length === 1 || this.isBoundTemplate(args[0]));
+        return !!owner && this.isOwnQuery(owner, args);
       case 'nosql_injection':
         return this.searchesInMemory(method, callee, owner, args) || (/^find/.test(method) && this.isOrmOptions(args[0]));
       case 'ssrf':
@@ -150,6 +151,33 @@ class LibraryCalls {
       default:
         return false;
     }
+  }
+
+  /**
+   * No query text at all, a tag that binds its values, or a query written in
+   * this file: `'… ORDER BY ' + (n === 'a' ? 'x' : 'y')`, with bound values,
+   * options or a callback at most.
+   */
+  private isOwnQuery(owner: SyntaxNode, args: readonly SyntaxNode[]): boolean {
+    if ((isFunction(args[0] ?? null) && args.length === 1) || this.isBoundTemplate(args[0])) return true;
+    return args.length > 0 && !/\beval\s{0,9}\(/.test(this.code) && this.isOwnConnection(owner) && isOwnJsText(this.names, args[0], 'query')
+      && args.slice(1).every((a) => isFunction(unwrap(a)) || /^(?:array|object)$/.test(unwrap(a)?.type ?? ''));
+  }
+
+  /** Is the object that gets the query no query itself, as `db.where('n = ' + n)` is? One of the whole file, of a parameter or of another module is none. */
+  private isOwnConnection(owner: SyntaxNode | null, depth = 0): boolean {
+    const node = owner?.type === 'await_expression' ? unwrap(owner.namedChild(0)) : owner;
+    if (!node || depth > 9) return false;
+    if (node.type === 'member_expression') return this.isOwnConnection(unwrap(node.childForFieldName('object')), depth + 1);
+    if (/^(?:call|new)_expression$/.test(node.type)) {
+      const callee = unwrap(node.childForFieldName('function') ?? node.childForFieldName('constructor'));
+      return (callee?.type !== 'identifier' || !functionCalled(this.names, callee))
+        && callArguments(node).every((a) => isOwnJsText(this.names, a, 'query')) && this.isOwnConnection(callee, depth + 1);
+    }
+    if (node.type !== 'identifier') return node.type === 'this';
+    const binding = this.names.of(node);
+    if (binding?.kind !== 'value' || binding.scope.type === 'program') return true;
+    return !binding.changes && this.isOwnConnection(unwrap(binding.init), depth + 1);
   }
 
   /** `….output(Schema)….query(handler)`: the chain ends in the handler of a procedure. */

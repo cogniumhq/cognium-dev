@@ -55,6 +55,7 @@ import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-
 import { jsDomHrefFlows, jsDomInputHrefFlows } from '../js-dom-href-writes.js';
 import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
+import type { RustFlows } from '../rust-held-values.js';
 import type { JsOtherVariable } from '../js-other-variable.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
 import { maskStringLiteralsForTokenScan } from './string-mask.js';
@@ -864,8 +865,11 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
   readonly name = 'taint-propagation';
   readonly category = 'security' as const;
 
-  /** @param jsOtherVariable JS/TS: tells two variables of one name apart */
-  constructor(private readonly jsOtherVariable?: JsOtherVariable) {}
+  /**
+   * @param jsOtherVariable JS/TS: tells two variables of one name apart
+   * @param rustFlows Rust: puts the list of flows right from the syntax tree
+   */
+  constructor(private readonly jsOtherVariable?: JsOtherVariable, private readonly rustFlows?: RustFlows) {}
 
   run(ctx: PassContext): TaintPropagationPassResult {
     const { graph } = ctx;
@@ -1423,7 +1427,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       (ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string'
         ? ctx.code.split('\n')
         : undefined;
-    let finalFlows = sanitizedNames.size === 0 ? flows : flows.filter(f => {
+    // #2165: names bound by a pattern, and texts built with `push_str`.
+    const allFlows = this.rustFlows?.(flows, sources, sinks, sanitizers ?? []) ?? flows;
+    let finalFlows = sanitizedNames.size === 0 ? allFlows : allFlows.filter(f => {
       // #2036 / #2044: `encodeURIComponent` on a `javascript:` href does not
       // neutralize script execution; const-prop still marks the form field var
       // sanitized for xss when the encoder wraps only part of the RHS.

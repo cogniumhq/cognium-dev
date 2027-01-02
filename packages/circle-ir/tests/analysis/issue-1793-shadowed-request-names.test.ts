@@ -44,6 +44,14 @@ describe('#1793: a binding proven free of request data is not the request value'
     ['an anonymous function expression callback', "  ['a'].forEach(function (name) { db.query('SELECT ' + name); });"],
     ['a typed callback over a literal array', "  ['a'].forEach((name: string) => { db.query('SELECT ' + name); });", 'typescript'],
     ['a chained method of a route-handler parameter', "  ['a'].forEach((name) => { res.status(200).send(name); });"],
+    // #2159: the whole query is written in the file.
+    ['a block let with a literal value', "  if (req.query.k) {\n    let name = 'fixed';\n    db.query('SELECT ' + name);\n  }"],
+    ['a closure only called with literals', "  const show = (name) => { db.query('SELECT ' + name); };\n  show('a');\n  show('b');"],
+    ['a function declaration only called with literals', "  function show(name) { db.query('SELECT ' + name); }\n  show('a');"],
+    ['a for-of with a destructured variable', "  for (const [name] of [['a']]) { db.query('SELECT ' + name); }"],
+    ['a for-in over a literal array', "  for (const name in ['a']) { db.query('SELECT ' + name); }"],
+    ['a global function called in the sink', "  ['a'].forEach((name) => { db.query('SELECT ' + name + String(1)); });"],
+    ['a receiver that is a local connection', "  const conn = require('mysql').createConnection({});\n  ['a'].forEach((name) => { conn.query('SELECT ' + name); });"],
   ];
   for (const [label, body, lang] of CLEAN) {
     it(`clears ${label}`, async () => {
@@ -55,24 +63,17 @@ describe('#1793: a binding proven free of request data is not the request value'
 describe('#1793: every other shadowing binding keeps the report', () => {
   const REPORT: Array<[string, string, string?, ('javascript' | 'typescript')?]> = [
     // Binding kinds that are not cleared.
-    ['a block let with a literal value', "  if (req.query.k) {\n    let name = 'fixed';\n    db.query('SELECT ' + name);\n  }"],
     ['a catch binding', "  try { risky(); } catch (name) { db.query('SELECT ' + name.code); }"],
     ['a catch binding holding an error built from the request value', "  try { throw new Error('bad ' + name); } catch (name) { db.query('SELECT ' + name); }"],
-    ['a closure only called with literals', "  const show = (name) => { db.query('SELECT ' + name); };\n  show('a');\n  show('b');"],
-    ['a function declaration only called with literals', "  function show(name) { db.query('SELECT ' + name); }\n  show('a');"],
     ['a rest parameter', "  const show = (...name) => { db.query('SELECT ' + name); };\n  show('x', name);"],
     ['a rest parameter after another', "  const show = (a, ...name) => { db.query('SELECT ' + name); };\n  show('x', 'y', name);"],
     ['a callback with a second parameter', "  ['a'].forEach((name, i) => { db.query('SELECT ' + name + i); });"],
     ['a named function expression callback', "  const other = name;\n  ['a'].forEach(function again(name, i) { db.query('SELECT ' + name); if (i === 0) again(other, 1); });"],
     ['a callback whose body redeclares the name with var', "  const raw = name;\n  ['a'].forEach((name) => { if (raw) { var name = raw; } db.query('SELECT ' + name); });"],
-    ['a for-of with a destructured variable', "  for (const [name] of [['a']]) { db.query('SELECT ' + name); }"],
-    ['a for-in over a literal array', "  for (const name in ['a']) { db.query('SELECT ' + name); }"],
     // Receivers and calls.
     ['a local receiver built from the request value', "  const q = db.where(\"n = '\" + name + \"'\");\n  ['a', 'b'].forEach((name) => { q.query('SELECT * FROM ' + name); });"],
     ['a receiver returned by a local function', "  const conn = () => db.where(name);\n  for (const name of ['users']) { conn().query('SELECT * FROM ' + name); }"],
     ['an undeclared function called in the sink', "  ['a'].forEach((name) => { db.query('SELECT ' + name + getParam('q')); });"],
-    ['a global function called in the sink', "  ['a'].forEach((name) => { db.query('SELECT ' + name + String(1)); });"],
-    ['a receiver that is a local connection', "  const conn = require('mysql').createConnection({});\n  ['a'].forEach((name) => { conn.query('SELECT ' + name); });"],
     // Another sink of the type on the line.
     ['an assignment sink beside the examined call', "  const html = '<b>' + name + '</b>';\n  ['a'].forEach((name) => { res.write(name); document.body.innerHTML = html; });", 'xss'],
     // A binding that holds request data.

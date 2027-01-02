@@ -130,6 +130,7 @@ import { lazyJsBindings } from './analysis/js-bindings.js';
 import { jsOtherVariable } from './analysis/js-other-variable.js';
 import { jsParamReach } from './analysis/js-param-reach.js';
 import { goParameterReach } from './analysis/go-parameter-reach.js';
+import { rustFlows } from './analysis/rust-held-values.js';
 import { jsCheckedValues, jsCommandTakesAsProgram } from './analysis/js-checked-value.js';
 import { boundQueryText, onlyBindsParameters } from './analysis/bound-query.js';
 import { rawQueryText } from './analysis/raw-query-text.js';
@@ -271,6 +272,7 @@ import { AspnetMinimalApiWithoutAuthPass } from './analysis/passes/aspnet-minima
 import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
 import { FrontendRouteWithoutAuthPass } from './analysis/passes/frontend-route-without-auth-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
+import { AspnetCorsAllowListPass } from './analysis/passes/aspnet-cors-allow-list-pass.js';
 import { NextjsCorsAllowListPass } from './analysis/passes/nextjs-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
@@ -422,6 +424,9 @@ export interface AnalyzerOptions {
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /** Opt into aspnet-cors-allow-list (pass 152, CWE-942). Default: false. */
+  aspnetCorsAllowList?: boolean;
 
   /** Opt into nextjs-cors-allow-list (pass 153, CWE-942). Default: false. */
   nextjsCorsAllowList?: boolean;
@@ -1933,7 +1938,7 @@ async function analyzeFile(
   if (!disabledPasses.has('library-profile-source-gate'))
     pipeline.add(new LibraryProfileSourceGatePass());
 
-  pipeline.add(new TaintPropagationPass(jsNames && jsOtherVariable(jsNames)));
+  pipeline.add(new TaintPropagationPass(jsNames && jsOtherVariable(jsNames), rustFlows(tree.rootNode, language)));
   pipeline.add(new InterproceduralPass({
     enableEntryPointGate: options.enableEntryPointGate ?? true,
     jsFixedArgument: jsNames && jsFixedArguments(jsNames),
@@ -2093,6 +2098,9 @@ async function analyzeFile(
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
+  }
+  if (options.aspnetCorsAllowList === true && !disabledPasses.has('aspnet-cors-allow-list')) {
+    pipeline.add(new AspnetCorsAllowListPass());
   }
   if (options.nextjsCorsAllowList === true && !disabledPasses.has('nextjs-cors-allow-list')) {
     pipeline.add(new NextjsCorsAllowListPass());
