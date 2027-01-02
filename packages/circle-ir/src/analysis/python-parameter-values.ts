@@ -47,6 +47,13 @@ export class PythonParameterValues {
     return held;
   }
 
+  /** Is the parameter a number, cleaned for the sink or checked when it gets to `line`? */
+  isCleaned(parameter: string, line: number, sinkType: string, method: MethodInfo): boolean {
+    const position = method.parameters.findIndex(p => p.name === parameter);
+    return position >= 0
+      && this.reading(sinkType, position).isCleaned(method.start_line, line, new Map([[parameter, method.start_line]]), parameter);
+  }
+
   private reading(sinkType: string, position: number): PythonDerivedArguments {
     const key = `${sinkType} ${position}`;
     let reading = this.readings.get(key);

@@ -25,6 +25,7 @@ const route = (path: string, body: string): string => `${HEAD}@app.route("${path
 
 describe('#2152: a Python parameter with request input', () => {
   it.each([
+    ['command_injection', 'name = normalize(name)\nos.system("ls " + name)'],
     ['command_injection', 'os.system(f"ls {name}")'],
     ['command_injection', 'c = f"ls {name}"\nos.system(c)'],
     ['command_injection', 'c = "ls " + name\nos.system(c)'],
@@ -56,6 +57,10 @@ describe('#2152: a Python parameter with request input', () => {
     ['checked', helper('if name not in KNOWN:\n    return\nc = f"ls {name}"\nos.system(c)')],
     ['a bound value', helper('q = "SELECT * FROM t WHERE a = %s"\ncur.execute(q, (name,))')],
     ['a look-up', helper('c = KNOWN[name]\nos.system(c)')],
+    ['checked, and next to a +', helper('if name not in ("a", "b"):\n    return\nos.system("ls " + name)')],
+    ['a number, and next to a +', helper('name = int(name)\nos.system("ls " + name)')],
+    ['quoted, and next to a +', helper('name = shlex.quote(name)\nos.system("ls " + name)')],
+    ['below a check', helper('if name in KNOWN:\n    os.system("ls " + name)')],
     ['only the word in a text', helper('c = "ls name"\nos.system(c)')],
   ])('is not reported: %s', async (_what, code) => {
     expect(await flowsOf(code)).toEqual([]);
@@ -91,6 +96,11 @@ describe('#2152: two parameters in one sink', () => {
   ])('%s names the one that gets the input', async (call, name) => {
     const flows = await flowsOf(python(call));
     expect(flows.map(f => f.path.map(step => step.variable))).toEqual([[name, name]]);
+  });
+
+  it('leaves out the one that is checked', async () => {
+    const code = helper('if name not in KNOWN:\n    return\ncur.execute("SELECT * FROM " + label + " WHERE a = " + name)', 'helper("t", n)');
+    expect(await flowsOf(code)).toEqual([]);
   });
 
   it('says nothing when neither gets input', async () => {

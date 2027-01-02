@@ -30,6 +30,8 @@ const COMPARES = /[=!<>]=|[<>]|(?<![\w.])(?:not|in|is)(?!\w)/;
 /** A test whose failure means that the text is not one of the expected ones. */
 const TESTS_TEXT = /\bnot\s+in\b|\bis(?:alnum|alpha|decimal|digit|identifier|numeric)\s*\(|\b(?:full)?match\s*\(|(?:valid|allow|safe|check|verify)\w{0,40}\(/i;
 
+/** `int(x)`, `len(x)`, `UUID(x)`. */
+const IS_NUMBER = /^\s*(?:int|float|bool|len|(?:uuid\s*\.\s*)?UUID)\s*\(/;
 /** `'a'`, `None`. */
 const FIXED_TEXT = /^\s*(?:'[^']*'|"[^"]*"|None)\s*(?:#.*)?$/;
 /** `data['host']`, `data.get('host'`: name, quote, key. */
@@ -117,7 +119,23 @@ export class PythonDerivedArguments {
     return origin !== undefined && !this.isChecked(origin, from, at);
   }
 
-  /** The same for an expression: `f"ls {host}"`, `"ls " + host.strip()`. */
+  /**
+   * Is the name, which held request text, known not to hold it any more? Not
+   * when it was given the result of a function that says nothing about it.
+   */
+  isCleaned(from: number, at: number, seeds: ReadonlyMap<string, number>, name: string): boolean {
+    const changes = (this.originsBefore(from, at, seeds).get(name) ?? []).filter(([row]) => row < at);
+    const last = changes.at(-1);
+    if (!last) return false;
+    if (last[1]) return this.isChecked(last[1], from, at);
+    const { text, last: end } = pythonLogicalLine(this.lines, last[0]);
+    const value = ASSIGNS.exec(text)?.[3] ?? '';
+    const sanitizers: string[] = [];
+    for (let l = last[0]; l <= end; l++) sanitizers.push(...this.sanitizersAt(l));
+    return IS_NUMBER.test(value) || (pythonMentions(value, new Set([name]), []) && !pythonMentions(value, new Set([name]), sanitizers));
+  }
+
+  /** As `holds`, for an expression: `f"ls {host}"`, `"ls " + host.strip()`. */
   holdsIn(from: number, at: number, seeds: ReadonlyMap<string, number>, expression: string): boolean {
     const held = new Set<string>();
     const names = this.originsBefore(from, at, seeds);
