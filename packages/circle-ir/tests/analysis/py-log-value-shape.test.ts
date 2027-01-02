@@ -492,15 +492,17 @@ describe('f-string fields, same-line statements, key rebinding and the strict ru
     expect(logLines(r)).toEqual([]);
   });
 
-  it('strict rule: a shape beside an unrelated local keeps the flow', async () => {
+  it('a shape beside a local of its own is quiet, one beside a local made of the value is not (#2158)', async () => {
     const r = await run([
       ...HEAD,
       'def s(q):',
       '    uid = 3',                                            // 13
       '    log.info("%d %d", len(q), uid)',                     // 14
+      '    head = q[:3]',                                       // 15
+      '    log.info("%d %s", len(q), head)',                    // 16
       '    return {}',
     ]);
-    expect(logLines(r)).toEqual([14]);
+    expect(logLines(r)).toEqual([16]);
   });
 
   it('prefixed literals: Rf"{q}" beside len(q) still flags', async () => {

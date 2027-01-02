@@ -29,7 +29,7 @@ const COMPARES = /[=!<>]=|[<>]|(?<![\w.])(?:not|in|is)(?!\w)/;
 const MAY_TELL = new RegExp(`\\b(?:${[...TELLING_CALLS].join('|')})\\(|\\.(?:${[...TELLING_METHODS].join('|')}|get)\\(|[=!<>]=|[<>[]|\\b(?:if|in|is|not)\\b`);
 const KEYWORDS: ReadonlySet<string> = new Set(['if', 'else', 'in', 'not', 'and', 'or', 'is', 'for', 'lambda', 'async', 'await', 'yield']);
 /** A longer expression is not read: the answer is then "holds the text". */
-const LONGEST = 20_000;
+const LONGEST = 10_000;
 const OPENS = '([{';
 const CLOSES = ')]}';
 
@@ -62,15 +62,27 @@ function endOfHole(source: string, open: number, end: number): number {
   return -1;
 }
 
-/** The expression in a hole without `!r` and `:>10`. */
+/** The expression in a hole without `!r` and `:>10`; the holes in a format (`:>{width}`) stay. */
 function holeExpression(hole: string): string {
   let depth = 0;
   for (let i = 0; i < hole.length; i++) {
     if (OPENS.includes(hole[i]!)) depth++;
     else if (CLOSES.includes(hole[i]!)) depth--;
-    else if (depth === 0 && (hole[i] === ':' || (hole[i] === '!' && hole[i + 1] !== '='))) return hole.slice(0, i);
+    else if (depth === 0 && (hole[i] === ':' || (hole[i] === '!' && hole[i + 1] !== '='))) return hole.slice(0, i) + holesOnly(hole.slice(i));
   }
   return hole;
+}
+
+/** `:>{width}` with nothing but its holes, in place. */
+function holesOnly(format: string): string {
+  let out = '';
+  for (let i = 0; i < format.length; i++) {
+    const close = format[i] === '{' ? endOfHole(format, i, format.length) : -1;
+    if (close < 0) { out += ' '; continue; }
+    out += format.slice(i, close + 1);
+    i = close;
+  }
+  return out;
 }
 
 /** The code of an expression, in place: texts and comments are blank, the holes of an f-string stay with their braces. */
@@ -116,6 +128,8 @@ interface ReadExpression {
   names: ReadonlyMap<string, readonly (readonly [at: number, open: number])[]>;
   /** Bracket to the bracket around it. */
   outer: ReadonlyMap<number, number>;
+  /** What is known of a value in a bracket, by the bracket; negative for one behind the first comma. */
+  known: Map<number, boolean>;
 }
 
 function readExpression(source: string): ReadExpression {
@@ -138,7 +152,7 @@ function readExpression(source: string): ReadExpression {
       names.set(text, places);
     }
   }
-  return { code, closeOf, names, outer };
+  return { code, closeOf, names, outer, known: new Map() };
 }
 
 /** The dotted name that ends right before `at`: `hashlib.md5`; `}` for a map written in place. */
@@ -195,7 +209,7 @@ export class PythonToldAbout {
     for (const [name, places] of read.names) {
       if (KEYWORDS.has(name)) continue;
       for (const [at, open] of places) {
-        if (!isValue(read.code, at, name) || !this.tells(read, at, at + name.length, open)) continue;
+        if (read.code[at + name.length] === '(' || !isValue(read.code, at, name) || !this.tells(read, at, at + name.length, open)) continue;
         const end = endOfChain(read, at + name.length).end;
         out = out.slice(0, at) + ' '.repeat(end - at) + out.slice(end);
       }
@@ -205,26 +219,35 @@ export class PythonToldAbout {
 
   /** Is the mention from `from` to `to`, in the bracket `open`, turned into something without its text? */
   private tells(read: ReadExpression, from: number, to: number, open: number): boolean {
-    const { code, closeOf, outer } = read;
-    for (;;) {
+    const { code, closeOf, outer, known } = read;
+    const passed: number[] = [];
+    let answer: boolean | undefined;
+    while (answer === undefined) {
       // What is read from it: `.strip().isdigit()`.
       const { end, told } = endOfChain(read, to);
-      if (told) return true;
-      const part = this.partAround(read, from, end, open);
-      if (part === undefined) return false;
-      if (part) return true;
-      if (open < 0) return false;
-      const called = calledBefore(code, open);
-      if (code[open] === '(' && TELLING_CALLS.has(called.slice(called.lastIndexOf('.') + 1))) return true;
+      const part = told || this.partAround(read, from, end, open);
+      if (part || part === undefined || open < 0) { answer = part === true; break; }
+      // From here on the answer is that of the bracket.
       const first = !code.slice(open + 1, from).includes(',');
-      if (code[open] === '[' && first && this.isFixedMap(called)) return true;
-      if (code[open] === '(' && first && called.endsWith('.get') && this.isFixedMap(called.slice(0, -4))) return true;
+      const key = first ? open + 1 : -open - 1;
+      answer = known.get(key);
+      passed.push(key);
+      const called = calledBefore(code, open);
       const close = closeOf.get(open);
-      if (close === undefined) return false;
+      answer ??= this.bracketTells(code[open]!, called, first) || (close === undefined ? false : undefined);
       from = open - called.replace('}', '').length;
-      to = close + 1;
+      to = (close ?? open) + 1;
       open = outer.get(open) ?? -1;
     }
+    for (const key of passed) known.set(key, answer);
+    return answer;
+  }
+
+  /** `len(…)`, `PATHS[…]`, `PATHS.get(…)` */
+  private bracketTells(bracket: string, called: string, first: boolean): true | undefined {
+    const told = bracket === '(' ? TELLING_CALLS.has(called.slice(called.lastIndexOf('.') + 1)) || (first && called.endsWith('.get') && this.isFixedMap(called.slice(0, -4)))
+      : bracket === '[' && first && this.isFixedMap(called);
+    return told || undefined;
   }
 
   /**
