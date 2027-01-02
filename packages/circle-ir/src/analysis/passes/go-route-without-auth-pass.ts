@@ -13,8 +13,8 @@
  *   - a handler argument is an auth wrapper or middleware name
  *     (requireAuth, AuthRequired, AuthMiddleware, jwt, ...), or
  *   - its receiver is a group that called Use with an auth middleware, or
- *   - the file applies auth middleware to the root router with Use before
- *     this registration, or
+ *   - auth middleware is applied with Use before this registration to the
+ *     same router, or to the router this route's group or alias derives from, or
  *   - it sits inside a chi Group block that calls Use with auth middleware.
  *
  * Quiet for public paths (login, logout, register, signup, health, status,
@@ -187,12 +187,13 @@ function guardedGroups(code: string): Set<string> {
   return groups;
 }
 
-function rootAuthUse(code: string, chiBlocks: Array<{ start: number; end: number }>): number | null {
+/** First auth Use on each root router, by receiver. */
+function rootAuthUse(code: string, chiBlocks: Array<{ start: number; end: number }>): Map<string, number> {
   const use = /\b(\w+)\.Use\s*\(/g;
   let m: RegExpExecArray | null;
-  let first: number | null = null;
+  const roots = new Map<string, number>();
   const groups = new Set<string>();
-  const decl = /\b(\w+)\s*:?=\s*\w+\.Group\s*\(/g;
+  const decl = /\b(\w+)\s*:?=\s*[\w.]+\.Group\s*\(/g;
   let d: RegExpExecArray | null;
   while ((d = decl.exec(code)) !== null) groups.add(d[1]);
   while ((m = use.exec(code)) !== null) {
@@ -201,9 +202,57 @@ function rootAuthUse(code: string, chiBlocks: Array<{ start: number; end: number
     if (chiBlocks.some((g) => useIndex > g.start && useIndex < g.end)) continue;
     const useOpen = m.index + m[0].length - 1;
     if (!AUTH_RE.test(withoutStrings(balancedArgs(code, useOpen)))) continue;
-    if (first === null || m.index < first) first = m.index;
+    if (!roots.has(m[1])) roots.set(m[1], m.index);
   }
-  return first;
+  return roots;
+}
+
+/** Routers derived from another router: groups, aliases, chi With, and chi callback parameters. */
+function derivedRouters(code: string): Map<string, string[]> {
+  const parents = new Map<string, string[]>();
+  const link = (child: string, parent: string): void => {
+    if (child === parent) return;
+    const list = parents.get(child);
+    if (list) { if (!list.includes(parent)) list.push(parent); }
+    else parents.set(child, [parent]);
+  };
+  const rows = code.split("\n");
+  for (const line of rows) {
+    const eq = line.indexOf("=");
+    if (eq >= 0) {
+      const left = line.slice(0, eq).trim().replace(/:$/, "").replace(/^var\s+/, "").trim();
+      let right = line.slice(eq + 1).trim();
+      if (/^\w+$/.test(left) && !right.startsWith("=")) {
+        right = right.replace(/;$/, "").trim();
+        if (/^[\w.]+$/.test(right)) link(left, right.slice(right.lastIndexOf(".") + 1));
+        else {
+          const open = right.indexOf("(");
+          if (open > 0) {
+            const callee = right.slice(0, open).trim();
+            const dot = callee.lastIndexOf(".");
+            if (dot > 0 && /^(?:Group|With)$/.test(callee.slice(dot + 1))) {
+              const recv = callee.slice(0, dot);
+              if (/^[\w.]+$/.test(recv)) link(left, recv.slice(recv.lastIndexOf(".") + 1));
+            }
+          }
+        }
+      }
+    }
+    for (const method of [".Group(", ".Route("]) {
+      const at = line.indexOf(method);
+      if (at < 0) continue;
+      let start = at;
+      while (start > 0 && /\w/.test(line[start - 1])) start--;
+      const recv = line.slice(start, at);
+      const fn = line.indexOf("func", at + method.length);
+      if (!recv || fn < 0) continue;
+      const open = line.indexOf("(", fn);
+      if (open < 0) continue;
+      const m2 = line.slice(open + 1).trim().match(/^(\w+)\s+\*?[\w.]+/);
+      if (m2) link(m2[1], recv);
+    }
+  }
+  return parents;
 }
 
 function chiBlocksAll(code: string): Array<{ start: number; end: number }> {
@@ -291,11 +340,21 @@ export class GoRouteWithoutAuthPass implements AnalysisPass<GoRouteWithoutAuthRe
     if (all.length === 0) return { findings };
     const groups = guardedGroups(code);
     const rootUse = rootAuthUse(code, chiBlocksAll(code));
+  const derived = rootUse.size > 0 ? derivedRouters(code) : new Map<string, string[]>();
     const chi = chiGroupRanges(code);
     const isGuarded = (r: Route): boolean => {
       if (routeArgsGuarded(handlerArgs(r.args))) return true;
       if (groups.has(r.receiver)) return true;
-      if (rootUse !== null && r.index > rootUse) return true;
+      const seen = new Set<string>();
+    const queue = [r.receiver];
+    while (queue.length > 0) {
+      const name = queue.pop() as string;
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const at = rootUse.get(name);
+      if (at !== undefined && r.index > at) return true;
+      for (const parent of derived.get(name) ?? []) queue.push(parent);
+    }
       if (chi.some((g) => r.index > g.start && r.index < g.end)) return true;
       return false;
     };

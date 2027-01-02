@@ -297,4 +297,34 @@ describe('GoRouteWithoutAuthPass (CWE-306, opt-in)', () => {
     const res = await analyze(code, 'public.go', 'go', { goRouteWithoutAuth: true });
     expect(hits(res)).toEqual([]);
   });
+  it('applies a root auth Use only to the same router and routers derived from it', async () => {
+    expect(await lines([
+      "package main",
+      "func main() {",
+      "  r := gin.Default()",
+      "  r.Use(AuthRequired())",
+      "  r.GET(\"/profile\", profile)",
+      "  r.POST(\"/items\", createItem)",
+      "  s := gin.New()",
+      "  s.DELETE(\"/admin/users/:id\", deleteUser)",
+      "}",
+    ])).toEqual([8]);
+    expect(await lines([
+      "package main",
+      "func main() {",
+      "  r := chi.NewRouter()",
+      "  r.Use(AuthMiddleware)",
+      "  r.Delete(\"/a\", deleteA)",
+      "  api := r.Group(\"/api\")",
+      "  api.Post(\"/b\", createB)",
+      "  alias := r",
+      "  alias.Post(\"/c\", createC)",
+      "  r.Route(\"/x\", func(sub chi.Router) {",
+      "    sub.Post(\"/d\", createD)",
+      "  })",
+      "  other := chi.NewRouter()",
+      "  other.Post(\"/e\", createE)",
+      "}",
+    ])).toEqual([14]);
+  });
 });
