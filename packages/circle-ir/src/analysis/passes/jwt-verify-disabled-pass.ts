@@ -21,6 +21,12 @@
  *   Java (jjwt 0.x):
  *     - `Jwts.parser().setSigningKey(...).parse(...)` — `parse` returns Jwt<?,?>
  *       without enforcing the signature; `parseClaimsJws()` is the safe form
+ *   Java (jjwt), opt-in (`AnalyzerOptions.javaJwtUnsignedParse`, off by
+ *   default; #2161): `parseClaimsJwt`, `parsePlaintextJwt` (0.x) and
+ *   `parseUnsecuredClaims`, `parseUnsecuredContent` (0.12) on a `Jwts.parser()`
+ *   / `Jwts.parserBuilder()` chain, a `JwtParser`, or in a file that imports
+ *   `io.jsonwebtoken`: each reads a token that carries no signature. Quiet for
+ *   `parseClaimsJws` / `parseSignedClaims` and test files.
  *   Go (golang-jwt/jwt, dgrijalva/jwt-go, form3tech-oss/jwt-go — the file
  *   must import one of them):
  *     - `jwt.ParseUnverified(...)` / `parser.ParseUnverified(...)` /
@@ -47,6 +53,18 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo, ImportInfo } from '../../types/index.js';
+import { isTestPath } from '../path-classification.js';
+
+/** jjwt methods that read a token with no signature (opt-in shape, #2161). */
+const JJWT_UNSIGNED_METHODS = new Set([
+  'parseClaimsJwt', 'parsePlaintextJwt', 'parseUnsecuredClaims', 'parseUnsecuredContent',
+]);
+const JJWT_PARSER_CHAIN_RE = /\bJwts\s{0,4}\.\s{0,4}parser(?:Builder)?\s{0,4}\(/;
+
+export interface JwtVerifyDisabledOptions {
+  /** The jjwt unsigned-parse shape. Off by default: `AnalyzerOptions.javaJwtUnsignedParse` (#2161). */
+  javaUnsignedParse?: boolean;
+}
 
 // `verify_signature: False` inside an `options=` dict literal.
 const PY_VERIFY_SIGNATURE_FALSE_RE =
@@ -225,6 +243,8 @@ export class JwtVerifyDisabledPass
   readonly name = 'jwt-verify-disabled';
   readonly category = 'security' as const;
 
+  constructor(private readonly options: JwtVerifyDisabledOptions = {}) {}
+
   run(ctx: PassContext): JwtVerifyDisabledResult {
     const { graph, language } = ctx;
     const file = graph.ir.meta.file;
@@ -260,6 +280,17 @@ export class JwtVerifyDisabledPass
     const imports = graph.ir.imports ?? [];
     for (const call of graph.ir.calls) {
       for (const det of this.detect(call, language, imports)) emit(call.location.line, det);
+    }
+
+    if (language === 'java' && this.options.javaUnsignedParse === true && !isTestPath(file)) {
+      const jjwtImported = imports.some((i) => (i.from_package ?? '').startsWith('io.jsonwebtoken'));
+      for (const call of graph.ir.calls) {
+        const method = call.method_name;
+        if (!JJWT_UNSIGNED_METHODS.has(method)) continue;
+        const receiver = call.receiver ?? '';
+        if (!JJWT_PARSER_CHAIN_RE.test(receiver) && call.receiver_type !== 'JwtParser' && !jjwtImported) continue;
+        emit(call.location.line, { pattern: `${method}() reads an unsigned token`, api: `JwtParser.${method}` });
+      }
     }
 
     // C# TokenValidationParameters signature-bypass is an object-initializer
