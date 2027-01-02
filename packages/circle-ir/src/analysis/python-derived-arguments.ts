@@ -228,7 +228,7 @@ export class PythonDerivedArguments {
    */
   private maySkip(guard: GuardedLines, names: ReadonlySet<string>, from: number, at: number): boolean {
     const isThere = (condition: string): boolean => {
-      const name = /^\s*(?:if\s+)?([\p{L}_][\p{L}\p{N}_]*)(?:\s+is\s+not\s+None)?\s*:?\s*$/u.exec(condition)?.[1];
+      const name = /^(?:if\s+)?([\p{L}_][\p{L}\p{N}_]*)(?:\s+is\s+not\s+None)?$/u.exec(condition.trim().replace(/:$/, '').trimEnd())?.[1];
       return name !== undefined && names.has(name);
     };
     if (joined('and', guard.name).some(condition => !TESTS_TEXT.test(condition) && !isThere(condition))) return true;
