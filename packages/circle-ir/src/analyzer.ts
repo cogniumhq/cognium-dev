@@ -252,6 +252,7 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { CsharpActionWithoutAuthPass } from './analysis/passes/csharp-action-without-auth-pass.js';
 import { GoRouteWithoutAuthPass } from './analysis/passes/go-route-without-auth-pass.js';
 import { ExpressRouteWithoutAuthPass } from './analysis/passes/express-route-without-auth-pass.js';
 import { CsharpUnrestrictedFileUploadPass } from './analysis/passes/csharp-unrestricted-file-upload-pass.js';
@@ -260,6 +261,7 @@ import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-wit
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
+import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
 import { AspnetMinimalApiWithoutAuthPass } from './analysis/passes/aspnet-minimal-api-without-auth-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
@@ -394,6 +396,8 @@ export interface AnalyzerOptions {
   djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
+  /** Opt into nextjs-route-without-auth (pass 147, CWE-306). Default: false. */
+  nextjsRouteWithoutAuth?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
   /** Opt into aspnet-minimal-api-without-auth (pass 155, CWE-306). Default: false. */
@@ -402,6 +406,12 @@ export interface AnalyzerOptions {
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
 
+  /**
+   * Opt into the C# action without authentication detector (csharp-action-without-auth,
+   * CWE-306).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  csharpActionWithoutAuth?: boolean;
   /**
    * Opt into the CWE-190 integer overflow detector (`integer-overflow`,
    * Go and Rust: unchecked request-controlled integer arithmetic before an
@@ -2003,6 +2013,9 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.csharpActionWithoutAuth === true && !disabledPasses.has('csharp-action-without-auth')) {
+    pipeline.add(new CsharpActionWithoutAuthPass());
+  }
   if (options.goRouteWithoutAuth === true && !disabledPasses.has('go-route-without-auth')) {
     pipeline.add(new GoRouteWithoutAuthPass());
   }
@@ -2026,6 +2039,9 @@ async function analyzeFile(
   }
   if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
     pipeline.add(new SpringHandlerWithoutAuthPass());
+  }
+  if (options.nextjsRouteWithoutAuth === true && !disabledPasses.has('nextjs-route-without-auth')) {
+    pipeline.add(new NextjsRouteWithoutAuthPass());
   }
   if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
     pipeline.add(new SpringCrossOriginAllowListPass());
