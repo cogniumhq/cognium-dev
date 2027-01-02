@@ -235,6 +235,7 @@ import { WeakPasswordEncodingPass } from './analysis/passes/weak-password-encodi
 import { InfoDisclosureStacktracePass } from './analysis/passes/info-disclosure-stacktrace-pass.js';
 import { UnrestrictedFileUploadPass } from './analysis/passes/unrestricted-file-upload-pass.js';
 import { UncontrolledResourceConsumptionPass } from './analysis/passes/uncontrolled-resource-consumption-pass.js';
+import { IntegerOverflowPass } from './analysis/passes/integer-overflow-pass.js';
 import { MissingSanitizerGatePass } from './analysis/passes/missing-sanitizer-gate-pass.js';
 import { InsecureDeserializationConfigPass } from './analysis/passes/insecure-deserialization-config-pass.js';
 import { UnsafeFormatterDeserializePass } from './analysis/passes/unsafe-formatter-deserialize-pass.js';
@@ -250,6 +251,12 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { ExpressCorsAllowListPass } from './analysis/passes/express-cors-allow-list-pass.js';
+import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-without-auth-pass.js';
+import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
+import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
+import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
+import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -364,6 +371,34 @@ export interface AnalyzerOptions {
    * and Dockerfiles (`isDeploymentResourceFile`). Default: false.
    */
   deploymentFiles?: boolean;
+
+  /** Opt into fastapi-route-without-auth (pass 142, CWE-306). Default: false. */
+  fastapiRouteWithoutAuth?: boolean;
+
+  /** Opt into flask-route-without-auth (pass 143, CWE-306). Default: false. */
+  flaskRouteWithoutAuth?: boolean;
+
+  /** Opt into django-view-without-auth (pass 144, CWE-306). Default: false. */
+  djangoViewWithoutAuth?: boolean;
+  /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
+  springHandlerWithoutAuth?: boolean;
+  /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
+  flaskCorsAllowList?: boolean;
+
+  /**
+   * Opt into the CWE-190 integer overflow detector (`integer-overflow`,
+   * Go and Rust: unchecked request-controlled integer arithmetic before an
+   * allocation, and unchecked narrowing integer conversions).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  integerOverflow?: boolean;
+
+  /**
+   * Opt into the Express CORS allow-list detector (express-cors-allow-list,
+   * CWE-942): a cors() call with no origin allow-list, origin: true, or origin: '*'.
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  expressCorsAllowList?: boolean;
 
   /**
    * Opt into the CWE-400 uncontrolled resource consumption detector
@@ -1938,6 +1973,24 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.expressCorsAllowList === true && !disabledPasses.has('express-cors-allow-list')) {
+    pipeline.add(new ExpressCorsAllowListPass());
+  }
+  if (options.fastapiRouteWithoutAuth === true && !disabledPasses.has('fastapi-route-without-auth')) {
+    pipeline.add(new FastapiRouteWithoutAuthPass());
+  }
+  if (options.flaskRouteWithoutAuth === true && !disabledPasses.has('flask-route-without-auth')) {
+    pipeline.add(new FlaskRouteWithoutAuthPass());
+  }
+  if (options.djangoViewWithoutAuth === true && !disabledPasses.has('django-view-without-auth')) {
+    pipeline.add(new DjangoViewWithoutAuthPass());
+  }
+  if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
+    pipeline.add(new SpringHandlerWithoutAuthPass());
+  }
+  if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
+    pipeline.add(new FlaskCorsAllowListPass());
+  }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
   if (!disabledPasses.has('csrf-samesite-none-session')) pipeline.add(new CsrfSameSiteNoneSessionPass());
@@ -1946,7 +1999,10 @@ async function analyzeFile(
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
   if (options.uncontrolledResourceConsumption === true && !disabledPasses.has('uncontrolled-resource-consumption')) {
-    pipeline.add(new UncontrolledResourceConsumptionPass());
+    pipeline.add(new UncontrolledResourceConsumptionPass(tree));
+  }
+  if (options.integerOverflow === true && !disabledPasses.has('integer-overflow')) {
+    pipeline.add(new IntegerOverflowPass(tree));
   }
   if (!disabledPasses.has('missing-sanitizer-gate')) pipeline.add(new MissingSanitizerGatePass());
   if (!disabledPasses.has('insecure-deserialization-config')) pipeline.add(new InsecureDeserializationConfigPass());

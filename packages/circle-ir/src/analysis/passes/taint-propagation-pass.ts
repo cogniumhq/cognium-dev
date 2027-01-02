@@ -47,7 +47,8 @@ import { jsPointFreeSanitizers } from '../taint-matcher.js';
 import { pythonServerReads } from '../python-server-requests.js';
 import { boundQueryCalls, callsDecidingSink } from '../bound-query.js';
 import { jsCallbackMayStore, jsRequestAddressText, maskJsLiterals } from '../js-operand-text.js';
-import { jsDomHrefFlows } from '../js-dom-href-writes.js';
+import { jsDomHrefFlows, jsDomInputHrefFlows } from '../js-dom-href-writes.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from '../js-navigation-target.js';
 import type { JsOperandDropped } from '../taint-propagation.js';
 import type { JsOtherVariable } from '../js-other-variable.js';
 import { maskCSharpStringLiteralsForTokenScan } from './csharp-string-mask.js';
@@ -1345,6 +1346,9 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
         const known = flows.some(g => g.sink_type === 'xss' && g.sink_line === f.sink_line && !g.sanitized);
         if (!known && !constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
       }
+      for (const f of jsDomInputHrefFlows(ctx.code, sources, sinks, sanitizers)) {
+        if (!constProp.unreachableLines.has(f.sink_line)) pushIfNew(f);
+      }
     }
 
     // Supplement: Go package-scope var flows (cognium-dev #243).
@@ -1396,7 +1400,21 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     // (`session.setAttribute`), so that flow from the variable stays.
     const sanitizedNames = constProp.sanitizedVars;
     const sanitizedUncovered = constProp.sanitizedVarUncovered;
+    const hrefJsSchemeLines =
+      (ctx.language === 'javascript' || ctx.language === 'typescript') && typeof ctx.code === 'string'
+        ? ctx.code.split('\n')
+        : undefined;
     let finalFlows = sanitizedNames.size === 0 ? flows : flows.filter(f => {
+      // #2036 / #2044: `encodeURIComponent` on a `javascript:` href does not
+      // neutralize script execution; const-prop still marks the form field var
+      // sanitized for xss when the encoder wraps only part of the RHS.
+      if (
+        f.sink_type === 'xss' &&
+        hrefJsSchemeLines &&
+        jsHrefAssignmentPinsJavascriptScheme(hrefJsSchemeLines[f.sink_line - 1] ?? '')
+      ) {
+        return true;
+      }
       if (f.path.length === 0) return true;
       const sourceVar = f.path[0].variable;
       if (!sourceVar) return true;
@@ -1565,8 +1583,13 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
           return false;
         }
         if (sansAtSink && sansAtSink.length > 0) {
+          const hrefPinsJs =
+            f.sink_type === 'xss' &&
+            codeLines !== undefined &&
+            jsHrefAssignmentPinsJavascriptScheme(codeLines[f.sink_line - 1] ?? '');
           for (const san of sansAtSink) {
             if (!sanitizerCoversSink(san, f.sink_type)) continue;
+            if (hrefPinsJs && isValuePreservingSanitizer(san)) continue;
             // A sanitizer on the sink line covers its own operand. A raw
             // source operand beside it still flows (#641).
             const sinkVar = f.path.length > 0 ? f.path[f.path.length - 1].variable : undefined;
@@ -1679,6 +1702,16 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
               // #1778: so is a value-preserving sanitizer (`x.replace(/[^a-z]/g, '')`)
               // when another operand of the value carries the raw taint past it.
               if ((isJsNumericConversion(san) || isValuePreservingSanitizer(san)) && rawReachesPastConversion()) continue;
+              // #2036 / #2044: encoder on an earlier line must not clear a
+              // `javascript:` href assignment at the sink.
+              if (
+                (isJsNumericConversion(san) || isValuePreservingSanitizer(san)) &&
+                f.sink_type === 'xss' &&
+                codeLines &&
+                jsHrefAssignmentPinsJavascriptScheme(codeLines[f.sink_line - 1] ?? '')
+              ) {
+                continue;
+              }
               return false;
             }
           }

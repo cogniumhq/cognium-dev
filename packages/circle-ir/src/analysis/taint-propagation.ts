@@ -35,6 +35,7 @@ import type { JsLineValues } from './js-line-values.js';
 import { jsEncoderLeavesRaw, type JsUncoveredEncoder } from './js-html-encoder-context.js';
 import { laterArgumentRows } from './argument-rows.js';
 import { readsMessageData, windowMessageHandlers } from './js-message-events.js';
+import { jsHrefAssignmentPinsJavascriptScheme } from './js-navigation-target.js';
 
 /**
  * Optional context used by checkSanitized to widen its search from a single
@@ -432,12 +433,17 @@ export function propagateTaint(
     // The indent of the def's row: a fixed text written deeper is one of a branch.
     const indentOf = (l: number): number => /^\s*/.exec(lineText(l) ?? '')![0].length;
     let fixed = false;
-    const write = new RegExp(`^\\s*${use.variable.replace(/\$/g, '\\$')}\\.${name.replace(/\$/g, '\\$')}\\s*=(?![=>])(.*)$`);
+    const escRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // A literal write to a computed index (`rows[i] = 'x'`) does not make a later read fixed.
+    const literalWriteCanPinMember = !/\[(?!\s*(?:\d+|'[^']*'|"[^"]*")\s*\])/.test(name);
+    const write = new RegExp(`^\\s*${escRegExp(use.variable)}\\.${escRegExp(name)}\\s*=(?![=>])(.*)$`);
     for (let l = def.line + 1; l < line; l++) {
       const written = write.exec(lineText(l) ?? '')?.[1];
       if (written === undefined) continue;
       writes.push(written);
-      fixed = indentOf(l) <= indentOf(def.line) && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(written.trim());
+      fixed = literalWriteCanPinMember
+        && indentOf(l) <= indentOf(def.line)
+        && /^(?:'[^']*'|"[^"]*"|`[^`$]*`|\d+);?$/.test(written.trim());
     }
     if (fixed) return false;
     const chains = (graph.chainsByToDef.get(def.id) ?? []).filter(c => allTaintedDefIds.has(c.from_def));
@@ -478,6 +484,12 @@ export function propagateTaint(
     const callsAtSink = callsDecidingSink(sink, callsOnLine, graph.ir.meta.language);
     const bindsValues = callsAtSink !== callsOnLine;
     const sinkCalls = jsLike ? jsSinkCallParts(callsAtSink, sink, lineText(sink.line)) : callsAtSink;
+    const hrefPinsJs = jsLike && sink.type === 'xss'
+      && jsHrefAssignmentPinsJavascriptScheme(lineText(sink.line) ?? '');
+    const stripHrefJsEncoderCredit = (sans: TaintSanitizer[]): TaintSanitizer[] =>
+      hrefPinsJs
+        ? sans.filter(s => !isValuePreservingSanitizer(s) || !sanitizerCoversSink(s, sink.type))
+        : sans;
 
     // #1895: beside a sanitizer call, a raw value can get to the sink through
     // another statement of the line (`const v = clean(a), w = a; sink(v + w)`).
@@ -569,7 +581,17 @@ export function propagateTaint(
                   // every operand (#641). `escape(a) + b` still reaches the
                   // sink through `b`. An earlier `b = escape(b)` still credits.
                   let sanMap = sanitizersWithSpans();
-                  const sanitizersOfArg = [sink.line, ...rows].flatMap(r => sanitizersByLine.get(r) ?? []);
+                  if (hrefPinsJs) {
+                    const at = sanMap.get(sink.line);
+                    if (at) {
+                      const kept = stripHrefJsEncoderCredit(at);
+                      if (kept.length) sanMap.set(sink.line, kept);
+                      else sanMap.delete(sink.line);
+                    }
+                  }
+                  const sanitizersOfArg = stripHrefJsEncoderCredit(
+                    [sink.line, ...rows].flatMap(r => sanitizersByLine.get(r) ?? []),
+                  );
                   if (rows.length > 0 && sanitizersOfArg.length > 0) {
                     sanMap = new Map(sanMap).set(sink.line, sanitizersOfArg);
                   }
@@ -2912,6 +2934,11 @@ export function jsInlineReadOutsideSanitizerCalls(
   return [...reads].some(([read, root]) => identifierOutsideSanitizerCalls(root, calls, sanitizers, flow.sink_type, js, jsReadPath(read)));
 }
 
+/** Operand identifier tokens for sanitizer prefilter (#2054: quote-blanking must not shrink this set). */
+function jsSinkOperandIdentifierWords(text: string): ReadonlySet<string> {
+  return new Set(text.match(/[A-Za-z0-9_$]+/g) ?? []);
+}
+
 /**
  * Step 6a (sink-filter): whether any `sourceNames` operand is still raw on a
  * line that already has a covering sanitizer. Uses one word-set read of the
@@ -2927,8 +2954,8 @@ export function jsSourceNamesRawOutsideSanitizerCalls(
   js?: JsLineSinks,
 ): boolean {
   const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
-  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
-  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
   return sourceNames.some(name => {
     if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
     const inOperands = operandWords !== null && operandWords.has(name);
@@ -2952,8 +2979,8 @@ export function jsSourceVarsRawOutsideSanitizerCalls(
   ownRow = '',
 ): boolean {
   const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
-  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
-  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
   for (const variable of sourceVars) {
     if (!/^[A-Za-z_$][\w$]*$/.test(variable)) continue;
     const inOperands = operandWords !== null && operandWords.has(variable);
@@ -2977,8 +3004,8 @@ export function jsInlineRootsRawOutsideSanitizerCalls(
   ownRow = '',
 ): boolean {
   const argText = calls.flatMap(c => c.arguments.map(a => a.expression ?? '')).filter(e => e.length > 0).join(' ');
-  const operandWords = argText.length > 0 ? wordsOutsideSanitizerCalls(argText, sanitizers, sinkType) : null;
-  const rowWords = ownRow.length > 0 ? wordsOutsideSanitizerCalls(ownRow, sanitizers, sinkType) : null;
+  const operandWords = argText.length > 0 ? jsSinkOperandIdentifierWords(argText) : null;
+  const rowWords = ownRow.length > 0 ? jsSinkOperandIdentifierWords(ownRow) : null;
   for (const [read, root] of roots) {
     if (!/^[A-Za-z_$][\w$]*$/.test(root)) continue;
     const inOperands = operandWords !== null && operandWords.has(root);
