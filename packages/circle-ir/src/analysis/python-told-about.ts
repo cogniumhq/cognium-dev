@@ -183,7 +183,7 @@ export class PythonToldAbout {
     let read = this.read.get(expression);
     if (!read) this.read.set(expression, read = readExpression(expression));
     const { code } = read;
-    const mentions = (read.names.get(name) ?? []).filter(([at]) => isValue(code, at, name));
+    const mentions = (read.names.get(name) ?? []).filter(place => isValue(code, place[0], name));
     return mentions.length > 0 && mentions.every(([at, open]) => this.tells(read, at, at + name.length, open));
   }
 
