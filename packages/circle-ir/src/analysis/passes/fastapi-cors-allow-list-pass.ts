@@ -111,7 +111,7 @@ function afterScheme(body: string): string {
  * Every origin, or every origin of a scheme: `.*`, `.+`, `https?://.*`,
  * `https://.*`, `(https?://)?.+`. Nothing but a wildcard after the scheme.
  */
-function regexAnyHost(body: string): boolean {
+export function regexAnyHost(body: string): boolean {
   // `(.*)`: a group around nothing but the wildcard.
   return ANY_HOST.has(afterScheme(body).replace(/^\((\.[*+]\??)\)$/, '$1'));
 }
@@ -171,7 +171,7 @@ function lookAlikeTail(tail: string): boolean {
  * `.*.(a.com|b.com)`, `https://.*example.com`. Starlette matches the whole
  * origin, so `https://evilexample.com` passes; `https://.*\.example\.com` does not.
  */
-function regexOpenSuffix(body: string): boolean {
+export function regexOpenSuffix(body: string): boolean {
   const rest = afterScheme(body);
   const m = /^\.[*+]\??/.exec(rest);
   if (!m) return false;
