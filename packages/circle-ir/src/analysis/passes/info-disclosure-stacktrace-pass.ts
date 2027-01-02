@@ -29,6 +29,19 @@
  *     - `http.Error(w, err.Error()+debug.Stack(), 500)` — narrow
  *     - `fmt.Fprintln(w, err)` in an HTTP handler
  *
+ *   C# (ASP.NET Core), opt-in: `AnalyzerOptions.csharpStackTraceExposure`
+ *   (off by default; issue #2145):
+ *     - `return StatusCode(500, ex.StackTrace)`, `BadRequest(e.ToString())`,
+ *       `Problem(detail: ex.ToString())` and the other controller result helpers
+ *     - `Results.Problem(ex.StackTrace)` / `TypedResults.*` (minimal APIs)
+ *     - `new ObjectResult(new { trace = ex.StackTrace })`, `new JsonResult(…)`
+ *     - `await context.Response.WriteAsync(ex.ToString())` (middleware)
+ *     where `ex` is the variable of the `catch` block the call sits in, and the
+ *     argument holds its `StackTrace`, `ToString()` or the exception itself in an
+ *     interpolated or concatenated string. Quiet for `ex.Message` alone (#133),
+ *     inside an `if (… IsDevelopment())` block or an argument that tests
+ *     `IsDevelopment()`, files that are not ASP.NET Core, and tests.
+ *
  * Negative guard: if the consumer is a logger (`console.error`,
  * `logger.error`, `log.Error`), do NOT fire — logging stack traces
  * server-side is not a leak.
@@ -36,6 +49,13 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo, ArgumentInfo } from '../../types/index.js';
+import { isTestPath } from '../path-classification.js';
+import { balancedEnd, maskComments } from './_source-text.js';
+
+export interface InfoDisclosureStacktraceOptions {
+  /** The C# (ASP.NET Core) shape. Off by default: `AnalyzerOptions.csharpStackTraceExposure` (#2145). */
+  csharp?: boolean;
+}
 
 export interface InfoDisclosureStacktraceResult {
   findings: Array<{ line: number; api: string; language: string }>;
@@ -371,9 +391,133 @@ function detectJavaTraceInResponse(ctx: PassContext): Array<{ line: number; api:
   return found.map((line) => ({ line, api: 'stack trace text in the response' }));
 }
 
+/** Controller result helpers whose argument becomes the response body. */
+const CS_RESULT_HELPERS: ReadonlySet<string> = new Set([
+  'StatusCode', 'BadRequest', 'Ok', 'Content', 'Problem', 'ValidationProblem', 'NotFound', 'Conflict',
+  'UnprocessableEntity', 'Json', 'Accepted', 'Created', 'CreatedAtAction', 'CreatedAtRoute',
+]);
+/** Minimal-API result factories (`Results.X(…)`, `TypedResults.X(…)`) whose argument becomes the body. */
+const CS_RESULTS_METHODS: ReadonlySet<string> = new Set([
+  'Problem', 'ValidationProblem', 'Json', 'Ok', 'BadRequest', 'Content', 'Text', 'Conflict', 'NotFound',
+  'UnprocessableEntity', 'InternalServerError', 'Accepted', 'Created',
+]);
+/** Result types built with `new` whose first argument is the body. */
+const CS_RESULT_TYPES: ReadonlySet<string> = new Set([
+  'ObjectResult', 'JsonResult', 'BadRequestObjectResult', 'OkObjectResult', 'NotFoundObjectResult',
+  'ConflictObjectResult', 'UnprocessableEntityObjectResult',
+]);
+const CS_ASPNET_RE = /\busing\s+Microsoft\.AspNetCore\b|\b(?:ControllerBase|IActionResult|ActionResult|WebApplication|HttpContext|RequestDelegate)\b/;
+const CS_CATCH_RE = /\bcatch\s*\(\s*[A-Za-z_][\w.]*\s+([A-Za-z_]\w*)\s*\)/g;
+const CS_IF_RE = /\bif\s*\(/g;
+/** `IsDevelopment()` not negated: `env.IsDevelopment()`, `app.Environment.IsDevelopment()`. */
+const CS_DEV_TEST_RE = /(?:^|[^!\w.])[\w.]*IsDevelopment\s*\(\s*\)/;
+
+/** Offset to 1-based line, by binary search over the line starts (once per file). */
+function lineIndex(code: string): (offset: number) => number {
+  const starts = [0];
+  for (let i = 0; i < code.length; i++) if (code.charCodeAt(i) === 10) starts.push(i + 1);
+  return (offset: number) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+}
+
+/** The statement or block right after `from` (past spaces): its end offset. */
+function statementEnd(code: string, from: number): number {
+  let i = from;
+  while (i < code.length && /\s/.test(code[i])) i++;
+  if (code[i] === '{') return balancedEnd(code, i);
+  const semi = code.indexOf(';', i);
+  return semi < 0 ? code.length : semi + 1;
+}
+
+/** What `expr` shows of the caught exception `v`, or null: its stack trace, `ToString()`, or itself in a string. */
+function csharpExposure(expr: string, v: string): string | null {
+  if (expr.includes('IsDevelopment')) return null;
+  const member = new RegExp(`\\b${v}(?:\\s*\\??\\.\\s*InnerException)*\\s*\\??\\.\\s*(StackTrace\\b|ToString\\s*\\(\\s*\\))`).exec(expr);
+  if (member) return `${v}.${member[1].startsWith('StackTrace') ? 'StackTrace' : 'ToString()'}`;
+  // `$"…{ex}…"` or `"…" + ex`: the string form is ToString(), the stack trace included.
+  if (/\$@?"|@\$"/.test(expr) && new RegExp(`\\{\\s*${v}\\s*(?:[:,][^}]*)?\\}`).test(expr)) return `{${v}}`;
+  if (new RegExp(`\\+\\s*${v}\\b(?!\\s*\\??\\.)|(?:^|[^.\\w])${v}\\s*\\+`).test(expr)) return `+ ${v}`;
+  return null;
+}
+
+/** The call's place in an ASP.NET Core response, or null. */
+function csharpResponseCallee(call: CallInfo): string | null {
+  const method = call.method_name ?? '';
+  const rec = call.receiver ?? null;
+  const ctor = (call as { is_constructor?: boolean }).is_constructor === true;
+  if (ctor) return CS_RESULT_TYPES.has(method) ? `new ${method}` : null;
+  if ((rec === null || rec === 'this' || rec === 'base') && CS_RESULT_HELPERS.has(method)) return method;
+  if ((rec === 'Results' || rec === 'TypedResults') && CS_RESULTS_METHODS.has(method)) return `${rec}.${method}`;
+  if ((method === 'WriteAsync' || method === 'WriteAsJsonAsync') && rec !== null && /(?:^|\.)Response$/.test(rec)) return `${rec}.${method}`;
+  return null;
+}
+
+/** C# (ASP.NET Core): a caught exception's stack trace sent to the client. Opt-in (#2145). */
+function detectCsharpStackTraceExposure(ctx: PassContext): Array<{ line: number; api: string }> {
+  const out: Array<{ line: number; api: string }> = [];
+  if (isTestPath(ctx.graph.ir.meta.file)) return out;
+  const code = maskComments(ctx.code);
+  if (!CS_ASPNET_RE.test(code)) return out;
+  const lineOf = lineIndex(code);
+
+  // Each catch block: its variable and its lines.
+  const blocks: Array<{ v: string; from: number; to: number }> = [];
+  for (const m of code.matchAll(CS_CATCH_RE)) {
+    const after = (m.index ?? 0) + m[0].length;
+    let open = code.indexOf('{', after);
+    if (open < 0) continue;
+    // `catch (Exception ex) when (…) {`: the brace after the filter.
+    const between = code.slice(after, open);
+    if (/\bwhen\s*\(/.test(between)) {
+      const p = code.indexOf('(', after + between.indexOf('when'));
+      open = code.indexOf('{', balancedEnd(code, p));
+      if (open < 0) continue;
+    } else if (between.trim().length > 0) continue;
+    blocks.push({ v: m[1], from: lineOf(open), to: lineOf(balancedEnd(code, open)) });
+  }
+  if (blocks.length === 0) return out;
+
+  // Lines inside `if (… IsDevelopment())`: a page for the developer, left alone.
+  const devLines: Array<[number, number]> = [];
+  for (const m of code.matchAll(CS_IF_RE)) {
+    const open = (m.index ?? 0) + m[0].length - 1;
+    const close = balancedEnd(code, open);
+    if (!CS_DEV_TEST_RE.test(code.slice(open + 1, close - 1))) continue;
+    devLines.push([lineOf(close), lineOf(statementEnd(code, close))]);
+  }
+
+  const seen = new Set<number>();
+  for (const call of ctx.graph.ir.calls) {
+    const callee = csharpResponseCallee(call);
+    if (callee === null) continue;
+    const line = call.location.line;
+    if (seen.has(line) || devLines.some(([a, b]) => line >= a && line <= b)) continue;
+    const block = blocks.filter((b) => line >= b.from && line <= b.to).pop();
+    if (!block) continue;
+    for (const a of call.arguments) {
+      const shown = csharpExposure(a.expression ?? '', block.v);
+      if (shown === null) continue;
+      out.push({ line, api: `${callee}(${shown})` });
+      seen.add(line);
+      break;
+    }
+  }
+  return out;
+}
+
 export class InfoDisclosureStacktracePass implements AnalysisPass<InfoDisclosureStacktraceResult> {
   readonly name = 'info-disclosure-stacktrace';
   readonly category = 'security' as const;
+
+  constructor(private readonly options: InfoDisclosureStacktraceOptions = {}) {}
 
   run(ctx: PassContext): InfoDisclosureStacktraceResult {
     const { graph, language } = ctx;
@@ -392,6 +536,13 @@ export class InfoDisclosureStacktracePass implements AnalysisPass<InfoDisclosure
 
     if (language === 'java') {
       for (const f of detectJavaTraceInResponse(ctx)) {
+        findings.push({ line: f.line, api: f.api, language });
+        ctx.addFinding(this.makeFinding(file, f.line, f.api));
+      }
+    }
+
+    if (language === 'csharp' && this.options.csharp === true) {
+      for (const f of detectCsharpStackTraceExposure(ctx)) {
         findings.push({ line: f.line, api: f.api, language });
         ctx.addFinding(this.makeFinding(file, f.line, f.api));
       }

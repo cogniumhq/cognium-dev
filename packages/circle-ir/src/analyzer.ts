@@ -398,6 +398,13 @@ export interface AnalyzerOptions {
   springHandlerWithoutAuth?: boolean;
   /** Opt into nextjs-route-without-auth (pass 147, CWE-306). Default: false. */
   nextjsRouteWithoutAuth?: boolean;
+  /**
+   * Opt into the C# shape of info-disclosure-stacktrace (CWE-209): an ASP.NET Core
+   * action, minimal API or middleware that sends a caught exception's stack trace
+   * to the client. Default: false (off by default; default scan output is
+   * unchanged). Issue #2145.
+   */
+  csharpStackTraceExposure?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
 
@@ -2060,7 +2067,7 @@ async function analyzeFile(
   if (!disabledPasses.has('csrf-samesite-none-session')) pipeline.add(new CsrfSameSiteNoneSessionPass());
   if (!disabledPasses.has('xml-entity-expansion'))  pipeline.add(new XmlEntityExpansionPass(tree, options.pythonFixedImports?.get(filePath)));
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
-  if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
+  if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass({ csharp: options.csharpStackTraceExposure === true }));
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
   if (options.uncontrolledResourceConsumption === true && !disabledPasses.has('uncontrolled-resource-consumption')) {
     pipeline.add(new UncontrolledResourceConsumptionPass(tree));
