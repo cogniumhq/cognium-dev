@@ -71,6 +71,12 @@ describe('#2131 Java: a format after a Locale', () => {
     expect((ir.taint.flows ?? []).map(f => f.sink_type)).toEqual(['xss']);
   });
 
+  it('leaves a request format of a page writer to the page sink', async () => {
+    const types = async (statement: string) => ((await analysed(statement)).taint.flows ?? []).map(f => f.sink_type);
+    expect(await types('r.getWriter().format(Locale.US, n, 1);')).toEqual(['xss']);
+    expect(await types('String bar = org.apache.commons.lang.StringEscapeUtils.escapeHtml(n);\n    r.getWriter().format(Locale.US, bar, 1);')).toEqual([]);
+  });
+
   it('names the argument that is the format', async () => {
     const positions = async (statement: string) => (await analysed(statement)).taint.sinks
       .filter(s => s.type === 'format_string').map(s => s.argPositions);
