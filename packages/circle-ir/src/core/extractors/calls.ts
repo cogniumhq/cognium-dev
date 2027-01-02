@@ -290,8 +290,64 @@ function buildCSharpReceiverTypeMap(tree: Tree, cache?: NodeCache, scope?: Node)
       else if (scope) map.set(getNodeText(nameNode), '');
     }
   }
+  if (scope) addCSharpPatternLocals(map, nodesOf, simple);
   return map;
 }
+
+/**
+ * Locals that are declared in an expression: `foreach (IPhase p in phases)`,
+ * `x is IHost h`, `out IHost h`, and the untyped parameter of a lambda. A name
+ * that `map` has already keeps its type; an untyped one is recorded as ''.
+ */
+function addCSharpPatternLocals(map: Map<string, string>, nodesOf: (type: string) => Node[], simple: (type: string) => string): void {
+  const add = (nameNode: Node | null, type: string): void => {
+    if (nameNode && !map.has(getNodeText(nameNode))) map.set(getNodeText(nameNode), type);
+  };
+  for (const kind of ['foreach_statement', 'declaration_pattern', 'declaration_expression']) {
+    for (const n of nodesOf(kind)) {
+      const nameNode = n.childForFieldName(kind === 'foreach_statement' ? 'left' : 'name');
+      const typeNode = n.childForFieldName('type');
+      if (nameNode?.type !== 'identifier' || !typeNode) continue;
+      add(nameNode, typeNode.type === 'implicit_type' ? '' : simple(getNodeText(typeNode)));
+    }
+  }
+  for (const n of nodesOf('implicit_parameter')) add(n, '');
+  for (const n of nodesOf('parameter')) {
+    const nameNode = n.childForFieldName('name');
+    if (nameNode?.type === 'identifier' && !n.childForFieldName('type')) add(nameNode, '');
+  }
+}
+
+/** `Ns.Runner<List<int>>?` is a `Runner`. */
+function csharpSimpleName(type: string): string {
+  const end = type.search(/[<?]/);
+  return (end < 0 ? type : type.slice(0, end)).split('.').pop()!.trim();
+}
+
+/** Declared types of the fields, properties and primary-constructor parameters of one C# type. */
+function buildCSharpMemberTypeMap(type: Node): Map<string, string> {
+  const map = new Map<string, string>();
+  const put = (nameNode: Node | null, typeNode: Node | null): void => {
+    if (nameNode?.type !== 'identifier' || !typeNode) return;
+    map.set(getNodeText(nameNode), csharpSimpleName(getNodeText(typeNode)));
+  };
+  for (const part of type.namedChildren) {
+    if (part?.type === 'parameter_list') {
+      for (const prm of part.namedChildren) if (prm?.type === 'parameter') put(prm.childForFieldName('name'), prm.childForFieldName('type'));
+    }
+  }
+  for (const member of type.childForFieldName('body')?.namedChildren ?? []) {
+    if (member?.type === 'property_declaration') put(member.childForFieldName('name'), member.childForFieldName('type'));
+    if (member?.type !== 'field_declaration') continue;
+    const declaration = member.namedChildren.find(c => c?.type === 'variable_declaration');
+    for (const d of declaration?.namedChildren ?? []) {
+      if (d?.type === 'variable_declarator') put(d.childForFieldName('name'), declaration!.childForFieldName('type'));
+    }
+  }
+  return map;
+}
+
+const CSHARP_TYPE_DECLARATIONS = new Set(['class_declaration', 'struct_declaration', 'record_declaration', 'record_struct_declaration', 'interface_declaration']);
 
 /**
  * Initializer expression of a C# `variable_declarator` (`x = <expr>`), or null.
@@ -383,19 +439,31 @@ function csharpCreatedSimpleType(creation: Node): string | null {
   return simple && simple !== 'var' ? simple : null;
 }
 
-function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
-  const calls: CallInfo[] = [];
-  const typeMap = buildCSharpReceiverTypeMap(tree, cache);
+/** Looks up the declared type of a receiver, as seen from the call. */
+function csharpReceiverTypes(tree: Tree, typeMap: ReadonlyMap<string, string>, cache?: NodeCache): (inv: Node, name: string) => string | undefined {
   // The file-wide map keeps one type per name, so `ProcessStartInfo proc` in one
   // method hides `Process proc` in another. For a receiver check, look at the
   // declarations of the method that holds the call first, then the file-wide map
   // (fields, members declared outside any method).
   const methodTypeMaps = new Map<number, Map<string, string>>();
-  const csharpReceiverTypeAt = (inv: Node, name: string): string | undefined => {
+  // A member of the type around the call comes before one of another class of the file.
+  const memberTypeMaps = new Map<number, Map<string, string>>();
+  const memberTypeAt = (inv: Node, name: string): string | undefined => {
+    for (let n = parentOf(inv); n; n = parentOf(n)) {
+      if (!CSHARP_TYPE_DECLARATIONS.has(n.type)) continue;
+      let members = memberTypeMaps.get(n.id);
+      if (!members) memberTypeMaps.set(n.id, members = buildCSharpMemberTypeMap(n));
+      const type = members.get(name);
+      if (type) return type;
+    }
+    return undefined;
+  };
+  return (inv, name) => {
+    if (/^this\.\w+$/.test(name)) return memberTypeAt(inv, name.slice(5));
     let n: Node | null = parentOf(inv);
     while (n && n.type !== 'method_declaration' && n.type !== 'constructor_declaration' &&
       n.type !== 'local_function_statement' && n.type !== 'accessor_declaration') n = parentOf(n);
-    if (!n) return typeMap.get(name);
+    if (!n) return memberTypeAt(inv, name) ?? typeMap.get(name);
     let scoped = methodTypeMaps.get(n.id);
     if (!scoped) {
       scoped = buildCSharpReceiverTypeMap(tree, cache, n);
@@ -405,8 +473,14 @@ function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
     // fall-back to a same-named declaration elsewhere in the file (#1716).
     const local = scoped.get(name);
     if (local !== undefined) return local || undefined;
-    return typeMap.get(name);
+    return memberTypeAt(inv, name) ?? typeMap.get(name);
   };
+}
+
+function extractCSharpCalls(tree: Tree, cache?: NodeCache): CallInfo[] {
+  const calls: CallInfo[] = [];
+  const typeMap = buildCSharpReceiverTypeMap(tree, cache);
+  const csharpReceiverTypeAt = csharpReceiverTypes(tree, typeMap, cache);
 
   const invocations = getNodesFromCache(tree.rootNode, 'invocation_expression', cache);
   for (const inv of invocations) {
@@ -697,6 +771,7 @@ function extractCSharpArguments(argsNode: Node, methodName: string): ArgumentInf
       if (c && c.isNamed) { expr = c; break; }
     }
     const text = expr ? getNodeText(expr) : getNodeText(child);
+    const name = /^@?(\w+)\s*:(?!:)/.exec(getNodeText(child))?.[1];
     const fixedSql = position === 0 ? csharpFixedSqlText(methodName, expr) : null;
     args.push({
       position,
@@ -704,6 +779,7 @@ function extractCSharpArguments(argsNode: Node, methodName: string): ArgumentInf
       variable: expr?.type === 'identifier' && fixedSql === null ? text : null,
       literal: fixedSql ?? csharpLiteralText(expr),
       value: null,
+      ...(name === undefined || child.namedChildCount < 2 ? {} : { name }),
     });
     position++;
   }

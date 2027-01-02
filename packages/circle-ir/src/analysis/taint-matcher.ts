@@ -15,6 +15,7 @@ import type { JavaFileFacts } from './java-declared-type.js';
 import { isJavaContainerBuilt } from './java-declared-type.js';
 import { isDisprovedJavaSource } from './java-source-evidence.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
+import { isCSharpNonDatabaseExecute } from './csharp-execute-receiver.js';
 import { SHELL_OPTION_ON } from './js-spawn-argv.js';
 import { jsHelperReturnsNoParam, jsHelperReturnsNumber } from './js-helper-return.js';
 import type { ArgumentInfo, CallInfo, MethodInfo, TypeInfo, ImportInfo, TaintSource, TaintSink, TaintSanitizer, Taint, SourceType, SinkType, SupportedLanguage } from '../types/index.js';
@@ -3377,22 +3378,39 @@ function findSinks(
   // `CommandText` write, or a command constructor)? Cached per method.
   const sqlPatterns = patternsForLanguage.filter((p) => p.type === 'sql_injection');
   const ownSqlCache = new Map<number, boolean>();
+  const ownSqlAsked: number[] = [];
   const ownMethodRunsSql = (method: MethodInfo): boolean => {
     const cached = ownSqlCache.get(method.start_line);
     if (cached !== undefined) return cached;
+    // A method that calls itself, or an overload that does, adds nothing.
+    if (ownSqlAsked.includes(method.start_line)) return false;
+    ownSqlAsked.push(method.start_line);
     const inBody = (l: number) => method.start_line <= l && l <= method.end_line;
-    let runs = calls.some(
-      (c) =>
-        inBody(c.location.line) &&
-        sqlPatterns.some((p) => matchesSinkPattern(c, p, typeHierarchy, language, sourceLines)),
-    );
+    // `Execute(code)` in the body of `Execute(code, options)` runs what that overload runs.
+    const ownOverloads = (c: CallInfo): MethodInfo[] =>
+      (!c.receiver || c.receiver === 'this') && CSHARP_CLASSLESS_SQL_EXECUTE_METHODS.has(c.method_name)
+        ? (types ?? [])
+            .filter((t) => t.start_line <= c.location.line && c.location.line <= t.end_line)
+            .flatMap((t) => t.methods.filter((m) => m.name === c.method_name && csharpOverloadAccepts(m, c.arguments)))
+        : [];
+    let runs = calls.some((c) => {
+      if (!inBody(c.location.line)) return false;
+      const overloads = ownOverloads(c);
+      if (overloads.length > 0) return overloads.some(ownMethodRunsSql);
+      return sqlPatterns.some((p) => matchesSinkPattern(c, p, typeHierarchy, language, sourceLines)
+        && !isCSharpNonDatabaseExecute(c, p, language, types, sourceLines, ownTypeRunsSql));
+    });
     if (!runs && sourceLines) {
       const body = sourceLines.slice(method.start_line - 1, method.end_line).join('\n');
       runs = /\.\s*CommandText\s*(?:\+=|=(?!=))|\bnew\s+[\w.]*Command\s*\(/.test(body);
     }
-    ownSqlCache.set(method.start_line, runs);
+    ownSqlAsked.pop();
+    // A "no" given while an overload is still being read may not hold for it.
+    if (runs || ownSqlAsked.length === 0) ownSqlCache.set(method.start_line, runs);
     return runs;
   };
+  const ownTypeRunsSql = (type: TypeInfo, name: string): boolean =>
+    type.methods.some((m) => m.name === name && ownMethodRunsSql(m));
 
   for (const call of calls) {
     for (const pattern of patternsForLanguage) {
@@ -3552,6 +3570,11 @@ function findSinks(
         }
 
         if (isCSharpClasslessSqlExecuteOnOwnMethod(call, pattern, language, types, ownMethodRunsSql)) {
+          continue;
+        }
+
+        // `Host.ExecuteAsync(text)`, `_ui.Execute(title)`: no database (#2104).
+        if (isCSharpNonDatabaseExecute(call, pattern, language, types, sourceLines, ownTypeRunsSql)) {
           continue;
         }
 

@@ -13,8 +13,8 @@
  * Depends on: sink-filter, constant-propagation, taint-propagation
  */
 
-import { makeJavaParamReach } from '../java-param-reach.js';
-import type { TaintSink, TaintFlowInfo, InterproceduralInfo, TypeInfo, MethodInfo, CircleIR } from '../../types/index.js';
+import { javaParametersHandedAValue, makeJavaParamReach } from '../java-param-reach.js';
+import type { TaintSink, TaintFlowInfo, InterproceduralInfo, TypeInfo, MethodInfo, CircleIR, TaintSource } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import { CSharpCredit } from './csharp-sanitizer-credit.js';
 import type { ConstantPropagatorResult } from './constant-propagation-pass.js';
@@ -218,7 +218,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
             // the callee only if the parameter, or something derived from it,
             // is what the sink receives.
             if (language === 'csharp' && typeof ctx.code === 'string' &&
-                !csharpParamReachesSink(ctx.code, method, edge.taintedArgs, sink, csCredit)) {
+                !csharpCallReachesSink(ctx.code, graph.ir.calls, edge.callLine, method, sink, csCredit)) {
               continue;
             }
             // Java, Go: nor does a sink whose arguments read nothing the parameter gave.
@@ -244,7 +244,7 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
             // line test is for a source in the calling method itself (C5 F4).
             const callerRange = language === 'java' ? enclosingMethodRange(graph.ir.types, edge.callLine) : null;
             let flowAdded = false;
-            for (const source of sources) {
+            for (const source of sourcesForCall(language, sources, edge, interProc.callEdges, graph.ir)) {
               if (source.line > edge.callLine &&
                   !(callerRange !== null && (source.line < callerRange[0] || source.line > callerRange[1]))) continue;
               if (source.type === 'interprocedural_param' && source.confidence < 0.6) continue;
@@ -1451,6 +1451,57 @@ export function jsExpressionIsConstant(expr: string, values: ReadonlySet<string>
   return true;
 }
 
+/** How many calls up a value is looked for. */
+const MAX_CALLERS = 5;
+
+/**
+ * The sources in the order in which they are tried for a call. C#: a bound
+ * parameter is listed as a plain parameter, too, and a value of another action
+ * may stand above, so a request value of the calling method comes first, and
+ * before all one that the call names.
+ */
+function sourcesForCall(language: string, sources: readonly TaintSource[], edge: CallEdge, edges: readonly CallEdge[], ir: CircleIR): readonly TaintSource[] {
+  if (language !== 'csharp') return sources;
+  const isIn = (s: TaintSource, range: [number, number] | null): boolean => range !== null && s.line >= range[0] && s.line <= range[1];
+  // `Pass(q)` and, in `Pass`, `Run(t)`: the value is read in the first method that has one, going up the calls.
+  let { callLine } = edge;
+  let range = enclosingMethodRange(ir.types, callLine);
+  const seen = new Set<CallEdge>([edge]);
+  for (let at: CallEdge | undefined = edge; at && seen.size <= MAX_CALLERS && !sources.some(s => s.type !== 'interprocedural_param' && isIn(s, range));) {
+    const caller: string = at.callerMethod;
+    at = edges.find(e => !seen.has(e) && e.calleeMethod.endsWith(`.${caller}`));
+    if (!at) break;
+    seen.add(at);
+    callLine = at.callLine;
+    range = enclosingMethodRange(ir.types, callLine);
+  }
+  const given = ir.calls.filter(c => c.location.line === callLine).flatMap(c => c.arguments.map(a => a.expression ?? '')).join(' ');
+  const names = new Set(given.match(/[A-Za-z_]\w*/g));
+  const rank = (s: TaintSource): number => {
+    if (s.type === 'interprocedural_param' || !isIn(s, range)) return 2;
+    return s.line === callLine || names.has(s.variable ?? '') ? 0 : 1;
+  };
+  return [0, 1, 2].flatMap(r => sources.filter(s => rank(s) === r));
+}
+
+/** Does what the call on `callLine` hands to `method` reach the sink? `Two(q, "date")` hands nothing to the second parameter (#2148). */
+function csharpCallReachesSink(
+  code: string,
+  calls: CircleIR['calls'],
+  callLine: number,
+  method: { name: string; parameters: Array<{ name: string; position: number }>; startLine: number; endLine: number },
+  sink: { line: number; type: string },
+  credit: CSharpCredit | null,
+): boolean {
+  // `Two(cmd: q, label: "a")`: each argument at the place of the parameter it names.
+  const here = calls.filter(c => c.location.line === callLine && c.method_name === method.name).map(c => ({
+    ...c,
+    arguments: c.arguments.map(a => (a.name === undefined ? a : { ...a, position: method.parameters.find(p => p.name === a.name)?.position ?? a.position })),
+  }));
+  const handed = javaParametersHandedAValue(here, callLine, method);
+  return handed !== null && csharpParamReachesSink(code, method, handed, sink, credit);
+}
+
 export function csharpParamReachesSink(
   code: string,
   method: { parameters: Array<{ name: string; position: number }>; startLine: number },
@@ -1493,6 +1544,8 @@ export function csharpParamReachesSink(
 
   // The sink statement, joined when it wraps over several lines.
   let statement = lines[sink.line - 1] ?? '';
+  // `void Run(string cmd) { Process.Start(cmd); }`: the head of the method names every parameter.
+  if (sink.line === method.startLine) statement = statement.slice(/=>|\{/.exec(statement)?.index ?? 0);
   for (let i = sink.line; i < lines.length && i < sink.line + 6 && !/[;{}]\s*$/.test(statement.trimEnd()); i++) {
     statement += ' ' + (lines[i] ?? '').trim();
   }
