@@ -76,6 +76,7 @@ import {
   type Node,
   type NodeCache,
 } from './core/index.js';
+import { extractGoPartialTypes } from './core/extractors/types.js';
 import { collectCFunctions } from './core/extractors/c-functions.js';
 import { enrichTsDeclarations, extractTsExports } from './core/extractors/ts-declaration-detail.js';
 import {
@@ -1647,6 +1648,7 @@ async function analyzeFile(
   } else {
     types = extractTypes(tree, nodeCache, language, { navigationTypes: options.navigationTypes });
   }
+  const partialTypes = language === 'go' ? extractGoPartialTypes(tree, types, nodeCache) : [];
   // cognium-dev#1307 — keep the declarations a partial parse folded into an
   // ERROR node (JS / TS) or into an unclosed method body (Java).
   if (parseStatus.has_errors) {
@@ -2263,6 +2265,7 @@ async function analyzeFile(
     findings: cappedFindings.length > 0 ? cappedFindings : undefined,
     metrics: { file: filePath, metrics: metricValues },
     runtime_registrations: runtimeRegistrations.length > 0 ? runtimeRegistrations : undefined,
+    ...(partialTypes.length > 0 ? { partial_types: partialTypes } : {}),
     parse_status: parseStatus,
   };
   } finally {
