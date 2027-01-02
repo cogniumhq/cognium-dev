@@ -9,7 +9,9 @@
  * which make a request to their argument.
  *
  * So the sink is dropped only on positive evidence: the receiver has a
- * declared type and that type is not an HTTP client. An unresolved receiver
+ * declared type and that type is not an HTTP client, or a receiver with no
+ * type in the file is named as a cache (`DistributedCache`, a property of a
+ * base class in another file, cognium-dev#2130). Any other unresolved receiver
  * keeps the sink.
  */
 import type { CallInfo, SupportedLanguage } from '../types/index.js';
@@ -44,10 +46,15 @@ function csharpSimpleTypeName(type: string | null | undefined): string | undefin
   return simple && simple !== 'var' && simple !== 'dynamic' ? simple : undefined;
 }
 
+/** `DistributedCache`, `this._cache`: the last word of the name is "cache", and no word is "http". */
+function isCacheName(receiver: string | null | undefined): boolean {
+  return /^(?:(?:this|base)\s*\.\s*)?(?:_*cache|\w*(?:Cache|_cache))$/.test(receiver ?? '') && !/http/i.test(receiver ?? '');
+}
+
 /**
  * True when a classless C# HTTP-verb SSRF sink is called on a receiver whose
- * declared type is known and is not an HTTP client, so the sink should be
- * dropped. Types whose name contains `Http` (`IHttpClientWrapper`,
+ * declared type is known and is not an HTTP client, or whose name alone says
+ * that it is a cache, so the sink should be dropped. Types whose name contains `Http` (`IHttpClientWrapper`,
  * `MyHttpService`) are treated as HTTP clients and keep the sink.
  */
 export function isCSharpNonHttpSsrfReceiver(
@@ -59,7 +66,7 @@ export function isCSharpNonHttpSsrfReceiver(
   if (pattern.type !== 'ssrf' || pattern.class) return false;
   if (!CSHARP_HTTP_VERB_SSRF_METHODS.has(call.method_name)) return false;
   const receiverType = csharpSimpleTypeName(call.receiver_type);
-  if (!receiverType) return false;
+  if (!receiverType) return isCacheName(call.receiver);
   if (CSHARP_HTTP_CLIENT_TYPES.has(receiverType)) return false;
   if (receiverType.includes('Http')) return false;
   return true;
