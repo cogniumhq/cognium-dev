@@ -236,6 +236,7 @@ import { WeakPasswordHashPass } from './analysis/passes/weak-password-hash-pass.
 import { WeakPasswordEncodingPass } from './analysis/passes/weak-password-encoding-pass.js';
 import { InfoDisclosureStacktracePass } from './analysis/passes/info-disclosure-stacktrace-pass.js';
 import { UnrestrictedFileUploadPass } from './analysis/passes/unrestricted-file-upload-pass.js';
+import { IntegerOverflowPass } from './analysis/passes/integer-overflow-pass.js';
 import { MissingSanitizerGatePass } from './analysis/passes/missing-sanitizer-gate-pass.js';
 import { InsecureDeserializationConfigPass } from './analysis/passes/insecure-deserialization-config-pass.js';
 import { UnsafeFormatterDeserializePass } from './analysis/passes/unsafe-formatter-deserialize-pass.js';
@@ -251,6 +252,7 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { GoRouteWithoutAuthPass } from './analysis/passes/go-route-without-auth-pass.js';
 import { ExpressRouteWithoutAuthPass } from './analysis/passes/express-route-without-auth-pass.js';
 import { CsharpUnrestrictedFileUploadPass } from './analysis/passes/csharp-unrestricted-file-upload-pass.js';
 import { ExpressCorsAllowListPass } from './analysis/passes/express-cors-allow-list-pass.js';
@@ -379,6 +381,8 @@ export interface AnalyzerOptions {
    */
   deploymentFiles?: boolean;
 
+  /** Opt into go-route-without-auth (CWE-306). Default: false. */
+  goRouteWithoutAuth?: boolean;
   /** Opt into fastapi-route-without-auth (pass 142, CWE-306). Default: false. */
   fastapiRouteWithoutAuth?: boolean;
 
@@ -394,6 +398,14 @@ export interface AnalyzerOptions {
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /**
+   * Opt into the CWE-190 integer overflow detector (`integer-overflow`,
+   * Go and Rust: unchecked request-controlled integer arithmetic before an
+   * allocation, and unchecked narrowing integer conversions).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  integerOverflow?: boolean;
 
   /**
    * Opt into the Express route-without-auth detector (`express-route-without-auth`,
@@ -1988,6 +2000,9 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.goRouteWithoutAuth === true && !disabledPasses.has('go-route-without-auth')) {
+    pipeline.add(new GoRouteWithoutAuthPass());
+  }
   if (options.expressRouteWithoutAuth === true && !disabledPasses.has('express-route-without-auth')) {
     pipeline.add(new ExpressRouteWithoutAuthPass());
   }
@@ -2022,6 +2037,9 @@ async function analyzeFile(
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
+  if (options.integerOverflow === true && !disabledPasses.has('integer-overflow')) {
+    pipeline.add(new IntegerOverflowPass(tree));
+  }
   if (!disabledPasses.has('missing-sanitizer-gate')) pipeline.add(new MissingSanitizerGatePass());
   if (!disabledPasses.has('insecure-deserialization-config')) pipeline.add(new InsecureDeserializationConfigPass());
   if (!disabledPasses.has('unsafe-formatter-deserialize')) pipeline.add(new UnsafeFormatterDeserializePass());
