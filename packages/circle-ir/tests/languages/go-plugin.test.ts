@@ -317,7 +317,7 @@ describe('GoPlugin.getBuiltinSinks()', () => {
     expect(httpGet!.argPositions).toEqual([0]);
 
     const httpPost = sinks.find(x => x.method === 'Post' && x.class === 'http');
-    expect(httpPost!.argPositions).toEqual([0, 2]);
+    expect(httpPost!.argPositions).toEqual([0]); // not the body (#2142)
 
     const fastGet = sinks.find(x => x.method === 'Get' && x.class === 'fasthttp');
     expect(fastGet!.argPositions).toEqual([1]);

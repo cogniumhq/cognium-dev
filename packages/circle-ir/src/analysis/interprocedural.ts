@@ -21,6 +21,8 @@ import type {
   SinkType,
 } from '../types/index.js';
 import { CodeGraph } from '../graph/index.js';
+import { javaTextArgumentCode } from './java-text-arguments.js';
+import { csharpReadsRequest, csharpTextArgumentCode } from './csharp-text-arguments.js';
 import { isGoSqlxBoundArgsCall } from './go-sqlx.js';
 import { bashOperatorValues } from './bash-operator-value.js';
 import { bashCommandWordForwardsAllArguments, bashVariablesInCommandWord, bashWordStartsNothing } from './bash-command-words.js';
@@ -707,11 +709,17 @@ export function analyzeInterprocedural(
     }
   }
 
+  /** A tainted variable of the line that `code` names. */
+  const carriedIn = (line: number, code: string): DFGUse | undefined => graph.usesAtLine(line).find(u =>
+    u.def_id !== null && taintedDefIds.has(u.def_id) &&
+    new RegExp(`(?<![\\p{L}\\p{N}_.])${u.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'u').test(code));
+
   // Java: the calls are visited until no parameter gains taint, and only the
   // last visit reports sinks, so a callee declared above its caller (or a
   // helper moved within the file) is analysed as if declared below it. Other
   // languages keep the single visit in source order.
   const maxCallPasses = isJava ? 10 : 1;
+  const goEdges = keepsTaintedArguments(graph.ir.meta.language, callEdges);
   let emit = !isJava;
   for (let pass = 0; ; pass++) {
     let grew = false;
@@ -739,10 +747,7 @@ export function analyzeInterprocedural(
         // every tainted variable named inside it. For a call expression `variable`
         // is the callee name, so the check above never sees `step`.
         if (graph.ir.meta.language === 'java' && ARGV_CONTAINER_ARG_RE.test(arg.expression ?? '')) {
-          const inCode = (arg.expression ?? '').replace(/"(?:[^"\\]|\\.)*"/g, ' ');
-          const carried = graph.usesAtLine(call.location.line).find(u =>
-            u.def_id !== null && taintedDefIds.has(u.def_id) &&
-            new RegExp(`(?<![\\p{L}\\p{N}_.])${u.variable.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_])`, 'u').test(inCode));
+          const carried = carriedIn(call.location.line, (arg.expression ?? '').replace(/"(?:[^"\\]|\\.)*"/g, ' '));
           if (carried) {
             taintedArgPositions.push(arg.position);
             taintedArgVars.push(carried.variable);
@@ -938,7 +943,12 @@ export function analyzeInterprocedural(
         continue;
       }
 
+      const isTaintedText = (code: string): boolean => carriedIn(call.location.line, code) !== undefined;
+      addTextArguments(isJava, call, taintedArgPositions, isTaintedText);
+      addCSharpTextArguments(graph.ir.meta.language, call, targets, taintedArgPositions, isTaintedText, sources);
+
       if (taintedArgPositions.length > 0) {
+        goEdges?.(call, taintedArgPositions, isTaintedText);
         for (const targetMethod of targets) {
           // Mark corresponding parameters as tainted
           for (const pos of taintedArgPositions) {
@@ -1005,6 +1015,61 @@ export function analyzeInterprocedural(
     taintedReturns,
     propagatedSinks,
   };
+}
+
+/**
+ * Java (#2129): adds the arguments in which the JDK makes a text of a tainted
+ * value, `run(String.format("ls %s", n))`, for a call of a method of this file.
+ */
+function addTextArguments(isJava: boolean, call: CallInfo, positions: number[], isTainted: (code: string) => boolean): void {
+  for (const arg of isJava ? call.arguments : []) {
+    if (positions.includes(arg.position)) continue;
+    const text = javaTextArgumentCode(arg.expression ?? '');
+    if (text !== null && isTainted(text)) positions.push(arg.position);
+  }
+}
+
+/**
+ * Go (#2154): writes the positions of the tainted arguments of a call to its
+ * edges, those of a longer text that names a tainted value (`"ls " + n`) too.
+ */
+function keepsTaintedArguments(
+  language: string, edges: readonly CallEdge[],
+): ((call: CallInfo, positions: readonly number[], isTainted: (code: string) => boolean) => void) | undefined {
+  if (language !== 'go') return undefined;
+  const byLine = new Map<number, CallEdge[]>();
+  for (const edge of edges) {
+    const row = byLine.get(edge.callLine);
+    if (row) row.push(edge);
+    else byLine.set(edge.callLine, [edge]);
+  }
+  return (call, positions, isTainted) => {
+    const all = call.arguments.filter(a => positions.includes(a.position) || isTainted(a.expression ?? '')).map(a => a.position);
+    for (const edge of byLine.get(call.location.line) ?? []) {
+      if (!edge.calleeMethod.endsWith(call.method_name)) continue;
+      edge.taintedArgs = [...new Set([...edge.taintedArgs, ...all])];
+    }
+  };
+}
+
+/**
+ * C# (#2148): adds the parameters that get a text made of a tainted value,
+ * `Run($"-c {q}")`, `Run(Request.Query["q"])` or `Run(cmd: q)`, for a call of a
+ * method of this file. A parameter that takes a number gets no text.
+ */
+function addCSharpTextArguments(
+  language: string, call: CallInfo, targets: readonly MethodNode[], positions: number[],
+  isTainted: (code: string) => boolean, sources: readonly TaintSource[],
+): void {
+  const parameters = language === 'csharp' ? targets[0]?.parameters ?? [] : [];
+  if (parameters.length === 0) return;
+  const readsHere = sources.some(s => s.line === call.location.line && s.variable === '<inline>');
+  for (const arg of call.arguments) {
+    const position = arg.name === undefined ? arg.position : parameters.findIndex(p => p.name === arg.name);
+    if (position < 0 || position >= parameters.length || positions.includes(position)) continue;
+    const text = csharpTextArgumentCode(arg.expression ?? '');
+    if (text !== null && (isTainted(text) || (readsHere && csharpReadsRequest(text)))) positions.push(position);
+  }
 }
 
 /**
