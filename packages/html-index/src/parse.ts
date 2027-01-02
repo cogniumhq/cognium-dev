@@ -123,9 +123,12 @@ export function parseHtml(raw: string, path: string): PageIndex {
     return lo + 1;
   };
 
+  // Every token ends with `>`, so nothing after the last one can match. Searching it anyway costs the
+  // square of its length: each `<` there reads to the end of the file before it fails.
+  const searched = raw.slice(0, raw.lastIndexOf('>') + 1);
   TAG_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = TAG_RE.exec(raw))) {
+  while ((m = TAG_RE.exec(searched))) {
     const whole = m[0];
     // text between the previous tag and this one belongs to the currently open element
     if (m.index > lastIndex) {

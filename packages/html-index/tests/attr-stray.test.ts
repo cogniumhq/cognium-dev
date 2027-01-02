@@ -36,7 +36,9 @@ describe('a stray `/` or quote in a start tag', () => {
     ['quotes in a name', `<a ${"b'".repeat(50_000)}="`],
     ['quotes in a bare value', `<a b=c${"'d".repeat(50_000)} e="`],
     ['slashes', `<a ${'/'.repeat(50_000)}="`],
+    ['many starts joined by slashes', '<a/'.repeat(50_000)],
+    ['many starts each with a quote', '<a "'.repeat(50_000)],
   ])('a tag that never closes is given up on, not searched: %s', (_, html) => {
-    expect(read(html).elements).toEqual([]);
+    expect(parseHtml(html, 'p.html').nodes).toEqual([]);
   });
 });
