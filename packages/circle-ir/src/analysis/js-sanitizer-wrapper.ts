@@ -214,11 +214,53 @@ function returnedValues(fn: SyntaxNode): SyntaxNode[] {
   return out;
 }
 
+/** How an address starts that leads to a place and runs nothing. `javascript:` is decoded before it runs. */
+const ADDRESS_START = /^(?:https?:\/\/[\w.:-]+[/?#]|(?:mailto|tel|sms):|\/(?!\/)|[?#]|\.{1,2}\/)/i;
+/** Parts that are read to see what an address is made of. */
+const MAX_PARTS = 50;
+
+/**
+ * The `encodeURIComponent` calls of an address that is otherwise written out:
+ * `'mailto:a@example.com?subject=' + encodeURIComponent(s)`, also as a template
+ * (cognium-dev#2103). Undefined for anything else.
+ */
+function encodedAddress(names: JsBindings, value: SyntaxNode): JsCallPlace[] | undefined {
+  const parts: SyntaxNode[] = [];
+  let start = '';
+  if (value.type === 'template_string') {
+    start = value.text.slice(1);
+    for (const child of value.namedChildren) if (child?.type === 'template_substitution') parts.push(child.namedChild(0) ?? child);
+    if (parts.length > MAX_PARTS) return undefined;
+  } else if (value.type === 'binary_expression') {
+    let at: SyntaxNode | null = value;
+    while (at?.type === 'binary_expression') {
+      if (at.childForFieldName('operator')?.text !== '+' || parts.length > MAX_PARTS) return undefined;
+      const right = unwrap(at.childForFieldName('right'));
+      if (!right) return undefined;
+      if (right.type !== 'string') parts.push(right);
+      at = unwrap(at.childForFieldName('left'));
+    }
+    if (at?.type !== 'string') return undefined;
+    start = at.text.slice(1);
+  }
+  if (parts.length === 0 || !ADDRESS_START.test(start)) return undefined;
+  const calls: JsCallPlace[] = [];
+  for (const part of parts) {
+    const call = unwrap(part);
+    const callee = call?.type === 'call_expression' ? call.childForFieldName('function') : null;
+    if (!call || callee?.type !== 'identifier' || callee.text !== 'encodeURIComponent' || names.of(callee)) return undefined;
+    calls.push({ method: 'encodeURIComponent', line: call.startPosition.row + 1, column: call.startPosition.column });
+  }
+  return calls;
+}
+
 /** Adds the calls that make up the value; false when a part of it is neither a call nor fixed. */
 function collectCalls(names: JsBindings, fn: SyntaxNode, value: SyntaxNode | null, calls: JsCallPlace[]): boolean {
   const node = unwrap(value);
   if (!node) return false;
   if (LITERALS.test(node.type)) return true;
+  const address = encodedAddress(names, node);
+  if (address) { calls.push(...address); return true; }
   if (node.type === 'template_string') return !node.namedChildren.some((c) => c?.type === 'template_substitution');
   if (node.type === 'ternary_expression') {
     return collectCalls(names, fn, node.childForFieldName('consequence'), calls) && collectCalls(names, fn, node.childForFieldName('alternative'), calls);
