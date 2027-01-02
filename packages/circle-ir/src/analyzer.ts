@@ -404,6 +404,13 @@ export interface AnalyzerOptions {
   springCrossOriginAllowList?: boolean;
   /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
   hardcodedCredentialCsharpGo?: boolean;
+  /**
+   * Opt into the Java hostname-verifier shapes of tls-verify-disabled (CWE-297):
+   * `HttpsURLConnection.setDefaultHostnameVerifier` and always-true verifiers
+   * written as typed or block lambdas, anonymous classes or named locals.
+   * Default: false (off by default; default scan output is unchanged). Issue #2163.
+   */
+  javaHostnameVerifierAll?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
@@ -2010,7 +2017,7 @@ async function analyzeFile(
   if (!disabledPasses.has('weak-password-encoding')) pipeline.add(new WeakPasswordEncodingPass());
   if (!disabledPasses.has('plaintext-password-storage')) pipeline.add(new PlaintextPasswordStoragePass());
   if (!disabledPasses.has('cleartext-credential-transport')) pipeline.add(new CleartextCredentialTransportPass());
-  if (!disabledPasses.has('tls-verify-disabled'))   pipeline.add(new TlsVerifyDisabledPass());
+  if (!disabledPasses.has('tls-verify-disabled'))   pipeline.add(new TlsVerifyDisabledPass({ javaHostnameVerifierAll: options.javaHostnameVerifierAll === true }));
   if (!disabledPasses.has('module-side-effect'))    pipeline.add(new ModuleSideEffectPass());
   if (!disabledPasses.has('cache-no-vary'))         pipeline.add(new CacheNoVaryPass());
   if (!disabledPasses.has('jwt-verify-disabled'))   pipeline.add(new JwtVerifyDisabledPass());

@@ -43,11 +43,19 @@
  *       textual scan on setHostnameVerifier arg expression.
  *     - `setHostnameVerifier(NoopHostnameVerifier.INSTANCE)` /
  *       `setHostnameVerifier(new AllowAllHostnameVerifier())`
+ *     - Opt-in (`AnalyzerOptions.javaHostnameVerifierAll`, off by default;
+ *       #2163), reported as CWE-297: `HttpsURLConnection.setDefaultHostnameVerifier`
+ *       with any of the verifiers above, and, for both setters, a typed or
+ *       block lambda (`(String h, SSLSession s) -> { return true; }`), an
+ *       anonymous `new HostnameVerifier() { … verify(…) { return true; } }`, or
+ *       a local or field `HostnameVerifier v = <one of those>` passed by name.
+ *       Quiet in test files.
  *
  * Aligned with: gosec G402 (Go), Bandit B501/B502/B504/B505 (Python).
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
+import { isTestPath } from '../path-classification.js';
 import type { CallInfo } from '../../types/index.js';
 
 // Python HTTP libraries whose calls accept a verify=False kwarg.
@@ -100,6 +108,49 @@ const JS_SUBJECT_ALT_NAME_RE =
   /\bsubjectaltname\b|\bsubjectAltName\b|\baltNames\b|\bDNS:\b|\bIP Address:/i;
 const JS_ISSUER_CHAIN_WALK_RE = /\bissuerCertificate\b/;
 
+export interface TlsVerifyDisabledOptions {
+  /** The Java hostname-verifier shapes. Off by default: `AnalyzerOptions.javaHostnameVerifierAll` (#2163). */
+  javaHostnameVerifierAll?: boolean;
+}
+
+const JAVA_HOSTNAME_SETTERS = new Set(['setHostnameVerifier', 'setDefaultHostnameVerifier']);
+const JAVA_LAMBDA_ALL_RE =
+  /^\(\s{0,4}(?:[\w$.]+\s{1,4})?[\w$]+\s{0,4},\s{0,4}(?:[\w$.]+\s{1,4})?[\w$]+\s{0,4}\)\s{0,4}->\s{0,4}(?:true|\{\s{0,8}return\s{1,4}true\s{0,4};\s{0,8}\})$/;
+const JAVA_ANON_VERIFIER_HEAD_RE = /^new\s{1,4}(?:javax\.net\.ssl\.)?HostnameVerifier\s{0,4}\(\s{0,4}\)\s{0,4}\{/;
+
+/** The Java verifier text that accepts every host, or null. */
+function javaVerifierAcceptsAll(expr: string): string | null {
+  const e = expr.trim();
+  if (JAVA_LAMBDA_ALL_RE.test(e)) return '(h,s) -> true';
+  const flat = e.replace(/\s+/g, '');
+  if (ALLOW_ALL_HOSTNAME_VERIFIERS.has(flat) || [...ALLOW_ALL_HOSTNAME_VERIFIERS].some((v) => v.replace(/\s+/g, '') === flat)) return flat;
+  if (JAVA_ANON_VERIFIER_HEAD_RE.test(e)) {
+    const at = flat.indexOf('booleanverify(');
+    if (at < 0) return null;
+    const close = flat.indexOf(')', at);
+    if (close < 0) return null;
+    const rest = flat.slice(close + 1).replace(/^@\w+/, '');
+    if (rest.startsWith('{returntrue;}')) return 'new HostnameVerifier() { verify → true }';
+  }
+  return null;
+}
+
+/** The value given to `HostnameVerifier <name> = …;` in `code`, or null. */
+function javaVerifierDeclaration(code: string, name: string): string | null {
+  const decl = new RegExp(`\\bHostnameVerifier\\s{1,4}${name}\\s{0,4}=(?!=)`).exec(code);
+  if (!decl) return null;
+  let depth = 0;
+  const start = decl.index + decl[0].length;
+  const end = Math.min(code.length, start + 4000);
+  for (let i = start; i < end; i++) {
+    const c = code[i];
+    if (c === '(' || c === '{' || c === '[') depth++;
+    else if (c === ')' || c === '}' || c === ']') depth--;
+    else if (c === ';' && depth === 0) return code.slice(start, i);
+  }
+  return null;
+}
+
 export interface TlsVerifyDisabledResult {
   findings: Array<{
     line: number;
@@ -112,6 +163,8 @@ export interface TlsVerifyDisabledResult {
 export class TlsVerifyDisabledPass implements AnalysisPass<TlsVerifyDisabledResult> {
   readonly name = 'tls-verify-disabled';
   readonly category = 'security' as const;
+
+  constructor(private readonly options: TlsVerifyDisabledOptions = {}) {}
 
   run(ctx: PassContext): TlsVerifyDisabledResult {
     const { graph, language, code } = ctx;
@@ -144,6 +197,10 @@ export class TlsVerifyDisabledPass implements AnalysisPass<TlsVerifyDisabledResu
         fix: this.fixFor(language, det.pattern),
         evidence: { ...det, language },
       });
+    }
+
+    if (language === 'java' && this.options.javaHostnameVerifierAll === true && !isTestPath(file)) {
+      this.javaHostnameVerifiers(ctx, findings);
     }
 
     // Source-text scan for composite-literal / module-level patterns that
@@ -248,6 +305,44 @@ export class TlsVerifyDisabledPass implements AnalysisPass<TlsVerifyDisabledResu
     }
 
     return null;
+  }
+
+  /** The opt-in Java hostname-verifier shapes (#2163), as CWE-297. */
+  private javaHostnameVerifiers(ctx: PassContext, findings: TlsVerifyDisabledResult['findings']): void {
+    const file = ctx.graph.ir.meta.file;
+    for (const call of ctx.graph.ir.calls) {
+      const method = call.method_name;
+      if (!JAVA_HOSTNAME_SETTERS.has(method)) continue;
+      if (this.detectCall(call, 'java')) continue; // the default shape already reports it
+      const arg = (call.arguments.find((a) => a.position === 0)?.expression ?? '').trim();
+      let pattern = javaVerifierAcceptsAll(arg);
+      if (!pattern && /^[A-Za-z_$][\w$]*$/.test(arg)) {
+        const value = javaVerifierDeclaration(ctx.code, arg);
+        if (value !== null) pattern = javaVerifierAcceptsAll(value);
+        if (pattern) pattern = `${arg} = ${pattern}`;
+      }
+      if (!pattern) continue;
+      const line = call.location.line;
+      const det = { pattern, api: method };
+      findings.push({ line, language: 'java', ...det });
+      ctx.addFinding({
+        id: `${this.name}-${file}-${line}-${pattern}`,
+        pass: this.name,
+        category: this.category,
+        rule_id: this.name,
+        cwe: 'CWE-297',
+        severity: 'high',
+        level: 'error',
+        message:
+          `TLS hostname verification disabled via \`${pattern}\` in \`${method}\`. ` +
+          'Any certificate the client trusts is accepted for any host, so an ' +
+          'attacker with a valid certificate for another name can intercept the connection.',
+        file,
+        line,
+        fix: this.fixFor('java', pattern),
+        evidence: { ...det, language: 'java' },
+      });
+    }
   }
 
   private detectSourceText(code: string, language: string): Array<{
