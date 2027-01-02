@@ -1398,6 +1398,14 @@ export interface FileAnalysis {
 export interface CircleIR {
   meta: Meta;
   types: TypeInfo[];
+  /**
+   * Go only: the methods of this file that are in none of its `types`, as one
+   * incomplete type per receiver. Their type is declared in another file of the
+   * package, or is neither a struct nor an interface (cognium-dev#2097). Kept
+   * apart because the entry says nothing of the type itself: no fields, and
+   * the lines are those of its methods.
+   */
+  partial_types?: TypeInfo[];
   calls: CallInfo[];
   cfg: CFG;
   dfg: DFG;
