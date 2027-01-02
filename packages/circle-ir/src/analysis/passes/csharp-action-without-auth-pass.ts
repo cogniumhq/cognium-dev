@@ -64,7 +64,7 @@ function precedingAttributesStart(code: string, pos: number, skipClassModifiers:
   skipWs();
   if (skipClassModifiers) {
     while (i > 0) {
-      let wEnd = i;
+      const wEnd = i;
       while (i > 0 && /[A-Za-z_]/.test(code[i - 1])) i--;
       const word = code.slice(i, wEnd);
       if (CLASS_MODIFIERS.has(word)) {
@@ -187,7 +187,7 @@ function actionsIn(code: string, open: number, end: number, classNames: Set<stri
     if (closeParen < 0) continue;
     let j = closeParen + 1;
     while (j < body.length && (body[j] === ' ' || body[j] === '\t' || body[j] === '\r' || body[j] === '\n')) j++;
-    let methodBody = '';
+    let methodBody: string;
     if (body[j] === '{') {
       const mEnd = findMatchingBrace(body, j, body.length);
       methodBody = body.slice(j, mEnd + 1);
