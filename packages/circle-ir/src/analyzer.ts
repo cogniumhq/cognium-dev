@@ -267,6 +267,7 @@ import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-witho
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
 import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
+import { NextjsCorsAllowListPass } from './analysis/passes/nextjs-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -408,6 +409,9 @@ export interface AnalyzerOptions {
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /** Opt into nextjs-cors-allow-list (pass 153, CWE-942). Default: false. */
+  nextjsCorsAllowList?: boolean;
 
   /**
    * Opt into the C# action without authentication detector (csharp-action-without-auth,
@@ -2064,6 +2068,9 @@ async function analyzeFile(
   }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
+  }
+  if (options.nextjsCorsAllowList === true && !disabledPasses.has('nextjs-cors-allow-list')) {
+    pipeline.add(new NextjsCorsAllowListPass());
   }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
