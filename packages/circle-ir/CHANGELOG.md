@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Deployment files are read on request (`AnalyzerOptions.deploymentFiles`, off by default).** With it, `resources` may hold Kubernetes manifests, Helm values, private key files, JSON key sets, nginx configurations and Dockerfiles; `isDeploymentResourceFile` names those that `isProjectResourceFile` does not list. Reported are `hardcoded-credential` (CWE-798, and CWE-321 for a private key), `build-secret-in-image` (CWE-538), `weak-tls-version` (CWE-327), `tls-verification-disabled` (CWE-295) and `directory-listing` (CWE-548). A setting that names a secret (`existingSecret`, `userPasswordKey: password`, `secretKey: SMTP_PASSWORD`) is left out.
 - **`isScannableConfigResource` is exported**, so that a caller can say which settings files were passed over.
+- **Opt-in JS/TS unverified-read shape of `jwt-verify-disabled` (pass 93, CWE-347).** Off by default behind `AnalyzerOptions.jsJwtDecodeUnverified`; default scan output is unchanged. It reports claims read with jsonwebtoken `decode` (default, namespace, `require`, named or aliased import) or jose `decodeJwt` in a file that verifies no token (no `verify`, `jwtVerify` or other verify call), medium. Quiet for `decode(token, { complete: true })` (the header read to pick a key), a client file (`'use client'`, React), a `decode` of another module, and tests. Issue #2174.
 
 ### Fixed
 

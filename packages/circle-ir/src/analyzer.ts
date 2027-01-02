@@ -417,6 +417,13 @@ export interface AnalyzerOptions {
   aspnetMinimalApiWithoutAuth?: boolean;
   /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
   hardcodedCredentialCsharpGo?: boolean;
+  /**
+   * Opt into the JS/TS unverified-read shape of jwt-verify-disabled (pass 93,
+   * CWE-347): claims read with jsonwebtoken `decode` or jose `decodeJwt` in a
+   * file that verifies no token. Default: false (off by default; default scan
+   * output is unchanged). Issue #2174.
+   */
+  jsJwtDecodeUnverified?: boolean;
   /** Opt into frontend-route-without-auth (pass 156, CWE-306). Default: false. */
   frontendRouteWithoutAuth?: boolean;
 
@@ -2032,7 +2039,7 @@ async function analyzeFile(
   if (!disabledPasses.has('tls-verify-disabled'))   pipeline.add(new TlsVerifyDisabledPass());
   if (!disabledPasses.has('module-side-effect'))    pipeline.add(new ModuleSideEffectPass());
   if (!disabledPasses.has('cache-no-vary'))         pipeline.add(new CacheNoVaryPass());
-  if (!disabledPasses.has('jwt-verify-disabled'))   pipeline.add(new JwtVerifyDisabledPass());
+  if (!disabledPasses.has('jwt-verify-disabled'))   pipeline.add(new JwtVerifyDisabledPass({ jsDecodeUnverified: options.jsJwtDecodeUnverified === true }));
   if (!disabledPasses.has('jwt-missing-expiry'))    pipeline.add(new JwtMissingExpiryPass());
   if (!disabledPasses.has('plaintext-password-encoder')) pipeline.add(new PlaintextPasswordEncoderPass());
   if (!disabledPasses.has('sensitive-data-in-log')) pipeline.add(new SensitiveDataInLogPass());

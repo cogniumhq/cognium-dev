@@ -16,6 +16,12 @@
  *     - `jwt.verify(token, secret, { algorithms: ['none'] })`
  *     - `jwt.verify(token, null, ...)` / `jwt.verify(token, '', ...)` — empty key
  *     - `jwt.verify(token, secret, { verify: false })` (rare)
+ *     Opt-in (`AnalyzerOptions.jsJwtDecodeUnverified`, off by default, issue
+ *     #2174): claims read with jsonwebtoken `decode` or jose `decodeJwt` in a
+ *     file that verifies no token (no `verify`, `jwtVerify` or other verify
+ *     call), medium. Quiet for `decode(token, { complete: true })` (the
+ *     header read to pick a key), client files (`'use client'`, React), a
+ *     `decode` of another module, and tests.
  *   Java (auth0 java-jwt):
  *     - `JWT.require(Algorithm.none())`               — accepts `alg:none` tokens
  *   Java (jjwt 0.x):
@@ -47,6 +53,7 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo, ImportInfo } from '../../types/index.js';
+import { isTestPath } from '../path-classification.js';
 
 // `verify_signature: False` inside an `options=` dict literal.
 const PY_VERIFY_SIGNATURE_FALSE_RE =
@@ -105,6 +112,40 @@ function isJsonWebTokenVerify(call: CallInfo, imports: readonly ImportInfo[]): b
       (i.imported_name === 'verify' || i.alias === 'verify'),
   );
   return imp !== undefined;
+}
+
+/** True when `call` is a jsonwebtoken `decode` (any import shape), which returns the claims without a signature check. */
+function isJsonWebTokenDecode(call: CallInfo, imports: readonly ImportInfo[]): boolean {
+  const receiver = (call.receiver ?? '').trim();
+  if (receiver) return call.method_name === 'decode' && jwtImportBindings(imports).has(receiver);
+  return imports.some(
+    (i) => i.from_package !== undefined && i.from_package !== null && JSONWEBTOKEN_PACKAGES.has(i.from_package) &&
+      i.imported_name === 'decode' && (i.alias ?? 'decode') === call.method_name,
+  );
+}
+
+/** True when `call` is jose's `decodeJwt` (named import, alias followed, or `jose.decodeJwt`). */
+function isJoseDecodeJwt(call: CallInfo, imports: readonly ImportInfo[]): boolean {
+  const receiver = (call.receiver ?? '').trim();
+  if (receiver) {
+    return call.method_name === 'decodeJwt' &&
+      imports.some((i) => i.from_package === 'jose' && (i.alias ?? i.imported_name) === receiver);
+  }
+  return imports.some(
+    (i) => i.from_package === 'jose' && i.imported_name === 'decodeJwt' && (i.alias ?? 'decodeJwt') === call.method_name,
+  );
+}
+
+/** Calls that verify a token; one anywhere in the file keeps an unverified read quiet (it may read the header first). */
+const VERIFY_CALL_RE = /^(?:verify|jwtVerify|compactVerify|flattenedVerify|generalVerify|verifyIdToken|verifyAccessToken|verifyToken|verifyJwt|verifyJWT)$/;
+/** `{ complete: true }`: the header is read, as a step before verifying with the key it names. */
+const COMPLETE_TRUE_RE = /\bcomplete\s*:\s*true\b/;
+/** A file that runs in the browser, where a token is read for display and the server verifies it. */
+const CLIENT_FILE_RE = /^[ \t]*['"]use client['"]|\bfrom\s+['"]react(?:-dom)?['"]|\brequire\s*\(\s*['"]react['"]\s*\)/m;
+
+export interface JwtVerifyDisabledOptions {
+  /** The opt-in JS/TS shape: claims read with `decode` / `decodeJwt` in a file that verifies no token (#2174). */
+  jsDecodeUnverified?: boolean;
 }
 
 // C# (Microsoft.IdentityModel TokenValidationParameters) — signature-bypass
@@ -207,7 +248,7 @@ interface Detection {
    * `pinning`: the signature is still verified but the algorithm is not
    * pinned (medium). Default: verification disabled (critical).
    */
-  kind?: 'pinning';
+  kind?: 'pinning' | 'unverified-read';
 }
 
 export interface JwtVerifyDisabledResult {
@@ -225,6 +266,8 @@ export class JwtVerifyDisabledPass
   readonly name = 'jwt-verify-disabled';
   readonly category = 'security' as const;
 
+  constructor(private readonly options: JwtVerifyDisabledOptions = {}) {}
+
   run(ctx: PassContext): JwtVerifyDisabledResult {
     const { graph, language } = ctx;
     const file = graph.ir.meta.file;
@@ -233,15 +276,21 @@ export class JwtVerifyDisabledPass
     const emit = (line: number, det: Detection) => {
       findings.push({ line, language, pattern: det.pattern, api: det.api });
       const pinning = det.kind === 'pinning';
+      const unverified = det.kind === 'unverified-read';
       ctx.addFinding({
         id: `${this.name}-${file}-${line}-${det.pattern}`,
         pass: this.name,
         category: this.category,
         rule_id: this.name,
         cwe: 'CWE-347',
-        severity: pinning ? 'medium' : 'critical',
-        level: pinning ? 'warning' : 'error',
-        message: pinning
+        severity: pinning || unverified ? 'medium' : 'critical',
+        level: pinning || unverified ? 'warning' : 'error',
+        message: unverified
+          ? `JWT claims read with \`${det.api}\` and never verified in this file: ` +
+            '`decode` returns the payload as it came, without a signature check. ' +
+            'If these claims decide who the caller is or what they may do, anyone ' +
+            'can forge them.'
+          : pinning
           ? `JWT signing algorithm not pinned in \`${det.api}\`: the key ` +
             'function does not check token.Method and no WithValidMethods ' +
             'option is passed. The signature is still verified, but the ' +
@@ -252,7 +301,10 @@ export class JwtVerifyDisabledPass
             'checked.',
         file,
         line,
-        fix: this.fixFor(language),
+        fix: unverified
+          ? 'Verify the token before trusting its claims: `jwt.verify(token, key, { algorithms: ["RS256"] })` ' +
+            '(jsonwebtoken) or `await jwtVerify(token, key)` (jose). Use `decode` only on a token already verified.'
+          : this.fixFor(language),
         evidence: { ...det, language },
       });
     };
@@ -260,6 +312,24 @@ export class JwtVerifyDisabledPass
     const imports = graph.ir.imports ?? [];
     for (const call of graph.ir.calls) {
       for (const det of this.detect(call, language, imports)) emit(call.location.line, det);
+    }
+
+    if (this.options.jsDecodeUnverified === true && (language === 'javascript' || language === 'typescript') &&
+        !isTestPath(file) && !CLIENT_FILE_RE.test(ctx.code) &&
+        !graph.ir.calls.some((c) => VERIFY_CALL_RE.test(c.method_name))) {
+      const seen = new Set<number>();
+      for (const call of graph.ir.calls) {
+        const jwtDecode = isJsonWebTokenDecode(call, imports);
+        if (!jwtDecode && !isJoseDecodeJwt(call, imports)) continue;
+        if (call.arguments.some((a) => COMPLETE_TRUE_RE.test(a.expression ?? ''))) continue;
+        if (seen.has(call.location.line)) continue;
+        seen.add(call.location.line);
+        emit(call.location.line, {
+          pattern: 'claims read without verification',
+          api: jwtDecode ? 'jwt.decode' : 'decodeJwt',
+          kind: 'unverified-read',
+        });
+      }
     }
 
     // C# TokenValidationParameters signature-bypass is an object-initializer
