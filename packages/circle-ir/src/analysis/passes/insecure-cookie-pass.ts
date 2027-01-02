@@ -21,6 +21,11 @@
  *       statement, when it is not assigned) calls `.setSecure(true)` and
  *       `.setHttpOnly(true)`. A sibling cookie's setters do not count
  *       (cognium-dev#595).
+ *   C#:
+ *     - `new CookieOptions { Secure = false }` / `HttpOnly = false` written out.
+ *     - Opt-in (`csharpCookieDefaults`, #2123): `Response.Cookies.Append(name,
+ *       value)` with no options, or an inline options object that leaves a
+ *       flag unset, in an ASP.NET Core file that sets no cookie policy.
  *
  * Session set-ups that switch a flag off by name (`session-cookie-switches.ts`)
  * are reported as `insecure-cookie-config` (CWE-614) and
@@ -41,6 +46,7 @@ import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
 import { jsSessionCookieSwitches, pythonSessionCookieSwitches } from '../session-cookie-switches.js';
 import { isTestFile } from './scan-secrets-pass.js';
+import { maskComments } from './_source-text.js';
 
 // ---------- JS / TS ----------
 const COOKIE_RESPONSE_RECEIVERS = new Set([
@@ -87,6 +93,56 @@ const CS_COOKIE_OPTIONS_RE = /\bnew\s+CookieOptions\s*\{([^{}]*)\}/gs;
 const CS_SECURE_FALSE_RE = /\bSecure\s*=\s*false\b/;
 const CS_HTTPONLY_FALSE_RE = /\bHttpOnly\s*=\s*false\b/;
 
+// Opt-in (`csharpCookieDefaults`, issue #2123): `Response.Cookies.Append(name,
+// value)` with no options, or with an inline `new CookieOptions { … }` that
+// leaves a flag unset. ASP.NET Core's `CookieOptions.Secure` and `.HttpOnly`
+// are false unless set. Off by default, for the reason above: a cookie policy
+// set in another file (`Program.cs`) is not seen from here.
+const CS_SECURE_SET_RE = /\bSecure\s*=/;
+const CS_HTTPONLY_SET_RE = /\bHttpOnly\s*=/;
+/** A cookie policy in the file: the middleware then sets the flags on every `Append`. */
+const CS_COOKIE_POLICY_RE = /\b(?:CookiePolicyOptions|UseCookiePolicy|CookieSecurePolicy|HttpOnlyPolicy)\b/;
+
+/** `Response.Cookies`, `HttpContext.Response.Cookies`, `ctx.HttpContext.Response.Cookies`: dotted names ending in those two. */
+function isResponseCookies(receiver: string): boolean {
+  const parts = receiver.split('.');
+  if (parts.length < 2 || parts[parts.length - 2] !== 'Response' || parts[parts.length - 1] !== 'Cookies') return false;
+  return parts.every((p) => p.length > 0 && /^[A-Za-z_]\w*$/.test(p));
+}
+
+/**
+ * The initializer of an inline options object (`new CookieOptions { … }`,
+ * `new CookieOptions() { … }`, `new() { … }`; '' when it has none), or null
+ * for anything else (a variable, a call, nested braces).
+ */
+function inlineOptionsBody(arg: string): string | null {
+  if (!arg.startsWith('new')) return null;
+  let rest = arg.slice(3).trimStart();
+  if (rest.startsWith('CookieOptions')) rest = rest.slice('CookieOptions'.length).trimStart();
+  else if (!rest.startsWith('(') && !rest.startsWith('{')) return null;
+  if (rest.startsWith('(')) {
+    const close = rest.indexOf(')');
+    if (close < 0 || rest.slice(1, close).trim() !== '') return null;
+    rest = rest.slice(close + 1).trimStart();
+  }
+  if (rest === '') return '';
+  if (!rest.startsWith('{') || !rest.endsWith('}')) return null;
+  const body = rest.slice(1, -1);
+  return body.includes('{') || body.includes('}') ? null : body;
+}
+
+/** A `using Microsoft.AspNetCore…;` (or `global using`) line; the text has its comments masked. */
+function usesAspNetCore(text: string): boolean {
+  for (const raw of text.split('\n')) {
+    let line = raw.trim();
+    if (line.startsWith('global ')) line = line.slice('global '.length).trimStart();
+    if (!line.startsWith('using ')) continue;
+    const name = line.slice('using '.length).trim();
+    if (name === 'Microsoft.AspNetCore;' || name.startsWith('Microsoft.AspNetCore.')) return true;
+  }
+  return false;
+}
+
 export interface InsecureCookieResult {
   insecureCookies: Array<{
     line: number;
@@ -100,6 +156,9 @@ export interface InsecureCookieResult {
 export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
   readonly name = 'insecure-cookie';
   readonly category = 'security' as const;
+
+  /** `csharpCookieDefaults`: also read C# `Cookies.Append` calls that leave a flag unset (opt-in, #2123). */
+  constructor(private readonly opts: { csharpCookieDefaults?: boolean } = {}) {}
 
   run(ctx: PassContext): InsecureCookieResult {
     const { graph, language, code } = ctx;
@@ -149,6 +208,12 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
         insecureCookies.push(det);
         this.emit(ctx, file, det, 'csharp');
       }
+      if (this.opts.csharpCookieDefaults === true && !isTestFile(file)) {
+        for (const det of this.detectCSharpAppendDefaults(graph.ir.calls, code)) {
+          insecureCookies.push(det);
+          this.emit(ctx, file, det, 'csharp');
+        }
+      }
     }
 
     if (!isTestFile(file)) {
@@ -193,6 +258,35 @@ export class InsecureCookiePass implements AnalysisPass<InsecureCookieResult> {
       if (!missingSecure && !missingHttpOnly) continue;
       const line = code.slice(0, m.index).split('\n').length;
       out.push({ line, receiver: 'CookieOptions', missingSecure, missingHttpOnly, optionsPresent: true });
+    }
+    return out;
+  }
+
+  /**
+   * Opt-in (#2123): `<…>Response.Cookies.Append(name, value[, options])` in a
+   * file that uses ASP.NET Core and sets no cookie policy. A flag counts as
+   * missing only when it is not set at all: an explicit `= false` is read by
+   * `detectCSharpCookieOptions`, so the two never report the same flag.
+   * Options passed as anything but an inline `new …` are not read.
+   */
+  private detectCSharpAppendDefaults(calls: readonly CallInfo[], code: string): InsecureCookieResult['insecureCookies'] {
+    const out: InsecureCookieResult['insecureCookies'] = [];
+    const text = maskComments(code);
+    if (!usesAspNetCore(text) || CS_COOKIE_POLICY_RE.test(text)) return out;
+    for (const call of calls) {
+      if (call.method_name !== 'Append' || !isResponseCookies(call.receiver ?? '')) continue;
+      const args = call.arguments.map((a) => a.expression.trim());
+      if (args.length < 2 || args.length > 3) continue;
+      let body = '';
+      if (args.length === 3) {
+        const inline = inlineOptionsBody(args[2]);
+        if (inline === null) continue;
+        body = inline;
+      }
+      const missingSecure = !CS_SECURE_SET_RE.test(body);
+      const missingHttpOnly = !CS_HTTPONLY_SET_RE.test(body);
+      if (!missingSecure && !missingHttpOnly) continue;
+      out.push({ line: call.location.line, receiver: call.receiver ?? 'Response.Cookies', missingSecure, missingHttpOnly, optionsPresent: args.length === 3 });
     }
     return out;
   }

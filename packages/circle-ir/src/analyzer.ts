@@ -392,6 +392,13 @@ export interface AnalyzerOptions {
   djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
+  /**
+   * Opt into the C# shape of insecure-cookie (pass 19, CWE-614 / CWE-1004):
+   * ASP.NET Core `Response.Cookies.Append(name, value)` with no options, or with
+   * an inline `new CookieOptions { … }` that leaves `Secure` or `HttpOnly` unset.
+   * Default: false (off by default; default scan output is unchanged). Issue #2123.
+   */
+  csharpCookieDefaults?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
 
@@ -1967,7 +1974,7 @@ async function analyzeFile(
   if (!disabledPasses.has('naming-convention'))     pipeline.add(new NamingConventionPass(passOpts.namingConvention));
   if (!disabledPasses.has('security-headers'))      pipeline.add(new SecurityHeadersPass(passOpts.securityHeaders));
   if (!disabledPasses.has('spring4shell'))          pipeline.add(new Spring4ShellPass());
-  if (!disabledPasses.has('insecure-cookie'))       pipeline.add(new InsecureCookiePass());
+  if (!disabledPasses.has('insecure-cookie'))       pipeline.add(new InsecureCookiePass({ csharpCookieDefaults: options.csharpCookieDefaults === true }));
   if (!disabledPasses.has('weak-hash'))             pipeline.add(new WeakHashPass());
   if (!disabledPasses.has('weak-crypto'))           pipeline.add(new WeakCryptoPass());
   // Before `weak-random`, which skips the lines reported here.
