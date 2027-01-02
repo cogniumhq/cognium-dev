@@ -18,7 +18,11 @@
  *   function returns a handler of one. The two-parameter `net/http` signature
  *   is in the classifier already; here a function with more parameters counts
  *   that takes both the response writer and the request, as the handlers of
- *   httprouter and of a project's own wrapper do.
+ *   httprouter and of a project's own wrapper do. So does a function that takes
+ *   a context and the request and reads the request itself, the shape of a
+ *   handler that returns its response
+ *   (`func(ctx context.Context, r *http.Request) Response`, #2097). One that
+ *   takes the request without either is as likely a helper.
  * - Java: a parameter the web framework fills from the request
  *   (`@RequestParam String id`), and a method or class with an annotation of the project that is made of a mapping one
  *   (`@interface ApiGet` under `@RequestMapping`).
@@ -47,6 +51,7 @@ const REQUEST_SOURCES: ReadonlySet<SourceType> = new Set<SourceType>([
 const GO_REQUEST_CONTEXT = /^\*?(?:gin\.Context|echo\.Context|fiber\.Ctx|fasthttp\.RequestCtx)$/;
 
 const GO_RESPONSE_WRITER = /^http\.ResponseWriter$/;
+const GO_CONTEXT = /^context\.Context$/;
 const GO_HTTP_REQUEST = /^\*http\.Request$/;
 
 const GO_HANDLER = /^(?:gin\.HandlerFunc|echo\.HandlerFunc|fiber\.Handler|fasthttp\.RequestHandler)$/;
@@ -233,10 +238,19 @@ function requestReads(sources: ReadonlyArray<TaintSource>, lines: ReadonlyArray<
   return reads;
 }
 
+const goParameterTypes = (method: MethodInfo): string[] => (method.parameters ?? []).map(p => (p.type ?? '').replace(/\s+/g, ''));
+
 /** Whether a Go function takes the response writer and the request, at any position. */
 function goTakesWriterAndRequest(method: MethodInfo): boolean {
-  const types = (method.parameters ?? []).map(p => (p.type ?? '').replace(/\s+/g, ''));
+  const types = goParameterTypes(method);
   return types.some(t => GO_RESPONSE_WRITER.test(t)) && types.some(t => GO_HTTP_REQUEST.test(t));
+}
+
+/** Whether a Go function takes a context and the request, and a request source is on one of its lines. */
+function goTakesContextAndReadsRequest(method: MethodInfo, sourceLines: ReadonlyArray<number>): boolean {
+  const types = goParameterTypes(method);
+  return types.some(t => GO_CONTEXT.test(t)) && types.some(t => GO_HTTP_REQUEST.test(t))
+    && sourceLines.some(line => line >= method.start_line && line <= method.end_line);
 }
 
 function javaReadsRequest(method: MethodInfo): boolean {
@@ -305,9 +319,11 @@ export function findRequestReaders(
       reads = m => found.some(r => r.line >= m.start_line && r.line <= m.end_line
         && (r.parameterLine >= m.start_line || (m.parameters ?? []).some(p => r.names.has(p.name))));
     } else if (language === 'go') {
-      reads = m => GO_HANDLER.test((m.return_type ?? '').trim())
+      const lines = (analysis.taint?.sources ?? []).filter(s => REQUEST_SOURCES.has(s.type)).map(s => s.line);
+      reads = m => goTakesContextAndReadsRequest(m, lines)
+        || GO_HANDLER.test((m.return_type ?? '').trim())
         || goTakesWriterAndRequest(m)
-        || (m.parameters ?? []).some(p => GO_REQUEST_CONTEXT.test((p.type ?? '').replace(/\s+/g, '')));
+        || goParameterTypes(m).some(t => GO_REQUEST_CONTEXT.test(t));
     } else if (language === 'java') {
       const own = composed ??= composedEntryAnnotations(fileAnalyses, sourceLinesByFile);
       reads = (m, t) => javaReadsRequest(m)
@@ -316,7 +332,7 @@ export function findRequestReaders(
     } else {
       continue;
     }
-    for (const type of analysis.types ?? []) {
+    for (const type of [...(analysis.types ?? []), ...(analysis.partial_types ?? [])]) {
       for (const method of type.methods ?? []) if (reads(method, type)) readers.push({ file, type, method });
     }
   }
