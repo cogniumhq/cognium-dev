@@ -52,4 +52,17 @@ describe('#2159: a query of the file itself', () => {
     expect(await injections(handler("let q = 'SELECT a FROM t';\n  if (n) q += ' WHERE b = ' + n;\n  db.query(q);"))).toBeGreaterThan(0);
     expect(await injections(handler("const WORD = { a: 'x' };\n  Object.assign(WORD, req.query);\n  db.query('SELECT a FROM t ORDER BY ' + WORD[n]);"))).toBeGreaterThan(0);
   });
+
+  it.each([
+    'const more = COLS; more.push(n);', 'COLS.sort().push(n);', 'const more = COLS.sort(); more.push(n);', 'addTo(COLS, n);',
+    'const o = { COLS }; o.COLS.push(n);', 'COLS.forEach((c, i, all) => { all[i] = n; });', '[1].map(addTo.bind(null, COLS));',
+  ])('reports a list that is changed by another name: %s', async change => {
+    expect(await injections(handler(`const COLS = ['a', 'b'];\n  ${change}\n  db.query('SELECT ' + COLS[n] + ' FROM t');`))).toBeGreaterThan(0);
+  });
+
+  it.each([
+    "console.log(COLS);", "const all = [...COLS, 'c'];", 'const has = COLS.includes(n);', 'const keys = Object.keys(COLS);', 'COLS.forEach((c, i) => total(c, i));',
+  ])('is quiet with a list that is only read: %s', async read => {
+    expect(await injections(handler(`const COLS = ['a', 'b'];\n  ${read}\n  db.query('SELECT ' + COLS[n] + ' FROM t');`))).toBe(0);
+  });
 });

@@ -21,8 +21,6 @@ const PLAIN_FUNCTION = /^(?:Number|parseInt|parseFloat|Boolean|BigInt|isNaN|isFi
 const PLAIN_METHOD = /^(?:includes|has|indexOf|lastIndexOf|findIndex|test|some|every|startsWith|endsWith|localeCompare|push|unshift|charCodeAt|getTime|isArray|hasOwnProperty)$/;
 /** Methods whose result is made of the receiver alone. */
 const OWN_TEXT = /^(?:slice|substring|substr|trim|trimStart|trimEnd|toUpperCase|toLowerCase|toString|toFixed|split|reverse|sort|repeat|at|pop|shift|keys|values|entries|get|find|flat|filter|toISOString)$/;
-/** … and of the arguments. */
-const WITH_ARGUMENTS = /^(?:join|concat|replace|replaceAll|padStart|padEnd)$/;
 const EACH = /^(?:map|flatMap|filter|forEach|find|some|every|findIndex)$/;
 /** Methods that put their arguments into the receiver. */
 const STORING = /^(?:push|unshift|splice|add|set|fill|append)$/;
@@ -49,12 +47,13 @@ const OWN_PLACE = /^(?:__dirname|__filename|process\.(?:execPath|platform|arch|p
 /**
  * `text`: no request value is in it; a checked one may be, and what a module of the program or the environment gives may be.
  * `path`, `command`: every part is written in this file, or made of such parts by Node's own modules.
+ * `query`: as `command`, and no list or table of it is handed to something that may change it.
  * `page`: every part is a text written in this file; what another module gives, and a name or function read again while it is being read, are none.
  */
-type Asked = 'text' | 'path' | 'command' | 'page';
+type Asked = 'text' | 'path' | 'command' | 'query' | 'page';
 
 /** The names of which it is known whether every value they are given is fixed. */
-const answersFor: Readonly<Record<Asked, WeakMap<JsBinding, boolean>>> = { text: new WeakMap(), path: new WeakMap(), command: new WeakMap(), page: new WeakMap() };
+const answersFor: Readonly<Record<Asked, WeakMap<JsBinding, boolean>>> = { text: new WeakMap(), path: new WeakMap(), command: new WeakMap(), query: new WeakMap(), page: new WeakMap() };
 
 class FixedText {
   private reads = 0;
@@ -163,7 +162,7 @@ class FixedText {
         continue;
       }
       if (/^(?:member|subscript)_expression$/.test(up.type) && up.childForFieldName('object')?.id === use.id) {
-        if (!this.keepsMemberFixed(up)) return false;
+        if (!this.keepsMemberFixed(up) || (this.asked === 'query' && this.givesItselfOut(up))) return false;
         continue;
       }
       // `Object.assign(COLUMNS, req.query)`
@@ -172,6 +171,7 @@ class FixedText {
         if (!callArguments(call).slice(1).every(a => this.fixed(a))) return false;
         continue;
       }
+      if (this.asked === 'query' && this.isHandedOut(use, up, init)) return false;
       // A list that is filled later, given to something else that may fill it.
       if (startsEmpty && /^(?:arguments|variable_declarator|pair|return_statement|assignment_expression|array)$/.test(up.type)) return false;
     }
@@ -186,11 +186,35 @@ class FixedText {
     return !STORING.test(calledName(up)) || callArguments(up).every(a => this.fixed(a.type === 'spread_element' ? a.namedChild(0) : a));
   }
 
+  /** Is a list or table itself given to another name, a function or a caller: `const more = COLS`, `addTo(COLS, x)`? */
+  private isHandedOut(use: SyntaxNode, up: SyntaxNode, init: SyntaxNode | null): boolean {
+    if (!init || /^(?:string|template_string|number|ternary_expression|binary_expression)$/.test(init.type)) return false;
+    if (/^(?:variable_declarator|pair|object|return_statement|assignment_expression|array|ternary_expression)$/.test(up.type)) return up.childForFieldName('left')?.id !== use.id;
+    const call = up.type === 'arguments' ? this.names.parent(up) : null;
+    if (!call) return false;
+    const object = unwrap(unwrap(call.childForFieldName('function'))?.childForFieldName('object') ?? null);
+    const isGlobal = object?.type === 'identifier' && !this.names.of(object) && /^(?:Object|JSON|Array|console)$/.test(object.text);
+    return !isGlobal && !/^(?:concat|includes|Set|Map|String)$/.test(calledName(call));
+  }
+
+  /** `COLS.sort()` is the list itself, and `COLS.forEach((c, i, all) => …)` hands it to the callback. */
+  private givesItselfOut(member: SyntaxNode): boolean {
+    const call = this.names.parent(member);
+    if (call?.type !== 'call_expression' || call.childForFieldName('function')?.id !== member.id) return false;
+    const name = calledName(call);
+    const callback = unwrap(callArguments(call)[0]);
+    if (isFunction(callback) && children(callback.childForFieldName('parameters')).length > (/^reduce/.test(name) ? 3 : 2)) return true;
+    if (!/^(?:sort|reverse|fill)$/.test(name)) return false;
+    const next = this.names.parent(call);
+    return next?.type === 'member_expression' ? STORING.test(next.childForFieldName('property')?.text ?? '') : next?.type !== 'expression_statement';
+  }
+
   // --- parameters ---------------------------------------------------------
 
   private parameter(name: string, binding: JsBinding): boolean {
     const fn = binding.owner;
     if (!isFunction(fn)) return false;
+    if (this.asked === 'query' && this.mayGetOthers(fn)) return false;
     const single = fn.childForFieldName('parameter');
     const params = single ? [single] : children(fn.childForFieldName('parameters'));
     for (const [index, param] of params.entries()) {
@@ -201,6 +225,18 @@ class FixedText {
       return (!preset || this.fixed(preset)) && this.given(fn, index);
     }
     return false;
+  }
+
+  /**
+   * Can a parameter get a value that no call in sight gives: through
+   * `arguments`, from a callback that calls itself by name, or from calls
+   * outside the block that a function is declared in?
+   */
+  private mayGetOthers(fn: SyntaxNode): boolean {
+    if (/\barguments\b/.test(fn.childForFieldName('body')?.text ?? '')) return true;
+    if (fn.type !== 'function_declaration') return isFunction(fn) && fn.type !== 'method_definition' && fn.childForFieldName('name') !== null;
+    const block = this.names.parent(fn);
+    return block?.type === 'statement_block' && !isFunction(this.names.parent(block) ?? null);
   }
 
   /** Is the argument at `index` fixed in every call of the function? */
@@ -322,13 +358,13 @@ class FixedText {
     if (isGlobal && /^(?:Object|Array|JSON|Date)$/.test(object.text)) return PLAIN_METHOD.test(name) || givenFixed();
     if (PLAIN_METHOD.test(name)) return true;
     if (/^(?:map|flatMap)$/.test(name) && isFunction(fn)) return this.returnsFixed(fn);
-    if (name === 'map' && fn?.type === 'identifier' && /^(?:Number|parseInt|parseFloat|Boolean)$/.test(fn.text)) return true;
+    if (name === 'map' && fn?.type === 'identifier' && !this.names.of(fn) && /^(?:Number|parseInt|parseFloat|Boolean)$/.test(fn.text)) return true;
     if (name === 'reduce' && isFunction(fn)) return !!args[1] && this.fixed(args[1]) && this.returnsFixed(fn);
     // `Array(n).fill('?')` has nothing of `n`.
     if (name === 'fill') return givenFixed() && (/^(?:new )?Array\(/.test(object?.text ?? '') || this.fixed(object));
     if (name === 'filter' && isFunction(fn) && this.checks.letsThrough(fn)) return true;
     if (!this.fixed(object)) return false;
-    return OWN_TEXT.test(name) || givenFixed() || (WITH_ARGUMENTS.test(name) && givenFixed());
+    return OWN_TEXT.test(name) || givenFixed();
   }
 
   /** The module and the function of `join(…)`, `path.join(…)`, `fs.promises.readdir(…)`; no module for a call of anything else. */
@@ -383,7 +419,7 @@ export function isFixedJsText(names: JsBindings, expression: SyntaxNode | null |
  * does a name another module offers. What is read from a file or the
  * environment, or a function of another module gives, is not.
  */
-export function isOwnJsText(names: JsBindings, expression: SyntaxNode | null | undefined, asked: 'path' | 'command' | 'page'): boolean {
+export function isOwnJsText(names: JsBindings, expression: SyntaxNode | null | undefined, asked: 'path' | 'command' | 'query' | 'page'): boolean {
   return new FixedText(names, asked).fixed(expression);
 }
 
