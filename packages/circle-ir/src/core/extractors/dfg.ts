@@ -2733,13 +2733,9 @@ function bashCallArgChains(
  * Build DFG for Rust code.
  */
 function buildRustDFG(tree: Tree, cache?: NodeCache): DFG {
-  const defs: DFGDef[] = [];
-  const uses: DFGUse[] = [];
-  let defIdCounter = 1;
-  const useIdCounter = 1;
-
   // Track definitions by variable name and scope for reaching definitions
   const scopeStack: Map<string, number>[] = [new Map()];
+  const flow: RustDataFlow = { defs: [], uses: [], scopeStack, seen: new Set() };
 
   // Find all function bodies
   const functions = findNodes(tree.rootNode, 'function_item');
@@ -2756,17 +2752,7 @@ function buildRustDFG(tree: Tree, cache?: NodeCache): DFG {
         if (param?.type === 'parameter') {
           const patternNode = param.childForFieldName('pattern');
           if (patternNode) {
-            const varName = getNodeText(patternNode);
-            const def: DFGDef = {
-              id: defIdCounter++,
-              variable: varName,
-              kind: 'param',
-              line: param.startPosition.row + 1,
-              column: param.startPosition.column,
-              expression: getNodeText(param),
-            };
-            defs.push(def);
-            currentScope(scopeStack).set(varName, def.id);
+            defineRustName(getNodeText(patternNode), 'param', param, getNodeText(param), flow);
           }
         }
       }
@@ -2775,7 +2761,7 @@ function buildRustDFG(tree: Tree, cache?: NodeCache): DFG {
     // Process function body
     const body = func.childForFieldName('body');
     if (body) {
-      processRustBlock(body, defs, uses, defIdCounter, useIdCounter, scopeStack);
+      processRustBlock(body, flow);
     }
 
     // Pop function scope
@@ -2783,107 +2769,91 @@ function buildRustDFG(tree: Tree, cache?: NodeCache): DFG {
   }
 
   // Build chains from defs and uses
+  const { defs, uses } = flow;
   const chains = computeChains(defs, uses);
 
   return { defs, uses, chains };
 }
 
+/** What is found in the functions of a Rust file, each definition and use under an id of its own. */
+interface RustDataFlow {
+  defs: DFGDef[];
+  uses: DFGUse[];
+  scopeStack: Map<string, number>[];
+  /** Where the uses found so far start: an argument in the value of a `let` is visited twice. */
+  seen: Set<number>;
+}
+
+function defineRustName(name: string, kind: DFGDef['kind'], at: Node, expression: string | undefined, flow: RustDataFlow): void {
+  const def: DFGDef = {
+    id: flow.defs.length + 1,
+    variable: name,
+    kind,
+    line: at.startPosition.row + 1,
+    column: at.startPosition.column,
+    expression,
+  };
+  flow.defs.push(def);
+  currentScope(flow.scopeStack).set(name, def.id);
+}
+
 /**
- * Process a Rust block and extract definitions and uses.
+ * Process a Rust block and extract definitions and uses. A `let`, a `=` and a
+ * call are handled when what stands in them is done: in `let name = name.trim()`
+ * the second `name` is the one from before.
  */
-function processRustBlock(
-  node: Node,
-  defs: DFGDef[],
-  uses: DFGUse[],
-  defIdCounter: number,
-  useIdCounter: number,
-  scopeStack: Map<string, number>[]
-): { defId: number; useId: number } {
-  walkTree(node, (child) => {
-    if (child.type === 'let_declaration') {
-      // Extract variable definition from let binding
-      const patternNode = child.childForFieldName('pattern');
-      const valueNode = child.childForFieldName('value');
-
-      if (patternNode) {
-        const varName = getNodeText(patternNode);
-        const def: DFGDef = {
-          id: defIdCounter++,
-          variable: varName,
-          kind: 'local',
-          line: child.startPosition.row + 1,
-          column: child.startPosition.column,
-          expression: valueNode ? getNodeText(valueNode) : undefined,
-        };
-        defs.push(def);
-        currentScope(scopeStack).set(varName, def.id);
-      }
-
-      // Extract uses from the value expression
-      if (valueNode) {
-        extractRustUses(valueNode, uses, useIdCounter, scopeStack);
-      }
-    } else if (child.type === 'assignment_expression') {
-      // Handle reassignment
-      const leftNode = child.childForFieldName('left');
-      const rightNode = child.childForFieldName('right');
-
-      if (leftNode && leftNode.type === 'identifier') {
-        const varName = getNodeText(leftNode);
-        const def: DFGDef = {
-          id: defIdCounter++,
-          variable: varName,
-          kind: 'local',
-          line: child.startPosition.row + 1,
-          column: child.startPosition.column,
-          expression: rightNode ? getNodeText(rightNode) : undefined,
-        };
-        defs.push(def);
-        currentScope(scopeStack).set(varName, def.id);
-      }
-
-      // Extract uses from right side
-      if (rightNode) {
-        extractRustUses(rightNode, uses, useIdCounter, scopeStack);
-      }
-    } else if (child.type === 'call_expression') {
-      // Extract uses from call arguments
-      const argsNode = child.childForFieldName('arguments');
-      if (argsNode) {
-        extractRustUses(argsNode, uses, useIdCounter, scopeStack);
-      }
+function processRustBlock(block: Node, flow: RustDataFlow): void {
+  const stack: Array<{ node: Node; isDone: boolean }> = [{ node: block, isDone: false }];
+  while (stack.length > 0) {
+    const { node, isDone } = stack.pop()!;
+    if (isDone) {
+      finishRustNode(node, flow);
+      continue;
     }
-  });
+    // A function in a function has parameters of its own, and its own turn.
+    if (node.type === 'function_item') continue;
+    if (/^(?:let_declaration|assignment_expression|call_expression)$/.test(node.type)) stack.push({ node, isDone: true });
+    for (let i = node.childCount - 1; i >= 0; i--) {
+      const child = node.child(i);
+      if (child) stack.push({ node: child, isDone: false });
+    }
+  }
+}
 
-  return { defId: defIdCounter, useId: useIdCounter };
+function finishRustNode(node: Node, flow: RustDataFlow): void {
+  if (node.type === 'call_expression') {
+    const args = node.childForFieldName('arguments');
+    if (args) extractRustUses(args, flow);
+    return;
+  }
+  const isLet = node.type === 'let_declaration';
+  const target = node.childForFieldName(isLet ? 'pattern' : 'left');
+  const value = node.childForFieldName(isLet ? 'value' : 'right');
+  if (value) extractRustUses(value, flow);
+  if (target && (isLet || target.type === 'identifier')) {
+    defineRustName(getNodeText(target), 'local', node, value ? getNodeText(value) : undefined, flow);
+  }
 }
 
 /**
  * Extract variable uses from a Rust expression.
  */
-function extractRustUses(
-  node: Node,
-  uses: DFGUse[],
-  useIdCounter: number,
-  scopeStack: Map<string, number>[]
-): number {
+function extractRustUses(node: Node, { uses, scopeStack, seen }: RustDataFlow): void {
   walkTree(node, (child) => {
-    if (child.type === 'identifier') {
-      const varName = getNodeText(child);
-      // Skip keywords and type names (simple heuristic: starts with uppercase = type)
-      if (varName.length > 0 && !isRustKeyword(varName) && varName[0] === varName[0].toLowerCase()) {
-        const defId = findReachingDef(varName, scopeStack);
-        uses.push({
-          id: useIdCounter++,
-          variable: varName,
-          line: child.startPosition.row + 1,
-          column: child.startPosition.column,
-          def_id: defId,
-        });
-      }
+    if (child.type !== 'identifier' || seen.has(child.startIndex)) return;
+    const varName = getNodeText(child);
+    // Skip keywords and type names (simple heuristic: starts with uppercase = type)
+    if (varName.length > 0 && !isRustKeyword(varName) && varName[0] === varName[0].toLowerCase()) {
+      seen.add(child.startIndex);
+      uses.push({
+        id: uses.length + 1,
+        variable: varName,
+        line: child.startPosition.row + 1,
+        column: child.startPosition.column,
+        def_id: findReachingDef(varName, scopeStack),
+      });
     }
   });
-  return useIdCounter;
 }
 
 /**
