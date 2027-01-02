@@ -253,6 +253,7 @@ import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-wit
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
+import { FastapiCorsAllowListPass } from './analysis/passes/fastapi-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -378,6 +379,8 @@ export interface AnalyzerOptions {
   djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
+  /** Opt into fastapi-cors-allow-list (pass 149, CWE-942). Default: false. */
+  fastapiCorsAllowList?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1955,6 +1958,9 @@ async function analyzeFile(
   }
   if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
     pipeline.add(new SpringHandlerWithoutAuthPass());
+  }
+  if (options.fastapiCorsAllowList === true && !disabledPasses.has('fastapi-cors-allow-list')) {
+    pipeline.add(new FastapiCorsAllowListPass());
   }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
