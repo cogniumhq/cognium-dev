@@ -5,7 +5,7 @@ import {
   TEXT, TEXTS, TRUSTED, binary, bounded, constant, convert, fullRange, joinValues,
   type IntType, type IntValue, type Value,
 } from './values.js';
-import { RangeWalker, operatorOf, parts, type Branches, type Env } from './walker.js';
+import { RangeWalker, declarations, operatorOf, parts, type Branches, type Env } from './walker.js';
 
 const INT_TYPES: Readonly<Record<string, IntType>> = {
   u8: { width: 8, signed: false }, u16: { width: 16, signed: false }, u32: { width: 32, signed: false },
@@ -15,6 +15,7 @@ const INT_TYPES: Readonly<Record<string, IntType>> = {
 };
 /** Casts to these are reported (#2058). */
 const NARROW_TYPES: ReadonlySet<string> = new Set(['u8', 'u16', 'u32', 'i8', 'i16', 'i32', 'usize', 'isize']);
+const FILE_ITEMS: ReadonlySet<string> = new Set(['struct_item', 'const_item']);
 const EXTRACTORS: ReadonlySet<string> = new Set(['Query', 'Path', 'Form', 'Json']);
 const TEXT_TYPES: ReadonlySet<string> = new Set(['String', 'str', 'Cow']);
 const MAP_TYPES: ReadonlySet<string> = new Set(['HashMap', 'BTreeMap', 'IndexMap']);
@@ -93,7 +94,7 @@ export class RustRangeWalker extends RangeWalker {
   };
 
   /** Notes the structs of the file before its functions are read. */
-  struct(node: Node): void {
+  private struct(node: Node): void {
     const body = node.childForFieldName('body');
     const name = node.childForFieldName('name')?.text;
     if (!name || body?.type !== 'field_declaration_list') return;
@@ -104,6 +105,13 @@ export class RustRangeWalker extends RangeWalker {
       if (field && type) fields.set(field.text, type);
     }
     this.structs.set(name, fields);
+  }
+
+  readFile(root: Node): void {
+    const { functions, others } = declarations(root, FILE_ITEMS);
+    others.filter((n) => n.type === 'struct_item').forEach((s) => this.struct(s));
+    others.filter((n) => n.type === 'const_item').forEach((c) => this.visit(c));
+    functions.forEach((f) => this.readFunction(f));
   }
 
   protected function(node: Node): void {
