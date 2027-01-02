@@ -304,6 +304,7 @@ import { pythonHarmlessCalls } from './analysis/python-harmless-calls.js';
 import { judgeRenderedViews, lowerPathsToUnreadViews } from './analysis/js-rendered-views.js';
 import { dropGoHarmlessSinks, goHarmlessCalls } from './analysis/go-harmless-calls.js';
 import { goHostEncoderRows } from './analysis/go-encoded-host.js';
+import { goFixedRequestRows } from './analysis/go-request-address.js';
 import { jsHtmlEncoderUncovered } from './analysis/js-html-encoder-context.js';
 import { jsHostAllowlistSanitizers } from './analysis/js-host-allowlist.js';
 import type { SinkFilterResult } from './analysis/passes/sink-filter-pass.js';
@@ -1799,6 +1800,7 @@ async function analyzeFile(
     jsNames && jsLineValues(tree.rootNode),
     rawQueryText(tree.rootNode, language),
     jsHtmlEncoderCalls,
+    goFixedRequestRows(tree.rootNode, code, language),
   ));
   pipeline.add(new ConstantPropagationPass(tree));
   pipeline.add(new LanguageSourcesPass(storedContent, jsNames && jsHostAllowlistSanitizers(tree.rootNode, code, jsNames)));
