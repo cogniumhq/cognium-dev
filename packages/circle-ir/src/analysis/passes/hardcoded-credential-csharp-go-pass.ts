@@ -31,114 +31,147 @@ const ACTIONS = new Set([
 ]);
 const TRANSLATIONS = new Set(['i18n', 'l10n', 'locales', 'locale', 'lang', 'langs', 'translations', 'translation', 'messages']);
 
+const WHITESPACE = new Set([' ', String.fromCharCode(9), String.fromCharCode(13), String.fromCharCode(10)]);
+
+/** Cursor over C# or Go source text. */
+class SourceCursor {
+  i = 0;
+  line = 1;
+  constructor(readonly code: string) {}
+
+  advance(): void {
+    if (this.code[this.i] === '\n') this.line++;
+    this.i++;
+  }
+}
+
+function skipBlockComment(cur: SourceCursor): void {
+  const code = cur.code;
+  cur.advance(); cur.advance();
+  let depth = 1;
+  while (cur.i < code.length && depth > 0) {
+    if (code[cur.i] === '/' && code[cur.i + 1] === '*') { cur.advance(); cur.advance(); depth++; }
+    else if (code[cur.i] === '*' && code[cur.i + 1] === '/') { cur.advance(); cur.advance(); depth--; }
+    else cur.advance();
+  }
+}
+
+function readString(cur: SourceCursor, go: boolean, c: string, out: Token[]): boolean {
+  const code = cur.code;
+  const start = cur.i;
+  const at = cur.line;
+  // C# string prefixes: @"...", $"...", $@"...", @$"...".
+  let prefixEnd = cur.i;
+  let verbatim = false;
+  let interpolated = false;
+  if (!go && (c === '@' || c === '$')) {
+    while (code[prefixEnd] === '@' || code[prefixEnd] === '$') {
+      if (code[prefixEnd] === '@') verbatim = true; else interpolated = true;
+      prefixEnd++;
+    }
+  }
+  const quoteAt = prefixEnd;
+  const q = code[quoteAt];
+  if (q === '"' || (q === '\x60' && go && quoteAt === cur.i)) {
+    cur.i = quoteAt;
+    let rawCount = 0;
+    if (!go && !verbatim && code.startsWith('"""', cur.i)) {
+      rawCount = 3;
+      while (code[cur.i + rawCount] === '"') rawCount++;
+    }
+    if (rawCount > 0) { for (let k = 0; k < rawCount; k++) cur.advance(); }
+    else cur.advance();
+    const bodyStart = cur.i;
+    let bodyEnd = -1;
+    while (cur.i < code.length) {
+      if (rawCount > 0) {
+        if (code[cur.i] === '"') {
+          let count = 0;
+          while (code[cur.i + count] === '"') count++;
+          if (count >= rawCount) {
+            bodyEnd = cur.i;
+            for (let k = 0; k < count; k++) cur.advance();
+            break;
+          }
+          for (let k = 0; k < count; k++) cur.advance();
+          continue;
+        }
+      } else if (code[cur.i] === q) {
+        if (verbatim && code[cur.i + 1] === '"') { cur.advance(); cur.advance(); continue; }
+        bodyEnd = cur.i;
+        cur.advance();
+        break;
+      } else if (code[cur.i] === '\\' && !verbatim && q !== '\x60') {
+        cur.advance();
+        if (cur.i >= code.length) break;
+      } else if (code[cur.i] === '\n' && !verbatim && q !== '\x60') {
+        break;
+      }
+      cur.advance();
+    }
+    let value = bodyEnd >= 0 ? code.slice(bodyStart, bodyEnd) : '';
+    if (verbatim) value = value.split('""').join('"');
+    out.push({ kind: bodyEnd >= 0 && !interpolated ? 'str' : 'other', text: value, line: at, start });
+    return true;
+  }
+
+  return false;
+}
+
+function readCharacter(cur: SourceCursor, out: Token[]): void {
+  const code = cur.code;
+  const start = cur.i;
+  const at = cur.line;
+  cur.advance();
+  while (cur.i < code.length && code[cur.i] !== '\n') {
+    if (code[cur.i] === '\\') { cur.advance(); if (cur.i < code.length && code[cur.i] !== '\n') cur.advance(); continue; }
+    if (code[cur.i] === "'") { cur.advance(); break; }
+    cur.advance();
+  }
+  out.push({ kind: 'other', text: '', line: at, start });
+  return;
+}
+
 function tokenize(code: string, go: boolean): Token[] {
   const out: Token[] = [];
-  let i = 0;
-  let line = 1;
-  const advance = (): void => {
-    if (code[i] === '\n') line++;
-    i++;
-  };
-  while (i < code.length) {
-    const c = code[i]!;
-    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { advance(); continue; }
-    const start = i;
-    const at = line;
-    if (c === '/' && code[i + 1] === '/') {
-      while (i < code.length && code[i] !== '\n') advance();
-      continue;
-    }
-    if (c === '/' && code[i + 1] === '*') {
-      advance(); advance();
-      let depth = 1;
-      while (i < code.length && depth > 0) {
-        if (code[i] === '/' && code[i + 1] === '*') { advance(); advance(); depth++; }
-        else if (code[i] === '*' && code[i + 1] === '/') { advance(); advance(); depth--; }
-        else advance();
-      }
-      continue;
-    }
-
-    // C# string prefixes: @"...", $"...", $@"...", @$"...".
-    let prefixEnd = i;
-    let verbatim = false;
-    let interpolated = false;
-    if (!go && (c === '@' || c === '$')) {
-      while (code[prefixEnd] === '@' || code[prefixEnd] === '$') {
-        if (code[prefixEnd] === '@') verbatim = true; else interpolated = true;
-        prefixEnd++;
-      }
-    }
-    const quoteAt = prefixEnd;
-    const q = code[quoteAt];
-    if (q === '"' || (q === '\x60' && go && quoteAt === i)) {
-      i = quoteAt;
-      let rawCount = 0;
-      if (!go && !verbatim && code.startsWith('"""', i)) {
-        rawCount = 3;
-        while (code[i + rawCount] === '"') rawCount++;
-      }
-      if (rawCount > 0) { for (let k = 0; k < rawCount; k++) advance(); }
-      else advance();
-      const bodyStart = i;
-      let bodyEnd = -1;
-      while (i < code.length) {
-        if (rawCount > 0) {
-          if (code[i] === '"') {
-            let count = 0;
-            while (code[i + count] === '"') count++;
-            if (count >= rawCount) {
-              bodyEnd = i;
-              for (let k = 0; k < count; k++) advance();
-              break;
-            }
-            for (let k = 0; k < count; k++) advance();
-            continue;
-          }
-        } else if (code[i] === q) {
-          if (verbatim && code[i + 1] === '"') { advance(); advance(); continue; }
-          bodyEnd = i;
-          advance();
-          break;
-        } else if (code[i] === '\\' && !verbatim && q !== '\x60') {
-          advance();
-          if (i >= code.length) break;
-        } else if (code[i] === '\n' && !verbatim && q !== '\x60') {
-          break;
-        }
-        advance();
-      }
-      let value = bodyEnd >= 0 ? code.slice(bodyStart, bodyEnd) : '';
-      if (verbatim) value = value.split('""').join('"');
-      out.push({ kind: bodyEnd >= 0 && !interpolated ? 'str' : 'other', text: value, line: at, start });
-      continue;
-    }
-
-    if (c === "'") {
+  const cur = new SourceCursor(code);
+  const advance = (): void => cur.advance();
+  while (cur.i < code.length) {
+    const c = code[cur.i]!;
+    if (WHITESPACE.has(c)) {
       advance();
-      while (i < code.length && code[i] !== '\n') {
-        if (code[i] === '\\') { advance(); if (i < code.length && code[i] !== '\n') advance(); continue; }
-        if (code[i] === "'") { advance(); break; }
-        advance();
-      }
-      out.push({ kind: 'other', text: '', line: at, start });
+      continue;
+    }
+    const start = cur.i;
+    const at = cur.line;
+    if (c === '/' && code[cur.i + 1] === '/') {
+      while (cur.i < code.length && code[cur.i] !== '\n') advance();
+      continue;
+    }
+    if (c === '/' && code[cur.i + 1] === '*') {
+      skipBlockComment(cur);
+      continue;
+    }
+    if (readString(cur, go, c, out)) continue;
+    if (c === "'") {
+      readCharacter(cur, out);
       continue;
     }
     if (isStart(c)) {
-      advance();
-      while (i < code.length && isPart(code[i])) advance();
-      out.push({ kind: 'id', text: code.slice(start, i), line: at, start });
+      cur.advance();
+      while (cur.i < code.length && isPart(code[cur.i])) cur.advance();
+      out.push({ kind: 'id', text: code.slice(start, cur.i), line: at, start });
       continue;
     }
     if (c >= '0' && c <= '9') {
-      advance();
-      while (i < code.length && isPart(code[i])) advance();
-      out.push({ kind: 'other', text: code.slice(start, i), line: at, start });
+      cur.advance();
+      while (cur.i < code.length && isPart(code[cur.i])) cur.advance();
+      out.push({ kind: 'other', text: code.slice(start, cur.i), line: at, start });
       continue;
     }
-    const multi = MULTI.find((m) => code.startsWith(m, i));
+    const multi = MULTI.find((m) => code.startsWith(m, cur.i));
     const text = multi ?? c;
-    i += text.length;
+    cur.i += text.length;
     out.push({ kind: 'punct', text, line: at, start });
   }
   return out;
