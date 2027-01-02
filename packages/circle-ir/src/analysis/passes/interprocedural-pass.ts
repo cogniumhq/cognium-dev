@@ -13,7 +13,7 @@
  * Depends on: sink-filter, constant-propagation, taint-propagation
  */
 
-import { makeJavaParamReach } from '../java-param-reach.js';
+import { javaParametersHandedAValue, makeJavaParamReach } from '../java-param-reach.js';
 import type { TaintSink, TaintFlowInfo, InterproceduralInfo, TypeInfo, MethodInfo, CircleIR } from '../../types/index.js';
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import { CSharpCredit } from './csharp-sanitizer-credit.js';
@@ -206,7 +206,11 @@ export class InterproceduralPass implements AnalysisPass<InterproceduralPassResu
               continue;
             }
             // Java: nor does a sink whose arguments read nothing the parameter gave.
-            if (javaParamReach && !javaParamReach(method, edge.taintedArgs, sink)) continue;
+            // `run("date", n)` hands nothing to the first parameter.
+            if (javaParamReach) {
+              const handed = javaParametersHandedAValue(graph.ir.calls, edge.callLine, method);
+              if (handed === null || !javaParamReach(method, handed, sink)) continue;
+            }
             // A callee sink whose arguments are built from literals alone
             // (`console.error(bold('═══'))`, `console.error(colors.red('Error: …'))`)
             // receives nothing from the tainted parameter (dogfood 2026-11-02).
