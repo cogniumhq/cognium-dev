@@ -26,7 +26,7 @@
  *  19. UnusedVariablePass      — local variable declared but value never read (CWE-561)
  *  20. DependencyFanOutPass    — module imports 20+ other modules (architecture smell)
  *  21. StaleDocRefPass         — doc comment references unknown symbol (CWE: none)
- *  22. InfiniteLoopPass        — loops with no reachable exit edge (CWE-835)
+ *  22. InfiniteLoopPass        — loops that nothing ends (CWE-835)
  *  23. DeepInheritancePass     — class inheritance depth > 5 (CWE-1086)
  *  24. RedundantLoopPass       — loop-invariant .length/.size()/Math.* (CWE-1050)
  *  25. UnboundedCollectionPass — collection grows in loop with no size limit (CWE-770)
@@ -1943,7 +1943,7 @@ async function analyzeFile(
   if (!disabledPasses.has('unused-variable'))       pipeline.add(new UnusedVariablePass());
   if (!disabledPasses.has('dependency-fan-out'))    pipeline.add(new DependencyFanOutPass(passOpts.dependencyFanOut));
   if (!disabledPasses.has('stale-doc-ref'))         pipeline.add(new StaleDocRefPass());
-  if (!disabledPasses.has('infinite-loop'))         pipeline.add(new InfiniteLoopPass());
+  if (!disabledPasses.has('infinite-loop'))         pipeline.add(new InfiniteLoopPass(tree.rootNode));
   if (!disabledPasses.has('deep-inheritance'))      pipeline.add(new DeepInheritancePass());
   if (!disabledPasses.has('redundant-loop-computation')) pipeline.add(new RedundantLoopPass());
   if (!disabledPasses.has('unbounded-collection'))  pipeline.add(new UnboundedCollectionPass(passOpts.unboundedCollection));
