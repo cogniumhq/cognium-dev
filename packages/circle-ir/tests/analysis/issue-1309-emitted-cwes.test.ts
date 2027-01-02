@@ -12,8 +12,7 @@ import {
 /** Pinned 2026-12-10 from docs/PASSES.md shipped rows (regenerate when PASSES.md CWE columns change). */
 const PINNED_SHIPPED_PASS_CWES = [
   'CWE-22', 'CWE-78', 'CWE-79', 'CWE-89', 'CWE-90', 'CWE-94', 'CWE-113', 'CWE-117', 'CWE-134',
-  'CWE-200', 'CWE-209', 'CWE-252', 'CWE-256', 'CWE-261', 'CWE-295', 'CWE-306', 'CWE-321', 'CWE-326', 'CWE-327',
-  'CWE-328', 'CWE-329', 'CWE-330', 'CWE-346', 'CWE-347', 'CWE-352', 'CWE-390', 'CWE-396', 'CWE-434',
+  'CWE-190', 'CWE-200', 'CWE-209', 'CWE-252', 'CWE-256', 'CWE-261', 'CWE-295', 'CWE-306', 'CWE-321', 'CWE-326', 'CWE-327', 'CWE-328', 'CWE-329', 'CWE-330', 'CWE-346', 'CWE-347', 'CWE-352', 'CWE-390', 'CWE-396', 'CWE-400', 'CWE-434',
   'CWE-476', 'CWE-494', 'CWE-501', 'CWE-502', 'CWE-523', 'CWE-524', 'CWE-532', 'CWE-561', 'CWE-601',
   'CWE-611',
   'CWE-613', 'CWE-614', 'CWE-639', 'CWE-643', 'CWE-668', 'CWE-672', 'CWE-675', 'CWE-770', 'CWE-772',

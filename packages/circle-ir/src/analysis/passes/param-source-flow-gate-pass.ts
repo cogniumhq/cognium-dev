@@ -46,11 +46,12 @@
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { InterproceduralPassResult } from './interprocedural-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
-import type { MethodInfo, TaintFlowInfo, TaintSource, TypeInfo } from '../../types/index.js';
+import type { CallInfo, MethodInfo, TaintFlowInfo, TaintSource, TypeInfo } from '../../types/index.js';
 import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-params.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
 import { onlyBindsParameters } from '../bound-query.js';
 import type { JsFixedArgument } from '../js-fixed-text.js';
+import type { JsInMemoryMapWrite } from '../js-in-memory-map.js';
 import { PythonDerivedArguments } from '../python-derived-arguments.js';
 import { isRustChannelEntry } from '../rust-channel-entry.js';
 
@@ -318,87 +319,6 @@ function isExportedShellIntakeHandler(
   return new RegExp(`\\b${esc}\\b`).test(sinkLine);
 }
 
-/** Module-scope bindings initialized with `new Map(…)` (#2064). */
-function moduleLevelMapReceiverNames(lines: string[]): Set<string> {
-  const names = new Set<string>();
-  for (const line of lines) {
-    if (/^\s/.test(line)) continue;
-    const m = line.match(/^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+Map\b/);
-    if (m) names.add(m[1]!);
-  }
-  return names;
-}
-
-/** Identifier receiver immediately before `.set(` on this sink line (linear scan). */
-function mapSetCallReceiver(sinkLine: string): string | undefined {
-  const setAt = sinkLine.indexOf('.set');
-  if (setAt < 0) return undefined;
-  let end = setAt;
-  while (end > 0 && /\s/.test(sinkLine[end - 1]!)) end--;
-  let start = end;
-  while (start > 0 && /[\w$]/.test(sinkLine[start - 1]!)) start--;
-  let prev = start;
-  while (prev > 0 && /\s/.test(sinkLine[prev - 1]!)) prev--;
-  if (prev > 0 && sinkLine[prev - 1] === '.') return undefined;
-  const recv = sinkLine.slice(start, end);
-  return /^[A-Za-z_$][\w$]*$/.test(recv) ? recv : undefined;
-}
-
-/** Second `.set(` argument when it is a lone identifier (linear paren scan). */
-function mapSetSecondArgumentIdentifier(sinkLine: string): string | undefined {
-  const setAt = sinkLine.indexOf('.set');
-  if (setAt < 0) return undefined;
-  const open = sinkLine.indexOf('(', setAt);
-  if (open < 0) return undefined;
-  let depth = 0;
-  let close = -1;
-  for (let i = open; i < sinkLine.length; i++) {
-    const ch = sinkLine[i]!;
-    if (ch === '(') depth++;
-    else if (ch === ')') {
-      depth--;
-      if (depth === 0) {
-        close = i;
-        break;
-      }
-    }
-  }
-  if (close < 0) return undefined;
-  const inner = sinkLine.slice(open + 1, close);
-  const comma = inner.indexOf(',');
-  if (comma < 0) return undefined;
-  let rest = inner.slice(comma + 1);
-  let i = 0;
-  while (i < rest.length && /\s/.test(rest[i]!)) i++;
-  rest = rest.slice(i);
-  const head = rest.match(/^([A-Za-z_$][\w$]*)/);
-  if (!head) return undefined;
-  const after = rest.slice(head[0].length);
-  if (after.length > 0 && /^[\w$]/.test(after[0]!)) return undefined;
-  return head[1];
-}
-
-/**
- * cognium-dev#2064 — `cache.set(key, param)` on a module `Map` is in-memory storage,
- * not HTTP cache poisoning; CVE-intake shapes still build an object or use `cache.fetch`.
- */
-function isBareParamMapSetCachePoisoning(
-  f: TaintFlowInfo,
-  method: MethodInfo,
-  language: string,
-  lines: string[],
-): boolean {
-  if (f.source_type !== 'interprocedural_param' || f.sink_type !== 'cache_poisoning') return false;
-  if (language !== 'javascript' && language !== 'typescript') return false;
-  const formals = new Set(method.parameters.map((p) => p.name));
-  const sinkLine = lines[f.sink_line - 1] ?? '';
-  const recv = mapSetCallReceiver(sinkLine);
-  if (!recv || !moduleLevelMapReceiverNames(lines).has(recv)) return false;
-  const second = mapSetSecondArgumentIdentifier(sinkLine);
-  if (!second || !formals.has(second)) return false;
-  return f.path.some((step) => step.variable === second);
-}
-
 function isRustJsonYamlInteropDeserParam(
   f: TaintFlowInfo,
   lines: string[],
@@ -438,6 +358,29 @@ const FIELD_CARRIED_SOURCE = /constructor-injected field|returns tainted field/;
 interface RealFedParams {
   params: Set<string>;
   classes: Set<string>;
+}
+
+/** `self`, `&self`, `&mut self`, `cls`: in the signature, and not among the arguments of a call. */
+const OWN_OBJECT = /^(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self$|^cls$/;
+/** `cmd=value`: a Python argument given by name. */
+const BY_NAME = /^([\p{L}_][\p{L}\p{N}_]*)\s*=(?!=)\s*/u;
+/** How many helpers, one calling the next, a value is followed through. */
+const MAX_HELPERS = 6;
+
+/** Does a call in `fed` give the parameter at `pos` of `m` (declared in `owner`) a value of the request? */
+function isFedParameter(fed: RealFedParams, m: MethodInfo, owner: TypeInfo | null, pos: number): boolean {
+  // A constructor is invoked through its class name (`new C(…)`, `C(…)`).
+  const isCtor = (m.name === 'constructor' || m.name === '__init__') && !!owner;
+  const callee = isCtor && owner ? owner.name : m.name;
+  // A module-level function or a constructor is called without a
+  // receiver; a class method is reached through one (`svc.run(x)`). Each
+  // matches its own call shape only: a bare `send(req.query.m)` does not
+  // run `Mailer.prototype.send`, and `res.send(…)` does not run a
+  // module-level `function send`.
+  const viaReceiver = !isCtor && !!owner && owner.name !== '<module>';
+  const key = `${viaReceiver ? 'm' : 'f'}:${callee}:`;
+  const own = owner !== null && owner.name !== '<module>' && OWN_OBJECT.test(m.parameters[0]?.name ?? '') ? 1 : 0;
+  return fed.params.has(`${key}${pos - own}`) || fed.params.has(`${key}${m.parameters[pos]?.name}`);
 }
 
 /**
@@ -489,7 +432,7 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
     const read = /^([\w$.]+?)(?:\(\))? in /.exec(s.location ?? '')?.[1];
     if (read && read.includes('.')) inlineReads.set(s.line, [...(inlineReads.get(s.line) ?? []), read]);
   }
-  const tainted = graph.propagateTaintedDefIds(seeds);
+  let tainted = graph.propagateTaintedDefIds(seeds);
   // Sanitizer calls by line, as the bare method name (`shlex.quote()` -> `quote`).
   const sanitizerNames = new Map<number, string[]>();
   if (ctx.hasResult('sink-filter')) {
@@ -501,15 +444,20 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
   // Python: names a function builds from what it read (`q = data.get("q")`,
   // `host = raw.strip()`). The DFG has no chain for them, so the text of the
   // function is followed instead.
-  const derived = ctx.language === 'python'
-    ? new PythonDerivedArguments(ctx.code, l => sanitizerNames.get(l) ?? []) : undefined;
-  const isDerived = (name: string, method: MethodInfo, line: number): boolean => {
+  const python = ctx.language === 'python';
+  const readPython = (): PythonDerivedArguments | undefined =>
+    python ? new PythonDerivedArguments(ctx.code, l => sanitizerNames.get(l) ?? []) : undefined;
+  let derived = readPython();
+  const isDerived = (expr: string, variable: string | null | undefined, method: MethodInfo, line: number): boolean => {
+    if (!derived) return false;
     const seeds = new Map([...boundLines].filter(([, at]) => at.has(method)).map(([v, at]) => [v, at.get(method)!]));
-    return seeds.size > 0 && !!derived?.holds(method.start_line, line, seeds, name);
+    if (seeds.size === 0) return false;
+    return variable ? derived.holds(method.start_line, line, seeds, variable)
+      : derived.holdsIn(method.start_line, line, seeds, expr);
   };
   const classNames = new Set(graph.ir.types.map(t => t.name));
   const functionNames = new Set(graph.ir.types.flatMap(t => t.methods.map(m => m.name)));
-  for (const call of graph.ir.calls) {
+  const feedFrom = (calls: readonly CallInfo[]): void => { for (const call of calls) {
     const line = call.location.line;
     const uses = graph.usesAtLine(line).filter(u => u.def_id !== null && tainted.has(u.def_id));
     const reads = inlineReads.get(line) ?? [];
@@ -520,7 +468,7 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
       !sanitizersHere.some(n => expr.includes(`${n}(`)) && (
       (!!variable && !!boundVars.get(variable)?.has(callMethod)) ||
       reads.some(r => expr.includes(r)) ||
-      (!!variable && !!callMethod && isDerived(variable, callMethod, line)) ||
+      (!!callMethod && isDerived(expr, variable, callMethod, line)) ||
       // The argument's own identifiers, not those of a sibling argument.
       uses.some(u => identifierRe(u.variable).test(expr)));
     // A local function handed over by reference to a call that runs it
@@ -538,16 +486,44 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
         callbackPos = arg.position;
         continue;
       }
-      if (!isFed(expr, arg.variable)) continue;
+      const byName = python ? BY_NAME.exec(expr) : null;
+      if (!isFed(byName ? expr.slice(byName[0].length) : expr, arg.variable)) continue;
       // `res.send(req.query.m)` is a call on another object; it feeds a
       // class method named `send`, never a module-level `function send`.
-      out.params.add(`${call.receiver ? 'm' : 'f'}:${call.method_name}:${arg.position}`);
+      out.params.add(`${call.receiver ? 'm' : 'f'}:${call.method_name}:${byName ? byName[1] : arg.position}`);
       if (classNames.has(call.method_name)) out.classes.add(call.method_name);
       if (callbackName !== null) {
         const pos = arg.position - callbackPos - 1 - (skipAfterCallback ?? 0);
         if (pos >= 0) out.params.add(`f:${callbackName}:${pos}`);
       }
     }
+  } };
+  feedFrom(graph.ir.calls);
+
+  // A parameter that is fed is a source for the calls its own function makes
+  // (`def pass_(t): run(t)`).
+  const known = new Set<string>();
+  for (let depth = 1; depth < MAX_HELPERS; depth++) {
+    let grew = false;
+    for (const owner of graph.ir.types) {
+      for (const m of owner.methods) {
+        for (const [pos, p] of m.parameters.entries()) {
+          const key = `${m.start_line}:${m.name}:${pos}`;
+          if (known.has(key) || !isFedParameter(out, m, owner, pos)) continue;
+          known.add(key);
+          grew = true;
+          for (const d of graph.defsByVar.get(p.name) ?? []) {
+            if (d.kind === 'param' && enclosingMethod(allMethods, d.line) === m) seeds.add(d.id);
+          }
+          const at = boundLines.get(p.name) ?? new Map<MethodInfo | undefined, number>();
+          boundLines.set(p.name, at.set(m, m.start_line));
+        }
+      }
+    }
+    if (!grew) break;
+    tainted = graph.propagateTaintedDefIds(seeds);
+    derived = readPython();
+    feedFrom(graph.ir.calls);
   }
   return out;
 }
@@ -556,7 +532,12 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
   readonly name = 'param-source-flow-gate';
   readonly category = 'security' as const;
 
-  constructor(private readonly keepParamSourcedFlows: boolean, private readonly jsFixedArgument?: JsFixedArgument) {}
+  constructor(
+    private readonly keepParamSourcedFlows: boolean,
+    private readonly jsFixedArgument?: JsFixedArgument,
+    /** JS/TS: is a `set` on this row (from 0) one of a Map in memory (#2064, #2095)? */
+    private readonly jsInMemoryMapWrite?: JsInMemoryMapWrite,
+  ) {}
 
   run(ctx: PassContext): ParamSourceFlowGateResult {
     const result: ParamSourceFlowGateResult = { applied: false, dropped: 0, droppedBySinkType: {} };
@@ -655,17 +636,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       if (fed.params.size === 0) return false;
       let owner = owners.get(m);
       if (owner === undefined) owners.set(m, owner = ctx.graph.ir.types.find(t => t.methods.includes(m)) ?? null);
-      // A constructor is invoked through its class name (`new C(…)`, `C(…)`).
-      const isCtor = (m.name === 'constructor' || m.name === '__init__') && !!owner;
-      const callee = isCtor && owner ? owner.name : m.name;
-      // A module-level function or a constructor is called without a
-      // receiver; a class method is reached through one (`svc.run(x)`). Each
-      // matches its own call shape only: a bare `send(req.query.m)` does not
-      // run `Mailer.prototype.send`, and `res.send(…)` does not run a
-      // module-level `function send`.
-      const viaReceiver = !isCtor && !!owner && owner.name !== '<module>';
-      const feeds = (pos: number): boolean =>
-        fed!.params.has(`${viaReceiver ? 'm' : 'f'}:${callee}:${pos}`);
+      const feeds = (pos: number): boolean => isFedParameter(fed!, m, owner ?? null, pos);
       // When the flow's first step names a parameter, only that parameter
       // counts: every parameter shares the signature line, and `f(a, b)`
       // called as `f(req.query.a, 'x')` does not feed `b`.
@@ -713,7 +684,9 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
           // cognium-dev #900: library entry points that write caller-controlled
           // values into a shared cache (CWE-524) are real defects, not speculative
           // prompt/SSRF mirrors — keep the default path without speculativeParamSources.
-          (f.sink_type === 'cache_poisoning' && !isBareParamMapSetCachePoisoning(f, m, ctx.language, lines)) ||
+          // A Map in memory that a parameter is written to is ordinary bookkeeping
+          // (#2064, #2095); request data written to one is kept above and as a real source.
+          (f.sink_type === 'cache_poisoning' && !this.jsInMemoryMapWrite?.(f.sink_line - 1)) ||
           (m !== undefined && isExportedShellIntakeHandler(m, f, ctx.language, lines))
           );
         }

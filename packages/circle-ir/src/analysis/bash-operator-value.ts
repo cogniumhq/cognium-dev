@@ -64,6 +64,9 @@ interface Parts { names: string[]; unknown: boolean; machine: boolean }
 const ALL_ARGUMENTS = '@';
 const inFunction = (fn: string | null | undefined, name: string): string => `${fn ?? ''}\u0000${name}`;
 
+/** How the names of the script's own arguments start. */
+const OF_THE_SCRIPT = inFunction(null, '');
+
 /** What `$handler "$data"` hands over: any function of the file may get it. */
 const DISPATCHED = inFunction(null, 'dispatched');
 
@@ -164,6 +167,13 @@ function partsOf(text: string, fn: string | null | undefined, out: Parts = { nam
   return out;
 }
 
+/** The name whose value `text` is, with nothing added: `$1`, `"$x"`, `"${x}"`. */
+function copiedName(text: string, fn: string | null | undefined): string | undefined {
+  const m = /^"?\$(?:\{(\w+)\}|([1-9]|[A-Za-z_]\w*))"?$/.exec(text.trim());
+  const name = m?.[1] ?? m?.[2];
+  return name !== undefined && /^[1-9]/.test(name) ? inFunction(fn, name) : name;
+}
+
 const ASSIGNMENT_RE = /(?<![\w$.\-/{])([A-Za-z_]\w*)(?:\[[^\]\n]{0,80}\])?\+?=(?!=)/g;
 const FOR_RE = /\bfor[ \t]+([A-Za-z_]\w*)(?:[ \t]+in\b([^;\n]*))?/g;
 
@@ -174,6 +184,8 @@ export class BashOperatorValues {
   private readonly foreign = new Set<string>();
   private readonly local = new Set<string>();
   private readonly written = new Set<string>();
+  /** Names given another one's value as it is: `x="$1"`. */
+  private readonly copyOf = new Map<string, Set<string>>();
   private readonly functions = new Map<string, { from: number; to: number; renumbers: boolean }>();
   /** Any variable may have been written in a way that is not seen. */
   private unknownWrites = false;
@@ -203,6 +215,17 @@ export class BashOperatorValues {
     return this.known(text, fn, true);
   }
 
+  /** Is `text` one argument of the script as it came, also under another name (`x="$1"`)? */
+  isWholeArgument(text: string, fn: string | null | undefined): boolean {
+    const seen = new Set([copiedName(text, fn)]);
+    for (const n of seen) {
+      if (n === undefined) continue;
+      if (n.startsWith(OF_THE_SCRIPT) && /^[1-9]\d*$/.test(n.slice(OF_THE_SCRIPT.length))) return true;
+      for (const from of this.copyOf.get(n) ?? []) seen.add(from);
+    }
+    return false;
+  }
+
   /** Is `text` made of `name`, also over other names? In a loop the next round reads what this one wrote. */
   readsName(text: string, fn: string | null | undefined, name: string): boolean {
     const seen = new Set(partsOf(text, fn).names);
@@ -227,6 +250,11 @@ export class BashOperatorValues {
     if (parts.unknown) this.foreign.add(name);
     if (parts.machine) this.local.add(name);
     this.make(name, parts.names);
+    const copied = copiedName(text, fn);
+    if (copied === undefined) return;
+    const from = this.copyOf.get(name);
+    if (from) from.add(copied);
+    else this.copyOf.set(name, new Set([copied]));
   }
 
   private make(name: string, from: readonly string[]): void {

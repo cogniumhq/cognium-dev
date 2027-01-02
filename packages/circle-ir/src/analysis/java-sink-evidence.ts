@@ -119,8 +119,6 @@ function isFixedText(arg: ArgumentInfo | undefined, facts: JavaFileFacts, line: 
   const expr = arg?.expression ?? '';
   if (!expr || expr.length > 2000) return false;
   const bare = expr.replace(/"(?:[^"\\]|\\.)*"/g, '""');
-  // `format(Locale, format, args)`: the format is the next argument.
-  if (/^(?:[\w.]+\.)?Locale\b|[Ll]ocale(?:\(\))?$/.test(bare)) return false;
   if (/[Rr]equest|getParameter|getHeader|getenv|getProperty/.test(bare)) return false;
   // A static call starts with a type name; every other name is a variable.
   for (const m of bare.matchAll(/(\.\s*)?\b([A-Za-z_]\w*)\b(\s*\()?/g)) {
@@ -132,6 +130,24 @@ function isFixedText(arg: ArgumentInfo | undefined, facts: JavaFileFacts, line: 
     return false;
   }
   return true;
+}
+
+/** `Locale.ROOT`, `request.getLocale()`, `userLocale`, `(Locale) null`. */
+const LOCALE_RE = /^(?:\w+\s*\.\s*)*Locale\s*\.|^new\s+(?:java\.util\.)?Locale\b|^\(\s*(?:java\.util\.)?Locale\s*\)|(?:^|[\w.])[Ll]ocale(?:\(\))?$|^LOCALE$/;
+
+/**
+ * The position of the format in a `format` / `printf` call: the second
+ * argument when a `Locale` comes first.
+ */
+export function javaFormatPosition(call: CallInfo, facts: JavaFileFacts): 0 | 1 {
+  if (call.arguments.length < 2 || call.receiver_type === 'MessageFormat' || /\bMessageFormat$/.test(call.receiver ?? '')) return 0;
+  const first = (argAt(call, 0)?.expression ?? '').trim();
+  if (first === 'null') return 1;
+  if (/^[A-Za-z_]\w*$/.test(first)) {
+    const type = javaLocalDeclaration(facts, first, call.location.line)?.type;
+    if (type !== undefined && type !== 'var') return /^(?:java\.util\.)?Locale$/.test(type) ? 1 : 0;
+  }
+  return LOCALE_RE.test(first) ? 1 : 0;
 }
 
 /** A handler whose returned value is the response body, unless it is declared as JSON. */
@@ -399,7 +415,7 @@ export function isDisprovedJavaSink(call: CallInfo, pattern: SinkPattern, facts:
   }
 
   if (type === 'format_string' && pattern.arg_positions.length === 1 && pattern.arg_positions[0] === 0) {
-    return isFixedText(argAt(call, 0), facts, call.location.line);
+    return isFixedText(argAt(call, javaFormatPosition(call, facts)), facts, call.location.line);
   }
   return false;
 }

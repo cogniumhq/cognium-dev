@@ -215,6 +215,8 @@ export interface ArgumentInfo {
   variable?: string | null;  // Variable name if simple reference
   literal?: string | null;  // Literal value if constant
   value?: string | null;  // Argument value (for simple values)
+  /** C# only: the parameter that the argument names, `cmd` in `Run(cmd: q)`. Left out when it names none. */
+  name?: string;
   /**
    * The argument's static type as the source spells it (`String`, `long`,
    * `Money`, `List<Foo>`), or `null` where it cannot be read off the syntax
@@ -1398,6 +1400,14 @@ export interface FileAnalysis {
 export interface CircleIR {
   meta: Meta;
   types: TypeInfo[];
+  /**
+   * Go only: the methods of this file that are in none of its `types`, as one
+   * incomplete type per receiver. Their type is declared in another file of the
+   * package, or is neither a struct nor an interface (cognium-dev#2097). Kept
+   * apart because the entry says nothing of the type itself: no fields, and
+   * the lines are those of its methods.
+   */
+  partial_types?: TypeInfo[];
   calls: CallInfo[];
   cfg: CFG;
   dfg: DFG;
