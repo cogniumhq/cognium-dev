@@ -44,6 +44,9 @@ describe('AspnetMinimalApiWithoutAuthPass (pass 155, CWE-306, opt-in)', () => {
     'app.MapPost("/orders", () => Results.Ok()).RequireAuthorization();',
     'app.MapPost("/orders", () => Results.Ok())\n  .WithName("Create")\n  .RequireAuthorization<string>();',
     'app.MapPost("/orders", () => Results.Ok()).AllowAnonymous();',
+    'app.MapPost("/orders", [Authorize] () => Results.Ok());',
+    'app.MapPost("/orders", [AuthorizeAttribute] () => Results.Ok());',
+    'app.MapPost("/orders", [AllowAnonymous] () => Results.Ok());',
     'app.MapPost("/login", () => Results.Ok());',
     'app.MapPost("/webhooks/payment", () => Results.Ok());',
     'app.MapGet("/orders", () => Results.Ok());',
@@ -57,6 +60,18 @@ describe('AspnetMinimalApiWithoutAuthPass (pass 155, CWE-306, opt-in)', () => {
     'app.MapPost("/orders", CreateOrder);',
   ])('ignores %s', async (body) => {
     expect(await run(body)).toHaveLength(0);
+  });
+
+  it('treats authorization attributes on handlers as guards', async () => {
+    const code = [
+      'var app = WebApplication.CreateBuilder().Build();',
+      'app.MapPost("/a", [Authorize] () => Results.Ok());',
+      'app.MapPost("/b", [AuthorizeAttribute] () => Results.Ok());',
+      'app.MapPost("/c", [AllowAnonymous] () => Results.Ok());',
+      'app.MapPost("/d", () => Results.Ok());',
+    ].join(String.fromCharCode(10));
+    const found = ((await analyze(code, 'src/Service/Program.cs', 'csharp', on as any)).findings ?? []).filter((f) => f.rule_id === RULE);
+    expect(found.map((f) => f.line)).toEqual([5]);
   });
 
   it('respects a global fallback policy', async () => {

@@ -337,6 +337,12 @@ function buildReceivers(t: Token[], chains: Chain[]) {
   return { hasGuardCall, requires, assignedTo, receivers, pathOf, laterGuards, resolve };
 }
 
+const HANDLER_GUARDS = new Set(['Authorize', 'AuthorizeAttribute', 'AllowAnonymous', 'AllowAnonymousAttribute']);
+
+function hasHandlerGuard(t: Token[], c: MethodCall): boolean {
+  return t.slice(c.argsStart, c.close).some((x) => x.kind === 'id' && HANDLER_GUARDS.has(x.text));
+}
+
 export class AspnetMinimalApiWithoutAuthPass implements AnalysisPass<AspnetMinimalApiWithoutAuthResult> {
   readonly name = 'aspnet-minimal-api-without-auth';
   readonly category = 'security' as const;
@@ -383,6 +389,7 @@ export class AspnetMinimalApiWithoutAuthPass implements AnalysisPass<AspnetMinim
         const recv = resolve(ch.root);
         if (!recv || !recv.known || recv.guarded) continue;
         if (hasGuardCall(ch.calls)) continue;
+        if (hasHandlerGuard(t, c)) continue;
         const v = assignedTo(ch);
         if (v && laterGuards.has(v)) continue;
 
