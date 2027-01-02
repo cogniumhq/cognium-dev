@@ -941,7 +941,7 @@ export function analyzeInterprocedural(
         continue;
       }
 
-      if (isJava) addTextArguments(call, taintedArgPositions, code => carriedIn(call.location.line, code) !== undefined);
+      addTextArguments(isJava, call, taintedArgPositions, code => carriedIn(call.location.line, code) !== undefined);
 
       if (taintedArgPositions.length > 0) {
         for (const targetMethod of targets) {
@@ -1016,8 +1016,8 @@ export function analyzeInterprocedural(
  * Java (#2129): adds the arguments in which the JDK makes a text of a tainted
  * value, `run(String.format("ls %s", n))`, for a call of a method of this file.
  */
-function addTextArguments(call: CallInfo, positions: number[], isTainted: (code: string) => boolean): void {
-  for (const arg of call.arguments) {
+function addTextArguments(isJava: boolean, call: CallInfo, positions: number[], isTainted: (code: string) => boolean): void {
+  for (const arg of isJava ? call.arguments : []) {
     if (positions.includes(arg.position)) continue;
     const text = javaTextArgumentCode(arg.expression ?? '');
     if (text !== null && isTainted(text)) positions.push(arg.position);
