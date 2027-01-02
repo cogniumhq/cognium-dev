@@ -118,6 +118,185 @@ export interface FrontendRouteWithoutAuthResult {
   findings: Array<{ line: number; framework: Framework; path: string }>;
 }
 
+function matchBrackets(t: Token[], p: (i: number, s: string) => boolean) {
+  const match = new Array<number>(t.length).fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < t.length; i++) {
+    if (t[i]!.kind !== 'punct') continue;
+    const s = t[i]!.text;
+    if (s === '(' || s === '[' || s === '{') stack.push(i);
+    else if (s === ')' || s === ']' || s === '}') {
+      const open = stack.pop();
+      if (open !== undefined) { match[open] = i; match[i] = open; }
+    }
+  }
+  const after = (i: number): number => {
+    if ((p(i, '(') || p(i, '[') || p(i, '{')) && match[i]! > i) return match[i]! + 1;
+    return i + 1;
+  };
+  return { match, after };
+}
+
+function createPropertyReader(match: number[], t: Token[], p: (i: number, s: string) => boolean, after: (i: number) => number) {
+  const readProps = (open: number, separator: string): { props: Map<string, Prop>; spread: boolean } => {
+    const props = new Map<string, Prop>();
+    let spread = false;
+    const close = match[open]!;
+    const endObject = separator === 'jsx' ? -1 : close;
+    let k = open + 1;
+    while (k < t.length) {
+      if (endObject >= 0 && k >= endObject) break;
+      if (separator === 'jsx' && (p(k, '>') || (p(k, '/') && p(k + 1, '>')))) break;
+      if (p(k, ',') || p(k, ';')) { k++; continue; }
+      if (p(k, '.') && p(k + 1, '.') && p(k + 2, '.')) spread = true;
+      const start = k;
+      const keyToken = t[k]!;
+      const key = keyToken.kind === 'id' || keyToken.kind === 'str' ? keyToken.text : '';
+      let value = k + 1;
+      if (separator === ',') {
+        if (key && p(k + 1, ':')) value = k + 2;
+        else if (key && (p(k + 1, '('))) value = k;
+        else value = k;
+        k++;
+        while (k < endObject && !p(k, ',')) k = after(k);
+        if (key) {
+          if (value === start && p(start + 1, ',')) value = start;
+          props.set(key, { key, start, end: k, value });
+        }
+      } else {
+        if (key && p(k + 1, '=')) {
+          value = k + 2;
+          k = after(value);
+        } else {
+          k = after(k);
+        }
+        if (key && !props.has(key)) props.set(key, { key, start, end: k, value });
+      }
+      if (separator === 'jsx' && !key && p(start, '{')) spread = true;
+    }
+    return { props, spread };
+  };
+
+  const slice = (pr: Prop | undefined): Token[] => pr ? t.slice(pr.value, pr.end) : [];
+  const nonemptyGuard = (pr: Prop | undefined): boolean => {
+    if (!pr) return false;
+    const v = slice(pr).filter((x) => !(x.kind === 'punct' && (x.text === '[' || x.text === ']')));
+    return v.length > 0 && !(v.length === 1 && ['undefined', 'null', 'false'].includes(v[0]!.text));
+  };
+  return { readProps, slice, nonemptyGuard };
+}
+
+function createRouteEvaluator({ t, p, nonemptyGuard, slice, match, readProps, hasAuth }: {
+  t: Token[];
+  p: (i: number, s: string) => boolean;
+  nonemptyGuard: (pr: Prop | undefined) => boolean;
+  slice: (pr: Prop | undefined) => Token[];
+  match: number[];
+  readProps: (open: number, separator: string) => { props: Map<string, Prop>; spread: boolean; };
+  hasAuth: (tokens: Token[]) => boolean;
+}) {
+  const evaluate = (props: Map<string, Prop>, start: number, end: number, spread: boolean, jsx: boolean, tag = ''): Route => {
+    const pathProp = props.get('path');
+    const pt = pathProp ? t[pathProp.value] : undefined;
+    let path = '';
+    if (pathProp) {
+      if (pt?.kind === 'str') path = pt.text;
+      else if (p(pathProp.value, '{') && t[pathProp.value + 1]?.kind === 'str' && p(pathProp.value + 2, '}')) path = t[pathProp.value + 1]!.text;
+    }
+    let guarded = false;
+    let explicitPublic = false;
+
+    for (const key of ['canActivate', 'canActivateChild', 'canMatch', 'beforeEnter']) {
+      if (nonemptyGuard(props.get(key))) guarded = true;
+    }
+    for (const key of ['requiresAuth', 'requireAuth', 'private', 'protected', 'auth']) {
+      const pr = props.get(key);
+      if (pr) {
+        const v = slice(pr);
+        if (v.some((x) => x.text === 'false')) explicitPublic = true;
+        else guarded = true;
+      }
+    }
+    const meta = props.get('meta');
+    if (meta && p(meta.value, '{') && match[meta.value]! > meta.value) {
+      const m = readProps(meta.value, ',').props;
+      for (const [key, pr] of m) {
+        const normal = key.toLowerCase().replace(/_/g, '');
+        const v = slice(pr);
+        if (META_AUTH.has(normal)) {
+          const disabled = (v.length === 1 && ['false', 'null', 'undefined'].includes(v[0]!.text)) ||
+            (v.length === 2 && v[0]!.text === '[' && v[1]!.text === ']');
+          if (!disabled) guarded = true;
+        }
+        if (['public', 'ispublic', 'guest', 'noauth', 'requiresguest'].includes(normal) && v.some((x) => x.text === 'true')) explicitPublic = true;
+      }
+    } else if (meta) {
+      // Metadata that cannot be read here may contain an authentication requirement.
+      spread = true;
+    }
+    for (const key of ['element', 'component', 'Component', 'render', 'components', 'middleware']) {
+      if (hasAuth(slice(props.get(key)))) guarded = true;
+    }
+    const loader = props.get('loader');
+    if (loader) {
+      if (hasAuth(slice(loader))) guarded = true;
+      else spread = true; // Another loader may still enforce authentication.
+    }
+    if (jsx && authName(tag)) guarded = true;
+
+    const redirect = props.has('redirect') || props.has('redirectTo') ||
+      ['element', 'render', 'component', 'Component'].some((key) =>
+        slice(props.get(key)).some((x) => x.kind === 'id' && (x.text === 'Navigate' || x.text === 'Redirect')));
+    return {
+      start, end, line: pathProp ? t[pathProp.start]!.line : t[start]!.line,
+      path, guarded, skip: spread || explicitPublic || redirect,
+      wrapperOnly: false, props,
+    };
+  };
+  return { evaluate };
+}
+
+function reportUnguardedRoutes({ self, routes, effective, parentUnknown, fullPaths, findings, framework, ctx, file }: {
+  self: Pick<FrontendRouteWithoutAuthPass, 'name' | 'category'>;
+  routes: Route[];
+  effective: Map<Route, boolean>;
+  parentUnknown: Map<Route, boolean>;
+  fullPaths: Map<Route, string>;
+  findings: { line: number; framework: Framework; path: string; }[];
+  framework: Framework;
+  ctx: PassContext;
+  file: string;
+}) {
+  for (let i = 0; i < routes.length; i++) {
+    const r = routes[i]!;
+    if (r.wrapperOnly || r.skip || effective.get(r)) continue;
+    if (parentUnknown.get(r)) continue;
+    const segments = (fullPaths.get(r) ?? '').split('/').map((s) => s.toLowerCase()).filter(Boolean);
+    if (segments.some((s) => PUBLIC.has(s) || s === '*' || s === '**')) continue;
+    if (!segments.some((s) => SENSITIVE.has(s))) continue;
+    // Report a container only through its children when it merely groups routes.
+    const renders = ['component', 'components', 'element', 'Component', 'lazy', 'loadChildren', 'loadComponent', 'render']
+      .some((key) => r.props.has(key));
+    if (!renders) continue;
+    const path = fullPaths.get(r)!;
+    findings.push({ line: r.line, framework, path });
+    ctx.addFinding({
+      id: self.name + '-' + file + '-' + r.line + '-' + findings.length,
+      pass: self.name,
+      category: self.category,
+      rule_id: self.name,
+      cwe: 'CWE-306',
+      severity: 'low',
+      level: 'warning',
+      message: framework + ' route ' + path + ' has no authentication guard, while another route in this file is guarded. Add a client-side guard and enforce authentication on the server.',
+      file,
+      line: r.line,
+      fix: 'Require an authenticated session for this route or its parent route, and enforce the same check on the server that serves its data.',
+      evidence: { kind: 'missing-auth', framework, path },
+    });
+  }
+}
+
 export class FrontendRouteWithoutAuthPass implements AnalysisPass<FrontendRouteWithoutAuthResult> {
   readonly name = 'frontend-route-without-auth';
   readonly category = 'security' as const;
@@ -142,21 +321,7 @@ export class FrontendRouteWithoutAuthPass implements AnalysisPass<FrontendRouteW
     }
     if (!framework) return { findings };
 
-    const match = new Array<number>(t.length).fill(-1);
-    const stack: number[] = [];
-    for (let i = 0; i < t.length; i++) {
-      if (t[i]!.kind !== 'punct') continue;
-      const s = t[i]!.text;
-      if (s === '(' || s === '[' || s === '{') stack.push(i);
-      else if (s === ')' || s === ']' || s === '}') {
-        const open = stack.pop();
-        if (open !== undefined) { match[open] = i; match[i] = open; }
-      }
-    }
-    const after = (i: number): number => {
-      if ((p(i, '(') || p(i, '[') || p(i, '{')) && match[i]! > i) return match[i]! + 1;
-      return i + 1;
-    };
+    const { match, after } = matchBrackets(t, p);
 
     // Vue global guards: abstain unless the guard decides only from route metadata.
     if (framework === 'Vue') {
@@ -175,111 +340,10 @@ export class FrontendRouteWithoutAuthPass implements AnalysisPass<FrontendRouteW
       }
     }
 
-    const readProps = (open: number, separator: string): { props: Map<string, Prop>; spread: boolean } => {
-      const props = new Map<string, Prop>();
-      let spread = false;
-      const close = match[open]!;
-      const endObject = separator === 'jsx' ? -1 : close;
-      let k = open + 1;
-      while (k < t.length) {
-        if (endObject >= 0 && k >= endObject) break;
-        if (separator === 'jsx' && (p(k, '>') || (p(k, '/') && p(k + 1, '>')))) break;
-        if (p(k, ',') || p(k, ';')) { k++; continue; }
-        if (p(k, '.') && p(k + 1, '.') && p(k + 2, '.')) spread = true;
-        const start = k;
-        const keyToken = t[k]!;
-        const key = keyToken.kind === 'id' || keyToken.kind === 'str' ? keyToken.text : '';
-        let value = k + 1;
-        if (separator === ',') {
-          if (key && p(k + 1, ':')) value = k + 2;
-          else if (key && (p(k + 1, '('))) value = k;
-          else value = k;
-          k++;
-          while (k < endObject && !p(k, ',')) k = after(k);
-          if (key) {
-            if (value === start && p(start + 1, ',')) value = start;
-            props.set(key, { key, start, end: k, value });
-          }
-        } else {
-          if (key && p(k + 1, '=')) {
-            value = k + 2;
-            k = after(value);
-          } else {
-            k = after(k);
-          }
-          if (key && !props.has(key)) props.set(key, { key, start, end: k, value });
-        }
-        if (separator === 'jsx' && !key && p(start, '{')) spread = true;
-      }
-      return { props, spread };
-    };
-
-    const slice = (pr: Prop | undefined): Token[] => pr ? t.slice(pr.value, pr.end) : [];
-    const nonemptyGuard = (pr: Prop | undefined): boolean => {
-      if (!pr) return false;
-      const v = slice(pr).filter((x) => !(x.kind === 'punct' && (x.text === '[' || x.text === ']')));
-      return v.length > 0 && !(v.length === 1 && ['undefined', 'null', 'false'].includes(v[0]!.text));
-    };
+    const { readProps, slice, nonemptyGuard } = createPropertyReader(match, t, p, after);
     const hasAuth = (tokens: Token[]): boolean => tokens.some((x) => x.kind === 'id' && authName(x.text));
 
-    const evaluate = (props: Map<string, Prop>, start: number, end: number, spread: boolean, jsx: boolean, tag = ''): Route => {
-      const pathProp = props.get('path');
-      const pt = pathProp ? t[pathProp.value] : undefined;
-      let path = '';
-      if (pathProp) {
-        if (pt?.kind === 'str') path = pt.text;
-        else if (p(pathProp.value, '{') && t[pathProp.value + 1]?.kind === 'str' && p(pathProp.value + 2, '}')) path = t[pathProp.value + 1]!.text;
-      }
-      let guarded = false;
-      let explicitPublic = false;
-
-      for (const key of ['canActivate', 'canActivateChild', 'canMatch', 'beforeEnter']) {
-        if (nonemptyGuard(props.get(key))) guarded = true;
-      }
-      for (const key of ['requiresAuth', 'requireAuth', 'private', 'protected', 'auth']) {
-        const pr = props.get(key);
-        if (pr) {
-          const v = slice(pr);
-          if (v.some((x) => x.text === 'false')) explicitPublic = true;
-          else guarded = true;
-        }
-      }
-      const meta = props.get('meta');
-      if (meta && p(meta.value, '{') && match[meta.value]! > meta.value) {
-        const m = readProps(meta.value, ',').props;
-        for (const [key, pr] of m) {
-          const normal = key.toLowerCase().replace(/_/g, '');
-          const v = slice(pr);
-          if (META_AUTH.has(normal)) {
-            const disabled = (v.length === 1 && ['false', 'null', 'undefined'].includes(v[0]!.text)) ||
-              (v.length === 2 && v[0]!.text === '[' && v[1]!.text === ']');
-            if (!disabled) guarded = true;
-          }
-          if (['public', 'ispublic', 'guest', 'noauth', 'requiresguest'].includes(normal) && v.some((x) => x.text === 'true')) explicitPublic = true;
-        }
-      } else if (meta) {
-        // Metadata that cannot be read here may contain an authentication requirement.
-        spread = true;
-      }
-      for (const key of ['element', 'component', 'Component', 'render', 'components', 'middleware']) {
-        if (hasAuth(slice(props.get(key)))) guarded = true;
-      }
-      const loader = props.get('loader');
-      if (loader) {
-        if (hasAuth(slice(loader))) guarded = true;
-        else spread = true; // Another loader may still enforce authentication.
-      }
-      if (jsx && authName(tag)) guarded = true;
-
-      const redirect = props.has('redirect') || props.has('redirectTo') ||
-        ['element', 'render', 'component', 'Component'].some((key) =>
-          slice(props.get(key)).some((x) => x.kind === 'id' && (x.text === 'Navigate' || x.text === 'Redirect')));
-      return {
-        start, end, line: pathProp ? t[pathProp.start]!.line : t[start]!.line,
-        path, guarded, skip: spread || explicitPublic || redirect,
-        wrapperOnly: false, props,
-      };
-    };
+    const { evaluate } = createRouteEvaluator({ t, p, nonemptyGuard, slice, match, readProps, hasAuth });
 
     const routes: Route[] = [];
     {
@@ -354,34 +418,7 @@ export class FrontendRouteWithoutAuthPass implements AnalysisPass<FrontendRouteW
       active.push(r);
     }
     if (!anyGuarded) return { findings };
-    for (let i = 0; i < routes.length; i++) {
-      const r = routes[i]!;
-      if (r.wrapperOnly || r.skip || effective.get(r)) continue;
-      if (parentUnknown.get(r)) continue;
-      const segments = (fullPaths.get(r) ?? '').split('/').map((s) => s.toLowerCase()).filter(Boolean);
-      if (segments.some((s) => PUBLIC.has(s) || s === '*' || s === '**')) continue;
-      if (!segments.some((s) => SENSITIVE.has(s))) continue;
-      // Report a container only through its children when it merely groups routes.
-      const renders = ['component', 'components', 'element', 'Component', 'lazy', 'loadChildren', 'loadComponent', 'render']
-        .some((key) => r.props.has(key));
-      if (!renders) continue;
-      const path = fullPaths.get(r)!;
-      findings.push({ line: r.line, framework, path });
-      ctx.addFinding({
-        id: this.name + '-' + file + '-' + r.line + '-' + findings.length,
-        pass: this.name,
-        category: this.category,
-        rule_id: this.name,
-        cwe: 'CWE-306',
-        severity: 'low',
-        level: 'warning',
-        message: framework + ' route ' + path + ' has no authentication guard, while another route in this file is guarded. Add a client-side guard and enforce authentication on the server.',
-        file,
-        line: r.line,
-        fix: 'Require an authenticated session for this route or its parent route, and enforce the same check on the server that serves its data.',
-        evidence: { kind: 'missing-auth', framework, path },
-      });
-    }
+    reportUnguardedRoutes({ self: this, routes, effective, parentUnknown, fullPaths, findings, framework, ctx, file });
     return { findings };
   }
 }
