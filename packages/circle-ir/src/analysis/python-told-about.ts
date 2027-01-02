@@ -290,8 +290,9 @@ export class PythonToldAbout {
  * is in `"ls " + str(len(name))`. Not when the sink itself stands in there.
  */
 export function toldAboutAtSink(
-  reader: PythonToldAbout, name: string, arg: CallInfo['arguments'][number], call: CallInfo, callsOnLine: readonly CallInfo[], sink: TaintSink,
+  reader: PythonToldAbout | undefined, name: string, arg: CallInfo['arguments'][number], call: CallInfo, callsOnLine: readonly CallInfo[], sink: TaintSink,
 ): boolean {
+  if (!reader) return false;
   let around = arg.expression ?? '';
   // `requests.get(PATHS.get(name))`: the look-up has the name of the sink.
   if (call.method_name === 'get' && arg.position === 0 && call.receiver && reader.isFixedMap(call.receiver)) return true;
@@ -308,7 +309,10 @@ export function toldAboutAtSink(
 }
 
 /** Is a request value read in the call of the sink (`open(PATHS[request.args["n"]])`) only told about there? */
-export function toldAboutInline(reader: PythonToldAbout, source: TaintSource, sink: TaintSink, callsOnLine: readonly CallInfo[]): boolean {
+export function toldAboutInline(
+  reader: PythonToldAbout | undefined, source: TaintSource, sink: TaintSink, callsOnLine: readonly CallInfo[] = [],
+): boolean {
+  if (!reader) return false;
   const owner = /^([\p{L}_][\p{L}\p{N}_]*)\s*[.[(]/u.exec(source.location ?? '')?.[1];
   // `requests.get(PATHS.get(request.args.get("n")))`: the read and the look-up have the name of the sink.
   const own = callsOnLine.filter(c => sink.method !== undefined && c.method_name === sink.method
@@ -316,4 +320,9 @@ export function toldAboutInline(reader: PythonToldAbout, source: TaintSource, si
   if (owner === undefined || own.length !== 1) return false;
   const reading = own[0]!.arguments.filter(a => new RegExp(`(?<![\\p{L}\\p{N}_.])${owner}(?![\\p{L}\\p{N}_])`, 'u').test(a.expression ?? ''));
   return reading.length > 0 && reading.every(a => reader.holdsNoText(a.expression ?? '', owner));
+}
+
+/** The reader for a file, if it is Python. */
+export function pythonToldAbout(language: string | undefined, code: string | undefined): PythonToldAbout | undefined {
+  return language === 'python' && code !== undefined ? new PythonToldAbout(code) : undefined;
 }
