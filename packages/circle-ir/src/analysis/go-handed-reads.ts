@@ -32,6 +32,9 @@ const NO_TEXT = /^(?:u?int\d*|uintptr|float\d+|complex\d+|bool|byte|rune|error|t
 /** What a value may pass through on its way into an argument and stay itself. */
 const KEEPS_TEXT = /^(?:string|append|strings\.(?:Trim\w*|To(?:Lower|Upper|Title|ValidUTF8)|Title|Replace(?:All)?|Repeat|Join|Split\w*|Fields\w*|NewReader|Clone)|bytes\.New(?:Reader|Buffer|BufferString)|fmt\.Sprint(?:f|ln)?|path\.Join|filepath\.Join|url\.(?:Query|Path)Unescape|html\.UnescapeString|io\.(?:ReadAll|NopCloser|LimitReader))$/;
 
+/** What a name was made of that no longer holds the value. */
+const NOTHING: ReadonlySet<string> = new Set();
+
 /** The tokens of an argument, also of one that is written over several lines. */
 const argumentTokens = (expression: string | null | undefined): string[] => goTokens((expression ?? '').replace(/\n/g, ' '));
 
@@ -139,7 +142,7 @@ export class GoHandedReads {
   private followLocal(read: TaintSource): void {
     const caller = this.functionAt(read.line)?.method;
     if (!caller || !isName(read.variable) || caller.parameters.some(p => p.name === read.variable)) return;
-    // Each name that holds the value, with the names it was made of.
+    // Each name that holds the value, with the names it was made of; none when it was given another value.
     const held = new Map<string, ReadonlySet<string>>([[read.variable, new Set([read.variable])]]);
     // Only the lines that name one of them can change anything.
     for (let line = this.nextNaming(held.keys(), read.line); line <= caller.end_line; line = this.nextNaming(held.keys(), line)) {
@@ -181,7 +184,7 @@ export class GoHandedReads {
     call.arguments.forEach((arg, position) => {
       const tokens = argumentTokens(arg.expression);
       for (const [name, origins] of held) {
-        if (!handsOn(tokens, i => readsName(tokens, i, name)) || [...origins].some(o => this.testedBefore(o, line))) continue;
+        if (origins.size === 0 || !handsOn(tokens, i => readsName(tokens, i, name)) || [...origins].some(o => this.testedBefore(o, line))) continue;
         this.follow(callee, position, read, [{ name: callee.method.name, line }]);
         return;
       }
@@ -203,16 +206,16 @@ export class GoHandedReads {
     const target = tokens[at - 1];
     if (at < 1 || !isName(target) || tokens[at - 2] === '.') {
       // `fill(&n)`, `n, err = other()`.
-      for (const name of [...held.keys()]) if (tokens.some((t, i) => t === name && (tokens[i - 1] === '&' || (i < at && tokens[i - 1] !== '.')))) held.delete(name);
+      for (const name of [...held.keys()]) if (tokens.some((t, i) => t === name && (tokens[i - 1] === '&' || (i < at && tokens[i - 1] !== '.')))) held.set(name, NOTHING);
       return;
     }
     const value = tokens.slice(at + 1);
     const origins = new Set<string>();
     for (const [name, from] of held) if (handsOn(value, i => readsName(value, i, name))) for (const o of from) origins.add(o);
     const isOne = tokens[at - 2] !== ',';
-    if (!mayBeSkipped) for (const name of tokens.slice(0, isOne ? at - 1 : at)) held.delete(name);
+    if (!mayBeSkipped) for (const name of tokens.slice(0, isOne ? at - 1 : at)) held.set(name, NOTHING);
     if (origins.size > 0 && isOne) held.set(target, origins.add(target));
-    else if (!mayBeSkipped && value[0] !== '+') held.delete(target);
+    else if (!mayBeSkipped && value[0] !== '+') held.set(target, NOTHING);
   }
 
   private callsAt(line: number): readonly CallInfo[] {
