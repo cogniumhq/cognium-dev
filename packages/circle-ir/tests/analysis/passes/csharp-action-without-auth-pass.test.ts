@@ -199,4 +199,48 @@ describe('CsharpActionWithoutAuthPass (CWE-306, opt-in)', () => {
     expect(lf.map((f) => f.evidence?.method)).toEqual(['Delete']);
     expect(crlf.map((f) => f.evidence?.method)).toEqual(['Delete']);
   });
+
+  it('recognizes multiline/comment-separated, qualified, and custom Authorize attributes', async () => {
+    const code = [
+      'public class ItemsController : Controller {',
+      '  [Microsoft.AspNetCore.Authorization.Authorize]',
+      '  // comment between attributes',
+      '',
+      '  [HttpPost]',
+      '  public IActionResult UpdateItem() { return Ok(); }',
+      '  [AuthorizeRoles("Admin")]',
+      '  [HttpDelete]',
+      '  public IActionResult DeleteItem() { return Ok(); }',
+      '  [AuthorizeAttribute]',
+      '  [HttpPut]',
+      '  public IActionResult SaveItem() { return Ok(); }',
+      '}',
+    ].join('\n');
+    const res = await analyze(code, 'ItemsController.cs', 'csharp', { csharpActionWithoutAuth: true });
+    expect(res.findings.filter((f) => f.rule_id === 'csharp-action-without-auth')).toEqual([]);
+  });
+
+  it('skips HttpGet/NonAction, public auth Async actions, and generated mock stubs', async () => {
+    const code = [
+      'public class AccountController : Controller {',
+      '  [Authorize]',
+      '  [HttpPost]',
+      '  public IActionResult UpdateProfile() { return Ok(); }',
+      '  [HttpGet]',
+      '  public IActionResult Edit(int id) { return View(); }',
+      '  [NonAction]',
+      '  public void DeleteHelper() { }',
+      '  [HttpPost]',
+      '  public Task<IActionResult> LoginAsync() { return Task.FromResult<IActionResult>(Ok()); }',
+      '  [HttpPost]',
+      '  public IActionResult ForgotPassword() { return Ok(); }',
+      '  [HttpPost]',
+      '  public IActionResult CreateStub() { throw new NotImplementedException(); }',
+      '  [HttpPost]',
+      '  public IActionResult AddPetStub() { var example = new object(); return new ObjectResult(example); }',
+      '}',
+    ].join('\n');
+    const res = await analyze(code, 'AccountController.cs', 'csharp', { csharpActionWithoutAuth: true });
+    expect(res.findings.filter((f) => f.rule_id === 'csharp-action-without-auth')).toEqual([]);
+  });
 });
