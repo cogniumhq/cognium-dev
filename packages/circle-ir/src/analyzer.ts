@@ -236,6 +236,8 @@ import { WeakPasswordHashPass } from './analysis/passes/weak-password-hash-pass.
 import { WeakPasswordEncodingPass } from './analysis/passes/weak-password-encoding-pass.js';
 import { InfoDisclosureStacktracePass } from './analysis/passes/info-disclosure-stacktrace-pass.js';
 import { UnrestrictedFileUploadPass } from './analysis/passes/unrestricted-file-upload-pass.js';
+import { UncontrolledResourceConsumptionPass } from './analysis/passes/uncontrolled-resource-consumption-pass.js';
+import { IntegerOverflowPass } from './analysis/passes/integer-overflow-pass.js';
 import { MissingSanitizerGatePass } from './analysis/passes/missing-sanitizer-gate-pass.js';
 import { InsecureDeserializationConfigPass } from './analysis/passes/insecure-deserialization-config-pass.js';
 import { UnsafeFormatterDeserializePass } from './analysis/passes/unsafe-formatter-deserialize-pass.js';
@@ -251,6 +253,7 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { CsharpActionWithoutAuthPass } from './analysis/passes/csharp-action-without-auth-pass.js';
 import { GoRouteWithoutAuthPass } from './analysis/passes/go-route-without-auth-pass.js';
 import { ExpressRouteWithoutAuthPass } from './analysis/passes/express-route-without-auth-pass.js';
 import { CsharpUnrestrictedFileUploadPass } from './analysis/passes/csharp-unrestricted-file-upload-pass.js';
@@ -259,6 +262,7 @@ import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-wit
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
+import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { FastapiCorsAllowListPass } from './analysis/passes/fastapi-cors-allow-list-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
@@ -393,6 +397,8 @@ export interface AnalyzerOptions {
   djangoViewWithoutAuth?: boolean;
   /** Opt into spring-handler-without-auth (pass 145, CWE-306). Default: false. */
   springHandlerWithoutAuth?: boolean;
+  /** Opt into nextjs-route-without-auth (pass 147, CWE-306). Default: false. */
+  nextjsRouteWithoutAuth?: boolean;
   /** Opt into fastapi-cors-allow-list (pass 149, CWE-942). Default: false. */
   fastapiCorsAllowList?: boolean;
 
@@ -401,6 +407,20 @@ export interface AnalyzerOptions {
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /**
+   * Opt into the C# action without authentication detector (csharp-action-without-auth,
+   * CWE-306).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  csharpActionWithoutAuth?: boolean;
+  /**
+   * Opt into the CWE-190 integer overflow detector (`integer-overflow`,
+   * Go and Rust: unchecked request-controlled integer arithmetic before an
+   * allocation, and unchecked narrowing integer conversions).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  integerOverflow?: boolean;
 
   /**
    * Opt into the Express route-without-auth detector (`express-route-without-auth`,
@@ -421,6 +441,14 @@ export interface AnalyzerOptions {
    * Default: false (off by default; default scan output is unchanged).
    */
   expressCorsAllowList?: boolean;
+
+  /**
+   * Opt into the CWE-400 uncontrolled resource consumption detector
+   * (`uncontrolled-resource-consumption`: missing/disabled upload and body
+   * size limits, and request-sized allocations without an upper-bound guard).
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  uncontrolledResourceConsumption?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1995,6 +2023,9 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.csharpActionWithoutAuth === true && !disabledPasses.has('csharp-action-without-auth')) {
+    pipeline.add(new CsharpActionWithoutAuthPass());
+  }
   if (options.goRouteWithoutAuth === true && !disabledPasses.has('go-route-without-auth')) {
     pipeline.add(new GoRouteWithoutAuthPass());
   }
@@ -2019,6 +2050,9 @@ async function analyzeFile(
   if (options.springHandlerWithoutAuth === true && !disabledPasses.has('spring-handler-without-auth')) {
     pipeline.add(new SpringHandlerWithoutAuthPass());
   }
+  if (options.nextjsRouteWithoutAuth === true && !disabledPasses.has('nextjs-route-without-auth')) {
+    pipeline.add(new NextjsRouteWithoutAuthPass());
+  }
   if (options.fastapiCorsAllowList === true && !disabledPasses.has('fastapi-cors-allow-list')) {
     pipeline.add(new FastapiCorsAllowListPass());
   }
@@ -2035,6 +2069,12 @@ async function analyzeFile(
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
   if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
+  if (options.uncontrolledResourceConsumption === true && !disabledPasses.has('uncontrolled-resource-consumption')) {
+    pipeline.add(new UncontrolledResourceConsumptionPass(tree));
+  }
+  if (options.integerOverflow === true && !disabledPasses.has('integer-overflow')) {
+    pipeline.add(new IntegerOverflowPass(tree));
+  }
   if (!disabledPasses.has('missing-sanitizer-gate')) pipeline.add(new MissingSanitizerGatePass());
   if (!disabledPasses.has('insecure-deserialization-config')) pipeline.add(new InsecureDeserializationConfigPass());
   if (!disabledPasses.has('unsafe-formatter-deserialize')) pipeline.add(new UnsafeFormatterDeserializePass());
