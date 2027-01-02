@@ -13,7 +13,7 @@
  * call (`if host not in KNOWN: abort(404)`).
  */
 
-import { pythonLogicalLine, pythonMentions } from './python-derived-names.js';
+import { pythonLogicalLine, pythonMentionedNames, pythonMentions } from './python-derived-names.js';
 import { PythonRejectGuards, type GuardedLines } from './python-reject-guards.js';
 
 /** Calls whose result holds the text of an argument. */
@@ -34,6 +34,8 @@ const TESTS_TEXT = /\bnot\s+in\b|\bis(?:alnum|alpha|decimal|digit|identifier|num
 const FIXED_TEXT = /^\s*(?:'[^']*'|"[^"]*"|None)\s*(?:#.*)?$/;
 /** `data['host']`, `data.get('host'`: name, quote, key. */
 const FIELD_READ = /(?<![\p{L}\p{N}_])([\p{L}_][\p{L}\p{N}_]*)(?:\[|\.get\()\s{0,8}(['"])([^'"]{0,200})\2/gu;
+/** `.name` and `name=` in a call. */
+const FIELD_OR_KEYWORD = /(?<=[\p{L}\p{N}_)\]}'"])\s*\.\s*[\p{L}_][\p{L}\p{N}_]*(?!\s*\()|(?<=[(,]\s{0,40})[\p{L}_][\p{L}\p{N}_]*\s*=(?!=)/gu;
 /** `'host' in data`: about the keys, unless a field follows (`'x' in data['host']`). */
 const KEY_TEST = /(['"])[^'"]{0,200}\1\s{1,8}(?:not\s{1,8})?in\s{1,8}[\p{L}_][\p{L}\p{N}_]*(?![\p{L}\p{N}_.[(])/gu;
 
@@ -85,7 +87,8 @@ function holdsText(expression: string, names: ReadonlySet<string>, sanitizers: r
   const code = expression.replace(/([rRbBuUfF]{0,2})("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g, (all: string, prefix: string, body: string) =>
     /f/i.test(prefix) ? all : `''${' '.repeat(Math.max(0, prefix.length + body.length - 2))}`);
   if (/^\s*[fF]?["']/.test(code) ? false : COMPARES.test(code)) return false;
-  return pythonMentions(valueParts(code), names, sanitizers);
+  // `user.name` and `f(name=x)` do not read a `name`.
+  return pythonMentions(valueParts(code).replace(FIELD_OR_KEYWORD, ' '), names, sanitizers);
 }
 
 /** The conditions an `or` / `and` joins in a row; quoted text and a comment do not count. */
@@ -117,10 +120,11 @@ export class PythonDerivedArguments {
   /** The same for an expression: `f"ls {host}"`, `"ls " + host.strip()`. */
   holdsIn(from: number, at: number, seeds: ReadonlyMap<string, number>, expression: string): boolean {
     const held = new Set<string>();
-    for (const [name, changes] of this.originsBefore(from, at, seeds)) {
+    const names = this.originsBefore(from, at, seeds);
+    for (const name of pythonMentionedNames(expression, new Set(names.keys()), [])) {
       let origin: ReadonlySet<string> | undefined;
-      for (const [row, made] of changes) if (row < at) origin = made;
-      if (origin && pythonMentions(expression, new Set([name]), []) && !this.isChecked(origin, from, at)) held.add(name);
+      for (const [row, made] of names.get(name) ?? []) if (row < at) origin = made;
+      if (origin && !this.isChecked(origin, from, at)) held.add(name);
     }
     return held.size > 0 && holdsText(expression, held, this.sanitizersAt(at));
   }
@@ -163,7 +167,7 @@ export class PythonDerivedArguments {
         }
         if (holdsText(assign![3]!, new Set(held.keys()), sanitizers)) {
           const origin = new Set([target]);
-          for (const [n, made] of held) if (pythonMentions(assign![3]!, new Set([n]), [])) for (const o of made) origin.add(o);
+          for (const n of pythonMentionedNames(assign![3]!, new Set(held.keys()), [])) for (const o of held.get(n)!) origin.add(o);
           set(target, line, origin);
         } else if (assign![2] === '=' && !this.isInBranch(line, from)) set(target, line, undefined);
       }

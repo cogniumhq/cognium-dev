@@ -41,6 +41,7 @@ import { HTML_CONTEXT_ENCODER_METHODS } from '../constant-propagation/patterns.j
 import { javaCanonicalStartsWithAllBare } from '../java-canonical-prefix.js';
 import { shouldGateInterproceduralParam } from '../entry-point-detection.js';
 import { isPythonWebParamSource } from '../python-web-params.js';
+import { isPythonNumberInRoute, PythonParameterValues } from '../python-parameter-values.js';
 import { defaultValueBranchKeepsTaint, enclosingBrace, matchingClose, stripPythonTrailingComment } from '../branch-arms.js';
 import { findDjangoRegexLookups } from '../python-django-regex.js';
 import { rustChannelEntryNameAt } from '../rust-channel-entry.js';
@@ -61,6 +62,16 @@ export { maskStringLiteralsForTokenScan };
 
 export interface TaintPropagationPassResult {
   flows: TaintFlowInfo[];
+  /**
+   * Flows are listed once per source line, sink line and sink type, and all
+   * parameters of a function share its first line. By `parameterFlowKey`: the
+   * parameters that reach the sink as well, next to the one the flow names.
+   */
+  otherParameters?: ReadonlyMap<string, readonly string[]>;
+}
+
+export function parameterFlowKey(f: { source_line: number; sink_line: number; sink_type: string }): string {
+  return `${f.source_line}|${f.sink_line}|${f.sink_type}`;
 }
 
 /**
@@ -1295,6 +1306,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
 
     // Supplement: direct parameter-to-sink flows
     // Sprint 82 (#189) — sink-type-aware dedup (see arrayFlows comment).
+    const otherParameters = new Map<string, string[]>();
     const paramFlows = detectParameterSinkFlows(
       types,
       calls,
@@ -1305,6 +1317,8 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
       ctx.code,
       ctx.language,
       graph.ir.meta.file,
+      sanitizers,
+      otherParameters,
     ) ?? [];
     for (const f of paramFlows) {
       pushIfNew(f);
@@ -2055,7 +2069,7 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
 
     if (handedReads?.parameters.length) finalFlows = handedReads.startAtReads(finalFlows);
 
-    return { flows: finalFlows };
+    return { flows: finalFlows, otherParameters };
   }
 }
 
@@ -3089,6 +3103,38 @@ function shouldGateCSharpPatPermsLibraryParamFlow(
   );
 }
 
+/**
+ * Python (#2152): the names to look up for an argument, with the parameters
+ * whose text it holds through locals and f-strings, and without those that a
+ * route limits to numbers.
+ */
+function pythonParameterNames(code: string, sanitizers: readonly TaintSanitizer[]) {
+  const values = new PythonParameterValues(code, sanitizers);
+  return (
+    named: readonly string[],
+    arg: CircleIR['calls'][0]['arguments'][0],
+    sink: CircleIR['taint']['sinks'][0],
+    method: MethodInfo | undefined,
+    parameters: ReadonlyMap<string, unknown>,
+  ): readonly string[] => {
+    if (!method) return named;
+    const others = [...parameters.keys()].filter(name => !named.includes(name));
+    const held = values.heldIn(arg.expression ?? arg.variable ?? '', sink.line, sink.type, method, others);
+    return [...named, ...held].filter(name => !isPythonNumberInRoute(method, name));
+  };
+}
+
+/** Notes that `name` reaches the sink of `flow` too, if the flow starts at another parameter of the function. */
+function noteOtherParameter(
+  noted: Map<string, string[]> | undefined, flow: TaintFlowInfo, name: string, sourceLine: number,
+): void {
+  if (!noted || flow.path[0]?.variable === name || flow.source_line !== sourceLine) return;
+  const key = parameterFlowKey(flow);
+  const names = noted.get(key);
+  if (!names) noted.set(key, [name]);
+  else if (!names.includes(name)) names.push(name);
+}
+
 /** Parameter names referenced as identifiers inside a compound sink argument (#685). */
 function compoundArgParamNames(expression: string, paramNames: Iterable<string>): string[] {
   const stripped = expression.replace(/(['"`])(?:\\.|(?!\1)[^\\\n\r\u2028\u2029])*\1/g, (m) => ' '.repeat(m.length));
@@ -3114,8 +3160,11 @@ function detectParameterSinkFlows(
   code?: string,
   language?: string,
   filePath?: string,
+  sanitizers: readonly TaintSanitizer[] = [],
+  otherParameters?: Map<string, string[]>,
 ): CircleIR['taint']['flows'] {
   const flows: CircleIR['taint']['flows'] = [];
+  const pythonParameters = language === 'python' && typeof code === 'string' ? pythonParameterNames(code, sanitizers) : undefined;
 
   const paramSourcesByMethod = new Map<string, Map<string, CircleIR['taint']['sources'][0]>>();
   // Python: methods of two classes often share a name (`get`, `post`), and the
@@ -3201,7 +3250,7 @@ function detectParameterSinkFlows(
           : (arg.expression
             ? compoundArgParamNames(arg.expression, methodParamSources.keys())
             : []);
-        for (const varName of varNames) {
+        for (const varName of pythonParameters?.(varNames, arg, sink, enclosing, methodParamSources) ?? varNames) {
           const paramSource = webParamSources.get(`${methodName}:${varName}`) ?? methodParamSources.get(varName);
           if (paramSource) {
             if (
@@ -3228,8 +3277,10 @@ function detectParameterSinkFlows(
             // Sprint 82 (#189) — sink-type-aware dedup so a sink registered
             // under multiple types at the same call site (e.g. `redirect` as
             // both `open_redirect` and `crlf`) emits a flow for each type.
-            const exists = flows.some(f => f.source_line === paramSource.line && f.sink_line === sink.line && f.sink_type === sink.type);
-            if (!exists) {
+            const known = flows.find(f => f.source_line === paramSource.line && f.sink_line === sink.line && f.sink_type === sink.type);
+            if (known) {
+              noteOtherParameter(otherParameters, known, varName, paramSource.line);
+            } else {
               if (
                 typeof code === 'string' &&
                 isReassignedToLiteralBetween(code, varName, paramSource.line, sink.line, unreachableLines, language)

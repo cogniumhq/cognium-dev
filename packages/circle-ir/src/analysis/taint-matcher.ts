@@ -15,6 +15,7 @@ import { isJavaContainerBuilt } from './java-declared-type.js';
 import { isDisprovedJavaSource } from './java-source-evidence.js';
 import { isCSharpNonHttpSsrfReceiver } from './csharp-ssrf-receiver.js';
 import { SHELL_OPTION_ON } from './js-spawn-argv.js';
+import { runsPythonArgumentList } from './python-argument-lists.js';
 import { jsHelperReturnsNoParam, jsHelperReturnsNumber } from './js-helper-return.js';
 import type { ArgumentInfo, CallInfo, MethodInfo, TypeInfo, ImportInfo, TaintSource, TaintSink, TaintSanitizer, Taint, SourceType, SinkType, SupportedLanguage } from '../types/index.js';
 import { javaWikiTagInheritedContextReceiver, JS_REQUEST_MEMBERS } from './passes/language-sources-pass.js';
@@ -1206,7 +1207,9 @@ function dangerousPositions(call: CallInfo, pattern: SinkPattern, language: stri
  * Only applies to the `subprocess` class — `os.system`, `os.exec*` etc. have
  * their own semantics and are handled by their own sink entries.
  */
-function isSafePythonSubprocessCall(call: CallInfo, pattern: SinkPattern, language: SupportedLanguage | undefined): boolean {
+function isSafePythonSubprocessCall(
+  call: CallInfo, pattern: SinkPattern, language: SupportedLanguage | undefined, lines: readonly string[] | undefined,
+): boolean {
   if (language !== 'python') return false;
   if (pattern.type !== 'command_injection') return false;
   if (pattern.class !== 'subprocess') return false;
@@ -1215,7 +1218,7 @@ function isSafePythonSubprocessCall(call: CallInfo, pattern: SinkPattern, langua
   const arg0 = call.arguments.find(a => a.position === 0);
   if (!arg0) return false;
   const expr0 = (arg0.literal ?? arg0.expression ?? '').trim();
-  if (!expr0.startsWith('[')) return false;
+  if (!expr0.startsWith('[')) return runsPythonArgumentList(call, lines);
 
   // shell=True (any kwarg form) disqualifies the safe-shape skip.
   for (const a of call.arguments) {
@@ -3471,7 +3474,7 @@ function findSinks(
         // shell=True. Python invokes execve() directly with no shell
         // interpolation, so tainted list elements can never escape into
         // shell metacharacters. cognium-dev #48 pt1.
-        if (isSafePythonSubprocessCall(call, pattern, language)) {
+        if (isSafePythonSubprocessCall(call, pattern, language, sourceLines)) {
           continue;
         }
 
