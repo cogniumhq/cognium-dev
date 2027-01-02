@@ -101,6 +101,13 @@ function joined(word: 'or' | 'and', row: string): string[] {
 /** A row, and what the name holds from there on. */
 type Held = readonly [row: number, origin: ReadonlySet<string> | undefined];
 
+/** The last change of a name above the row `at`. */
+function lastBefore(at: number, changes: readonly Held[] | undefined): Held | undefined {
+  let last: Held | undefined;
+  for (const change of changes ?? []) if (change[0] < at) last = change;
+  return last;
+}
+
 /** Tells for a function (first and last row) whether a name holds request text at a row. */
 export class PythonDerivedArguments {
   private readonly lines: readonly string[];
@@ -113,9 +120,7 @@ export class PythonDerivedArguments {
 
   /** `seeds`: the names bound from the request in the function, with the row. */
   holds(from: number, at: number, seeds: ReadonlyMap<string, number>, name: string): boolean {
-    const names = this.originsBefore(from, at, seeds);
-    let origin: ReadonlySet<string> | undefined;
-    for (const [row, made] of names.get(name) ?? []) if (row < at) origin = made;
+    const origin = lastBefore(at, this.originsBefore(from, at, seeds).get(name))?.[1];
     return origin !== undefined && !this.isChecked(origin, from, at);
   }
 
@@ -124,12 +129,11 @@ export class PythonDerivedArguments {
    * when it was given the result of a function that says nothing about it.
    */
   isCleaned(from: number, at: number, seeds: ReadonlyMap<string, number>, name: string): boolean {
-    const changes = (this.originsBefore(from, at, seeds).get(name) ?? []).filter(([row]) => row < at);
-    const last = changes.at(-1);
+    const last = lastBefore(at, this.originsBefore(from, at, seeds).get(name));
     if (!last) return false;
     if (last[1]) return this.isChecked(last[1], from, at);
     const { text, last: end } = pythonLogicalLine(this.lines, last[0]);
-    const value = ASSIGNS.exec(text)?.[3] ?? '';
+    const value = text.match(ASSIGNS)?.[3] ?? '';
     const sanitizers: string[] = [];
     for (let l = last[0]; l <= end; l++) sanitizers.push(...this.sanitizersAt(l));
     return IS_NUMBER.test(value) || (pythonMentions(value, new Set([name]), []) && !pythonMentions(value, new Set([name]), sanitizers));
