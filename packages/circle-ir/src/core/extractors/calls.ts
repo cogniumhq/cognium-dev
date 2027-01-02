@@ -697,6 +697,7 @@ function extractCSharpArguments(argsNode: Node, methodName: string): ArgumentInf
       if (c && c.isNamed) { expr = c; break; }
     }
     const text = expr ? getNodeText(expr) : getNodeText(child);
+    const name = /^@?(\w+)\s*:(?!:)/.exec(getNodeText(child))?.[1];
     const fixedSql = position === 0 ? csharpFixedSqlText(methodName, expr) : null;
     args.push({
       position,
@@ -704,6 +705,7 @@ function extractCSharpArguments(argsNode: Node, methodName: string): ArgumentInf
       variable: expr?.type === 'identifier' && fixedSql === null ? text : null,
       literal: fixedSql ?? csharpLiteralText(expr),
       value: null,
+      ...(name === undefined || child.namedChildCount < 2 ? {} : { name }),
     });
     position++;
   }
