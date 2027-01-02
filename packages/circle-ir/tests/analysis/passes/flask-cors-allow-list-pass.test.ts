@@ -41,6 +41,22 @@ describe('FlaskCorsAllowListPass (pass 148, CWE-942, opt-in)', () => {
     expect(h[0].evidence).toMatchObject({ supportsCredentials: true });
   });
 
+  it('reports resources written out with no origins: the default origins is "*"', async () => {
+    expect(await run(src('CORS(app, resources=r"/api/*")'))).toHaveLength(1);
+    expect(await run(src('CORS(app, resources=[r"/api/*", r"/v2/*"])'))).toHaveLength(1);
+    const h = await run(src('CORS(app, resources={r"/api/*": {"supports_credentials": True}}, supports_credentials=True)'));
+    expect(h).toHaveLength(1);
+    expect(h[0].severity).toBe('high');
+    expect(String(h[0].evidence?.reason)).toContain('resources with no origins');
+  });
+
+  it('reports "*" anywhere in a list of origins, and follows an alias of CORS', async () => {
+    expect(await run(src('CORS(app, origins=["https://a.example.com", "*"])'))).toHaveLength(1);
+    expect(await run(src('CORS(app, resources={r"/api/*": {"origins": ["https://a.example.com", "*"]}})'))).toHaveLength(1);
+    const alias = ['from flask import Flask', 'from flask_cors import CORS as C', 'app = Flask(__name__)', 'C(app)', ''].join('\n');
+    expect(await run(alias)).toHaveLength(1);
+  });
+
   it('reports cross_origin() with no origins on a route', async () => {
     const h = await run(src('@app.route("/data")', '@cross_origin()', 'def data():', '    return "x"'));
     expect(h).toHaveLength(1);
@@ -53,7 +69,8 @@ describe('FlaskCorsAllowListPass (pass 148, CWE-942, opt-in)', () => {
     expect(await run(src('CORS(app, origins=ALLOWED)'))).toHaveLength(0);
     expect(await run(src('CORS(app, origins=os.environ["ORIGINS"].split(","))'))).toHaveLength(0);
     expect(await run(src('CORS(app, **cors_options)'))).toHaveLength(0);
-    expect(await run(src('CORS(app, resources=r"/api/*")'))).toHaveLength(0);
+    expect(await run(src('CORS(app, resources=RESOURCES)'))).toHaveLength(0);
+    expect(await run(src('CORS(app, resources={r"/api/*": {"origins": ALLOWED}})'))).toHaveLength(0);
   });
 
   it('is quiet for CORS() with no app (an extension configured later), and reads app=', async () => {
