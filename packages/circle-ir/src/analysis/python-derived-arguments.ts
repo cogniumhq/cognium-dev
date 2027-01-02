@@ -220,10 +220,37 @@ export class PythonDerivedArguments {
     return pythonMentions(others, names, []);
   }
 
+  /**
+   * Can the call at row `at` be reached past the guard without its test? So in
+   * `if STRICT and host not in KNOWN: abort(404)`, and for a guard that stands
+   * in an `if` of its own. `if host:` around it, or `host and …`, skips it for
+   * no value only.
+   */
+  private maySkip(guard: GuardedLines, names: ReadonlySet<string>, from: number, at: number): boolean {
+    const isThere = (condition: string): boolean => {
+      const name = /^(?:if\s+)?([\p{L}_][\p{L}\p{N}_]*)(?:\s+is\s+not\s+None)?$/u.exec(condition.trim().replace(/:$/, '').trimEnd())?.[1];
+      return name !== undefined && names.has(name);
+    };
+    if (joined('and', guard.name).some(condition => !TESTS_TEXT.test(condition) && !isThere(condition))) return true;
+    const indent = (row: string): number => row.length - row.trimStart().length;
+    let own = indent(guard.name);
+    for (let l = this.lines.lastIndexOf(guard.name, guard.lines[0]! - 2); l > from; l--) {
+      const head = this.lines[l - 1]!;
+      if (head.trim() === '' || indent(head) >= own) continue;
+      own = indent(head);
+      if (/^\s*(?:with|for|try|async)\b/.test(head) || isThere(head)) continue;
+      // The call stands in the same block: then what is further out holds for both.
+      if (this.lines.slice(l, at).every(row => row.trim() === '' || indent(row) > own)) return false;
+      if (/^\s*(?:if|elif|else|while|except|case)\b/.test(head)) return true;
+    }
+    return false;
+  }
+
   private isChecked(names: ReadonlySet<string>, from: number, at: number): boolean {
     this.guards ??= new PythonRejectGuards(this.code).linesBelow(
       text => /^\s*if\b/.test(text) && TESTS_TEXT.test(text) ? text : undefined, false);
-    if (this.guards.some(g => g.lines[0]! > from && g.lines.includes(at) && this.tests(g.name, names, from, at))) return true;
+    if (this.guards.some(g => g.lines[0]! > from && g.lines.includes(at) && this.tests(g.name, names, from, at)
+      && !this.maySkip(g, names, from, at))) return true;
     for (let l = from + 1; l < at; l++) {
       const row = this.lines[l - 1]!;
       // `assert host in KNOWN`.

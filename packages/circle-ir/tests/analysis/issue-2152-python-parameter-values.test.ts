@@ -139,3 +139,31 @@ describe('#2152: an argument list in a local', () => {
     expect((await flowsOf(run(body))).map(f => f.sink_type)).toContain('command_injection');
   });
 });
+
+describe('#2152: a check that may be skipped', () => {
+  const found = async (check: string): Promise<number> =>
+    (await flowsOf(helper(`${check}\nc = "ls " + name\nos.system(c)`))).filter(f => f.sink_type === 'command_injection').length;
+
+  it.each([
+    'if STRICT:\n    if name not in KNOWN:\n        return',
+    'if STRICT and name not in KNOWN:\n    return',
+    'if STRICT:\n    pass\nelse:\n    if not is_valid(name):\n        return',
+  ])('reports the value after %j', async check => {
+    expect(await found(check)).toBe(1);
+  });
+
+  it.each([
+    'if name not in KNOWN:\n    return',
+    'if name and name not in KNOWN:\n    return',
+    'if name is not None and not is_valid(name):\n    return',
+    'if name:\n    if name not in KNOWN:\n        return',
+    'with LOCK:\n    if name not in KNOWN:\n        return',
+  ])('is quiet after %j', async check => {
+    expect(await found(check)).toBe(0);
+  });
+
+  it('is quiet when the check and the call stand in one branch', async () => {
+    const body = 'if STRICT:\n    if name not in KNOWN:\n        return\n    c = "ls " + name\n    os.system(c)';
+    expect((await flowsOf(helper(body))).filter(f => f.sink_type === 'command_injection')).toEqual([]);
+  });
+});
