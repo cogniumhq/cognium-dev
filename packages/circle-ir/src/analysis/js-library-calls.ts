@@ -22,6 +22,7 @@
  *   NextResponse.redirect(new URL('/login', req.url))  // the path is written, the host is the site's
  *   res.send(denied(file))                 // a function of the file with a few written answers
  *   procedure.input(A).output(B).query(f)  // tRPC, oRPC: the shape of the answer, no output
+ *   db.query('… = ' + n.indexOf('a'))      // a query of the file's own words and numbers
  *   res.send({ ok: true, name })           // Express sends an object as JSON
  *
  * Read from the syntax tree. A call counts as such only in the forms listed
@@ -128,7 +129,7 @@ class LibraryCalls {
         if (method === 'push' || method === 'replace') return this.isVueRouter(owner) || this.staysOnSite(args[0]);
         return /^(?:header|setHeader|append)$/i.test(method) && this.isOtherHeader(args[0]);
       case 'sql_injection':
-        return !!owner && (isFunction(args[0] ?? null) && args.length === 1 || this.isBoundTemplate(args[0]));
+        return !!owner && (isFunction(args[0] ?? null) && args.length === 1 || this.isBoundTemplate(args[0]) || this.isOwnQuery(args));
       case 'nosql_injection':
         return this.searchesInMemory(method, callee, owner, args) || (/^find/.test(method) && this.isOrmOptions(args[0]));
       case 'ssrf':
@@ -150,6 +151,12 @@ class LibraryCalls {
       default:
         return false;
     }
+  }
+
+  /** `'… ORDER BY ' + (n === 'a' ? 'x' : 'y')`, with bound values, options or a callback at most: the query is written in this file. */
+  private isOwnQuery(args: readonly SyntaxNode[]): boolean {
+    return args.length > 0 && isOwnJsText(this.names, args[0], 'command')
+      && args.slice(1).every((a) => isFunction(unwrap(a)) || /^(?:array|object)$/.test(unwrap(a)?.type ?? ''));
   }
 
   /** `….output(Schema)….query(handler)`: the chain ends in the handler of a procedure. */
