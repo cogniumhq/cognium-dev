@@ -14,6 +14,7 @@
  * Depends on: taint-matcher, constant-propagation
  */
 
+import { findGoValueGuardSanitizers } from '../go-value-guards.js';
 import { isJavaContainerBuilt } from '../java-declared-type.js';
 import { namesAPlace } from '../credential-shapes.js';
 import { goAnswersData, goFormatPrintsNumbers } from '../go-response-evidence.js';
@@ -732,6 +733,10 @@ export class LanguageSourcesPass implements AnalysisPass<LanguageSourcesResult> 
     // -- Go: safe-handler sanitizer detectors (cognium-dev #102 Sprint 24) --
     if (language === 'go') {
       credit(findGoMapAllowlistGuardSanitizers(code));
+      // #2121: a value checked against fixed values or a strict pattern.
+      const requestLines = ctx.getResult<TaintMatcherResult>('taint-matcher').sources
+        .filter(s => s.type.startsWith('http_') || s.type === 'env_var').map(s => s.line);
+      credit(findGoValueGuardSanitizers(code, new Set(requestLines)));
       credit(findGoHtmlTemplateImportSanitizers(code));
       credit(findGoPathContainmentGuardSanitizers(code));
       // #348 / #293: strings.NewReplacer CR/LF strip and < > entity escape.
