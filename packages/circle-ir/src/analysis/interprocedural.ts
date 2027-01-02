@@ -592,15 +592,13 @@ export function analyzeInterprocedural(
   // Analyze each call to propagate taint
   const propagatedSinks: TaintSink[] = [];
   // The lines of `propagatedSinks`, and their lines and types (an escape: with its call).
-  // Java: without the lines of escapes. Its last visit sees `exec(cmd)` in a method
-  // declared above the call of that method, and an escape there is not the sink.
   const sinkLines = new Set<number>();
   const sinkKeys = new Set<string>();
   const sinkKey = (s: TaintSink): string => s.type === 'external_taint_escape'
     ? `${s.line}|${s.type}|${s.method}|${s.callColumn}` : `${s.line}|${s.type}`;
   const addSink = (s: TaintSink): void => {
     propagatedSinks.push(s);
-    if (!isJava || s.type !== 'external_taint_escape') sinkLines.add(s.line);
+    noteLine(sinkLines, s, isJava);
     sinkKeys.add(sinkKey(s));
   };
   let goLines: string[] | undefined;
@@ -1007,6 +1005,15 @@ export function analyzeInterprocedural(
     taintedReturns,
     propagatedSinks,
   };
+}
+
+/**
+ * Notes the line of a listed sink, so that no other is listed there. Not that
+ * of an escape in Java: the last visit sees `exec(cmd)` in a method declared
+ * above the call of that method, and the escape noted there is not the sink.
+ */
+function noteLine(lines: Set<number>, sink: TaintSink, isJava: boolean): void {
+  if (!isJava || sink.type !== 'external_taint_escape') lines.add(sink.line);
 }
 
 /** The defs the sources start at. */

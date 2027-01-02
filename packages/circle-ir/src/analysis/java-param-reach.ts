@@ -58,7 +58,8 @@ export function javaParametersHandedAValue(calls: readonly CallInfo[], callLine:
   return handed.size === 0 ? null : every.filter(p => handed.has(p));
 }
 
-export type JavaParamReach = (method: MethodRange, taintedArgs: readonly number[], sink: { line: number; method?: string; argPositions?: number[] }) => boolean;
+/** Can what the call on `callLine` hands to `method` reach the sink in it? `run("date", n)` hands nothing to the first parameter. */
+export type JavaParamReach = (method: MethodRange & { name: string }, callLine: number, sink: { line: number; method?: string; argPositions?: number[] }) => boolean;
 
 export function makeJavaParamReach(code: string, types: readonly TypeInfo[], calls: readonly CallInfo[]): JavaParamReach {
   const lines = codeOnly(code).split('\n');
@@ -117,7 +118,9 @@ export function makeJavaParamReach(code: string, types: readonly TypeInfo[], cal
     return false;
   };
 
-  return (method, taintedArgs, sink) => {
+  return (method, callLine, sink) => {
+    const taintedArgs = javaParametersHandedAValue(calls, callLine, method);
+    if (taintedArgs === null) return false;
     const key = `${method.startLine}:${taintedArgs.join(',')}:${sink.line}:${sink.method ?? ''}`;
     let answer = cache.get(key);
     if (answer === undefined) cache.set(key, answer = reaches(method, taintedArgs, sink));
