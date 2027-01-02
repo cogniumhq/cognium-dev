@@ -154,6 +154,15 @@ export class GoPlugin extends BaseLanguagePlugin {
         confidence: 0.95,
         returnTainted: true,
       },
+      // #2119 — the wildcards of a Go 1.22 route: `GET /items/{id}`.
+      {
+        method: 'PathValue',
+        class: 'Request',
+        type: 'http_path',
+        severity: 'high',
+        confidence: 0.95,
+        returnTainted: true,
+      },
       {
         method: 'Query',
         class: 'URL',
