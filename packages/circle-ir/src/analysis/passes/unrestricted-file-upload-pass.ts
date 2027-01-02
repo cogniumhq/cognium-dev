@@ -17,6 +17,12 @@
  *     - `multer({ dest: '…' })` with NO `fileFilter` option.
  *     - `fs.writeFile(path, req.file.buffer)` / `req.files.x.mv(path)`
  *       without prior `path.extname` allow-list check.
+ *     - Opt-in (`AnalyzerOptions.jsUploadOriginalName`, off by default; #2162):
+ *       a `multer.diskStorage` whose `filename` callback passes the client's
+ *       `file.originalname` (`cb(null, file.originalname)`), in a file with no
+ *       `fileFilter` or other allow-list marker; an express-fileupload
+ *       `f.mv(<dir> + f.name)` whose path holds the upload's own `.name`.
+ *       Quiet in test files.
  *
  *   Python (Flask / Django / FastAPI):
  *     - `f.save(os.path.join(UPLOAD_DIR, f.filename))` without prior
@@ -33,6 +39,19 @@
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { CallInfo } from '../../types/index.js';
+import { isTestPath } from '../path-classification.js';
+
+export interface UnrestrictedFileUploadOptions {
+  /** The JS/TS original-name shapes. Off by default: `AnalyzerOptions.jsUploadOriginalName` (#2162). */
+  jsOriginalName?: boolean;
+}
+
+/** `cb(null, file.originalname)`: the storage keeps the client's name (and extension). */
+const MULTER_ORIGINAL_NAME_ARG_RE = /^[\w$]+(?:\.[\w$]+)*\.originalname$/;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 export interface UnrestrictedFileUploadResult {
   findings: Array<{ line: number; api: string; language: string }>;
@@ -67,6 +86,8 @@ function callHasUploadName(call: CallInfo): boolean {
 export class UnrestrictedFileUploadPass implements AnalysisPass<UnrestrictedFileUploadResult> {
   readonly name = 'unrestricted-file-upload';
   readonly category = 'security' as const;
+
+  constructor(private readonly options: UnrestrictedFileUploadOptions = {}) {}
 
   run(ctx: PassContext): UnrestrictedFileUploadResult {
     const { graph, language, code } = ctx;
@@ -162,6 +183,9 @@ export class UnrestrictedFileUploadPass implements AnalysisPass<UnrestrictedFile
           }
         }
       }
+      if (this.options.jsOriginalName === true && !isTestPath(file)) {
+        this.jsOriginalName(ctx, findings, file, language, inSafeRange);
+      }
     }
 
     if (language === 'python') {
@@ -204,6 +228,50 @@ export class UnrestrictedFileUploadPass implements AnalysisPass<UnrestrictedFile
     }
 
     return { findings };
+  }
+
+  /** The opt-in JS/TS shapes that keep the client's file name (#2162). */
+  private jsOriginalName(
+    ctx: PassContext,
+    findings: UnrestrictedFileUploadResult['findings'],
+    file: string,
+    language: string,
+    inSafeRange: (line: number) => boolean,
+  ): void {
+    const { graph, code } = ctx;
+    const calls = graph.ir.calls;
+    // multer.diskStorage({ filename: (req, file, cb) => cb(null, file.originalname) })
+    const fileIsSafe = FILE_SAFE_CALL_RE.test(code);
+    for (const storage of calls) {
+      if (fileIsSafe) break;
+      if (storage.method_name !== 'diskStorage') continue;
+      const rec = storage.receiver ?? '';
+      if (rec !== '' && rec !== 'multer' && !rec.endsWith('.multer')) continue;
+      const arg0 = (storage.arguments.find((a) => a.position === 0)?.expression ?? '').trim();
+      if (!/\bfilename\s{0,8}:/.test(arg0)) continue;
+      const first = storage.location.line;
+      const last = first + arg0.split('\n').length - 1;
+      for (const cb of calls) {
+        const line = cb.location.line;
+        if (line < first || line > last || cb.receiver) continue;
+        const a0 = (cb.arguments.find((a) => a.position === 0)?.expression ?? '').trim();
+        const a1 = (cb.arguments.find((a) => a.position === 1)?.expression ?? '').trim();
+        if (a0 !== 'null' || !MULTER_ORIGINAL_NAME_ARG_RE.test(a1)) continue;
+        this.emit(ctx, findings, file, line, language,
+                  'multer.diskStorage filename: cb(null, file.originalname)');
+      }
+    }
+    // express-fileupload: f.mv(<dir> + f.name)
+    if (!/express-fileupload|\breq\.files\b/.test(code)) return;
+    for (const call of calls) {
+      if (call.method_name !== 'mv') continue;
+      const rec = (call.receiver ?? '').trim();
+      if (!/^[\w$]+(?:\.[\w$]+)*$/.test(rec)) continue;
+      const a0 = (call.arguments.find((a) => a.position === 0)?.expression ?? '').trim();
+      if (!new RegExp(`(?:^|[^\\w$.])${escapeRegExp(rec)}\\.name\\b`).test(a0)) continue;
+      if (inSafeRange(call.location.line)) continue;
+      this.emit(ctx, findings, file, call.location.line, language, `${rec}.mv(<dir> + ${rec}.name)`);
+    }
   }
 
   private emit(

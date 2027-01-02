@@ -404,6 +404,13 @@ export interface AnalyzerOptions {
   springCrossOriginAllowList?: boolean;
   /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
   hardcodedCredentialCsharpGo?: boolean;
+  /**
+   * Opt into the JS/TS original-name shapes of unrestricted-file-upload (CWE-434):
+   * a multer `diskStorage` that keeps `file.originalname`, an express-fileupload
+   * `f.mv(<dir> + f.name)`. Default: false (off by default; default scan output
+   * is unchanged). Issue #2162.
+   */
+  jsUploadOriginalName?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
@@ -2069,7 +2076,7 @@ async function analyzeFile(
   if (!disabledPasses.has('xml-entity-expansion'))  pipeline.add(new XmlEntityExpansionPass(tree, options.pythonFixedImports?.get(filePath)));
   if (!disabledPasses.has('mass-assignment'))       pipeline.add(new MassAssignmentPass());
   if (!disabledPasses.has('info-disclosure-stacktrace')) pipeline.add(new InfoDisclosureStacktracePass());
-  if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass());
+  if (!disabledPasses.has('unrestricted-file-upload')) pipeline.add(new UnrestrictedFileUploadPass({ jsOriginalName: options.jsUploadOriginalName === true }));
   if (options.uncontrolledResourceConsumption === true && !disabledPasses.has('uncontrolled-resource-consumption')) {
     pipeline.add(new UncontrolledResourceConsumptionPass(tree));
   }
