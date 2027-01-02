@@ -265,8 +265,11 @@ import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without
 import { SpringHandlerWithoutAuthPass } from './analysis/passes/spring-handler-without-auth-pass.js';
 import { NextjsRouteWithoutAuthPass } from './analysis/passes/nextjs-route-without-auth-pass.js';
 import { SpringCrossOriginAllowListPass } from './analysis/passes/spring-cross-origin-allow-list-pass.js';
+import { AspnetMinimalApiWithoutAuthPass } from './analysis/passes/aspnet-minimal-api-without-auth-pass.js';
 import { HardcodedCredentialCsharpGoPass } from './analysis/passes/hardcoded-credential-csharp-go-pass.js';
+import { FrontendRouteWithoutAuthPass } from './analysis/passes/frontend-route-without-auth-pass.js';
 import { FlaskCorsAllowListPass } from './analysis/passes/flask-cors-allow-list-pass.js';
+import { NextjsCorsAllowListPass } from './analysis/passes/nextjs-cors-allow-list-pass.js';
 import { PrototypePollutionPass } from './analysis/passes/prototype-pollution-pass.js';
 import { CsrfSameSiteNoneSessionPass } from './analysis/passes/csrf-samesite-none-session-pass.js';
 import { isMinifiedBuild } from './analysis/passes/_source-text.js';
@@ -403,11 +406,18 @@ export interface AnalyzerOptions {
   nextjsRouteWithoutAuth?: boolean;
   /** Opt into spring-cross-origin-allow-list (pass 150, CWE-942). Default: false. */
   springCrossOriginAllowList?: boolean;
+  /** Opt into aspnet-minimal-api-without-auth (pass 155, CWE-306). Default: false. */
+  aspnetMinimalApiWithoutAuth?: boolean;
   /** Opt into hardcoded-credential-csharp-go (pass 154, CWE-798). Default: false. */
   hardcodedCredentialCsharpGo?: boolean;
+  /** Opt into frontend-route-without-auth (pass 156, CWE-306). Default: false. */
+  frontendRouteWithoutAuth?: boolean;
 
   /** Opt into flask-cors-allow-list (pass 148, CWE-942). Default: false. */
   flaskCorsAllowList?: boolean;
+
+  /** Opt into nextjs-cors-allow-list (pass 153, CWE-942). Default: false. */
+  nextjsCorsAllowList?: boolean;
 
   /**
    * Opt into the C# action without authentication detector (csharp-action-without-auth,
@@ -2059,11 +2069,20 @@ async function analyzeFile(
   if (options.springCrossOriginAllowList === true && !disabledPasses.has('spring-cross-origin-allow-list')) {
     pipeline.add(new SpringCrossOriginAllowListPass());
   }
+  if (options.aspnetMinimalApiWithoutAuth === true && !disabledPasses.has('aspnet-minimal-api-without-auth')) {
+    pipeline.add(new AspnetMinimalApiWithoutAuthPass());
+  }
   if (options.hardcodedCredentialCsharpGo === true && !disabledPasses.has('hardcoded-credential-csharp-go')) {
     pipeline.add(new HardcodedCredentialCsharpGoPass());
   }
+  if (options.frontendRouteWithoutAuth === true && !disabledPasses.has('frontend-route-without-auth')) {
+    pipeline.add(new FrontendRouteWithoutAuthPass());
+  }
   if (options.flaskCorsAllowList === true && !disabledPasses.has('flask-cors-allow-list')) {
     pipeline.add(new FlaskCorsAllowListPass());
+  }
+  if (options.nextjsCorsAllowList === true && !disabledPasses.has('nextjs-cors-allow-list')) {
+    pipeline.add(new NextjsCorsAllowListPass());
   }
   if (!disabledPasses.has('prototype-pollution'))   pipeline.add(new PrototypePollutionPass());
   if (!disabledPasses.has('csrf-protection-disabled')) pipeline.add(new CsrfProtectionDisabledPass());
