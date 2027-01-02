@@ -43,6 +43,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
    * @param jsLineValues JS/TS: what a sanitizer covers on a line with several statements (`jsLineValues`).
    * @param rawQuery Python, Go, Rust: whether a query holds a request value in its text (`rawQueryText`).
    * @param jsHtmlEncoderUncovered JS/TS: the HTML encoder calls whose output is not clean where it lands (`jsHtmlEncoderUncovered`).
+   * @param goFixedRequestRows Go: the rows where `Do` sends a request to a fixed address (`goFixedRequestRows`).
    */
   constructor(
     private readonly jsWrappers?: JsWrapperLookup,
@@ -50,6 +51,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
     private readonly jsLineValues?: JsLineValues,
     private readonly rawQuery?: RawQueryText,
     private readonly jsHtmlEncoderUncovered?: readonly JsUncoveredEncoder[],
+    private readonly goFixedRequestRows?: ReadonlySet<number>,
   ) {}
 
   run(ctx: PassContext): TaintMatcherResult {
@@ -125,7 +127,7 @@ export class TaintMatcherPass implements AnalysisPass<TaintMatcherResult> {
       sources: language === 'javascript' || language === 'typescript'
         ? withWindowMessageSources(taint.sources, windowMessageHandlers(code))
         : taint.sources,
-      sinks: taint.sinks,
+      sinks: taint.sinks.filter(sink => !(sink.type === 'ssrf' && sink.method === 'Do' && this.goFixedRequestRows?.has(sink.line))),
       sanitizers: (taint.sanitizers ?? []).map(san => (this.goHostEncoderRows?.has(san.line) && GO_URL_ENCODER.test(san.method.split('(', 1)[0]!)
         ? { ...san, sanitizes: san.sanitizes.filter(type => type !== 'ssrf') } : san)),
       sanitizerMethods,
