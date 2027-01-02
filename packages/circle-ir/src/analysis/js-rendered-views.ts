@@ -161,6 +161,11 @@ function* tagsOf(text: string, closers: Readonly<Record<string, string>>, open: 
   }
 }
 
+/** A call that is a statement (`h.show(x)`, `rows.forEach(show)`), or one of a plain name: the function may be one of the view that prints. */
+const CALLS = /(?:^|[;{}])\s*[\w$.]+ ?\(|(?<![\w$.])[A-Za-z_$][\w$]* ?\(/g;
+const NOT_A_CALL = /(?<![\w$.])(?:if|while|switch|catch|else|return|typeof|include) ?\($/;
+const callsOn = (masked: string): boolean => [...masked.matchAll(CALLS)].some(m => !NOT_A_CALL.test(m[0]));
+
 /** Does a statement hand a value on: an assignment, a loop, a function with parameters, a list that is added to? */
 const BINDS = /(?<![=!<>])=(?!=)|=>|\bfunction\b|\bfor\b|\.(?:push|unshift|set|add|append|concat|assign)\b/;
 
@@ -223,7 +228,8 @@ function readEjs(text: string): ViewText | undefined {
     } else {
       // `__append` is what a tag that prints is turned into.
       if (/\b__append\b/.test(rest)) addTo(view.raw, rawNamesIn(rest));
-      if (BINDS.test(maskJsLiterals(rest) ?? rest)) view.groups.push(namesIn(rest));
+      const masked = maskJsLiterals(rest) ?? rest;
+      if (BINDS.test(masked) || callsOn(masked)) view.groups.push(namesIn(rest));
     }
     // An `include` further in, as in `<% rows.forEach(r => include('row', { r })) %>`.
     if (/\b(?:include|partial) ?\(/.test(rest)) view.includes.push({ name: undefined, names: namesIn(rest) });
@@ -258,8 +264,10 @@ function readNunjucks(text: string): ViewText {
     } else if (tag.open === '{%') {
       const word = /^[a-z]*/i.exec(body)![0];
       const rest = body.slice(word.length);
-      if (/^(?:include|extends|import|from)$/.test(word)) view.includes.push({ name: quotedName(rest), names: [], inCode: html.encodingIsNotEnough() });
-      else if (/^(?:for|set|with|macro|call|filter)$/.test(word)) view.groups.push(namesIn(rest));
+      if (/^(?:include|extends|import|from)$/.test(word)) {
+        // Swig: `{% include "row" with item %}`, `… with { v: item } only`.
+        view.includes.push({ name: quotedName(rest), names: word === 'include' ? namesIn(rest) : [], inCode: html.encodingIsNotEnough() });
+      } else if (/^(?:for|set|with|macro|call|filter)$/.test(word)) view.groups.push(namesIn(rest));
     }
   }
   return view;
@@ -441,9 +449,13 @@ const after = (text: string, name: RegExp, length: number): string[] => [...text
 
 /** A page around every view (`layout.ejs`, `layouts/main.hbs`): it gets the same values. */
 const LAYOUT = /\/(?:layouts?|_layout)$|\/layouts\/[^/]+$/;
+/** One that the setup names: `app.set('layout', 'shared/shell')`, `{ defaultLayout: 'shell' }`, `app.locals.layout = 'shell'`. */
+const NAMED_LAYOUT = /(?:\bdefaultLayout|\blayout)['"]?\s?[:=,]\s?(['"`])([\w./-]+)\1/g;
+/** Options of EJS that change what its tags print. */
+const EJS_OPTIONS = /\bescape(?:Function)?\b|delimiter\b/i;
 
 function collectViews(files: Iterable<readonly [string, string]>, resources: ReadonlyMap<string, string> | undefined, code: readonly string[]): Views {
-  const setup = code.filter(c => /\bengine\b|['"]views['"]|autoescape|noEscape|nunjucks|swig/i.test(c)).join('\n').replace(/\s+/g, ' ');
+  const setup = code.filter(c => /\bengine\b|['"]views['"]|autoescape|noEscape|nunjucks|swig|['"]view options['"]|delimiter/i.test(c)).join('\n').replace(/\s+/g, ' ');
   const registered = after(setup, /\.engine ?\(/g, 300).map(t => t.split(';')[0]!).join('\n');
   // `.html` belongs to the engine registered for it.
   const html: Engine | undefined = /nunjucks|swig/i.test(setup) ? 'nunjucks'
@@ -475,9 +487,15 @@ function collectViews(files: Iterable<readonly [string, string]>, resources: Rea
   // Anything but a plain `autoescape: true` may switch it off.
   if (after(setup, /autoescape/gi, 20).some(t => !/^['"]? ?: ?(?:true|!0)\b/.test(t)) || /variableStart|varControls/.test(setup)) escapingOff.add('nunjucks');
   if (after(setup, /noEscape/g, 20).some(t => !/^['"]? ?: ?(?:false|!1)\b/.test(t))) escapingOff.add('handlebars');
+  const ejsOptions = [registered, ...after(setup, /['"]view options['"]/g, 300).map(t => t.split(';')[0]!)];
+  if (ejsOptions.some(t => EJS_OPTIONS.test(t)) || /\bejs\.\w*delimiter ?=/i.test(setup)) escapingOff.add('ejs');
+  const layouts = new Set(views.filter(v => LAYOUT.test(v.stem)));
+  for (const wanted of new Set(code.flatMap(c => [...c.matchAll(NAMED_LAYOUT)].map(m => slashed(m[2]!))))) {
+    for (const v of byName.get(wanted.slice(wanted.lastIndexOf('/') + 1)) ?? []) if (v.path.endsWith(wanted) || v.stem.endsWith(wanted)) layouts.add(v);
+  }
   const defaults = [...setup.matchAll(/['"]view engine['"] ?, ?['"]\.?(\w+)['"]/g)].map(m => m[1]!.toLowerCase());
   return {
-    files: views, byName, byPath, layouts: views.filter(v => LAYOUT.test(v.stem)),
+    files: views, byName, byPath, layouts: [...layouts],
     named: new Map(), read: new Map(), printed: new Map(), budget: BUDGET, escapingOff,
     otherEngine: /underscore|lodash|twig|\bdot\b|\beta\b|marko|squirrelly/i.test(registered)
       || defaults.some(d => ENGINE_OF[d] === undefined && !(d === 'html' && html !== undefined)),

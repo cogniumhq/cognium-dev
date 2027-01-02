@@ -277,6 +277,28 @@ describe('#2006 raw prints in other words', () => {
   });
 });
 
+describe('#2006 found in review', () => {
+  const shell = (text: string): Record<string, string> => ({ 'views/calc.ejs': '<%= out %>', 'views/shared/shell.ejs': text });
+  it.each<[string, string, Record<string, string>, string?]>([
+    ['a function of the view, called in another tag', 'raw', { 'views/calc.ejs': '<% function show(v){ %><b><%- v %></b><% } %><% show(out) %>' }],
+    ['an arrow function', 'raw', { 'views/calc.ejs': '<% const show = (v) => { %><b><%- v %></b><% } %><p></p><% show(out) %>' }],
+    ['a method', 'raw', { 'views/calc.ejs': '<% const h = { show(v) { %><%- v %><% } }; %><% h.show(out) %>' }],
+    ['a function handed to a loop', 'raw', { 'views/calc.ejs': '<% function row(v){ %><%- v.html %><% } %><% out.forEach(row) %>' }],
+    ['a function that prints escaped', 'safe', { 'views/calc.ejs': '<% function show(v){ %><b><%= v %></b><% } %><% show(out) %><%- banner %>' }],
+    ['a test of two values', 'safe', { 'views/calc.ejs': '<% if (banner) { %><%- banner %><% } else if (out && banner) { %>x<% } %>' }],
+    ['Swig include with a value', 'raw', { 'views/calc.swig': '{% include "p.swig" with out %}', 'views/p.swig': '{{ html|safe }}' }],
+    ['Swig include with an object', 'raw', { 'views/calc.swig': '{% include "p.swig" with {v: out} only %}', 'views/p.swig': '{{ v|safe }}' }],
+    ['Swig include, escaped', 'safe', { 'views/calc.swig': '{% include "p.swig" with {v: out} only %}', 'views/p.swig': '{{ v }}' }],
+    ['a layout named in the setup', 'raw', shell('<title><%- out %></title><%- body %>'), "app.set('view engine', 'ejs'); app.set('layout', 'shared/shell');"],
+    ['the same layout without the value', 'safe', shell('<%- body %>'), "app.set('view engine', 'ejs'); app.set('layout', 'shared/shell');"],
+    ['defaultLayout', 'raw', { 'views/calc.hbs': '{{out}}', 'views/shared/shell.hbs': '{{{out}}}{{{body}}}' }, "app.engine('hbs', exphbs({ defaultLayout: 'shell', layoutsDir: 'views/shared' }));"],
+    ['EJS with its own escape', 'raw', { 'views/calc.ejs': '<%= out %>' }, "app.engine('ejs', (p, d, cb) => ejs.renderFile(p, d, { escape: s => s }, cb));"],
+    ['EJS view options', 'raw', { 'views/calc.ejs': '[?- out ?]' }, "app.set('view engine', 'ejs'); app.set('view options', { openDelimiter: '[', delimiter: '?', closeDelimiter: ']' });"],
+  ])('%s is %s', async (_n, expected, views, setup) => {
+    expect(await verdict(views, CALL, setup)).toBe(expected);
+  });
+});
+
 describe('#2006 the call', () => {
   const views = { 'views/calc.ejs': '<%= out %><%- html %>', 'views/a/b.ejs': '<%- out %>', 'views/a/index.ejs': '<%= out %>' };
   it.each([
