@@ -46,7 +46,7 @@
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
 import type { InterproceduralPassResult } from './interprocedural-pass.js';
 import type { SinkFilterResult } from './sink-filter-pass.js';
-import type { MethodInfo, TaintFlowInfo, TaintSource, TypeInfo } from '../../types/index.js';
+import type { CallInfo, MethodInfo, TaintFlowInfo, TaintSource, TypeInfo } from '../../types/index.js';
 import { findPythonWebFunctions, isPythonWebParamSource } from '../python-web-params.js';
 import { isPythonClassViewMethod, pythonClassViewTypes } from '../python-class-views.js';
 import { onlyBindsParameters } from '../bound-query.js';
@@ -360,6 +360,29 @@ interface RealFedParams {
   classes: Set<string>;
 }
 
+/** `self`, `&self`, `&mut self`, `cls`: in the signature, and not among the arguments of a call. */
+const OWN_OBJECT = /^(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self$|^cls$/;
+/** `cmd=value`: a Python argument given by name. */
+const BY_NAME = /^([\p{L}_][\p{L}\p{N}_]*)\s*=(?!=)\s*/u;
+/** How many helpers, one calling the next, a value is followed through. */
+const MAX_HELPERS = 6;
+
+/** Does a call in `fed` give the parameter at `pos` of `m` (declared in `owner`) a value of the request? */
+function isFedParameter(fed: RealFedParams, m: MethodInfo, owner: TypeInfo | null, pos: number): boolean {
+  // A constructor is invoked through its class name (`new C(…)`, `C(…)`).
+  const isCtor = (m.name === 'constructor' || m.name === '__init__') && !!owner;
+  const callee = isCtor && owner ? owner.name : m.name;
+  // A module-level function or a constructor is called without a
+  // receiver; a class method is reached through one (`svc.run(x)`). Each
+  // matches its own call shape only: a bare `send(req.query.m)` does not
+  // run `Mailer.prototype.send`, and `res.send(…)` does not run a
+  // module-level `function send`.
+  const viaReceiver = !isCtor && !!owner && owner.name !== '<module>';
+  const key = `${viaReceiver ? 'm' : 'f'}:${callee}:`;
+  const own = owner !== null && owner.name !== '<module>' && OWN_OBJECT.test(m.parameters[0]?.name ?? '') ? 1 : 0;
+  return fed.params.has(`${key}${pos - own}`) || fed.params.has(`${key}${m.parameters[pos]?.name}`);
+}
+
 /**
  * Calls that invoke a function passed to them with the arguments that follow
  * it, keyed by method name. The value is how many of those arguments are not
@@ -409,7 +432,7 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
     const read = /^([\w$.]+?)(?:\(\))? in /.exec(s.location ?? '')?.[1];
     if (read && read.includes('.')) inlineReads.set(s.line, [...(inlineReads.get(s.line) ?? []), read]);
   }
-  const tainted = graph.propagateTaintedDefIds(seeds);
+  let tainted = graph.propagateTaintedDefIds(seeds);
   // Sanitizer calls by line, as the bare method name (`shlex.quote()` -> `quote`).
   const sanitizerNames = new Map<number, string[]>();
   if (ctx.hasResult('sink-filter')) {
@@ -421,15 +444,20 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
   // Python: names a function builds from what it read (`q = data.get("q")`,
   // `host = raw.strip()`). The DFG has no chain for them, so the text of the
   // function is followed instead.
-  const derived = ctx.language === 'python'
-    ? new PythonDerivedArguments(ctx.code, l => sanitizerNames.get(l) ?? []) : undefined;
-  const isDerived = (name: string, method: MethodInfo, line: number): boolean => {
+  const python = ctx.language === 'python';
+  const readPython = (): PythonDerivedArguments | undefined =>
+    python ? new PythonDerivedArguments(ctx.code, l => sanitizerNames.get(l) ?? []) : undefined;
+  let derived = readPython();
+  const isDerived = (expr: string, variable: string | null | undefined, method: MethodInfo, line: number): boolean => {
+    if (!derived) return false;
     const seeds = new Map([...boundLines].filter(([, at]) => at.has(method)).map(([v, at]) => [v, at.get(method)!]));
-    return seeds.size > 0 && !!derived?.holds(method.start_line, line, seeds, name);
+    if (seeds.size === 0) return false;
+    return variable ? derived.holds(method.start_line, line, seeds, variable)
+      : derived.holdsIn(method.start_line, line, seeds, expr);
   };
   const classNames = new Set(graph.ir.types.map(t => t.name));
   const functionNames = new Set(graph.ir.types.flatMap(t => t.methods.map(m => m.name)));
-  for (const call of graph.ir.calls) {
+  const feedFrom = (calls: readonly CallInfo[]): void => { for (const call of calls) {
     const line = call.location.line;
     const uses = graph.usesAtLine(line).filter(u => u.def_id !== null && tainted.has(u.def_id));
     const reads = inlineReads.get(line) ?? [];
@@ -440,7 +468,7 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
       !sanitizersHere.some(n => expr.includes(`${n}(`)) && (
       (!!variable && !!boundVars.get(variable)?.has(callMethod)) ||
       reads.some(r => expr.includes(r)) ||
-      (!!variable && !!callMethod && isDerived(variable, callMethod, line)) ||
+      (!!callMethod && isDerived(expr, variable, callMethod, line)) ||
       // The argument's own identifiers, not those of a sibling argument.
       uses.some(u => identifierRe(u.variable).test(expr)));
     // A local function handed over by reference to a call that runs it
@@ -458,16 +486,44 @@ function realFedParams(ctx: PassContext, sources: TaintSource[]): RealFedParams 
         callbackPos = arg.position;
         continue;
       }
-      if (!isFed(expr, arg.variable)) continue;
+      const byName = python ? BY_NAME.exec(expr) : null;
+      if (!isFed(byName ? expr.slice(byName[0].length) : expr, arg.variable)) continue;
       // `res.send(req.query.m)` is a call on another object; it feeds a
       // class method named `send`, never a module-level `function send`.
-      out.params.add(`${call.receiver ? 'm' : 'f'}:${call.method_name}:${arg.position}`);
+      out.params.add(`${call.receiver ? 'm' : 'f'}:${call.method_name}:${byName ? byName[1] : arg.position}`);
       if (classNames.has(call.method_name)) out.classes.add(call.method_name);
       if (callbackName !== null) {
         const pos = arg.position - callbackPos - 1 - (skipAfterCallback ?? 0);
         if (pos >= 0) out.params.add(`f:${callbackName}:${pos}`);
       }
     }
+  } };
+  feedFrom(graph.ir.calls);
+
+  // A parameter that is fed is a source for the calls its own function makes
+  // (`def pass_(t): run(t)`).
+  const known = new Set<string>();
+  for (let depth = 1; depth < MAX_HELPERS; depth++) {
+    let grew = false;
+    for (const owner of graph.ir.types) {
+      for (const m of owner.methods) {
+        for (const [pos, p] of m.parameters.entries()) {
+          const key = `${m.start_line}:${m.name}:${pos}`;
+          if (known.has(key) || !isFedParameter(out, m, owner, pos)) continue;
+          known.add(key);
+          grew = true;
+          for (const d of graph.defsByVar.get(p.name) ?? []) {
+            if (d.kind === 'param' && enclosingMethod(allMethods, d.line) === m) seeds.add(d.id);
+          }
+          const at = boundLines.get(p.name) ?? new Map<MethodInfo | undefined, number>();
+          boundLines.set(p.name, at.set(m, m.start_line));
+        }
+      }
+    }
+    if (!grew) break;
+    tainted = graph.propagateTaintedDefIds(seeds);
+    derived = readPython();
+    feedFrom(graph.ir.calls);
   }
   return out;
 }
@@ -580,17 +636,7 @@ export class ParamSourceFlowGatePass implements AnalysisPass<ParamSourceFlowGate
       if (fed.params.size === 0) return false;
       let owner = owners.get(m);
       if (owner === undefined) owners.set(m, owner = ctx.graph.ir.types.find(t => t.methods.includes(m)) ?? null);
-      // A constructor is invoked through its class name (`new C(…)`, `C(…)`).
-      const isCtor = (m.name === 'constructor' || m.name === '__init__') && !!owner;
-      const callee = isCtor && owner ? owner.name : m.name;
-      // A module-level function or a constructor is called without a
-      // receiver; a class method is reached through one (`svc.run(x)`). Each
-      // matches its own call shape only: a bare `send(req.query.m)` does not
-      // run `Mailer.prototype.send`, and `res.send(…)` does not run a
-      // module-level `function send`.
-      const viaReceiver = !isCtor && !!owner && owner.name !== '<module>';
-      const feeds = (pos: number): boolean =>
-        fed!.params.has(`${viaReceiver ? 'm' : 'f'}:${callee}:${pos}`);
+      const feeds = (pos: number): boolean => isFedParameter(fed!, m, owner ?? null, pos);
       // When the flow's first step names a parameter, only that parameter
       // counts: every parameter shares the signature line, and `f(a, b)`
       // called as `f(req.query.a, 'x')` does not feed `b`.

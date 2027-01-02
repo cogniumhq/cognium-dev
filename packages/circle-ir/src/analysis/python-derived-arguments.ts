@@ -114,6 +114,17 @@ export class PythonDerivedArguments {
     return origin !== undefined && !this.isChecked(origin, from, at);
   }
 
+  /** The same for an expression: `f"ls {host}"`, `"ls " + host.strip()`. */
+  holdsIn(from: number, at: number, seeds: ReadonlyMap<string, number>, expression: string): boolean {
+    const held = new Set<string>();
+    for (const [name, changes] of this.originsBefore(from, at, seeds)) {
+      let origin: ReadonlySet<string> | undefined;
+      for (const [row, made] of changes) if (row < at) origin = made;
+      if (origin && pythonMentions(expression, new Set([name]), []) && !this.isChecked(origin, from, at)) held.add(name);
+    }
+    return held.size > 0 && holdsText(expression, held, this.sanitizersAt(at));
+  }
+
   /**
    * What each name holds, row by row: the names its text was made of, or
    * `undefined` where it holds another value. A function is read once, and
