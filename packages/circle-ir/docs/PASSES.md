@@ -307,7 +307,7 @@ of `config-loader.ts` into dedicated `AnalysisPass` implementations.
 | 20 | `null-deref` | CWE-476 | error | dfg, cfg | shipped | Nullable source reaches dereference with no null guard on all CFG paths |
 | 21 | `resource-leak` | CWE-772 | error | cfg, dfg | shipped | Resource opened, not closed on at least one exception exit path |
 | 22 | `dead-code` | CWE-561 | warning | cfg | shipped | CFG block unreachable from any entry point |
-| 23 | `infinite-loop` | CWE-835 | warning | cfg | shipped | CFG loop with no reachable exit edge (back-edge analysis + keyword fallback) |
+| 23 | `infinite-loop` | CWE-835 | warning | ast | shipped | Loop with no condition or one that is always true, and nothing in its body that leaves it |
 | 24 | `missing-await` | CWE-252 | warning | ast, cg | shipped | Async function called without `await`; Promise result discarded |
 | 25 | `double-close` | CWE-675 | warning | cfg, dfg | shipped | Resource closed twice within the same method — may throw |
 | 26 | `use-after-close` | CWE-672 | error | dfg, cfg | shipped | Method call on a resource after it has been closed |
