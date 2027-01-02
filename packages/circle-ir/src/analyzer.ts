@@ -250,6 +250,7 @@ import { SensitiveDataInLogPass } from './analysis/passes/sensitive-data-in-log-
 import { RedosRegexLiteralPass } from './analysis/passes/redos-regex-literal-pass.js';
 import { HardcodedSecretArgumentPass } from './analysis/passes/hardcoded-secret-argument-pass.js';
 import { MissingAuthMiddlewarePass } from './analysis/passes/missing-auth-middleware-pass.js';
+import { ExpressCorsAllowListPass } from './analysis/passes/express-cors-allow-list-pass.js';
 import { FastapiRouteWithoutAuthPass } from './analysis/passes/fastapi-route-without-auth-pass.js';
 import { FlaskRouteWithoutAuthPass } from './analysis/passes/flask-route-without-auth-pass.js';
 import { DjangoViewWithoutAuthPass } from './analysis/passes/django-view-without-auth-pass.js';
@@ -390,6 +391,13 @@ export interface AnalyzerOptions {
    * Default: false (off by default; default scan output is unchanged).
    */
   integerOverflow?: boolean;
+
+  /**
+   * Opt into the Express CORS allow-list detector (express-cors-allow-list,
+   * CWE-942): a cors() call with no origin allow-list, origin: true, or origin: '*'.
+   * Default: false (off by default; default scan output is unchanged).
+   */
+  expressCorsAllowList?: boolean;
 
   /**
    * Custom taint configuration.
@@ -1956,6 +1964,9 @@ async function analyzeFile(
   if (!disabledPasses.has('dom-unescaped-html'))    pipeline.add(new DomUnescapedHtmlPass());
   if (!disabledPasses.has('template-escaping-off')) pipeline.add(new TemplateEscapingOffPass());
   if (!disabledPasses.has('missing-auth-middleware')) pipeline.add(new MissingAuthMiddlewarePass());
+  if (options.expressCorsAllowList === true && !disabledPasses.has('express-cors-allow-list')) {
+    pipeline.add(new ExpressCorsAllowListPass());
+  }
   if (options.fastapiRouteWithoutAuth === true && !disabledPasses.has('fastapi-route-without-auth')) {
     pipeline.add(new FastapiRouteWithoutAuthPass());
   }
