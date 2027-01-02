@@ -36,7 +36,30 @@ function namesIn(code: string): string[] {
   return names;
 }
 
-export type JavaParamReach = (method: MethodRange, taintedArgs: readonly number[], sink: { line: number; method?: string; argPositions?: number[] }) => boolean;
+/** `"date"`, `"a" + "b"`, `12`, `null`, `true`: an argument that is written out, and so carries no value from elsewhere. */
+function isWrittenOut(argument: { expression?: string; variable?: string | null }): boolean {
+  const text = (argument.expression ?? '').trim();
+  if (!text || argument.variable) return false;
+  return !/[\p{L}_$]/u.test(codeOnly(text).replace(/\b(?:true|false|null|0[xX][\da-fA-F_]+[lL]?|\d[\d_.]*[lLfFdD]?)\b/g, ' '));
+}
+
+/**
+ * The positions of the parameters a call may hand a value to, or null when its
+ * arguments are all written out. A call that cannot be told from another one on
+ * its line gives every position.
+ */
+export function javaParametersHandedAValue(calls: readonly CallInfo[], callLine: number, method: MethodRange & { name: string }): number[] | null {
+  const every = method.parameters.map(p => p.position);
+  const at = calls.filter(c => c.location.line === callLine && c.method_name === method.name);
+  if (at.length !== 1 || at[0].arguments.length === 0) return every;
+  const last = method.parameters.length - 1;
+  // `run(String... words)`: the last parameter takes the rest of the arguments.
+  const handed = new Set(at[0].arguments.filter(a => !isWrittenOut(a)).map(a => Math.min(a.position, last)));
+  return handed.size === 0 ? null : every.filter(p => handed.has(p));
+}
+
+/** Can what the call on `callLine` hands to `method` reach the sink in it? `run("date", n)` hands nothing to the first parameter. */
+export type JavaParamReach = (method: MethodRange & { name: string }, callLine: number, sink: { line: number; method?: string; argPositions?: number[] }) => boolean;
 
 export function makeJavaParamReach(code: string, types: readonly TypeInfo[], calls: readonly CallInfo[]): JavaParamReach {
   const lines = codeOnly(code).split('\n');
@@ -95,7 +118,9 @@ export function makeJavaParamReach(code: string, types: readonly TypeInfo[], cal
     return false;
   };
 
-  return (method, taintedArgs, sink) => {
+  return (method, callLine, sink) => {
+    const taintedArgs = javaParametersHandedAValue(calls, callLine, method);
+    if (taintedArgs === null) return false;
     const key = `${method.startLine}:${taintedArgs.join(',')}:${sink.line}:${sink.method ?? ''}`;
     let answer = cache.get(key);
     if (answer === undefined) cache.set(key, answer = reaches(method, taintedArgs, sink));

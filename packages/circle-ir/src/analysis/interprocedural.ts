@@ -599,7 +599,7 @@ export function analyzeInterprocedural(
     ? `${s.line}|${s.type}|${s.method}|${s.callColumn}` : `${s.line}|${s.type}`;
   const addSink = (s: TaintSink): void => {
     propagatedSinks.push(s);
-    sinkLines.add(s.line);
+    noteLine(sinkLines, s, isJava);
     sinkKeys.add(sinkKey(s));
   };
   let goLines: string[] | undefined;
@@ -1022,6 +1022,15 @@ function addTextArguments(call: CallInfo, positions: number[], isTainted: (code:
     const text = javaTextArgumentCode(arg.expression ?? '');
     if (text !== null && isTainted(text)) positions.push(arg.position);
   }
+}
+
+/**
+ * Notes the line of a listed sink, so that no other is listed there. Not that
+ * of an escape in Java: the last visit sees `exec(cmd)` in a method declared
+ * above the call of that method, and the escape noted there is not the sink.
+ */
+function noteLine(lines: Set<number>, sink: TaintSink, isJava: boolean): void {
+  if (!isJava || sink.type !== 'external_taint_escape') lines.add(sink.line);
 }
 
 /** The defs the sources start at. */
