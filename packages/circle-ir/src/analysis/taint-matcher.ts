@@ -4,6 +4,7 @@
  * Matches method calls and annotations against taint configurations.
  */
 
+import { argIsStreamExpression } from './csharp-stream-arg.js';
 import { bindsArray } from './bound-query.js';
 import type { RawQueryText } from './raw-query-text.js';
 import { pythonNameIsOnly } from './python-imported-name.js';
@@ -790,8 +791,10 @@ function findSources(
   const hasPropertyPatterns = propertyPatterns.length > 0;
 
   const jsCode = (language === 'javascript' || language === 'typescript') && sourceLines ? sourceLines.join('\n') : undefined;
-  const expressArgPatterns = jsCode ? expressHandlerArgumentContainedPatterns(jsCode) : [];
+  const expressArgPatternsAt = patternsByLine(jsCode ? expressHandlerArgumentContainedPatterns(jsCode) : []);
   const noParamHelper = new Map<string, boolean>();
+  const argumentReadKey = (line: number, type: SourceType, location: string): string => `${line}\0${type}\0${location}`;
+  const known = new Set(sources.map(s => argumentReadKey(s.line, s.type, s.location)));
   for (const call of calls) {
     // #992: a request value passed to a same-file helper that returns none of
     // its parameters (`pick(req.query.x)` → `return ['safe', x][0]`) is not a
@@ -801,13 +804,13 @@ function findSources(
       if (drop === undefined) noParamHelper.set(call.method_name, drop = jsHelperReturnsNoParam(jsCode, call.method_name));
       if (drop) continue;
     }
+    const aliasPatterns = expressArgPatternsAt(call.location.line);
     for (const arg of call.arguments) {
       if (arg.expression) {
         const taintCheck = isJavaScriptTaintedArgument(
           arg.expression,
           hasPropertyPatterns ? patterns : undefined,
-          expressArgPatterns,
-          call.location.line,
+          aliasPatterns,
         );
         if (taintCheck.isTainted && taintCheck.sourceType) {
           // `it('…', () => { … location.search … })`: a function is no value read
@@ -817,10 +820,9 @@ function findSources(
           const location = `${arg.expression} in ${call.in_method || 'anonymous'}`;
           // cognium-dev #900 S2 — multiple `req.query.*` / `req.params.*` on one
           // line must each register (dedup was line+type only, dropping the 2nd arg).
-          const alreadyExists = sources.some(
-            s => s.line === call.location.line && s.type === taintCheck.sourceType && s.location === location,
-          );
-          if (!alreadyExists) {
+          const key = argumentReadKey(call.location.line, taintCheck.sourceType, location);
+          if (!known.has(key)) {
+            known.add(key);
             sources.push({
               type: taintCheck.sourceType,
               location,
@@ -2337,40 +2339,6 @@ const TYPE_TOKEN_RE = /^new\s+(?:TypeReference|TypeToken)\s*<[\s\S]*>\s*\(\s*\)\
  * (parameterised queries cannot be tainted at the SQL layer).
  */
 /**
- * Returns true when the call's argument at `position` is recognisably a
- * STREAM-valued expression (not a filesystem path).
- *
- * Used by `SinkPattern.safe_if_stream_arg_at` — cognium-dev#502. `StreamReader`
- * and `StreamWriter` are registered as path_traversal sinks for their
- * `(string path)` overload; the `(Stream)` overload takes no path at all, so
- * `new StreamReader(tcp.GetStream())` reporting CWE-22 is a false positive.
- * That FP was latent while C# had no socket/file source model and became live
- * with #502.
- *
- * Positive evidence only — an expression this does not recognise still fires,
- * so the gate cannot remove a detection it was not written for.
- */
-function argIsStreamExpression(call: CallInfo, position: number): boolean {
-  const arg = call.arguments.find(a => a.position === position);
-  if (!arg) return false;
-  const expr = (arg.expression ?? '').trim();
-  if (!expr) return false;
-  return (
-    // `new MemoryStream(...)`, `new FileStream(...)`, `new GZipStream(...)`
-    /^new\s+[A-Za-z_][\w.]*Stream\s*\(/.test(expr) ||
-    // `tcp.GetStream()`, `resp.GetResponseStream()`, `file.OpenReadStream()`
-    /\.\s*Get(?:Response)?Stream\s*\(/.test(expr) ||
-    /\.\s*OpenReadStream\s*\(/.test(expr) ||
-    // `wc.OpenRead(url)` returns a Stream (WebClient), as does `File.OpenRead`
-    /\.\s*OpenRead\s*\(/.test(expr) ||
-    // `Request.Body`, `x.BaseStream`
-    /\.\s*(?:Body|BaseStream)\s*$/.test(expr) ||
-    // a local whose name is stream-ish and is not a path string
-    /^(?:[A-Za-z_]\w*\.)*[A-Za-z_]*[sS]tream\d*$/.test(expr)
-  );
-}
-
-/**
  * Returns true when the call's argument at `position` is recognisably a Go
  * `context.Context` value: a local named `ctx` (or ending in `Ctx`),
  * `context.Background()` / `context.TODO()` / `context.WithX(...)`, or a
@@ -3614,7 +3582,7 @@ function findSinks(
         // matches and no existing detection is lost.
         if (
           pattern.safe_if_stream_arg_at !== undefined &&
-          argIsStreamExpression(call, pattern.safe_if_stream_arg_at)
+          argIsStreamExpression(call, pattern.safe_if_stream_arg_at, sourceLines)
         ) {
           continue;
         }
@@ -4088,8 +4056,8 @@ function compileJsSourcePatterns(sourcePatterns: SourcePattern[]): CompiledJsSou
  * Also handles binary expressions like 'str' + req.params.id
  */
 type ExpressScopedContained = CompiledJsSourcePatterns['contained'][number] & {
-  scopeStart?: number;
-  scopeEnd?: number;
+  scopeStart: number;
+  scopeEnd: number;
 };
 
 function expressHandlerArgumentContainedPatterns(jsCode: string): ExpressScopedContained[] {
@@ -4133,11 +4101,31 @@ function isFunctionWithoutRequest(expression: string): boolean {
   return opensFunction(first) && !requestParameter().test(first);
 }
 
+/** Lines per group in `patternsByLine`. */
+const PATTERN_LINE_GROUP = 32;
+
+/**
+ * The patterns whose scope holds a line, in their first order. A file has some
+ * patterns for every handler and each holds only in its own lines, so a call is
+ * tested against those around it and not against the whole file's (#2134).
+ */
+function patternsByLine(all: readonly ExpressScopedContained[]): (line: number) => readonly ExpressScopedContained[] {
+  const groupOf = (line: number): number => Math.floor(line / PATTERN_LINE_GROUP);
+  const groups = new Map<number, ExpressScopedContained[]>();
+  for (const p of all) {
+    for (let g = groupOf(p.scopeStart); g <= groupOf(p.scopeEnd); g++) {
+      const group = groups.get(g);
+      if (group) group.push(p);
+      else groups.set(g, [p]);
+    }
+  }
+  return (line) => (groups.get(groupOf(line)) ?? []).filter((p) => p.scopeStart <= line && line <= p.scopeEnd);
+}
+
 function isJavaScriptTaintedArgument(
   argExpression: string,
   sourcePatterns?: SourcePattern[],
-  extraContained: ExpressScopedContained[] = [],
-  callLine?: number,
+  extraContained: readonly ExpressScopedContained[] = [],
 ): { isTainted: boolean; sourceType: SourceType | null } {
   // H1 (#254 3.171.0): compile once and reuse. See CompiledJsSourcePatterns.
   let compiled: CompiledJsSourcePatterns;
@@ -4165,10 +4153,7 @@ function isJavaScriptTaintedArgument(
       return { isTainted: true, sourceType };
     }
   }
-  for (const { pattern, sourceType, scopeStart, scopeEnd } of extraContained) {
-    if (scopeStart !== undefined && callLine !== undefined && (callLine < scopeStart || callLine > scopeEnd!)) {
-      continue;
-    }
+  for (const { pattern, sourceType } of extraContained) {
     if (pattern.test(argExpression)) {
       return { isTainted: true, sourceType };
     }
