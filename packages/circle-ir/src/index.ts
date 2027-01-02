@@ -35,6 +35,7 @@ export {
   type ProjectNoiseGateOptions,
   type ProjectResourceOptions,
 } from './analysis/project-resources.js';
+export { VIEW_NOT_READ_TAG } from './analysis/js-rendered-views.js';
 export { isScannableConfigResource } from './analysis/config-secrets.js';
 export {
   findRouteHandlers,

@@ -91,23 +91,23 @@ export interface JsParamReachSink {
  */
 export type JsParamReach = (fn: JsParamReachFunction, positions: readonly number[], sink: JsParamReachSink, thrown?: boolean) => boolean;
 
-export function jsParamReach(root: SyntaxNode, bindings: () => JsBindings): JsParamReach {
+export function jsParamReach(bindings: () => JsBindings): JsParamReach {
   let functionsByRow: Map<number, SyntaxNode[]> | undefined;
   const functionsOn = (row: number): SyntaxNode[] => {
     if (!functionsByRow) {
       functionsByRow = new Map();
-      const stack: SyntaxNode[] = [root];
-      while (stack.length > 0) {
-        const node = stack.pop()!;
-        if (FUNCTIONS.has(node.type)) {
-          const at = functionsByRow.get(node.startPosition.row);
-          if (at) at.push(node); else functionsByRow.set(node.startPosition.row, [node]);
-        }
-        for (const child of node.namedChildren) if (child) stack.push(child);
+      for (const { type, node } of bindings().nodes()) {
+        if (!FUNCTIONS.has(type)) continue;
+        const row = node.startPosition.row;
+        const at = functionsByRow.get(row);
+        if (at) at.push(node); else functionsByRow.set(row, [node]);
       }
     }
     return functionsByRow.get(row) ?? [];
   };
+
+  /** By node id: a function is asked about once for each of its sinks. */
+  const bodies = new Map<number, FunctionBody>();
 
   return (fn, positions, sink, thrown = false) => {
     const names = bindings();
@@ -117,8 +117,11 @@ export function jsParamReach(root: SyntaxNode, bindings: () => JsBindings): JsPa
     const func = candidates[0];
     const call = sinkCall(names, func, sink);
     if (!call) return !thrown;
-    const reach = (how: Following): boolean => reaches(names, func, positions, call, sink.argPositions, how);
-    const inError = (): boolean => /\bcatch\s*[({]/.test(func.text) && reach('errors') && !reach('texts');
+    let body = bodies.get(func.id);
+    if (!body) bodies.set(func.id, body = new FunctionBody(names, func));
+    const reach = (how: Following): boolean => reaches(body, positions, call, sink.argPositions, how);
+    // Without an error that is caught, the two say the same.
+    const inError = (): boolean => body.catches && reach('errors') && !reach('texts');
     return thrown ? inError() : reach('any') || inError();
   };
 }
@@ -230,32 +233,45 @@ function rootOf(node: SyntaxNode | null): SyntaxNode | null {
 /** Any value made of the parameter; one that holds text of it; the same, also in an error that is caught. */
 type Following = 'any' | 'texts' | 'errors';
 
-function reaches(
-  names: JsBindings,
-  func: SyntaxNode,
-  positions: readonly number[],
-  call: SyntaxNode,
-  argPositions: readonly number[] | undefined,
-  how: Following,
-): boolean {
+/** The targets set from a value. */
+interface Write { from: SyntaxNode[]; to: SyntaxNode[] }
+
+/** What an expression reads: names with a declaration, names without one, and `this`. */
+interface Reads { bindings: Set<JsBinding>; globals: Set<string>; self: boolean }
+
+/** What is read from the tree of one function, once. */
+class FunctionBody {
+  private readonly writesBy = new Map<Following, Write[] | undefined>();
+  private readonly readsBy = new Map<string, Reads>();
+  private catching: boolean | undefined;
+
+  constructor(readonly names: JsBindings, readonly func: SyntaxNode) {}
+
+  /** Does an error that holds a value get caught? */
+  get catches(): boolean {
+    return this.catching ??= /\bcatch\s*[({]/.test(this.func.text) && this.writes('errors') !== undefined
+      && this.writes('errors')!.length > this.writes('texts')!.length;
+  }
+
+  /** The writes in the function; undefined when it cannot be judged. */
+  writes(how: Following): Write[] | undefined {
+    if (!this.writesBy.has(how)) this.writesBy.set(how, writesIn(this.names, this.func, how));
+    return this.writesBy.get(how);
+  }
+
+  /** What `expr` reads; when `strict`, only what its text is made of. */
+  reads(expr: SyntaxNode, strict: boolean): Reads {
+    const key = `${strict ? 's' : ''}${expr.id}`;
+    let reads = this.readsBy.get(key);
+    if (!reads) this.readsBy.set(key, reads = readsOf(this.names, expr, strict));
+    return reads;
+  }
+}
+
+/** Every write in `func`: undefined when it reads `arguments`, calls `eval` or uses `with`. */
+function writesIn(names: JsBindings, func: SyntaxNode, how: Following): Write[] | undefined {
   const strict = how !== 'any';
-  const derived = new Set<JsBinding>();
-  const derivedGlobals = new Set<string>();
-  let thisDerived = false;
-
-  // Writes: the targets set from a value.
-  const writes: Array<{ from: SyntaxNode[]; to: SyntaxNode[] }> = [];
-  const params = parametersOf(func);
-  params.forEach((p, i) => {
-    const rest = p.type === 'rest_pattern';
-    if (positions.length === 0 || positions.includes(i) || (rest && positions.some(x => x >= i))) {
-      for (const n of patternNames(p)) {
-        const b = names.declaredAt(n);
-        if (b) derived.add(b);
-      }
-    }
-  });
-
+  const writes: Write[] = [];
   let judgeable = true;
   const stack: SyntaxNode[] = [func];
   while (stack.length > 0 && judgeable) {
@@ -325,28 +341,65 @@ function reaches(
       }
     }
   }
-  if (!judgeable) return !strict;
+  // A write to nothing says nothing.
+  return judgeable ? writes.filter(w => w.to.length > 0) : undefined;
+}
 
-  const mentions = (expr: SyntaxNode): boolean => {
-    const todo: SyntaxNode[] = [expr];
-    while (todo.length > 0) {
-      const n = todo.pop()!;
-      if (n.type === 'this') { if (thisDerived) return true; }
-      else if (NAMES.has(n.type)) {
-        const b = names.of(n);
-        if (b ? derived.has(b) : derivedGlobals.has(n.text)) return true;
-      }
-      if (strict) { todo.push(...textParts(names, n)); continue; }
-      // `files.filter(f => f.startsWith(key))` holds entries of `files`: what
-      // the callback reads decides which, and is not in the result.
-      const picks = n.type === 'call_expression' && PICKING_METHODS.has(calledName(n));
-      for (const c of n.namedChildren) {
-        if (!c) continue;
-        if (picks && c.type === 'arguments') {
-          for (const a of callArguments(n)) if (!FUNCTIONS.has(unwrapJs(a)?.type ?? '')) todo.push(a);
-        } else todo.push(c);
+function readsOf(names: JsBindings, expr: SyntaxNode, strict: boolean): Reads {
+  const reads: Reads = { bindings: new Set(), globals: new Set(), self: false };
+  const todo: SyntaxNode[] = [expr];
+  while (todo.length > 0) {
+    const n = todo.pop()!;
+    if (n.type === 'this') reads.self = true;
+    else if (NAMES.has(n.type)) {
+      const b = names.of(n);
+      if (b) reads.bindings.add(b); else reads.globals.add(n.text);
+    }
+    if (strict) { todo.push(...textParts(names, n)); continue; }
+    // `files.filter(f => f.startsWith(key))` holds entries of `files`: what
+    // the callback reads decides which, and is not in the result.
+    const picks = n.type === 'call_expression' && PICKING_METHODS.has(calledName(n));
+    for (const c of n.namedChildren) {
+      if (!c) continue;
+      if (picks && c.type === 'arguments') {
+        for (const a of callArguments(n)) if (!FUNCTIONS.has(unwrapJs(a)?.type ?? '')) todo.push(a);
+      } else todo.push(c);
+    }
+  }
+  return reads;
+}
+
+function reaches(
+  body: FunctionBody,
+  positions: readonly number[],
+  call: SyntaxNode,
+  argPositions: readonly number[] | undefined,
+  how: Following,
+): boolean {
+  const { names, func } = body;
+  const strict = how !== 'any';
+  const writes = body.writes(how);
+  if (!writes) return !strict;
+  const derived = new Set<JsBinding>();
+  const derivedGlobals = new Set<string>();
+  let thisDerived = false;
+
+  const params = parametersOf(func);
+  params.forEach((p, i) => {
+    const rest = p.type === 'rest_pattern';
+    if (positions.length === 0 || positions.includes(i) || (rest && positions.some(x => x >= i))) {
+      for (const n of patternNames(p)) {
+        const b = names.declaredAt(n);
+        if (b) derived.add(b);
       }
     }
+  });
+
+  const mentions = (expr: SyntaxNode): boolean => {
+    const reads = body.reads(expr, strict);
+    if (reads.self && thisDerived) return true;
+    for (const b of reads.bindings) if (derived.has(b)) return true;
+    for (const name of reads.globals) if (derivedGlobals.has(name)) return true;
     return false;
   };
   const mark = (t: SyntaxNode): boolean => {
@@ -360,7 +413,7 @@ function reaches(
   for (let changed = true, round = 0; changed && round < 50; round++) {
     changed = false;
     for (const w of writes) {
-      if (w.to.length === 0 || !w.from.some(mentions)) continue;
+      if (!w.from.some(mentions)) continue;
       for (const t of w.to) if (mark(t)) changed = true;
     }
   }
