@@ -88,4 +88,35 @@ describe('ExpressCorsAllowListPass (CWE-942, opt-in)', () => {
     const r = await analyze("import cors from 'cors';\napp.use(cors());\n", 'a.ts', 'typescript', on);
     expect(hits(r).map((f) => f.line)).toEqual([2]);
   });
+
+  it('stays accurate after regex/JSX apostrophes and skips string literals', async () => {
+    const code = [
+      "import cors from 'cors';",
+      "const re = /'/g;",
+      "const re2 = /['\"]/g;",
+      "const el = <p>Don't panic</p>;",
+      "console.log('call cors() first');",
+      "app.use(cors());",
+    ].join('\n');
+    const res = await analyze(code, 'app.tsx', 'typescript', { expressCorsAllowList: true });
+    const hits = res.findings.filter((f) => f.rule_id === 'express-cors-allow-list');
+    expect(hits.map((h) => h.line)).toEqual([6]);
+  });
+
+  it('skips function and class method declarations named cors', async () => {
+    const code = [
+      "import corsLib from 'cors';",
+      "export function cors() {",
+      "  return corsLib({ origin: ['https://app.example'] });",
+      "}",
+      "class Helper {",
+      "  cors() {",
+      "    return corsLib({ origin: ['https://app.example'] });",
+      "  }",
+      "}",
+    ].join('\n');
+    const res = await analyze(code, 'cors-helper.ts', 'typescript', { expressCorsAllowList: true });
+    const hits = res.findings.filter((f) => f.rule_id === 'express-cors-allow-list');
+    expect(hits).toEqual([]);
+  });
 });

@@ -14,7 +14,7 @@
  */
 
 import type { AnalysisPass, PassContext } from '../../graph/analysis-pass.js';
-import { maskComments } from './_source-text.js';
+import { maskComments, skipLiteral } from './_source-text.js';
 
 export interface ExpressCorsAllowListResult {
   findings: Array<{ line: number; shape: string }>;
@@ -24,27 +24,18 @@ function loadsCorsPackage(code: string): boolean {
   return /require\(\s*['"]cors['"]\s*\)/.test(code) || /from\s+['"]cors['"]/.test(code) || /import\s+['"]cors['"]/.test(code);
 }
 
-function lineOf(code: string, index: number): number {
-  let n = 1;
-  for (let i = 0; i < index; i++) if (code.charCodeAt(i) === 10) n++;
-  return n;
-}
-
-function callArgs(code: string, open: number): string | null {
+function callArgsWithEnd(code: string, open: number): { args: string; close: number } | null {
   let depth = 0;
-  let quote: string | null = null;
   for (let i = open; i < code.length && i < open + 4000; i++) {
     const ch = code[i];
-    if (quote) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === quote) quote = null;
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipLiteral(code, i) - 1;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
     if (ch === '(') depth++;
     else if (ch === ')') {
       depth--;
-      if (depth === 0) return code.slice(open + 1, i);
+      if (depth === 0) return { args: code.slice(open + 1, i), close: i };
     }
   }
   return null;
@@ -70,18 +61,29 @@ function classify(args: string): string | null {
   return null;
 }
 
-function insideString(code: string, index: number): boolean {
-  let quote: string | null = null;
-  for (let i = 0; i < index; i++) {
+function collectStringSpans(code: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  for (let i = 0; i < code.length; i++) {
     const ch = code[i];
-    if (quote) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === quote) quote = null;
-      continue;
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = skipLiteral(code, i);
+      spans.push([i, end]);
+      i = end - 1;
     }
-    if (ch === "'" || ch === '"' || ch === '`') quote = ch;
   }
-  return quote !== null;
+  return spans;
+}
+
+function isDeclaration(code: string, nameStart: number, closeParen: number): boolean {
+  const before = code.slice(Math.max(0, nameStart - 32), nameStart).trimEnd();
+  if (/(?:^|[^\w$])function(?:\s*\*)?$/.test(before)) return true;
+  const after = code.slice(closeParen + 1, closeParen + 80).trimStart();
+  if (after.startsWith('{')) return true;
+  if (after.startsWith(':')) {
+    const brace = after.indexOf('{');
+    if (brace > 0 && !/[=;(\n]/.test(after.slice(1, brace))) return true;
+  }
+  return false;
 }
 
 export class ExpressCorsAllowListPass implements AnalysisPass<ExpressCorsAllowListResult> {
@@ -95,17 +97,31 @@ export class ExpressCorsAllowListPass implements AnalysisPass<ExpressCorsAllowLi
     if (language !== 'javascript' && language !== 'typescript') return { findings };
     if (!loadsCorsPackage(code)) return { findings };
     const file = ctx.graph.ir.meta.file;
+    const spans = collectStringSpans(code);
+    let spanIdx = 0;
+    let curLine = 1;
+    let curPos = 0;
+    const lineAt = (index: number): number => {
+      for (let i = curPos; i < index; i++) {
+        if (code.charCodeAt(i) === 10) curLine++;
+      }
+      curPos = index;
+      return curLine;
+    };
     const re = /(^|[^\w$.])cors\s*\(/g;
     let m: RegExpExecArray | null;
     const seen = new Set<number>();
     while ((m = re.exec(code)) !== null) {
-      if (insideString(code, m.index + (m[1] ? m[1].length : 0))) continue;
+      const nameStart = m.index + (m[1] ? m[1].length : 0);
+      while (spanIdx < spans.length && spans[spanIdx][1] <= nameStart) spanIdx++;
+      if (spanIdx < spans.length && spans[spanIdx][0] <= nameStart && nameStart < spans[spanIdx][1]) continue;
       const open = m.index + m[0].length - 1;
-      const args = callArgs(code, open);
-      if (args === null) continue;
-      const shape = classify(args);
+      const parsed = callArgsWithEnd(code, open);
+      if (!parsed) continue;
+      if (isDeclaration(code, nameStart, parsed.close)) continue;
+      const shape = classify(parsed.args);
       if (!shape) continue;
-      const line = lineOf(code, open);
+      const line = lineAt(open);
       if (seen.has(line)) continue;
       seen.add(line);
       findings.push({ line, shape });
@@ -127,3 +143,4 @@ export class ExpressCorsAllowListPass implements AnalysisPass<ExpressCorsAllowLi
     return { findings };
   }
 }
+
