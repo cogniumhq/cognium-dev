@@ -9,7 +9,7 @@ import { TRUSTED, binary, bounded, constant, convert, joinValues, type IntType, 
 
 export interface RangeHit {
   line: number;
-  kind: 'alloc-arithmetic' | 'narrowing-conversion';
+  kind: 'alloc-arithmetic' | 'narrowing-conversion' | 'tainted-allocation' | 'unbounded-limit';
   api: string;
 }
 
@@ -21,6 +21,22 @@ const MAX_DEPTH = 150;
 
 const FLIP: Record<string, string> = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '==': '==', '!=': '!=' };
 const NEGATE: Record<string, string> = { '<': '>=', '<=': '>', '>': '<=', '>=': '<', '==': '!=', '!=': '==' };
+
+const FUNCTION_TYPES: ReadonlySet<string> = new Set(['function_declaration', 'method_declaration', 'function_item']);
+
+/** The functions of a file, and its nodes of these types that are in none of them. */
+export function declarations(root: Node, types: ReadonlySet<string>): { functions: Node[]; others: Node[] } {
+  const out = { functions: [] as Node[], others: [] as Node[] };
+  const open: Array<{ node: Node; inside: boolean }> = [{ node: root, inside: false }];
+  while (open.length > 0) {
+    const { node, inside } = open.pop()!;
+    const isFunction = FUNCTION_TYPES.has(node.type);
+    if (isFunction) out.functions.push(node);
+    else if (!inside && types.has(node.type)) out.others.push(node);
+    for (const child of node.namedChildren) if (child) open.push({ node: child, inside: inside || isFunction });
+  }
+  return out;
+}
 
 export function joinEnvs(a: Env | null, b: Env | null): Env | null {
   if (!a || !b || a === b) return a ?? b;
@@ -64,8 +80,11 @@ export abstract class RangeWalker {
   /** Binds the parameters of a function and reads its body. */
   protected abstract function(node: Node): void;
 
+  /** Reads a whole file. */
+  abstract readFile(root: Node): void;
+
   /** Reads one function; the names of the file stay as they were. */
-  readFunction(node: Node): void {
+  protected readFunction(node: Node): void {
     const outer = this.env;
     this.env = new Map(outer ?? []);
     this.scoped(() => this.function(node));
@@ -198,7 +217,7 @@ export abstract class RangeWalker {
     }
   }
 
-  private readCondition(node: Node): Branches {
+  protected readCondition(node: Node): Branches {
     if (node.type === 'parenthesized_expression') return this.condition(parts(node)[0]!);
     if (node.type === 'unary_expression' && node.child(0)?.type === '!') {
       const { yes, no } = this.condition(parts(node)[0]!);
@@ -210,7 +229,7 @@ export abstract class RangeWalker {
     return this.tested(this.visit(node));
   }
 
-  private connective(op: string, node: Node): Branches {
+  protected connective(op: string, node: Node): Branches {
     const left = this.condition(node.childForFieldName('left')!);
     this.env = op === '&&' ? left.yes : left.no;
     const right = this.env ? this.condition(node.childForFieldName('right')!) : { yes: null, no: null };
@@ -219,7 +238,7 @@ export abstract class RangeWalker {
       : { yes: joinEnvs(left.yes, right.yes), no: right.no };
   }
 
-  private comparison(op: string, node: Node): Branches {
+  protected comparison(op: string, node: Node): Branches {
     const left = node.childForFieldName('left')!;
     const right = node.childForFieldName('right')!;
     return this.compare(op, { key: this.keyOf(left), value: this.visit(left) }, { key: this.keyOf(right), value: this.visit(right) });
@@ -286,7 +305,7 @@ export abstract class RangeWalker {
   }
 
   /** `ok := n >= 0 && n < max`: both sides are read, and a test of `ok` is a test of their names. */
-  private connectedTests(node: Node): Value | undefined {
+  protected connectedTests(node: Node): Value | undefined {
     const left = this.visit(node.childForFieldName('left'));
     const before = this.env;
     const { yes } = operatorOf(node) === '&&' ? this.condition(node.childForFieldName('left')!) : this.both();
@@ -310,7 +329,7 @@ export abstract class RangeWalker {
     if (size?.kind === 'int' && size.wraps) this.report(node, 'alloc-arithmetic', api);
   }
 
-  private report(node: Node, kind: RangeHit['kind'], api: string): void {
+  protected report(node: Node, kind: RangeHit['kind'], api: string): void {
     const line = node.startPosition.row + 1;
     if (this.hits.get(line)?.kind === 'alloc-arithmetic') return;
     this.hits.set(line, { line, kind, api });
@@ -330,7 +349,10 @@ function narrow(env: Env, op: string, a: { key?: string; value?: Value }, b: { k
 }
 
 function narrowOne(env: Env, op: string, side: { key?: string; value?: Value }, bound: Value | undefined): void {
-  if (!side.key || side.value?.kind !== 'int' || op === '!=') return;
+  if (!side.key || op === '!=') return;
+  // Request text compared as a number (`if (req.query.n > 100) return`).
+  if (side.value?.kind === 'text' && op[0] !== '>') env.set(side.key, TRUSTED);
+  if (side.value?.kind !== 'int') return;
   if (op === '==') {
     env.set(side.key, bound?.kind === 'const' ? constant(bound.value) : bound?.kind === 'int' ? bounded(side.value, 'upper', bound, false) : TRUSTED);
     return;
