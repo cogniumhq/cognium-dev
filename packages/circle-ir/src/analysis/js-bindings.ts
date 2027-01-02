@@ -30,6 +30,11 @@ export interface JsBinding {
 const FUNCTIONS = new Set(['arrow_function', 'function_expression', 'function', 'function_declaration', 'method_definition', 'generator_function', 'generator_function_declaration']);
 const SCOPES = new Set([...FUNCTIONS, 'program', 'statement_block', 'for_statement', 'for_in_statement', 'catch_clause', 'switch_body']);
 const NAMES = new Set(['identifier', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern']);
+/** Kinds of nodes that other readers of the file ask for, kept from the one walk over the tree. */
+const KEPT = new Set([
+  ...FUNCTIONS, 'pair', 'shorthand_property_identifier', 'field_definition', 'public_field_definition', 'assignment_expression',
+  'variable_declarator', 'class', 'class_declaration', 'abstract_class', 'abstract_class_declaration', 'if_statement',
+]);
 
 /** The names a pattern binds or sets; the defaults in it are read, not bound. */
 export function patternNames(pattern: SyntaxNode | null, out: SyntaxNode[] = []): SyntaxNode[] {
@@ -81,6 +86,7 @@ export class JsBindings {
   private callsByName: Map<string, SyntaxNode[]> | undefined;
   private readonly byUse = new Map<number, JsBinding>();
   private readonly declarations = new Map<string, { node: SyntaxNode; binding: JsBinding }[]>();
+  private readonly kept: { type: string; node: SyntaxNode }[] = [];
 
   constructor(root: SyntaxNode) {
     const names: SyntaxNode[] = [];
@@ -94,14 +100,17 @@ export class JsBindings {
         this.parents.set(child.id, node);
         stack.push(child);
       }
-      if (NAMES.has(node.type)) names.push(node);
-      else if (node.type === 'call_expression' || node.type === 'new_expression') {
+      // Each read of `type` goes to the parser.
+      const type = node.type;
+      if (KEPT.has(type)) this.kept.push({ type, node });
+      if (NAMES.has(type)) names.push(node);
+      else if (type === 'call_expression' || type === 'new_expression') {
         const row = this.calls.get(node.startPosition.row);
         if (row) row.push(node); else this.calls.set(node.startPosition.row, [node]);
-      } else if (node.type === 'assignment_expression' || node.type === 'augmented_assignment_expression') {
+      } else if (type === 'assignment_expression' || type === 'augmented_assignment_expression') {
         written.push(...patternNames(node.childForFieldName('left')));
-      } else if (node.type === 'update_expression') written.push(...patternNames(node.childForFieldName('argument')));
-      else this.declare(node, declared, written);
+      } else if (type === 'update_expression') written.push(...patternNames(node.childForFieldName('argument')));
+      else this.declare(node, type, declared, written);
     }
     for (const name of names) {
       if (declared.has(name.id)) continue;
@@ -120,6 +129,9 @@ export class JsBindings {
 
   /** The declaration a use of a name means; undefined for a global. */
   of(use: SyntaxNode): JsBinding | undefined { return this.byUse.get(use.id); }
+
+  /** The nodes of the kinds in `KEPT`, in the order of the walk: a node before those in it, the last child first. */
+  nodes(): readonly { type: string; node: SyntaxNode }[] { return this.kept; }
 
   /** The calls of anything named `name`: `open(…)`, `this.open(…)`. */
   callsNamed(name: string): readonly SyntaxNode[] {
@@ -166,7 +178,7 @@ export class JsBindings {
     binding.exported = exported;
   }
 
-  private declare(node: SyntaxNode, declared: Set<number>, written: SyntaxNode[]): void {
+  private declare(node: SyntaxNode, type: string, declared: Set<number>, written: SyntaxNode[]): void {
     const bind = (scope: SyntaxNode, name: SyntaxNode, kind: JsBinding['kind'], init?: SyntaxNode | null, part = false): JsBinding => {
       declared.add(name.id);
       let names = this.scopes.get(scope.id);
@@ -180,29 +192,29 @@ export class JsBindings {
       if (same) same.push({ node: name, binding }); else this.declarations.set(text, [{ node: name, binding }]);
       return binding;
     };
-    if (node.type === 'variable_declarator') {
+    if (type === 'variable_declarator') {
       const name = node.childForFieldName('name');
       const list = this.parents.get(node.id);
       const scope = this.scopeOf(node, list?.type === 'variable_declaration');
       const init = name && hasDefault(name) ? null : node.childForFieldName('value');
       for (const n of patternNames(name)) bind(scope, n, 'value', init, n.id !== name?.id);
-    } else if (node.type === 'for_in_statement') {
+    } else if (type === 'for_in_statement') {
       const left = patternNames(node.childForFieldName('left'));
       const kind = node.childForFieldName('kind');
       if (!kind) written.push(...left);
       else for (const n of left) bind(kind.text === 'var' ? this.scopeOf(node, true) : node, n, 'value', null, true).owner = node;
-    } else if (node.type === 'catch_clause') {
+    } else if (type === 'catch_clause') {
       for (const n of patternNames(node.childForFieldName('parameter'))) bind(node, n, 'param').owner = node;
-    } else if (node.type === 'import_specifier') {
+    } else if (type === 'import_specifier') {
       const name = node.childForFieldName('alias') ?? node.childForFieldName('name');
       if (name) this.fromModule(node, bind(this.scopeOf(node, true), name, 'import'), node.childForFieldName('name')?.text);
-    } else if (node.type === 'import_clause' || node.type === 'namespace_import') {
+    } else if (type === 'import_clause' || type === 'namespace_import') {
       for (const n of node.namedChildren) if (n?.type === 'identifier') this.fromModule(node, bind(this.scopeOf(node, true), n, 'import'));
-    } else if (FUNCTIONS.has(node.type)) {
+    } else if (FUNCTIONS.has(type)) {
       for (const field of ['parameters', 'parameter']) for (const n of patternNames(node.childForFieldName(field))) bind(node, n, 'param').owner = node;
       const name = node.childForFieldName('name');
-      if (name?.type === 'identifier') bind(node.type.endsWith('_declaration') ? this.scopeOf(node) : node, name, 'function').declaration ??= node;
-    } else if (/^(?:abstract_)?class_declaration$|^enum_declaration$/.test(node.type)) {
+      if (name?.type === 'identifier') bind(type.endsWith('_declaration') ? this.scopeOf(node) : node, name, 'function').declaration ??= node;
+    } else if (/^(?:abstract_)?class_declaration$|^enum_declaration$/.test(type)) {
       const name = node.childForFieldName('name');
       if (name) bind(this.scopeOf(node), name, 'class').declaration ??= node;
     }

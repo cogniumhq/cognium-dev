@@ -51,42 +51,39 @@ const MAX_RECEIVER_READS = 400;
 /** A member name with more definitions than this is not followed. */
 const MAX_MEMBERS = 50;
 
-function definitions(root: SyntaxNode, names: JsBindings): Definitions {
+function definitions(names: JsBindings): Definitions {
   const found: Definitions = { free: new Map(), members: new Map(), extended: new Map() };
   const add = <T>(into: Map<string, T[]>, name: string | undefined, value: T): void => {
     if (!name) return;
     const same = into.get(name);
     if (same) same.push(value); else into.set(name, [value]);
   };
-  const stack: SyntaxNode[] = [root];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    for (const child of node.namedChildren) if (child) stack.push(child);
+  for (const { type, node } of names.nodes()) {
     const up = names.parent(node);
-    if (node.type === 'pair') {
+    if (type === 'pair') {
       const value = unwrap(node.childForFieldName('value'));
       if (value && up) add(found.members, node.childForFieldName('key')?.text, { value, holder: up });
-    } else if (node.type === 'shorthand_property_identifier') {
+    } else if (type === 'shorthand_property_identifier') {
       if (up) add(found.members, node.text, { value: node, holder: up });
-    } else if (node.type === 'method_definition') {
+    } else if (type === 'method_definition') {
       const holder = up?.type === 'class_body' ? names.parent(up) : up;
       if (holder) add(found.members, node.childForFieldName('name')?.text, { value: node, holder });
-    } else if (node.type === 'field_definition' || node.type === 'public_field_definition') {
+    } else if (type === 'field_definition' || type === 'public_field_definition') {
       const value = unwrap(node.childForFieldName('value'));
       const holder = up && names.parent(up);
       if (value && holder) add(found.members, (node.childForFieldName('name') ?? node.childForFieldName('property'))?.text, { value, holder });
-    } else if (node.type === 'assignment_expression') {
+    } else if (type === 'assignment_expression') {
       const left = node.childForFieldName('left');
       const value = unwrap(node.childForFieldName('right'));
       const on = left?.type === 'member_expression' ? left.childForFieldName('object') : null;
       if (value && on) add(found.members, left!.childForFieldName('property')?.text, { value, holder: on.type === 'this' ? thisHolder(names, node) : on.text });
       else if (value && FUNCTIONS.test(value.type)) add(found.free, left?.text, value);
-    } else if (node.type.endsWith('function_declaration')) {
+    } else if (type.endsWith('function_declaration')) {
       add(found.free, node.childForFieldName('name')?.text, node);
-    } else if (node.type === 'variable_declarator') {
+    } else if (type === 'variable_declarator') {
       const value = unwrap(node.childForFieldName('value'));
       if (value && FUNCTIONS.test(value.type)) add(found.free, node.childForFieldName('name')?.text, value);
-    } else if (/^(?:abstract_)?class(?:_declaration)?$/.test(node.type)) {
+    } else if (/^(?:abstract_)?class(?:_declaration)?$/.test(type)) {
       const base = /\bextends\s+([\w$]+)/.exec(node.namedChildren.find((c) => c?.type === 'class_heritage')?.text ?? '')?.[1];
       const name = className(names, node);
       if (base && name) found.extended.set(name, base);
@@ -214,11 +211,53 @@ function returnedValues(fn: SyntaxNode): SyntaxNode[] {
   return out;
 }
 
+/** How an address starts that leads to a place and runs nothing. `javascript:` is decoded before it runs. */
+const ADDRESS_START = /^(?:https?:\/\/[\w.:-]+[/?#]|(?:mailto|tel|sms):|\/(?!\/)|[?#]|\.{1,2}\/)/i;
+/** Parts that are read to see what an address is made of. */
+const MAX_PARTS = 50;
+
+/**
+ * The `encodeURIComponent` calls of an address that is otherwise written out:
+ * `'mailto:a@example.com?subject=' + encodeURIComponent(s)`, also as a template
+ * (cognium-dev#2103). Undefined for anything else.
+ */
+function encodedAddress(names: JsBindings, value: SyntaxNode): JsCallPlace[] | undefined {
+  const parts: SyntaxNode[] = [];
+  let start = '';
+  if (value.type === 'template_string') {
+    start = value.text.slice(1);
+    for (const child of value.namedChildren) if (child?.type === 'template_substitution') parts.push(child.namedChild(0) ?? child);
+    if (parts.length > MAX_PARTS) return undefined;
+  } else if (value.type === 'binary_expression') {
+    let at: SyntaxNode | null = value;
+    while (at?.type === 'binary_expression') {
+      if (at.childForFieldName('operator')?.text !== '+' || parts.length > MAX_PARTS) return undefined;
+      const right = unwrap(at.childForFieldName('right'));
+      if (!right) return undefined;
+      if (right.type !== 'string') parts.push(right);
+      at = unwrap(at.childForFieldName('left'));
+    }
+    if (at?.type !== 'string') return undefined;
+    start = at.text.slice(1);
+  }
+  if (parts.length === 0 || !ADDRESS_START.test(start)) return undefined;
+  const calls: JsCallPlace[] = [];
+  for (const part of parts) {
+    const call = unwrap(part);
+    const callee = call?.type === 'call_expression' ? call.childForFieldName('function') : null;
+    if (!call || callee?.type !== 'identifier' || callee.text !== 'encodeURIComponent' || names.of(callee)) return undefined;
+    calls.push({ method: 'encodeURIComponent', line: call.startPosition.row + 1, column: call.startPosition.column });
+  }
+  return calls;
+}
+
 /** Adds the calls that make up the value; false when a part of it is neither a call nor fixed. */
 function collectCalls(names: JsBindings, fn: SyntaxNode, value: SyntaxNode | null, calls: JsCallPlace[]): boolean {
   const node = unwrap(value);
   if (!node) return false;
   if (LITERALS.test(node.type)) return true;
+  const address = encodedAddress(names, node);
+  if (address) { calls.push(...address); return true; }
   if (node.type === 'template_string') return !node.namedChildren.some((c) => c?.type === 'template_substitution');
   if (node.type === 'ternary_expression') {
     return collectCalls(names, fn, node.childForFieldName('consequence'), calls) && collectCalls(names, fn, node.childForFieldName('alternative'), calls);
@@ -246,7 +285,7 @@ function wrapperOf(names: JsBindings, fn: SyntaxNode): JsWrapper | null {
   return { returned, params };
 }
 
-export function jsSanitizerWrappers(root: SyntaxNode, bindings: () => JsBindings): JsWrapperLookup {
+export function jsSanitizerWrappers(bindings: () => JsBindings): JsWrapperLookup {
   let defined: Definitions | undefined;
   const known = new Map<number, JsWrapper | null>();
   /** By row, the calls on it by column and name: a minified file has thousands on one row. */
@@ -265,7 +304,7 @@ export function jsSanitizerWrappers(root: SyntaxNode, bindings: () => JsBindings
   return (place) => {
     const { method } = place;
     const names = bindings();
-    defined ??= definitions(root, names);
+    defined ??= definitions(names);
     const { free, members } = defined;
     if (!free.has(method) && !members.has(method)) return [];
     const call = callAt(names, place);
