@@ -11,6 +11,7 @@
  * Depends on: sink-filter, constant-propagation
  */
 
+import { GoHandedReads } from '../go-handed-reads.js';
 import { bashDropOwnOutputFlows } from '../bash-command-words.js';
 import { bashOperatorValues } from '../bash-operator-value.js';
 import type { TaintMatcherResult } from './taint-matcher-pass.js';
@@ -858,7 +859,12 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
 
     const constProp   = ctx.getResult<ConstantPropagatorResult>('constant-propagation');
     const sinkFilter  = ctx.getResult<SinkFilterResult>('sink-filter');
-    const { sources, sinks, sanitizers } = sinkFilter;
+    const { sinks, sanitizers } = sinkFilter;
+    // #2118: a read in the call of a function of this file, followed from the
+    // parameter that takes it; the flows are written back at the end.
+    const handedReads = ctx.language === 'go' && typeof ctx.code === 'string' && sinks.length > 0
+      ? new GoHandedReads(graph.ir, ctx.code, sinkFilter.sources) : undefined;
+    const sources = handedReads?.parameters.length ? [...sinkFilter.sources, ...handedReads.parameters] : sinkFilter.sources;
 
     // cognium-dev#624: seed receiver-chain derived locals (`label = page.getName()`)
     // into const-prop's tainted set so DFG + expression-scan vetoes keep them.
@@ -2041,6 +2047,8 @@ export class TaintPropagationPass implements AnalysisPass<TaintPropagationPassRe
     }
 
     if (ctx.language === 'bash') finalFlows = bashDropOwnOutputFlows(finalFlows, sources, sinks, calls, ctx.code, () => bashOperatorValues(graph.ir, ctx.code));
+
+    if (handedReads?.parameters.length) finalFlows = handedReads.startAtReads(finalFlows);
 
     return { flows: finalFlows };
   }
